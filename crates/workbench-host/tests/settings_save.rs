@@ -838,7 +838,7 @@ default_model = 'm'\n";
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_save_keeps_model_detail_when_the_file_is_valid_only_with_its_drop_ins() {
     let mut f = Fixture::new(&format!(
-        "version = 3\n[pull_requests]\npending_poll_seconds = 600\n{DETAILED_PROVIDER}"
+        "version = 3\ninclude = [\"config.d/*.toml\"]\n[pull_requests]\npending_poll_seconds = 600\n{DETAILED_PROVIDER}"
     ));
     let drop_ins = f.dir.path().join("config.d");
     std::fs::create_dir(&drop_ins).unwrap();
@@ -1344,7 +1344,7 @@ async fn a_quota_save_of_a_provider_with_default_models_writes_no_kind_and_waits
 #[tokio::test(flavor = "multi_thread")]
 async fn a_save_does_not_write_a_drop_in_context_window_into_the_file() {
     let initial = format!(
-        "version = 3\n{}",
+        "version = 3\ninclude = [\"config.d/*.toml\"]\n{}",
         QUOTA_FILE.trim_start_matches("version = 3\n").replace(
             "models = ['gpt-6-astra']",
             "models = [{ id = 'gpt-6-astra', enabled = true, context_window = 100000 }]"

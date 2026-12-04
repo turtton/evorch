@@ -390,6 +390,10 @@ fn dropin_source_secret_rejected() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let user = tmp.path().join("user");
     write_file(
+        &user.join("config.toml"),
+        "include = [\"config.d/*.toml\"]\n",
+    );
+    write_file(
         &user.join("config.d/50-secret.toml"),
         "[providers.foo]\napi_key = \"x\"\n",
     );

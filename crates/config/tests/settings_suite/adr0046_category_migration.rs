@@ -357,7 +357,11 @@ fn layout(before: &str, after: &str) -> Layout {
     let (backup, candidate, project) = (path("backup"), path("candidate"), path("project"));
     for (directory, main) in [(&backup, before), (&candidate, after)] {
         std::fs::create_dir_all(directory.join("config.d")).unwrap();
-        std::fs::write(directory.join("config.toml"), fixture(main)).unwrap();
+        std::fs::write(
+            directory.join("config.toml"),
+            format!("include = [\"config.d/*.toml\"]\n{}", fixture(main)),
+        )
+        .unwrap();
         std::fs::write(
             directory.join("config.d/50-extra.toml"),
             "[tools.run_js]\nenabled = true\n",

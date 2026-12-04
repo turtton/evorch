@@ -17,6 +17,7 @@ fn listing() -> SettingsSnapshot {
         account: "existing".into(),
     };
     SettingsSnapshot {
+        include_notices: Vec::new(),
         revision: revision('a'),
         applied_revision: None,
         apply_failure: None,
@@ -38,10 +39,12 @@ fn provider_form_operation_table() {
     use Operation::*;
     let list = listing();
     let bad = SettingsSnapshot {
+        include_notices: Vec::new(),
         problem: Some(SettingsProblem::InvalidConfig),
         ..list.clone()
     };
     let missing = SettingsSnapshot {
+        include_notices: Vec::new(),
         providers: vec![provider("other")],
         ..list.clone()
     };
@@ -189,6 +192,7 @@ fn a_confirmed_write_and_an_unknown_list_both_take_precedence_over_the_deletion_
         FormState::Orphan
     ));
     let bad = SettingsSnapshot {
+        include_notices: Vec::new(),
         problem: Some(SettingsProblem::Unreadable),
         ..list
     };
@@ -217,6 +221,7 @@ fn a_pending_save_defers_disappearance_and_a_running_fetch_only_blocks_another_f
     let list = listing();
     let form = opened(&list);
     let missing = SettingsSnapshot {
+        include_notices: Vec::new(),
         providers: Vec::new(),
         ..list.clone()
     };
@@ -387,6 +392,7 @@ fn forbidden_actions_cannot_send_commands_or_replace_the_draft_without_the_ui() 
     let mut new = new_form(&list, FormKind::Codex);
     new.based_on = Some(revision('a'));
     let bad = SettingsSnapshot {
+        include_notices: Vec::new(),
         problem: Some(SettingsProblem::Unreadable),
         ..list.clone()
     };

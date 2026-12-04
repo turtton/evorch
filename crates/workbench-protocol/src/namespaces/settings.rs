@@ -95,6 +95,11 @@ pub use provider_models::{
 };
 
 pub const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
+
+/// The most [`SettingsSnapshot::include_notices`] a snapshot carries.
+pub const MAX_INCLUDE_NOTICES: usize = 4;
+/// The most bytes of one of them.
+pub const MAX_INCLUDE_NOTICE_BYTES: usize = 400;
 pub const MAX_PROVIDERS: usize = 64;
 pub const MAX_MODELS: usize = 256;
 /// Most operations a core keeps and lists.
@@ -324,6 +329,12 @@ pub struct SettingsSnapshot {
     pub provider_templates: Vec<ProviderTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<SettingsProblem>,
+    /// Things to know about the files the configuration is read from that do not make the saved
+    /// file unusable: an included file that does not exist, or files of the old `config.d` the
+    /// include list does not name (so they are not read). At most [`MAX_INCLUDE_NOTICES`]
+    /// bounded, secret-free sentences, kept apart from `problem`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_notices: Vec<String>,
 }
 
 impl SettingsSnapshot {
@@ -955,6 +966,14 @@ impl SettingsReply {
                 check_text("document", &snapshot.document, MAX_DOCUMENT_BYTES, true)?;
                 check_count("providers", snapshot.providers.len(), MAX_PROVIDERS)?;
                 check_count(
+                    "include_notices",
+                    snapshot.include_notices.len(),
+                    MAX_INCLUDE_NOTICES,
+                )?;
+                for notice in &snapshot.include_notices {
+                    check_line("include_notice", notice, MAX_INCLUDE_NOTICE_BYTES, false)?;
+                }
+                check_count(
                     "provider_templates",
                     snapshot.provider_templates.len(),
                     MAX_PROVIDER_TEMPLATES,
@@ -1098,6 +1117,7 @@ mod tests {
     fn an_unknown_applied_state_is_absent_on_the_wire_and_round_trips() {
         let revision = SettingsRevision::from_bytes(&[0x22; 32]);
         let unknown = SettingsSnapshot {
+            include_notices: Vec::new(),
             revision: revision.clone(),
             applied_revision: None,
             apply_failure: Some("a project did not load".into()),
@@ -1116,6 +1136,7 @@ mod tests {
         assert!(unknown.pending_apply());
 
         let known = SettingsSnapshot {
+            include_notices: Vec::new(),
             applied_revision: Some(revision.clone()),
             apply_failure: None,
             ..unknown

@@ -43,7 +43,7 @@ impl Default for AgentFeatures {
 /// # Errors
 /// Returns configuration validation or filesystem errors, and refuses to write
 /// when the saved settings would not take effect: `[tools]` is read only from
-/// user files, and a drop-in or other later layer may override the file.
+/// user files, and an included file or other later layer may override the file.
 pub fn save_agent_features(path: &Path, features: &AgentFeatures) -> Result<(), ConfigError> {
     save_agent_features_in_scope(path, features, crate::save_context::SaveScope::Standalone)
 }

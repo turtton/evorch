@@ -2,7 +2,7 @@ use super::*;
 
 fn routing_text(roles: &[&str]) -> String {
     let mut text = format!(
-        "version = 3\n{PROVIDER}{}",
+        "version = 3\ninclude = [\"config.d/*.toml\"]\n{PROVIDER}{}",
         PROVIDER.replace("providers.local", "providers.other")
     );
     text.push_str("\n[routing.cooldown]\nquota_secs = 123 # preserve this setting\n");
@@ -192,7 +192,7 @@ async fn initial_routing_keeps_explicit_category_named_and_dropin_bindings() {
         .find(|row| row.role == "planner")
         .unwrap();
     assert_eq!(planner.status, InitialRoutingStatus::Keep);
-    assert!(planner.before.contains("config.d"));
+    assert!(planner.before.contains("included files"));
     let saved = f.resolve_routing("approve", "preview", true).await;
     assert_eq!(saved.operation.state, OperationState::Ready);
     let file = f.file();

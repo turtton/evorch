@@ -63,6 +63,7 @@ fn models() -> Vec<ModelInput> {
 
 pub fn snapshot() -> SettingsSnapshot {
     SettingsSnapshot {
+        include_notices: Vec::new(),
         revision: revision(0x22),
         applied_revision: Some(revision(0x11)),
         apply_failure: None,

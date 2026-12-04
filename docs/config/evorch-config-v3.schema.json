@@ -132,6 +132,13 @@
         "repeat_target": 2
       }
     },
+    "include": {
+      "description": "Further user files merged after this one, in list order (a later file wins). Only the user config.toml may have it; an included file may not. A relative path is relative to this file's directory; an absolute path and a leading ~/ are accepted. Only the file name may be a pattern (* and ?). Files not listed here, including a config.d directory, are not read.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "issue_submission": {
       "description": "Explicit GitHub issue reporting (trusted user configuration only).",
       "$ref": "#/$defs/IssueSubmissionConfig",
@@ -1206,7 +1213,7 @@
       ]
     },
     "DiscordConfig": {
-      "description": "Project Discord bindings, by a short name the owner chooses. Maps merge by key,\nso a drop-in can add a binding without restating the others.",
+      "description": "Project Discord bindings, by a short name the owner chooses. Maps merge by key,\nso an included file can add a binding without restating the others.",
       "type": "object",
       "properties": {
         "bindings": {

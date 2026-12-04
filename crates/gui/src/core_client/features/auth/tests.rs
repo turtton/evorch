@@ -176,6 +176,7 @@ fn revision(c: char) -> SettingsRevision {
 fn snapshot_reply(providers: Vec<ProviderView>, saved: char) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
+            include_notices: Vec::new(),
             revision: revision(saved),
             applied_revision: Some(revision(saved)),
             apply_failure: None,

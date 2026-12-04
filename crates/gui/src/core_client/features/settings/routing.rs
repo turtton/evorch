@@ -197,11 +197,11 @@ impl RouteInfo {
 }
 
 /// What the deletion confirmation says. The references listed are those of the settings file
-/// shown here; the core also checks the drop-ins (`config.d`), so whether it refuses is stated
+/// shown here; the core also checks the files it includes, so whether it refuses is stated
 /// as a condition, never as a fact. The route named is the saved one the deletion is sent for,
 /// not a name typed and not yet saved.
 fn delete_prompt(info: &RouteInfo) -> String {
-    const DROP_INS: &str = "Other settings files (config.d) are not checked here: the core refuses to delete a route that any role still names explicitly (unknown route).";
+    const DROP_INS: &str = "Included settings files are not checked here: the core refuses to delete a route that any role still names explicitly (unknown route).";
     let target = if info.new { &info.name } else { &info.key };
     let renamed = if !info.new && info.name != info.key {
         format!(" (the unsaved name {} is not used)", info.name)
@@ -211,7 +211,7 @@ fn delete_prompt(info: &RouteInfo) -> String {
     let head = format!("Delete route {target}?{renamed}");
     if !info.users.is_empty() {
         format!(
-            "{head} In the settings file, {} name it explicitly: if the effective settings (config.d included) still do, the core refuses to delete it (unknown route). Point them at another route first.",
+            "{head} In the settings file, {} name it explicitly: if the effective settings (included files counted) still do, the core refuses to delete it (unknown route). Point them at another route first.",
             info.users.join(", ")
         )
     } else if !info.implicit_users.is_empty() {

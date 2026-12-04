@@ -37,6 +37,14 @@ pub enum ConfigError {
         /// 拒否理由と remediation 案内。
         message: String,
     },
+    /// A load failure, with guidance on files that are no longer read automatically.
+    #[error("{source} ({hint})")]
+    WithHint {
+        /// The failure as it happened.
+        source: Box<ConfigError>,
+        /// How to read the files that were left out.
+        hint: String,
+    },
     /// 環境変数の値が不正だった。
     #[error("invalid value for environment variable {key}: {value}")]
     InvalidEnvValue {

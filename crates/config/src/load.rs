@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::env;
 use crate::error::ConfigError;
+use crate::include;
 use crate::merge::deep_merge;
 use crate::migrate;
 use crate::types::Config;
@@ -22,8 +23,6 @@ const USER_MAIN_FILE: &str = "config.toml";
 /// プロジェクト層の設定ディレクトリ名。
 pub const PROJECT_CONFIG_DIR: &str = ".agents/evorch";
 
-/// ドロップイン設定ディレクトリ名。
-const DROPIN_DIR: &str = "config.d";
 /// File-local snapshots for executable/capability settings. Restore the trusted
 /// subsections after merging project/env/CLI data (only restart within core).
 const TRUSTED_SECTIONS: &[&str] = &[
@@ -40,17 +39,21 @@ const TRUSTED_SECTIONS: &[&str] = &[
 pub struct LoadOptions {
     /// プロジェクト層の基準ディレクトリ。
     ///
-    /// `Some` の場合 `<dir>/.agents/evorch/config.toml` と
-    /// `<dir>/.agents/evorch/config.d/*.toml` のみを読み込む。
+    /// `Some` の場合 `<dir>/.agents/evorch/config.toml` のみを読み込む。
     /// `None` の場合はプロジェクト層をスキップする。
     pub project_dir: Option<PathBuf>,
 
-    /// ユーザ層の設定ディレクトリ (`<dir>/config.toml` と `<dir>/config.d/*.toml`)。
+    /// ユーザ層の設定ディレクトリ (`<dir>/config.toml` と、そのルートの `include` が明示したファイル)。
     ///
     /// `None` の場合は実際のユーザ設定ディレクトリ
     /// (`$XDG_CONFIG_HOME/evorch` または `~/.config/evorch`) を遅延解決する。
     /// テストから実際のホームを isolation するための上書きポイント。
     pub user_config_dir: Option<PathBuf>,
+
+    /// The directory that relative `include` paths, the legacy `config.d` check and the identity
+    /// of the main file are taken from, instead of `user_config_dir`. A save that edits a scratch
+    /// copy of the main file sets it to the real directory, so the copy resolves the same files.
+    pub include_base_dir: Option<PathBuf>,
 
     /// CLI 上書きレイヤー (最も優先度が高い)。
     ///
@@ -82,6 +85,7 @@ impl Default for LoadOptions {
         Self {
             project_dir: None,
             user_config_dir: None,
+            include_base_dir: None,
             cli_overrides: None,
             file_overrides: BTreeMap::new(),
             read_env: true,
@@ -131,8 +135,9 @@ impl Config {
     ///
     /// 1. 組み込み既定値 ([`Config::default`] を TOML 経由で [`toml::Value`] にした
     ///    もの。マイグレーションは通さない — 既に現行バージョンのため)。
-    /// 2. ユーザ層 (`config.toml` → `config.d/*.toml` 辞書順)。
-    /// 3. プロジェクト層 (`.agents/evorch/config.toml` → `.agents/evorch/config.d/*.toml` 辞書順)。
+    /// 2. ユーザ層 (`config.toml` → そのルートの `include` 配列が明示したファイルを配列順、
+    ///    glob 内はパス辞書順。`config.d` は自動では読まない。[`crate::IncludeReport`] 参照)。
+    /// 3. プロジェクト層 (`.agents/evorch/config.toml` のみ)。
     ///    `version` と `role_profile` 以外は警告して無視する。ただし `sandbox.cpu_limit`
     ///    は共通設定に混ぜず、[`project_cpu_limit`] で独立して読み取る。
     /// 4. 環境変数層 (`EVORCH_` プレフィックス、[`Option::env`] が `Some` なら
@@ -202,6 +207,30 @@ impl Config {
         path: &Path,
         text: &str,
     ) -> Result<Config, ConfigError> {
+        Self::load_with_file_text(opts, path, text, false)
+    }
+
+    /// [`Self::load_unresolved_with_file_text`] held to the strict load the core starts with:
+    /// the candidate is checked in the real layers without any scratch copy of the files.
+    ///
+    /// # Errors
+    /// Returns the strict loader's errors, or an error if the replacement was not read.
+    pub fn load_strict_with_file_text(
+        opts: &LoadOptions,
+        path: &Path,
+        text: &str,
+    ) -> Result<Config, ConfigError> {
+        let mut config = Self::load_with_file_text(opts, path, text, true)?;
+        config.apply_role_profile();
+        Ok(config)
+    }
+
+    fn load_with_file_text(
+        opts: &LoadOptions,
+        path: &Path,
+        text: &str,
+        strict: bool,
+    ) -> Result<Config, ConfigError> {
         if opts.file_overrides.contains_key(path) {
             return Err(crate::save::invalid_field(
                 &path.display().to_string(),
@@ -212,11 +241,11 @@ impl Config {
             replacement: Some((path, text)),
             consumed: false,
         };
-        let config = Self::load_from_source(opts, false, &mut source, false)?;
+        let config = Self::load_with_hint(opts, strict, &mut source, false)?;
         if !source.consumed {
             return Err(crate::save::invalid_field(
                 &path.display().to_string(),
-                "save target was not loaded; new drop-in files are not supported",
+                "save target was not loaded; files outside the main file and its include list are not supported",
             ));
         }
         Ok(config)
@@ -242,18 +271,12 @@ impl Config {
             consumed: false,
         };
         if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
-            merge_dir_layer(
-                &mut merged,
-                &dir,
-                USER_MAIN_FILE,
-                &opts.file_overrides,
-                &mut source,
-            )?;
+            merge_user_layer(&mut merged, &dir, opts, &mut source, &mut Vec::new())?;
         }
         if !source.consumed {
             return Err(crate::save::invalid_field(
                 &path.display().to_string(),
-                "save target was not loaded; new drop-in files are not supported",
+                "save target was not loaded; files outside the main file and its include list are not supported",
             ));
         }
         if opts.read_env {
@@ -282,14 +305,14 @@ impl Config {
             replacement: Some((Path::new("config.toml"), text)),
             consumed: false,
         };
-        Self::load_from_source(&LoadOptions::default(), false, &mut source, true)
+        Self::load_with_hint(&LoadOptions::default(), false, &mut source, true)
     }
 
     fn load_with_unknown_field_policy(
         opts: &LoadOptions,
         reject_unknown_fields: bool,
     ) -> Result<Config, ConfigError> {
-        Self::load_from_source(
+        Self::load_with_hint(
             opts,
             reject_unknown_fields,
             &mut FileSource::default(),
@@ -297,28 +320,43 @@ impl Config {
         )
     }
 
-    fn load_from_source(
+    fn load_with_hint(
         opts: &LoadOptions,
         reject_unknown_fields: bool,
         source: &mut FileSource<'_>,
         standalone: bool,
     ) -> Result<Config, ConfigError> {
+        let mut unlisted = Vec::new();
+        Self::load_from_source(
+            opts,
+            reject_unknown_fields,
+            source,
+            standalone,
+            &mut unlisted,
+        )
+        .map_err(|error| include::with_legacy_hint(error, &unlisted))
+    }
+
+    fn load_from_source(
+        opts: &LoadOptions,
+        reject_unknown_fields: bool,
+        source: &mut FileSource<'_>,
+        standalone: bool,
+        unlisted: &mut Vec<PathBuf>,
+    ) -> Result<Config, ConfigError> {
         let mut merged = migrate::Layer::current(builtin_layer()?);
 
         if standalone {
-            if let Some(layer) =
+            // The text is the only file: an `include` list is checked for its shape and
+            // nothing else, so no other file is ever opened.
+            if let Some(mut layer) =
                 read_file_migrated(Path::new("config.toml"), &BTreeMap::new(), source)?
             {
+                include::take_directive(&mut layer.value)?;
                 merged.merge(layer);
             }
         } else if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
-            merge_dir_layer(
-                &mut merged,
-                &dir,
-                USER_MAIN_FILE,
-                &opts.file_overrides,
-                source,
-            )?;
+            merge_user_layer(&mut merged, &dir, opts, source, unlisted)?;
         }
 
         // Executable configuration is trusted only through defaults and user/global files.
@@ -525,28 +563,138 @@ pub(crate) fn user_config_dir_from(xdg: Option<&str>, home: Option<&str>) -> Opt
 /// プロジェクト層が設定できるキー。それ以外はユーザ設定だけが決める。
 const PROJECT_KEYS: &[&str] = &["version", "role_profile"];
 
-/// 1 レイヤー分のディレクトリ (メインファイル + ドロップイン) を反映する。
+/// The user layer: the main file, then the files its root `include` list names, in list order.
 ///
-/// メインファイルを先に、`config.d/*.toml` を辞書順に (後勝ちで) 深マージする。
-fn merge_dir_layer(
+/// A file the list does not name is not read, whichever directory it is in. `unlisted` gets the
+/// legacy `config.d` files left out, so a failure later in the load can tell the user why.
+fn merge_user_layer(
     merged: &mut migrate::Layer,
     dir: &Path,
-    main_file: &str,
-    file_overrides: &BTreeMap<PathBuf, toml::Value>,
+    opts: &LoadOptions,
     source: &mut FileSource<'_>,
+    unlisted: &mut Vec<PathBuf>,
 ) -> Result<(), ConfigError> {
-    for path in layer_paths(dir, main_file)? {
-        if let Some(value) = read_file_migrated(&path, file_overrides, source)? {
-            merged.merge(value);
-        }
+    let main = dir.join(USER_MAIN_FILE);
+    let mut directive = None;
+    if let Some(mut layer) = read_file_migrated(&main, &opts.file_overrides, source)? {
+        directive = include::take_directive(&mut layer.value)?;
+        merged.merge(layer);
+    }
+    let (resolution, legacy) = resolve_user_includes(dir, opts, directive.as_deref())?;
+    *unlisted = legacy;
+    for file in &resolution.files {
+        let Some(layer) = read_file_migrated(file, &opts.file_overrides, source)? else {
+            continue;
+        };
+        include::reject_nested(&layer.value, file)?;
+        merged.merge(layer);
     }
     Ok(())
 }
 
-fn layer_paths(dir: &Path, main_file: &str) -> Result<Vec<PathBuf>, ConfigError> {
-    let mut paths = vec![dir.join(main_file)];
-    paths.extend(collect_dropins(&dir.join(DROPIN_DIR))?);
-    Ok(paths)
+/// Expands the `include` list of the main file in `dir` (names and metadata only) and logs
+/// what is missing or left out.
+fn resolve_user_includes(
+    dir: &Path,
+    opts: &LoadOptions,
+    directive: Option<&[String]>,
+) -> Result<(include::Resolution, Vec<PathBuf>), ConfigError> {
+    let base = opts.include_base_dir.as_deref().unwrap_or(dir);
+    let main = base.join(USER_MAIN_FILE);
+    let resolution = include::resolve(
+        directive.unwrap_or_default(),
+        &include::Context {
+            base,
+            main: &main,
+            home: include::home_dir(),
+            overridden: &opts.file_overrides,
+        },
+    )?;
+    let unlisted = include::legacy_unlisted(base, &main, &resolution.files);
+    for path in &resolution.missing {
+        tracing::warn!(path = %path.display(), "included config file does not exist; skipping it");
+    }
+    if !unlisted.is_empty() {
+        tracing::warn!(
+            count = unlisted.len(),
+            dir = %base.join("config.d").display(),
+            "{}",
+            include::legacy_hint(&unlisted)
+        );
+    }
+    Ok((resolution, unlisted))
+}
+
+/// What the user layer's `include` list resolves to now, reading no file but the main one.
+///
+/// `main_text` is the text of the main file to judge (a candidate not yet written); `None`
+/// reads the file on disk (no file: no list). The rules are those of the load. This is a
+/// diagnosis for a settings screen: a file that is missing is reported, not an error.
+///
+/// # Errors
+/// The text is not TOML, or the list is malformed or names something that is not a regular file.
+pub fn inspect_includes(
+    opts: &LoadOptions,
+    main_text: Option<&str>,
+) -> Result<crate::IncludeReport, ConfigError> {
+    let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) else {
+        return Ok(crate::IncludeReport::default());
+    };
+    let main = dir.join(USER_MAIN_FILE);
+    let text = match main_text {
+        Some(text) => Some(text.to_owned()),
+        None => match std::fs::read_to_string(&main) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    let mut directive = None;
+    if let Some(text) = text {
+        let table = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: main.clone(),
+            source,
+        })?;
+        directive = include::take_directive(&mut toml::Value::Table(table))?;
+    }
+    let (resolution, legacy_unlisted) = resolve_user_includes(&dir, opts, directive.as_deref())?;
+    Ok(crate::IncludeReport {
+        files: resolution.files,
+        missing: resolution.missing,
+        legacy_unlisted,
+    })
+}
+
+/// The included files (not the main file) that define the named role profile.
+///
+/// A profile an included file defines is owned by that file: the settings screen does not
+/// create, change or delete it in the main file. Reads the included files only.
+///
+/// # Errors
+/// The list or one of its files cannot be resolved or read.
+pub fn role_profile_defining_files(
+    opts: &LoadOptions,
+    main_text: &str,
+    name: &str,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let report = inspect_includes(opts, Some(main_text))?;
+    let mut defining = Vec::new();
+    for file in report.files {
+        let Some(layer) =
+            read_file_migrated(&file, &opts.file_overrides, &mut FileSource::default())?
+        else {
+            continue;
+        };
+        if layer
+            .value
+            .get("role_profiles")
+            .and_then(|profiles| profiles.get(name))
+            .is_some()
+        {
+            defining.push(file);
+        }
+    }
+    Ok(defining)
 }
 
 fn sandbox_table(config: &mut toml::Value) -> Result<&mut toml::Table, ConfigError> {
@@ -569,10 +717,18 @@ fn merge_project_layer(
     source: &mut FileSource<'_>,
 ) -> Result<Option<NonZeroU32>, ConfigError> {
     let mut final_cpu_limit = None;
-    for path in layer_paths(&project_dir.join(PROJECT_CONFIG_DIR), USER_MAIN_FILE)? {
-        let Some(layer) = read_file_migrated(&path, file_overrides, source)? else {
-            continue;
-        };
+    let project_config_dir = project_dir.join(PROJECT_CONFIG_DIR);
+    let legacy = include::project_legacy_files(&project_config_dir);
+    if !legacy.is_empty() {
+        tracing::warn!(
+            dir = %project_config_dir.join("config.d").display(),
+            count = legacy.len(),
+            "a project's config.d is no longer read; move role_profile and sandbox.cpu_limit \
+             into the project's config.toml"
+        );
+    }
+    let path = project_config_dir.join(USER_MAIN_FILE);
+    if let Some(layer) = read_file_migrated(&path, file_overrides, source)? {
         // The project's migration side table is not part of the global config.
         let mut value = layer.value;
         if let Some(table) = value.as_table_mut() {
@@ -649,29 +805,6 @@ pub fn project_role_profile(project_dir: &Path) -> Result<Option<String>, Config
         .get("role_profile")
         .and_then(toml::Value::as_str)
         .map(str::to_owned))
-}
-
-/// ドロップインディレクトリから `*.toml` ファイルを辞書順に収集する。
-///
-/// ディレクトリが存在しない場合は空のベクタを返す。
-fn collect_dropins(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let is_toml = path.extension().is_some_and(|ext| ext == "toml");
-        if is_toml && path.is_file() {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
 }
 
 /// Only the source of raw bytes changes; parse, migration and merge stay shared.

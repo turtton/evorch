@@ -27,6 +27,8 @@ use workbench_protocol::{
     queries::{Query, QueryReply},
 };
 
+const INCLUDE_ALL: &str = "include = [\"config.d/*.toml\"]\n";
+
 const START: &str = "version = 3\n# keep me\n[core]\nidle_grace_secs = 7 # grace\n\n[sandbox]\n# web before\nweb_tools_enabled = true # web after\nescalation_approval = \"user\"\n\n[tools.run_js]\nenabled = true\n";
 
 fn op(id: &str) -> OperationId {
@@ -539,7 +541,7 @@ async fn a_failure_to_apply_is_a_saved_file_and_a_restart_wait_not_a_failed_save
 
 #[tokio::test]
 async fn a_value_another_layer_overrides_is_refused() {
-    let mut f = Fixture::new(START, FakeCore::new());
+    let mut f = Fixture::new(&format!("{INCLUDE_ALL}{START}"), FakeCore::new());
     let drop_ins = f.dir.path().join("config.d");
     std::fs::create_dir_all(&drop_ins).unwrap();
     std::fs::write(
@@ -567,7 +569,7 @@ async fn a_value_another_layer_overrides_is_refused() {
         }
     );
     assert!(done.message.unwrap().contains("overrides"));
-    assert_eq!(f.file(), START);
+    assert_eq!(f.file(), format!("{INCLUDE_ALL}{START}"));
 }
 
 #[tokio::test]
@@ -646,7 +648,7 @@ async fn the_agent_runtime_follows_the_web_tools_switch_and_says_when_it_has_no_
 async fn keys_the_screen_did_not_edit_keep_the_files_own_values_under_a_drop_in() {
     // Given: the file says 600 and 120 for two PR settings, and a drop-in layer makes the
     // effective values 1800 and 900 (neither is on the screen's list, one is not shown at all).
-    let text = "version = 3\n[pull_requests]\nenabled = false\nbackoff_max_seconds = 600 # mine\nreview_max_age_seconds = 120\n";
+    let text = "include = [\"config.d/*.toml\"]\nversion = 3\n[pull_requests]\nenabled = false\nbackoff_max_seconds = 600 # mine\nreview_max_age_seconds = 120\n";
     let mut f = Fixture::new(text, FakeCore::new());
     let drop_ins = f.dir.path().join("config.d");
     std::fs::create_dir_all(&drop_ins).unwrap();
@@ -1004,7 +1006,7 @@ async fn a_competing_escalation_save_cannot_overwrite_the_published_choice() {
 #[tokio::test]
 async fn a_drop_in_override_prevents_escalation_save_and_apply() {
     let core = FakeCore::new();
-    let mut f = Fixture::new(START, core.clone());
+    let mut f = Fixture::new(&format!("{INCLUDE_ALL}{START}"), core.clone());
     let dir = f.dir.path().join("config.d");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -1030,7 +1032,7 @@ async fn a_drop_in_override_prevents_escalation_save_and_apply() {
             .unwrap()
             .contains("sandbox.escalation_approval")
     );
-    assert_eq!(f.file(), START);
+    assert_eq!(f.file(), format!("{INCLUDE_ALL}{START}"));
     assert!(core.escalation_applied.lock().unwrap().is_empty());
 }
 

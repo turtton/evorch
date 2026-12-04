@@ -5,7 +5,7 @@ fn cpu_limit_is_file_only_and_project_can_only_tighten_it_separately() {
     let user = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let project_config = project.path().join(config::PROJECT_CONFIG_DIR);
-    std::fs::create_dir_all(project_config.join("config.d")).unwrap();
+    std::fs::create_dir_all(&project_config).unwrap();
     let user_config = user.path().join("config.toml");
     std::fs::write(&user_config, "[sandbox]\ncpu_limit = 6\n").unwrap();
     std::fs::write(
@@ -13,7 +13,7 @@ fn cpu_limit_is_file_only_and_project_can_only_tighten_it_separately() {
         "[sandbox]\ncpu_limit = 2\nweb_tools_enabled = false\nescalation_approval = 'yolo'\n",
     )
     .unwrap();
-    let override_file = project_config.join("config.d/90-final.toml");
+    let override_file = project_config.join("config.toml");
     let opts = LoadOptions {
         user_config_dir: Some(user.path().to_owned()),
         project_dir: Some(project.path().to_owned()),

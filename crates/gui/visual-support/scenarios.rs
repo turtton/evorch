@@ -108,6 +108,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &["config.toml", "log_dir", "log_level"],
     },
     ScenarioSpec {
+        id: "config-file-include-notice",
+        required: &["config.toml", INCLUDE_NOTICES[0], INCLUDE_NOTICES[1]],
+    },
+    ScenarioSpec {
         id: "conversation-composing",
         required: &[
             "Composing…",
@@ -521,13 +525,27 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
     }
 }
 
-fn settings_snapshot() -> SettingsSnapshot {
+/// What the Config file tab says about the files the include list leaves out or cannot find.
+const INCLUDE_NOTICES: [&str; 2] = [
+    "2 file(s) in config.d are not read (10-work.toml, 20-tools.toml). Add include = [\"config.d/*.toml\"] at the top of config.toml, before any [table], to read them.",
+    "Included file not found, so it is skipped: /home/user/dotfiles/evorch/work.toml",
+];
+
+fn settings_snapshot(include_notices: bool) -> SettingsSnapshot {
     let revision = SettingsRevision::new("a".repeat(64)).expect("a fixture revision");
     let keyring = |account: &str| CredentialRef::Keyring {
         service: "evorch".into(),
         account: account.into(),
     };
     SettingsSnapshot {
+        include_notices: if include_notices {
+            INCLUDE_NOTICES
+                .iter()
+                .map(|notice| (*notice).into())
+                .collect()
+        } else {
+            Vec::new()
+        },
         revision: revision.clone(),
         applied_revision: Some(revision),
         apply_failure: None,
@@ -571,6 +589,7 @@ pub struct Built {
     attention: bool,
     held_queries: usize,
     restart_blocked: Option<bool>,
+    include_notices: bool,
 }
 
 fn action_name(action: &Action) -> String {
@@ -623,6 +642,7 @@ impl Built {
             attention,
             held_queries: 0,
             restart_blocked: None,
+            include_notices: false,
         }
     }
 
@@ -871,9 +891,9 @@ impl Built {
                         FeatureRequest::Query(Query::Settings(
                             SettingsQuery::GetSettingsSnapshot {},
                         )),
-                    ) => {
-                        QueryReply::Settings(SettingsReply::Settings(Box::new(settings_snapshot())))
-                    }
+                    ) => QueryReply::Settings(SettingsReply::Settings(Box::new(
+                        settings_snapshot(self.include_notices),
+                    ))),
                     (
                         _,
                         FeatureRequest::Query(Query::Settings(
@@ -1067,6 +1087,17 @@ impl Built {
         Ok(())
     }
 
+    /// The Config file tab of a snapshot whose notices say what the include list leaves out.
+    fn open_config_file_tab(&mut self) -> Result<(), String> {
+        self.harness.get_by_label("⚙").click();
+        self.harness.run_steps(2);
+        self.harness.get_by_label_contains("Config file").click();
+        self.harness.run_steps(2);
+        self.settle()?;
+        self.harness.run_steps(4);
+        Ok(())
+    }
+
     /// The Config file tab with a synthetic setting typed in: every colour of the editor, and the
     /// completions that open at `log_`.
     fn open_config_file_completion(&mut self) -> Result<(), String> {
@@ -1168,6 +1199,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     if id == "shell-output" {
         built.show_shell_output();
     }
+    if id == "config-file-include-notice" {
+        built.include_notices = true;
+    }
     if id == "conversation-composing" {
         set_composing_fixture(&mut built.shared.lock().unwrap());
     }
@@ -1177,6 +1211,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     }
     if id == "config-file-completion" {
         built.open_config_file_completion()?;
+    }
+    if id == "config-file-include-notice" {
+        built.open_config_file_tab()?;
     }
     if matches!(id, "core-lifecycle" | "core-lifecycle-blocked") {
         built.open_core_lifecycle(id == "core-lifecycle-blocked")?;

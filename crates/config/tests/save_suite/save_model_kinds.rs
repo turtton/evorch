@@ -24,7 +24,7 @@ fn saving_chains_accepts_model_registrations_in_dropin() {
         let path = temp.path().join("config.toml");
         let prefix = profile.map_or_else(String::new, |name| format!("role_profiles.{name}."));
         let document = format!(
-            "version = 3\n[{prefix}routing.routes]\nart = [{{ profile = 'codex', model = 'studio' }}]\n\
+            "version = 3\ninclude = [\"config.d/*.toml\"]\n[{prefix}routing.routes]\nart = [{{ profile = 'codex', model = 'studio' }}]\n\
              [{prefix}agents.roles.image_generator]\nmodels = [{{ route = 'art' }}]\n"
         );
         std::fs::write(&path, document).unwrap();
@@ -67,7 +67,7 @@ fn saving_chains_accepts_model_registrations_in_dropin() {
 fn saving_chains_rejects_incompatible_dropin_kind_without_writing() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.toml");
-    let document = "version = 3\n[routing.routes]\npool = [{ profile = 'codex', model = 'studio' }]\n\
+    let document = "version = 3\ninclude = [\"config.d/*.toml\"]\n[routing.routes]\npool = [{ profile = 'codex', model = 'studio' }]\n\
                     [agents.worker]\nmodels = [{ route = 'pool' }]\n";
     std::fs::write(&path, document).unwrap();
     std::fs::create_dir(temp.path().join("config.d")).unwrap();

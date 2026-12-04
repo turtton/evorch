@@ -172,7 +172,7 @@ fn dropins_and_environment_normalize_before_merging() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
-        "[agents.roles.oracle]\npreset = 'lower'\n",
+        "include = [\"config.d/*.toml\"]\n[agents.roles.oracle]\npreset = 'lower'\n",
     )
     .unwrap();
     std::fs::create_dir(dir.path().join("config.d")).unwrap();
@@ -282,7 +282,11 @@ fn route_only_layers_never_replace_explicit_advisor_chains() {
                     } else {
                         (&route, &binding)
                     };
-                    std::fs::write(dir.path().join("config.toml"), lower).unwrap();
+                    std::fs::write(
+                        dir.path().join("config.toml"),
+                        format!("include = [\"config.d/*.toml\"]\n{lower}"),
+                    )
+                    .unwrap();
                     let mut opts = LoadOptions {
                         user_config_dir: Some(dir.path().to_path_buf()),
                         read_env: false,

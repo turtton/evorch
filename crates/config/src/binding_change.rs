@@ -177,7 +177,7 @@ fn options(user: &Path) -> LoadOptions {
     }
 }
 
-/// Sections whose saved value a later file in `config.d` still overrides.
+/// Sections whose saved value a later included file still overrides.
 fn overridden(effective: &Config, wanted: &Config, targets: &Targets) -> Vec<String> {
     let section = |config: &Config, profile: &Option<String>, section: &str| {
         let (agents, routing) = match profile {

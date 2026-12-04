@@ -13,9 +13,9 @@ use std::{
     sync::Arc,
 };
 use workbench_protocol::namespaces::settings::{
-    CredentialRef, MAX_DOCUMENT_BYTES, ModelInput, ModelKind, ModelView, OpenaiCompatibleKind,
-    ProviderInput, ProviderKind, ProviderTemplate, ProviderView, SettingsProblem, SettingsRevision,
-    SettingsSnapshot, SubscriptionKind,
+    CredentialRef, MAX_DOCUMENT_BYTES, MAX_INCLUDE_NOTICE_BYTES, MAX_INCLUDE_NOTICES, ModelInput,
+    ModelKind, ModelView, OpenaiCompatibleKind, ProviderInput, ProviderKind, ProviderTemplate,
+    ProviderView, SettingsProblem, SettingsRevision, SettingsSnapshot, SubscriptionKind,
 };
 
 const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
@@ -104,11 +104,6 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
 
 pub(super) const CONFIG_FILE: &str = "config.toml";
 
-/// A directory that never exists. A text composed there is the only layer, so
-/// two such views differ exactly where the files' own text differs, whatever
-/// drop-ins the real directory has.
-const LOCAL_VIEW_DIR: &str = "/nonexistent/evorch-settings-local-view";
-
 /// Why a save did not write.
 #[derive(Debug)]
 pub(super) enum SaveError {
@@ -121,6 +116,8 @@ pub(super) enum SaveError {
     IssueSubmission,
     /// The Discord bindings would change without a verified local human.
     DiscordBinding,
+    /// The include list would change without a verified local human.
+    IncludeList,
     /// The file could not be read or written.
     Io(String),
     /// The file has no such provider.
@@ -141,7 +138,7 @@ fn initial_validation_error(error: ConfigError) -> SaveError {
         ConfigError::InvalidField { .. } | ConfigError::UnsupportedVersion { .. } => error.into(),
         ConfigError::Io(_) => error.into(),
         _ => SaveError::Invalid(
-            "The configuration could not be validated. Check config.toml and config.d locally."
+            "The configuration could not be validated. Check config.toml and the files it includes locally."
                 .into(),
         ),
     }
@@ -171,25 +168,79 @@ pub(super) struct ConfigStore {
     before_replace: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+/// What a person should know about the files the configuration includes: files of an old
+/// `config.d` that nothing names (so they are not read) and included files that are missing.
+/// Names and paths only, bounded in count and length; never a file's content.
+fn notices_for_includes(options: &LoadOptions, document: &str) -> Vec<String> {
+    let Ok(report) = config::inspect_includes(options, Some(document)) else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    if !report.legacy_unlisted.is_empty() {
+        let names: Vec<String> = report
+            .legacy_unlisted
+            .iter()
+            .take(3)
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let more = report.legacy_unlisted.len() - names.len();
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        notices.push(format!(
+            "{} file(s) in config.d are not read ({}{more}). Add include = [\"config.d/*.toml\"] \
+             at the top of config.toml, before any [table], to read them.",
+            report.legacy_unlisted.len(),
+            names.join(", ")
+        ));
+    }
+    for path in &report.missing {
+        notices.push(format!(
+            "Included file not found, so it is skipped: {}",
+            path.display()
+        ));
+    }
+    notices.truncate(MAX_INCLUDE_NOTICES);
+    for notice in &mut notices {
+        let mut end = notice.len().min(MAX_INCLUDE_NOTICE_BYTES);
+        while !notice.is_char_boundary(end) {
+            end -= 1;
+        }
+        notice.truncate(end);
+        *notice = notice.replace(char::is_control, " ");
+    }
+    notices
+}
+
 pub(super) fn revision_of(bytes: &[u8]) -> SettingsRevision {
     SettingsRevision::from_bytes(&Sha256::digest(bytes).into())
 }
 
 impl ConfigStore {
     /// The revision of the configuration whose file holds `main`: the digest of its bytes, and
-    /// with the `config.d` drop-ins that define providers also theirs (names and bytes, in the
-    /// order they are layered). A provider form shows the merge of those layers, so a drop-in
-    /// of providers that is added, changed or removed makes a form opened before it stale.
-    /// Without such a drop-in the revision is the digest of the file alone, so every other
-    /// drop-in (and the environment, which cannot change in a running core) leaves it as it was.
+    /// with the included files that define providers also theirs (paths and bytes, in the
+    /// order they are layered). A provider form shows the merge of those layers, so an included
+    /// file of providers that is added, changed or removed makes a form opened before it stale.
+    /// Without such a file the revision is the digest of the file alone, so every other
+    /// included file (and the environment, which cannot change in a running core) leaves it as
+    /// it was.
     pub(super) fn revision_for(&self, main: &[u8]) -> SettingsRevision {
-        let Ok(entries) = std::fs::read_dir(self.dir.join("config.d")) else {
+        let Ok(text) = std::str::from_utf8(main) else {
             return revision_of(main);
         };
-        let mut layers: Vec<(PathBuf, Vec<u8>)> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "toml") && path.is_file())
+        let Ok(report) = config::inspect_includes(&self.options(), Some(text)) else {
+            return revision_of(main);
+        };
+        let layers: Vec<(PathBuf, Vec<u8>)> = report
+            .files
+            .into_iter()
             .map(|path| {
                 let bytes = std::fs::read(&path).unwrap_or_else(|_| b"\0unreadable".to_vec());
                 (path, bytes)
@@ -199,12 +250,11 @@ impl ConfigStore {
         if layers.is_empty() {
             return revision_of(main);
         }
-        layers.sort();
         let mut digest = Sha256::new();
         digest.update(main);
         for (path, bytes) in layers {
-            digest.update(b"\0config.d\0");
-            digest.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+            digest.update(b"\0include\0");
+            digest.update(path.as_os_str().as_encoded_bytes());
             digest.update(b"\0");
             digest.update(bytes);
         }
@@ -212,8 +262,8 @@ impl ConfigStore {
     }
 }
 
-/// Whether a drop-in defines a provider; one that cannot be read as TOML counts, so that it is
-/// never skipped by mistake.
+/// Whether an included file defines a provider; one that cannot be read as TOML counts, so that
+/// it is never skipped by mistake.
 fn defines_providers(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return true;
@@ -226,20 +276,10 @@ fn defines_providers(bytes: &[u8]) -> bool {
     }
 }
 
-fn local_options() -> LoadOptions {
-    LoadOptions {
-        user_config_dir: Some(PathBuf::from(LOCAL_VIEW_DIR)),
-        read_env: false,
-        ..Default::default()
-    }
-}
-
+/// `text` as the only layer, on top of the built-in one. Two such views differ exactly where the
+/// files' own text differs, whatever the files it includes hold; no file is opened.
 fn local_view(text: &str) -> Result<Config, ConfigError> {
-    Config::load_unresolved_with_file_text(
-        &local_options(),
-        &Path::new(LOCAL_VIEW_DIR).join(CONFIG_FILE),
-        text,
-    )
+    Config::load_standalone_text(text)
 }
 
 impl ConfigStore {
@@ -319,11 +359,13 @@ impl ConfigStore {
         }
         let mut providers = Vec::new();
         let mut routes = crate::setup_diagnostics::UNKNOWN_ROUTES;
+        let mut include_notices = Vec::new();
         if problem.is_none() {
             match Config::load_unresolved_with_file_text(&self.options(), &self.path(), &document) {
                 Ok(config) => {
                     routes = super::initial_routing::diagnostic_routes(&config);
                     providers = config.providers.iter().map(provider_view).collect();
+                    include_notices = notices_for_includes(&self.options(), &document);
                 }
                 Err(_) => problem = Some(SettingsProblem::InvalidConfig),
             }
@@ -338,6 +380,7 @@ impl ConfigStore {
                 providers,
                 provider_templates: provider_templates(),
                 problem,
+                include_notices,
             },
             routes,
         )
@@ -359,6 +402,7 @@ impl ConfigStore {
         }
         let current_text = String::from_utf8(current)
             .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
+        self.guard_include_list(&current_text, text, verified)?;
         let effective = self.compose(text)?;
         let restart = self.guard_restart_targets(&current_text, text, &effective, verified)?;
         // The core starts with the strict load, which refuses what `compose`
@@ -430,7 +474,7 @@ impl ConfigStore {
                     self.strict_check_with(change.text(), initial_validation_error)?;
                     if !has_initial_additions(change.config(), &additions) {
                         return Err(SaveError::Invalid(
-                            "config.d overrides the suggested routes.".into(),
+                            "An included file overrides the suggested routes.".into(),
                         ));
                     }
                     Ok(change)
@@ -565,6 +609,7 @@ impl ConfigStore {
             .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
         let baseline = Config::load_unresolved(&self.options())?;
         let text = edit(&current_text, &baseline)?;
+        self.guard_include_list(&current_text, &text, verified)?;
         let effective = self.compose(&text)?;
         verify(&effective)?;
         let restart = self.guard_restart_targets(&current_text, &text, &effective, verified)?;
@@ -778,7 +823,7 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// The models the file itself (not its drop-ins) lists for provider `name`, read as TOML
+    /// The models the file itself (not its included files) lists for provider `name`, read as TOML
     /// without validating any other setting. A file whose models cannot be read is not saved
     /// over: that would replace entries whose detail this save cannot see.
     fn existing_models(&self, name: &str) -> Result<Vec<ModelEntryConfig>, SaveError> {
@@ -828,8 +873,11 @@ impl ConfigStore {
         self.strict_check(&original_text)?;
         let scratch = Scratch::new()?;
         self.mirror(&scratch, &original_text)?;
+        // The copy is only the file the typed save edits. What its include list names is read
+        // where it really is, relative to the real directory.
         let options = LoadOptions {
             user_config_dir: Some(scratch.path().to_path_buf()),
+            include_base_dir: Some(self.dir.clone()),
             ..self.options()
         };
         let target = scratch.path().join(CONFIG_FILE);
@@ -843,9 +891,9 @@ impl ConfigStore {
         Ok(self.revision_for(text.as_bytes()))
     }
 
-    /// `text` as the file, loaded the way the core loads its configuration:
-    /// strictly, with the drop-ins and the project layer the real directory
-    /// has. Composed in a scratch directory so the file itself is not touched.
+    /// `text` as the file, loaded the way the core loads its configuration: strictly, with
+    /// the files its include list names and the project layer the real directory has. The text
+    /// takes the place of the file in memory, so nothing is copied or touched.
     fn strict_check(&self, text: &str) -> Result<(), SaveError> {
         self.strict_check_with(text, SaveError::from)
     }
@@ -855,40 +903,14 @@ impl ConfigStore {
         text: &str,
         invalid: impl FnOnce(ConfigError) -> SaveError,
     ) -> Result<(), SaveError> {
-        let scratch = Scratch::new()?;
-        self.mirror(&scratch, text)?;
-        let options = LoadOptions {
-            user_config_dir: Some(scratch.path().to_path_buf()),
-            ..self.options()
-        };
-        Config::load_strict(&options).map_err(invalid)?;
+        Config::load_strict_with_file_text(&self.options(), &self.path(), text).map_err(invalid)?;
         Ok(())
     }
 
-    /// Fills `scratch` with `text` as the file and the drop-ins of the real directory.
+    /// Fills `scratch` with `text` as the file.
     fn mirror(&self, scratch: &Scratch, text: &str) -> Result<(), SaveError> {
         let io = |_| SaveError::Io("the configuration could not be checked".into());
-        write_private(&scratch.path().join(CONFIG_FILE), text.as_bytes()).map_err(io)?;
-        let drop_ins = self.dir.join("config.d");
-        match std::fs::read_dir(&drop_ins) {
-            Ok(entries) => {
-                let target = scratch.path().join("config.d");
-                create_private_dir(&target).map_err(io)?;
-                for entry in entries {
-                    let path = entry.map_err(io)?.path();
-                    if path.extension().is_some_and(|ext| ext == "toml") && path.is_file() {
-                        let bytes = std::fs::read(&path).map_err(io)?;
-                        let name = path.file_name().unwrap_or_default();
-                        write_private(&target.join(name), &bytes).map_err(io)?;
-                    }
-                }
-            }
-            // Only a missing directory means no drop-ins: one that cannot be read would leave
-            // the check without layers the core loads.
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(io(error)),
-        }
-        Ok(())
+        write_private(&scratch.path().join(CONFIG_FILE), text.as_bytes()).map_err(io)
     }
 
     pub(super) fn check_revision(&self, expected: &SettingsRevision) -> Result<(), SaveError> {
@@ -938,6 +960,56 @@ impl ConfigStore {
             return Err(SaveError::IssueSubmission);
         }
         Ok(())
+    }
+
+    /// A named role profile that an included file defines (even in part) is that file's: the
+    /// screens do not create, change or delete it in the main file, whose copy the included
+    /// file would override or extend. `default` is the file's own top level and never named
+    /// by an include.
+    pub(super) fn refuse_included_profiles(
+        &self,
+        text: &str,
+        profiles: &[String],
+    ) -> Result<(), SaveError> {
+        for name in profiles
+            .iter()
+            .filter(|name| name.as_str() != config::DEFAULT_ROLE_PROFILE)
+        {
+            let defining = config::role_profile_defining_files(&self.options(), text, name)?;
+            if let Some(file) = defining.first() {
+                return Err(SaveError::Invalid(format!(
+                    "Role profile '{name}' is defined in {}; edit that file instead.",
+                    file.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only a verified local human may change the include list: it names files of this
+    /// machine that the core then reads with the authority of the user file. Judged on the
+    /// file's own text and before any path the candidate names is opened.
+    fn guard_include_list(
+        &self,
+        current_text: &str,
+        candidate_text: &str,
+        verified: Option<&crate::issue_submission::VerifiedLocal>,
+    ) -> Result<(), SaveError> {
+        if verified.is_some_and(crate::issue_submission::VerifiedLocal::is_live)
+            || current_text == candidate_text
+        {
+            return Ok(());
+        }
+        let list = |text: &str| {
+            toml::from_str::<toml::Table>(text).map(|mut table| table.remove("include"))
+        };
+        // A candidate that is not TOML never reaches the include list; the save fails on it.
+        match (list(current_text), list(candidate_text)) {
+            (_, Err(_)) => Ok(()),
+            (Ok(current), Ok(candidate)) if current == candidate => Ok(()),
+            (Err(_), Ok(None)) => Ok(()),
+            _ => Err(SaveError::IncludeList),
+        }
     }
 
     /// Only a verified local human may edit the Discord bindings: they name where
@@ -1191,8 +1263,8 @@ impl Drop for Scratch {
 /// says about that id (preset, prices, effort levels, edit tool) is kept.
 ///
 /// What the client left as the effective configuration (`effective`: the file with its
-/// drop-ins and the provider's defaults) already has it is not written over what the file
-/// says: a context window that a drop-in overrides stays as the file has it, and a model that
+/// included files and the provider's defaults) already has it is not written over what the file
+/// says: a context window that an included file overrides stays as the file has it, and a model that
 /// only the defaults list is not given an explicit kind, so a save that edits nothing of the
 /// models writes the same models back.
 fn model_entries(
@@ -1465,9 +1537,11 @@ mod tests {
             ids::{ClientId, RunId},
         };
 
-        const BEFORE: &str = "version = 3\n[issue_submission]\nmode = 'confirm'\n";
-        const AFTER: &str = "version = 3\n[issue_submission]\nmode = 'auto'\n";
-        const REMOVED: &str = "version = 3\n";
+        const BEFORE: &str =
+            "include = ['config.d/*.toml']\nversion = 3\n[issue_submission]\nmode = 'confirm'\n";
+        const AFTER: &str =
+            "include = ['config.d/*.toml']\nversion = 3\n[issue_submission]\nmode = 'auto'\n";
+        const REMOVED: &str = "include = ['config.d/*.toml']\nversion = 3\n";
         for typed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = store(dir.path());
@@ -1476,7 +1550,11 @@ mod tests {
             std::fs::create_dir(&dropins).unwrap();
             // The raw section may not be changed or deleted even when a
             // later user layer hides the change in the effective settings.
-            std::fs::write(dropins.join("after.toml"), BEFORE).unwrap();
+            std::fs::write(
+                dropins.join("after.toml"),
+                BEFORE.replacen("include = ['config.d/*.toml']\n", "", 1),
+            )
+            .unwrap();
 
             let person = || Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap());
             let (authority, lease) = test_support::local();
@@ -1532,21 +1610,29 @@ mod tests {
 
         let binding = |auto_reply: bool| {
             format!(
-                "version = 3\n[discord.bindings.main]\nenabled = true\nproject_root = \"/work/project\"\n\
+                "include = ['config.d/*.toml']\nversion = 3\n[discord.bindings.main]\nenabled = true\nproject_root = \"/work/project\"\n\
                  guild_id = \"100\"\nchannel_id = \"200\"\nbot_user_id = \"300\"\n\
                  intake_thread = \"thread-intake\"\ncontent_disclosure_confirmed = true\n\
                  auto_reply = {auto_reply}\n\
                  credential = {{ type = \"keyring\", service = \"evorch\", account = \"discord\" }}\n"
             )
         };
-        let (before, after, removed) = (binding(false), binding(true), "version = 3\n");
+        let (before, after, removed) = (
+            binding(false),
+            binding(true),
+            "include = ['config.d/*.toml']\nversion = 3\n",
+        );
         for typed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = store(dir.path());
             std::fs::write(store.path(), &before).unwrap();
             let dropins = dir.path().join("config.d");
             std::fs::create_dir(&dropins).unwrap();
-            std::fs::write(dropins.join("after.toml"), &before).unwrap();
+            std::fs::write(
+                dropins.join("after.toml"),
+                before.replacen("include = ['config.d/*.toml']\n", "", 1),
+            )
+            .unwrap();
 
             let person = || Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap());
             let (authority, lease) = test_support::local();
@@ -1770,21 +1856,29 @@ mod tests {
 
     #[test]
     fn a_dropin_cannot_hide_a_restart_target_change_and_a_proof_does_not_excuse_the_rest() {
+        const INCLUDE: &str = "include = ['config.d/*.toml']\n";
+        let changed = format!("{INCLUDE}{CHANGED_TARGET}");
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(CONFIG_FILE), "version = 2\n").unwrap();
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            format!("{INCLUDE}version = 2\n"),
+        )
+        .unwrap();
         let dropins = dir.path().join("config.d");
         std::fs::create_dir(&dropins).unwrap();
         std::fs::write(dropins.join("web.toml"), WITH_TARGET).unwrap();
         let store = store(dir.path());
-        // The drop-in wins, so the effective targets do not change: the file's own do.
+        // The included file wins, so the effective targets do not change: the file's own do.
         assert!(matches!(
-            save_as(&store, false, CHANGED_TARGET, None),
+            save_as(&store, false, &changed, None),
             Err(SaveError::RestartTargets)
         ));
         let (proof, _lease) = local_proof();
         for invalid in [
-            "version = 2\n[core.restart.targets.web]\npath = \"relative\"\n",
-            "version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\nunknown = 1\n",
+            &format!("{INCLUDE}version = 2\n[core.restart.targets.web]\npath = \"relative\"\n"),
+            &format!(
+                "{INCLUDE}version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\nunknown = 1\n"
+            ),
         ] {
             assert!(
                 save_as(&store, false, invalid, Some(&proof)).is_err(),
@@ -1793,11 +1887,14 @@ mod tests {
         }
         let stale = SettingsRevision::from_bytes(&[7; 32]);
         assert!(matches!(
-            store.save_document(&stale, CHANGED_TARGET, Some(&proof)),
+            store.save_document(&stale, &changed, Some(&proof)),
             Err(SaveError::Stale)
         ));
-        assert_eq!(store.read().unwrap(), b"version = 2\n");
-        assert!(save_as(&store, false, CHANGED_TARGET, Some(&proof)).is_ok());
+        assert_eq!(
+            store.read().unwrap(),
+            format!("{INCLUDE}version = 2\n").as_bytes()
+        );
+        assert!(save_as(&store, false, &changed, Some(&proof)).is_ok());
     }
 
     #[test]
@@ -2021,13 +2118,14 @@ mod tests {
         assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
     }
 
-    // Given: provider `local` whose idle-compaction override lives in a drop-in
+    // Given: provider `local` whose idle-compaction override lives in an included file
     // When: it is renamed or deleted through the typed saves
     // Then: both are refused naming the key, and the file is not changed by a byte
     #[test]
     fn a_provider_removal_that_strands_a_dropin_idle_override_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
+        std::fs::write(store.path(), "include = ['config.d/*.toml']\nversion = 3\n").unwrap();
         let saved = store
             .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
             .unwrap();
@@ -2130,31 +2228,145 @@ mod tests {
         }
     }
 
-    // Given: a drop-in directory that cannot be listed (it is not a directory)
+    // Given: an included path that is not a regular file (it is a directory)
     // When: typed saves are made
-    // Then: they stop with an I/O error before writing, as the configuration crate's own
+    // Then: they stop with a refusal before writing, as the configuration crate's own
     //       load does, instead of checking the file without the layers the core loads
     #[test]
-    fn typed_saves_stop_when_the_drop_in_directory_cannot_be_read() {
+    fn typed_saves_stop_when_an_included_file_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
+        std::fs::write(store.path(), "include = ['extra.toml']\nversion = 3\n").unwrap();
         let saved = store
             .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
             .unwrap();
         let before = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
-        std::fs::write(dir.path().join("config.d"), "not a directory").unwrap();
+        std::fs::create_dir(dir.path().join("extra.toml")).unwrap();
         assert!(matches!(
             store.save_provider(&saved.revision, None, &provider_input("other")),
-            Err(SaveError::Io(_))
+            Err(SaveError::Invalid(_))
         ));
         assert!(matches!(
             store.delete_provider(&saved.revision, "local"),
-            Err(SaveError::Io(_))
+            Err(SaveError::Invalid(_))
         ));
         assert_eq!(
             std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
             before
         );
-        assert_eq!(files_of(dir.path()), ["config.d", CONFIG_FILE]);
+        assert_eq!(files_of(dir.path()), [CONFIG_FILE, "extra.toml"]);
+    }
+
+    // Given: a main file without an include list
+    // When: a save adds, changes or removes the list without a verified local human, and with one
+    // Then: the first three are refused and leave the file as it was; the verified save is written
+    #[test]
+    fn the_include_list_changes_only_through_a_verified_local_human() {
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let plain = "version = 3\n";
+            let listed = "include = ['/does/not/exist.toml']\nversion = 3\n";
+            let other = "include = ['/does/not/exist-either.toml']\nversion = 3\n";
+            std::fs::write(store.path(), plain).unwrap();
+            assert!(matches!(
+                save_as(&store, typed, listed, None),
+                Err(SaveError::IncludeList)
+            ));
+            assert_eq!(store.read().unwrap(), plain.as_bytes());
+            let (proof, _lease) = local_proof();
+            save_as(&store, typed, listed, Some(&proof)).unwrap();
+            assert!(matches!(
+                save_as(&store, typed, other, None),
+                Err(SaveError::IncludeList)
+            ));
+            assert!(matches!(
+                save_as(&store, typed, plain, None),
+                Err(SaveError::IncludeList)
+            ));
+            assert_eq!(store.read().unwrap(), listed.as_bytes());
+            // The same list is not a change.
+            let same = format!("{listed}[core]\nidle_grace_secs = 9\n");
+            save_as(&store, typed, &same, None).unwrap();
+        }
+    }
+
+    // Given: an old config.d that nothing names, then one that is named, and a missing include
+    // Then: the notices say so (names only, bounded), and vanish when nothing is left to say
+    #[test]
+    fn include_notices_appear_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = LoadOptions {
+            user_config_dir: Some(dir.path().to_path_buf()),
+            read_env: false,
+            ..LoadOptions::default()
+        };
+        std::fs::create_dir(dir.path().join("config.d")).unwrap();
+        std::fs::write(dir.path().join("config.d/a.toml"), "SECRET = [\n").unwrap();
+        let plain = "version = 3\n";
+        let notices = notices_for_includes(&options, plain);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("config.d") && notices[0].contains("a.toml"));
+        assert!(!notices[0].contains("SECRET"));
+        assert!(
+            notices_for_includes(&options, "include = ['config.d/*.toml']\nversion = 3\n")
+                .is_empty()
+        );
+        let missing = notices_for_includes(
+            &options,
+            "include = ['gone.toml', 'config.d/*.toml']\nversion = 3\n",
+        );
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("gone.toml"));
+    }
+
+    // Given: a role profile that an included file defines
+    // Then: the screens' edits of that name are refused, other names and `default` pass
+    #[test]
+    fn a_role_profile_an_included_file_defines_is_not_edited_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let main = "include = ['work.toml']\nversion = 3\n";
+        std::fs::write(store.path(), main).unwrap();
+        std::fs::write(
+            dir.path().join("work.toml"),
+            "[role_profiles.work.routing.routes]\nworker = [{ profile = 'local' }]\n",
+        )
+        .unwrap();
+        let refused = store.refuse_included_profiles(main, &["work".into()]);
+        assert!(
+            matches!(refused, Err(SaveError::Invalid(ref m)) if m.contains("work.toml")),
+            "{refused:?}"
+        );
+        store
+            .refuse_included_profiles(main, &["mine".into(), config::DEFAULT_ROLE_PROFILE.into()])
+            .unwrap();
+    }
+
+    // Given: an included file outside the directory, valid only together with the main file
+    // When: a typed save is made
+    // Then: it is written to the main file only, and the included file is not touched
+    #[test]
+    fn a_typed_save_reads_an_external_included_file_and_never_writes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let file = external.path().join("work.toml");
+        let text = "[pull_requests]\nstable_poll_seconds = 900\n";
+        std::fs::write(&file, text).unwrap();
+        let store = store(dir.path());
+        std::fs::write(
+            store.path(),
+            format!(
+                "include = ['{}']\nversion = 3\n[pull_requests]\npending_poll_seconds = 600\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        let saved = store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        assert!(store.read().unwrap().windows(5).any(|w| w == b"local"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        let _ = saved;
     }
 }

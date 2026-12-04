@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # モデル別の user-config overlay を作る（Worker のモデルと provider だけが違う設定）。
-#   <outdir>/config.toml                 利用者の config.toml のコピー（秘密値は入っていない。資格情報は keyring）
+#   <outdir>/config.toml                 利用者の config.toml のコピーに、先頭へ include = ["config.d/zz-worker.toml"] を足したもの（秘密値は入っていない。資格情報は keyring）
 #   <outdir>/config.d/zz-worker.toml     評価専用 route `eval-pinned` と [agents.worker] の割り当て、[tools.run_js] scopes = ["worker"]
 #                                        （既定の scopes は worker:wide / worker:focused だけで、カテゴリ無しの `evorch run --role worker` には run_js が出ない。
 #                                          評価の条件を変えないよう Worker の全カテゴリとカテゴリ無しに出す）
@@ -44,7 +44,12 @@ if [ -n "$repo" ]; then
 fi
 
 mkdir -p "$outdir/config.d"
-cp "$src_dir/config.toml" "$outdir/config.toml"
+# config.d は自動では読まれない: コピーの先頭に include を足して zz-worker.toml を明示する。
+if grep -q '^include[[:space:]]*=' "$src_dir/config.toml"; then
+  echo "$src_dir/config.toml に include があるため、overlay の include と衝突する（include を外すか、overlay を手で作る）" >&2
+  exit 2
+fi
+{ printf 'include = ["config.d/zz-worker.toml"]\n'; cat "$src_dir/config.toml"; } > "$outdir/config.toml"
 chmod 600 "$outdir/config.toml"
 printf '[[routing.routes.eval-pinned]]\nprofile = "%s"\nmodel = "%s"\n\n[agents.worker]\nmodels = [{ route = "eval-pinned", reasoning_effort = "%s" }]\n\n[tools.run_js]\nscopes = ["worker"]\n' \
   "$profile" "$model" "$effort" > "$outdir/config.d/zz-worker.toml"

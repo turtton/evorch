@@ -706,6 +706,7 @@ fn the_settings_menu_opens_model_settings_without_a_config_file_tab() {
     );
     let revision = SettingsRevision::new("a".repeat(64)).unwrap();
     let snapshot = SettingsSnapshot {
+        include_notices: Vec::new(),
         revision: revision.clone(),
         applied_revision: Some(revision),
         apply_failure: None,

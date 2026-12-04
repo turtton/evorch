@@ -50,7 +50,7 @@ impl<'a> LayeredSaveContext<'a> {
 }
 
 /// Contract: this file is the only user layer, plus built-in defaults.
-/// No home directory, adjacent drop-ins, environment or CLI values are read.
+/// No home directory, adjacent included files, environment or CLI values are read.
 #[derive(Clone, Copy, Default)]
 pub struct StandaloneSaveContext;
 

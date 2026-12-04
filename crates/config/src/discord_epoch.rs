@@ -91,7 +91,7 @@ pub struct DiscordEpochLedger {
 }
 
 impl DiscordEpochLedger {
-    /// Record the whole effective configuration (user main file and drop-ins, merged and
+    /// Record the whole effective configuration (user main file and included files, merged and
     /// validated). Returns whether anything must be saved.
     ///
     /// The ledger then holds exactly the channels `config` holds: a binding that is gone

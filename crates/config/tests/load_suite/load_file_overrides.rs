@@ -68,7 +68,10 @@ fn non_overridden_files_still_load_and_dropins_can_be_overridden() {
     options.file_overrides = BTreeMap::from([
         (
             user.join("config.toml"),
-            toml::from_str("[agents.worker]\nmodels = [{ route = 'main' }]\n").expect("main"),
+            toml::from_str(
+                "include = [\"config.d/*.toml\"]\n[agents.worker]\nmodels = [{ route = 'main' }]\n",
+            )
+            .expect("main"),
         ),
         (
             user.join("config.d/00-replaced.toml"),
@@ -92,7 +95,7 @@ fn main_old_route_survives_but_does_not_shadow_dropin_renamed_binding() {
     std::fs::create_dir_all(&user).expect("user directory");
     std::fs::write(
         user.join("config.toml"),
-        "[routing.routes]\nold = [{profile = 'local'}]\n\
+        "include = [\"config.d/*.toml\"]\n[routing.routes]\nold = [{profile = 'local'}]\n\
          [agents.worker]\nmodels = [{ route = 'old' }]\n\
          [agents.reviewer]\nmodels = [{ route = 'review' }]\n",
     )

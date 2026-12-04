@@ -111,6 +111,7 @@ pub(super) fn snapshot(saved: char, applied: char) -> FeatureReply {
 fn snapshot_of(saved: char, applied: Option<char>, failure: Option<&str>) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
+            include_notices: Vec::new(),
             revision: revision(saved),
             applied_revision: applied.map(revision),
             apply_failure: failure.map(str::to_owned),
@@ -799,6 +800,7 @@ fn answer_provider_read(
         read.tag,
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
+                include_notices: Vec::new(),
                 revision: revision(saved),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,
@@ -1202,6 +1204,16 @@ fn read_snapshot(
     providers: Vec<ProviderView>,
     problem: Option<SettingsProblem>,
 ) {
+    read_snapshot_noticing(screen, revision_char, providers, problem, Vec::new());
+}
+
+fn read_snapshot_noticing(
+    screen: &mut Harness<'static, Screen>,
+    revision_char: char,
+    providers: Vec<ProviderView>,
+    problem: Option<SettingsProblem>,
+    include_notices: Vec<String>,
+) {
     screen
         .state_mut()
         .feature
@@ -1217,6 +1229,7 @@ fn read_snapshot(
         read[0].tag,
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
+                include_notices,
                 revision: revision(revision_char),
                 applied_revision: Some(revision(revision_char)),
                 apply_failure: None,
@@ -1725,6 +1738,29 @@ fn features_loaded() -> Harness<'static, Screen> {
     answer(&mut screen, query.tag, feature_view('a', true));
     screen.run_steps(8);
     screen
+}
+
+// Given: a snapshot that carries notices about the included files
+// When: the Config file tab is drawn, and again after a snapshot without them
+// Then: the notices are shown apart from any problem, and are gone with the next snapshot
+#[test]
+fn include_notices_are_shown_and_cleared() {
+    let mut screen = loaded('a');
+    let notice = "2 file(s) in config.d are not read (a.toml, b.toml).";
+    read_snapshot_noticing(&mut screen, 'b', vec![], None, vec![notice.into()]);
+    assert!(
+        screen
+            .query_all_by_label_contains("config.d are not read")
+            .next()
+            .is_some()
+    );
+    read_snapshot(&mut screen, 'c', vec![], None);
+    assert!(
+        screen
+            .query_all_by_label_contains("config.d are not read")
+            .next()
+            .is_none()
+    );
 }
 
 // Given: the Config file tab / When: it is drawn
@@ -2279,6 +2315,7 @@ mod account {
     fn snapshot_reply(providers: Vec<ProviderView>) -> FeatureReply {
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
+                include_notices: Vec::new(),
                 revision: revision('a'),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,
@@ -3438,6 +3475,7 @@ mod account {
             read[0].tag,
             FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
                 SettingsSnapshot {
+                    include_notices: Vec::new(),
                     revision: revision(saved),
                     applied_revision: Some(revision(applied)),
                     apply_failure: None,

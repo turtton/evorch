@@ -468,7 +468,7 @@ impl Inner {
                 verify,
             )?;
             let effective = store.effective_strict().and_then(|config| {
-                // A hand edit or a drop-in can race the write, outside the core's writer lock.
+                // A hand edit or an included file can race the write, outside the core's writer lock.
                 if check_escalation {
                     if store.revision()? != revision {
                         return Err(SaveError::Stale);

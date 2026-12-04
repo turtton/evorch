@@ -63,6 +63,7 @@ fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>)
     api.kind = ProviderKind::Openai;
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
+            include_notices: Vec::new(),
             revision: revision(saved),
             applied_revision: Some(revision(saved)),
             apply_failure: None,
@@ -1171,6 +1172,7 @@ fn renaming_an_existing_subscription_keeps_its_keychain_account() {
         first[0].tag,
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
+                include_notices: Vec::new(),
                 revision: revision('a'),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,
@@ -1989,7 +1991,7 @@ fn delete_prompt_in(screen: &mut Harness<'static, Screen>, key: &str) -> String 
 //        reaches, and that nothing uses there
 // When: the deletion of each is asked for
 // Then: the confirmation says what the file shown here holds and that the core's refusal depends
-//       on the effective settings (drop-ins included), never that it will or will not refuse
+//       on the effective settings (included files counted), never that it will or will not refuse
 #[test]
 fn the_delete_confirmation_does_not_claim_more_than_the_settings_file_shows() {
     let mut screen = loaded_with(DOCUMENT, None);
@@ -2002,20 +2004,20 @@ fn the_delete_confirmation_does_not_claim_more_than_the_settings_file_shows() {
     for (route, said) in [
         (
             "fast",
-            "Delete route fast? In the settings file, Explorer name it explicitly: if the effective settings (config.d included) still do, the core refuses to delete it (unknown route).",
+            "Delete route fast? In the settings file, Explorer name it explicitly: if the effective settings (included files counted) still do, the core refuses to delete it (unknown route).",
         ),
         (
             "planner",
-            "Delete route planner? In the settings file no role names it explicitly, but Planner reach it by their own name and will have no route. Other settings files (config.d) are not checked here",
+            "Delete route planner? In the settings file no role names it explicitly, but Planner reach it by their own name and will have no route. Included settings files are not checked here",
         ),
         (
             "slow",
-            "Delete route slow? In the settings file nothing uses it. Other settings files (config.d) are not checked here",
+            "Delete route slow? In the settings file nothing uses it. Included settings files are not checked here",
         ),
     ] {
         let prompt = delete_prompt_in(&mut screen, route);
         assert!(prompt.starts_with(said), "{prompt}");
-        assert!(prompt.contains("config.d"), "{prompt}");
+        assert!(prompt.to_lowercase().contains("included"), "{prompt}");
         assert!(!prompt.contains("Nothing uses it"), "{prompt}");
         open_route(&mut screen, route);
         click(&mut screen, &format!("Delete route {route}"));

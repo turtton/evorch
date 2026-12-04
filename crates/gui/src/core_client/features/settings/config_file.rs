@@ -66,6 +66,12 @@ impl SettingsFeature {
         if let Some(problem) = snapshot.problem {
             ui.colored_label(ui.visuals().warn_fg_color, problem_label(problem));
         }
+        for notice in &snapshot.include_notices {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(icons::INFO).color(palette().WARNING_FG));
+                ui.colored_label(palette().WARNING_FG, notice);
+            });
+        }
         let busy = self.running();
         if applied_state(ui, &snapshot, busy) {
             self.reload_models(ctx);

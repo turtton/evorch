@@ -84,6 +84,7 @@ fn keyring(account: &str) -> CredentialRef {
 fn snapshot() -> SettingsSnapshot {
     let revision = SettingsRevision::new("a".repeat(64)).unwrap();
     SettingsSnapshot {
+        include_notices: Vec::new(),
         revision: revision.clone(),
         applied_revision: Some(revision),
         apply_failure: None,

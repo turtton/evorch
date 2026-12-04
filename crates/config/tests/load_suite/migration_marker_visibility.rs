@@ -48,10 +48,10 @@ fn assert_no_markers(text: &str) {
 }
 
 fn assert_project_route_warning(route: &str, effort: &str) {
-    for file in ["config.toml", "config.d/10-route.toml"] {
+    {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("project");
-        let path = project.join(".agents/evorch").join(file);
+        let path = project.join(".agents/evorch/config.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -223,7 +223,7 @@ fn user_marker_names_warn_or_fail_without_replacing_explicit_chains() {
                             String::new()
                         };
                         let source = format!(
-                            "{scope_field}[{scope}routing.routes]\ncustom = [{{ profile = 'p'{route_field} }}]\n\
+                            "include = [\"config.d/*.toml\"]\n{scope_field}[{scope}routing.routes]\ncustom = [{{ profile = 'p'{route_field} }}]\n\
                              [{scope}agents.roles.{role}]\nmodels = [{{ route = 'custom', reasoning_effort = 'low'{model_field} }}]\n"
                         );
                         // An upper Advisor route must not turn a user model into a generated one.

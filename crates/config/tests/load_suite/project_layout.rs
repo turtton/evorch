@@ -51,7 +51,7 @@ fn project_main_path_uses_new_layout_without_creating_it() {
 }
 
 #[test]
-fn new_main_and_dropins_load_in_lexicographic_order() {
+fn a_project_config_d_is_never_read() {
     let temp = tempfile::tempdir().expect("temp");
     let options = options(temp.path());
     let dir = temp.path().join("project/.agents/evorch");
@@ -69,7 +69,7 @@ fn new_main_and_dropins_load_in_lexicographic_order() {
     std::fs::create_dir_all(dir.join("config.d/99-directory.toml")).expect("directory");
 
     for loaded in load_both(&options) {
-        assert_eq!(loaded.role_profile.as_deref(), Some("last"));
+        assert_eq!(loaded.role_profile.as_deref(), Some("main"));
     }
 }
 
@@ -83,7 +83,7 @@ fn legacy_files_are_ignored_without_new_main() {
         if user_layer {
             write_file(
                 &temp.path().join("user/config.toml"),
-                "[metrics]\nretention_days = 7\n",
+                "include = [\"config.d/*.toml\"]\n[metrics]\nretention_days = 7\n",
             );
             write_file(
                 &temp.path().join("user/config.d/10-user.toml"),
@@ -134,7 +134,7 @@ fn previous_dot_evorch_directory_is_not_read() {
 }
 
 #[test]
-fn new_dropins_load_even_without_main() {
+fn project_dropins_are_not_read_even_without_main() {
     let temp = tempfile::tempdir().expect("temp");
     let options = options(temp.path());
     let project = temp.path().join("project");
@@ -146,7 +146,7 @@ fn new_dropins_load_even_without_main() {
     );
 
     for loaded in load_both(&options) {
-        assert_eq!(loaded.role_profile.as_deref(), Some("dropin"));
+        assert_eq!(loaded.role_profile, None);
     }
     assert!(!project_main_config_path(&project).exists());
 }
@@ -171,7 +171,7 @@ fn new_layout_does_not_merge_any_legacy_files() {
     );
 
     for loaded in load_both(&options) {
-        assert_eq!(loaded.role_profile.as_deref(), Some("new"));
+        assert_eq!(loaded.role_profile.as_deref(), Some("main"));
     }
 }
 
