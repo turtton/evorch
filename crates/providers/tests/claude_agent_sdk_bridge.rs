@@ -1004,9 +1004,9 @@ mod continuation {
     use providers::{ContentBlock, Message, Role, ToolResultContent, ToolSpec};
     use std::fs;
 
-    // Different images make a user/tool provenance swap observable, even if both blocks survive.
-    const USER_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=";
-    const TOOL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+Avm/qwAAAABJRU5ErkJggg==";
+    // A red and a blue 1×1 RGB PNG make a user/tool provenance swap observable.
+    const USER_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AP8AAAMBAQCNHeWCAAAAAElFTkSuQmCC";
+    const TOOL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AAAA/wEDAQB8wnTbAAAAAElFTkSuQmCC";
     const FIRST: &str = "toolu_g0_first";
     const SECOND: &str = "toolu_g0_second";
     const ARTIFACT: &str = "artifact://g0/unique-image";
@@ -1887,6 +1887,56 @@ mod continuation {
 
     const RESULT_STEP: &str = "g0-resume-results-without-user-input";
 
+    // A literal oracle for the fixed G0-B specimen. Do not derive it using the
+    // host-to-seed projection: that would hide an omission in the projection.
+    fn expected_b_history(tool_result_end: bool) -> Vec<Value> {
+        let call = |id| {
+            json!({
+                "type":"tool_use","id":id,"name":"mcp__evorch__read_file","input":{"path":"g0.txt"}
+            })
+        };
+        let mut messages = vec![
+            message(
+                "user",
+                &[
+                    text(format!("G0 host: G0-B {}", "G0-B ".repeat(330))),
+                    img("image/png", USER_PNG),
+                    text(AFTER_IMAGE),
+                ],
+            ),
+            message(
+                "assistant",
+                &[text("G0 mock: finished answer before the tool batch")],
+            ),
+            message("user", &[text("G0 host: use both tools")]),
+            message(
+                "assistant",
+                &[
+                    text("G0 mock: calling the same tool twice"),
+                    call(FIRST),
+                    call(SECOND),
+                ],
+            ),
+            message(
+                "user",
+                &[
+                    json!({"type":"tool_result","tool_use_id":FIRST,"is_error":true,
+                    "content":[text("G0 host: error on first call")]}),
+                    json!({"type":"tool_result","tool_use_id":SECOND,
+                    "content":[img("image/png", TOOL_PNG),text(ARTIFACT)]}),
+                ],
+            ),
+        ];
+        if !tool_result_end {
+            messages.push(message(
+                "assistant",
+                &[text("G0 mock: tool turn completed")],
+            ));
+            messages.push(message("user", &[text(BOUNDARY)]));
+        }
+        messages
+    }
+
     #[ignore = "Offline G0 experiment: bwrap and pinned EVORCH_CLAUDE_AGENT_SDK_BUNDLE required"]
     #[tokio::test(flavor = "multi_thread")]
     async fn g0_synthetic_restarts() {
@@ -1896,17 +1946,28 @@ mod continuation {
         let fixture = Specimen::new("G0-B");
         generate(&lab, &fixture, &origin, &old_id, false).await;
         let saved = snapshot(&origin);
-        for (label, tool_result_end) in [("past-thinking", false), ("result-end", true)] {
+        for (label, tool_result_end, omit_after_image) in [
+            ("past-thinking", false, false),
+            ("result-end", true, false),
+            ("missing-after-image", false, true),
+        ] {
             let path = lab._dir.path().join(label);
             let id = uuid::Uuid::new_v4().to_string();
-            let mut expected = fixture.history(tool_result_end, false);
+            let expected = expected_b_history(tool_result_end);
+            let mut seed = fixture.history(tool_result_end, false);
+            if omit_after_image {
+                let blocks = seed[0]["content"].as_array_mut().unwrap();
+                let before = blocks.len();
+                blocks.retain(|block| block["text"] != AFTER_IMAGE);
+                assert_eq!(blocks.len() + 1, before);
+            }
             let tools = tool_specs(true);
             let mut replies = vec![vec![text(ANSWER)]];
-            if !tool_result_end {
+            if !tool_result_end && !omit_after_image {
                 replies.push(vec![text(NEXT_ANSWER)]);
             }
             let mock = Mock::scripted(replies).await;
-            stage_b(&lab, &path, &id, &expected);
+            stage_b(&lab, &path, &id, &seed);
             assert_eq!(mock.requests().len(), 0);
             let (mut s, ledger) = lab
                 .launch(
@@ -1955,31 +2016,38 @@ mod continuation {
                 audit(&path, "sdk_input"),
                 [json!({"role":"user","content":input})]
             );
-            if tool_result_end {
+            if tool_result_end || omit_after_image {
                 let wire = wire_messages(&sent[0]);
                 assert_ne!(
                     wire, expected,
-                    "G0 prediction changed: re-evaluate ToolResult-only continuation"
+                    "{label}: G0 line 2 must reject this history"
                 );
-                // This is a negative result, not an accepted encoding of host history.
-                // Stop the branch here: no additional inference after G0 line 2 fails.
-                let injected = [
-                    message("assistant", &[text("No response requested.")]),
-                    message("user", &[]),
-                ];
                 assert_eq!(wire_catalog(&tools), wire_tools(&sent[0]));
-                assert_eq!(wire, [expected.as_slice(), &injected].concat());
+                let mut difference = expected;
+                let reason = if tool_result_end {
+                    difference.extend([
+                        message("assistant", &[text("No response requested.")]),
+                        message("user", &[]),
+                    ]);
+                    "injected assistant sentinel + empty user"
+                } else {
+                    assert_eq!(
+                        difference[0]["content"].as_array_mut().unwrap().remove(2),
+                        text(AFTER_IMAGE)
+                    );
+                    "seed-only omission of host text after the user image"
+                };
+                assert_eq!(wire, difference);
                 s.shutdown().await.unwrap();
                 assert_ledger_clean(&ledger).await;
                 assert_eq!(snapshot(&origin), saved);
                 assert_eq!(mock.requests().len(), 1);
                 assert!(audit(&path, "mcp_call").is_empty());
                 eprintln!(
-                    "G0 B-{label}: {old_id} -> {id}, new catalog, G0 line 2 failed: injected assistant sentinel + empty user; no N"
+                    "G0 B-{label}: {old_id} -> {id}, new catalog, G0 line 2 failed: {reason}; no N"
                 );
                 continue;
             }
-            expected.push(message("user", &[text(BOUNDARY)]));
             assert_wire(&sent[0], &expected, &tools);
             check_turn(&g0_turn(&mut s, NEXT).await, &[text(NEXT_ANSWER)]);
             s.shutdown().await.unwrap();

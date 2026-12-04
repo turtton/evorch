@@ -29,7 +29,9 @@ dummy のみ。ネットワークの接続先は loopback TLS mock。テスト�
 
 標本は user の text–PNG–text、別ターンの assistant 本文、同名・同引数の
 二 call（`toolu_g0_first` / `toolu_g0_second`）、最初の error result、
-第二の result に別の PNG と `artifact://g0/unique-image` を持つ。mock は
+第二の result に別の PNG と `artifact://g0/unique-image` を持つ。二枚の PNG は
+それぞれ赤・青の 1×1 RGB で、固定 Node で全 chunk の CRC と IDAT の展開結果を
+確認した。mock は
 過去完了ターンと tool batch 直前の assistant の両方に `thinking` と
 `redacted_thinking` を出す。R はそのまま保持する。B の期待値は host の
 `Message` から作り、表示用の `Reasoning` を署名付き block に変換しない。
@@ -45,22 +47,26 @@ tool の名前・順序・description・schema は `ToolSpec` から別々に検
 
 | 候補・標本 | catalog MCP / wire | 判定 | キャッシュ B→N（再利用 / B） |
 |---|---|---|---:|
-| 陽性対照: 既定 resume・同 catalog、assistant 終端＋二箇所の thinking | 同 / 同 | 成立 | 5691 / 5691 |
-| 陰性対照: 既定 resume・変更 catalog、同標本 | 新 / **旧** | 不成立（③） | 5691 / 5691 |
-| R: 開始と resume の双方で `snapshot:false`、変更 catalog、同標本 | 新 / 新 | 成立 | 5719 / 5719 |
-| R: 既定開始、resume のみ `snapshot:false`、変更 catalog、同標本 | 新 / 新 | **成立** | 5719 / 5719 |
-| R: 既定開始、`forkSession` の新 ID を既定 resume、変更 catalog、同標本 | 新 / **旧** | 不成立（③） | 5691 / 5691 |
+| 陽性対照: 既定 resume・同 catalog、assistant 終端＋二箇所の thinking | 同 / 同 | 成立 | 5695 / 5695 |
+| 陰性対照: 既定 resume・変更 catalog、同標本 | 新 / **旧** | 不成立（③） | 5695 / 5695 |
+| R: 開始と resume の双方で `snapshot:false`、変更 catalog、同標本 | 新 / 新 | 成立 | 5723 / 5723 |
+| R: 既定開始、resume のみ `snapshot:false`、変更 catalog、同標本 | 新 / 新 | **成立** | 5723 / 5723 |
+| R: 既定開始、`forkSession` の新 ID を既定 resume、変更 catalog、同標本 | 新 / **旧** | 不成立（③） | 5695 / 5695 |
 | R: 副本欠落・実際の sealed pending（host にだけ確定した ToolResult） | — | 未測定（R の適用外） | — |
 | A: assistant 終端・ToolResult 終端とも | — | 不成立（公開入力の契約。wire 未測定） | — |
-| B: assistant 終端、過去 thinking と tool batch の thinking を持つ由来 | 新 / 新 | 実験上は成立（B は製品不採用） | 4828 / 4828 |
+| B: assistant 終端、過去 thinking と tool batch の thinking を持つ由来 | 新 / 新 | 実験上は成立（B は製品不採用） | 4832 / 4832 |
 | B: ToolResult 終端、直前の `tool_use` assistant に thinking、user 発言なし | 新 / 新 | **不成立（②）**。⑤の N は未測定 | — |
+| B の独立照合の負例: assistant 終端、seed 側だけで画像直後の本文を除去 | 新 / 新 | **不成立（②）**。⑤の N は未測定 | — |
 
 全実測行で、準備時の Messages は **0**、B の Messages は **1**、継続時の
-過去 ID の MCP callback と bridge の `ToolCall` は **0** だった。B-result-end
-以外は N の Messages が **1**。生成元標本の二つの call はテストで一度ずつ
+過去 ID の MCP callback と bridge の `ToolCall` は **0** だった。
+B-result-end と seed 側の本文欠落の負例を除き、N の Messages は **1**。
+生成元標本の二つの call はテストで一度ずつ
 実際に答えた（継続時の件数とは別）。SDK の framing を除いて、R の wire には
 両方の thinking 組が元の bytes で残った。B の wire にはどちらもない。
-MIME・base64 の中身・result ID・artifact ref は独立に一致を検査する。
+MIME・base64 の中身・result ID・artifact ref は一致を検査する。B の期待
+role/block 列は固定標本から独立に定義しており、seed 変換後の値を期待値にしない。
+seed 側だけで画像直後の本文を 1 個落とすと、実 wire との照合で欠落を検出した。
 製品 runtime の実イベントバスを通すテストではなく、`ToolStarted` は未測定。
 
 ### 宣言と観測を混同しない
@@ -111,11 +117,12 @@ SDK に追加の結果や user 本文を渡さず、空の user content で駆�
 
 | 行 | 旧 → 新 |
 |---|---|
-| 陽性 / 陰性 / resume 時のみ | `24345826-3ca1-4b94-af0b-116b87bde557` → 同 ID |
-| 開始時から | `42a13e75-7454-4d5c-9b67-ca64bae74221` → 同 ID |
-| forkSession | `24345826-3ca1-4b94-af0b-116b87bde557` → `3627374e-f6f2-45b1-865a-2f879ad3c347` |
-| B assistant 終端 | `8ffa8e32-56fc-4cae-bde3-5d7d3d4ff9ca` → `89700bb5-65f9-493c-a5d7-991e46e105b8` |
-| B ToolResult 終端 | `8ffa8e32-56fc-4cae-bde3-5d7d3d4ff9ca` → `41bd532d-07b6-4032-ae57-541d4352b2de` |
+| 陽性 / 陰性 / resume 時のみ | `d549ff86-6fd1-43c1-a872-c6cac7d89458` → 同 ID |
+| 開始時から | `b207127d-c560-4454-a627-f0581ec98cbf` → 同 ID |
+| forkSession | `d549ff86-6fd1-43c1-a872-c6cac7d89458` → `c3903ed9-d616-464c-be75-c6a14e36771c` |
+| B assistant 終端 | `eb2b3352-e89d-423b-8d88-1313b3e27bc3` → `bde7ca6f-88da-47fb-9218-a70e6904c788` |
+| B ToolResult 終端 | `eb2b3352-e89d-423b-8d88-1313b3e27bc3` → `d6384fee-2dbd-4700-aafd-b2086ede8d97` |
+| B 本文欠落の負例 | `eb2b3352-e89d-423b-8d88-1313b3e27bc3` → `13aa4054-e9c9-40d8-91aa-a78109a2646e` |
 
 ## 再現
 
@@ -133,14 +140,16 @@ SNAPSHOT_OFF=$(nix build --offline --impure --no-link --print-out-paths --expr \
   'import ./sidecars/claude-agent-sdk/test/continuation-cache-bundle.nix {
     flake = builtins.getFlake (toString ./.); system = builtins.currentSystem;
   }')
-# BUNDLE でも SNAPSHOT_OFF でも同じ、既存の通常 cache suite を実行する。
-EVORCH_CLAUDE_AGENT_SDK_BUNDLE="$SNAPSHOT_OFF" \
-  .agents/skills/sandbox-build/scripts/with-dev-env.sh cargo nextest run --offline \
-    -p runtime --test claude_agent_sdk_cache
+for CACHE_BUNDLE in "$BUNDLE" "$SNAPSHOT_OFF"; do
+  EVORCH_CLAUDE_AGENT_SDK_BUNDLE="$CACHE_BUNDLE" \
+    .agents/skills/sandbox-build/scripts/with-dev-env.sh cargo nextest run --offline \
+      -p runtime --test claude_agent_sdk_cache || exit
+done
 ```
 
-検証結果: bridge **14/14**、既存 SDK cache **7/7**（通常と開始 option 変更の
-各 bundle）、pin の Node で sidecar unit **15/15**。cache gate、runtime tests、
+検証結果: bridge **14/14**、画像差し替え後の G0 再試験 **2/2**、
+既存 SDK cache **7/7**（通常と開始 option 変更の各 bundle）、
+pin の Node で sidecar unit **15/15**。cache gate、runtime tests、
 製品コード、実認証、既定切替には変更なし。
 `check-cache-contracts.sh --group support --list --offline --test claude_agent_sdk_bridge`
 は対象 binary が cache suite では `skipped`（0 件）であることを確認した。
