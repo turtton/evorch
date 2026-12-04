@@ -899,6 +899,15 @@ mod learning_invalidation_tests {
             })
             .unwrap();
 
+        let mine = ThreadId::new("mine").unwrap();
+        assert!(
+            thread_execution(&runtime, &mine)
+                .unwrap()
+                .learning
+                .is_empty(),
+            "no job is shown before its admission"
+        );
+
         // Admission and the end are both stored before the host reads: no open state is seen.
         let queue = runtime.learning_job_queue().unwrap();
         let task = "boundary-learning:mine:1";
@@ -932,6 +941,14 @@ mod learning_invalidation_tests {
             1,
             "a job that ended unseen announces its source thread"
         );
+        // What a client reads after the announcement is the stored end stage of that job.
+        let shown: Vec<_> = thread_execution(&runtime, &mine)
+            .unwrap()
+            .learning
+            .iter()
+            .map(|job| (job.source_run.as_str().to_owned(), job.stage))
+            .collect();
+        assert_eq!(shown, [(root.clone(), LearningStage::Failed)]);
 
         publish_learning_changes(&runtime, &source, &mut seen);
         assert_eq!(
