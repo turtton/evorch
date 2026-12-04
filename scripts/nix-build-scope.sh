@@ -20,7 +20,8 @@
 #                                        or [patch.crates-io] compile
 #   crates/browser-cef/                  the CEF helper and libcef linkage that
 #                                        the CEF install check inspects
-#   scripts/push-attic.sh                what the PR and main steps upload with
+#   scripts/push-attic.sh,               where and how the PR and main steps
+#   scripts/setup-attic.sh and its test  upload (cache choice, login)
 #   this script and its test,            the decision itself and the verdict
 #   scripts/nix-build-verdict.sh and     over the Nix jobs
 #   its test
@@ -98,7 +99,7 @@ while IFS= read -r path; do
     flake.nix | flake.lock | *.nix | nix/* | rust-toolchain.toml | \
       Cargo.toml | Cargo.lock | crates/*/Cargo.toml | \
       crates/*/build.rs | .cargo/* | vendor/* | crates/browser-cef/* | \
-      scripts/push-attic.sh | scripts/nix-build-scope.sh | scripts/tests/test_nix_build_scope.sh | \
+      scripts/push-attic.sh | scripts/setup-attic.sh | scripts/tests/test_setup_attic.sh | scripts/nix-build-scope.sh | scripts/tests/test_nix_build_scope.sh | \
       scripts/nix-build-verdict.sh | scripts/tests/test_nix_build_verdict.sh)
       matched+=("$path")
       ;;

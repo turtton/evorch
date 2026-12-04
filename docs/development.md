@@ -50,3 +50,30 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 
 - Follow the `test-policy` skill ("flaky や hang の再現") and use `scripts/reproduce-under-limits.sh`; never generate load outside a limited scope.
 - The script needs host `systemd-run`, so from inside a sandbox ask for approval to run it unsandboxed.
+
+## CI attic caches (main vs pull requests)
+
+The Nix jobs of `.github/workflows/ci.yml` read and write the attic server through `scripts/setup-attic.sh` and `scripts/push-attic.sh`. Pull requests never write to the main cache:
+
+| Event | Reads | Writes |
+|---|---|---|
+| push to `main` | `home` | `home` (unchanged) |
+| same-repository PR, `ATTIC_PR_TOKEN` set and cache `home-pr` usable | `home`, `home-pr` | `home-pr` (CLI and CEF dependencies only) |
+| same-repository PR, `ATTIC_PR_TOKEN` unset or `home-pr` unusable | `home` (with `ATTIC_TOKEN`) | nothing |
+| fork PR (no secrets) | `home` (without a token) | nothing |
+
+Server-side setup (maintainer, once; the workflow does none of it):
+
+```sh
+# 1. A cache with a short retention. Paths signed by `home` are skipped on push
+#    (the PR build substitutes them from `home`), so `home-pr` only receives what
+#    the PR itself built. Passing --upstream-cache-key-name replaces the default,
+#    so keep cache.nixos.org-1.
+attic cache create home-pr --upstream-cache-key-name cache.nixos.org-1 --upstream-cache-key-name home
+attic cache configure home-pr --retention-period "14 days"
+
+# 2. A token that can push to home-pr only and pull from both caches.
+atticadm make-token --sub github-ci-pr --validity "1y" --pull "home,home-pr" --push "home-pr"
+```
+
+Then add the token as the repository secret `ATTIC_PR_TOKEN`. The existing `ATTIC_TOKEN` stays as the main-cache token and is used by `main` runs. Without `ATTIC_PR_TOKEN`, pull requests only read `home`.
