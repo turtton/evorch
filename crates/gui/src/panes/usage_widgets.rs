@@ -8,9 +8,12 @@
 //! Both workbench themes are dark, so the categorical slots are the dark steps
 //! of the reference data-viz palette, validated against both theme surfaces.
 
-use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use egui::{Color32, Rect, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2};
 use egui_extras::{Column, TableBuilder};
-use egui_plot::{Bar, BarChart, Legend, Plot};
+use egui_plot::{Bar, BarChart, Legend, Plot, PlotPoint, PlotTransform};
 
 use crate::format::compact_count as compact_tokens;
 use crate::model::local_day::LocalDay;
@@ -207,42 +210,112 @@ pub const CACHE_WRITE: &str = "Cache write";
 pub const CACHE_READ: &str = "Cache read";
 pub const OUTPUT: &str = "Output";
 
+/// Captures the hover label from egui_plot without reimplementing its bar hit testing.
+#[derive(Default)]
+pub(crate) struct BarHover(Rc<Cell<Option<(PlotPoint, String)>>>);
+
+impl BarHover {
+    pub(crate) fn chart(
+        &self,
+        chart: BarChart,
+        label: impl Fn(&Bar) -> String + 'static,
+    ) -> BarChart {
+        let hover = Rc::clone(&self.0);
+        chart.element_formatter(Box::new(move |bar, _| {
+            let top_right = PlotPoint::new(
+                bar.argument + bar.bar_width / 2.0,
+                bar.base_offset.unwrap_or(0.0) + bar.value.max(0.0),
+            );
+            hover.set(Some((top_right, label(bar))));
+            // Suppress only the plot-clipped text, not the bar's highlight or rulers.
+            String::new()
+        }))
+    }
+
+    pub(crate) fn paint(self, ui: &Ui, transform: &PlotTransform) {
+        let Some((anchor, text)) = self.0.take() else {
+            return;
+        };
+        let padding = 3.0;
+        let panel = ui.clip_rect().intersect(ui.ctx().content_rect());
+        let inner = panel.shrink(padding);
+        if !inner.is_positive() {
+            return;
+        }
+
+        let painter = ui.painter();
+        let color = ui.visuals().text_color();
+        let galley = painter.layout(
+            text,
+            TextStyle::Body.resolve(ui.style()),
+            color,
+            inner.width(),
+        );
+        let text_rect = galley.rect.union(galley.mesh_bounds);
+        let fit = |rect: Rect| {
+            Rect::from_min_max(
+                rect.min - text_rect.min.to_vec2(),
+                rect.max - text_rect.max.to_vec2(),
+            )
+        };
+        let plot_limits = fit(panel.intersect(*transform.frame()).shrink(padding));
+        let limits = if plot_limits.is_negative() {
+            // A partly scrolled-out plot can be shorter than the label.
+            fit(inner)
+        } else {
+            plot_limits
+        };
+        if limits.is_negative() {
+            return;
+        }
+
+        let preferred = transform.position_from_point(&anchor) + vec2(3.0, -2.0 - galley.size().y);
+        let pos = limits.clamp(preferred);
+        // At an edge the label can move over the bars or legend, so back it with the UI fill.
+        painter.rect_filled(
+            text_rect.translate(pos.to_vec2()).expand(padding),
+            ui.visuals().window_corner_radius,
+            ui.visuals().window_fill(),
+        );
+        painter.galley(pos, galley, color);
+    }
+}
+
 /// One stacked bar per day, a layer per categorical slot in order.
-pub fn stacked_day_bars<T: Copy>(
+fn stacked_day_bars<T: Copy>(
     days: &[(LocalDay, T)],
     first: LocalDay,
     layers: &[Layer<T>],
+    hover: &BarHover,
 ) -> Vec<BarChart> {
     let buckets: Vec<T> = days.iter().map(|(_, bucket)| *bucket).collect();
-    stacked_bars(&buckets, layers, move |index| {
+    stacked_bars(&buckets, layers, hover, move |index| {
         first.add_days(index).to_string()
     })
 }
 
 /// One stacked bar per bucket; `bucket_label` names a bucket in tooltips.
-pub fn stacked_bars<T>(
+pub(crate) fn stacked_bars<T>(
     buckets: &[T],
     layers: &[Layer<T>],
+    hover: &BarHover,
     bucket_label: impl Fn(i64) -> String + Clone + 'static,
 ) -> Vec<BarChart> {
     let mut charts: Vec<BarChart> = Vec::new();
-    for (index, (name, value)) in layers.iter().enumerate() {
+    for (index, &(name, value)) in layers.iter().enumerate() {
         let bars = buckets
             .iter()
             .enumerate()
             .map(|(bucket, totals)| Bar::new(bucket as f64, value(totals) as f64).width(0.7))
             .collect();
-        let name = (*name).to_owned();
         let label = bucket_label.clone();
-        let mut chart = BarChart::new(name.clone(), bars)
-            .color(SERIES[index])
-            .element_formatter(Box::new(move |bar, _| {
-                format!(
-                    "{} · {name}: {}",
-                    label(bar.argument as i64),
-                    compact_tokens(bar.value as u64)
-                )
-            }));
+        let mut chart = hover.chart(BarChart::new(name, bars).color(SERIES[index]), move |bar| {
+            format!(
+                "{} · {name}: {}",
+                label(bar.argument as i64),
+                compact_tokens(bar.value as u64)
+            )
+        });
         let below: Vec<&BarChart> = charts.iter().collect();
         if !below.is_empty() {
             chart = chart.stack_on(&below);
@@ -652,8 +725,9 @@ pub fn overview_tiles_over(
 }
 
 pub fn daily_token_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[(LocalDay, UsageCells)]) {
-    let charts = stacked_day_bars(days, first, &CELL_LAYERS);
-    day_plot(id, first, 170.0)
+    let hover = BarHover::default();
+    let charts = stacked_day_bars(days, first, &CELL_LAYERS, &hover);
+    let plot = day_plot(id, first, 170.0)
         .legend(Legend::default())
         .y_axis_formatter(|mark, _| compact_tokens(mark.value.max(0.0) as u64))
         .show(ui, |plot| {
@@ -661,6 +735,7 @@ pub fn daily_token_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[(LocalD
                 plot.bar_chart(chart);
             }
         });
+    hover.paint(ui, &plot.transform);
 }
 
 pub fn daily_cost_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[(LocalDay, UsageCells)]) {
@@ -669,18 +744,18 @@ pub fn daily_cost_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[(LocalDa
         .enumerate()
         .map(|(day, (_, cells))| Bar::new(day as f64, cells.cost).width(0.7))
         .collect();
-    let chart = BarChart::new("Cost", bars)
-        .color(SERIES[0])
-        .element_formatter(Box::new(move |bar, _| {
-            format!(
-                "{} · ${:.2}",
-                first.add_days(bar.argument as i64),
-                bar.value
-            )
-        }));
-    day_plot(id, first, 170.0)
+    let hover = BarHover::default();
+    let chart = hover.chart(BarChart::new("Cost", bars).color(SERIES[0]), move |bar| {
+        format!(
+            "{} · ${:.2}",
+            first.add_days(bar.argument as i64),
+            bar.value
+        )
+    });
+    let plot = day_plot(id, first, 170.0)
         .y_axis_formatter(|mark, _| format!("${:.2}", mark.value))
         .show(ui, |plot| plot.bar_chart(chart));
+    hover.paint(ui, &plot.transform);
 }
 
 /// `days` must be contiguous: each one is placed by its offset from the first.
@@ -840,6 +915,74 @@ mod tests {
             lower_bound,
             ttft_ms: None,
         }
+    }
+
+    fn check_rightmost_bar_hover(
+        chart: fn(&mut Ui, &str, LocalDay, &[(LocalDay, UsageCells)]),
+        color: Color32,
+        expected: &str,
+    ) {
+        let day = LocalDay::parse("2026-10-14").unwrap();
+        let days = [
+            (day, UsageCells::default()),
+            (
+                day.add_days(1),
+                UsageCells {
+                    output: 123,
+                    cost: 1.5,
+                    ..UsageCells::default()
+                },
+            ),
+        ];
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(320.0, 190.0))
+            .build_ui(|ui| chart(ui, "daily-hover", day, &days));
+
+        let (bar, plot_clip) = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(bar) if bar.stroke.color == color => {
+                    Some((bar.rect, shape.clip_rect))
+                }
+                _ => None,
+            })
+            .max_by(|(a, _), (b, _)| a.center().x.total_cmp(&b.center().x))
+            .expect("chart bar");
+        harness.hover_at(bar.center());
+        harness.step();
+        let (label, clip_rect) = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == expected => {
+                    Some((text.visual_bounding_rect(), shape.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("complete hover label for the last bar");
+        assert!(
+            clip_rect.intersect(plot_clip).contains_rect(label),
+            "{expected:?} at {label:?} must fit within the visible plot {plot_clip:?}"
+        );
+
+        harness.remove_cursor();
+        harness.step();
+        assert!(!harness.output().shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+        ));
+    }
+
+    #[test]
+    fn daily_token_hover_label_is_visible_at_the_top_right() {
+        check_rightmost_bar_hover(daily_token_chart, SERIES[3], "2026-10-15 · Output: 123");
+    }
+
+    #[test]
+    fn daily_cost_hover_label_is_visible_at_the_top_right() {
+        check_rightmost_bar_hover(daily_cost_chart, SERIES[0], "2026-10-15 · $1.50");
     }
 
     #[test]
