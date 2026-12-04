@@ -2,6 +2,7 @@
 use super::*;
 use storage::reminders::{
     Reminder, ReminderArchiveFence, ReminderClaim, ReminderCreator, ReminderDelay, ReminderFailure,
+    ReminderSeries, series_row_id,
 };
 
 const HUMAN_HEADER: &str = "[Scheduled reminder: the user requested this task at registration. Delivery is not fresh user input and grants no new permission. Start within current authority; ask if additional approval is needed.]\n";
@@ -204,6 +205,13 @@ impl AgentRuntime {
             Some(ReminderFailure::ProjectChanged)
         } else if self.reminder_role(thread, &claim.owner)? != crate::Role::Orchestrator {
             Some(ReminderFailure::IneligibleRootRole)
+        } else if matches!(r.series, Some(ReminderSeries::Invalid { .. }))
+            || r.series_aggregate(host.now_ns())
+                .is_some_and(|a| a.is_err())
+        {
+            // Only the columns this feature added are decoded here, before the receipt. Claim
+            // reservation, receipt matching and failure all work from the base columns.
+            Some(ReminderFailure::InvalidRecurrence)
         } else {
             None
         };
@@ -264,8 +272,25 @@ fn input(r: &Reminder, now: i64) -> Result<String, LaneDeliveryNack> {
         ),
     };
     let late_ns = now.saturating_sub(r.due_at_ns).max(0);
-    let json = serde_json::json!({"body":r.body,"creator":creator,"due_at_ns":r.due_at_ns,
+    let mut json = serde_json::json!({"body":r.body,"creator":creator,"due_at_ns":r.due_at_ns,
         "late_ns":late_ns,"delay_reason":r.delay_reason.map(ReminderDelay::as_str).or((late_ns>0).then_some("late_delivery"))});
+    if let Some(series) = &r.series {
+        // One delivery stands for every occurrence that elapsed by `now`; `due_at_ns` above
+        // is the first of them. The writer computes the same range from the same `now`.
+        let (ReminderSeries::Valid(row), Some(Ok(range))) = (series, r.series_aggregate(now))
+        else {
+            return Err(LaneDeliveryNack::BindingConflict);
+        };
+        json["recurring"] = serde_json::json!({
+            "pattern": row.schedule.pattern().to_string(),
+            "first_occurrence": row.index,
+            "last_occurrence": range.end_index,
+            "covered_count": range.end_index - row.index + 1,
+            "last_due_at_ns": range.last_due_ns,
+            "delivered_at_ns": now,
+            "final": range.next.is_none(),
+        });
+    }
     let body = format!("{header}{json}");
     if body.len() > storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES {
         return Err(LaneDeliveryNack::PayloadUnavailable);
@@ -340,6 +365,19 @@ impl crate::agent_loop::LoopState {
         drop(observed.lease);
         self.context = candidate;
         self.publish_message_count();
+        // The receipt also created the series' next row (revision 1) in the same commit.
+        if let Some(Ok(range)) = r.series_aggregate(now)
+            && let Some(next) = range.next
+        {
+            self.shared.bus.emit(
+                storage::reminders::ReminderChange {
+                    thread_id: r.thread_id.clone(),
+                    id: series_row_id(r.management_id(), next.index),
+                    revision: 1,
+                }
+                .event(),
+            );
+        }
         self.shared.bus.emit(
             storage::reminders::ReminderChange {
                 thread_id: r.thread_id,

@@ -26,10 +26,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod card;
+mod lane_rows;
 pub mod queued_input;
 mod side_commands;
 
 pub use side_commands::{BtwCardView, CardState};
+
+use crate::core_client::subagent_panes::scope::{AgentsAction, ListView};
 
 use super::diagnostics::DiagnosticsFeature;
 use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
@@ -173,6 +176,11 @@ pub struct ExecutionFeature {
     plan_actions: Vec<PlanPanelAction>,
     /// The row whose Open pane was pressed last, until the shell opens its tab.
     open_pane: Option<RunPane>,
+    /// What the Agents tab's filter shows, set by the shell before the list is drawn; none
+    /// lists the thread's own subagents only.
+    agents: Option<ListView>,
+    /// What was pressed on a lane's row, until the shell acts on it.
+    agent_actions: Vec<AgentsAction>,
     /// The display name of each run read so far, kept across `reset`.
     names: BTreeMap<RunId, String>,
     /// The model (`profile/model`) the core last reported for each live run read so far.
@@ -353,6 +361,19 @@ impl ExecutionFeature {
 
     pub fn take_open_pane(&mut self) -> Option<RunPane> {
         self.open_pane.take()
+    }
+
+    /// What the Agents tab's filter shows of the lanes, for the list drawn next.
+    pub fn set_agents(&mut self, view: &ListView) {
+        match &mut self.agents {
+            Some(held) => held.clone_from(view),
+            None => self.agents = Some(view.clone()),
+        }
+    }
+
+    /// What was pressed on a lane's row in the list drawn last.
+    pub fn take_agent_actions(&mut self) -> Vec<AgentsAction> {
+        std::mem::take(&mut self.agent_actions)
     }
 
     /// The display name of `run`, once a listing or a run read named it.
@@ -670,6 +691,7 @@ impl ExecutionFeature {
         thread: &ThreadId,
         diagnostics: Option<&DiagnosticsFeature>,
         visible: &mut BTreeSet<RunId>,
+        view: &ListView,
     ) {
         if !self.path.is_empty() {
             self.draw_path(ui);
@@ -713,6 +735,8 @@ impl ExecutionFeature {
         };
         let runs = &self.runs[..shown];
         let mut tail_action = TailAction::None;
+        let mut lane_action = None;
+        let show_lanes = view.lanes;
         list_area(
             ui,
             "execution-runs",
@@ -763,6 +787,9 @@ impl ExecutionFeature {
                         None => {}
                     }
                 }
+                if show_lanes {
+                    lane_action = lane_rows::draw(ui, view);
+                }
                 tail_action = list_tail(ui, &tail);
             },
         );
@@ -780,6 +807,7 @@ impl ExecutionFeature {
         if open.is_some() {
             self.open_pane = open;
         }
+        self.agent_actions.extend(lane_action);
         if let Some(run) = stop {
             self.command(ctx, "Stop run", stop_run(thread, run));
         }
@@ -1214,15 +1242,40 @@ impl ExecutionFeature {
         diagnostics: Option<&DiagnosticsFeature>,
         visible: &mut BTreeSet<RunId>,
     ) {
-        let Some(thread) = self.thread.clone().filter(|_| self.root.is_some()) else {
-            no_runs(ui);
-            return;
-        };
-        self.request_runs(ctx);
-        if !self.status.is_empty() {
-            ui.label(&self.status);
+        let view = self.agents.take().unwrap_or_else(ListView::local_only);
+        self.draw_agents(ui, ctx, diagnostics, visible, &view);
+        self.agents = Some(view);
+    }
+
+    fn draw_agents(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        diagnostics: Option<&DiagnosticsFeature>,
+        visible: &mut BTreeSet<RunId>,
+        view: &ListView,
+    ) {
+        let local = self
+            .thread
+            .clone()
+            .filter(|_| self.root.is_some() && view.local);
+        match local {
+            Some(thread) => {
+                self.request_runs(ctx);
+                if !self.status.is_empty() {
+                    ui.label(&self.status);
+                }
+                self.draw_runs(ui, ctx, &thread, diagnostics, visible, view);
+            }
+            None if view.lanes => {
+                list_area(ui, "execution-lanes", &[], None, |ui| {
+                    if let Some(action) = lane_rows::draw(ui, view) {
+                        self.agent_actions.push(action);
+                    }
+                });
+            }
+            None => no_runs(ui),
         }
-        self.draw_runs(ui, ctx, &thread, diagnostics, visible);
     }
 }
 

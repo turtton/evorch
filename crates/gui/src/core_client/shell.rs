@@ -17,7 +17,7 @@ use super::features::{DockPass, FeatureId, Navigation, Selection};
 use super::local::{self, LocalPanes, files::FileTabId};
 use super::notifications::{self, NotificationLog};
 use super::run_tabs::{RunPane, RunTabId, RunTabs};
-use super::subagent_panes::SubagentPanes;
+use super::subagent_panes::{SubagentPanes, scope::AgentsAction};
 use crate::panes::conversation_plan::plan_panel;
 use crate::panes::goal_widgets::GoalAction;
 use crate::panes::markdown_render;
@@ -388,27 +388,10 @@ impl Viewer<'_, '_> {
             .map_or(feature.namespace(), |(_, title)| title)
     }
 
-    /// How many subagents the selected thread's runs hold; the embedded workbench counts
-    /// finished ones too.
-    fn subagent_count(&self) -> usize {
-        let thread = self.selection.thread.as_ref();
-        self.io
-            .cache
-            .runs
-            .values()
-            .filter(|run| Some(&run.thread) == thread && run.parent_run.is_some())
-            .count()
-    }
-
     /// The whole name of a tab, which its title shortens where the dock column is narrow.
     /// It is the tab's accessible name and its tooltip.
     fn name(&self, tab: CoreTab) -> Cow<'_, str> {
         match tab {
-            CoreTab::Feature(FeatureId::Execution) => Cow::Owned(format!(
-                "{}({})",
-                self.title_of(FeatureId::Execution),
-                self.subagent_count()
-            )),
             CoreTab::ShellJobs => Cow::Borrowed("Shell jobs"),
             CoreTab::WorkingNote => Cow::Borrowed("Working note"),
             _ => self.label(tab).1,
@@ -428,15 +411,7 @@ impl Viewer<'_, '_> {
             CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
             CoreTab::WorkingNote => (icons::NOTEPAD, "Note"),
             CoreTab::Feature(FeatureId::Execution) => {
-                // The count is cut at 9+ so that the title keeps one width; the whole
-                // count is in the tab's accessible name and tooltip.
-                let count = self.subagent_count();
-                let title = if count > 9 {
-                    "Agents 9+".to_owned()
-                } else {
-                    format!("Agents {count}")
-                };
-                return (feature_icon(FeatureId::Execution), Cow::Owned(title));
+                return (feature_icon(FeatureId::Execution), Cow::Borrowed("Agents"));
             }
             CoreTab::Feature(feature) => (feature_icon(feature), self.title_of(feature)),
             CoreTab::Run(id) => {
@@ -501,17 +476,32 @@ impl Viewer<'_, '_> {
         empty_state(ui, title, hint, None);
     }
 
-    /// The Subagents tab's list of runs, drawn once a pass. What it was asked to open with
-    /// Open pane becomes the effect that opens that run's tab.
+    /// The Agents tab's list of runs, drawn once a pass. What it was asked to open with Open
+    /// pane becomes the effect that opens that run's tab, and a lane's row opens the lane
+    /// thread.
     pub(super) fn execution_list(&mut self, ui: &mut Ui) {
+        if let Some(execution) = self.pass.execution_mut() {
+            execution.set_agents(self.subagents.list_view());
+        }
         if !self.pass.render_tab(FeatureId::Execution, ui) {
             self.unavailable(ui, self.title_of(FeatureId::Execution));
-        } else if let Some(pane) = self
-            .pass
-            .execution_mut()
-            .and_then(|execution| execution.take_open_pane())
-        {
-            self.effects.push(Effect::OpenRun(pane));
+            return;
+        }
+        let Some(execution) = self.pass.execution_mut() else {
+            return;
+        };
+        let pane = execution.take_open_pane();
+        let actions = execution.take_agent_actions();
+        self.effects.extend(pane.map(Effect::OpenRun));
+        for action in actions {
+            match action {
+                AgentsAction::OpenLane { project, thread } => {
+                    self.pass
+                        .navigate(Navigation::SelectThread { project, thread });
+                }
+                AgentsAction::RetryLanes => self.subagents.retry_failed(),
+            }
+            ui.ctx().request_repaint();
         }
     }
 

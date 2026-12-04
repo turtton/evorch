@@ -253,6 +253,7 @@ mod tests {
             default_model: "claude-test".into(),
             edit_tool: None,
             show_quota: None,
+            backend: None,
         };
         let fetch = || (discovery.fetcher)("profile-name".into(), profile.clone());
         let bundle = |access_token: &str, expires_at: u64| {

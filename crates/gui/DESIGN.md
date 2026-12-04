@@ -137,7 +137,11 @@ with wrapped rows up to COMPOSER_MAX_HEIGHT before expanded goal/procedure
 details, which shrink to a scroll viewport of at least ROW_DENSE; one
 transcript row stays visible. Only in-progress procedures use TEXT and a
 half-filled circle; pending (circle) and completed (check) use TEXT_MUTED.
-The composer shield shows the running global escalation mode. Its popover offers
+The composer's selector row holds, in order, the escalation shield, the role and model
+buttons and a Reminders bell icon (accessible name and tooltip "Reminders"; drawn only when
+the thread's reminders are readable), wrapping in the same order when narrow. The shield
+shows only the running global escalation mode ("Auto", "Ask me", "Deny", "Yolo") beside the
+glyph; its accessible name stays "Escalation: <mode>". Its popover offers
 Auto (review purpose and safety), Ask me, Deny, and a warning-marked Yolo (skip
 review and confirmation), plus an Auto-only "Ask me when automatic review denies
 a call" toggle. Changes are saved globally before taking effect in all projects

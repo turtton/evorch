@@ -607,3 +607,188 @@ async fn a_window_of_the_wrong_type_is_a_protocol_issue_not_an_empty_answer() {
         );
     }
 }
+
+// Given: a subscription profile on the offline agent-sdk backend with stored credentials
+// When: quota is configured, started and reloaded
+// Then: no quota request and no refresh is ever sent; a native profile is queried
+mod agent_sdk_profiles {
+    use super::*;
+    use crate::areas::diagnostics::quota::{Parts, Quotas, profiles};
+    use crate::bootstrap::restart::HostRestartGate;
+    use config::{
+        ProviderBackendConfig, ProviderProfileConfig, ProviderTypeConfig,
+        types::AgentSdkOfflineMock,
+    };
+    use providers::provider::claude::ClaudeTokenBundle;
+    use std::sync::Mutex;
+    use tokio::sync::{mpsc, watch};
+
+    fn backend() -> Option<ProviderBackendConfig> {
+        Some(ProviderBackendConfig::AgentSdk {
+            offline_mock: AgentSdkOfflineMock {
+                bundle: "/nix/store/fixture-bridge".into(),
+                address: "127.0.0.1:9".parse().unwrap(),
+                ca_file: "/nonexistent/ca.pem".into(),
+            },
+        })
+    }
+
+    fn config_of(server: &str, backend: Option<ProviderBackendConfig>) -> config::Config {
+        let mut config = config::Config::default();
+        config.providers.insert(
+            "work".into(),
+            ProviderProfileConfig {
+                provider_type: ProviderTypeConfig::AnthropicSubscription,
+                base_url: server.into(),
+                credential: fixture_credential(),
+                backend,
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    /// A stored login that is still valid, so that even a wrong native path would
+    /// not need the (real) refresh endpoint.
+    fn stored_login() -> (tempfile::TempDir, Arc<dyn sandbox::CredentialStore>) {
+        let bundle = ClaudeTokenBundle {
+            access_token: "fixture-access".into(),
+            refresh_token: "fixture-refresh".into(),
+            expires_at: u64::MAX,
+            account_id: None,
+            email: None,
+            org_id: None,
+            org_name: None,
+        };
+        keyring_store(&serde_json::to_string(&bundle).unwrap())
+    }
+
+    async fn usage_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "five_hour": {"utilization": 10, "resets_at": "2033-05-18T03:33:20Z"},
+                "seven_day": {"utilization": 25}
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    struct Running {
+        service: Quotas,
+        tasks: crate::areas::AreaTasks,
+        config: Arc<Mutex<config::Config>>,
+        changed: watch::Sender<u64>,
+        events: mpsc::UnboundedReceiver<()>,
+        built: Arc<std::sync::atomic::AtomicUsize>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn start(config: config::Config) -> Running {
+        let (_dir, store) = stored_login();
+        let tasks = crate::areas::AreaTasks::new(tokio::runtime::Handle::current());
+        let (events, announced) = mpsc::unbounded_channel();
+        let (changed, updates) = watch::channel(0);
+        let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let initial = profiles(&config);
+        let config = Arc::new(Mutex::new(config));
+        let load = config.clone();
+        let counter = built.clone();
+        let service = Quotas::new(Parts {
+            tasks: tasks.clone(),
+            announce: Arc::new(move || {
+                let _ = events.send(());
+            }),
+            initial,
+            changed: updates,
+            load: Arc::new(move || Some(profiles(&load.lock().unwrap()))),
+            // The production backend builder: a native profile reaches its server.
+            fetch: Arc::new(move |profile| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                create(profile, store.clone())
+            }),
+            gate: HostRestartGate::default(),
+        })
+        .unwrap();
+        Running {
+            service,
+            tasks,
+            config,
+            changed,
+            events: announced,
+            built,
+            _dir,
+        }
+    }
+
+    async fn requests(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    async fn until_requests(server: &MockServer, count: usize) {
+        for _ in 0..200 {
+            if requests(server).await >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the server never saw {count} request(s)");
+    }
+
+    #[tokio::test]
+    async fn a_native_subscription_profile_is_queried() {
+        let server = usage_server().await;
+        let running = start(config_of(&server.uri(), None));
+        running.service.get();
+        until_requests(&server, 1).await;
+        assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
+        running.tasks.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agent_sdk_profile_with_a_stored_login_sends_nothing() {
+        let server = usage_server().await;
+        let config = config_of(&server.uri(), backend());
+        assert!(profiles(&config).is_empty());
+        assert!(!config.providers["work"].quota_supported());
+        assert!(!config.providers["work"].show_quota_enabled());
+        let running = start(config);
+        running.service.get();
+        // No profile is eligible for a fetch (asserted on the source list above), so the
+        // service has nothing to send; joining its tasks lets any pending work end first.
+        running.tasks.shutdown().await.unwrap();
+        assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(requests(&server).await, 0);
+        assert!(running.service.snapshot().profiles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_a_queried_profile_to_agent_sdk_leaves_no_old_fetch() {
+        let server = usage_server().await;
+        let mut running = start(config_of(&server.uri(), None));
+        running.service.get();
+        until_requests(&server, 1).await;
+        // The first answer is published.
+        while running
+            .service
+            .snapshot()
+            .profiles
+            .iter()
+            .all(|p| p.windows.is_empty())
+        {
+            running.events.recv().await.unwrap();
+        }
+        *running.config.lock().unwrap() = config_of(&server.uri(), backend());
+        running.changed.send_modify(|n| *n += 1);
+        while !running.service.snapshot().profiles.is_empty() {
+            running.events.recv().await.unwrap();
+        }
+        assert!(profiles(&running.config.lock().unwrap()).is_empty());
+        let seen = requests(&server).await;
+        running.tasks.shutdown().await.unwrap();
+        assert_eq!(requests(&server).await, seen, "no request after the switch");
+        assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}

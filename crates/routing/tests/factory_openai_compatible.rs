@@ -26,6 +26,7 @@ fn profile(
         models: vec![MODEL.to_string()],
         default_model: MODEL.to_string(),
         edit_tool: Default::default(),
+        backend: None,
     }
 }
 

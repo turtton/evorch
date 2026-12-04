@@ -141,8 +141,8 @@ impl Band<'_> {
                 summary => format!("Evaluations (0) · {summary}"),
             },
             (0, evals) => format!("Evaluations ({evals})"),
-            (runs, 0) => format!("Finished subagents ({runs})"),
-            (runs, evals) => format!("Finished subagents ({runs}) · Evaluations ({evals})"),
+            (runs, 0) => format!("Finished ({runs})"),
+            (runs, evals) => format!("Finished ({runs}) · Evaluations ({evals})"),
         }
     }
 
@@ -152,7 +152,7 @@ impl Band<'_> {
         if !self.candidates.is_empty() {
             let unread = self.unread_count();
             parts.push(format!(
-                "Finished subagents: {}{}",
+                "Finished: {}{}",
                 self.candidates.len(),
                 if unread == 0 {
                     String::new()
@@ -232,7 +232,7 @@ pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<Pick> {
             .selected_text(tab_title(title, band.unread))
             .show_ui(ui, |ui| {
                 if !band.candidates.is_empty() {
-                    ui.label(section("Finished subagents"));
+                    ui.label(section("Finished"));
                 }
                 for item in band.candidates {
                     if candidate(ui, item, Some(&item.run) == band.open, false) {
@@ -368,9 +368,7 @@ mod tests {
                 took.width() <= width + 0.5,
                 "{width}: the band took {took:?}"
             );
-            let combo = harness
-                .query_all_by_label("Finished subagents: 3, 2 unread")
-                .count();
+            let combo = harness.query_all_by_label("Finished: 3, 2 unread").count();
             assert_eq!(combo == 1, dropdown, "{width}");
             let chips = candidates()
                 .iter()

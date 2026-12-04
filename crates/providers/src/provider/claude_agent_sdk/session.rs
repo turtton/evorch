@@ -33,7 +33,7 @@ use super::{
     bundle::{BridgeBundle, BundleError},
     protocol::{
         BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, Isolation, McpServerStatus,
-        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode,
+        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode, tool_result_frames,
     },
 };
 
@@ -110,6 +110,16 @@ pub struct BridgeConfig {
     pub system_prompt: String,
     pub catalog: Vec<CatalogTool>,
     pub mcp_timeout_ms: u64,
+    /// Output cap and reasoning effort of the session; `None` leaves the SDK's own.
+    pub max_output_tokens: Option<u64>,
+    pub effort: Option<String>,
+    /// The SDK session the run owns, and whether it continues the transcript copy that
+    /// holds it (`true`) or starts under this ID (`false`).
+    pub session_id: String,
+    pub resume: bool,
+    /// Where the transcript copy lives. `None` keeps it inside `work_dir`; a run that
+    /// can be resumed keeps it in its own persistent directory instead.
+    pub config_dir: Option<PathBuf>,
     /// Where the child's only permitted destination, `api.anthropic.com:443`,
     /// is really connected.
     pub upstream: LoopbackUpstream,
@@ -140,6 +150,11 @@ impl BridgeConfig {
             system_prompt,
             catalog,
             mcp_timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
+            max_output_tokens: None,
+            effort: None,
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resume: false,
+            config_dir: None,
             upstream,
             ledger,
             bwrap_program: None,
@@ -207,7 +222,10 @@ impl BridgeSession {
         let bundle_verify = verify_started.elapsed();
 
         let launch_started = Instant::now();
-        let config_dir = config.work_dir.join("config");
+        let config_dir = config
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| config.work_dir.join("config"));
         let relay_dir = config.work_dir.join("relay");
         for dir in [&config_dir, &relay_dir] {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
@@ -367,11 +385,7 @@ impl BridgeSession {
             });
         };
         let bundle = &config.bundle;
-        if protocol != PROTOCOL_VERSION {
-            return Err(BridgeError::Startup(format!(
-                "bridge speaks protocol {protocol}"
-            )));
-        }
+        check_protocol(protocol)?;
         if sdk != bundle.sdk_version() || claude_code != bundle.claude_code_version() {
             return Err(BridgeError::Startup(format!(
                 "bridge runs SDK {sdk} / Claude Code {claude_code}, the bundle pins {} / {}",
@@ -379,6 +393,7 @@ impl BridgeSession {
                 bundle.claude_code_version()
             )));
         }
+        super::limits::ensure_table_matches(&claude_code).map_err(BridgeError::Startup)?;
         let expected_node = format!("v{}", bundle.node_version());
         if node != expected_node {
             return Err(BridgeError::Startup(format!(
@@ -401,6 +416,10 @@ impl BridgeSession {
             system_prompt: config.system_prompt.clone(),
             catalog: config.catalog.clone(),
             mcp_timeout_ms: config.mcp_timeout_ms,
+            max_output_tokens: config.max_output_tokens,
+            effort: config.effort.clone(),
+            session_id: config.session_id.clone(),
+            resume: config.resume,
             cli: CliLaunch {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),
@@ -483,6 +502,18 @@ impl BridgeSession {
         .await
     }
 
+    /// Hands user-side text to the turn that waits for tool results.
+    ///
+    /// # Errors
+    /// The pipe is closed.
+    pub async fn queue_input(&mut self, input_id: &str, text: &str) -> Result<(), BridgeError> {
+        self.send(&HostFrame::QueueInput {
+            input_id: input_id.to_owned(),
+            text: text.to_owned(),
+        })
+        .await
+    }
+
     /// Answers one pending MCP call, exactly once. The host calls this only after
     /// its own approval and execution decided what the result is.
     ///
@@ -494,15 +525,16 @@ impl BridgeSession {
         content: Vec<ToolContent>,
         is_error: bool,
     ) -> Result<(), BridgeError> {
+        // Before the call is taken off the pending list: a result the bridge cannot
+        // carry is an error of this step, not an answered call.
+        let frames = tool_result_frames(call_id, &content, is_error)?;
         if !self.pending.remove(call_id) {
             return Err(BridgeError::UnknownCall(call_id.to_owned()));
         }
-        self.send(&HostFrame::ToolResult {
-            call_id: call_id.to_owned(),
-            content,
-            is_error,
-        })
-        .await
+        for frame in &frames {
+            self.send(frame).await?;
+        }
+        Ok(())
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &str> {
@@ -586,6 +618,21 @@ fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+/// A bundle built for another frame protocol is refused at the handshake, before the
+/// `start` frame: nothing is sent upstream, and no setting it would have ignored is
+/// silently dropped. There is no compatibility layer.
+fn check_protocol(protocol: u32) -> Result<(), BridgeError> {
+    if protocol == PROTOCOL_VERSION {
+        return Ok(());
+    }
+    Err(BridgeError::Startup(format!(
+        "the bridge bundle speaks protocol {protocol} but this core speaks protocol \
+         {PROTOCOL_VERSION}: it was built from an older or newer evorch. Rebuild it with \
+         `nix build .#claude-agent-sdk-bridge` and set `backend.offline_mock.bundle` of the \
+         provider profile to the new output path"
+    )))
+}
+
 /// Refuses a `ready` whose effective MCP servers are not exactly one connected
 /// `evorch` serving exactly the catalog the host presented.
 fn verify_effective_catalog(
@@ -616,6 +663,21 @@ fn verify_effective_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bundle_of_another_protocol_is_refused_with_how_to_rebuild_it() {
+        assert!(check_protocol(PROTOCOL_VERSION).is_ok());
+        for other in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let error = check_protocol(other).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("protocol {other}"))
+                    && error.contains(&format!("protocol {PROTOCOL_VERSION}"))
+                    && error.contains("nix build .#claude-agent-sdk-bridge")
+                    && error.contains("offline_mock.bundle"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn the_mcp_timeout_default_is_the_clis_own_value_written_out() {

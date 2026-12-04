@@ -42,6 +42,7 @@ fn config() -> Config {
                 default_model: "test-model".into(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         ..Config::default()

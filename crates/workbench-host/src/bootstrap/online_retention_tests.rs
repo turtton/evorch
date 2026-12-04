@@ -330,6 +330,17 @@ async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) ->
     let pages_before: i64 = read
         .query_row("PRAGMA page_count", [], |r| r.get(0))
         .unwrap();
+    // A Claude Agent SDK copy that outlived the run's own end (as after a restart that never
+    // restored the run): only the deletion of the thread can still remove it. For a terminal
+    // run, nothing else does.
+    #[cfg(target_os = "linux")]
+    let sdk_copy = {
+        let dir = providers::provider::claude_agent_sdk::run_copy_dir(&run.to_string())
+            .expect("the core installed the SDK services");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("binding.json"), b"{}").unwrap();
+        dir
+    };
     let mut stopped = 0;
     let mut confirmed = 0;
     for _ in 0..12 {
@@ -399,6 +410,11 @@ async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) ->
     let tombstones: TombstoneSet = db.tombstones().unwrap();
     assert!(tombstones.threads.contains("online-family"));
     assert!(tombstones.runs.contains(&run.to_string()));
+    #[cfg(target_os = "linux")]
+    assert!(
+        !sdk_copy.exists(),
+        "deleting the thread removed the run's Claude Agent SDK copy"
+    );
     assert!(
         !store
             .read_unlocked()

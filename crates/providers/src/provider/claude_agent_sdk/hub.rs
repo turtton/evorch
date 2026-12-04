@@ -1,0 +1,518 @@
+//! Process-wide state of the resident SDK sessions (ADR 0048, decision 1).
+//!
+//! One session belongs to one evorch run. Provider clients are rebuilt on every
+//! settings reload while runs keep going, so the sessions live here and not in a
+//! client: a reload must not kill a run's session, and a terminal run must be able
+//! to end its own, whichever client served it.
+//!
+//! A request *takes* its session out of the table and puts it back when the step
+//! finished. If the request is abandoned (the run was cancelled) the session is
+//! dropped with the request, which kills the Claude Code process group: a session
+//! that was cut in the middle of an inference is never reused.
+//!
+//! What outlives a session is the run's directory (`runs/<name>/`: the transcript
+//! copy and the binding, see [`super::store`]). Dropping a session kills its
+//! processes and keeps that directory, so a run that was only stopped for a restart
+//! can be resumed. Only the end of the run ([`release_run`]) and the deletion of its
+//! thread remove it, and both go through [`release_run`].
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError, RwLock},
+};
+
+use sandbox::SpawnLedger;
+
+use super::{
+    session::BridgeSession,
+    store::{RunDir, SdkPosition, Versions},
+};
+
+/// What the core owns on behalf of every session: the ledger that accounts for each
+/// child, this process's directory for per-session scratch (the relay socket), and
+/// the directory of the runs' persistent copies.
+#[derive(Clone)]
+pub(super) struct HostServices {
+    pub ledger: SpawnLedger,
+    pub work_root: PathBuf,
+    runs_root: PathBuf,
+}
+
+impl HostServices {
+    /// A short name keeps the relay's socket path inside the 108-byte limit.
+    pub(super) fn run_name(run_id: &str) -> String {
+        super::convert::digest(&[run_id])[..12].to_owned()
+    }
+
+    pub(super) fn run_dir(&self, run_id: &str) -> RunDir {
+        RunDir(self.runs_root.join(Self::run_name(run_id)))
+    }
+
+    pub(super) fn scratch_dir(&self, run_id: &str) -> PathBuf {
+        self.work_root.join(Self::run_name(run_id))
+    }
+}
+
+static HOST: RwLock<Option<HostServices>> = RwLock::new(None);
+static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
+static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Runs whose end was published while a session or request of theirs was still
+/// alive: whoever drops that session removes the run's persistent directory too.
+static ENDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
+/// on its own task, a moment after the run ended.
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn ended() -> MutexGuard<'static, Option<HashSet<String>>> {
+    ENDED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Installs the core's ledger, a scratch directory of its own under `base`
+/// (`base/<pid>`, so a core that overlaps this one in a planned handoff keeps its
+/// own), and the persistent directory of the runs' copies (`base/runs`, which no
+/// core sweeps). Removes what dead processes left in scratch. Returns how many stale
+/// directories were removed.
+///
+/// # Errors
+/// A stale directory could not be removed. The services are installed regardless.
+pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Result<usize> {
+    let swept = sweep_stale_sessions(base);
+    *HOST.write().unwrap_or_else(PoisonError::into_inner) = Some(HostServices {
+        ledger,
+        work_root: base.join(std::process::id().to_string()),
+        runs_root: base.join("runs"),
+    });
+    swept
+}
+
+/// Where `run_id`'s SDK transcript copy and binding live, once the core has installed its
+/// services. Nothing is created there until the run's first session starts; the path is
+/// what a deletion or a terminal end has to leave empty.
+pub fn run_copy_dir(run_id: &str) -> Option<PathBuf> {
+    host_services().map(|host| host.run_dir(run_id).0)
+}
+
+pub(super) fn host_services() -> Option<HostServices> {
+    HOST.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// A session's scratch directory (the relay socket). Removing it is cheap and loses
+/// nothing: the transcript copy is in the run's own directory.
+pub(super) struct WorkDir(pub PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.0.display(), %error, "could not remove a Claude Agent SDK session directory");
+        }
+    }
+}
+
+/// Removes `path`, trying again a few times: a socket or file that a just-stopped
+/// session's helpers were still tearing down can make one attempt fail with
+/// "directory not empty". Only the last failure is reported.
+async fn remove_with_retries(path: &Path) {
+    let mut last = None;
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => last = Some(error),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Some(error) = last {
+        tracing::warn!(path = %path.display(), %error, "could not remove a Claude Agent SDK session directory");
+    }
+}
+
+/// Everything about a live session that its binding records.
+pub(super) struct Identity {
+    pub run_id: String,
+    pub profile: String,
+    pub account: String,
+    pub session_id: String,
+    pub versions: Versions,
+    pub model: String,
+    pub system_digest: String,
+    pub catalog_digest: String,
+    pub generation: super::client::Generation,
+}
+
+/// The agreement between one run and its session. Dropping it, however that comes
+/// about (the run ended, the request was abandoned, a step failed), kills the process
+/// group and only then removes the scratch directory, on a task that
+/// [`wait_retired`] can wait for. The run's own directory stays unless the run ended.
+pub(super) struct RunSession {
+    bridge: Option<BridgeSession>,
+    work: Option<WorkDir>,
+    pub run_dir: RunDir,
+    pub identity: Identity,
+    /// Shapes of the host messages the session already holds, in order.
+    pub history: Vec<String>,
+    /// Content digests of the same messages: what the binding's fingerprint covers.
+    pub contents: Vec<String>,
+    /// Call IDs of the last assistant batch, until the host answers them.
+    pub pending: Vec<String>,
+    pub turns: u64,
+    /// The SDK's own position, confirmed at the end of the last turn (see `Binding::sdk`).
+    pub sdk: Option<SdkPosition>,
+    /// The response ending the last step, until its position is confirmed.
+    pub confirmed: Option<(String, Vec<String>)>,
+}
+
+impl RunSession {
+    pub(super) fn new(
+        bridge: BridgeSession,
+        work: WorkDir,
+        run_dir: RunDir,
+        identity: Identity,
+    ) -> Self {
+        Self {
+            bridge: Some(bridge),
+            work: Some(work),
+            run_dir,
+            identity,
+            history: Vec::new(),
+            contents: Vec::new(),
+            pending: Vec::new(),
+            turns: 0,
+            sdk: None,
+            confirmed: None,
+        }
+    }
+
+    pub(super) fn bridge(&mut self) -> &mut BridgeSession {
+        self.bridge.as_mut().expect("a live session has its bridge")
+    }
+
+    /// The binding of the position both sides have just confirmed.
+    pub(super) fn binding(&self, holder: u32) -> super::store::Binding {
+        use super::store::{BINDING_FORMAT, Binding, HostPosition, fingerprint};
+        let identity = &self.identity;
+        Binding {
+            format: BINDING_FORMAT,
+            run_id: identity.run_id.clone(),
+            profile: identity.profile.clone(),
+            account: identity.account.clone(),
+            session_id: identity.session_id.clone(),
+            versions: identity.versions.clone(),
+            model: identity.model.clone(),
+            system_digest: identity.system_digest.clone(),
+            catalog_digest: identity.catalog_digest.clone(),
+            max_output_tokens: identity.generation.max_output_tokens,
+            effort: identity.generation.effort.clone(),
+            host: HostPosition {
+                messages: self.contents.len(),
+                fingerprint: fingerprint(&self.contents),
+            },
+            sdk: self.sdk.clone(),
+            pending: self.pending.clone(),
+            turns: self.turns,
+            holder,
+        }
+    }
+
+    /// Stops the session's processes for good but keeps the run's copy, recording that
+    /// no core owns it any more: a planned stop of the whole core.
+    async fn suspend(mut self) {
+        let binding = self.binding(0);
+        if let Some(bridge) = self.bridge.take()
+            && let Err(error) = bridge.shutdown().await
+        {
+            tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
+        }
+        if let Err(error) = self.run_dir.write(&binding) {
+            tracing::warn!(%error, run = %binding.run_id, "the Claude Agent SDK session record could not be released");
+        }
+    }
+}
+
+impl Drop for RunSession {
+    fn drop(&mut self) {
+        let (Some(mut bridge), work) = (self.bridge.take(), self.work.take()) else {
+            return;
+        };
+        let purge = ended()
+            .as_mut()
+            .is_some_and(|set| set.remove(&self.identity.run_id))
+            .then(|| self.run_dir.clone());
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let task = handle.spawn(async move {
+                    if let Err(error) = bridge.kill().await {
+                        tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
+                    }
+                    if let Some(work) = &work {
+                        remove_with_retries(&work.0).await;
+                    }
+                    if let Some(run_dir) = purge {
+                        remove_with_retries(&run_dir.0).await;
+                    }
+                });
+                let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+                retiring.retain(|task| !task.is_finished());
+                retiring.push(task);
+            }
+            Err(_) => {
+                drop(bridge);
+                drop(work);
+                if let Some(run_dir) = purge
+                    && let Err(error) = run_dir.remove()
+                {
+                    tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
+                }
+            }
+        }
+    }
+}
+
+enum Slot {
+    Idle(Box<RunSession>),
+    Busy,
+}
+
+fn table() -> MutexGuard<'static, Option<HashMap<String, Slot>>> {
+    SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Proof that this request owns the run's slot. Dropping it without handing the
+/// session back (cancellation, failure) frees the slot.
+pub(super) struct Reservation {
+    run_id: String,
+    armed: bool,
+}
+
+pub(super) enum Taken {
+    Session(Box<RunSession>),
+    Absent,
+}
+
+/// # Errors
+/// Another request of the same run is still working on its session.
+pub(super) fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
+    let mut guard = table();
+    let slots = guard.get_or_insert_with(HashMap::new);
+    let taken = match slots.remove(run_id) {
+        Some(Slot::Busy) => {
+            slots.insert(run_id.to_owned(), Slot::Busy);
+            return Err(format!("{run_id} already has a request in flight"));
+        }
+        Some(Slot::Idle(session)) => Taken::Session(session),
+        None => Taken::Absent,
+    };
+    IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    slots.insert(run_id.to_owned(), Slot::Busy);
+    Ok((
+        Reservation {
+            run_id: run_id.to_owned(),
+            armed: true,
+        },
+        taken,
+    ))
+}
+
+impl Reservation {
+    /// Gives the session back. If the run ended while the request ran, the slot is
+    /// gone and the session is retired instead of being kept for nobody.
+    pub(super) fn put(mut self, session: Box<RunSession>) {
+        self.armed = false;
+        let kept = {
+            let mut guard = table();
+            let slots = guard.get_or_insert_with(HashMap::new);
+            match slots.get(&self.run_id) {
+                Some(Slot::Busy) => {
+                    slots.insert(self.run_id.clone(), Slot::Idle(session));
+                    None
+                }
+                _ => Some(session),
+            }
+        };
+        drop(kept);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Last, so a session dropped by the same request is already retiring.
+        let _decrement = Decrement;
+        if self.armed {
+            let mut guard = table();
+            if let Some(slots) = guard.as_mut()
+                && matches!(slots.get(&self.run_id), Some(Slot::Busy))
+            {
+                slots.remove(&self.run_id);
+            }
+            drop(guard);
+            // The run ended while this request had no session left to carry that out.
+            if ended().as_mut().is_some_and(|set| set.remove(&self.run_id)) {
+                remove_run_dir(&self.run_id);
+            }
+        }
+    }
+}
+
+fn remove_run_dir(run_id: &str) {
+    if let Some(host) = host_services()
+        && let Err(error) = host.run_dir(run_id).remove()
+    {
+        tracing::warn!(%error, run = run_id, "could not remove a Claude Agent SDK run directory");
+    }
+}
+
+/// The run ended (a terminal phase) or its thread was deleted: end its session and
+/// Claude Code process group, and remove its transcript copy and binding. Safe for a
+/// run that never used the SDK. For a run that only stopped for a restart, nothing
+/// calls this: its copy stays so that it can be resumed.
+pub fn release_run(run_id: &str) {
+    // Marked before the slot is taken, so that a request that finishes in between and
+    // finds no slot retires its session with the copy.
+    ended()
+        .get_or_insert_with(HashSet::new)
+        .insert(run_id.to_owned());
+    let slot = table().as_mut().and_then(|slots| slots.remove(run_id));
+    if slot.is_some() {
+        // The session's own drop removes the copy once its processes are confirmed gone.
+        drop(slot);
+    } else {
+        if let Some(set) = ended().as_mut() {
+            set.remove(run_id);
+        }
+        remove_run_dir(run_id);
+    }
+}
+
+/// A planned stop of the whole core: every idle session's processes end gracefully,
+/// every run's copy and binding stay, and the bindings record that this core no
+/// longer owns them. A session in the middle of a step is left to its request.
+pub async fn suspend_all() {
+    let idle: Vec<RunSession> = {
+        let mut guard = table();
+        let Some(slots) = guard.as_mut() else {
+            return;
+        };
+        let ids: Vec<String> = slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Idle(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| match slots.remove(&id) {
+                Some(Slot::Idle(session)) => Some(*session),
+                _ => None,
+            })
+            .collect()
+    };
+    for session in idle {
+        session.suspend().await;
+    }
+}
+
+/// Waits until every session ended by [`release_run`] is confirmed stopped and its
+/// directory is removed. For a graceful core stop and for tests: a terminal run
+/// returns before its process group is confirmed gone.
+pub async fn wait_retired() {
+    // A request abandoned by the end of its run (up to 30 s) is dropped on its own
+    // task; its session starts retiring only then.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let tasks = std::mem::take(&mut *RETIRING.lock().unwrap_or_else(PoisonError::into_inner));
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+struct Decrement;
+
+impl Drop for Decrement {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Number of runs that currently hold a session (or a request on one).
+pub fn live_sessions() -> usize {
+    table().as_ref().map_or(0, HashMap::len)
+}
+
+/// Removes the session directories of processes that are gone (a crash or a kill).
+/// Sessions cannot be resumed in this build, so each such copy is garbage. A
+/// directory whose process is still alive is another core and is left alone.
+fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let own = std::process::id().to_string();
+    let mut removed = 0;
+    let mut first_error = None;
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        // Only per-process scratch directories are named by a pid; `runs` holds the
+        // persistent copies of runs that may still be resumed.
+        if !name.is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let alive = name.is_some_and(|name| name != own && Path::new("/proc").join(name).exists());
+        if alive {
+            continue;
+        }
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(removed), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_cores_session_copies_are_removed_and_a_live_one_is_left() {
+        let base = tempfile::tempdir().unwrap();
+        // pid 0 is never a process; the parent of this test process is alive.
+        let dead = base.path().join("4294967295");
+        let alive = base
+            .path()
+            .join(std::os::unix::process::parent_id().to_string());
+        let own = base.path().join(std::process::id().to_string());
+        for dir in [&dead, &alive, &own] {
+            std::fs::create_dir_all(dir.join("session")).unwrap();
+        }
+        let runs = base.path().join("runs").join("a-run");
+        std::fs::create_dir_all(&runs).unwrap();
+        assert_eq!(sweep_stale_sessions(base.path()).unwrap(), 2);
+        assert!(runs.exists(), "the persistent copies of runs are not swept");
+        assert!(!dead.exists(), "a dead process's copy is garbage");
+        assert!(
+            !own.exists(),
+            "this pid's directory is from an earlier incarnation"
+        );
+        assert!(
+            alive.exists(),
+            "a live core's copies are not ours to remove"
+        );
+        assert_eq!(
+            sweep_stale_sessions(&base.path().join("absent")).unwrap(),
+            0
+        );
+    }
+}

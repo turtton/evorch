@@ -69,10 +69,10 @@ impl Screen {
     }
 }
 
-fn band_label(count: usize, unread: usize) -> String {
+pub(super) fn band_label(count: usize, unread: usize) -> String {
     match unread {
-        0 => format!("Finished subagents: {count}"),
-        unread => format!("Finished subagents: {count}, {unread} unread"),
+        0 => format!("Finished: {count}"),
+        unread => format!("Finished: {count}, {unread} unread"),
     }
 }
 
@@ -268,8 +268,10 @@ fn the_list_keeps_the_tab_without_a_pane_and_splits_when_one_runs() {
     screen.list_kids(&kids);
     let band = screen.rect(&band_label(2, 2));
     let list = band.top() - SP_1 - tab.top();
+    let filter = screen.rect("Agents scope: All").height();
     assert!(
-        (list - tab.height() * SPLIT_FRACTION).abs() <= 3.0,
+        list >= tab.height() * SPLIT_FRACTION + filter - 3.0
+            && list <= tab.height() * SPLIT_FRACTION + 3.0 * filter,
         "the list is {list} of {}",
         tab.height()
     );
@@ -286,7 +288,11 @@ fn focus_window(screen: &mut Screen) {
     screen.harness.run_steps(3);
 }
 
-fn candidate_name(id: &str, phase: crate::theme::tokens::ThreadRunPhase, unread: bool) -> String {
+pub(super) fn candidate_name(
+    id: &str,
+    phase: crate::theme::tokens::ThreadRunPhase,
+    unread: bool,
+) -> String {
     let unread = if unread { ", unread" } else { "" };
     format!(
         "{}, {}{unread}",

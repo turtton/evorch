@@ -50,6 +50,7 @@ const PROVIDER_KEYS: &[&str] = &[
     "default_model",
     "edit_tool",
     "show_quota",
+    "backend",
 ];
 const KEYRING_KEYS: &[&str] = &["type", "service", "account"];
 const MODEL_ENTRY_KEYS: &[&str] = &[

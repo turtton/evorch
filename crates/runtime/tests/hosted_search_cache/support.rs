@@ -40,6 +40,7 @@ pub(super) async fn model(
                 default_model: MODEL.into(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         routing: config::RoutingConfig {

@@ -1,0 +1,644 @@
+//! Shared rig of the Claude Agent SDK backend E2E (ADR 0048): the real routing
+//! factory, the real runtime and agent loop, the pinned bundle in the product
+//! sandbox, and an offline loopback mock of the Messages API as the only upstream.
+//!
+//! The bundle is required: without `EVORCH_CLAUDE_AGENT_SDK_BUNDLE` a test fails
+//! with how to get it. Nothing here skips.
+#![allow(dead_code)]
+
+pub mod continuity;
+#[path = "../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
+pub mod mock;
+#[path = "../../../providers/tests/claude_agent_sdk_bridge/tree.rs"]
+pub mod tree;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use config::types::AgentSdkOfflineMock;
+use config::{
+    ApiProtocolConfig, Config, CredentialRefConfig, ProviderBackendConfig, ProviderProfileConfig,
+    ProviderTypeConfig, RouteCandidateConfig,
+};
+use event_bus::{AgentRunPhase, EventBus};
+use routing::{ComposeDeps, MapEnv};
+use runtime::{AgentRuntime, ModelPreference, Role, RunConfig, RunId};
+use sandbox::SpawnLedger;
+use serde_json::{Value, json};
+use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolImage, ToolResult};
+
+pub const MODEL: &str = "claude-sonnet-4-6";
+pub const PROFILE: &str = "claude";
+
+// The names the worker role is shown, bound to the behaviours the scenarios need:
+// text, an image, an output far over the limit, and an error.
+pub const READ: &str = "read";
+pub const SHOT: &str = "grep";
+pub const BIG: &str = "write";
+pub const FAIL: &str = "edit";
+
+/// A valid PNG of about 3.9 MB (the host's tools accept images up to 3,932,160
+/// bytes): stored (uncompressed) deflate blocks of pseudo-random pixels, so it stays
+/// this large. Its base64 form is about 5.2 MB, above one IPC frame.
+pub fn huge_png() -> Vec<u8> {
+    const WIDTH: u32 = 1024;
+    const HEIGHT: u32 = 1270;
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut raw = Vec::with_capacity((1 + 3 * WIDTH as usize) * HEIGHT as usize);
+    for _ in 0..HEIGHT {
+        raw.extend_from_slice(&[0u8]);
+        for _ in 0..3 * WIDTH {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw.push((state >> 24) as u8);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(block) = chunks.next() {
+        zlib.push(u8::from(chunks.peek().is_none()));
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let crc = |bytes: &[u8]| {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    };
+    let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc(&body).to_be_bytes());
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend_from_slice(&WIDTH.to_be_bytes());
+    header.extend_from_slice(&HEIGHT.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// A 1x1 PNG.
+pub const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// What every host tool of the rig says about itself, as the catalog must carry it.
+pub const HOST_TOOL_DESCRIPTION: &str = "A host tool of the SDK backend E2E";
+
+pub fn host_tool_schema() -> Value {
+    json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
+}
+
+/// The schema of `read` in a later build: one more optional argument.
+pub fn changed_read_schema() -> Value {
+    json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]})
+}
+
+pub fn bundle_dir() -> PathBuf {
+    std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE")
+        .map(PathBuf::from)
+        .expect(
+            "EVORCH_CLAUDE_AGENT_SDK_BUNDLE must name the output of \
+             `nix build .#claude-agent-sdk-bridge`; these tests never skip",
+        )
+}
+
+/// What the host tools were asked to do, in order: the one record that shows a tool
+/// ran (or did not).
+#[derive(Default)]
+pub struct Executed(Mutex<Vec<(String, Value)>>);
+
+impl Executed {
+    pub fn calls(&self) -> Vec<(String, Value)> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Read,
+    Shot,
+    Big,
+    Fail,
+}
+
+struct HostTool {
+    name: &'static str,
+    kind: Kind,
+    executed: Arc<Executed>,
+    /// The schema a later build gives `read`.
+    changed_schema: bool,
+}
+
+#[async_trait::async_trait]
+impl Tool for HostTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        HOST_TOOL_DESCRIPTION
+    }
+
+    fn schema(&self) -> Value {
+        if self.changed_schema && matches!(self.kind, Kind::Read) {
+            return changed_read_schema();
+        }
+        host_tool_schema()
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+
+    async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        self.executed
+            .0
+            .lock()
+            .unwrap()
+            .push((self.name.to_owned(), input.clone()));
+        let path = input["path"].as_str().unwrap_or_default();
+        Ok(match self.kind {
+            Kind::Read => ToolResult::success(format!("contents of {path}")),
+            // The path `huge.png` asks for an image near the host's own limit.
+            Kind::Shot => ToolResult::success("a screenshot").with_image(ToolImage {
+                media_type: "image/png".into(),
+                data: if path == "huge.png" {
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, huge_png())
+                } else {
+                    PNG.into()
+                },
+                path: None,
+            }),
+            Kind::Big => ToolResult::success("line of a long output\n".repeat(60_000)),
+            Kind::Fail => ToolResult::error(format!("could not read {path}")),
+        })
+    }
+}
+
+pub fn host_tools(executed: &Arc<Executed>) -> Vec<Arc<dyn Tool>> {
+    host_tools_of(executed, false)
+}
+
+/// The same tools as a later build ships them: `read` takes one more argument.
+pub fn host_tools_of(executed: &Arc<Executed>, changed_read: bool) -> Vec<Arc<dyn Tool>> {
+    [
+        (READ, Kind::Read),
+        (SHOT, Kind::Shot),
+        (BIG, Kind::Big),
+        (FAIL, Kind::Fail),
+    ]
+    .into_iter()
+    .map(|(name, kind)| {
+        Arc::new(HostTool {
+            name,
+            kind,
+            executed: executed.clone(),
+            changed_schema: changed_read,
+        }) as Arc<dyn Tool>
+    })
+    .collect()
+}
+
+pub struct Process {
+    pub runtime: AgentRuntime,
+    pub bus: Arc<EventBus>,
+}
+
+pub struct Rig {
+    pub runtime: AgentRuntime,
+    pub bus: Arc<EventBus>,
+    pub mock: mock::Mock,
+    pub ledger: SpawnLedger,
+    pub executed: Arc<Executed>,
+    pub dir: test_socket_dir::SplitDir,
+    pub work_base: PathBuf,
+    pub db: Option<storage::Storage>,
+}
+
+/// The profile config of the SDK backend against a loopback mock.
+pub fn sdk_profile(mock: &mock::Mock, ca: PathBuf) -> ProviderProfileConfig {
+    ProviderProfileConfig {
+        provider_type: ProviderTypeConfig::AnthropicSubscription,
+        api_protocol: ApiProtocolConfig::AnthropicMessages,
+        credential: CredentialRefConfig::Keyring {
+            service: "evorch".into(),
+            account: PROFILE.into(),
+        },
+        models: vec![config::ModelEntryConfig::enabled(MODEL)],
+        default_model: MODEL.into(),
+        backend: Some(ProviderBackendConfig::AgentSdk {
+            offline_mock: AgentSdkOfflineMock {
+                bundle: bundle_dir(),
+                address: mock.addr,
+                ca_file: ca,
+            },
+        }),
+        ..Default::default()
+    }
+}
+
+pub fn config_with(profile: ProviderProfileConfig) -> Config {
+    let mut config = Config::default();
+    config.providers.insert(PROFILE.into(), profile);
+    config.providers.get_mut(PROFILE).unwrap().models[0].preset = Some("output-limit".into());
+    config.model_presets.insert(
+        "output-limit".into(),
+        config::ModelPresetConfig {
+            max_output_tokens: Some(64_000),
+            ..Default::default()
+        },
+    );
+    config.routing.routes.insert(
+        "worker".into(),
+        vec![RouteCandidateConfig {
+            profile: PROFILE.into(),
+            model: None,
+            auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }],
+    );
+    config
+}
+
+pub fn compose_model(
+    config: &Config,
+    bus: &Arc<EventBus>,
+) -> Result<Arc<runtime::compose::RoutedModel>, runtime::compose::CompositionError> {
+    runtime::compose::compose_routed_model(
+        config,
+        ComposeDeps {
+            credential_store: Arc::new(
+                sandbox::credential::FileCredentialStore::open(
+                    tempfile::tempdir().unwrap().keep().join("credentials"),
+                )
+                .unwrap(),
+            ),
+            event_bus: Some(bus.clone()),
+            env: Arc::new(MapEnv::from_iter([("UNUSED", "x")])),
+            catalog: model::ModelCatalog::new(),
+            factory: routing::factory::FactoryOptions::default(),
+        },
+        Some(test_support::model_catalog_dir()),
+    )
+}
+
+/// Fixed instructions: the same text every turn, as the cache contract needs.
+pub fn prompts() -> Arc<runtime::SystemPromptCatalog> {
+    let mut catalog = runtime::SystemPromptCatalog::builder();
+    for role in [
+        Role::Orchestrator,
+        Role::Explorer,
+        Role::WebResearcher,
+        Role::Worker,
+        Role::Reviewer,
+        Role::Planner,
+        Role::Evaluator,
+    ] {
+        catalog = catalog.role_baseline(role, "You are the worker of the SDK backend E2E.");
+    }
+    for family in [
+        "family-claude",
+        "family-openai-reasoning",
+        "family-gpt",
+        "family-gemini",
+        "family-kimi",
+        "family-generic",
+    ] {
+        catalog = catalog.family_section(family, "Use tools and preserve context");
+    }
+    Arc::new(catalog.build().unwrap())
+}
+
+impl Rig {
+    pub async fn start() -> Self {
+        Self::start_with(|_, _| {}).await
+    }
+
+    /// `configure` may add an approval gate or a policy to the executor.
+    pub async fn start_with(configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>)) -> Self {
+        Self::start_inner(false, configure, |_| {}).await
+    }
+
+    /// `adjust` may change the configuration before the model is composed from it.
+    pub async fn start_configured(adjust: impl FnOnce(&mut Config)) -> Self {
+        Self::start_inner(false, |_, _| {}, adjust).await
+    }
+
+    /// The product's own instructions (the real prompt catalog) and tools (the standard
+    /// tool set plus the runtime's meta operations) instead of the test tools.
+    pub async fn start_product() -> Self {
+        Self::start_inner(true, |_, _| {}, |_| {}).await
+    }
+
+    async fn start_inner(
+        product: bool,
+        configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
+        adjust: impl FnOnce(&mut Config),
+    ) -> Self {
+        let mock = mock::Mock::start().await;
+        let dir = test_socket_dir::SplitDir::new();
+        let ca = dir.sockets().join("mock-ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
+        let ledger = SpawnLedger::new();
+        let work_base = dir.sockets().join("sdk");
+        providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), &work_base)
+            .unwrap();
+        let bus = Arc::new(EventBus::new(1024));
+        let mut config = config_with(sdk_profile(&mock, ca));
+        adjust(&mut config);
+        let model = compose_model(&config, &bus).expect("the SDK profile composes");
+        let executed = Arc::new(Executed::default());
+        let mut executor = if product {
+            ToolExecutor::with_standard_tools(
+                bus.clone(),
+                Arc::new(sandbox::DirectSandbox::new_unchecked()),
+            )
+        } else {
+            ToolExecutor::new(bus.clone())
+        };
+        if !product {
+            for tool in host_tools(&executed) {
+                executor.register(tool).unwrap();
+            }
+        }
+        configure(&mut executor, &bus);
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model);
+        let runtime = if product {
+            runtime
+                .with_config_prompts(&runtime::CatalogBuildInput {
+                    config: &config,
+                    user_presets_dir: None,
+                    available_agents: &[],
+                    available_skills: &[],
+                })
+                .expect("the product prompt catalog builds")
+        } else {
+            runtime.with_system_prompts(prompts())
+        };
+        Self {
+            runtime,
+            bus,
+            mock,
+            ledger,
+            executed,
+            dir,
+            work_base,
+            db: None,
+        }
+    }
+
+    pub fn spawn(&self, prompt: &str) -> RunId {
+        self.spawn_with_effort(prompt, None)
+    }
+
+    /// The process a restart brings up: a new runtime over the same storage and the same
+    /// offline mock, with its own bus and composed model. `changed_read` gives `read` the
+    /// schema a later build ships. The SDK sessions and their copies belong to the host's
+    /// static services and to disk, which is what a real restart leaves behind.
+    pub fn next_process(&self, changed_read: bool) -> Process {
+        let bus = Arc::new(EventBus::new(1024));
+        let ca = self.dir.sockets().join("mock-ca.pem");
+        let config = config_with(sdk_profile(&self.mock, ca));
+        let model = compose_model(&config, &bus).expect("the SDK profile composes");
+        let mut executor = ToolExecutor::new(bus.clone());
+        for tool in host_tools_of(&self.executed, changed_read) {
+            executor.register(tool).unwrap();
+        }
+        let db = self.db.as_ref().expect("a restart needs storage");
+        let storage_config = storage::StorageConfig {
+            db_path: self.dir.path().join("sdk-e2e.db"),
+            ..Default::default()
+        };
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model)
+            .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
+            .with_system_prompts(prompts());
+        Process { runtime, bus }
+    }
+
+    /// Like [`Self::spawn`], but the model is chosen by the worker role's route, so the
+    /// role's generation settings apply.
+    pub fn spawn_routed(&self, prompt: &str) -> RunId {
+        self.runtime
+            .delegate_background(Role::Worker, prompt.to_owned(), RunConfig::default())
+    }
+
+    pub fn spawn_with_effort(&self, prompt: &str, effort: Option<&str>) -> RunId {
+        self.spawn_model(prompt, MODEL, effort)
+    }
+
+    /// Like [`Self::spawn_with_effort`] for any model the profile lists.
+    pub fn spawn_model(&self, prompt: &str, model: &str, effort: Option<&str>) -> RunId {
+        self.runtime.delegate_background(
+            Role::Worker,
+            prompt.to_owned(),
+            RunConfig {
+                model_preference: Some(ModelPreference {
+                    profile: PROFILE.into(),
+                    model: Some(model.into()),
+                    reasoning_effort: effort.map(str::to_owned),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                }),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub async fn finish(&self, run: RunId) -> AgentRunPhase {
+        self.runtime.wait(run).await.expect("the run ends")
+    }
+
+    /// Every process that descends from this test process.
+    pub fn children(&self) -> Vec<tree::Proc> {
+        let mut all = tree::tree(std::process::id());
+        all.retain(|p| p.pid != std::process::id());
+        all
+    }
+
+    /// Every path under the session directories this core still holds, for a message
+    /// that says what was left behind.
+    pub fn session_dir_files(&self) -> Vec<PathBuf> {
+        fn walk(path: &std::path::Path, out: &mut Vec<PathBuf>) {
+            out.push(path.to_owned());
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                walk(&entry.path(), out);
+            }
+        }
+        let mut out = Vec::new();
+        self.session_dirs()
+            .iter()
+            .for_each(|dir| walk(dir, &mut out));
+        out
+    }
+
+    /// The session directories this core still holds.
+    pub fn session_dirs(&self) -> Vec<PathBuf> {
+        let own = self.work_base.join(std::process::id().to_string());
+        std::fs::read_dir(own)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// The runs' persistent copies (transcript and binding): what outlives a session.
+    pub fn copy_dirs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.work_base.join("runs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// The copy directory whose binding names `run`.
+    pub fn copy_of(&self, run: RunId) -> Option<PathBuf> {
+        self.copy_dirs().into_iter().find(|dir| {
+            std::fs::read(dir.join("binding.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|binding| binding["run_id"] == run.to_string())
+        })
+    }
+
+    /// Waits for every ended session to be confirmed stopped and its copy removed,
+    /// then for the ledger to account for every child.
+    pub async fn settle(&self) {
+        providers::provider::claude_agent_sdk::wait_retired().await;
+        self.ledger
+            .reap_all_children()
+            .await
+            .expect("every registered child reaped");
+        let stats = self.ledger.child_stats();
+        assert_eq!(stats.unconfirmed, 0);
+        assert_eq!(stats.registered, stats.reaped);
+    }
+}
+
+/// Waits for `run` to reach `phase`; any other terminal phase is a failure.
+pub async fn until_phase(events: &mut event_bus::EventReceiver, run: RunId, phase: AgentRunPhase) {
+    use event_bus::{EventKind, LifecycleEvent};
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            &event.kind
+            && run_id == &run.to_string()
+        {
+            if *to == phase {
+                return;
+            }
+            assert!(
+                !matches!(
+                    to,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                ),
+                "the run ended as {to:?} while waiting for {phase:?}: {event:?}"
+            );
+        }
+    }
+}
+
+impl Rig {
+    /// Persistence for chat runs, which need a run store.
+    pub fn with_storage(mut self) -> Self {
+        let config = storage::StorageConfig {
+            db_path: self.dir.path().join("sdk-e2e.db"),
+            ..Default::default()
+        };
+        let db = storage::Storage::open(config.clone()).unwrap();
+        self.runtime = self
+            .runtime
+            .clone()
+            .with_run_store(runtime::RunStore::open(&config, db.handle()).unwrap());
+        self.db = Some(db);
+        self
+    }
+
+    /// A chat run that stays alive between turns, holding its session.
+    pub fn chat(&self, name: &str, prompt: &str) -> RunId {
+        self.chat_as(Role::Worker, name, prompt)
+    }
+
+    pub fn chat_as(&self, role: Role, name: &str, prompt: &str) -> RunId {
+        self.runtime
+            .delegate_chat(
+                name,
+                role,
+                prompt.to_owned(),
+                RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    model_preference: Some(ModelPreference {
+                        profile: PROFILE.into(),
+                        model: Some(MODEL.into()),
+                        reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("the chat starts")
+    }
+}
+
+/// Waits for the next approval request of a tool call.
+pub async fn until_approval(events: &mut event_bus::EventReceiver) {
+    loop {
+        let event = events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Tool(event_bus::ToolEvent::ApprovalRequested { .. })
+        ) {
+            return;
+        }
+    }
+}
+
+/// An approval gate that asks before every `read`; the registry is handed out so a test
+/// can answer the request.
+pub fn gate_on_read(
+    registry: &mut Option<Arc<sandbox::approval::ApprovalRegistry>>,
+) -> impl FnOnce(&mut ToolExecutor, &Arc<EventBus>) + '_ {
+    move |executor, bus| {
+        let gate = sandbox::ApprovalGate::new(bus.clone(), std::time::Duration::from_secs(300));
+        *registry = Some(gate.registry());
+        executor.set_approval_gate(gate);
+        executor.set_policy(
+            sandbox::ApprovalPolicy::standard(sandbox::ApprovalMode::OnRequest)
+                .with_override(READ, sandbox::PolicyDecision::Ask),
+        );
+    }
+}

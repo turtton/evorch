@@ -21,6 +21,7 @@ use tokio::sync::{Notify, watch};
 use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
 const MODEL: &str = "mock-model";
 const THREAD: &str = "harness-cache";
+const HOUR: i64 = 3_600_000_000_000;
 #[derive(Default)]
 struct Gate {
     started: Notify,
@@ -502,7 +503,7 @@ enum ReminderRoute {
 }
 
 impl World {
-    fn arm_reminder(&self, agent: bool) -> storage::reminders::Reminder {
+    fn arm_reminder(&self, agent: bool, series: bool) -> storage::reminders::Reminder {
         use storage::reminders::*;
         let writer = self.store.handle();
         writer
@@ -511,22 +512,44 @@ impl World {
                 ..Default::default()
             }])
             .unwrap();
+        let creator = if agent {
+            ReminderCreator::Agent {
+                run_id: "run-registering-root".into(),
+                role: "Orchestrator".into(),
+            }
+        } else {
+            ReminderCreator::Human
+        };
+        let body = "Run the scheduled read-only inspection".to_owned();
+        if series {
+            // Registered through the internal writer; the tool surface is not involved.
+            return writer
+                .create_reminder_series(
+                    NewReminderSeries {
+                        project_id: "project".into(),
+                        thread_id: THREAD.into(),
+                        creator,
+                        creation_key: "registration-operation".into(),
+                        body,
+                        pattern: ReminderPattern::parse("every 1h").unwrap(),
+                        timezone: None,
+                        host_zone: None,
+                        end: ReminderEnd::Count(5),
+                    },
+                    100,
+                    writer.observe_reminder_archive().unwrap(),
+                )
+                .unwrap();
+        }
         writer
             .create_reminder(
                 NewReminder {
                     project_id: "project".into(),
                     thread_id: THREAD.into(),
-                    creator: if agent {
-                        ReminderCreator::Agent {
-                            run_id: "run-registering-root".into(),
-                            role: "Orchestrator".into(),
-                        }
-                    } else {
-                        ReminderCreator::Human
-                    },
+                    creator,
                     creation_key: "registration-operation".into(),
                     time: ReminderTime::Absolute(100 + REMINDER_MIN_DELAY_NS),
-                    body: "Run the scheduled read-only inspection".into(),
+                    body,
                 },
                 100,
                 writer.observe_reminder_archive().unwrap(),
@@ -582,14 +605,16 @@ impl World {
     }
 }
 
-async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
+/// `series`: the reminder is a five-occurrence hourly series whose first three occurrences
+/// elapsed while the core was away, so one input stands for three.
+async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool, series: bool) {
     use storage::reminders::*;
     let done = route == ReminderRoute::Restart;
     let mut w = World::with_seed_tool(done, true).await;
     if done {
         w.runtime.wait(w.run).await.unwrap();
     }
-    let notice = w.arm_reminder(agent);
+    let notice = w.arm_reminder(agent, series);
     let before = w.requests();
     let saved = storage::Database::open(&w.config)
         .unwrap()
@@ -606,6 +631,7 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
     let work =
         ScriptedResponse::tool_call("scheduled-work", MODEL, 0, "scheduled-read", "read", ["{}"]);
     let after_work = text("scheduled work complete");
+    let next_turn = text("next normal turn");
     if route == ReminderRoute::Running {
         w.mock.enqueue(vec![
             ScriptedResponse::tool_call(
@@ -626,7 +652,8 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
     } else {
         w.mock.enqueue(vec![work, after_work]);
     }
-    let now = notice.due_at_ns + 42;
+    let away = if series { 2 * HOUR } else { 0 };
+    let now = notice.due_at_ns + away + 42;
     w.host.now.store(now, Ordering::SeqCst);
     let mut queued = w.host.resolves.subscribe();
     let worker = w.runtime.bind_lane_delivery_host(w.host.clone()).unwrap();
@@ -677,7 +704,15 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
         assert_eq!(data["creator"]["kind"], "human");
     }
     assert_eq!(data["due_at_ns"], notice.due_at_ns);
-    assert_eq!(data["late_ns"], 42);
+    assert_eq!(data["late_ns"], away + 42);
+    if series {
+        assert_eq!(data["recurring"]["first_occurrence"], 1);
+        assert_eq!(data["recurring"]["last_occurrence"], 3);
+        assert_eq!(data["recurring"]["covered_count"], 3);
+        assert_eq!(data["recurring"]["final"], false);
+    } else {
+        assert!(data.get("recurring").is_none());
+    }
     if done {
         assert_eq!(messages[messages.len() - 2]["content"], "initial answer");
         assert_eq!(data["delay_reason"], "startup_overdue");
@@ -739,14 +774,59 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
         })
     );
 
+    if series {
+        // The next occurrence was created by the same receipt, on the original grid.
+        let next = w
+            .store
+            .handle()
+            .reminder(THREAD.into(), format!("{}-4", current.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (next.state, next.due_at_ns),
+            (ReminderState::Scheduled, 100 + 4 * HOUR)
+        );
+    }
     let after = w.requests();
     assert_eq!(after.len(), first + 2);
+    // However many occurrences elapsed, exactly one reminder input entered the history.
+    let reminder_inputs = after[first + 1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("[Scheduled "))
+        })
+        .count();
+    assert_eq!(reminder_inputs, 1);
     assert!(
         after[first + 1]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| m["tool_call_id"] == "scheduled-read")
+    );
+    // The next ordinary turn is a plain append: it keeps the reminder input, the tool
+    // result and everything before them, and a later turn adds no second reminder input.
+    w.mock.enqueue(vec![next_turn]);
+    w.runtime
+        .send_message(w.run, "ordinary follow-up".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    let after = w.requests();
+    assert_eq!(after.len(), first + 3);
+    let follow_up = after[first + 2]["messages"].as_array().unwrap();
+    assert_eq!(follow_up.last().unwrap()["content"], "ordinary follow-up");
+    assert_eq!(
+        follow_up
+            .iter()
+            .filter(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("[Scheduled ")))
+            .count(),
+        1
     );
     for pair in after.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
@@ -766,28 +846,46 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
 
 #[tokio::test]
 async fn scheduled_reminder_at_running_tool_boundary_preserves_cache() {
-    exercise_scheduled_reminder_cache(ReminderRoute::Running, false).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Running, false, false).await;
 }
 #[tokio::test]
 async fn scheduled_reminder_to_waiting_root_preserves_cache() {
-    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, false).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, false, false).await;
 }
 #[tokio::test]
 async fn overdue_scheduled_reminder_is_first_request_after_same_build_restart_and_preserves_cache()
 {
-    exercise_scheduled_reminder_cache(ReminderRoute::Restart, false).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Restart, false, false).await;
 }
 
 #[tokio::test]
 async fn scheduled_agent_reminder_at_running_tool_boundary_preserves_cache() {
-    exercise_scheduled_reminder_cache(ReminderRoute::Running, true).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Running, true, false).await;
 }
 #[tokio::test]
 async fn scheduled_agent_reminder_to_waiting_root_preserves_cache() {
-    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, true).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, true, false).await;
 }
 #[tokio::test]
 async fn overdue_scheduled_agent_reminder_is_first_request_after_same_build_restart_and_preserves_cache()
  {
-    exercise_scheduled_reminder_cache(ReminderRoute::Restart, true).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Restart, true, false).await;
+}
+
+#[tokio::test]
+async fn recurring_reminder_after_a_gap_at_running_tool_boundary_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Running, false, true).await;
+}
+#[tokio::test]
+async fn recurring_reminder_after_a_gap_to_waiting_root_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, false, true).await;
+}
+#[tokio::test]
+async fn overdue_recurring_reminder_is_first_request_after_same_build_restart_and_preserves_cache()
+{
+    exercise_scheduled_reminder_cache(ReminderRoute::Restart, false, true).await;
+}
+#[tokio::test]
+async fn recurring_agent_reminder_after_a_gap_to_waiting_root_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, true, true).await;
 }

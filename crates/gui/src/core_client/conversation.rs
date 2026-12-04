@@ -374,10 +374,15 @@ pub fn show(
                     // embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    if let Some(model) = reminders {
-                        super::reminders::band(ui, model, &project, &thread, effects);
-                    }
-                    composer::composer(ui, pane, io, &project, &thread, activity, effects);
+                    composer::composer(
+                        ui,
+                        pane,
+                        io,
+                        &project,
+                        &thread,
+                        (activity, reminders),
+                        effects,
+                    );
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
                     status_strip(
                         ui,
