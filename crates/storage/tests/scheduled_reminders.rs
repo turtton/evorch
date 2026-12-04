@@ -1171,6 +1171,8 @@ fn a_reminder_pending_before_the_upgrade_is_delivered_once_unchanged() {
     };
     let conn = db.sql();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn.execute_batch(include_str!("../undo/undo_v105.sql"))
+        .unwrap();
     conn.execute_batch(include_str!("../undo/undo_v104.sql"))
         .unwrap();
     conn.pragma_update(None, "user_version", 103).unwrap();

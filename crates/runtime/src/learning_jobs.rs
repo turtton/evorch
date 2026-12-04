@@ -221,7 +221,17 @@ impl LearningJobQueue {
 
     /// Dedup claim, `Pending` job and immutable evidence in one transaction.
     pub fn admit(&self, request: AdmitRequest) -> Result<LearningAdmission, StorageError> {
-        self.writer.admit_learning_job(
+        self.admit_fenced(request, None)
+    }
+
+    /// [`Self::admit`] that a caller can withdraw by setting `fence`; the writer reads it
+    /// inside the admission transaction (see `StorageHandle::admit_learning_job_fenced`).
+    pub fn admit_fenced(
+        &self,
+        request: AdmitRequest,
+        fence: Option<Arc<storage::learning_jobs::AdmissionFence>>,
+    ) -> Result<LearningAdmission, StorageError> {
+        self.writer.admit_learning_job_fenced(
             NewLearningJob {
                 task_id: request.task_id,
                 roots: request.roots,
@@ -236,6 +246,7 @@ impl LearningJobQueue {
                 progress: request.progress,
             },
             self.now(),
+            fence,
         )
     }
 

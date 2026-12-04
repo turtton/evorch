@@ -31,6 +31,7 @@ fn admit(db: &Database, id: &str, who: &str) {
                 progress: Vec::new(),
             }),
             0,
+            None,
         ),
     )
     .unwrap();

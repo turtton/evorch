@@ -11,6 +11,9 @@ pub enum MemoryStatus {
     Validated,
     Promoted,
     Rejected,
+    /// A promoted lesson a reviewed operation took out of use. Its history stays; it is no
+    /// longer injected, searched as active, or open to favorite changes.
+    Retired,
 }
 
 impl MemoryStatus {
@@ -20,6 +23,7 @@ impl MemoryStatus {
             Self::Validated => "validated",
             Self::Promoted => "promoted",
             Self::Rejected => "rejected",
+            Self::Retired => "retired",
         }
     }
 
@@ -29,6 +33,7 @@ impl MemoryStatus {
             "validated" => Ok(Self::Validated),
             "promoted" => Ok(Self::Promoted),
             "rejected" => Ok(Self::Rejected),
+            "retired" => Ok(Self::Retired),
             _ => Err(StorageError::Serialization(format!(
                 "invalid memory status: {value}"
             ))),

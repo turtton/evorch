@@ -6,10 +6,18 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(crate) enum Mutation {
     Candidates(Vec<Lesson>),
     Candidate(Lesson),
-    Validate { id: String, evidence: String },
+    Validate {
+        id: String,
+        evidence: String,
+    },
     Promote(String),
     Reject(String),
-    SetFavorite { id: String, favorite: bool },
+    /// Takes a promoted, non-favorite lesson out of use; the history keeps every row.
+    Retire(String),
+    SetFavorite {
+        id: String,
+        favorite: bool,
+    },
 }
 
 pub(crate) fn append(conn: &Connection, mutation: &Mutation) -> Result<(), StorageError> {
@@ -66,7 +74,10 @@ pub(crate) fn apply(transaction: &Connection, mutation: &Mutation) -> Result<(),
             (lesson.clone(), MemoryStatus::Candidate)
         }
         Mutation::SetFavorite { id, favorite } => return set_favorite(transaction, id, *favorite),
-        Mutation::Validate { id, .. } | Mutation::Promote(id) | Mutation::Reject(id) => {
+        Mutation::Validate { id, .. }
+        | Mutation::Promote(id)
+        | Mutation::Reject(id)
+        | Mutation::Retire(id) => {
             let entry = transaction.query_row("SELECT id, project, task_id, content, evidence, status, scope, favorite FROM memory_entries WHERE id = ?1", [id], entry_row).optional()?.map(decode).transpose()?.ok_or_else(|| invalid("lesson not found"))?;
             let status = match mutation {
                 Mutation::Validate { evidence, .. } => {
@@ -90,6 +101,9 @@ pub(crate) fn apply(transaction: &Connection, mutation: &Mutation) -> Result<(),
                     if entry.status == MemoryStatus::Rejected {
                         return Err(invalid("lesson already rejected"));
                     }
+                    if entry.status == MemoryStatus::Retired {
+                        return Err(invalid("lesson already retired"));
+                    }
                     // A favorite is the user's approval; only clearing it makes the lesson
                     // rejectable, whoever asks (GUI, learning review, any other caller).
                     if entry.favorite {
@@ -98,6 +112,17 @@ pub(crate) fn apply(transaction: &Connection, mutation: &Mutation) -> Result<(),
                         });
                     }
                     MemoryStatus::Rejected
+                }
+                Mutation::Retire(_) => {
+                    if entry.status != MemoryStatus::Promoted {
+                        return Err(invalid("only a promoted lesson can be retired"));
+                    }
+                    if entry.favorite {
+                        return Err(StorageError::LessonFavorite {
+                            id: entry.lesson.id,
+                        });
+                    }
+                    MemoryStatus::Retired
                 }
                 Mutation::Candidate(_) | Mutation::Candidates(_) | Mutation::SetFavorite { .. } => {
                     return Err(invalid("invalid transition"));
@@ -129,8 +154,8 @@ fn set_favorite(transaction: &Connection, id: &str, favorite: bool) -> Result<()
         .map(decode)
         .transpose()?
         .ok_or_else(|| invalid("lesson not found"))?;
-    if entry.status == MemoryStatus::Rejected {
-        return Err(invalid("rejected lessons cannot be favorited"));
+    if matches!(entry.status, MemoryStatus::Rejected | MemoryStatus::Retired) {
+        return Err(invalid("rejected or retired lessons cannot be favorited"));
     }
     if entry.favorite == favorite {
         return Ok(());

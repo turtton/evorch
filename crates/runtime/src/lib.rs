@@ -46,6 +46,7 @@ pub mod lanes;
 pub mod learning;
 pub mod learning_boundary;
 pub mod learning_jobs;
+pub mod learning_manual;
 pub mod learning_suspend;
 pub use memory_lifecycle::ResumedLearning;
 pub use runtime::DisposalAuthority;

@@ -41,6 +41,7 @@ pub const fn status_word(status: MemoryStatus) -> &'static str {
         MemoryStatus::Validated => "validated",
         MemoryStatus::Promoted => "promoted",
         MemoryStatus::Rejected => "rejected",
+        MemoryStatus::Retired => "retired",
     }
 }
 

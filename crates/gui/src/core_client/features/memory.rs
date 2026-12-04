@@ -47,11 +47,12 @@ use workbench_protocol::{
     queries::{PageRequest, Query, QueryReply},
 };
 
-const STATUSES: [MemoryStatus; 4] = [
+const STATUSES: [MemoryStatus; 5] = [
     MemoryStatus::Candidate,
     MemoryStatus::Validated,
     MemoryStatus::Promoted,
     MemoryStatus::Rejected,
+    MemoryStatus::Retired,
 ];
 
 #[derive(Debug, Clone)]
