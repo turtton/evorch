@@ -1,0 +1,352 @@
+#![cfg(target_os = "linux")]
+//! Persistence, resume and reclamation of the `agent-sdk` backend (ADR 0048, PR 1B-b1),
+//! through the real routing factory, runtime and agent loop, the pinned bundle in the
+//! product sandbox, and a loopback mock whose cache is derived from the bytes it receives.
+//!
+//! A core restart is stood in for by `suspend_all`: every session's processes end and
+//! every run's copy and binding stay, which is exactly what a stopped core leaves on
+//! disk. The runtime keeps its conversation, so the next request of a run arrives with
+//! history and no live session, as it does after a restart.
+//!
+//! No test here waits on a clock: each one waits for an event (a phase, an approval
+//! request, the ledger accounting for its children).
+mod claude_agent_sdk_support;
+
+use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
+use claude_agent_sdk_support::*;
+use event_bus::{AgentRunPhase, Event, EventKind};
+use providers::provider::claude_agent_sdk as sdk;
+use runtime::RunId;
+use sandbox::approval::{ApprovalDecision, ApprovalProvenance};
+use serde_json::Value;
+
+/// The counting tolerance of ADR 0048, in the mock's unit (see the cache suite).
+const TOLERANCE_TOKENS: usize = 32;
+
+fn reuses_previous_input(previous: &Recorded, next: &Recorded) -> bool {
+    next.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= previous.prompt_bytes
+}
+
+fn opening(identifier: &str) -> String {
+    format!(
+        "{identifier} opening. {}",
+        "A harmless shared paragraph. ".repeat(100)
+    )
+}
+
+fn binding_of(dir: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join("binding.json")).unwrap()).unwrap()
+}
+
+fn rewrite_binding(dir: &std::path::Path, edit: impl FnOnce(&mut Value)) {
+    let mut binding = binding_of(dir);
+    edit(&mut binding);
+    std::fs::write(
+        dir.join("binding.json"),
+        serde_json::to_vec_pretty(&binding).unwrap(),
+    )
+    .unwrap();
+}
+
+fn error_reason(events: &[Event]) -> String {
+    events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) => reason.clone(),
+            _ => None,
+        })
+        .expect("the run ended in the error phase")
+}
+
+async fn turn(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId, text: &str) {
+    rig.runtime.send_message(run, text.into()).unwrap();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+}
+
+async fn stop(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId) {
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(events, run, AgentRunPhase::Stopped).await;
+}
+
+// Given: a chat that has run two turns and whose core stopped for a restart
+// When: the next turn arrives, and then one more
+// Then: the run resumes from its own copy (same SDK session, the earlier turns come from
+// the SDK's transcript and not from a re-seed), nothing is re-run, and the turn after
+// the boundary reuses the whole input the boundary established.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_chat_resumes_from_its_own_copy_and_the_next_turn_reuses_the_new_prefix() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-restart", &opening("AAAA-1111"));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(&rig, &mut events, run, "second question").await;
+    let session_before =
+        binding_of(&rig.copy_of(run).expect("a copy exists"))["session_id"].clone();
+
+    sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    let copy = rig.copy_of(run).expect("a planned stop keeps the copy");
+    let released = binding_of(&copy);
+    assert_eq!(released["holder"], 0, "no core owns it while stopped");
+    assert_eq!(released["pending"], serde_json::json!([]));
+    assert_eq!(rig.mock.requests().len(), 2);
+
+    turn(&rig, &mut events, run, "third question").await;
+    let resumed = rig.mock.requests();
+    assert_eq!(resumed.len(), 3);
+    let body = resumed[2].body["messages"].to_string();
+    assert!(
+        body.contains("AAAA-1111") && body.contains("second question"),
+        "the SDK's own transcript carried the earlier turns"
+    );
+    assert_eq!(
+        resumed[2].message_count,
+        resumed[1].message_count + 2,
+        "the same conversation grew by one turn: nothing was flattened or re-seeded"
+    );
+    let after = binding_of(&copy);
+    assert_eq!(after["session_id"], session_before, "the same SDK session");
+    assert_eq!(after["holder"], std::process::id());
+    assert_eq!(rig.executed.count(), 0, "nothing was run again");
+
+    turn(&rig, &mut events, run, "fourth question").await;
+    let all = rig.mock.requests();
+    assert_eq!(all.len(), 4);
+    assert!(
+        reuses_previous_input(&all[2], &all[3]),
+        "the turn after the resume reused {} of {} input bytes",
+        all[3].cached_bytes,
+        all[2].prompt_bytes
+    );
+    assert_eq!(all[2].body["tools"], all[3].body["tools"]);
+
+    stop(&rig, &mut events, run).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: a chat whose core stopped for a restart (its copy is on disk, no process)
+// When: the run ends (it is stopped)
+// Then: the copy is removed with it, though no session was alive to remove it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_after_a_restart_leaves_no_copy_and_no_process() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-end", "first question");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    sdk::suspend_all().await;
+    assert!(rig.copy_of(run).is_some());
+
+    stop(&rig, &mut events, run).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.session_dirs().is_empty());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: four chats of which two (A stopped for a restart, D with a live session) belong
+// to a deleted thread, and two (B stopped for a restart, C live) do not
+// When: the deleted threads' runs are released the way a confirmed deletion releases them
+// Then: A's and D's copies and D's processes are gone; B's copy and C's session and
+// conversation are untouched, and C goes on. (The real confirmation path is exercised
+// by `online_retention_bootstrap_terminal_family` in workbench-host.)
+#[tokio::test(flavor = "multi_thread")]
+async fn releasing_deleted_runs_ends_their_sessions_and_copies_and_spares_the_others() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let a = rig.chat("sdk-del-a", &opening("AAAA-1111"));
+    until_phase(&mut events, a, AgentRunPhase::Waiting).await;
+    let b = rig.chat("sdk-del-b", &opening("BBBB-2222"));
+    until_phase(&mut events, b, AgentRunPhase::Waiting).await;
+    sdk::suspend_all().await;
+    let c = rig.chat("sdk-del-c", &opening("CCCC-3333"));
+    until_phase(&mut events, c, AgentRunPhase::Waiting).await;
+    let d = rig.chat("sdk-del-d", &opening("DDDD-4444"));
+    until_phase(&mut events, d, AgentRunPhase::Waiting).await;
+    assert_eq!(rig.copy_dirs().len(), 4);
+    assert_eq!(sdk::live_sessions(), 2);
+
+    for deleted in [a, d] {
+        sdk::release_run(&deleted.to_string());
+    }
+    rig.settle().await;
+    assert!(rig.copy_of(a).is_none() && rig.copy_of(d).is_none());
+    assert!(rig.copy_of(b).is_some(), "a spared run's copy is untouched");
+    assert!(rig.copy_of(c).is_some());
+    assert_eq!(sdk::live_sessions(), 1, "only C keeps a session");
+
+    turn(&rig, &mut events, c, "still here").await;
+    assert_eq!(sdk::live_sessions(), 1);
+    for kept in [b, c] {
+        stop(&rig, &mut events, kept).await;
+    }
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: two chats stopped for a restart, and a copy of one that cannot be matched
+// (missing, another account's, or older than the host's history)
+// When: both receive their next turn
+// Then: the one run ends with the reason and a way out, nothing was sent to the model for it,
+// no process was started for it, and the neighbouring run resumes and answers.
+async fn one_unmatched_copy_stops_only_its_own_run(
+    prepare: impl FnOnce(&std::path::Path),
+    expect: &[&str],
+) {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let broken = rig.chat("sdk-broken", &opening("AAAA-1111"));
+    until_phase(&mut events, broken, AgentRunPhase::Waiting).await;
+    let neighbour = rig.chat("sdk-neighbour", &opening("BBBB-2222"));
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    turn(&rig, &mut events, broken, "second question").await;
+    sdk::suspend_all().await;
+    rig.settle().await;
+    let requests_before = rig.mock.requests().len();
+    prepare(&rig.copy_of(broken).expect("the broken run has a copy"));
+
+    let mut reasons = rig.bus.subscribe();
+    rig.runtime
+        .send_message(broken, "after the restart".into())
+        .unwrap();
+    rig.runtime
+        .send_message(neighbour, "after the restart".into())
+        .unwrap();
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    assert_eq!(rig.finish(broken).await, AgentRunPhase::Error);
+
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    for needle in expect.iter().chain(&["Recovery:", "cannot be resumed"]) {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        requests_before + 1,
+        "only the neighbour reached the model"
+    );
+    assert!(
+        requests[requests_before]
+            .body
+            .to_string()
+            .contains("BBBB-2222"),
+        "and that request is the neighbour's"
+    );
+    assert_eq!(rig.executed.count(), 0);
+    assert_eq!(sdk::live_sessions(), 1, "only the neighbour has a session");
+    assert!(rig.copy_of(neighbour).is_some());
+
+    stop(&rig, &mut events, neighbour).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_transcript_copy_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir| std::fs::remove_dir_all(dir.join("config")).unwrap(),
+        &["transcript copy", "missing"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_another_account_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir| {
+            rewrite_binding(dir, |binding| {
+                binding["account"] = Value::from("someone-else");
+            });
+        },
+        &["another account"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_older_than_the_host_history_is_refused_for_that_run_alone() {
+    // The record names the position after the first turn only: the transcript and the
+    // host have both moved on (a restored backup, or a step whose record was never saved).
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir| {
+            rewrite_binding(dir, |binding| {
+                binding["host"]["messages"] = Value::from(2);
+                binding["host"]["fingerprint"] = Value::from("an older position");
+                binding["sdk"]["assistant_messages"] = Value::from(1);
+            });
+        },
+        &["no longer matches"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_that_cannot_be_read_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir| std::fs::write(dir.join("binding.json"), b"{ not json").unwrap(),
+        &["cannot be parsed"],
+    )
+    .await;
+}
+
+// Given: a run whose last step called a host tool, held for approval, when its core stopped
+// When: the approval is answered after the restart
+// Then: the call ran once (the host's own approved execution) and is never dispatched again;
+// its result is not delivered to a session that no longer holds the call; the run ends
+// with the reason and a way out; nothing more reached the model; nothing is left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_outcome_is_unknown_after_a_restart_is_never_dispatched_again() {
+    let mut registry = None;
+    let rig = Rig::start_with(gate_on_read(&mut registry)).await;
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let run = rig.spawn(&format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#));
+    until_approval(&mut events).await;
+    assert_eq!(rig.mock.requests().len(), 1);
+    sdk::suspend_all().await;
+    rig.settle().await;
+    let copy = rig.copy_of(run).expect("the held step was recorded");
+    assert_eq!(binding_of(&copy)["pending"].as_array().unwrap().len(), 1);
+
+    let pending = registry.list_pending(None, 1).pop().unwrap();
+    registry
+        .resolve(
+            &pending.id,
+            pending.revision,
+            ApprovalDecision::Approve,
+            ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    let mut reasons = rig.bus.subscribe();
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    assert!(
+        reason.contains("unanswered") && reason.contains("Recovery:"),
+        "{reason}"
+    );
+    assert_eq!(
+        rig.executed.count(),
+        1,
+        "the approved call ran once, not twice"
+    );
+    assert_eq!(
+        rig.mock.requests().len(),
+        1,
+        "no result was delivered and nothing more was inferred"
+    );
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.session_dirs().is_empty());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}

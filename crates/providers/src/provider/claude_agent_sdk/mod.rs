@@ -10,10 +10,13 @@ mod hub;
 mod limits;
 mod protocol;
 mod session;
+mod store;
 
 pub use bundle::{BridgeBundle, BundleError};
-pub use client::{ClaudeAgentSdkClient, SdkSettings};
-pub use hub::{install_host_services, live_sessions, release_run, wait_retired};
+pub use client::{ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings};
+pub use hub::{
+    install_host_services, live_sessions, release_run, run_copy_dir, suspend_all, wait_retired,
+};
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
     effort_levels, output_upper,

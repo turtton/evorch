@@ -24,6 +24,7 @@ pub struct TombstoneGuard(Arc<RwLock<TombstoneSet>>);
 impl TombstoneGuard {
     #[must_use]
     pub fn new(tombstones: TombstoneSet) -> Self {
+        release_deleted_runs(tombstones.runs.iter());
         Self(Arc::new(RwLock::new(tombstones)))
     }
 
@@ -66,6 +67,18 @@ impl TombstoneGuard {
         set.threads.extend(family.threads.iter().cloned());
         set.runs.extend(family.runs.iter().cloned());
         set.tasks.extend(family.tasks.iter().cloned());
+    }
+}
+
+/// A deleted thread's runs keep nothing alive: a Claude Agent SDK session of theirs ends
+/// with its processes, and its transcript copy and binding are removed. A run that never
+/// used the SDK has none, and the call is then a no-op. Runs of threads deleted while the
+/// core was down are released here, at startup; online deletions are released by the
+/// host right after the commit (this guard's `publish` runs on the writer thread and
+/// does no I/O).
+fn release_deleted_runs<'a>(runs: impl Iterator<Item = &'a String>) {
+    for run in runs {
+        providers::provider::release_agent_sdk_run(run);
     }
 }
 

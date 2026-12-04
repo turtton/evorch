@@ -10,9 +10,10 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Raised whenever a frame changes: 2 = chunked tool results, `queue_input`, `input_consumed`,
-/// `max_output_tokens` and `effort` in `start`. A bundle built for another version is
-/// refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// `max_output_tokens` and `effort` in `start`; 3 = `session_id` and `resume` in `start`. A
+/// bundle built for another version is refused before anything is sent (no compatibility
+/// layer; ADR 0048, pre-v1).
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -90,6 +91,10 @@ pub struct StartFrame {
     /// The SDK's `effort` option: low, medium, high, xhigh or max.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The SDK session this run owns: created under this ID, or resumed from the
+    /// transcript copy that holds it.
+    pub session_id: String,
+    pub resume: bool,
     pub cli: CliLaunch,
     pub cwd: String,
     pub config_dir: String,

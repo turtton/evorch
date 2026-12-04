@@ -113,6 +113,13 @@ pub struct BridgeConfig {
     /// Output cap and reasoning effort of the session; `None` leaves the SDK's own.
     pub max_output_tokens: Option<u64>,
     pub effort: Option<String>,
+    /// The SDK session the run owns, and whether it continues the transcript copy that
+    /// holds it (`true`) or starts under this ID (`false`).
+    pub session_id: String,
+    pub resume: bool,
+    /// Where the transcript copy lives. `None` keeps it inside `work_dir`; a run that
+    /// can be resumed keeps it in its own persistent directory instead.
+    pub config_dir: Option<PathBuf>,
     /// Where the child's only permitted destination, `api.anthropic.com:443`,
     /// is really connected.
     pub upstream: LoopbackUpstream,
@@ -145,6 +152,9 @@ impl BridgeConfig {
             mcp_timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
             max_output_tokens: None,
             effort: None,
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resume: false,
+            config_dir: None,
             upstream,
             ledger,
             bwrap_program: None,
@@ -212,7 +222,10 @@ impl BridgeSession {
         let bundle_verify = verify_started.elapsed();
 
         let launch_started = Instant::now();
-        let config_dir = config.work_dir.join("config");
+        let config_dir = config
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| config.work_dir.join("config"));
         let relay_dir = config.work_dir.join("relay");
         for dir in [&config_dir, &relay_dir] {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
@@ -380,6 +393,7 @@ impl BridgeSession {
                 bundle.claude_code_version()
             )));
         }
+        super::limits::ensure_table_matches(&claude_code).map_err(BridgeError::Startup)?;
         let expected_node = format!("v{}", bundle.node_version());
         if node != expected_node {
             return Err(BridgeError::Startup(format!(
@@ -404,6 +418,8 @@ impl BridgeSession {
             mcp_timeout_ms: config.mcp_timeout_ms,
             max_output_tokens: config.max_output_tokens,
             effort: config.effort.clone(),
+            session_id: config.session_id.clone(),
+            resume: config.resume,
             cli: CliLaunch {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),

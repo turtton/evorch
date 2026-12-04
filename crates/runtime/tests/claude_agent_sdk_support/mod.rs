@@ -466,6 +466,26 @@ impl Rig {
             .collect()
     }
 
+    /// The runs' persistent copies (transcript and binding): what outlives a session.
+    pub fn copy_dirs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.work_base.join("runs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// The copy directory whose binding names `run`.
+    pub fn copy_of(&self, run: RunId) -> Option<PathBuf> {
+        self.copy_dirs().into_iter().find(|dir| {
+            std::fs::read(dir.join("binding.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|binding| binding["run_id"] == run.to_string())
+        })
+    }
+
     /// Waits for every ended session to be confirmed stopped and its copy removed,
     /// then for the ledger to account for every child.
     pub async fn settle(&self) {

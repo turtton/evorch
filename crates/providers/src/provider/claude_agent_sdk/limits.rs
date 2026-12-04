@@ -22,6 +22,22 @@ pub const PINNED_CLAUDE_CODE: &str = "2.1.329";
 /// The upper limit the CLI applies to a model it has no row for.
 pub const ASSUMED_OUTPUT_UPPER: u64 = 128_000;
 
+/// The tables below describe [`PINNED_CLAUDE_CODE`] only. A bundle that carries another
+/// Claude Code would be held to limits and efforts measured on a different build, so it
+/// is refused where the core opens it, before any session is started.
+///
+/// # Errors
+/// `claude_code` is not the build the tables were measured with.
+pub fn ensure_table_matches(claude_code: &str) -> Result<(), String> {
+    if claude_code == PINNED_CLAUDE_CODE {
+        return Ok(());
+    }
+    Err(format!(
+        "the bundle carries Claude Code {claude_code}, but this core's output-limit and effort tables were measured on {PINNED_CLAUDE_CODE}; \
+         use a bundle pinned to {PINNED_CLAUDE_CODE}, or re-run the CLI-limit and effort E2E and update limits.rs for the new pin"
+    ))
+}
+
 /// Models whose upper limit is not [`ASSUMED_OUTPUT_UPPER`], by exact model ID.
 pub const OUTPUT_UPPER_ROWS: &[(&str, u64)] = &[
     ("claude-opus-4", 32_000),
@@ -102,6 +118,13 @@ mod tests {
             pin["sdk"]["claudeCodeVersion"], PINNED_CLAUDE_CODE,
             "the pin moved: re-run the CLI-limit and effort E2E and update limits.rs"
         );
+    }
+
+    #[test]
+    fn a_cli_other_than_the_one_the_tables_describe_is_refused() {
+        assert_eq!(ensure_table_matches(PINNED_CLAUDE_CODE), Ok(()));
+        let refusal = ensure_table_matches("2.1.330").unwrap_err();
+        assert!(refusal.contains("2.1.330") && refusal.contains(PINNED_CLAUDE_CODE));
     }
 
     #[test]
