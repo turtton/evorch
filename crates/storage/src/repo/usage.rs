@@ -263,8 +263,7 @@ pub fn list_requests_page(
         }
     }
     if let Some(run_ids) = query.run_ids {
-        let ids = serde_json::to_string(run_ids)
-            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        let ids = serde_json::Value::from(run_ids.to_vec()).to_string();
         bind(
             &mut conditions,
             &mut values,

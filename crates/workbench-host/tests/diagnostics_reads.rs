@@ -1746,7 +1746,7 @@ fn a_request_recorded_between_two_pages_does_not_move_the_next_page() {
             "newer",
             Some("root-1"),
             Some(1.0),
-            now_ns() + DAY_NS / 2,
+            now_ns(),
         )])
         .unwrap();
     writer.flush_usage_now().unwrap();
