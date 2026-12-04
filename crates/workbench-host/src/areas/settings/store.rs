@@ -557,6 +557,10 @@ impl ConfigStore {
             })
             .map(|profile| profile.models.clone())
             .unwrap_or_default();
+        let unchanged = original_name
+            .and_then(|original| before.as_ref()?.providers.get(original))
+            .map(|profile| unchanged_keys(input, profile))
+            .unwrap_or_default();
         let revision = self.typed_save(expected, |options, path| {
             Self::save_provider_unchecked(
                 options,
@@ -565,6 +569,7 @@ impl ConfigStore {
                 input,
                 &existing,
                 &effective,
+                unchanged,
             )
         })?;
         let after = Config::load_unresolved(&self.options()).ok();
@@ -596,6 +601,7 @@ impl ConfigStore {
         input: &ProviderInput,
         existing: &[ModelEntryConfig],
         effective: &[ModelEntryConfig],
+        unchanged: config::UnchangedKeys,
     ) -> Result<(), ConfigError> {
         let context = config::LayeredSaveContext::new(options);
         let context = match input {
@@ -622,7 +628,7 @@ impl ConfigStore {
                 models,
                 excluded_models,
                 default_model,
-            } => context.save_openai_compatible_provider_edit(
+            } => context.save_anthropic_provider_edit(
                 path,
                 &OpenAiCompatibleProviderInput {
                     name: name.clone(),
@@ -634,6 +640,7 @@ impl ConfigStore {
                     default_model: default_model.clone(),
                 },
                 original_name,
+                unchanged,
             )?,
             ProviderInput::OpenaiCompatible {
                 name,
@@ -1169,6 +1176,36 @@ fn model_entries(
             entry
         })
         .collect()
+}
+
+/// The keys of an Anthropic API input that hold what the effective profile already has (the
+/// form is opened from it), so that editing something else leaves what the file itself says
+/// about them, which a drop-in may be overriding.
+fn unchanged_keys(input: &ProviderInput, profile: &ProviderProfileConfig) -> config::UnchangedKeys {
+    let ProviderInput::Anthropic {
+        models,
+        excluded_models,
+        default_model,
+        ..
+    } = input
+    else {
+        return config::UnchangedKeys::default();
+    };
+    config::UnchangedKeys {
+        models: models.len() == profile.models.len()
+            && models.iter().zip(&profile.models).all(|(sent, was)| {
+                let kind = match was.effective_kind() {
+                    config::ModelKind::Chat => ModelKind::Chat,
+                    config::ModelKind::ImageGeneration => ModelKind::ImageGeneration,
+                };
+                sent.id == was.id
+                    && sent.enabled == was.enabled
+                    && sent.kind.is_none_or(|sent| sent == kind)
+                    && sent.context_override == was.context_window
+            }),
+        excluded_models: *excluded_models == profile.excluded_models,
+        default_model: *default_model == profile.default_model,
+    }
 }
 
 fn input_name(input: &ProviderInput) -> &str {

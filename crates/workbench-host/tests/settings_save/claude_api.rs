@@ -425,6 +425,177 @@ async fn a_new_claude_api_provider_is_written_with_a_reference_only() {
     );
 }
 
+const DROP_IN_BASE: &str = "version = 3\n\
+[providers.work]\n\
+type = 'anthropic'\n\
+api_key_env = 'WORK_ANTHROPIC_KEY'\n\
+base_url = 'https://api.anthropic.com/v1'\n\
+models = [{ id = 'claude-sonnet-4-6', enabled = true, context_window = 200000, input_price = 3.0 }, 'claude-haiku-4-5']\n\
+default_model = 'claude-sonnet-4-6'\n\
+excluded_models = [] # nothing excluded on purpose\n";
+
+// Given: a Claude API profile whose models and default model a drop-in overrides with other ids
+// When: only its Base URL is edited and saved, with the models the form showed (the drop-in's)
+// Then: the file keeps its own models (ids, prices, context window) and default model, with
+//       `excluded_models = []` and its comment; the effective models are still the drop-in's
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_something_else_does_not_write_the_models_a_drop_in_overrides() {
+    let mut f = Fixture::new(DROP_IN_BASE);
+    let drop_ins = f.dir.path().join("config.d");
+    std::fs::create_dir(&drop_ins).unwrap();
+    std::fs::write(
+        drop_ins.join("opus.toml"),
+        "[providers.work]\nmodels = ['claude-opus-4-7']\ndefault_model = 'claude-opus-4-7'\n",
+    )
+    .unwrap();
+    let refreshed = f
+        .finish(
+            "refresh",
+            SettingsCommand::RefreshSettings(RefreshSettings {
+                operation_id: op("refresh"),
+            }),
+        )
+        .await;
+    assert_eq!(refreshed, OperationState::Ready);
+    let view = f
+        .snapshot()
+        .providers
+        .into_iter()
+        .find(|view| view.name == "work")
+        .unwrap();
+    assert_eq!(
+        view.default_model, "claude-opus-4-7",
+        "the form shows the drop-in"
+    );
+    let state = edit(
+        &mut f,
+        "drop-in",
+        "work",
+        anthropic(
+            "work",
+            "https://proxy.example.invalid/v1",
+            env("WORK_ANTHROPIC_KEY"),
+            &["claude-opus-4-7"],
+        ),
+    )
+    .await;
+    assert_eq!(state, OperationState::Ready, "{state:?} {:?}", f.message);
+    let file = f.file();
+    let saved = reload(&file);
+    let work = &saved.providers["work"];
+    assert_eq!(work.base_url, "https://proxy.example.invalid/v1");
+    assert_eq!(work.default_model, "claude-sonnet-4-6", "{file}");
+    assert_eq!(work.models.len(), 2, "{file}");
+    assert_eq!(work.models[0].id, "claude-sonnet-4-6");
+    assert_eq!(work.models[0].context_window, Some(200_000));
+    assert_eq!(work.models[0].input_price, Some(3.0));
+    assert!(
+        file.contains("excluded_models = [] # nothing excluded on purpose"),
+        "{file}"
+    );
+    assert!(
+        !file.contains("claude-opus-4-7"),
+        "the drop-in's ids stay out of the file:\n{file}"
+    );
+    let layered = config::Config::load_unresolved(&config::LoadOptions {
+        user_config_dir: Some(f.dir.path().to_path_buf()),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(layered.providers["work"].default_model, "claude-opus-4-7");
+    assert_eq!(layered.providers["work"].models[0].id, "claude-opus-4-7");
+}
+
+// Given: a Claude API profile and a form that edits only its Base URL
+// When: it is saved / Then: the models, default model and `excluded_models = []` are not rewritten
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_the_base_url_leaves_the_model_keys_as_written() {
+    let mut f = Fixture::new(DROP_IN_BASE);
+    let mut input = anthropic(
+        "work",
+        "https://proxy.example.invalid/v1",
+        env("WORK_ANTHROPIC_KEY"),
+        &["claude-sonnet-4-6", "claude-haiku-4-5"],
+    );
+    if let ProviderInput::Anthropic { models, .. } = &mut input {
+        models[0].context_override = Some(200_000);
+    }
+    let state = edit(&mut f, "base-url", "work", input).await;
+    assert_eq!(state, OperationState::Ready, "{state:?} {:?}", f.message);
+    assert_eq!(
+        f.file(),
+        DROP_IN_BASE.replace(
+            "'https://api.anthropic.com/v1'",
+            "\"https://proxy.example.invalid/v1\""
+        )
+    );
+}
+
+// Given: a Claude API profile whose credential is a `[providers.work.credential]` sub-table
+// When: the credential is switched to another variable and then to the keyring
+// Then: the sub-table is replaced, not kept beside the new reference, and the rest stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_sub_table_is_replaced_by_the_new_reference() {
+    let initial = "version = 3\n\
+[providers.work]\n\
+type = 'anthropic'\n\
+api_protocol = 'anthropic-messages' # explicit on purpose\n\
+base_url = 'https://api.anthropic.com/v1'\n\
+models = ['claude-sonnet-4-6']\n\
+default_model = 'claude-sonnet-4-6'\n\
+\n\
+[providers.work.credential]\n\
+type = 'env'\n\
+var = 'WORK_ANTHROPIC_KEY'\n";
+    let mut f = Fixture::new(initial);
+    let models = ["claude-sonnet-4-6"];
+    let url = "https://api.anthropic.com/v1";
+    for (id, credential, expected) in [
+        (
+            "other-var",
+            env("OTHER_ANTHROPIC_KEY"),
+            config::CredentialRefConfig::Env {
+                var: "OTHER_ANTHROPIC_KEY".into(),
+            },
+        ),
+        (
+            "ring",
+            keyring("work-account"),
+            config::CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: "work-account".into(),
+            },
+        ),
+    ] {
+        let state = edit(
+            &mut f,
+            id,
+            "work",
+            anthropic("work", url, credential, &models),
+        )
+        .await;
+        assert_eq!(
+            state,
+            OperationState::Ready,
+            "{id}: {state:?} {:?}",
+            f.message
+        );
+        let file = f.file();
+        assert_eq!(
+            reload(&file).providers["work"].credential,
+            expected,
+            "{file}"
+        );
+        assert!(!file.contains("[providers.work.credential]"), "{file}");
+        assert!(!file.contains("WORK_ANTHROPIC_KEY"), "{file}");
+        assert!(
+            file.contains("api_protocol = 'anthropic-messages' # explicit on purpose"),
+            "{file}"
+        );
+    }
+}
+
 /// The form sends the context window it showed for a model; the first model of the hand-written
 /// profile has one.
 fn with_window(mut input: ProviderInput) -> ProviderInput {

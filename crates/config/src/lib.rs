@@ -50,7 +50,7 @@ pub use load::{
 pub use presets::{PresetOrigin, PresetStore};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};
 pub use save::{
-    OpenAiCompatibleProviderInput, ProviderCredentialInput, provider_models_in_text,
+    OpenAiCompatibleProviderInput, ProviderCredentialInput, UnchangedKeys, provider_models_in_text,
     save_openai_compatible_provider, validate_openai_compatible_provider_input,
 };
 pub use save_agent_features::{AgentFeatures, save_agent_features};

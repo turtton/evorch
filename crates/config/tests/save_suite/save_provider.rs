@@ -582,3 +582,71 @@ fn save_over_a_profile_of_another_type_does_not_carry_its_protocol() {
     );
     assert!(!text.contains("openai-completions"), "{text}");
 }
+
+#[test]
+fn save_leaves_the_keys_named_unchanged_and_an_empty_exclusion_list_as_written() {
+    // Given: a Claude API profile with an empty exclusion list and a comment on it
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let initial = "version = 3\n\
+[providers.work]\n\
+type = \"anthropic\"\n\
+api_key_env = \"WORK_ANTHROPIC_KEY\"\n\
+base_url = \"https://api.anthropic.com/v1\"\n\
+models = [\"claude-sonnet-4-6\", \"claude-haiku-4-5\"]\n\
+default_model = \"claude-sonnet-4-6\"\n\
+excluded_models = [] # none on purpose\n";
+    std::fs::write(&path, initial).unwrap();
+    let options = LoadOptions {
+        user_config_dir: Some(tmp.path().to_path_buf()),
+        read_env: false,
+        ..LoadOptions::default()
+    };
+    let mut input = claude_api_input("work");
+    input.credential = config::ProviderCredentialInput::Env {
+        var: "WORK_ANTHROPIC_KEY".into(),
+    };
+    input.excluded_models = vec![];
+    input.models = vec![ModelEntryConfig::enabled("claude-opus-4-7")];
+    input.default_model = "claude-opus-4-7".into();
+    // When: only the Base URL is saved and models and default model are named unchanged
+    config::LayeredSaveContext::new(&options)
+        .save_anthropic_provider_edit(
+            &path,
+            &input,
+            Some("work"),
+            config::UnchangedKeys {
+                models: true,
+                excluded_models: false,
+                default_model: true,
+            },
+        )
+        .unwrap();
+    // Then: the models, default model and the empty list with its comment are as written
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text,
+        initial.replace(
+            "\"https://api.anthropic.com/v1\"",
+            "\"https://proxy.example.invalid/v1\""
+        )
+    );
+    // And without the flag the models are written.
+    config::LayeredSaveContext::new(&options)
+        .save_anthropic_provider_edit(
+            &path,
+            &input,
+            Some("work"),
+            config::UnchangedKeys::default(),
+        )
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("claude-opus-4-7") && !text.contains("claude-haiku-4-5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("excluded_models = [] # none on purpose"),
+        "{text}"
+    );
+}

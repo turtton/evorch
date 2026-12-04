@@ -169,12 +169,41 @@ pub fn save_openai_compatible_provider_edit_with_options(
     )
 }
 
+/// Keys of an Anthropic API profile whose value in the input is the effective value the caller
+/// read already (the file with its drop-ins), so an edit of something else leaves them alone.
+/// A drop-in that overrides `models` makes the effective list differ from the file's: writing
+/// it back would replace what the file itself says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnchangedKeys {
+    pub models: bool,
+    pub excluded_models: bool,
+    pub default_model: bool,
+}
+
 pub(crate) fn save_openai_compatible_provider_edit_inner(
     path: &Path,
     input: &OpenAiCompatibleProviderInput,
     original_name: Option<&str>,
     scope: SaveScope<'_>,
     quota: ShowQuotaEdit,
+) -> Result<(), ConfigError> {
+    save_provider_edit_keeping(
+        path,
+        input,
+        original_name,
+        scope,
+        quota,
+        UnchangedKeys::default(),
+    )
+}
+
+pub(crate) fn save_provider_edit_keeping(
+    path: &Path,
+    input: &OpenAiCompatibleProviderInput,
+    original_name: Option<&str>,
+    scope: SaveScope<'_>,
+    quota: ShowQuotaEdit,
+    unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     validate_openai_compatible_provider_input(input)?;
     let mut doc = read_document(path)?;
@@ -185,7 +214,7 @@ pub(crate) fn save_openai_compatible_provider_edit_inner(
     // replaced as before, so nothing is carried over from a profile of another type.
     if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
         && let Some(original) = original_name
-        && update_anthropic_profile_in_place(&mut doc, input, original, quota)?
+        && update_anthropic_profile_in_place(&mut doc, input, original, quota, unchanged)?
     {
         remove_original_profile(&mut doc, original_name, &input.name);
         return write_provider_edit(
@@ -242,6 +271,7 @@ fn update_anthropic_profile_in_place(
     input: &OpenAiCompatibleProviderInput,
     original: &str,
     quota: ShowQuotaEdit,
+    unchanged: UnchangedKeys,
 ) -> Result<bool, ConfigError> {
     let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) else {
         return Ok(false);
@@ -264,7 +294,7 @@ fn update_anthropic_profile_in_place(
             .get_mut(original)
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
-        update_anthropic_table(table, input, quota)?;
+        update_anthropic_table(table, input, quota, unchanged)?;
         return Ok(true);
     }
     if providers.contains_key(name) {
@@ -279,7 +309,7 @@ fn update_anthropic_profile_in_place(
     let table = item
         .as_table_like_mut()
         .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
-    update_anthropic_table(table, input, quota)?;
+    update_anthropic_table(table, input, quota, unchanged)?;
     providers.insert(name, item);
     Ok(true)
 }
@@ -288,24 +318,40 @@ fn update_anthropic_table(
     table: &mut dyn toml_edit::TableLike,
     input: &OpenAiCompatibleProviderInput,
     quota: ShowQuotaEdit,
+    unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     let base_url = input.base_url.trim();
     if table.get("base_url").and_then(Item::as_str) != Some(base_url) {
         set_item(table, "base_url", value(base_url));
     }
     set_credential(table, &input.credential);
-    set_item(table, "models", value(model_values(&input.models)?));
-    let excluded_models = normalized_string_models(&input.excluded_models);
-    if excluded_models.is_empty() {
-        table.remove("excluded_models");
-    } else {
-        set_item(
-            table,
-            "excluded_models",
-            value(excluded_models.into_iter().collect::<Array>()),
-        );
+    if !unchanged.models {
+        set_item(table, "models", value(model_values(&input.models)?));
     }
-    if table.get("default_model").and_then(Item::as_str) != Some(input.default_model.as_str()) {
+    let excluded_models = normalized_string_models(&input.excluded_models);
+    let already = match table.get("excluded_models") {
+        None => excluded_models.is_empty(),
+        Some(item) => item.as_array().is_some_and(|array| {
+            array
+                .iter()
+                .map(toml_edit::Value::as_str)
+                .eq(excluded_models.iter().copied().map(Some))
+        }),
+    };
+    if !unchanged.excluded_models && !already {
+        if excluded_models.is_empty() {
+            table.remove("excluded_models");
+        } else {
+            set_item(
+                table,
+                "excluded_models",
+                value(excluded_models.into_iter().collect::<Array>()),
+            );
+        }
+    }
+    if !unchanged.default_model
+        && table.get("default_model").and_then(Item::as_str) != Some(input.default_model.as_str())
+    {
         set_item(table, "default_model", value(input.default_model.as_str()));
     }
     if let ShowQuotaEdit::Set(quota) = quota {
