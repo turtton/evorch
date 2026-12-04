@@ -85,6 +85,6 @@ and one-sided splits collapse. Empty extra windows are dropped. A surviving
 floating node can replace an empty root. A completely empty main window returns
 a typed migration error instead of manufacturing an invalid empty tabs node.
 
-Historical screenshot directories document earlier releases and may still show
-the removed surfaces. The `headless_capture` binary that produced them has been
-removed together with the embedded window; their README commands no longer run.
+Historical screenshots may still show the removed surfaces. The
+`headless_capture` binary that produced them was removed together with the
+embedded window.

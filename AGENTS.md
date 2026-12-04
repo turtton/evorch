@@ -6,6 +6,7 @@
 
 - **Host state and operating docs** (`.intent-cli/`, `intents/`, `docs/`, `AGENTS.md`, `CLAUDE.md`): work directly on `main`; do NOT open a PR unless the operator explicitly asks.
 - **evorch code changes** (`crates/` etc.): work in a worktree and open a PR (`worktree-pr` skill). Do not work directly on `main`.
+- Screenshots for review/sharing are attached to the PR with `gh pr create/comment --attach`; do not commit them to the repository.
 - **Commits**: real commits must use an email verified on the committer's GitHub account and be signed with the configured signing method/key. Never bypass signing failures; GitHub must report pushed commits as verified. Applies even when the `git-best-practices` skill is unavailable.
 - **Sync and publish**: `git pull --ff-only` before edits; commit and push after each coherent change (`main` for host state/operating docs, PR branch for code).
 
