@@ -395,7 +395,10 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "dismiss_improvement"
             | "triage_improvement"
             | "report_improvement"
-            | "resolve_issue_submission",
+            | "resolve_issue_submission"
+            | "start_instruction_review"
+            | "confirm_file_proposal"
+            | "dismiss_file_proposal",
         ) => Some(false),
         // The setup assistant's own confirmation-only reports: the sole
         // improvement operations that may address the reserved scope. Each

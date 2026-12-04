@@ -69,6 +69,10 @@ pub enum LessonOperationKind {
     Retire,
     Replace,
     Merge,
+    /// A paragraph-level edit to one instruction file; a person confirms it before any write.
+    FileEdit,
+    /// An observation about one instruction file, with no edit and nothing to apply.
+    Advisory,
 }
 
 /// A lesson an operation consumes, at the revision the extractor read.
@@ -87,6 +91,9 @@ pub struct LessonOperation {
     pub sources: Vec<LessonSourceRef>,
     pub replacement: Option<Lesson>,
     pub reason: String,
+    /// What a `FileEdit` or `Advisory` is about. Lesson operations have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<crate::file_proposals::FileProposalDraft>,
 }
 
 /// What publication did with one operation.
@@ -286,7 +293,7 @@ pub(crate) fn apply_in_transaction(
             // Guard/validation failures roll back the entire batch, including promotes.
             // The caller then uses Fail, which falls back to no-publication cleanup.
             publish_batch(tx, &batch.lessons, Some(adds))?;
-            let audit = publish_operations(tx, &job, &operations, for_operations)?;
+            let audit = publish_operations(tx, &job, &operations, for_operations, at_ns)?;
             finish(
                 tx,
                 &job,
@@ -420,13 +427,17 @@ fn operations_well_formed(
             .sources
             .iter()
             .all(|source| !source.id.is_empty() && consumed.insert(source.id.clone()));
-        let shape_ok = match (operation.kind, &operation.replacement) {
-            (LessonOperationKind::Retire, None) => operation.sources.len() == 1,
-            (LessonOperationKind::Replace, Some(new)) => {
+        let shape_ok = match (operation.kind, &operation.replacement, &operation.file) {
+            (LessonOperationKind::Retire, None, None) => operation.sources.len() == 1,
+            (LessonOperationKind::Replace, Some(new), None) => {
                 operation.sources.len() == 1 && replacement_ok(new, job, slot)
             }
-            (LessonOperationKind::Merge, Some(new)) => {
+            (LessonOperationKind::Merge, Some(new), None) => {
                 operation.sources.len() >= 2 && replacement_ok(new, job, slot)
+            }
+            (LessonOperationKind::FileEdit | LessonOperationKind::Advisory, None, Some(file)) => {
+                operation.sources.is_empty()
+                    && file.well_formed(operation.kind == LessonOperationKind::Advisory)
             }
             _ => false,
         };
@@ -453,14 +464,35 @@ fn publish_operations(
     job: &LearningJob,
     operations: &[LessonOperation],
     reviews: &[LearningReviewDecision],
+    at_ns: i64,
 ) -> Result<Vec<OperationAudit>, StorageError> {
     let mut audit = Vec::with_capacity(operations.len());
-    for (operation, review) in operations.iter().zip(reviews) {
+    for (index, (operation, review)) in operations.iter().zip(reviews).enumerate() {
         check_operation_text(operation, review)?;
         let outcome = if review.status != MemoryStatus::Promoted {
             OperationOutcome::NotApproved
         } else if let Some(reason) = stale_reason(tx, job, operation)? {
             OperationOutcome::Stale { reason }
+        } else if let Some(file) = &operation.file {
+            // Only here, approved and current, does a person get to see it.
+            let kind = if operation.kind == LessonOperationKind::Advisory {
+                crate::file_proposals::FileProposalKind::Advisory
+            } else {
+                crate::file_proposals::FileProposalKind::FileEdit
+            };
+            crate::file_proposals::insert_published(
+                tx,
+                job,
+                crate::file_proposals::Published {
+                    kind,
+                    slot: index + 1,
+                    draft: file,
+                    reason: &operation.reason,
+                    review_rationale: &review.rationale,
+                },
+                at_ns,
+            )?;
+            OperationOutcome::Applied
         } else {
             if let Some(new) = &operation.replacement {
                 if tx.query_row(
@@ -490,6 +522,7 @@ fn publish_operations(
         } else {
             LessonOperation {
                 replacement: None,
+                file: None,
                 ..operation.clone()
             }
         };
@@ -526,6 +559,18 @@ fn check_operation_text(
             guard.check_text("memory", "lesson", text)?;
         }
     }
+    if let Some(file) = &operation.file {
+        for text in [&file.target.key, &file.target.label, &file.target.path] {
+            guard.check_text("memory", "operation", text)?;
+        }
+        for edit in &file.edits {
+            guard.check_text("memory", "operation", &edit.original)?;
+            guard.check_text("memory", "operation", &edit.text)?;
+        }
+        for reference in &file.evidence {
+            guard.check_text("memory", "operation", reference)?;
+        }
+    }
     Ok(())
 }
 
@@ -535,6 +580,22 @@ fn stale_reason(
     job: &LearningJob,
     operation: &LessonOperation,
 ) -> Result<Option<String>, StorageError> {
+    if let Some(file) = &operation.file
+        && crate::file_proposals::identical_open(
+            tx,
+            &job.project,
+            if operation.kind == LessonOperationKind::Advisory {
+                crate::file_proposals::FileProposalKind::Advisory
+            } else {
+                crate::file_proposals::FileProposalKind::FileEdit
+            },
+            file,
+        )?
+    {
+        return Ok(Some(
+            "an identical proposal for this file is already open".into(),
+        ));
+    }
     let scope = operation.replacement.as_ref().map(|new| new.scope);
     for source in &operation.sources {
         let Some(entry) = crate::memory::entry_in(tx, &source.id)? else {
@@ -701,7 +762,7 @@ fn finish(
     Ok(())
 }
 
-fn json_error(error: serde_json::Error) -> StorageError {
+pub(crate) fn json_error(error: serde_json::Error) -> StorageError {
     StorageError::Serialization(error.to_string())
 }
 fn command_hash(key: &LearningAttemptKey, change: &LearningAttemptChange) -> String {

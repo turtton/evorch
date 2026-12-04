@@ -178,6 +178,11 @@ define_meta_ops! {
             runtime.inspect_lesson_snapshot(state.caller_run_id(), state.run_config(), args)
         }))
     },
+    InspectFileSnapshot => "inspect_file_snapshot" => specs::inspect_file_snapshot => |state, runtime, input| {
+        learning_result(parse(input).and_then(|args| {
+            runtime.inspect_file_snapshot(state.caller_run_id(), state.run_config(), args)
+        }))
+    },
     StackLessonCandidate => "stack_lesson_candidate" => specs::stack_lesson_candidate => |state, runtime, input| {
         learning_result(parse(input).and_then(|args| {
             runtime.stack_lesson_candidate(state.caller_run_id(), state.run_config(), args)

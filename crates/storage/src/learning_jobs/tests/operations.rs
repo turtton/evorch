@@ -51,6 +51,7 @@ fn operation(
         sources,
         replacement: new,
         reason: "duplicate of a current rule".into(),
+        file: None,
     }
 }
 

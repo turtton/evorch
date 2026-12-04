@@ -1,6 +1,7 @@
 use super::*;
 mod attempts;
 mod cold_scan;
+mod files;
 mod operations;
 use crate::{Database, Storage, StorageConfig};
 use std::sync::{Arc, Barrier};

@@ -63,6 +63,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::AssistantReference(..)
         | Command::ClaimLearning(..)
         | Command::LearningJob(..)
+        | Command::FileProposal(..)
         | Command::SaveThreadStartState(..)
         | Command::Barrier(..)
         | Command::AppendIndexedNote(..)

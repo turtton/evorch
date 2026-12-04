@@ -465,6 +465,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ("improvement_candidates", Keep, "learning is kept"),
     ("improvement_intake", Keep, "learning is kept"),
     (
+        "improvement_file_proposals",
+        Keep,
+        "reviewed proposals and their apply receipts outlive threads; a file edit is confirmed by a person later",
+    ),
+    (
         "issue_submissions",
         Keep,
         "send fences and receipts outlive candidates and threads",

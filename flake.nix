@@ -46,6 +46,22 @@
           exec ${pkgs.lefthook}/bin/lefthook "$@"
         '';
         craneLib = (crane.mkLib pkgs).overrideToolchain (_p: rustToolchain);
+        # Only the two product deps builds (cargoArtifacts, cefCargoArtifacts) use
+        # this scope. Those builds neither run nor compile tests, benches or
+        # examples (`cargoCheckCommand = "true"`, `doCheck = false`), so their
+        # `[[test]]`, `[[bench]]` and `[[example]]` tables must not be inputs of the
+        # dummy source: adding, moving or renaming a test target would otherwise
+        # change the deps derivation and rebuild every dependency from scratch.
+        # Only the exact top-level tables are dropped (`features.test`,
+        # `profile.test` and `[[bin]]` stay), on top of crane's default clean-up.
+        # testCargoArtifacts keeps the unmodified `craneLib`: it builds the tests.
+        productCraneLib = craneLib.overrideScope (final: prev: {
+          mkDummySrc = args: prev.mkDummySrc (args // {
+            cleanCargoTomlFilter = path:
+              final.filters.cargoTomlDefault path
+              && !(builtins.elem path [ [ "test" ] [ "bench" ] [ "example" ] ]);
+          });
+        });
         # Loaded by winit and wgpu at runtime; the GUI wrappers and the dev
         # shell put them on LD_LIBRARY_PATH.
         guiLibraries = [
@@ -364,7 +380,7 @@
         # seals this package's core and helper: it must stay these exact words.
         coreCargoArgs = "-p evorch-core${guardPackageArgs} --bin evorch-core${guardBinArgs}";
         shippedCargoArgs = "--locked ${shippedPackageArgs}";
-        cargoArtifacts = craneLib.buildDepsOnly (commonArgs // depsOnlyArgs // {
+        cargoArtifacts = productCraneLib.buildDepsOnly (commonArgs // depsOnlyArgs // {
           cargoExtraArgs = shippedCargoArgs;
           doCheck = false;
         });
@@ -625,7 +641,7 @@
           buildInputs = commonArgs.buildInputs ++ cefRuntimeLibraries;
         };
         # No derivation runs the CEF tests, so dev-dependencies are not cached.
-        cefCargoArtifacts = craneLib.buildDepsOnly (cefArgs // depsOnlyArgs // {
+        cefCargoArtifacts = productCraneLib.buildDepsOnly (cefArgs // depsOnlyArgs // {
           doCheck = false;
           # cef-dll-sys copies the CEF runtime (~0.5 GB, libcef.so alone 444 MB)
           # beside the binaries for `cargo run`. Linking reads libcef.so from
