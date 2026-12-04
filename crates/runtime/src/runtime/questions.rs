@@ -725,19 +725,35 @@ impl AgentRuntime {
             }
         }
         drop(reviews);
-        let questions = store
-            .user_question_group(group_id)
-            .map_err(|e| e.to_string())?
-            .ok_or("answered question group disappeared")?;
+        // The answers are committed. A read after that which fails is not a failed answer:
+        // the members the writer returned are what was stored, and the failure is reported
+        // as the delivery's, so nobody is asked to type the answers again.
+        let questions = match store.user_question_group(group_id) {
+            Ok(Some(questions)) => questions,
+            Ok(None) => {
+                delivery_error.get_or_insert("the answered group could not be read back".into());
+                saved.clone()
+            }
+            Err(error) => {
+                delivery_error.get_or_insert(error.to_string());
+                saved.clone()
+            }
+        };
         for question in &questions {
             self.cache_wait_question(question);
         }
-        if trusted_user
-            && let Some(route) = store
-                .handle
-                .lane_question_routing(questions[0].id.clone())
-                .map_err(|e| e.to_string())?
-        {
+        let route = if trusted_user {
+            match store.handle.lane_question_routing(questions[0].id.clone()) {
+                Ok(route) => route,
+                Err(error) => {
+                    delivery_error.get_or_insert(error.to_string());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(route) = route {
             routing::LaneQuestionBindingSource::schedule_lane_question_delivery(
                 self,
                 &route.requester.thread_id,

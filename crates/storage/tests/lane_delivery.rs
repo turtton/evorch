@@ -1113,6 +1113,76 @@ fn an_old_summary_lane_user_addressed_pending_question_is_reported_to_its_curren
 }
 
 #[test]
+fn a_damaged_member_hides_its_group_from_the_lead_and_the_page_still_continues() {
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Attached);
+    let create = |batch: Vec<UserQuestion>| {
+        let q = batch[0].clone();
+        f.h()
+            .create_lane_questions(
+                "lane-1".into(),
+                batch,
+                QuestionRequester {
+                    run_id: q.run_id,
+                    root_run_id: q.root_run_id,
+                    thread_id: "thread-1".into(),
+                },
+                LaneDeliveryBinding::Bound,
+                2,
+            )
+            .unwrap();
+    };
+    create(group(1, "aaa", 3));
+    create(group(1, "bbb", 2));
+    // One member of the first group can no longer be read.
+    f.sql()
+        .execute(
+            r#"UPDATE user_questions SET payload = '{"id":"question-aaa-1"}' WHERE id = 'question-aaa-1'"#,
+            [],
+        )
+        .unwrap();
+
+    let page = f.h().lane_questions("lead".into(), None).unwrap();
+
+    // The damaged group is hidden as a whole; the other group is listed whole.
+    let ids: Vec<_> = page.questions.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids, ["question-bbb-0", "question-bbb-1"]);
+    assert!(!page.has_more);
+}
+
+#[test]
+fn unreadable_rows_at_the_front_of_a_scan_do_not_end_the_listing() {
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Attached);
+    for q in 0..22 {
+        f.create(1, q, LaneDeliveryBinding::Bound);
+    }
+    let mut damaged = Vec::new();
+    for q in 0..21 {
+        let id = question(1, q).id;
+        f.sql()
+            .execute(
+                "UPDATE user_questions SET payload = '{\"group_id\":\"qgroup-x\"}' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        damaged.push(id);
+    }
+
+    let first = f.h().lane_questions("lead".into(), None).unwrap();
+
+    assert!(first.questions.is_empty());
+    assert!(first.has_more, "a 22nd row follows the damaged ones");
+    let next = f
+        .h()
+        .lane_questions("lead".into(), first.next_cursor)
+        .unwrap();
+    assert_eq!(next.questions.len(), 1);
+    assert_eq!(next.questions[0].id, question(1, 21).id);
+    assert!(!next.has_more);
+}
+
+#[test]
 fn tombstoned_source_lane_is_hidden_from_a_live_lead_question_page() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);

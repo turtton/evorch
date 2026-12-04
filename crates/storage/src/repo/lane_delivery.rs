@@ -652,10 +652,35 @@ pub(crate) fn questions(
             Vec::new()
         },
     };
+    let scanned_all = ids.len() > LANE_DELIVERY_PAGE_MAX;
+    let mut last_scanned: Option<String> = None;
+    let mut whole_groups: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for question_id in ids {
         let Some(mut question) = crate::repo::user_questions::get(conn, &question_id)? else {
+            last_scanned = Some(question_id);
             continue;
         };
+        // A question is listed only while its whole group can be read: a lead never
+        // decides part of one `ask_user` call, and a damaged member hides the group, not
+        // its neighbours. A storage failure is not damage and propagates.
+        let whole = match whole_groups.get(&question.group_id) {
+            Some(whole) => *whole,
+            None => {
+                let whole =
+                    match crate::repo::user_questions::group_members(conn, &question.group_id) {
+                        Ok(members) => members.is_some(),
+                        Err(error) if error.is_data_decode_error() => false,
+                        Err(error) => return Err(error),
+                    };
+                whole_groups.insert(question.group_id.clone(), whole);
+                whole
+            }
+        };
+        if !whole {
+            last_scanned = Some(question_id);
+            continue;
+        }
         // Continuation links are not lead-inbox routing. Their growth across
         // restores must not change this bounded, responder-only projection.
         question.recipient_run_ids.clear();
@@ -670,11 +695,17 @@ pub(crate) fn questions(
             page.has_more = true;
             break;
         }
+        last_scanned = Some(question_id);
         page.questions.push(question);
     }
+    // Rows that were skipped are scanned too: more may follow them even when this page holds
+    // fewer than a page of questions, and the next page starts after the last row looked at.
+    if scanned_all {
+        page.has_more = true;
+    }
     if page.has_more {
-        page.next_cursor = page.questions.last().map(|q| LaneQuestionCursor {
-            after_question_id: q.id.clone(),
+        page.next_cursor = last_scanned.map(|after_question_id| LaneQuestionCursor {
+            after_question_id,
             ..cursor
         });
     }
