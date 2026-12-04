@@ -85,6 +85,8 @@ struct Restarted {
     rig: Rig,
     process: Process,
     events: event_bus::EventReceiver,
+    /// Everything the new process published from before its runs were activated.
+    audit: event_bus::EventReceiver,
     run: RunId,
     /// What the SDK received before the restart: the last request of the old process.
     original: Recorded,
@@ -208,6 +210,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
     let process = rig.next_process(changed_read);
     let restarted = &process.runtime;
     let mut restarted_events = process.bus.subscribe();
+    let audit = process.bus.subscribe();
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
         .unwrap()
@@ -313,6 +316,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         rig,
         process,
         events: restarted_events,
+        audit,
         run,
         original,
         session_before,
@@ -621,6 +625,7 @@ async fn cold_boot_of(
     let process = rig.next_process(changed_read);
     let restarted = &process.runtime;
     let events = process.bus.subscribe();
+    let audit = process.bus.subscribe();
     let launch = LaunchGuard::acquire(&identity).unwrap();
     let instance = Arc::new(Instance::acquire(&launch, dirs.sockets()).unwrap());
     let ownership = rig.dir.path().join("ownership");
@@ -675,6 +680,7 @@ async fn cold_boot_of(
         rig,
         process,
         events,
+        audit,
         run,
         original,
         session_before,
@@ -808,6 +814,7 @@ async fn a_run_held_in_a_wait_when_the_core_stopped_is_refused_once_the_wait_end
     let held = binding_of(&rig.copy_of(parent).expect("the parent has a copy"));
     assert_eq!(held["pending"].as_array().unwrap().len(), 1);
     assert_eq!(held["sdk"], Value::Null);
+    let open_wait = held["pending"][0].as_str().unwrap().to_owned();
     let sent_before = rig.mock.requests().len();
     let executed_before = rig.executed.count();
     let original = rig.mock.requests().last().unwrap().clone();
@@ -835,6 +842,41 @@ async fn a_run_held_in_a_wait_when_the_core_stopped_is_refused_once_the_wait_end
         "no further request reached the model"
     );
     assert_eq!(restarted.rig.executed.count(), executed_before);
+    // `executed` only counts the fixture's host tools: the open `wait` is a runtime meta call,
+    // so the ledger is what shows whether the restart dispatched it again. Its continuation
+    // completes the call it already had; a new ToolStarted for that ID would be a re-dispatch.
+    let audit = restarted.audit.drain_pending_snapshot();
+    assert!(
+        audit.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id, ..
+            }) if run_id == &parent.to_string()
+        )),
+        "the audit saw the restored parent"
+    );
+    assert!(
+        audit.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted { call_id, .. })
+                if call_id == &open_wait
+        )),
+        "the continuation completed the call the run already had"
+    );
+    let restarted_starts: Vec<_> = audit
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. })
+                    if call_id == &open_wait
+            )
+        })
+        .collect();
+    assert!(
+        restarted_starts.is_empty(),
+        "the open wait {open_wait} was dispatched again: {restarted_starts:?}"
+    );
 
     restarted
         .process
