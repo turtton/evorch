@@ -6,7 +6,8 @@
 // never interpreted. Any other byte sequence, an oversized length or a malformed
 // object is a protocol error, not something to skip over.
 
-export const PROTOCOL_VERSION = 1;
+// Keep in sync with PROTOCOL_VERSION in crates/providers/src/provider/claude_agent_sdk/protocol.rs.
+export const PROTOCOL_VERSION = 2;
 // Keep in sync with MAX_FRAME_BYTES in crates/providers/src/provider/claude_agent_sdk/protocol.rs.
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 

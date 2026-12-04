@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Raised whenever a frame changes: 2 = chunked tool results, `queue_input`, `input_consumed`,
+/// `max_output_tokens` and `effort` in `start`. A bundle built for another version is
+/// refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -363,6 +366,19 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_ends_of_the_pipe_speak_the_same_protocol_version() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sidecars/claude-agent-sdk/frames.mjs");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let declared = text
+            .lines()
+            .find_map(|line| line.strip_prefix("export const PROTOCOL_VERSION = "))
+            .and_then(|rest| rest.trim_end_matches(';').parse::<u32>().ok())
+            .expect("frames.mjs declares PROTOCOL_VERSION");
+        assert_eq!(declared, PROTOCOL_VERSION);
+    }
 
     fn raw(json: &str) -> Vec<u8> {
         let mut bytes = (json.len() as u32).to_be_bytes().to_vec();

@@ -866,3 +866,94 @@ async fn the_child_reaches_only_the_allowed_destination_and_sees_no_host_state()
     );
     assert_ledger_clean(&ledger).await;
 }
+
+/// A bundle whose bridge is an older build: it greets with protocol 1 and nothing more.
+/// The real bundle's Node, loader and read-only closure are reused; its entry point and
+/// "CLI" are stand-ins inside a directory of their own.
+fn old_bridge_bundle(dir: &Path) -> BridgeBundle {
+    use sha2::{Digest, Sha256};
+    let real = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect("the bundle");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(&real).join("bundle.json")).unwrap())
+            .unwrap();
+    let stub = dir.join("bridge.mjs");
+    std::fs::write(
+        &stub,
+        r#"
+const body = Buffer.from(JSON.stringify({
+  type: "hello", protocol: 1, bridge: "1", node: process.version,
+  sdk: process.env.STUB_SDK, claude_code: process.env.STUB_CLI,
+  isolation: { interfaces: ["lo"], direct: {} },
+}));
+const head = Buffer.alloc(4);
+head.writeUInt32BE(body.length);
+process.stdout.write(Buffer.concat([head, body]));
+process.stdin.on("data", () => process.exit(0));
+process.stdin.on("end", () => process.exit(0));
+"#
+        .replace("process.env.STUB_SDK", &manifest["sdk_version"].to_string())
+        .replace(
+            "process.env.STUB_CLI",
+            &manifest["claude_code_version"].to_string(),
+        ),
+    )
+    .unwrap();
+    let cli = dir.join("claude");
+    std::fs::write(&cli, "not the Claude Code executable").unwrap();
+    manifest["entry"] = json!(stub);
+    manifest["cli"] = json!(cli);
+    manifest["cli_sha256"] = json!(
+        Sha256::digest(std::fs::read(&cli).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    manifest["ro_paths"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(dir));
+    std::fs::write(dir.join("bundle.json"), manifest.to_string()).unwrap();
+    BridgeBundle::open(dir).expect("the stand-in bundle")
+}
+
+// Given: a bridge bundle built before the frame protocol changed (it says protocol 1)
+// When: the core starts a session with it
+// Then: the start is refused at the handshake with the rebuild instructions, before any
+// frame is sent; nothing reaches the upstream and no process outlives the attempt.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent() {
+    let stub_dir = private_dir();
+    let old = old_bridge_bundle(stub_dir.path());
+    let mock = Mock::start().await;
+    let dir = private_dir();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let ledger = SpawnLedger::new();
+    let config = BridgeConfig::offline(
+        old,
+        dir.path().join("session"),
+        "claude-sonnet-4-6".to_owned(),
+        "Offline test.".to_owned(),
+        catalog(),
+        ledger.clone(),
+        LoopbackUpstream::new(mock.addr, ca).unwrap(),
+    );
+    let Err(error) = BridgeSession::start(config).await else {
+        panic!("a bundle of another protocol must be refused");
+    };
+    let BridgeError::Startup(message) = &error else {
+        panic!("not a handshake refusal: {error}");
+    };
+    assert!(
+        message.contains("protocol 1")
+            && message.contains("nix build .#claude-agent-sdk-bridge")
+            && message.contains("offline_mock.bundle"),
+        "{message}"
+    );
+    assert!(
+        mock.requests().is_empty() && mock.other_paths().is_empty(),
+        "nothing reached the upstream"
+    );
+    assert_ledger_clean(&ledger).await;
+}

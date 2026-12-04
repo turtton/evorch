@@ -372,11 +372,7 @@ impl BridgeSession {
             });
         };
         let bundle = &config.bundle;
-        if protocol != PROTOCOL_VERSION {
-            return Err(BridgeError::Startup(format!(
-                "bridge speaks protocol {protocol}"
-            )));
-        }
+        check_protocol(protocol)?;
         if sdk != bundle.sdk_version() || claude_code != bundle.claude_code_version() {
             return Err(BridgeError::Startup(format!(
                 "bridge runs SDK {sdk} / Claude Code {claude_code}, the bundle pins {} / {}",
@@ -606,6 +602,21 @@ fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+/// A bundle built for another frame protocol is refused at the handshake, before the
+/// `start` frame: nothing is sent upstream, and no setting it would have ignored is
+/// silently dropped. There is no compatibility layer.
+fn check_protocol(protocol: u32) -> Result<(), BridgeError> {
+    if protocol == PROTOCOL_VERSION {
+        return Ok(());
+    }
+    Err(BridgeError::Startup(format!(
+        "the bridge bundle speaks protocol {protocol} but this core speaks protocol \
+         {PROTOCOL_VERSION}: it was built from an older or newer evorch. Rebuild it with \
+         `nix build .#claude-agent-sdk-bridge` and set `backend.offline_mock.bundle` of the \
+         provider profile to the new output path"
+    )))
+}
+
 /// Refuses a `ready` whose effective MCP servers are not exactly one connected
 /// `evorch` serving exactly the catalog the host presented.
 fn verify_effective_catalog(
@@ -636,6 +647,21 @@ fn verify_effective_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bundle_of_another_protocol_is_refused_with_how_to_rebuild_it() {
+        assert!(check_protocol(PROTOCOL_VERSION).is_ok());
+        for other in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let error = check_protocol(other).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("protocol {other}"))
+                    && error.contains(&format!("protocol {PROTOCOL_VERSION}"))
+                    && error.contains("nix build .#claude-agent-sdk-bridge")
+                    && error.contains("offline_mock.bundle"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn the_mcp_timeout_default_is_the_clis_own_value_written_out() {
