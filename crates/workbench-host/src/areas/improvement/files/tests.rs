@@ -1,0 +1,376 @@
+//! The host's handling of file proposals over a real database and real files.
+use super::*;
+use std::sync::{Arc, Barrier};
+use storage::file_proposals::{FileEditRange, content_hash};
+use workbench_protocol::ids::{OperationId, ProjectId};
+
+struct NoModel;
+#[async_trait::async_trait]
+impl runtime::AgentModel for NoModel {
+    async fn complete(
+        &self,
+        _: &runtime::AgentInvocationContext,
+        _: runtime::Role,
+        _: &[providers::Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        unreachable!("file review tests start no model request")
+    }
+    fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
+        "unused".into()
+    }
+}
+
+const PROJECT: &str = "acme/widgets";
+const BEFORE: &str = "Run the formatter.\n\nAsk before pushing.\n";
+const AFTER: &str = "Run the formatter before committing.\n\nAsk before pushing.\n";
+const DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+struct World {
+    review: InstructionReview,
+    root: PathBuf,
+    database: PathBuf,
+    _dir: tempfile::TempDir,
+    _storage: storage::Storage,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo").canonicalize_or_create();
+        std::fs::write(root.join("AGENTS.md"), BEFORE).unwrap();
+        let database = dir.path().join("test.sqlite");
+        let storage = storage::Storage::open(storage::StorageConfig {
+            db_path: database.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let bus = Arc::new(event_bus::EventBus::new(32));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(NoModel),
+        );
+        let review = InstructionReview::new(
+            runtime,
+            storage.handle(),
+            database.clone(),
+            Arc::new(|_: &Path| PROJECT.to_owned()),
+            true,
+        );
+        Self {
+            review,
+            root,
+            database,
+            _dir: dir,
+            _storage: storage,
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.root.join("AGENTS.md")
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(self.path()).unwrap()
+    }
+
+    /// A reviewed proposal, as publication leaves it.
+    fn seed(&self, id: &str, kind: &str, base: &str, state: &str) -> FileProposalId {
+        let edits = vec![FileEditRange {
+            start: 0,
+            end: "Run the formatter.".len(),
+            original: "Run the formatter.".into(),
+            text: "Run the formatter before committing.".into(),
+        }];
+        let after = (kind == "file_edit").then(|| content_hash(AFTER.as_bytes()));
+        let connection = rusqlite::Connection::open(&self.database).unwrap();
+        connection
+            .execute(
+                "INSERT INTO improvement_file_proposals (proposal_id, project, task_id, slot, kind,
+                    scope, target_kind, target_key, target_label, target_path, base_hash, after_hash,
+                    edits_json, reason, evidence_json, review_rationale, state, digest, created_at_ns,
+                    updated_at_ns)
+                 VALUES (?1, ?2, ?3, 0, ?4, 'project', 'agents_md', 'AGENTS.md', 'AGENTS.md', ?5,
+                    ?6, ?7, ?8, 'Two sentences say the same thing.', '[]', 'checked', ?9, ?10, 1, 1)",
+                rusqlite::params![
+                    id,
+                    PROJECT,
+                    format!("task-{id}"),
+                    kind,
+                    self.path().to_str().unwrap(),
+                    base,
+                    after,
+                    if kind == "file_edit" {
+                        serde_json::to_string(&edits).unwrap()
+                    } else {
+                        "[]".into()
+                    },
+                    state,
+                    DIGEST,
+                ],
+            )
+            .unwrap();
+        FileProposalId::new(id).unwrap()
+    }
+
+    fn pending(&self, id: &str) -> FileProposalId {
+        self.seed(id, "file_edit", &content_hash(BEFORE.as_bytes()), "pending")
+    }
+
+    fn decide(
+        &self,
+        proposal: &FileProposalId,
+        operation: &str,
+        digest: &str,
+    ) -> DecideFileProposal {
+        DecideFileProposal {
+            operation_id: OperationId::new(operation).unwrap(),
+            project: ProjectId::new("p").unwrap(),
+            proposal: proposal.clone(),
+            expected_digest: digest.into(),
+        }
+    }
+
+    fn state(&self, proposal: &FileProposalId) -> ProposalState {
+        let detail = self
+            .review
+            .get(
+                &self.root,
+                &GetFileProposal {
+                    project: ProjectId::new("p").unwrap(),
+                    proposal: proposal.clone(),
+                },
+            )
+            .unwrap();
+        detail.summary.state
+    }
+}
+
+trait CreateDir {
+    fn canonicalize_or_create(self) -> PathBuf;
+}
+impl CreateDir for PathBuf {
+    fn canonicalize_or_create(self) -> PathBuf {
+        std::fs::create_dir_all(&self).unwrap();
+        self.canonicalize().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_edit_writes_exactly_the_previewed_bytes_once() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    let decided = world
+        .review
+        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
+        .unwrap();
+    assert_eq!(decided.state, ProposalState::Applied);
+    assert!(decided.changed);
+    assert_eq!(world.text(), AFTER);
+    // A resend of the same operation neither writes nor reports a change.
+    let again = world
+        .review
+        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
+        .unwrap();
+    assert_eq!(
+        (again.state, again.changed),
+        (ProposalState::Applied, false)
+    );
+    assert_eq!(world.text(), AFTER);
+}
+
+#[tokio::test]
+async fn a_digest_the_person_did_not_see_writes_nothing() {
+    let world = World::new();
+    let a = world.pending("fp-a");
+    let _b = world.pending("fp-b");
+    let wrong = "e".repeat(64);
+    let error = world
+        .review
+        .confirm(&world.root, &world.decide(&a, "op-1", &wrong))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleRevision);
+    assert_eq!(world.text(), BEFORE);
+    assert_eq!(world.state(&a), ProposalState::Pending);
+}
+
+#[tokio::test]
+async fn an_advisory_can_be_read_and_closed_but_never_confirmed() {
+    let world = World::new();
+    let id = world.seed(
+        "fp-adv",
+        "advisory",
+        &content_hash(BEFORE.as_bytes()),
+        "pending",
+    );
+    let error = world
+        .review
+        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(world.text(), BEFORE);
+    let closed = world
+        .review
+        .dismiss(&world.root, &world.decide(&id, "op-2", DIGEST))
+        .unwrap();
+    assert_eq!(closed.state, ProposalState::Dismissed);
+    assert!(world.review.list(&world.root).unwrap().proposals.is_empty());
+}
+
+#[tokio::test]
+async fn a_file_edited_since_the_review_is_stale_and_keeps_the_edit() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    std::fs::write(world.path(), "Someone rewrote this.\n").unwrap();
+    let decided = world
+        .review
+        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
+        .unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
+    assert_eq!(world.text(), "Someone rewrote this.\n");
+}
+
+#[tokio::test]
+async fn a_link_in_place_of_the_file_is_not_written_through() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    let elsewhere = world.root.join("elsewhere.md");
+    std::fs::write(&elsewhere, BEFORE).unwrap();
+    std::fs::remove_file(world.path()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, world.path()).unwrap();
+    let decided = world
+        .review
+        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
+        .unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), BEFORE);
+    assert!(
+        std::fs::symlink_metadata(world.path())
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[tokio::test]
+async fn a_proposal_for_another_file_than_the_one_found_is_stale() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    let connection = rusqlite::Connection::open(&world.database).unwrap();
+    connection
+        .execute(
+            "UPDATE improvement_file_proposals SET target_path='/elsewhere/AGENTS.md'",
+            [],
+        )
+        .unwrap();
+    let decided = world
+        .review
+        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
+        .unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
+    assert_eq!(world.text(), BEFORE);
+}
+
+#[tokio::test]
+async fn two_confirmations_at_once_write_one_result() {
+    let world = Arc::new(World::new());
+    let id = world.pending("fp-1");
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = ["op-1", "op-2"]
+        .into_iter()
+        .map(|operation| {
+            let (world, id, barrier) = (world.clone(), id.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                world
+                    .review
+                    .confirm(&world.root, &world.decide(&id, operation, DIGEST))
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(world.text(), AFTER);
+    assert_eq!(world.state(&id), ProposalState::Applied);
+}
+
+#[tokio::test]
+async fn an_interrupted_apply_is_accounted_for_by_the_bytes_and_never_rewritten() {
+    for (content, expected) in [
+        (AFTER, ProposalState::Applied),
+        (BEFORE, ProposalState::Pending),
+        ("something else\n", ProposalState::Stale),
+    ] {
+        let world = World::new();
+        let id = world.seed(
+            "fp-1",
+            "file_edit",
+            &content_hash(BEFORE.as_bytes()),
+            "applying",
+        );
+        let connection = rusqlite::Connection::open(&world.database).unwrap();
+        connection
+            .execute(
+                "UPDATE improvement_file_proposals SET apply_operation_id='op-1'",
+                [],
+            )
+            .unwrap();
+        std::fs::write(world.path(), content).unwrap();
+        world.review.recover();
+        assert_eq!(world.state(&id), expected, "{content:?}");
+        assert_eq!(world.text(), content, "recovery never writes");
+    }
+}
+
+#[tokio::test]
+async fn only_user_files_the_core_lists_can_be_chosen_for_a_review() {
+    let world = World::new();
+    let start = StartInstructionReview {
+        operation_id: OperationId::new("review-1").unwrap(),
+        project: ProjectId::new("p").unwrap(),
+        memory: false,
+        project_instructions: false,
+        project_skills: false,
+        user_files: vec![
+            workbench_protocol::namespaces::improvement::files::ReviewFileRef {
+                key: "skill:not-listed".into(),
+            },
+        ],
+    };
+    let error = world.review.start(&world.root, &start).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn the_diff_shows_what_goes_and_what_comes_whole() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    let detail = world
+        .review
+        .get(
+            &world.root,
+            &GetFileProposal {
+                project: ProjectId::new("p").unwrap(),
+                proposal: id,
+            },
+        )
+        .unwrap();
+    assert!(!detail.truncated);
+    assert_eq!(detail.location, "AGENTS.md");
+    let lines: Vec<_> = detail.hunks[0]
+        .lines
+        .iter()
+        .map(|line| (line.kind, line.text.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (DiffLineKind::Removed, "Run the formatter."),
+            (DiffLineKind::Added, "Run the formatter before committing."),
+        ]
+    );
+}

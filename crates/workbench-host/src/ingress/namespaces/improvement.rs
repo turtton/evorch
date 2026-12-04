@@ -2,6 +2,7 @@
 use workbench_protocol::commands::{CommandDisposition, CommandReply, CommandResult};
 use workbench_protocol::errors::{ErrorCode, WorkbenchError};
 use workbench_protocol::ids::ProjectId;
+use workbench_protocol::namespaces::improvement::files::DecideFileProposal;
 use workbench_protocol::namespaces::improvement::{
     ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
 };
@@ -90,6 +91,29 @@ impl CommandHost {
                 self.issue_submission()?
                     .resolve(resolve, verified, restart)?
             }
+            ImprovementCommand::StartInstructionReview(start) => {
+                self.require_local(verified.as_ref())?;
+                if is_setup_scope(&start.project) {
+                    return Err(setup_only());
+                }
+                let root = self.project_root(&start.project)?;
+                let started = self
+                    .areas
+                    .improvement
+                    .instruction_review()?
+                    .start(&root, &start)?;
+                return Ok(CommandReply::with_result(CommandResult::Improvement(
+                    ImprovementResult::ReviewStart(started),
+                )));
+            }
+            ImprovementCommand::ConfirmFileProposal(decide) => {
+                self.require_local(verified.as_ref())?;
+                return self.decide_file_proposal(decide, true);
+            }
+            ImprovementCommand::DismissFileProposal(decide) => {
+                self.require_local(verified.as_ref())?;
+                return self.decide_file_proposal(decide, false);
+            }
             command => {
                 let update = command.candidate_update().expect("candidate update");
                 if is_setup_scope(update.project) {
@@ -109,6 +133,39 @@ impl CommandHost {
         submission.validate()?;
         Ok(CommandReply::with_result(CommandResult::Improvement(
             ImprovementResult::Submission(submission),
+        )))
+    }
+
+    fn require_local(&self, verified: Option<&VerifiedLocal>) -> Result<(), WorkbenchError> {
+        verified
+            .filter(|actor| actor.is_live())
+            .map(|_| ())
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::PermissionDenied,
+                    "changing instruction files requires a verified local human",
+                )
+            })
+    }
+
+    fn decide_file_proposal(
+        &self,
+        decide: DecideFileProposal,
+        confirm: bool,
+    ) -> Result<CommandReply, WorkbenchError> {
+        if is_setup_scope(&decide.project) {
+            return Err(setup_only());
+        }
+        let root = self.project_root(&decide.project)?;
+        let review = self.areas.improvement.instruction_review()?;
+        let decided = if confirm {
+            review.confirm(&root, &decide)?
+        } else {
+            review.dismiss(&root, &decide)?
+        };
+        decided.validate()?;
+        Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::FileDecision(decided),
         )))
     }
 
@@ -132,6 +189,27 @@ impl CommandHost {
             }
             ImprovementQuery::GetImprovementUpdate(target) => {
                 ImprovementReply::Update(Box::new(improvement.update_of(&target.operation_id)?))
+            }
+            ImprovementQuery::ListFileProposals(list) => {
+                let list = improvement
+                    .instruction_review()?
+                    .list(&self.project_root(&list.project)?)?;
+                list.validate()?;
+                ImprovementReply::FileProposals(list)
+            }
+            ImprovementQuery::GetFileProposal(get) => {
+                let detail = improvement
+                    .instruction_review()?
+                    .get(&self.project_root(&get.project)?, get)?;
+                detail.validate()?;
+                ImprovementReply::FileProposal(Box::new(detail))
+            }
+            ImprovementQuery::ListReviewTargets(list) => {
+                let targets = improvement
+                    .instruction_review()?
+                    .targets(&self.project_root(&list.project)?);
+                targets.validate()?;
+                ImprovementReply::ReviewTargets(targets)
             }
             ImprovementQuery::GetIssueSubmission(get) => {
                 let setup = if is_setup_scope(&get.project) {

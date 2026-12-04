@@ -20,8 +20,13 @@
 //!
 //! A candidate's evidence is bounded text and its draft is named by file name
 //! only; no path of the host is ever part of a view.
+pub mod files;
 pub mod submission;
 
+use files::{
+    DecideFileProposal, FileDecision, FileProposalDetail, FileProposalList, GetFileProposal,
+    ListFileProposals, ListReviewTargets, ReviewStart, ReviewTargetList, StartInstructionReview,
+};
 use submission::{
     ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, PrepareSetupIssue,
     ReportImprovement, ResolveIssueSubmission, SubmissionView, validate_digest,
@@ -51,6 +56,9 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "confirm_issue_submission",
     "resolve_issue_submission",
     "prepare_setup_issue",
+    "start_instruction_review",
+    "confirm_file_proposal",
+    "dismiss_file_proposal",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "list_improvement",
@@ -58,11 +66,15 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_improvement_operation",
     "get_improvement_update",
     "get_issue_submission",
+    "list_file_proposals",
+    "get_file_proposal",
+    "list_review_targets",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "improvement_operation_changed",
     "improvement_update_completed",
     "issue_submission_changed",
+    "file_proposals_changed",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -107,6 +119,9 @@ pub enum ImprovementCommand {
     ConfirmIssueSubmission(ConfirmIssueSubmission),
     ResolveIssueSubmission(ResolveIssueSubmission),
     PrepareSetupIssue(PrepareSetupIssue),
+    StartInstructionReview(StartInstructionReview),
+    ConfirmFileProposal(DecideFileProposal),
+    DismissFileProposal(DecideFileProposal),
 }
 
 impl ImprovementCommand {
@@ -126,6 +141,10 @@ impl ImprovementCommand {
             Self::ConfirmIssueSubmission(confirm) => {
                 validate_digest("expected_digest", &confirm.expected_digest)
             }
+            Self::StartInstructionReview(start) => start.validate(),
+            Self::ConfirmFileProposal(decide) | Self::DismissFileProposal(decide) => {
+                validate_digest("expected_digest", &decide.expected_digest)
+            }
             _ => Ok(()),
         }
     }
@@ -140,6 +159,10 @@ impl ImprovementCommand {
             Self::ConfirmIssueSubmission(confirm) => &confirm.operation_id,
             Self::ResolveIssueSubmission(resolve) => &resolve.operation_id,
             Self::PrepareSetupIssue(prepare) => &prepare.operation_id,
+            Self::StartInstructionReview(start) => &start.operation_id,
+            Self::ConfirmFileProposal(decide) | Self::DismissFileProposal(decide) => {
+                &decide.operation_id
+            }
         }
     }
 
@@ -194,6 +217,8 @@ pub enum ImprovementResult {
     /// The update's operation, pending or settled.
     Operation(ImprovementUpdateView),
     Submission(SubmissionView),
+    ReviewStart(ReviewStart),
+    FileDecision(FileDecision),
 }
 
 /// An update and how it stands (see [`super::memory::MemoryUpdateView`]).
@@ -359,6 +384,9 @@ pub enum ImprovementQuery {
     /// The update an earlier command started, whatever its state.
     GetImprovementUpdate(OperationTarget),
     GetIssueSubmission(GetIssueSubmission),
+    ListFileProposals(ListFileProposals),
+    GetFileProposal(GetFileProposal),
+    ListReviewTargets(ListReviewTargets),
 }
 
 impl ImprovementQuery {
@@ -372,6 +400,9 @@ impl ImprovementQuery {
             Self::GetImprovement(_)
             | Self::GetImprovementOperation(_)
             | Self::GetIssueSubmission(_)
+            | Self::ListFileProposals(_)
+            | Self::GetFileProposal(_)
+            | Self::ListReviewTargets(_)
             | Self::GetImprovementUpdate(_) => Ok(()),
         }
     }
@@ -390,6 +421,9 @@ pub enum ImprovementReply {
     Operation(OperationView),
     Update(Box<ImprovementUpdateView>),
     Submission(SubmissionView),
+    FileProposals(FileProposalList),
+    FileProposal(Box<FileProposalDetail>),
+    ReviewTargets(ReviewTargetList),
 }
 
 impl ImprovementReply {
@@ -401,6 +435,9 @@ impl ImprovementReply {
             Self::Operation(view) => view.validate(),
             Self::Update(view) => view.validate(),
             Self::Submission(view) => view.validate(),
+            Self::FileProposals(list) => list.validate(),
+            Self::FileProposal(detail) => detail.validate(),
+            Self::ReviewTargets(list) => list.validate(),
         }
     }
 }
@@ -419,6 +456,8 @@ pub enum ImprovementEvent {
     ImprovementUpdateCompleted { update: ImprovementUpdateView },
     /// Only a lookup hint. Preview text is available solely on scoped lookup.
     IssueSubmissionChanged { draft_ref: OperationId },
+    /// A learning job changed or a person decided a proposal: read the proposals again.
+    FileProposalsChanged {},
 }
 
 impl ImprovementEvent {
@@ -426,7 +465,7 @@ impl ImprovementEvent {
         match self {
             Self::ImprovementOperationChanged { view } => view.validate(),
             Self::ImprovementUpdateCompleted { update } => update.validate(),
-            Self::IssueSubmissionChanged { .. } => Ok(()),
+            Self::IssueSubmissionChanged { .. } | Self::FileProposalsChanged {} => Ok(()),
         }
     }
 }

@@ -26,6 +26,12 @@ fn summary() -> Value {
     })
 }
 
+fn file_summary() -> Value {
+    json!({"proposal": "fp-0123", "kind": "file_edit", "state": "pending", "scope": "project",
+        "file_kind": "agents_md", "target": "AGENTS.md", "headline": "Two paragraphs state the same rule.",
+        "digest": "d".repeat(64), "created_ms": 1700000000000u64})
+}
+
 fn command(operation: &str, payload: Value) -> Command {
     de(json!({"type": "improvement", "payload": {"type": operation, "payload": payload}}))
 }
@@ -78,6 +84,18 @@ pub fn samples() -> AreaSamples {
                        "candidate": "cand-1", "expected_revision": "4"}),
             ),
             command(
+                "start_instruction_review",
+                json!({"operation_id": "review-1", "project": "project-1", "memory": true, "project_instructions": true, "project_skills": true, "user_files": [{"key": "skill:release"}]}),
+            ),
+            command(
+                "confirm_file_proposal",
+                json!({"operation_id": "apply-1", "project": "project-1", "proposal": "fp-0123", "expected_digest": "d".repeat(64)}),
+            ),
+            command(
+                "dismiss_file_proposal",
+                json!({"operation_id": "close-1", "project": "project-1", "proposal": "fp-0123", "expected_digest": "d".repeat(64)}),
+            ),
+            command(
                 "triage_improvement",
                 json!({"operation_id": "op-3", "project": "project-1",
                        "subject": {"candidate": "cand-1", "expected_revision": "4"}}),
@@ -92,6 +110,12 @@ pub fn samples() -> AreaSamples {
                 "get_improvement",
                 json!({"operation_id": "op-2", "project": "project-1", "candidate": "cand-1"}),
             ),
+            query("list_file_proposals", json!({"project": "project-1"})),
+            query(
+                "get_file_proposal",
+                json!({"project": "project-1", "proposal": "fp-0123"}),
+            ),
+            query("list_review_targets", json!({"project": "project-1"})),
             query("get_improvement_operation", json!({"operation_id": "op-1"})),
             query("get_improvement_update", json!({"operation_id": "op-3"})),
             query(
@@ -102,6 +126,9 @@ pub fn samples() -> AreaSamples {
         ui_events: vec![
             de::<UiEvent>(
                 json!({"type": "improvement", "payload": {"type": "issue_submission_changed", "payload": {"draft_ref": "report-1"}}}),
+            ),
+            de::<UiEvent>(
+                json!({"type": "improvement", "payload": {"type": "file_proposals_changed", "payload": {}}}),
             ),
             de::<UiEvent>(json!({"type": "improvement", "payload": {
                 "type": "improvement_operation_changed", "payload": {"view": view(json!({"type": "ready"}))}}})),
@@ -129,6 +156,16 @@ pub fn samples() -> AreaSamples {
                     "evidence": {"text": "{\"busy\":true}", "total_bytes": 13, "truncated": false},
                     "draft_file": "cand-1.md", "run": "run-1", "recent_runs": ["run-1", "run-2"],
                     "created_ms": 1699999000000u64, "reopened_count": 0}}),
+            ),
+            reply("file_proposals", json!({"proposals": [file_summary()]})),
+            reply(
+                "file_proposal",
+                json!({"summary": file_summary(), "reason": "Two paragraphs state the same rule.", "review_rationale": "Both say run fmt before commit.", "location": "AGENTS.md",
+                       "hunks": [{"lines": [{"kind": "removed", "text": "Run fmt."}, {"kind": "added", "text": "Run fmt before committing."}]}]}),
+            ),
+            reply(
+                "review_targets",
+                json!({"enabled": true, "targets": [{"scope": "user", "kind": "skill", "key": "skill:release", "label": "skill release", "location": "~/.agents/skills/release/SKILL.md"}]}),
             ),
             reply(
                 "operation",

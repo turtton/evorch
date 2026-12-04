@@ -296,7 +296,11 @@ pub(crate) fn insert_published(
         reason,
         review_rationale,
     } = published;
-    let id = format!("{}:{}:op{}", job.project, job.task_id, slot);
+    // A short opaque name: the job's own id is longer than a wire id may be.
+    let id = format!(
+        "fp-{}",
+        &content_hash(format!("{}:{}:op{}", job.project, job.task_id, slot).as_bytes())[..32]
+    );
     let digest = proposal_digest(&id, kind, draft, reason);
     tx.execute(
         "INSERT INTO improvement_file_proposals(proposal_id,project,task_id,slot,kind,scope,
@@ -410,6 +414,23 @@ impl Database {
             params![project, i64::try_from(limit).unwrap_or(i64::MAX)],
             row,
         )?;
+        let mut proposals = Vec::new();
+        for item in rows {
+            match item? {
+                Ok(proposal) => proposals.push(proposal),
+                Err(error) => tracing::warn!(%error, "file proposal skipped: it cannot be read"),
+            }
+        }
+        Ok(proposals)
+    }
+
+    /// Every proposal whose application was begun and not finished, whatever its project:
+    /// what a restart has to account for.
+    pub fn applying_file_proposals(&self) -> Result<Vec<FileProposal>, StorageError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM improvement_file_proposals WHERE state='applying'"
+        ))?;
+        let rows = statement.query_map([], row)?;
         let mut proposals = Vec::new();
         for item in rows {
             match item? {

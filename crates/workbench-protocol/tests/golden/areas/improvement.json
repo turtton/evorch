@@ -1,4 +1,16 @@
 {
+  "command/improvement/confirm_file_proposal": {
+    "payload": {
+      "payload": {
+        "expected_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "operation_id": "apply-1",
+        "project": "project-1",
+        "proposal": "fp-0123"
+      },
+      "type": "confirm_file_proposal"
+    },
+    "type": "improvement"
+  },
   "command/improvement/confirm_issue_submission": {
     "payload": {
       "payload": {
@@ -8,6 +20,18 @@
         "project": "project-1"
       },
       "type": "confirm_issue_submission"
+    },
+    "type": "improvement"
+  },
+  "command/improvement/dismiss_file_proposal": {
+    "payload": {
+      "payload": {
+        "expected_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "operation_id": "close-1",
+        "project": "project-1",
+        "proposal": "fp-0123"
+      },
+      "type": "dismiss_file_proposal"
     },
     "type": "improvement"
   },
@@ -75,6 +99,24 @@
     },
     "type": "improvement"
   },
+  "command/improvement/start_instruction_review": {
+    "payload": {
+      "payload": {
+        "memory": true,
+        "operation_id": "review-1",
+        "project": "project-1",
+        "project_instructions": true,
+        "project_skills": true,
+        "user_files": [
+          {
+            "key": "skill:release"
+          }
+        ]
+      },
+      "type": "start_instruction_review"
+    },
+    "type": "improvement"
+  },
   "command/improvement/triage_improvement": {
     "payload": {
       "payload": {
@@ -86,6 +128,16 @@
         }
       },
       "type": "triage_improvement"
+    },
+    "type": "improvement"
+  },
+  "query/improvement/get_file_proposal": {
+    "payload": {
+      "payload": {
+        "project": "project-1",
+        "proposal": "fp-0123"
+      },
+      "type": "get_file_proposal"
     },
     "type": "improvement"
   },
@@ -128,6 +180,15 @@
     },
     "type": "improvement"
   },
+  "query/improvement/list_file_proposals": {
+    "payload": {
+      "payload": {
+        "project": "project-1"
+      },
+      "type": "list_file_proposals"
+    },
+    "type": "improvement"
+  },
   "query/improvement/list_improvement": {
     "payload": {
       "payload": {
@@ -139,6 +200,15 @@
         "status": "new"
       },
       "type": "list_improvement"
+    },
+    "type": "improvement"
+  },
+  "query/improvement/list_review_targets": {
+    "payload": {
+      "payload": {
+        "project": "project-1"
+      },
+      "type": "list_review_targets"
     },
     "type": "improvement"
   },
@@ -208,6 +278,63 @@
         }
       },
       "type": "detail"
+    },
+    "type": "improvement"
+  },
+  "query_reply/improvement/file_proposal": {
+    "payload": {
+      "payload": {
+        "hunks": [
+          {
+            "lines": [
+              {
+                "kind": "removed",
+                "text": "Run fmt."
+              },
+              {
+                "kind": "added",
+                "text": "Run fmt before committing."
+              }
+            ]
+          }
+        ],
+        "location": "AGENTS.md",
+        "reason": "Two paragraphs state the same rule.",
+        "review_rationale": "Both say run fmt before commit.",
+        "summary": {
+          "created_ms": 1700000000000,
+          "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "file_kind": "agents_md",
+          "headline": "Two paragraphs state the same rule.",
+          "kind": "file_edit",
+          "proposal": "fp-0123",
+          "scope": "project",
+          "state": "pending",
+          "target": "AGENTS.md"
+        }
+      },
+      "type": "file_proposal"
+    },
+    "type": "improvement"
+  },
+  "query_reply/improvement/file_proposals": {
+    "payload": {
+      "payload": {
+        "proposals": [
+          {
+            "created_ms": 1700000000000,
+            "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "file_kind": "agents_md",
+            "headline": "Two paragraphs state the same rule.",
+            "kind": "file_edit",
+            "proposal": "fp-0123",
+            "scope": "project",
+            "state": "pending",
+            "target": "AGENTS.md"
+          }
+        ]
+      },
+      "type": "file_proposals"
     },
     "type": "improvement"
   },
@@ -282,6 +409,24 @@
     },
     "type": "improvement"
   },
+  "query_reply/improvement/review_targets": {
+    "payload": {
+      "payload": {
+        "enabled": true,
+        "targets": [
+          {
+            "key": "skill:release",
+            "kind": "skill",
+            "label": "skill release",
+            "location": "~/.agents/skills/release/SKILL.md",
+            "scope": "user"
+          }
+        ]
+      },
+      "type": "review_targets"
+    },
+    "type": "improvement"
+  },
   "query_reply/improvement/submission": {
     "payload": {
       "payload": {
@@ -334,6 +479,13 @@
         "project": "project-1"
       },
       "type": "update"
+    },
+    "type": "improvement"
+  },
+  "ui_event/improvement/file_proposals_changed": {
+    "payload": {
+      "payload": {},
+      "type": "file_proposals_changed"
     },
     "type": "improvement"
   },
