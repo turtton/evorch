@@ -184,12 +184,24 @@ detached 化後は lead 向け Report を要求・配送しない。管理終了
 | policy | 通常報告 | 質問先 | lane close |
 |---|---|---|---|
 | attached | 節目＋終了時短報 | まず lead。権限外はユーザー | 必要 |
-| summary | 終了時短報のみ | ユーザー | 必要 |
+| summary | 終了時短報のみ | まず lead（質問の宛先・配送・wake は attached と同じ。通常報告の頻度は変えない）。権限外はユーザー | 必要 |
 | detached | lead への報告なし | ユーザー | 対象外 |
 
 終了時短報は ready または失敗終了であり、成功 close を意味しない。
 
-attached lane 内の子 run の質問は、まず lane root が扱う。解決できない質問だけを lead に送る。質問 ID、元 requester、回答者 provenance は維持する。
+attached/summary lane 内の子 run の質問は、まず lane root が扱う。解決できない質問だけを lead に送る。質問 ID、元 requester、回答者 provenance は維持する。
+
+質問は `ask_user` 1 回を 1 組（グループ）として扱い、回答・`route_to_user`・forward は組単位で行う。
+
+lead 宛ての質問は、lead が `route_to_user` で明示的に転送するまで、Questions ペインと回答 UI に出さず、ユーザーからの回答も受け付けない（Host 回答は storage で拒否する）。tool カードや tool 結果、生成中のプレビュー、`thread_read` など agent 向けの読み取り経路に本文が見えることは妨げない。lead が存在しない lane（detached、Unbound、有効な lead 関係なし）の質問は、従来どおり作成時からユーザー宛てとする。
+
+作成済みの組の遷移:
+
+| 遷移 | lead 宛て（判断待ち） | 明示 `route_to_user` 済み | フォールバックでユーザー宛て |
+|---|---|---|---|
+| attached ↔ summary | lead のまま。未処理の Question 通知は有効のまま management revision に追随 | ユーザー宛てのまま | ユーザー宛てのまま |
+| managed → detached | ユーザー宛てへフォールバック。routing revision を +1、lead 宛て通知は obsolete | ユーザー宛てのまま | ユーザー宛てのまま |
+| detached → managed、Unbound → Bound | 該当なし | ユーザー宛てのまま | ユーザー宛てのまま（lead へ引き戻さない）。新規作成分だけ新ポリシーに従う |
 
 lead の回答権限は、現在の管理関係、revision、ownership で検証する。agent 回答は実ユーザーの実行許可ではない。
 
@@ -224,13 +236,13 @@ GUI/core 分離および Web（スマホ）操作の作業（thread-9gkyvvvf）�
 
 | lead 宛て情報 | lead が実行中・待機中 | lead が通常終了済み |
 |---|---|---|
-| attached の質問 | ターン境界で配送 | wake して配送 |
+| attached/summary の質問 | ターン境界で配送 | wake して配送。利用者が明示 Stop した lead は自動 wake せず、通知を durable outbox に保留 |
 | failed | 配送 | wake して配送 |
 | ready | 配送 | wake して配送 |
 | working 等の節目 | policy に従い配送 | 保留。次ターンに集約。単独では wake しない |
 | 情報としての介入通知 | bounded に配送 | 原則保留 |
 
-summary の質問はユーザー宛てなので、それだけでは lead を wake しない。detached から lead への配送はない。
+summary の質問は attached と同じ配送・wake 規則に従う（summary の「通常報告を終了時に絞る」は質問には適用しない）。detached から lead への配送はない。
 
 利用者が明示 Stop した lead は自動 wake させない。通知は保留する。ownership 不在、restore 失敗、暴走抑止も通知を失う理由にしない。
 
