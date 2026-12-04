@@ -8,6 +8,8 @@
 
 pub mod adapter;
 pub mod credential;
+pub mod host;
+pub mod read;
 pub mod reply;
 pub mod rest;
 
@@ -23,6 +25,9 @@ pub use adapter::{
     PostOutcome, ReadMessage, ReadPage, ScanStep, SendRefused, VerifyError,
 };
 pub use credential::{BotToken, CredentialFailure, open_keyring, resolve_token};
+pub use host::{
+    Connector, DiscordHost, DiscordHostParts, KeyringConnector, POLL_INTERVAL, install,
+};
 pub use reply::{
     ApprovedReplyOutcome, BindingSource, CONFIRMATION_TTL, Clock, CurrentBinding,
     MAX_PENDING_CONFIRMATIONS, ReplyCall, ReplyError, ReplyService, ReplyStatus, SystemClock,

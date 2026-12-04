@@ -308,6 +308,11 @@ impl ReplyService {
         Ok(())
     }
 
+    /// The owner re-enabled replies through a verified local save: this core may send again.
+    pub fn clear_fault(&self) {
+        self.inner.faulted.store(false, Ordering::Release);
+    }
+
     /// Hears what became of each reply the owner approved.
     pub fn approved_outcomes(&self) -> broadcast::Receiver<ApprovedReplyOutcome> {
         self.inner.outcomes.subscribe()
@@ -543,6 +548,26 @@ impl Inner {
             }
             Ok(DiscordReplyReserve::TargetTaken) | Err(_) => return ReplyStatus::Unavailable,
         };
+        // The reservation took time: the owner may have stopped the run or the approval may
+        // have lapsed since the last look. Nothing has left yet, so the attempt is closed as
+        // not delivered and the target is free again.
+        if self.is_closing()
+            || self.faulted.load(Ordering::Acquire)
+            || approval.is_some_and(|id| !self.registry.approval_still_live(id))
+        {
+            if self
+                .storage
+                .settle_discord_reply(
+                    attempt_id,
+                    DiscordReplyResult::NotDelivered,
+                    self.clock.now_ms(),
+                )
+                .is_err()
+            {
+                self.faulted.store(true, Ordering::Release);
+            }
+            return ReplyStatus::Unavailable;
+        }
         let (result, status) = match self.adapter.post_reply(binding, epochs, reply).await {
             Ok(PostOutcome::Sent { .. }) => (DiscordReplyResult::Sent, ReplyStatus::Sent),
             Ok(PostOutcome::NotDelivered(RestError::Unauthorized)) => (

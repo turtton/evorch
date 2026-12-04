@@ -196,6 +196,7 @@ pub struct BootstrappedHost {
     deferred: Option<DeferredStartup>,
     planned_sandbox: Option<Arc<sandbox::bwrap::PlannedBwrap>>,
     area_tasks: AreaTasks,
+    discord: Option<Arc<crate::discord::DiscordHost>>,
     /// The one temporary file grace this core start built from its config.
     archive_grace: crate::archive_grace::ArchiveGrace,
     pub admin: Arc<crate::admin::AdminService>,
@@ -926,6 +927,12 @@ impl BootstrappedHost {
             spawn_ledger: spawn_ledger.clone(),
             restart_gate,
         })?;
+        let discord = crate::discord::install(
+            &runtime,
+            &options.config_dir,
+            handle.clone(),
+            Arc::new(crate::discord::KeyringConnector),
+        );
         crate::setup::install(
             &runtime,
             &options.config_dir,
@@ -994,6 +1001,7 @@ impl BootstrappedHost {
             services: services::BackgroundServices::default(),
             admin,
             area_tasks,
+            discord,
             archive_grace,
             deferred: None,
             planned_sandbox,
@@ -1249,6 +1257,15 @@ impl BootstrappedHost {
                 tracing::warn!(%drain, "lane/PR startup cleanup failed");
             }
             return Err(error);
+        }
+        if let Some(discord) = self.discord.clone() {
+            // Last: a notice is adopted only through the lane delivery bound above, and a
+            // connection is made only after recovery, so a stopped or restarted intake is
+            // never woken by what this loop finds.
+            self.services.start("discord", |stop| async move {
+                discord.run(stop).await;
+                Ok(())
+            });
         }
         Ok(())
     }

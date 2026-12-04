@@ -197,6 +197,29 @@ impl CommandService {
                 }
             }
         }
+        let intake = self
+            .sidebar_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .and_then(|dir| crate::discord::host::intake_config(dir, &thread_id));
+        let intake_thread = intake.is_some();
+        if let Some(mut authority) = intake {
+            // The intake is the owner's own conversation: typed input or an explicit
+            // resume. Nothing else (an automatic continuation, a fork, attached skills)
+            // starts or revives it, and the host, not the request, decides its shape.
+            if self.automatic_resume
+                || submission.fork_seed.is_some()
+                || !submission.skills.is_empty()
+            {
+                return vec![HostEvent::chat_rejected(
+                    &thread_id,
+                    RejectKind::Fenced,
+                    "The Discord intake conversation is started or resumed by the owner only",
+                )];
+            }
+            authority.initial_prompt_id = initial.initial_prompt_id.clone();
+            initial = authority;
+        }
         let requested_project = initial
             .project_root
             .as_deref()
@@ -235,7 +258,7 @@ impl CommandService {
                 .thread_roots
                 .insert(thread_id.clone(), root.clone());
         }
-        if !setup {
+        if !setup && !intake_thread {
             initial.memory = self.capture_memory(initial.project_root.as_deref());
         }
         // A lane thread has one conversation root, the lane ledger's, which report and close
@@ -519,10 +542,11 @@ impl CommandService {
             }
             (seed, _) => seed,
         };
-        let worker = submission.composer_role == ComposerRole::Worker;
+        let worker = submission.composer_role == ComposerRole::Worker && !intake_thread;
         let run_id = self.start_chat_root(
             &thread_id,
             match submission.composer_role {
+                _ if intake_thread => Role::Orchestrator,
                 ComposerRole::Worker => Role::Worker,
                 ComposerRole::Orchestrator => Role::Orchestrator,
             },

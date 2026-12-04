@@ -296,6 +296,11 @@ impl AgentRuntime {
         }
     }
 
+    /// Tell the owner's client that the sync of `thread`'s channel is not complete.
+    pub fn report_discord_sync_incomplete(&self, thread: &str) {
+        self.lane_delivery_diagnostic(None, "discord_sync_incomplete", thread);
+    }
+
     /// Fire and forget [`Self::drive_discord_delivery`] for `thread`.
     pub fn schedule_discord_delivery(&self, thread: &str) {
         if self.lane_delivery_binding() == event_bus::lane::LaneDeliveryBinding::Unbound {
