@@ -73,7 +73,9 @@ enum Pending {
     /// An update asked for by its operation id.
     Update(OperationId),
     Submission(submission::Request),
-    Files(files::Ask),
+    /// A request of the instruction-review section, with the project it was sent for: an answer
+    /// that comes after another project was opened is not shown there.
+    Files(files::Ask, ProjectId),
 }
 
 #[derive(Default)]
@@ -418,8 +420,8 @@ impl Feature for ImprovementFeature {
         let Some(pending) = self.pending.remove(&tag) else {
             return;
         };
-        if let Pending::Files(ask) = pending {
-            self.files_reply(ask, reply);
+        if let Pending::Files(ask, project) = pending {
+            self.files_reply(ask, project, reply);
             return;
         }
         if let Pending::Submission(request) = pending {
@@ -498,7 +500,7 @@ impl Feature for ImprovementFeature {
                     Pending::Command(_)
                     | Pending::Update(_)
                     | Pending::Submission(_)
-                    | Pending::Files(_) => {}
+                    | Pending::Files(..) => {}
                 }
                 return;
             }

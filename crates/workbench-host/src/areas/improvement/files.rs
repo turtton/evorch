@@ -194,7 +194,9 @@ impl InstructionReview {
             .ok_or_else(|| error(ErrorCode::NotFound, "unknown proposal"))?;
         let current = self.current_text(root, &proposal);
         let (hunks, truncated) = diff(&proposal, current.as_deref());
+        let preview_digest = preview_digest(&proposal, &hunks, truncated);
         Ok(FileProposalDetail {
+            preview_digest,
             summary: summary(&proposal),
             reason: cut(&proposal.reason, 1024).0,
             review_rationale: cut(&proposal.review_rationale, 1024).0,
@@ -240,12 +242,24 @@ impl InstructionReview {
             .map_err(storage_error)?
             && proposal.kind == FileProposalKind::FileEdit
             && proposal.state == FileProposalState::Pending
-            && diff(&proposal, None).1
         {
-            return Err(error(
-                ErrorCode::LimitExceeded,
-                "this change is too large to review in full; close it instead",
-            ));
+            let current = self.current_text(root, &proposal);
+            let (hunks, truncated) = diff(&proposal, current.as_deref());
+            if truncated {
+                return Err(error(
+                    ErrorCode::LimitExceeded,
+                    "this change is too large to review in full; close it instead",
+                ));
+            }
+            // What is confirmed is what the file shows now with its place: a change whose place
+            // cannot be shown, or that was shown otherwise, is read again first.
+            let shown = preview_digest(&proposal, &hunks, truncated);
+            if shown.is_none() || shown != decide.preview_digest {
+                return Err(error(
+                    ErrorCode::StaleRevision,
+                    "the change could not be shown in its place in the file as you saw it; read it again and decide again",
+                ));
+            }
         }
         let begun = self
             .storage
@@ -588,11 +602,28 @@ fn diff(proposal: &FileProposal, file: Option<&str>) -> (Vec<DiffHunk>, bool) {
         }
         hunks.push(DiffHunk {
             start_line: place.as_ref().map(|place| place.line),
-            heading: place.and_then(|place| place.heading),
+            heading: place
+                .and_then(|place| place.heading)
+                .map(|heading| cut(&heading, MAX_LINE_BYTES).0),
             lines,
         });
     }
     (hunks, truncated)
+}
+
+/// Names a diff as a person sees it: the proposal's digest and every hunk with its place. `None`
+/// unless each edit has its place in the file and nothing was cut, so that what cannot be shown
+/// whole is never confirmed.
+fn preview_digest(proposal: &FileProposal, hunks: &[DiffHunk], truncated: bool) -> Option<String> {
+    if proposal.kind != FileProposalKind::FileEdit
+        || truncated
+        || hunks.is_empty()
+        || hunks.iter().any(|hunk| hunk.start_line.is_none())
+    {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(&proposal.digest, hunks)).ok()?;
+    Some(content_hash(&bytes))
 }
 
 /// Where the bytes `start..end` of a file stand.

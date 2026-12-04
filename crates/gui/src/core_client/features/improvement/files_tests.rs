@@ -1,6 +1,6 @@
 //! The instruction-review section drawn headless: nothing is read before it is opened, an
 //! observation cannot be applied, and an apply names only the proposal and the digest shown.
-use super::files::{APPLY, CLOSE, CONFIRM, SECTION, START};
+use super::files::{APPLY, CLOSE, CONFIRM, READ_AGAIN, SECTION, START};
 use super::*;
 use crate::core_client::features::improvement::files::hunk_place;
 use crate::core_client::features::{
@@ -23,6 +23,7 @@ type TestScreen =
     egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>;
 
 const DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const PREVIEW: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 fn proposal(id: &str, kind: ProposalKind, state: ProposalState) -> FileProposalSummary {
     FileProposalSummary {
@@ -58,6 +59,7 @@ fn detail(summary: FileProposalSummary, truncated: bool) -> FileProposalDetail {
                 },
             ],
         }],
+        preview_digest: Some(PREVIEW.into()),
         truncated,
         message: None,
     }
@@ -228,6 +230,7 @@ fn an_apply_needs_a_second_click_and_names_only_the_proposal_and_the_digest_show
     };
     assert_eq!(decide.proposal.as_str(), "fp-1");
     assert_eq!(decide.expected_digest, DIGEST);
+    assert_eq!(decide.preview_digest.as_deref(), Some(PREVIEW));
     assert_eq!(decide.project.as_str(), "p");
     let tag = actions[0].tag;
     answer(
@@ -316,12 +319,27 @@ fn a_started_review_is_followed_until_it_ends_and_each_ending_reads_differently(
         (
             ReviewJobState::Finished,
             0,
-            "nothing needed changing",
+            "no proposal for instruction files",
             false,
         ),
-        (ReviewJobState::Finished, 2, "2 proposals to look at", false),
-        (ReviewJobState::Failed, 0, "The review failed", true),
-        (ReviewJobState::Stopped, 0, "The review was stopped", true),
+        (
+            ReviewJobState::Finished,
+            2,
+            "2 proposals for instruction files",
+            false,
+        ),
+        (
+            ReviewJobState::Failed,
+            0,
+            "The review failed; it made no proposal",
+            true,
+        ),
+        (
+            ReviewJobState::Stopped,
+            1,
+            "was stopped; it made 1 proposal",
+            true,
+        ),
     ] {
         let mut screen = opened(vec![]);
         start_answered(&mut screen);
@@ -352,4 +370,85 @@ fn a_started_review_is_followed_until_it_ends_and_each_ending_reads_differently(
             "{state:?}"
         );
     }
+}
+
+#[test]
+fn a_change_without_its_place_has_no_apply_and_can_be_read_again() {
+    let mut screen = opened(vec![proposal(
+        "fp-1",
+        ProposalKind::FileEdit,
+        ProposalState::Pending,
+    )]);
+    let mut shown = detail(
+        proposal("fp-1", ProposalKind::FileEdit, ProposalState::Pending),
+        false,
+    );
+    shown.preview_digest = None;
+    shown.hunks[0].start_line = None;
+    open_detail(&mut screen, shown);
+    assert!(screen.query_by_label(APPLY).is_none());
+    screen.get_by_label_contains("cannot be shown in its place");
+    screen.get_by_label(READ_AGAIN).click();
+    let actions = asked(&mut screen);
+    let tag = tag_of(&actions, |q| {
+        matches!(q, ImprovementQuery::GetFileProposal(_))
+    });
+    answer(
+        &mut screen,
+        tag,
+        reply(ImprovementReply::FileProposal(Box::new(detail(
+            proposal("fp-1", ProposalKind::FileEdit, ProposalState::Pending),
+            false,
+        )))),
+    );
+    screen.get_by_label(APPLY);
+}
+
+fn switch_to(screen: &mut TestScreen, project: &str) {
+    screen.state_mut().selection.project = Some(ProjectId::new(project).unwrap());
+    screen.run();
+}
+
+#[test]
+fn a_review_started_in_one_project_is_followed_after_the_others_are_visited() {
+    let mut screen = opened(vec![]);
+    let (_, start) = started(&mut screen);
+    // The person moves to project q before the start is answered.
+    switch_to(&mut screen, "q");
+    answer(
+        &mut screen,
+        start,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::ReviewStart(ReviewStart::Started {
+                job: "manual-review:op-1".into(),
+            }),
+        )))),
+    );
+    screen.run();
+    assert!(
+        screen
+            .query_by_label_contains("The review is running")
+            .is_none(),
+        "q shows nothing of p's review"
+    );
+    let _ = asked(&mut screen);
+    // An answer about p's job that arrives while q is shown does not touch q's line.
+    switch_to(&mut screen, "p");
+    screen.get_by_label(SECTION).click();
+    let job = job_asked(&mut screen);
+    switch_to(&mut screen, "q");
+    job_is(&mut screen, job, ReviewJobState::Finished, 3);
+    screen.run();
+    assert!(
+        screen
+            .query_by_label_contains("3 proposals for instruction files")
+            .is_none(),
+        "a late answer for p is not shown under q"
+    );
+    // Back in p the job is asked for again and its end is shown.
+    switch_to(&mut screen, "p");
+    screen.get_by_label(SECTION).click();
+    let again = job_asked(&mut screen);
+    job_is(&mut screen, again, ReviewJobState::Finished, 3);
+    screen.get_by_label_contains("3 proposals for instruction files");
 }

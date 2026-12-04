@@ -145,7 +145,11 @@ impl ImprovementCommand {
             }
             Self::StartInstructionReview(start) => start.validate(),
             Self::ConfirmFileProposal(decide) | Self::DismissFileProposal(decide) => {
-                validate_digest("expected_digest", &decide.expected_digest)
+                validate_digest("expected_digest", &decide.expected_digest)?;
+                decide
+                    .preview_digest
+                    .as_deref()
+                    .map_or(Ok(()), |digest| validate_digest("preview_digest", digest))
             }
             _ => Ok(()),
         }

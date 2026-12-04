@@ -73,6 +73,10 @@ pub struct DecideFileProposal {
     pub proposal: FileProposalId,
     /// The digest of the proposal as the person saw it.
     pub expected_digest: String,
+    /// The `preview_digest` of the detail the person saw. A confirmation without it, or with
+    /// one the file no longer gives, writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_digest: Option<String>,
 }
 
 /// What a confirmation or a closing left the proposal as.
@@ -261,6 +265,10 @@ pub struct FileProposalDetail {
     /// home-relative path of a user file.
     pub location: String,
     pub hunks: Vec<DiffHunk>,
+    /// Names the change as shown with its place in the file. Present only when every hunk
+    /// has its place and the diff is whole: a change that cannot be shown so cannot be confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_digest: Option<String>,
     /// True when a limit of the wire cut the diff: such a proposal cannot be confirmed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -272,6 +280,9 @@ pub struct FileProposalDetail {
 impl FileProposalDetail {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.summary.validate()?;
+        if let Some(digest) = &self.preview_digest {
+            validate_digest("preview_digest", digest)?;
+        }
         check_bytes("reason", &self.reason, MAX_REASON_BYTES, true)?;
         check_bytes(
             "review_rationale",

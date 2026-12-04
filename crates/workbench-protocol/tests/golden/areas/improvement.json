@@ -4,6 +4,7 @@
       "payload": {
         "expected_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "operation_id": "apply-1",
+        "preview_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "project": "project-1",
         "proposal": "fp-0123"
       },
@@ -319,6 +320,7 @@
           }
         ],
         "location": "AGENTS.md",
+        "preview_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "reason": "Two paragraphs state the same rule.",
         "review_rationale": "Both say run fmt before commit.",
         "summary": {

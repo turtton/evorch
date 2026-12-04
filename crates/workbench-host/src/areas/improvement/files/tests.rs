@@ -174,11 +174,36 @@ impl World {
         operation: &str,
         digest: &str,
     ) -> DecideFileProposal {
+        // What a person confirms is the preview as it is now.
+        let preview_digest = self
+            .review
+            .get(
+                &self.root,
+                &GetFileProposal {
+                    project: ProjectId::new("p").unwrap(),
+                    proposal: proposal.clone(),
+                },
+            )
+            .ok()
+            .and_then(|detail| detail.preview_digest);
+        DecideFileProposal {
+            preview_digest,
+            ..self.decide_without_preview(proposal, operation, digest)
+        }
+    }
+
+    fn decide_without_preview(
+        &self,
+        proposal: &FileProposalId,
+        operation: &str,
+        digest: &str,
+    ) -> DecideFileProposal {
         DecideFileProposal {
             operation_id: OperationId::new(operation).unwrap(),
             project: ProjectId::new("p").unwrap(),
             proposal: proposal.clone(),
             expected_digest: digest.into(),
+            preview_digest: None,
         }
     }
 
@@ -272,12 +297,11 @@ async fn an_advisory_can_be_read_and_closed_but_never_confirmed() {
 async fn a_file_edited_since_the_review_is_stale_and_keeps_the_edit() {
     let world = World::new();
     let id = world.pending("fp-1");
+    let seen = world.decide(&id, "op-1", DIGEST);
     std::fs::write(world.path(), "Someone rewrote this.\n").unwrap();
-    let decided = world
-        .review
-        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
-        .unwrap();
-    assert_eq!(decided.state, ProposalState::Stale);
+    let refused = world.review.confirm(&world.root, &seen).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StaleRevision);
+    assert_eq!(world.state(&id), ProposalState::Pending);
     assert_eq!(world.text(), "Someone rewrote this.\n");
 }
 
@@ -285,15 +309,14 @@ async fn a_file_edited_since_the_review_is_stale_and_keeps_the_edit() {
 async fn a_link_in_place_of_the_file_is_not_written_through() {
     let world = World::new();
     let id = world.pending("fp-1");
+    let seen = world.decide(&id, "op-1", DIGEST);
     let elsewhere = world.root.join("elsewhere.md");
     std::fs::write(&elsewhere, BEFORE).unwrap();
     std::fs::remove_file(world.path()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, world.path()).unwrap();
-    let decided = world
-        .review
-        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
-        .unwrap();
-    assert_eq!(decided.state, ProposalState::Stale);
+    let refused = world.review.confirm(&world.root, &seen).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StaleRevision);
+    assert_eq!(world.state(&id), ProposalState::Pending);
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), BEFORE);
     assert!(
         std::fs::symlink_metadata(world.path())
@@ -306,6 +329,7 @@ async fn a_link_in_place_of_the_file_is_not_written_through() {
 async fn a_proposal_for_another_file_than_the_one_found_is_stale() {
     let world = World::new();
     let id = world.pending("fp-1");
+    let seen = world.decide(&id, "op-1", DIGEST);
     let connection = rusqlite::Connection::open(&world.database).unwrap();
     connection
         .execute(
@@ -313,11 +337,9 @@ async fn a_proposal_for_another_file_than_the_one_found_is_stale() {
             [],
         )
         .unwrap();
-    let decided = world
-        .review
-        .confirm(&world.root, &world.decide(&id, "op-1", DIGEST))
-        .unwrap();
-    assert_eq!(decided.state, ProposalState::Stale);
+    let refused = world.review.confirm(&world.root, &seen).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StaleRevision);
+    assert_eq!(world.state(&id), ProposalState::Pending);
     assert_eq!(world.text(), BEFORE);
 }
 
@@ -532,4 +554,94 @@ async fn a_review_is_read_from_its_learning_job_and_only_for_its_own_project() {
     // Another project's job, and a job nobody knows, are both unknown here.
     assert_eq!(status("task-other").unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(status("task-none").unwrap_err().code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_change_whose_place_was_not_shown_is_never_confirmed() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    let read = |world: &World| {
+        world
+            .review
+            .get(
+                &world.root,
+                &GetFileProposal {
+                    project: ProjectId::new("p").unwrap(),
+                    proposal: id.clone(),
+                },
+            )
+            .unwrap()
+    };
+    let shown = read(&world).preview_digest.expect("the place is known");
+    // The file is edited outside: the preview cannot say where the change stands.
+    std::fs::write(world.path(), "Someone rewrote this.\n").unwrap();
+    assert!(read(&world).preview_digest.is_none());
+    // The edit is undone, so the bytes are the reviewed ones again. A confirmation without the
+    // digest of a preview with its place, or built on the earlier one, is read again first
+    // and nothing is recorded or written.
+    std::fs::write(world.path(), BEFORE).unwrap();
+    for preview in [None, Some("0".repeat(64))] {
+        let refused = world
+            .review
+            .confirm(
+                &world.root,
+                &DecideFileProposal {
+                    preview_digest: preview,
+                    ..world.decide_without_preview(&id, "op-1", DIGEST)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::StaleRevision);
+        assert_eq!(world.text(), BEFORE);
+        assert_eq!(world.state(&id), ProposalState::Pending);
+    }
+    // Read again, the same preview has its place and can be confirmed.
+    assert_eq!(read(&world).preview_digest, Some(shown.clone()));
+    let decided = world
+        .review
+        .confirm(
+            &world.root,
+            &DecideFileProposal {
+                preview_digest: Some(shown),
+                ..world.decide_without_preview(&id, "op-2", DIGEST)
+            },
+        )
+        .unwrap();
+    assert_eq!(decided.state, ProposalState::Applied);
+    assert_eq!(world.text(), AFTER);
+}
+
+#[tokio::test]
+async fn a_long_heading_does_not_make_the_detail_unreadable() {
+    let world = World::new();
+    let heading = format!("# {}", "h".repeat(5000));
+    let file = format!("{heading}\n\nRun the formatter.\n\nAsk before pushing.\n");
+    std::fs::write(world.path(), &file).unwrap();
+    let start = file.find("Run the formatter.").unwrap();
+    let id = world.seed_edits(
+        "fp-3",
+        "file_edit",
+        &content_hash(file.as_bytes()),
+        "pending",
+        vec![FileEditRange {
+            start,
+            end: start + "Run the formatter.".len(),
+            original: "Run the formatter.".into(),
+            text: "Run the formatter before committing.".into(),
+        }],
+    );
+    let detail = world
+        .review
+        .get(
+            &world.root,
+            &GetFileProposal {
+                project: ProjectId::new("p").unwrap(),
+                proposal: id,
+            },
+        )
+        .unwrap();
+    detail.validate().unwrap();
+    assert_eq!(detail.hunks[0].start_line, Some(3));
+    assert!(detail.hunks[0].heading.as_ref().unwrap().len() <= 2048);
+    assert!(detail.preview_digest.is_some());
 }

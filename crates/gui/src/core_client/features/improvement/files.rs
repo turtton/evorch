@@ -5,7 +5,7 @@
 //! the diff the person is looking at; the core refuses it if the proposal is not exactly that.
 //! An observation about a whole skill can be read and closed, and has no apply button.
 //! Nothing here is read until the section is opened.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use workbench_protocol::{
     commands::{Command, CommandResult},
@@ -39,6 +39,9 @@ pub const AFFECTS_ALL: &str = "affects every project";
 pub const OBSERVATION: &str = "Observation only: nothing here can be applied.";
 pub const UNCOMMITTED: &str =
     "The change is written to the file in your working tree; it is not committed.";
+pub const READ_AGAIN: &str = "Read again";
+pub const NO_PLACE: &str =
+    "This change cannot be shown in its place in the file right now, so it cannot be applied.";
 pub const TOO_LARGE: &str = "This change is too large to review in full and cannot be applied.";
 
 #[derive(Debug, Clone)]
@@ -47,7 +50,7 @@ pub(super) enum Ask {
     Detail,
     Targets,
     Start,
-    Job,
+    Job(String),
     Decide,
 }
 
@@ -58,8 +61,9 @@ pub(super) struct Review {
     list_due: bool,
     detail_due: bool,
     targets_due: bool,
-    /// The review this person started and has not seen end.
-    job: Option<String>,
+    /// The review each project's person started and has not seen end. It outlives the
+    /// project being shown: coming back asks for its result.
+    jobs: BTreeMap<ProjectId, String>,
     job_due: bool,
     proposals: Vec<FileProposalSummary>,
     selected: Option<FileProposalId>,
@@ -78,8 +82,14 @@ pub(super) struct Review {
 
 impl Review {
     pub(super) fn switch_project(&mut self, project: Option<ProjectId>) {
+        let jobs = std::mem::take(&mut self.jobs);
+        let job_due = project
+            .as_ref()
+            .is_some_and(|project| jobs.contains_key(project));
         *self = Self {
             project,
+            jobs,
+            job_due,
             memory: true,
             instructions: true,
             skills: true,
@@ -90,7 +100,14 @@ impl Review {
     pub(super) fn changed(&mut self) {
         self.list_due = true;
         self.detail_due = self.selected.is_some();
-        self.job_due = self.job.is_some();
+        self.job_due = self.job().is_some();
+    }
+
+    /// The review started for the project being shown.
+    fn job(&self) -> Option<&String> {
+        self.project
+            .as_ref()
+            .and_then(|project| self.jobs.get(project))
     }
 
     pub(super) fn reset(&mut self) {
@@ -128,7 +145,7 @@ impl ImprovementFeature {
 
     fn ask_files(&mut self, ctx: &mut FeatureContext<'_>, project: &ProjectId) {
         if std::mem::take(&mut self.files.list_due) {
-            let tag = self.tag(Pending::Files(Ask::List));
+            let tag = self.tag(Pending::Files(Ask::List, project.clone()));
             ctx.query(
                 tag,
                 Query::Improvement(ImprovementQuery::ListFileProposals(ListFileProposals {
@@ -137,9 +154,9 @@ impl ImprovementFeature {
             );
         }
         if std::mem::take(&mut self.files.job_due)
-            && let Some(job) = self.files.job.clone()
+            && let Some(job) = self.files.job().cloned()
         {
-            let tag = self.tag(Pending::Files(Ask::Job));
+            let tag = self.tag(Pending::Files(Ask::Job(job.clone()), project.clone()));
             ctx.query(
                 tag,
                 Query::Improvement(ImprovementQuery::GetReviewJob(GetReviewJob {
@@ -149,7 +166,7 @@ impl ImprovementFeature {
             );
         }
         if std::mem::take(&mut self.files.targets_due) {
-            let tag = self.tag(Pending::Files(Ask::Targets));
+            let tag = self.tag(Pending::Files(Ask::Targets, project.clone()));
             ctx.query(
                 tag,
                 Query::Improvement(ImprovementQuery::ListReviewTargets(ListReviewTargets {
@@ -160,7 +177,7 @@ impl ImprovementFeature {
         if std::mem::take(&mut self.files.detail_due)
             && let Some(proposal) = self.files.selected.clone()
         {
-            let tag = self.tag(Pending::Files(Ask::Detail));
+            let tag = self.tag(Pending::Files(Ask::Detail, project.clone()));
             ctx.query(
                 tag,
                 Query::Improvement(ImprovementQuery::GetFileProposal(GetFileProposal {
@@ -320,6 +337,15 @@ impl ImprovementFeature {
             ProposalKind::FileEdit if pending && detail.truncated => {
                 ui.label(muted(TOO_LARGE));
             }
+            ProposalKind::FileEdit if pending && detail.preview_digest.is_none() => {
+                ui.label(muted(NO_PLACE));
+                if ui
+                    .add_enabled(!self.files.busy, egui::Button::new(READ_AGAIN))
+                    .clicked()
+                {
+                    self.files.detail_due = true;
+                }
+            }
             ProposalKind::FileEdit if pending => {
                 if self.files.confirming.as_ref() == Some(&(proposal.clone(), digest.clone())) {
                     ui.label(format!("Write the change above to {}?", detail.location));
@@ -355,7 +381,8 @@ impl ImprovementFeature {
         }
         if let Some(confirm) = decide {
             self.files.confirming = None;
-            self.decide(ctx, project, proposal, digest, confirm);
+            let preview = confirm.then(|| detail.preview_digest.clone()).flatten();
+            self.decide(ctx, project, proposal, digest, preview, confirm);
         }
     }
 
@@ -376,7 +403,7 @@ impl ImprovementFeature {
         self.files.busy = true;
         self.files.failed = false;
         "Starting the review…".clone_into(&mut self.files.line);
-        let tag = self.tag(Pending::Files(Ask::Start));
+        let tag = self.tag(Pending::Files(Ask::Start, project.clone()));
         ctx.command(
             tag,
             Command::Improvement(ImprovementCommand::StartInstructionReview(command)),
@@ -389,6 +416,7 @@ impl ImprovementFeature {
         project: &ProjectId,
         proposal: FileProposalId,
         digest: String,
+        preview_digest: Option<String>,
         confirm: bool,
     ) {
         let decide = DecideFileProposal {
@@ -396,6 +424,7 @@ impl ImprovementFeature {
             project: project.clone(),
             proposal,
             expected_digest: digest,
+            preview_digest,
         };
         self.files.busy = true;
         self.files.failed = false;
@@ -410,11 +439,25 @@ impl ImprovementFeature {
         } else {
             ImprovementCommand::DismissFileProposal(decide)
         };
-        let tag = self.tag(Pending::Files(Ask::Decide));
+        let tag = self.tag(Pending::Files(Ask::Decide, project.clone()));
         ctx.command(tag, Command::Improvement(command));
     }
 
-    pub(super) fn files_reply(&mut self, ask: Ask, reply: FeatureReply) {
+    pub(super) fn files_reply(&mut self, ask: Ask, project: ProjectId, reply: FeatureReply) {
+        let shown = self.files.project.as_ref() == Some(&project);
+        // A started review is remembered for the project it was started in, wherever the person
+        // is now; everything else is only for the project that asked.
+        if let (Ask::Start, FeatureReply::Command(Ok(started))) = (&ask, &reply)
+            && let Some(CommandResult::Improvement(ImprovementResult::ReviewStart(
+                ReviewStart::Started { job },
+            ))) = started.result.as_deref()
+        {
+            self.files.jobs.insert(project.clone(), job.clone());
+            self.files.job_due |= shown;
+        }
+        if !shown {
+            return;
+        }
         match (ask, reply) {
             (Ask::Start, FeatureReply::Command(result)) => {
                 self.files.busy = false;
@@ -426,10 +469,6 @@ impl ImprovementFeature {
                         {
                             self.files.line = start_line(&start);
                             self.files.failed = matches!(start, ReviewStart::Skipped { .. });
-                            if let ReviewStart::Started { job } = start {
-                                self.files.job = Some(job);
-                                self.files.job_due = true;
-                            }
                         }
                     }
                     Err(error) if error.outcome_unknown => {
@@ -443,18 +482,18 @@ impl ImprovementFeature {
                 }
             }
             (
-                Ask::Job,
+                Ask::Job(job),
                 FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::ReviewJob(
                     status,
                 )))),
-            ) => {
+            ) if self.files.job() == Some(&job) => {
                 self.files.line = job_line(&status);
                 self.files.failed = matches!(
                     status.state,
                     ReviewJobState::Failed | ReviewJobState::Stopped
                 );
                 if status.state != ReviewJobState::Running {
-                    self.files.job = None;
+                    self.files.jobs.remove(&project);
                     self.files.list_due = true;
                 }
             }
@@ -568,17 +607,16 @@ fn start_line(start: &ReviewStart) -> String {
 /// What a person is told of a review they started: running, or how it ended. Ending with no
 /// proposal is not a failure and not still running.
 pub(super) fn job_line(status: &ReviewJobStatus) -> String {
-    match (status.state, status.proposals) {
-        (ReviewJobState::Running, _) => "The review is running…".into(),
-        (ReviewJobState::Finished, 0) => {
-            "The review finished: nothing needed changing, so there is no proposal.".into()
-        }
-        (ReviewJobState::Finished, 1) => "The review finished: 1 proposal to look at.".into(),
-        (ReviewJobState::Finished, count) => {
-            format!("The review finished: {count} proposals to look at.")
-        }
-        (ReviewJobState::Failed, _) => "The review failed; nothing was proposed.".into(),
-        (ReviewJobState::Stopped, _) => "The review was stopped; nothing was proposed.".into(),
+    let proposals = match status.proposals {
+        0 => "no proposal for instruction files".to_owned(),
+        1 => "1 proposal for instruction files".to_owned(),
+        count => format!("{count} proposals for instruction files"),
+    };
+    match status.state {
+        ReviewJobState::Running => "The review is running…".into(),
+        ReviewJobState::Finished => format!("The review finished with {proposals}."),
+        ReviewJobState::Failed => format!("The review failed; it made {proposals}."),
+        ReviewJobState::Stopped => format!("The review was stopped; it made {proposals}."),
     }
 }
 

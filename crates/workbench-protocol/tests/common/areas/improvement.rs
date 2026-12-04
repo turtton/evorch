@@ -89,7 +89,7 @@ pub fn samples() -> AreaSamples {
             ),
             command(
                 "confirm_file_proposal",
-                json!({"operation_id": "apply-1", "project": "project-1", "proposal": "fp-0123", "expected_digest": "d".repeat(64)}),
+                json!({"operation_id": "apply-1", "project": "project-1", "proposal": "fp-0123", "expected_digest": "d".repeat(64), "preview_digest": "e".repeat(64)}),
             ),
             command(
                 "dismiss_file_proposal",
@@ -164,7 +164,7 @@ pub fn samples() -> AreaSamples {
             reply("file_proposals", json!({"proposals": [file_summary()]})),
             reply(
                 "file_proposal",
-                json!({"summary": file_summary(), "reason": "Two paragraphs state the same rule.", "review_rationale": "Both say run fmt before commit.", "location": "AGENTS.md",
+                json!({"summary": file_summary(), "reason": "Two paragraphs state the same rule.", "review_rationale": "Both say run fmt before commit.", "location": "AGENTS.md", "preview_digest": "e".repeat(64),
                        "hunks": [{"start_line": 9, "heading": "# Release", "lines": [{"kind": "context", "text": "Install hooks."}, {"kind": "removed", "text": "Run fmt."}, {"kind": "added", "text": "Run fmt before committing."}, {"kind": "context", "text": "Tag it."}]}]}),
             ),
             reply("review_job", json!({"state": "finished", "proposals": 0})),
