@@ -269,7 +269,7 @@ impl AgentRuntime {
                             .validated_restart_builtin_catalog(&executor, &input.request.tools)?;
                         let role = Role::from_name(&record.role).map_err(clean_error)?;
                         let policy = super::restart_handoff::policy_fingerprint(
-                            &self.execution_policy(role),
+                            &self.execution_policy_for_thread(role, record.thread.as_deref()),
                         )?;
                         let snapshot =
                             super::restart_handoff::tool_snapshot(input, &catalog, &policy)?;

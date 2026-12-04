@@ -98,6 +98,20 @@
     },
     "type": "workspace"
   },
+  "command/workspace/set_thread_sandbox_review": {
+    "payload": {
+      "payload": {
+        "expected_revision": "3",
+        "thread": "thr-1",
+        "value": {
+          "escalate_to_user_on_deny": true,
+          "mode": "yolo"
+        }
+      },
+      "type": "set_thread_sandbox_review"
+    },
+    "type": "workspace"
+  },
   "command/workspace/update_allowed_directory": {
     "payload": {
       "payload": {
@@ -112,6 +126,15 @@
         "project": "proj-1"
       },
       "type": "update_allowed_directory"
+    },
+    "type": "workspace"
+  },
+  "query/workspace/get_new_thread_defaults": {
+    "payload": {
+      "payload": {
+        "project": "proj-1"
+      },
+      "type": "get_new_thread_defaults"
     },
     "type": "workspace"
   },
@@ -189,6 +212,19 @@
         "snapshot_revision": "5"
       },
       "type": "families"
+    },
+    "type": "workspace"
+  },
+  "query_reply/workspace/new_thread_defaults": {
+    "payload": {
+      "payload": {
+        "project": "proj-1",
+        "sandbox_review": {
+          "escalate_to_user_on_deny": false,
+          "mode": "yolo"
+        }
+      },
+      "type": "new_thread_defaults"
     },
     "type": "workspace"
   },
@@ -290,6 +326,13 @@
         "pinned": true,
         "project": "proj-1",
         "revision": "3",
+        "sandbox_review": {
+          "origin": "inherited",
+          "value": {
+            "escalate_to_user_on_deny": false,
+            "mode": "off"
+          }
+        },
         "thread": "thr-1",
         "title": "Plan"
       },

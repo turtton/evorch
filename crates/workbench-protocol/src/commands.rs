@@ -121,6 +121,10 @@ pub struct SendChat {
     pub model_preference: Option<ModelPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_seed: Option<ForkSeed>,
+    /// Only meaningful when this message creates the thread. Which review setting the new
+    /// thread starts with; absent, the project's default at the time it is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_review: Option<crate::namespaces::workspace::NewThreadReview>,
 }
 
 /// Ask the core to continue a thread. Automatic continuations are the core's
@@ -200,6 +204,9 @@ pub struct SubmitGoal {
     pub constraints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<Delegation>,
+    /// As [`SendChat::thread_review`], for a goal that creates its thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_review: Option<crate::namespaces::workspace::NewThreadReview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

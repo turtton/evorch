@@ -295,6 +295,7 @@ fn commands_the_host_cannot_honour_yet_say_so() {
                 delegation: Some(Delegation::Reference {
                     value: "packet-1".into(),
                 }),
+                thread_review: None,
             })),
             web(),
         )
@@ -320,6 +321,7 @@ fn a_goal_joins_the_thread_like_the_desktop_one() {
                 references: Vec::new(),
                 constraints: Vec::new(),
                 delegation: Some(Delegation::Direct),
+                thread_review: None,
             })),
             web(),
         )
@@ -490,4 +492,46 @@ fn an_answered_question_accepts_the_same_answer_again_and_refuses_another() {
     let run = host.service().bindings.chat_runs["thread-1"];
     runtime.cancel(run).unwrap();
     rt.block_on(async { runtime.wait(run).await.unwrap() });
+}
+
+// Given: a first message that sets the new thread's review setting
+// When: an agent sends it / Then: it is refused before anything is reserved or started, through
+// both the creation command and the plain send; a person's is accepted
+#[test]
+fn only_a_human_may_choose_the_review_setting_in_a_first_message() {
+    use workbench_protocol::namespaces::settings::{
+        SandboxEscalationFeature, SandboxEscalationMode,
+    };
+    use workbench_protocol::namespaces::workspace::NewThreadReview;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = host_with_project(&rt, runtime(), dir.path());
+    let agent = Provenance::agent(RunId::new("run-agent").unwrap());
+    let yolo = SandboxEscalationFeature {
+        mode: SandboxEscalationMode::Yolo,
+        escalate_to_user_on_deny: false,
+    };
+    for choice in [NewThreadReview::Set { value: yolo }, NewThreadReview::Reset] {
+        let mut message = send("thread-1", "sub-1", "hello");
+        message.thread_review = Some(choice.clone());
+        for command in [
+            Command::Conversation(ConversationCommand::CreateExecution(message.clone())),
+            Command::Conversation(ConversationCommand::SendChat(message.clone())),
+        ] {
+            let error = host.handle_command(command, agent.clone()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::PermissionDenied, "{choice:?}");
+        }
+        assert!(host.reserve_new_chat_thread(&message).is_err());
+    }
+    assert!(host.service().runtime().list_agents().is_empty());
+
+    let mut message = send("thread-1", "sub-1", "hello");
+    message.thread_review = Some(NewThreadReview::Set { value: yolo });
+    let reply = host
+        .handle_command(
+            Command::Conversation(ConversationCommand::CreateExecution(message)),
+            web(),
+        )
+        .unwrap();
+    assert_eq!(reply.disposition, CommandDisposition::Accepted);
 }

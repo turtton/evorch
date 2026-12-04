@@ -145,6 +145,16 @@ pub fn send_chat() -> SendChat {
             source_run_id: RunId::new("run-0").unwrap(),
             context_len: MessageCount(9_007_199_254_740_993),
         }),
+        thread_review: Some(
+            workbench_protocol::namespaces::workspace::NewThreadReview::Inherit {
+                expected_default: Some(
+                    workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+                        mode: workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo,
+                        escalate_to_user_on_deny: false,
+                    },
+                ),
+            },
+        ),
     }
 }
 
@@ -194,6 +204,7 @@ pub fn commands() -> Vec<Command> {
             delegation: Some(Delegation::Reference {
                 value: "packet-3".into(),
             }),
+            thread_review: Some(workbench_protocol::namespaces::workspace::NewThreadReview::Reset),
         })),
         Command::Execution(ExecutionCommand::SetGoalReview(SetGoalReview {
             thread: thread(),
@@ -249,6 +260,12 @@ pub fn commands() -> Vec<Command> {
             references: Vec::new(),
             constraints: Vec::new(),
             delegation: Some(Delegation::Direct),
+            thread_review: Some(workbench_protocol::namespaces::workspace::NewThreadReview::Set {
+                value: workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+                    mode: workbench_protocol::namespaces::settings::SandboxEscalationMode::User,
+                    escalate_to_user_on_deny: true,
+                },
+            }),
         })),
         Command::Conversation(ConversationCommand::BeginAttachment {
             project: project(),

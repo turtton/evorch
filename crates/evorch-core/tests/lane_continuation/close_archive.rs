@@ -520,6 +520,7 @@ async fn close_archives_only_one_lane_and_existing_attachment_input_delivers_bef
                 attachments: vec![uploaded.id],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             },
         ))),
     ) else {

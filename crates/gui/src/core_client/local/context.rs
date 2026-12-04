@@ -170,6 +170,7 @@ mod tests {
             archived: false,
             pinned: false,
             revision: Revision(1),
+            sandbox_review: None,
         }
     }
 

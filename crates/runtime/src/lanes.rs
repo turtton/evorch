@@ -21,9 +21,27 @@ pub(crate) struct LaneRuntime {
     // Cancellation can look up a pending lane without I/O for ordinary runs.
     pub(crate) creation_intents: Mutex<std::collections::HashMap<RunId, String>>,
     pub(crate) started: Mutex<std::collections::HashMap<RunId, Vec<String>>>,
+    /// The host's way to settle a lane's sandbox review setting before the lane first runs.
+    review: std::sync::OnceLock<std::sync::Arc<dyn LaneReviewAuthority>>,
+    /// Lanes already reported as held because their setting was not settled, so the recovery
+    /// scan that retries them reports each once.
+    review_held: Mutex<HashSet<String>>,
     #[cfg(test)]
     activity_time: Mutex<Option<i64>>,
 }
+
+/// Settles the sandbox review setting of a lane about to run for the first time, from the thread
+/// that created it. The host owns the stored settings; the runtime depends on this port only and
+/// holds nothing of the host that owns it.
+pub trait LaneReviewAuthority: Send + Sync + 'static {
+    /// Called before the lane's first run, for a lane that did not run yet. When it returns `Ok`
+    /// the lane's setting is saved and live in the runtime; an `Err` keeps the lane from starting.
+    /// Calling it again for a lane it already settled changes nothing.
+    fn settle(&self, lane_thread: &str, origin_thread: &str) -> Result<(), String>;
+}
+
+/// The `LaneError::code` of a lane that was not started because its setting could not be settled.
+pub const LANE_REVIEW_UNAVAILABLE: &str = "lane_review_unavailable";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -95,6 +113,32 @@ pub struct LaneOpened {
     pub started: bool,
 }
 impl AgentRuntime {
+    /// Installs the host's lane review authority. Without one a lane starts under whatever the
+    /// runtime holds for its thread (the global setting for a thread that has none). The first call wins.
+    pub fn set_lane_review_authority(&self, authority: std::sync::Arc<dyn LaneReviewAuthority>) {
+        let _ = self.shared.lanes.review.set(authority);
+    }
+
+    /// Settles `lane_thread` before it first runs; see [`LaneReviewAuthority`]. Callers hold none of
+    /// the runs, settings or opening locks, and a handoff calls it before its commit.
+    pub(crate) fn settle_lane_review(
+        &self,
+        lane_thread: &str,
+        origin_thread: &str,
+    ) -> Result<(), LaneError> {
+        match self.shared.lanes.review.get() {
+            Some(authority) => authority
+                .settle(lane_thread, origin_thread)
+                .map_err(|reason| {
+                    LaneError::new(
+                        LANE_REVIEW_UNAVAILABLE,
+                        format!("lane {lane_thread} was not started: its sandbox review setting could not be settled: {reason}"),
+                    )
+                }),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn lane_lead(&self, caller: RunId) -> Result<(String, RunConfig), LaneError> {
         let config = {
             let runs = self
@@ -410,8 +454,29 @@ impl AgentRuntime {
             .handle
             .unstarted_lanes_excluding(1000, self.lane_recovery_exclusions())?
         {
-            if let Some(id) = self.recover_lane(&lane)? {
-                recovered.push(id);
+            match self.recover_lane(&lane) {
+                Ok(Some(id)) => recovered.push(id),
+                Ok(None) => {}
+                // One lane whose setting cannot be settled stays unstarted and visible; the
+                // others of this scan still recover.
+                Err(error) if error.code == LANE_REVIEW_UNAVAILABLE => {
+                    let first = self
+                        .shared
+                        .lanes
+                        .review_held
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(lane.lane_id.clone());
+                    if first {
+                        tracing::warn!(lane_id = %lane.lane_id, %error, "lane held: sandbox review setting not settled");
+                        self.lane_delivery_diagnostic(
+                            None,
+                            LANE_REVIEW_UNAVAILABLE,
+                            &format!("lane {}: {}", lane.lane_id, error.message),
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(recovered)
@@ -589,6 +654,11 @@ impl AgentRuntime {
         self.check_lane_recovery(lane, &seed)?;
         if let Some(reason) = &lane.start_blocked_reason {
             return Err(LaneError::new("lane_creation_denied", reason));
+        }
+        // Before the opening lock: the host reads and writes the sidebar here, which must never
+        // happen while a runtime lock is held. A lane that already ran keeps what it has.
+        if !lane.is_started() {
+            self.settle_lane_review(&lane.thread_id, &lane.origin_thread_id)?;
         }
         let mut opening = self
             .shared

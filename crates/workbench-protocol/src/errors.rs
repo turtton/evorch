@@ -75,6 +75,8 @@ pub enum ErrorDetails {
     RestartRefusal {
         reason: crate::namespaces::lifecycle::restart::RestartRefusalReason,
     },
+    /// The new thread's project default differs from the one the client showed.
+    NewThreadReviewDefaultChanged,
 }
 
 /// The error a core returns for a failed request.
@@ -138,6 +140,15 @@ impl WorkbenchError {
         .with_details(ErrorDetails::Revision { expected, actual })
     }
 
+    pub fn new_thread_review_default_changed() -> Self {
+        Self::new(
+            ErrorCode::Conflict,
+            "the project's default review setting changed since it was shown",
+            RetryAdvice::AfterResync,
+        )
+        .with_details(ErrorDetails::NewThreadReviewDefaultChanged)
+    }
+
     pub fn stale_epoch(expected: InstanceEpoch, actual: InstanceEpoch) -> Self {
         Self::new(
             ErrorCode::StaleEpoch,
@@ -178,7 +189,8 @@ impl WorkbenchError {
                 ErrorDetails::Revision { .. }
                 | ErrorDetails::Epoch { .. }
                 | ErrorDetails::Limit { .. }
-                | ErrorDetails::RestartRefusal { .. },
+                | ErrorDetails::RestartRefusal { .. }
+                | ErrorDetails::NewThreadReviewDefaultChanged,
             )
             | None => Ok(()),
         }

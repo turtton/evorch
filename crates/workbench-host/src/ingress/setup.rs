@@ -69,6 +69,7 @@ impl CommandHost {
                 reasoning_effort: None,
             }),
             fork_seed: None,
+            thread_review: None,
         };
         let existing = setup::binding(sidebar, cmd.thread.as_str())?;
         let matching = existing.as_ref().is_some_and(|b| {
@@ -164,6 +165,8 @@ impl CommandHost {
                 project_root: Some(root.clone()),
                 orchestrator: false,
                 fork: None,
+                review: crate::areas::workspace::ReviewCreation::ProjectDefault,
+                begun: false,
             },
             bound,
         )?;
@@ -453,7 +456,8 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "update_allowed_directory"
             | "set_thread_model_choice"
             | "set_family_archived"
-            | "set_thread_extra_read_dirs",
+            | "set_thread_extra_read_dirs"
+            | "set_thread_sandbox_review",
         ) => Some(false),
         _ => None,
     }

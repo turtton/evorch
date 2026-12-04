@@ -1,9 +1,7 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 use config::EscalationApproval;
@@ -30,25 +28,184 @@ impl ReviewRoute {
     }
 }
 
-/// One coherent read of the global sandbox review settings.
+/// A (mode, "ask me when automatic review denies a call") pair.
+pub(crate) type ReviewPair = (EscalationApproval, bool);
+
+/// One coherent read of the review settings that apply to one target: a thread, or
+/// the runtime as a whole for a run that never had a thread. `revision` counts the
+/// changes of that target's effective pair, so a change that is undone later (User →
+/// Off → User) still differs from what a pending decision started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EscalationSnapshot {
     pub mode: EscalationApproval,
     pub fallback: bool,
+    /// `None` is the thread-less target; `Some` indexes [`ReviewState::slots`].
+    target: Option<usize>,
     revision: u64,
 }
 
-impl EscalationSnapshot {
-    pub(crate) fn read(
-        settings: &Mutex<(EscalationApproval, bool)>,
-        revision: Option<&AtomicU64>,
-    ) -> Option<Self> {
-        let settings = settings.lock().ok()?;
-        Some(Self {
-            mode: settings.0,
-            fallback: settings.1,
-            revision: revision.map_or(0, |revision| revision.load(Ordering::Relaxed)),
+struct ReviewSlot {
+    thread: String,
+    generation: u64,
+}
+
+struct ReviewState {
+    global: ReviewPair,
+    /// Advances when `global` changes; the revision of the thread-less target.
+    global_generation: u64,
+    /// Saved per-thread overrides. A thread without an entry follows `global`.
+    overrides: HashMap<String, ReviewPair>,
+    /// Threads a decision was ever taken for, with their effective-pair generation.
+    /// Only these can have a pending decision, so only these need a generation.
+    slots: Vec<ReviewSlot>,
+    slot_of: HashMap<String, usize>,
+}
+
+impl ReviewState {
+    fn effective(&self, thread: Option<&str>) -> ReviewPair {
+        thread
+            .and_then(|thread| self.overrides.get(thread))
+            .copied()
+            .unwrap_or(self.global)
+    }
+
+    fn slot(&mut self, thread: &str) -> usize {
+        if let Some(index) = self.slot_of.get(thread) {
+            return *index;
+        }
+        let index = self.slots.len();
+        self.slots.push(ReviewSlot {
+            thread: thread.to_owned(),
+            generation: 0,
+        });
+        self.slot_of.insert(thread.to_owned(), index);
+        index
+    }
+
+    fn snapshot_of(&mut self, thread: Option<&str>) -> EscalationSnapshot {
+        let (mode, fallback) = self.effective(thread);
+        let (target, revision) = match thread {
+            Some(thread) => {
+                let index = self.slot(thread);
+                (Some(index), self.slots[index].generation)
+            }
+            None => (None, self.global_generation),
+        };
+        EscalationSnapshot {
+            mode,
+            fallback,
+            target,
+            revision,
+        }
+    }
+}
+
+/// The global sandbox review settings and the per-thread overrides on top of them,
+/// behind one mutex so a decision reads a thread's effective pair and its generation
+/// together. The sidebar's edit revision is a different thing and never reaches here.
+pub(crate) struct ReviewSettings {
+    state: Mutex<ReviewState>,
+}
+
+impl ReviewSettings {
+    pub(crate) fn new(approval: EscalationApproval, fallback: bool) -> Self {
+        Self {
+            state: Mutex::new(ReviewState {
+                global: (approval, fallback),
+                global_generation: 0,
+                overrides: HashMap::new(),
+                slots: Vec::new(),
+                slot_of: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Settings with no thread overrides, for a gate that is not built from a runtime.
+    #[cfg(test)]
+    pub(crate) fn fixed(approval: EscalationApproval, fallback: bool) -> Arc<Self> {
+        Arc::new(Self::new(approval, fallback))
+    }
+
+    /// `None` when the lock is poisoned: callers refuse rather than guess.
+    fn state(&self) -> Option<std::sync::MutexGuard<'_, ReviewState>> {
+        self.state.lock().ok()
+    }
+
+    /// The effective settings and generation of `thread` now.
+    pub(crate) fn snapshot(&self, thread: Option<&str>) -> Option<EscalationSnapshot> {
+        Some(self.state()?.snapshot_of(thread))
+    }
+
+    /// The same target as `expected`, read again.
+    pub(crate) fn reread(&self, expected: EscalationSnapshot) -> Option<EscalationSnapshot> {
+        let state = self.state()?;
+        let (mode, fallback, revision) = match expected.target {
+            Some(index) => {
+                let slot = state.slots.get(index)?;
+                let (mode, fallback) = state.effective(Some(&slot.thread));
+                (mode, fallback, slot.generation)
+            }
+            None => {
+                let (mode, fallback) = state.global;
+                (mode, fallback, state.global_generation)
+            }
+        };
+        Some(EscalationSnapshot {
+            mode,
+            fallback,
+            target: expected.target,
+            revision,
         })
+    }
+
+    pub(crate) fn effective(&self, thread: Option<&str>) -> Option<ReviewPair> {
+        Some(self.state()?.effective(thread))
+    }
+
+    /// Replaces the global pair. Only threads that follow it see a change, and only
+    /// when the pair differs.
+    pub(crate) fn set_global(&self, next: ReviewPair) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.global == next {
+            return;
+        }
+        state.global = next;
+        state.global_generation += 1;
+        let ReviewState {
+            overrides, slots, ..
+        } = &mut *state;
+        for slot in slots.iter_mut() {
+            if !overrides.contains_key(&slot.thread) {
+                slot.generation += 1;
+            }
+        }
+    }
+
+    /// Sets (`Some`) or clears (`None`) the override of `thread`. The thread's
+    /// generation advances only when its effective pair changes, so a same-value
+    /// pin or reset never voids a pending approval.
+    pub(crate) fn set_thread(&self, thread: &str, value: Option<ReviewPair>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = state.effective(Some(thread));
+        match value {
+            Some(value) => {
+                state.overrides.insert(thread.to_owned(), value);
+            }
+            None => {
+                state.overrides.remove(thread);
+            }
+        }
+        if state.effective(Some(thread)) != before
+            && let Some(index) = state.slot_of.get(thread).copied()
+        {
+            state.slots[index].generation += 1;
+        }
     }
 }
 
@@ -97,18 +254,29 @@ impl AgentRuntime {
         approval: config::EscalationApproval,
         escalate_to_user_on_deny: bool,
     ) {
-        let mut settings = self
-            .shared
+        self.shared
             .sandbox_escalation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next = (approval, escalate_to_user_on_deny);
-        if *settings != next {
-            *settings = next;
-            self.shared
-                .sandbox_escalation_revision
-                .fetch_add(1, Ordering::Relaxed);
-        }
+            .set_global((approval, escalate_to_user_on_deny));
+    }
+
+    /// Pins (`Some`) or releases (`None`) the review settings of one thread. Runs of that
+    /// thread, delegated children included, use the pinned pair; every other thread
+    /// keeps following the global one. Only an effective change voids a pending approval.
+    pub fn set_thread_sandbox_review(
+        &self,
+        thread: &str,
+        value: Option<(config::EscalationApproval, bool)>,
+    ) {
+        self.shared.sandbox_escalation.set_thread(thread, value);
+    }
+
+    /// The pair `thread` is judged by now: its pin, else the global one. `None`
+    /// means the global pair, for runs that never belonged to a thread.
+    pub fn effective_sandbox_review(
+        &self,
+        thread: Option<&str>,
+    ) -> Option<(config::EscalationApproval, bool)> {
+        self.shared.sandbox_escalation.effective(thread)
     }
 
     /// Add `env` to every shell command of this runtime's runs, including the
@@ -173,11 +341,13 @@ impl AgentRuntime {
         self
     }
 
-    pub(crate) fn escalation_snapshot(&self) -> Option<EscalationSnapshot> {
-        EscalationSnapshot::read(
-            &self.shared.sandbox_escalation,
-            Some(&self.shared.sandbox_escalation_revision),
-        )
+    /// `thread` is the conversation a run was bound to when it started, not a fresh lookup.
+    pub(crate) fn escalation_snapshot(&self, thread: Option<&str>) -> Option<EscalationSnapshot> {
+        self.shared.sandbox_escalation.snapshot(thread)
+    }
+
+    pub(crate) fn escalation_snapshot_current(&self, expected: EscalationSnapshot) -> bool {
+        self.shared.sandbox_escalation.reread(expected) == Some(expected)
     }
 
     /// New runs see the configured Web tools; calls from existing runs are gated too.
@@ -229,14 +399,19 @@ impl AgentRuntime {
             .enabled
     }
 
+    /// The policy under the global review settings.
     pub fn execution_policy(&self, role: Role) -> ExecutionPolicy {
+        self.execution_policy_for_thread(role, None)
+    }
+
+    /// The policy of a run bound to `thread`, under that thread's effective review
+    /// settings. An unreadable setting is `Off`, which refuses.
+    pub fn execution_policy_for_thread(&self, role: Role, thread: Option<&str>) -> ExecutionPolicy {
         let (approval, fallback) = self
             .shared
             .sandbox_escalation
-            .lock()
-            .map_or((config::EscalationApproval::Off, false), |settings| {
-                *settings
-            });
+            .effective(thread)
+            .unwrap_or((config::EscalationApproval::Off, false));
         ExecutionPolicy::for_role(role)
             .with_escalation_approval(approval)
             .with_escalate_to_user_on_deny(fallback)

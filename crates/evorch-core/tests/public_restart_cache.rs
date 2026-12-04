@@ -627,6 +627,7 @@ context_window_tokens = 1000000
                         attachments: vec![],
                         model_preference: None,
                         fork_seed: None,
+                        thread_review: None,
                     },
                 )))
                 .await

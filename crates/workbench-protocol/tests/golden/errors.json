@@ -59,6 +59,14 @@
     "message": "message",
     "retry": "after_resync"
   },
+  "new_thread_review_default_changed": {
+    "code": "conflict",
+    "details": {
+      "type": "new_thread_review_default_changed"
+    },
+    "message": "the project's default review setting changed since it was shown",
+    "retry": "after_resync"
+  },
   "not_found": {
     "code": "not_found",
     "message": "message",

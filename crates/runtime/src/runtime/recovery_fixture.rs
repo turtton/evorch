@@ -54,7 +54,7 @@ impl AgentRuntime {
                         let role =
                             Role::from_name(&intent.role).map_err(|e| fail(e.to_string()))?;
                         let permissions = super::restart_handoff::policy_fingerprint(
-                            &self.execution_policy(role),
+                            &self.execution_policy_for_thread(role, member.thread_id.as_deref()),
                         )
                         .map_err(|e| fail(e.to_string()))?;
                         let executor = self

@@ -99,6 +99,7 @@ pub(super) fn child(case: &str) -> Result<(), BootstrapError> {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let (run, gate) = {
                 let mut commands = host.host.lock().unwrap();

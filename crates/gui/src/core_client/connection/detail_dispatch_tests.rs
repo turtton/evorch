@@ -190,6 +190,7 @@ fn detail(id: &str, revision: u64) -> ReplyResult {
             archived: false,
             pinned: false,
             revision: Revision(revision),
+            sandbox_review: None,
         })),
     )))
 }

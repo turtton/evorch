@@ -256,6 +256,7 @@ async fn sealed_ingress_rejects_before_new_thread_reservation_and_requires_expli
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     let id = core.request().unwrap();
     core.wait_sealed(id).await.unwrap();

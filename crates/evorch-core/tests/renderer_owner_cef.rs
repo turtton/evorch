@@ -321,6 +321,7 @@ async fn the_core_inspect_artifact_tool_runs_open_snapshot_click_screenshot_clos
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     let run: runtime::RunId = {
         let mut host = core.host.lock().unwrap();

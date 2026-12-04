@@ -159,6 +159,7 @@ fn send_as(submission: &str, worker: bool) -> Command {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }))
 }
 

@@ -193,6 +193,7 @@ async fn wire_workflow(restart: bool) {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let mut host = core.host.lock().unwrap();
             host.reserve_new_chat_thread(&send).unwrap();
@@ -240,6 +241,7 @@ async fn wire_workflow(restart: bool) {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             assert!(
                 core.host
@@ -429,6 +431,7 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let mut host = core.host.lock().unwrap();
             host.reserve_new_chat_thread(&send).unwrap();
@@ -686,6 +689,7 @@ async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intac
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let mut host = core.host.lock().unwrap();
             host.reserve_new_chat_thread(&send).unwrap();

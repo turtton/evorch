@@ -73,7 +73,7 @@ impl LoopState {
         let runtime = self.runtime();
         let snapshot = runtime
             .as_ref()
-            .and_then(|runtime| runtime.escalation_snapshot());
+            .and_then(|runtime| runtime.escalation_snapshot(self.thread_id.as_deref()));
         let replay_fetch = kind == WebCallReview::Fetch
             && runtime.as_ref().is_some_and(|runtime| {
                 runtime
@@ -410,7 +410,7 @@ pub(super) fn web_dispatch_current(
 ) -> bool {
     runtime.is_some_and(|runtime| {
         runtime.web_tools_enabled()
-            && settings.is_none_or(|expected| runtime.escalation_snapshot() == Some(expected))
+            && settings.is_none_or(|expected| runtime.escalation_snapshot_current(expected))
     })
 }
 

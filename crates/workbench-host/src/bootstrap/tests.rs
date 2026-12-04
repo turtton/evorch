@@ -95,6 +95,7 @@ async fn saved_access_only_declares_approved_existing_directories_without_rewrit
             name: "Project".into(),
             repo_root: root.clone(),
             trust: workspace_state::TrustState::Approved,
+            next_thread_sandbox_review: None,
             allowed_directories: [
                 (allowed.clone(), workspace_state::TrustState::Approved),
                 (allowed.clone(), workspace_state::TrustState::Approved),

@@ -49,6 +49,7 @@ impl AgentRuntime {
                 restored
                     .as_ref()
                     .and_then(|state| state.tool_descriptions.as_ref()),
+                source.record.thread.as_deref(),
             )?;
         }
         Ok(())

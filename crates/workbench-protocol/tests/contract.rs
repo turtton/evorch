@@ -339,6 +339,7 @@ fn command_collections_and_strings_are_bounded() {
         references: vec![],
         constraints,
         delegation: None,
+        thread_review: None,
     };
     assert!(goal(String::new(), vec![]).validate().is_err());
     assert!(
@@ -400,6 +401,7 @@ fn the_largest_valid_command_fits_the_default_frame() {
         delegation: Some(Delegation::Reference {
             value: "\"".repeat(MAX_REFERENCE_BYTES),
         }),
+        thread_review: None,
     };
     goal.validate().unwrap();
     let answer = Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {

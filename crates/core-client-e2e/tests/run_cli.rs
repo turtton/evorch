@@ -334,6 +334,7 @@ impl Core {
                     attachments: vec![],
                     model_preference: None,
                     fork_seed: None,
+                    thread_review: None,
                 },
             )))
             .await
@@ -633,6 +634,7 @@ async fn an_invocation_that_ended_does_not_stop_the_run_a_screen_resumed() {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             },
         )))
         .await
@@ -729,6 +731,7 @@ async fn a_failed_invocation_keeps_its_own_reason_after_the_run_is_resumed() {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             },
         )))
         .await

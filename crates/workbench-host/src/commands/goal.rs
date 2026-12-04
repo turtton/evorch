@@ -31,6 +31,7 @@ impl CommandService {
                 model_preference: runtime::ModelPreferenceUpdate::Keep,
                 fork_seed: None,
                 skills: Vec::new(),
+                thread_review: None,
             },
             false,
             initial,

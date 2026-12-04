@@ -120,6 +120,7 @@ impl CommandService {
                 ComposerRole::Orchestrator
             },
             skills: Vec::new(),
+            thread_review: None,
         }));
         events.insert(0, saved);
         for event in &mut events {

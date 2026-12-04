@@ -373,10 +373,7 @@ fn shell_and_file_executor(
     }
     executor.set_shell_escalation(
         Arc::new(crate::escalation_review::SandboxEscalationGate::new(
-            Arc::new(std::sync::Mutex::new((
-                config::EscalationApproval::User,
-                false,
-            ))),
+            crate::sandbox_settings::ReviewSettings::fixed(config::EscalationApproval::User, false),
             None,
             bus,
         )),

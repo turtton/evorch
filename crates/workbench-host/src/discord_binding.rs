@@ -247,6 +247,7 @@ mod tests {
             repo_root: root.to_path_buf(),
             allowed_directories: vec![],
             trust: Default::default(),
+            next_thread_sandbox_review: None,
         }
     }
 

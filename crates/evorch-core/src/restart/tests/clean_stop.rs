@@ -49,6 +49,7 @@ pub(super) fn start_chat(host: &BootstrappedHost, thread: &str) -> RunId {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     {
         let mut host = host.host.lock().unwrap();

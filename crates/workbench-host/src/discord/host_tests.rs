@@ -360,6 +360,7 @@ visibility = "ignore"
             repo_root: root.clone(),
             allowed_directories: vec![],
             trust: Default::default(),
+            next_thread_sandbox_review: None,
         };
         let sidebar = SidebarStore::new(dir.path().join("user").join("sidebar.json"));
         let lock = sidebar.lock().unwrap();

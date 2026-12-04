@@ -162,6 +162,7 @@ fn the_desktop_door_gets_the_same_answer_after_a_restart() {
         skills: Vec::new(),
         model_preference: runtime::ModelPreferenceUpdate::RoleDefault,
         fork_seed: None,
+        thread_review: None,
     };
 
     let same = restarted.submit_local(HostCommand::SendChat(chat("hello")), &local_desktop());

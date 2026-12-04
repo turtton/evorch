@@ -836,6 +836,7 @@ fn submit(
                 attachments: Vec::new(),
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             effects.push(Effect::send(Action::Command {
                 command: Command::Conversation(ConversationCommand::CreateExecution(chat)),
@@ -890,6 +891,7 @@ fn submit(
             }
         },
         fork_seed: None,
+        thread_review: None,
     };
     let command = if exists {
         Command::Conversation(ConversationCommand::SendChat(chat))

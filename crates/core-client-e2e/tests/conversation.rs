@@ -73,6 +73,7 @@ fn send(id: &str, text: &str) -> SendChat {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }
 }
 async fn web(http: &reqwest::Client, root: &str, id: &str, body: RequestBody) -> ReplyPayload {

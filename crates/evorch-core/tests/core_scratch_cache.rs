@@ -205,6 +205,7 @@ fn send(thread: &str, turn: usize) -> SendChat {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }
 }
 async fn input(f: &Fixture, core: &BootstrappedHost, thread: &str, turn: usize) -> RunId {

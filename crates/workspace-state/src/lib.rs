@@ -31,6 +31,7 @@ pub use project::{AllowedDirectory, Membership, ProjectId, ProjectRecord, TrustS
 pub use sidebar::{SIDEBAR_SCHEMA_VERSION, SidebarState};
 pub use store::{SidebarDocument, SidebarLock, SidebarStore, StoreError};
 pub use thread::{
-    DaybreakAccess, ForkPoint, LineageKind, ModelPreference, ModelSpeed, SetupThreadBinding,
-    ThreadChatRole, ThreadId, ThreadLineage, ThreadRecord, ThreadRunPhase, ThreadState,
+    DaybreakAccess, ForkPoint, LineageKind, ModelPreference, ModelSpeed, ReviewMode, ReviewOrigin,
+    ReviewValue, SetupThreadBinding, ThreadChatRole, ThreadId, ThreadLineage, ThreadRecord,
+    ThreadReview, ThreadRunPhase, ThreadState,
 };

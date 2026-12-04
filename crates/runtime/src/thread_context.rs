@@ -1,5 +1,8 @@
 //! Thread identity from the runtime's trusted root/delegation binding, not an owner token.
-use crate::{AgentRuntime, RunId, runtime::RunEntry};
+use crate::{
+    AgentRuntime, RunId,
+    runtime::{RunEntry, lock_runs},
+};
 use std::collections::{HashMap, HashSet};
 
 /// Identity only: this never grants mutation or execution authority.
@@ -15,6 +18,30 @@ impl TrustedThreadContext {
 impl AgentRuntime {
     pub(crate) fn trusted_thread_context(&self, run: RunId) -> Option<TrustedThreadContext> {
         self.thread_of_live_run(run).map(TrustedThreadContext)
+    }
+
+    /// The thread whose review settings judge a run for its whole life: the trusted binding at
+    /// registration, else the one its parent was fixed to. Never looked up again.
+    pub(crate) fn registration_review_thread(
+        &self,
+        run: RunId,
+        parent: Option<RunId>,
+        runs: &HashMap<RunId, RunEntry>,
+    ) -> Option<String> {
+        self.registration_thread_context(run, parent, runs)
+            .map(|context| context.thread_id().to_owned())
+            .or_else(|| parent.and_then(|parent| runs.get(&parent)?.review_thread.clone()))
+    }
+
+    /// [`Self::registration_review_thread`] for a run that is already running: its own
+    /// fixed thread, else the live binding if one appeared since.
+    pub(crate) fn run_review_thread(&self, run: RunId) -> Option<String> {
+        let fixed = lock_runs(&self.shared.runs)
+            .get(&run)
+            .and_then(|entry| entry.review_thread.clone());
+        self.trusted_thread_context(run)
+            .map(|context| context.thread_id().to_owned())
+            .or(fixed)
     }
 
     /// Registration can precede insertion into runs. The parent comes from the

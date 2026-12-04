@@ -48,10 +48,11 @@ impl ProtocolVersion {
     /// range and checkpoint in `CompactionView`. Version 21 adds the subscription scope
     /// `all_with_system_stats` and `DiagnosticsEvent::SystemStatsChanged` (the core machine's CPU,
     /// memory and data-directory disk usage). Version 22 adds the running run's wait for a provider
-    /// slot (`RunWaitingKind::ProviderCapacity`, carried with `RunPhase::Running`). Earlier versions are
-    /// not spoken at all, so a
+    /// slot (`RunWaitingKind::ProviderCapacity`, carried with `RunPhase::Running`). Version 23 adds the thread's own sandbox review setting
+    /// (`ThreadDetail::sandbox_review`, `SetThreadSandboxReview`, `GetNewThreadDefaults`) and the setting a new thread is
+    /// created with (`SendChat::thread_review`, `SubmitGoal::thread_review`). Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(22);
+    pub const CURRENT: Self = Self(23);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

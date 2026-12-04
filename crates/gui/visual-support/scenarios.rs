@@ -250,6 +250,7 @@ fn detail(fixture: &Fixture) -> ThreadDetail {
         archived: false,
         pinned: fixture.pinned,
         revision: Revision(3),
+        sandbox_review: None,
     }
 }
 

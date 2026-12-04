@@ -1318,6 +1318,7 @@ mod tests {
             archived: false,
             pinned: false,
             revision: Revision(revision),
+            sandbox_review: None,
         }
     }
 

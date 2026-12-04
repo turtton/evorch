@@ -140,6 +140,7 @@ async fn two_turns_around_the_reload_hook_keep_the_sent_prefix_on_the_production
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let mut host = core.host.lock().unwrap();
             host.reserve_new_chat_thread(&send).unwrap();
@@ -386,6 +387,7 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -600,6 +602,7 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -849,6 +852,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -1173,6 +1177,7 @@ async fn saving_escalation_changes_a_live_thread_without_resetting_its_provider_
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();

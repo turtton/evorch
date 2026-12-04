@@ -95,6 +95,7 @@ fn goal(ctx: &Ctx<'_>, objective: &str) -> Outcome {
         references: vec![],
         constraints: vec![],
         delegation: None,
+        thread_review: None,
     };
     Outcome::Command(Box::new(if ctx.exists {
         Command::Execution(ExecutionCommand::SubmitGoal(goal))

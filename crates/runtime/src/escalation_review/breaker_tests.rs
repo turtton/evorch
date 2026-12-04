@@ -34,7 +34,10 @@ impl Fixture {
         );
         let (ctx, run) = Self::register(&runtime);
         let gate = SandboxEscalationGate::new(
-            Arc::new(Mutex::new((EscalationApproval::Auto, fallback))),
+            crate::sandbox_settings::ReviewSettings::fixed(
+                config::EscalationApproval::Auto,
+                fallback,
+            ),
             Some(Arc::new(QuickModelReviewer::new(model))),
             bus,
         )
@@ -226,7 +229,10 @@ async fn user_mode_approval_resets_auto_streak() {
     let fixture = Fixture::new(false);
     fixture.deny("one").await;
     fixture.deny("two").await;
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::User, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::User, false));
     let mut events = fixture.gate.bus.subscribe();
     let approval = fixture.gate.decide(&fixture.ctx, "inspection", "inspect");
     let answer = async {
@@ -244,7 +250,10 @@ async fn user_mode_approval_resets_auto_streak() {
     let (decision, ()) = async { tokio::join!(approval, answer) }.await;
     assert!(matches!(decision, EscalationDecision::Approve));
     assert_eq!(fixture.denials(&fixture.ctx), 0);
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Auto, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::Auto, false));
     assert!(!refused_without_review(&fixture.deny("new one").await));
     assert_eq!(fixture.denials(&fixture.ctx), 1);
     assert!(!refused_without_review(&fixture.deny("new two").await));
@@ -256,7 +265,10 @@ async fn yolo_approval_neither_counts_nor_resets_and_ignores_suspension() {
     let fixture = Fixture::new(true);
     fixture.suspend().await;
     let (reviewed, asked) = (fixture.reviewed(), fixture.asked());
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Yolo, true);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::Yolo, true));
 
     // Yolo approves even a run the breaker suspended, without review or prompt.
     assert!(matches!(
@@ -270,7 +282,10 @@ async fn yolo_approval_neither_counts_nor_resets_and_ignores_suspension() {
 
     // The streak is untouched: returning to auto is still suspended.
     assert_eq!(fixture.denials(&fixture.ctx), CONSECUTIVE_DENIAL_LIMIT);
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Auto, true);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::Auto, true));
     let decision = fixture.decide(Ok(ReviewVerdict::Approve), true).await;
     assert!(refused_without_review(&decision), "{}", describe(&decision));
 }
@@ -296,7 +311,10 @@ async fn settings_change_during_fallback_approval_neither_counts_nor_resets() {
             if let EventKind::Tool(event_bus::ToolEvent::ApprovalRequested { call_id, .. }) =
                 events.recv().await.unwrap().kind
             {
-                *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Auto, false);
+                fixture
+                    .gate
+                    .settings
+                    .set_global((EscalationApproval::Auto, false));
                 sandbox::approval::ApprovalRegistry::for_bus(&fixture.gate.bus)
                     .resolve_presented(&call_id, true, sandbox::approval::ApprovalProvenance::CLI)
                     .expect("resolve live approval");
@@ -577,7 +595,10 @@ async fn environment_failures_do_not_count() {
 #[tokio::test]
 async fn human_denials_do_not_count() {
     let fixture = Fixture::new(false);
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::User, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::User, false));
     for _ in 0..=CONSECUTIVE_DENIAL_LIMIT {
         assert!(matches!(
             fixture.decide(Ok(ReviewVerdict::Approve), false).await,
@@ -587,7 +608,10 @@ async fn human_denials_do_not_count() {
     assert_eq!(fixture.denials(&fixture.ctx), 0);
     assert_eq!(fixture.reviewed(), 0);
     // Back in auto mode, the reviewer still runs.
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Auto, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::Auto, false));
     fixture.decide(Ok(ReviewVerdict::Approve), false).await;
     assert_eq!(fixture.reviewed(), 1);
 }
@@ -664,11 +688,20 @@ async fn gate_denial_reasons_and_diagnostics_exclude_agent_guidance() {
     let mut decisions = Vec::new();
     decisions.push(fixture.deny("unsafe").await);
     decisions.push(fixture.decide(Err(ReviewError::Timeout), false).await);
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::User, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::User, false));
     decisions.push(fixture.decide(Ok(ReviewVerdict::Approve), false).await);
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Off, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::Off, false));
     decisions.push(fixture.decide(Ok(ReviewVerdict::Approve), false).await);
-    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Auto, false);
+    fixture
+        .gate
+        .settings
+        .set_global((EscalationApproval::Auto, false));
     fixture.deny("two").await;
     fixture.deny("three").await;
     decisions.push(fixture.decide(Ok(ReviewVerdict::Approve), false).await);

@@ -454,14 +454,14 @@ pub(crate) async fn run_agent(
         .unwrap_or_else(|| Arc::clone(&loop_shared.model));
     // Trusted host binding is checked once for the fixed tool set, and again
     // on every dispatch in case this conversation hands off its ownership.
+    // The thread is fixed here, once: this run (and every call it makes) is judged by
+    // this thread's review settings, even if a later hand-off removes the live binding.
+    let thread_id = runtime.run_review_thread(task.run_id);
     let policy = runtime
-        .execution_policy(task.role)
+        .execution_policy_for_thread(task.role, thread_id.as_deref())
         .for_run_config(&task.config, task.parent.is_none())
         .with_image_generation(image_model.image_generation_enabled())
         .with_plan_thread_binding(runtime.goal_thread(task.run_id).is_some());
-    let thread_id = runtime
-        .trusted_thread_context(task.run_id)
-        .map(|context| context.thread_id().to_owned());
     drop(runtime);
     // A sandboxed runtime mounts the run's own project instead of the active one.
     let sandbox_root = shared.upgrade().and_then(|runtime| {

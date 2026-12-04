@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
 use config::EscalationApproval;
 use event_bus::event::{ESCALATION_VERDICT_YOLO, diagnostic_codes};
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventBus};
@@ -60,7 +61,7 @@ impl LinkWatch {
 }
 
 pub struct SandboxEscalationGate {
-    settings: Arc<Mutex<(EscalationApproval, bool)>>,
+    settings: Arc<crate::sandbox_settings::ReviewSettings>,
     reviewer: Option<Arc<QuickModelReviewer>>,
     pub(super) bus: Arc<EventBus>,
     pub(super) human_timeout: Duration,
@@ -68,8 +69,8 @@ pub struct SandboxEscalationGate {
 }
 
 impl SandboxEscalationGate {
-    pub const fn new(
-        settings: Arc<Mutex<(EscalationApproval, bool)>>,
+    pub(crate) fn new(
+        settings: Arc<crate::sandbox_settings::ReviewSettings>,
         reviewer: Option<Arc<QuickModelReviewer>>,
         bus: Arc<EventBus>,
     ) -> Self {
@@ -217,14 +218,10 @@ impl SandboxEscalationGate {
             .map(|run| run.stamp())
     }
 
-    fn settings_snapshot(&self) -> Option<EscalationSnapshot> {
-        let shared = self.runtime.as_ref().and_then(Weak::upgrade);
-        EscalationSnapshot::read(
-            &self.settings,
-            shared
-                .as_ref()
-                .map(|shared| &shared.sandbox_escalation_revision),
-        )
+    /// Read under the thread the run was bound to when it started (`ctx.thread_id`), never
+    /// looked up again: a hand-off may since have removed the live binding.
+    fn settings_snapshot(&self, ctx: &ToolExecutionContext) -> Option<EscalationSnapshot> {
+        self.settings.snapshot(ctx.thread_id.as_deref())
     }
 
     async fn invalidation(
@@ -256,7 +253,7 @@ impl SandboxEscalationGate {
             || starting_stamp.is_some_and(|stamp| self.input_stamp(ctx) != Some(stamp))
         {
             Some("review context changed during review")
-        } else if settings.is_none() || self.settings_snapshot() != settings {
+        } else if settings.is_none_or(|expected| self.settings.reread(expected) != Some(expected)) {
             Some("settings changed during review")
         } else {
             None
@@ -343,7 +340,7 @@ impl SandboxEscalationGate {
         H: FnOnce() -> HF,
         HF: Future<Output = EscalationDecision>,
     {
-        let settings = self.settings_snapshot();
+        let settings = self.settings_snapshot(ctx);
         let route = ReviewRoute::from_mode(settings.map(|settings| settings.mode));
         if route == ReviewRoute::Unreviewed {
             // Neither reviewer nor user is consulted, nothing is pending that
@@ -651,7 +648,7 @@ mod evidence_tests {
             .unwrap()
             .insert(id, run.clone());
         let gate = SandboxEscalationGate::new(
-            Arc::new(Mutex::new((EscalationApproval::Auto, false))),
+            crate::sandbox_settings::ReviewSettings::fixed(config::EscalationApproval::Auto, false),
             Some(Arc::new(QuickModelReviewer::new(model))),
             bus,
         )

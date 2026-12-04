@@ -14,14 +14,14 @@ async fn initially_unsynced_evidence_allows_stable_human_approval_and_resets_str
                 for _ in 0..denials {
                     fixture.deny("existing policy denial").await;
                 }
-                *fixture.gate.settings.lock().unwrap() = (
+                fixture.gate.settings.set_global((
                     if auto_fallback {
                         EscalationApproval::Auto
                     } else {
                         EscalationApproval::User
                     },
                     true,
-                );
+                ));
                 fixture.run.mark_unsynced();
                 let stamp = fixture.run.stamp();
                 let generation = fixture.gate.denial_streak(&fixture.ctx).unwrap().2;
@@ -117,14 +117,14 @@ async fn concurrent_settings_change_during_human_denial_or_timeout_preserves_str
                         ..
                     }) = events.recv().await.unwrap().kind
                     {
-                        *fixture.gate.settings.lock().unwrap() = (
+                        fixture.gate.settings.set_global((
                             if change_mode {
                                 EscalationApproval::Off
                             } else {
                                 EscalationApproval::Auto
                             },
                             false,
-                        );
+                        ));
                         if !timeout {
                             sandbox::approval::ApprovalRegistry::for_bus(&fixture.gate.bus)
                                 .resolve_presented(

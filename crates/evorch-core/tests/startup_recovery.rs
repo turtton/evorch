@@ -263,6 +263,7 @@ fn ordinary_send(host: &BootstrappedHost, run: RunId, text: &str) {
             skills: vec![],
             model_preference: runtime::ModelPreferenceUpdate::Keep,
             fork_seed: None,
+            thread_review: None,
         }),
         &workbench_protocol::envelope::Provenance::human(
             workbench_protocol::envelope::Surface::Cli,

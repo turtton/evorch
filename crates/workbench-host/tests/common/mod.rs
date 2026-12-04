@@ -90,6 +90,7 @@ pub fn send(thread: &str, submission: &str, text: &str) -> SendChat {
         attachments: Vec::new(),
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }
 }
 

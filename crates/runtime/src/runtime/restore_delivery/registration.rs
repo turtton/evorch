@@ -131,6 +131,7 @@ impl AgentRuntime {
             restored.turn.as_ref(),
         );
         let thread = self.registration_thread_context(run_id, parent, runs);
+        let review_thread = self.registration_review_thread(run_id, parent, runs);
         self.bind_approval_owner(run_id, &config, &execution, thread);
         if !intent_admitted {
             self.admit_intent(
@@ -179,6 +180,7 @@ impl AgentRuntime {
                 config,
                 parent,
                 escalated_from: None,
+                review_thread,
                 // This registration owns a new completion generation. The old
                 // generation's relay/observation state stays on its own receipt.
                 completion_relay: CompletionRelay::Automatic,

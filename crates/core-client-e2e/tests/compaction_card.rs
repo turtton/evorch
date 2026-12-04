@@ -148,6 +148,7 @@ async fn a_compaction_on_the_bus_becomes_one_card_in_the_desktop_cache() {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             })),
             draft: None,
         })

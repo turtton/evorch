@@ -460,7 +460,10 @@ impl AgentRuntime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.validated_restart_builtin_catalog(&executor, &input.request.tools)?
             };
-            let policy = self.execution_policy(Role::from_name(&intent.role).map_err(error)?);
+            let policy = self.execution_policy_for_thread(
+                Role::from_name(&intent.role).map_err(error)?,
+                member.thread_id.as_deref(),
+            );
             self.persist_restart_tool_snapshot(
                 session,
                 intent.run_id,
@@ -484,6 +487,7 @@ impl AgentRuntime {
         model: &Arc<dyn AgentModel>,
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
+        review_thread: Option<&str>,
     ) -> Result<(), RuntimeError> {
         self.read_adopted_recovery(false)?;
         let (candidate, catalog, policy) = self.restart_tool_candidate(
@@ -496,6 +500,7 @@ impl AgentRuntime {
             mcp,
             descriptions,
             self.goal_thread(run).is_some(),
+            review_thread,
             None,
         )?;
         let evidence =
@@ -520,6 +525,7 @@ impl AgentRuntime {
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
         plan_thread_bound: bool,
+        review_thread: Option<&str>,
         validated_edit: Option<config::EditToolConfig>,
     ) -> Result<
         (
@@ -547,7 +553,7 @@ impl AgentRuntime {
             .map_err(|kind| error(format!("saved MCP metadata invalid: {kind:?}")))?;
 
         let mut policy = self
-            .execution_policy(role)
+            .execution_policy_for_thread(role, review_thread)
             .for_run_config(config, parent.is_none())
             .with_image_generation(model.image_generation_enabled())
             .with_plan_thread_binding(plan_thread_bound);

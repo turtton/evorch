@@ -133,6 +133,7 @@ impl World {
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let run = {
             let mut host = self.core.host.lock().unwrap();

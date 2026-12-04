@@ -34,6 +34,7 @@ fn send(thread: &str, submission: &str, text: &str) -> Command {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }))
 }
 

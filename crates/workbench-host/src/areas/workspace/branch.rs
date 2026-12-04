@@ -143,6 +143,9 @@ impl WorkspaceArea {
         let mut record = ThreadRecord::new(id.clone(), project, title);
         record.chat_role = Some(role);
         record.model_preference.clone_from(&parent.model_preference);
+        // Made once from the source thread's own setting; the project's default is not consulted.
+        record.sandbox_review = super::review::copy_of(parent);
+        let copied_review = record.sandbox_review;
         record.parent_thread_id = Some(parent_id);
         record.lineage = Some(workspace_state::ThreadLineage {
             kind: LineageKind::Fork,
@@ -185,6 +188,7 @@ impl WorkspaceArea {
             .map_err(|e| internal(&e.to_string()))?;
         service.project_saved(&lock, &mut document, snapshot);
         runtime.set_thread_read_only_directories(thread.as_str(), dirs);
+        service.apply_review_live(&id, copied_review);
         drop(lock);
         service.publish();
         Ok(CommandDisposition::Accepted)
