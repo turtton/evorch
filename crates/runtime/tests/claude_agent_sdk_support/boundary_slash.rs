@@ -51,6 +51,11 @@ pub struct Cell {
     pub follow_keeps_old: bool,
     pub follow_has_summary: bool,
     pub follow_has_local_output: bool,
+    /// The text between `<local-command-stdout>` tags in the follow-up request, if any.
+    pub follow_local_output: Option<String>,
+    /// The host-visible text of the last user message of the last request made for the sample
+    /// (the first 160 bytes): what the model was asked.
+    pub prompt: String,
     pub follow_has_command_record: bool,
     pub follow_messages: usize,
     pub session_ids: usize,
@@ -96,6 +101,18 @@ fn user_texts(request: &Recorded) -> Vec<String> {
     }
     out.extend(tool_result_texts(request));
     out
+}
+
+fn last_prompt(request: &Recorded) -> String {
+    let last = continuity::host_messages(request).pop().unwrap_or_default();
+    let text: String = last["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.chars().take(160).collect()
 }
 
 fn strings<'a>(rows: &'a [&'a Value], key: &str) -> Vec<&'a str> {
@@ -154,7 +171,8 @@ pub async fn observe_cell(sample: &str, shape: &str, delivery: &str, input: &str
                 .map(str::to_owned)
         })
         .collect();
-    let sent: Vec<String> = wire[before..]
+    let window = &wire[before..after_sample];
+    let sent: Vec<String> = window
         .iter()
         .flat_map(user_texts)
         .filter(|t| !t.contains("<command-name>") && !t.contains("<local-command-"))
@@ -176,12 +194,17 @@ pub async fn observe_cell(sample: &str, shape: &str, delivery: &str, input: &str
         sample_requests: after_sample - before,
         follow_requests: after_follow - after_sample,
         reached_model: sent.iter().any(|t| t.contains(needle)),
-        exact: sent.iter().any(|t| t.contains(input)),
-        inside_tool_result: wire[before..].iter().any(|r| {
-            tool_result_texts(r)
-                .iter()
-                .any(|t| !t.contains("<command-name>") && t.contains(needle))
-        }),
+        exact: sent.iter().any(|t| t == input),
+        inside_tool_result: window
+            .iter()
+            .any(|r| tool_result_texts(r).iter().any(|t| t == input)),
+        follow_local_output: between(
+            &follow_text,
+            "<local-command-stdout>",
+            "</local-command-stdout>",
+        )
+        .map(str::to_owned),
+        prompt: window.last().map(last_prompt).unwrap_or_default(),
         command,
         compact_boundary: rows.iter().any(|r| r["subtype"] == "compact_boundary"),
         local_output,

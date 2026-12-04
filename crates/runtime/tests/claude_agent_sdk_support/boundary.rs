@@ -44,6 +44,9 @@ pub struct Ran {
     pub trace: Option<Vec<Value>>,
     pub checkpoints: Vec<Checkpoint>,
     pub child_stats: ChildStats,
+    /// The probe's whole process tree, taken just before the harness killed it (empty when
+    /// it was not killed).
+    pub tree_at_kill: Vec<Proc>,
 }
 
 impl Ran {
@@ -203,6 +206,8 @@ impl Harness {
         });
         let mock = &self.mock;
         let mut checkpoints = Vec::new();
+        let mut tree_at_kill = Vec::new();
+        let root = child.id().expect("a running probe has a pid");
         let read_trace = async {
             let mut trace = String::new();
             while let Some(line) = stdout.next_line().await? {
@@ -219,6 +224,7 @@ impl Harness {
                         info,
                     });
                     if kill_at == Some(name) {
+                        tree_at_kill = process_tree(root);
                         return Ok::<_, std::io::Error>((String::new(), true));
                     }
                     stdin
@@ -276,6 +282,7 @@ Other HTTP: {:?}",
                 trace: None,
                 checkpoints,
                 child_stats,
+                tree_at_kill,
             };
         }
         assert!(status.success(), "{mode}: {status}: {err}");
@@ -286,8 +293,80 @@ Other HTTP: {:?}",
             trace: Some(evidence["trace"].as_array().unwrap().clone()),
             checkpoints,
             child_stats,
+            tree_at_kill,
         }
     }
+}
+
+/// A process of the host, identified by pid and start time so that a reused pid is not
+/// mistaken for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proc {
+    pub pid: u32,
+    pub start: u64,
+    pub pgid: u32,
+    pub cmdline: String,
+}
+
+/// `(state, ppid, pgid, starttime)` from `/proc/<pid>/stat`; the command name may hold spaces
+/// and parentheses, so the fields are counted after its last `)`.
+fn stat_of(pid: u32) -> Option<(char, u32, u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    Some((
+        fields.first()?.chars().next()?,
+        fields.get(1)?.parse().ok()?,
+        fields.get(2)?.parse().ok()?,
+        fields.get(19)?.parse().ok()?,
+    ))
+}
+
+fn proc_of(pid: u32) -> Option<Proc> {
+    let (_, _, pgid, start) = stat_of(pid)?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(Proc {
+        pid,
+        start,
+        pgid,
+        cmdline: String::from_utf8_lossy(&cmdline).replace('\0', " "),
+    })
+}
+
+/// `root` and everything below it by parent links, plus every process in its process group
+/// (a descendant that was re-parented already keeps the group). The command lines are not
+/// consulted: a descendant that never names the session is in the tree all the same.
+pub fn process_tree(root: u32) -> Vec<Proc> {
+    let all: Vec<(u32, u32, u32)> = std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter_map(|pid| stat_of(pid).map(|(_, ppid, pgid, _)| (pid, ppid, pgid)))
+        .collect();
+    let leader = all.iter().any(|p| p.0 == root && p.2 == root);
+    let mut members = vec![root];
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for (pid, ppid, pgid) in &all {
+            let in_tree = members.contains(ppid) || (leader && *pgid == root);
+            if in_tree && !members.contains(pid) {
+                members.push(*pid);
+                grown = true;
+            }
+        }
+    }
+    members.into_iter().filter_map(proc_of).collect()
+}
+
+/// Those of `tree` that still run: same pid and start time, and not a zombie, whose process
+/// is gone and waits only for its parent's `wait`.
+pub fn still_running(tree: &[Proc]) -> Vec<Proc> {
+    tree.iter()
+        .filter(|p| {
+            stat_of(p.pid).is_some_and(|(state, _, _, start)| state != 'Z' && start == p.start)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Host processes whose command line names this session ID. A positive count while the

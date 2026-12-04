@@ -652,7 +652,41 @@ async fn killed_pending_session_is_reclaimed_before_a_new_id_serves_b_and_n() {
     );
     assert_eq!(
         swap.old_processes_after_kill, 0,
-        "no descendant of the old session left"
+        "no process naming the old session left"
+    );
+    // The scan above only sees command lines that name the session. The whole tree taken
+    // before the kill (by parent links and process group, command lines not consulted) must
+    // be gone before anything of the new session starts: `observe_swap` waits for that, and
+    // nothing of it is back after the new session ran. Who was still dying the moment
+    // `kill_and_wait` returned is recorded, not required to be empty.
+    let old_session = held.info["session_id"].as_str().unwrap();
+    let exe = |p: &boundary::Proc| {
+        p.cmdline
+            .split_whitespace()
+            .next()
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let nameless: Vec<_> = swap
+        .old_tree
+        .iter()
+        .filter(|p| !p.cmdline.contains(old_session))
+        .collect();
+    assert!(
+        swap.old_tree.len() >= 3 && !nameless.is_empty(),
+        "the tree must reach members that never name the session: {:?}",
+        swap.old_tree.iter().map(exe).collect::<Vec<_>>()
+    );
+    assert_eq!(swap.old_tree_running_at_end, 0);
+    eprintln!(
+        "0d old tree before the kill: {:?} ({} never name the session); still running the moment kill_and_wait returned: {:?}; after the wait: 0",
+        swap.old_tree.iter().map(exe).collect::<Vec<_>>(),
+        nameless.len(),
+        swap.old_tree_running_after_kill
+            .iter()
+            .map(exe)
+            .collect::<Vec<_>>()
     );
     let stats = swap.old.child_stats;
     assert_eq!((stats.unconfirmed, stats.reaped), (0, stats.registered));
@@ -824,6 +858,10 @@ fn assert_slash_cell(cell: &boundary_slash::Cell, mid_turn_data: bool) {
             assert_eq!(cell.local_output.len(), 1, "{what}");
             assert!(cell.local_output[0].starts_with("Compacted"), "{what}");
             assert_eq!(cell.sample_requests, if queue { 4 } else { 2 }, "{what}");
+            assert!(
+                cell.prompt.starts_with("CRITICAL: Respond with TEXT ONLY"),
+                "the CLI asks its own summary prompt, not the sample: {what}"
+            );
             assert!(!cell.follow_keeps_old && cell.follow_has_summary, "{what}");
             assert!(
                 cell.follow_has_local_output && cell.follow_has_command_record,
@@ -836,6 +874,7 @@ fn assert_slash_cell(cell: &boundary_slash::Cell, mid_turn_data: bool) {
             assert!(!cell.reached_model && !cell.compact_boundary, "{what}");
             assert!(cell.local_output.is_empty(), "{what}");
             assert_eq!(cell.sample_requests, if queue { 2 } else { 0 }, "{what}");
+            assert_eq!(cell.follow_local_output.as_deref(), Some(""), "{what}");
             assert!(!cell.follow_keeps_old && !cell.follow_has_summary, "{what}");
             assert!(
                 cell.follow_has_local_output && cell.follow_has_command_record,
@@ -848,6 +887,11 @@ fn assert_slash_cell(cell: &boundary_slash::Cell, mid_turn_data: bool) {
             assert!(!cell.reached_model && !cell.compact_boundary, "{what}");
             assert!(cell.local_output.is_empty(), "{what}");
             assert_eq!(cell.sample_requests, if queue { 3 } else { 1 }, "{what}");
+            assert!(
+                cell.prompt.contains("<command-name>/init</command-name>")
+                    && cell.prompt.contains("CLAUDE.md"),
+                "{what}"
+            );
             assert!(cell.follow_keeps_old && !cell.follow_has_summary, "{what}");
             assert!(
                 !cell.follow_has_local_output && cell.follow_has_command_record,
@@ -899,7 +943,7 @@ async fn slash_samples_split_into_cli_commands_and_ordinary_data() {
     assert_eq!(cells.len(), boundary_slash::SAMPLES.len() * 4);
     for cell in &cells {
         eprintln!(
-            "slash {:<16} {:<6} {:<6} -> {} | model requests {} | follow-up carries: old turn {}, summary {}, command record {}, local output {}, messages {}",
+            "slash {:<16} {:<6} {:<6} -> {} | model requests {} | follow-up carries: old turn {}, summary {}, command record {}, local output {}, messages {} | stdout {:?} | asked {:?}",
             cell.sample,
             cell.shape,
             cell.delivery,
@@ -909,7 +953,9 @@ async fn slash_samples_split_into_cli_commands_and_ordinary_data() {
             cell.follow_has_summary,
             cell.follow_has_command_record,
             cell.follow_has_local_output,
-            cell.follow_messages
+            cell.follow_messages,
+            cell.follow_local_output,
+            cell.prompt
         );
         assert_slash_cell(cell, cell.sample == "mid-sentence");
         let expected_command = match cell.sample.as_str() {
@@ -947,4 +993,56 @@ async fn quoted_command_samples_reach_the_model_as_ordinary_data() {
         assert_slash_cell(cell, true);
         assert_eq!(cell.command, None, "{cell:?}");
     }
+}
+
+/// Negative control for the process-tree check of the boundary observation: when the leader
+/// is killed but a descendant that never names the session survives, the command-line scan
+/// is blind to it and the tree check reports it.
+#[test]
+fn process_tree_check_reports_a_surviving_descendant_that_never_names_the_session() {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let marker = "0d0d0d0d-0d0d-4d0d-8d0d-0d0d0d0d0d0d";
+    let mut leader = Command::new("sh")
+        .args(["-c", &format!("sleep 600 & echo $!; wait # {marker}")])
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(leader.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let descendant: u32 = line.trim().parse().unwrap();
+    // The shell forks before it execs `sleep`; until then the child still carries the shell's
+    // command line. Nothing signals the exec, so yield until the command line changes.
+    while std::fs::read(format!("/proc/{descendant}/cmdline"))
+        .is_ok_and(|c| String::from_utf8_lossy(&c).contains(marker))
+    {
+        std::thread::yield_now();
+    }
+    let tree = boundary::process_tree(leader.id());
+    assert!(tree.iter().any(|p| p.pid == leader.id()));
+    let sleeper = tree.iter().find(|p| p.pid == descendant).unwrap();
+    assert!(!sleeper.cmdline.contains(marker));
+    assert_eq!(boundary::still_running(&tree).len(), tree.len());
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    assert_eq!(
+        boundary::processes_naming(marker),
+        0,
+        "the command-line scan no longer sees anything"
+    );
+    let survivors = boundary::still_running(&tree);
+    let survived = survivors.iter().any(|p| p.pid == descendant);
+    Command::new("sh")
+        .args(["-c", &format!("kill -9 {descendant}")])
+        .status()
+        .unwrap();
+    assert!(
+        survived,
+        "the tree check must report the surviving descendant"
+    );
+    assert!(survivors.iter().all(|p| p.pid != leader.id()));
 }
