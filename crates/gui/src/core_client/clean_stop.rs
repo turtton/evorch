@@ -122,7 +122,7 @@ impl Panel {
 
         let viewport = ctx.content_rect();
         let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
-            .backdrop_color(palette().OVERLAY.gamma_multiply(0.78))
+            .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
                 ui.set_width((viewport.width() - 48.0).clamp(0.0, 560.0));
@@ -721,5 +721,55 @@ mod tests {
         assert!(window.state_mut().suppress_relaunch());
         capture(&mut window, "sealed");
         window.get_by_label("Seal confirmed. The core may still be exiting. Check excluded graphs on the next start.");
+    }
+
+    fn lifecycle_modal(size: egui::Vec2) -> Harness<'static, Panel> {
+        let (tx, _actions) = tokio::sync::mpsc::channel(8);
+        let mut panel = Panel::default();
+        panel.open();
+        let mut window = Harness::builder().with_size(size).build_ui_state(
+            move |ui, panel: &mut Panel| {
+                panel.show_modal(&ui.ctx().clone(), true, true, 3, &tx, |ui, _| {
+                    ui.label("Restart is available.");
+                    true
+                });
+            },
+            panel,
+        );
+        crate::theme::style::install_preset(
+            &window.ctx,
+            crate::theme::style::ThemePreset::Graphite,
+        );
+        window.run();
+        window
+    }
+
+    // Given: the Restart / Stop modal in a normal and in a narrow window
+    // When: it is open
+    // Then: it draws the standard backdrop and frame, and Close stays inside the window
+    #[test]
+    fn the_lifecycle_modal_is_a_standard_modal_that_keeps_close_in_view() {
+        for size in [egui::vec2(900.0, 700.0), egui::vec2(260.0, 520.0)] {
+            let mut window = lifecycle_modal(size);
+            if let Some(dir) = std::env::var_os("EVORCH_CLEAN_STOP_CAPTURE") {
+                window
+                    .render()
+                    .unwrap()
+                    .save(std::path::PathBuf::from(dir).join(format!("modal-{}.png", size.x)))
+                    .unwrap();
+            }
+            crate::theme::widgets::assert_standard_modal(
+                window.output(),
+                egui::Rect::from_min_size(egui::Pos2::ZERO, size),
+            );
+            let close = window.get_by_label("Close").rect();
+            assert!(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(close),
+                "Close {close:?} is outside {size:?}"
+            );
+            window.get_by_label("Close").click_accesskit();
+            window.run();
+            assert!(!window.state().open, "Close closes the modal");
+        }
     }
 }

@@ -129,6 +129,8 @@ fn one_click_prepares_once_and_the_send_click_confirms_the_shown_digest_only() {
         ),
     );
     screen.get_by_label("Destination: github.com/owner/repo");
+    crate::core_client::features::execution::tests::capture(&mut screen, "setup-confirm");
+    crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
     screen.get_by_label("This sends the full title and body below. Nothing else is included. Review it before sending.");
     assert!(
         screen
@@ -182,6 +184,8 @@ fn cancelling_and_a_lost_connection_only_ever_ask_for_status() {
     screen.get_by_label("Cancel").click_accesskit();
     assert!(asked(&mut screen).is_empty());
     screen.get_by_label("A report is ready. Nothing is sent until you confirm it.");
+    crate::core_client::features::execution::tests::capture(&mut screen, "setup-status");
+    crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
 
     screen.state_mut().feature.disconnected();
     screen.state_mut().feature.reset();

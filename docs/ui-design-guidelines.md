@@ -176,7 +176,7 @@ Web:
   - タブ: 「ピル」型（角丸 `R_SM`）。active `SURFACE_RAISED`、フォーカス中のリーフの active `ACTIVE_ROW`、inactive は背景 `CANVAS`・文字 `TEXT_MUTED`、hover `HOVER_ROW`。キーボードフォーカス時は outline `ACCENT`。タブ本体の内側余白 8（`SP_2`）、背景 `CANVAS`。
   - 注意タブ（`attention_tab_style`）: inactive の文字色と outline（0.6 倍）を状態色にする。`PaneAttention` の Info=`INFO` / Error=`ERROR_FG`（`crates/gui/src/panes/tab_attention.rs`）。
 - 寸法トークン: `TOPBAR` 52、`ROW_DENSE` 28（サイドバーの project / thread 行）、`ROW_COMPACT` 36、`TAB_MAX_WIDTH` 144、Agents telemetry の列 `AGENTS_COL_MIN` 56 / `MAX` 160、Markdown 表のセル左右余白 `CELL_PAD_X` 8（`SP_2`）、操作部品の最小寸法 `INTERACT_MIN_WIDTH` 40 / `INTERACT_MIN_HEIGHT` 24。
-- モーダル（`egui::Modal`）: 多くは `backdrop_color(OVERLAY)` と `surface_frame(SURFACE_RAISED)`。幅は個別（theme settings / thread search は `min(viewport×0.6, PROVIDER_MODAL_MAX_WIDTH 720) − 余白`、model picker は `min(viewport×0.5, 560) − 余白`、設定モーダルは最大 1080×780・外側マージン `SP_4×1.5`・左ナビ 188・ヘッダ `TOPBAR`・フッタ `TOPBAR − SP_2`、Restart/Stop は `viewport−48` を 0..560 に clamp）。共通の幅トークンはない。
+- モーダル（`egui::Modal`）: **すべて** `.backdrop_color(palette().OVERLAY)`（不透明。背後の画面は見えない）と `.frame(surface_frame(palette().SURFACE_RAISED))`（余白 12・角丸 `R_MD` 8・線 1 `BORDER`）で組む。egui 既定の暗幕・枠（黒 α100 の暗幕と popup 枠）や、暗幕を `OVERLAY` から薄めた値は使わない。標準の Modal を返す共通関数はなく、各画面がこの 2 行を書く。内側余白だけが違う派生が 2 つある: Model Settings と feature options は、ヘッダ・ナビ・本文を自前で配置するため `inner_margin(Margin::ZERO)`、model picker は `picker_frame()`（中身は `surface_frame(SURFACE_RAISED)`）。**幅は内容ごとに決め、共通の幅トークンは作らない**: theme settings / thread search / PR リンク・宛先 / lane / project は `min(viewport×0.6 または 0.5, PROVIDER_MODAL_MAX_WIDTH 720) − 余白`、model picker は `min(viewport×0.5, 560) − 余白`、設定モーダルは最大 1080×780・外側マージン `SP_4×1.5`・左ナビ 188・ヘッダ `TOPBAR`・フッタ `TOPBAR − SP_2`、Restart/Stop は `viewport−48` を 0..560 に clamp、Confirm GitHub issue は `viewport−48` を 180..720 に clamp、Setup diagnostics は最大 640。標準の枠と暗幕は `theme/widgets.rs` の `assert_standard_modal`（テスト用）で検査している。
 - コンポーザー（`crates/gui/src/core_client/conversation/composer.rs`）: 外枠は `surface_frame(SURFACE_RAISED)` に角丸 `R_2XL` 20・内側余白 (`SP_3`, `SP_2`) = (12, 8)。中の入力は手で伸ばさず、折り返した内容に合わせて高さが自動で伸びる。**入力ビューポートの高さ**は下限 `COMPOSER_MIN_HEIGHT − 2×SP_2` = 32、上限 `COMPOSER_MAX_HEIGHT` 180 で、内容が上限を超えると入力欄の内部でスクロールする。`COMPOSER_MIN_HEIGHT`（48）は外枠込みの目安値で、入力欄そのものの高さではない。入力背景は `INPUT`。
 - ペイン内の一覧の高さとページ読み込み: [`gui-layout-notes.md`](gui-layout-notes.md) を参照（数値は §9.3）。
 
@@ -275,7 +275,7 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | Spinner | 線幅 3（`SPINNER_STROKE_WIDTH`）、色は既定で strong text、サイズは `interact_size.y`（24）または指定 | `widgets.rs` `spinner` |
 | 空状態 | 中央寄せ、H3 + muted の説明 + 任意の primary ボタン | `widgets.rs` `empty_state` |
 | Frame | `surface_frame`（余白 12・角丸 8・線 1）、`soft_frame`（余白 12×8・角丸 10・線なし） | `widgets.rs` |
-| モーダル | §6.1 | — |
+| モーダル | 暗幕 `OVERLAY`（不透明）+ `surface_frame(SURFACE_RAISED)` が標準。幅は画面ごと（§6.1） | 各 `egui::Modal` の呼出し側 |
 | Markdown | 本文色 `TEXT`、コード背景 `SURFACE_RAISED`。表: 外枠と区切り線 `BORDER` 1、外枠角丸 `R_SM`、セル余白 横 `CELL_PAD_X`（=`SP_2`）縦 `SP_1`、ヘッダ行 `SURFACE_RAISED`、本文は偶数行のみ `SURFACE` | `markdown_render.rs`、`markdown_render/table.rs` |
 | Diff | 色の混合は §2.3。gutter 幅は unified 112（`DIFF_GUTTER_UNIFIED`）/ それ以外 64（`DIFF_GUTTER_SPLIT`）、行番号は等幅 12 で右寄せ・右余白 `SP_1`、本文は選択可能・本文の Y オフセット 5（`DIFF_TEXT_TOP`。光学値でグリッド対象外）、行高 24（`DIFF_ROW_HEIGHT`。仮想化と描画が同じ定数を読む） | `panes/diff.rs` |
 | Usage | 凡例の swatch 10×10・角丸 2、share bar の区間間隔 2・角丸 4、sparkline 線幅 2 | `panes/usage_widgets.rs` `legend_item` / `share_bar` / `sparkline` |
@@ -475,7 +475,6 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | ID | 場所 | 内容 | 影響 |
 |---|---|---|---|
 | N6 | `style.rs` `ThemePreset::HighContrast` | 配色は変えない。Palette は Graphite と同一で選択色だけが違い、`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさない（`selected_text_contrasts_with_the_selection_fill` が除外。選択 stroke は入力欄以外の選択ボタンなどにも効くため、この色だけを変える解決はしない）。範囲は §2.1・§2.2・§9.2 に書き、Theme settings の hover で「Graphite と同じ色で選択ハイライトだけが違う」ことを案内する | 名称から期待されるコントラスト強化がなく、選択文字の可読性は未解決 |
-| N7 | 各 `egui::Modal`（`pull_request_widgets.rs` ほか。`core_client/clean_stop.rs`、`core_client/features/improvement/submission.rs`） | 枠と暗幕が揃っていない。多数は `backdrop(OVERLAY)` + `surface_frame(SURFACE_RAISED)`、`clean_stop` は暗幕を `OVERLAY` の 0.78 倍、`submission.rs` の 2 つはテーマ指定なし（egui 既定の枠・暗幕）。幅も個別の数値（`viewport−48` を 0..560 / 180..720 に clamp など） | 同種のダイアログの見た目と幅が不揃い。共通のモーダル幅トークンがない |
 
 ### 11.2 Web
 

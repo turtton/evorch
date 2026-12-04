@@ -12,6 +12,7 @@ use workbench_protocol::{
 use super::{FeatureContext, Pending, SettingsFeature};
 use crate::core_client::features::improvement::{SETUP_DISABLED, SetupReport};
 use crate::core_client::features::{FeatureError, Selection};
+use crate::theme::{tokens::palette, widgets::surface_frame};
 use workbench_protocol::namespaces::improvement::submission::ReportingMode;
 
 #[derive(Default)]
@@ -140,7 +141,10 @@ impl SettingsFeature {
         let mut ask = false;
         let mut report = None;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::new("setup-diagnostics")).show(egui, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("setup-diagnostics"))
+            .backdrop_color(palette().OVERLAY)
+            .frame(surface_frame(palette().SURFACE_RAISED))
+            .show(egui, |ui| {
             ui.set_max_width(640.0);
             ui.heading("Setup diagnostics");
             if !ctx.connected() {
@@ -298,6 +302,8 @@ mod tests {
             )))),
         );
         screen.get_by_label(&view.text);
+        crate::core_client::features::execution::tests::capture(&mut screen, "setup-diagnostics");
+        crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
         assert!(
             screen
                 .get_by_label("Ask setup assistant with this summary…")

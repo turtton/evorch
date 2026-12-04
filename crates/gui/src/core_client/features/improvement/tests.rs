@@ -560,6 +560,8 @@ fn issue_submission_cancel_and_disconnect_do_not_send_and_confirm_quotes_server_
     );
     screen.get_by_label("Destination: github.com/owner/repo");
     screen.get_by_label("[evorch] Preview title");
+    crate::core_client::features::execution::tests::capture(&mut screen, "issue-confirm");
+    crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
     screen.get_by_label("Cancel").click();
     assert!(asked(&mut screen).is_empty());
     assert!(screen.query_by_label("Send this content").is_none());
@@ -732,6 +734,8 @@ fn issue_submission_resolution_requires_a_fresh_explicit_choice_and_reconnect_on
     screen.get_by_label("Resolve GitHub submission…").click();
     screen.run();
     screen.get_by_label("Original destination: github.com/original/repo");
+    crate::core_client::features::execution::tests::capture(&mut screen, "issue-resolution");
+    crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
     let input = screen.get_by_role(Role::TextInput);
     input.click();
     input.type_text("https://github.com/original/repo/issues/123");
@@ -918,4 +922,57 @@ fn selecting_the_same_candidate_again_scrolls_to_its_detail() {
         });
         screen.run_steps(4);
     }
+}
+
+// Given: a window far narrower than the confirmation's 720-point cap
+// When: a report preview is shown
+// Then: the buttons, the title and the scrolled body stay inside the window, and Esc is not a send
+#[test]
+fn the_issue_confirmation_stays_inside_a_narrow_window() {
+    use workbench_protocol::commands::CommandReply;
+
+    let mut screen = screen_with_reporting(Some(IssueReporting {
+        mode: ReportingMode::Confirm,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "a".repeat(64),
+    }));
+    let narrow = egui::vec2(300.0, 480.0);
+    screen.set_size(narrow);
+    screen.get_by_label("Report to GitHub…").click();
+    let sent = asked(&mut screen);
+    let Command::Improvement(ImprovementCommand::ReportImprovement(report)) = command_of(&sent[0])
+    else {
+        panic!("expected report")
+    };
+    let draft_ref = report.operation_id.clone();
+    answer(
+        &mut screen,
+        sent[0].tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::Submission(SubmissionView {
+                resolution: None,
+                draft_ref,
+                state: Some(SubmissionState::AwaitingConfirmation {
+                    preview: IssuePreview {
+                        repository: "github.com/owner/repo".into(),
+                        title: "[evorch] Preview title".into(),
+                        body: "line\n".repeat(200),
+                        digest: "b".repeat(64),
+                    },
+                }),
+            }),
+        )))),
+    );
+    screen.run();
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, narrow);
+    crate::core_client::features::execution::tests::capture(&mut screen, "issue-confirm-narrow");
+    crate::theme::widgets::assert_standard_modal(screen.output(), window);
+    for label in ["Cancel", "Send this content"] {
+        let rect = screen.get_by_label(label).rect();
+        assert!(window.contains_rect(rect), "{label} {rect:?} is outside");
+    }
+    screen.key_press(egui::Key::Escape);
+    screen.run();
+    assert!(screen.query_by_label("Send this content").is_none());
+    assert!(asked(&mut screen).is_empty(), "Esc must not send");
 }

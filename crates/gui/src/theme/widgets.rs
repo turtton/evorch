@@ -27,6 +27,42 @@ pub fn surface_frame(fill: Color32) -> Frame {
         .stroke(Stroke::new(1.0, palette().BORDER))
 }
 
+/// What a standard `egui::Modal` draws: a screen-wide `OVERLAY` backdrop and a
+/// `surface_frame(SURFACE_RAISED)` panel. Panics naming the missing part.
+#[cfg(test)]
+pub(crate) fn assert_standard_modal(output: &egui::FullOutput, screen: Rect) {
+    fn rects<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Rect(rect) => out.push(rect),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| rects(shape, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for clipped in &output.shapes {
+        rects(&clipped.shape, &mut found);
+    }
+    let palette = palette();
+    assert!(
+        found
+            .iter()
+            .any(|r| r.rect == screen && r.fill == palette.OVERLAY),
+        "no screen-wide OVERLAY backdrop; screen-wide fills: {:?}",
+        found
+            .iter()
+            .filter(|r| r.rect == screen)
+            .map(|r| r.fill)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        found.iter().any(|r| r.rect != screen
+            && r.fill == palette.SURFACE_RAISED
+            && r.stroke == Stroke::new(1.0, palette.BORDER)
+            && r.corner_radius == CornerRadius::same(R_MD)),
+        "no surface_frame(SURFACE_RAISED) panel"
+    );
+}
+
 /// Borderless rounded surface: elevation comes from fill alone.
 pub fn soft_frame(fill: Color32) -> Frame {
     Frame::new()
