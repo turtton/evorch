@@ -8,7 +8,7 @@
 
 1. **材料**: 本メモは、(a) ハイパースケーラ統合報告、(b) sandbox SaaS／安価 VM／自前 microVM 統合報告、(c) 先行事例統合報告、(d) 現行コードの差し込み点・認証・worktree の explorer 報告（ファイル:行の根拠付き）、(e) 利用実績の集計（自分の SQLite DB コピーを読み取り専用で集計）、(f) 作成時にリポジトリを直接読んで確認したコード上の差し込み点、に基づく。初版では (a)〜(d) の第1ラウンド分が読めず Cloudflare・Northflank・AgentCore・Vercel Sandbox・OpenHands 等を未確認としていたが、**統合版が揃ったので今版で補完した**。
 2. **残る未確認**（実測も契約もしていない公開情報の調査である）:
-   - **起動時間**: 比較可能な公式の保証値は Blaxel（resume 約 25 ms）、GKE Agent Sandbox（warm pool 利用時は通常 1 秒未満）、Lambda MicroVMs（near-instant という定性的説明のみ）程度。他は未確認。ビルド性能（cold/warm、`target/` の I/O）も未測定。
+   - **起動時間**: 公式が数値で述べているのは Blaxel の **resume 約 25 ms**（公称値。cold start は未確認）と GKE Agent Sandbox の **warm pool 利用時は通常 1 秒未満**（公式の通常値。warm pool 無しの cold は未確認）だけで、Lambda MicroVMs は snapshot からの起動・再開が *near-instant* という定性的説明のみ。他は未確認。比較表の起動欄では「公称/通常/推測/未確認」と「cold start」「resume」を区別して書いた。ビルド性能（cold/warm、`target/` の I/O）も未測定。
    - 動的料金ページ・一部ドキュメントが 403 等で原文を取得できず、**検索結果越しの値**（CodeBuild、Daytona、Vercel、Northflank、Depot、Hetzner、Nitro Sandboxes の suspend 可否など）が混在する。表では出典の性質を区別した。
    - Azure dynamic sessions custom container の session 上限、ACI のリージョン別 quota、AgentCore Runtime の disk・寿命、Lambda MicroVMs の実スケール上限、Codex Cloud/Claude Code cloud/Devin/Cursor の vCPU/RAM、各製品の未コミット変更転送範囲、Kiro（本文 403）、Augment（該当資料を特定できず）。
    - コード側: Claude Agent SDK 固有の認証受け渡し、実環境で選択される credential store の具体ディレクトリ、個々のファイル系ツールの全境界処理、VM 再現に必要な依存物の完全な一覧。`docs/`・decisions を `remote execution` 等で検索した範囲では既存のリモート実行機能は見つからなかったが、**同義語まで含めた網羅的な不存在は未確認**。
@@ -24,18 +24,20 @@
 
 | 順位 | 案 | 概要 | 月額（30 日。計算式は §4） | 推す理由 / 主な懸念 |
 |---|---|---|---:|---|
-| **1** | **固定費型: 専有 or 高性能 VM を 1〜2 台常時稼働（Hetzner 等）＋ lane ごとにコンテナ/microVM を自前で切る。まずは SSH 越し** | 大型 Cargo プール（約 340 GB）を **サーバのローカル NVMe に常駐**させ、全 lane で共有。ビルドは `ShellCpuBudget`（既存）で同時数を制限 | 約 **$50〜160**（CPX42×2 = €138.98 ≈ $160、CAX31×2 ≈ $48［Arm 要検証］、旧 AX42 価格 €46.19×2 ≈ $106 + 初期費。**EUR→USD は 1.15 と仮定**） | 利用量が増えても月額が動かない。直近 5 日の平均同時 lane は約 4.8〜5.4（ピーク 20〜21）だが、使用の大半は LLM 待ちで、Cargo 処理は活動時間の約 2〜7%。300 GB 級プールの扱いが最も素直。**懸念**: 運用（障害・再配置・隔離の自前実装）、ピーク時の待ち行列、Arm 互換 |
-| **2** | **従量型: Spot VM を lane ごとに起動（Azure F8s v2 / GCE c3 / EC2 c7i の Spot）。永続 EBS/PD にプールを置き snapshot から復元** | 実働中だけ起動（シナリオ A）、停止中はディスクだけ課金 | A: **$68〜180**、B: **$127〜331**、E（直近 5 日が継続）: $259〜674（最安 Azure Spot でも E は予算超過に近い） | 低利用期は最安クラス。ただし Spot 中断・起動時間（未確認）・プール復元（数百 GB）が運用の肝。中断は lane の「再開可能性」設計（既存の lane 復旧）と相性を要検証 |
-| **3** | **SaaS／マネージド（PoC・低頻度用）: lane まるごとなら Sprites / Morph / Blaxel / Daytona など snapshot・pause を持つ SaaS、ビルド切り出しだけなら CodeBuild / Cloud Run Jobs / Fargate** | 実装が最小で済み、体験（pause/resume・fork）が早く試せる | 8 vCPU/16 GB をフルに確保する課金のものは A でも **$250〜690 以上**（予算超過。Northflank で $247〜283、Morph Scale プラン換算で約 $250〜290［推測］、Vercel は $1,227〜）。**実使用量課金の Sprites は条件次第で $172〜192（推測）**、Lambda MicroVMs の baseline+burst は $170〜187（推測）。**ビルドのみ（C）なら Fargate $25、Cloud Run Jobs $41、CodeBuild $77** | 予算に収めるには「小さい VM を既定にしてビルド時だけ増やす」か「ビルドだけを送る」使い方に限る。スペック保証（16 GB 確保、8 vCPU 確保）が未確認のものが多い。ビルド切り出しはプール（cache）復元が課題 |
+| **1** | **固定費型（条件付き）: 高性能 VM を 1〜2 台常時稼働（Hetzner 等）＋ lane ごとにコンテナ/microVM を自前で切る。まずは SSH 越し** | **現行価格で、約 348 GiB（≈ 374 GB）のビルドプールをそのまま載せられる構成は材料では確認できていない**（CPX42 は 320 GB、CAX31 は 160 GB、DigitalOcean Basic は 320 GiB、Vultr は 350 GB［第三者のみ］。CCX33 の disk は未確認、AX/オークションは現行価格未確認）。前提は **(a) 作業集合だけの縮小プール（fork の GC 併用。目標容量は推測で未実測）、(b) 追加 volume（単価未確認）、(c) 現行価格を確認した専有サーバ** のいずれか。2 台構成はホストごとにプールを持つため、各台の disk に収める必要がある | 約 **$80〜160**（CPX42×1 = €69.49 ≈ $80、CPX42×2 = €138.98 ≈ $160／CCX33×1 = €138.49 ≈ $159。**EUR→USD は 1.15 と仮定**、Hetzner 価格は検索結果ベース）。CAX31×2（≈ $48、160 GB）は縮小プールと Arm 検証が前提の参考値で推奨帯に含めない。旧 AX42 価格（€46.19）は現行見積もりに使えないので含めない | 利用量が増えても月額が動かない。直近 5 日の平均同時 lane は約 4.8〜5.4（ピーク 20〜21）。Cargo 処理は観測できた範囲で活動時間の約 2〜7%（欠損あり。lane 間のビルド重複は未集計）。**懸念（未検証）**: 容量（左記）、収容数・同時ビルド制御（既存 `ShellCpuBudget` は CPU 帯域の集約上限であって、ビルドの直列化・同時数制限ではない。`crates/sandbox/src/cpu_budget.rs:1,49–79`。同時ビルドの排他/キューは別途設計が要る）、運用（障害・再配置・隔離の自前実装）、Arm 互換 |
+| **2** | **従量型: Spot VM を lane ごとに起動（Azure F8s v2 / GCE c3 / EC2 c7i の Spot）。永続 EBS/PD にプールを置き snapshot から復元** | 実働中だけ起動（シナリオ A）、停止中はディスクだけ課金 | A: **$68〜180**（compute 小計のみ。保持・復元込みは §4.4.1 で条件次第）、B: **$127〜331**、E（直近 5 日が継続）: $259〜674（最安 Azure Spot でも E は予算超過に近い） | 低利用期は最安クラス。ただし Spot 中断・起動時間（未確認）・プール復元（数百 GB）が運用の肝。中断は lane の「再開可能性」設計（既存の lane 復旧）と相性を要検証 |
+| **3** | **SaaS／マネージド（PoC・低頻度用）: lane まるごとなら Sprites / Morph / Blaxel / Daytona など snapshot・pause を持つ SaaS、ビルド切り出しだけなら CodeBuild / Cloud Run Jobs / Fargate** | 実装が最小で済み、体験（pause/resume・fork）が早く試せる | 8 vCPU/16 GB をフルに確保する課金のものは A でも **$250〜690 以上**（予算超過。Northflank で $247〜283、Morph Scale プラン換算で約 $250〜290［推測］、Vercel は $1,227〜）。**実使用量課金の Sprites は条件次第で $172〜192（推測）**、Lambda MicroVMs の baseline+burst は $170〜187（推測）。**ビルドのみ（C、観測 Cargo 時間そのままの参考ケース）なら Fargate $25、Cloud Run Jobs $41、CodeBuild $77**（観測時間は上下どちらとも言えず、CodeBuild は約 2.6 倍で $200。§4.4 の感度表） | 予算に収めるには「小さい VM を既定にしてビルド時だけ増やす」か「ビルドだけを送る」使い方に限る。スペック保証（16 GB 確保、8 vCPU 確保）が未確認のものが多い。ビルド切り出しはプール（cache）復元が課題 |
 
 ### 1.2 予算判定（月 $100〜200）
 
-- **A（実働中のみ起動, 900〜1030 VM 時/月）**: 収まる = Spot 各種（Azure/GCE/EC2）、Hetzner（固定・時間課金）、Koyeb Standard（$207〜237 で境界）。収まらない = 8 vCPU/16 GB 常確保のマネージド・SaaS 全般（Northflank $247〜283、Fargate ARM $284〜、Fargate x86 $356〜、Morph $360〜、E2B/Daytona/Blaxel $600〜、Modal/Depot $850〜、Vercel $1,227〜）、EC2 オンデマンド（$261〜368）、CodeBuild（$1,080〜）。
-- **B（高利用期, 1680〜1890 VM 時/月）**: 収まる = **固定費型**、Hetzner CAX31 時間課金（$64〜73、Arm）、Azure Spot（$127〜143）。EC2 Spot は $251〜331 で予算超過。
-- **C（ビルド中のみ, 約 64 VM 時/月）**: **ほぼ全候補が収まる**（$2〜92。ただし下限値であり、実際は同期・起動・待機のオーバーヘッドが加わる）。「ビルドだけをクラウドへ出す」案なら予算上の問題は小さい。
-- **D（lane 作成から最大 8 時間起動, 1086〜2007 VM 時/月）**: 固定費型、Hetzner 時間課金（CAX31 $42〜77、CPX42 €121〜224 ≈ $139〜258 の下側）、Azure Spot（$82〜152）を除き収まらない。**停止（suspend/stop）できない従量型はこの使い方を避けること。**
+**判定の区分**: 金額は 3 層に分ける。(1) **compute 小計**（§4.4。VM 時/月 × 時間単価のみ）、(2) **保持・復元を含む試算**（§4.4.1。停止中 disk や状態の保持、削除・再作成と復元を含む）、(3) **未確認費用**（通信・NAT・IPv4・snapshot 単価・Hetzner/Azure/GCE の disk/volume 単価・Spot 中断時の再実行）。判定は **収まる**（保持込みの全幅が $200 以下）／**超過**（全幅が $200 超）／**条件次第**（幅が $200 をまたぐ、または削除・復元、Arm、容量、未確認費用に依存）で統一する。**無条件に「収まる」と言える候補はない。**
+
+- **A（実働中のみ起動, 900〜1030 VM 時/月）**: compute 小計が $200 以下 = Hetzner CAX31/CPX42 時間課金、Azure/GCE/EC2 の Spot、DigitalOcean。**ただし判定は条件次第**（例: EC2 c7i Spot は compute $135〜154 だが、自メモの 7 lane × 100 GB EBS 保持を足すと $191〜210 で上限をまたぎ、通信・IP・snapshot はその前。Hetzner 時間課金で「実働分のみ」にするには削除・再作成と状態復元が要る。§4.4.1）。**超過** = Koyeb Standard（$207〜237）、8 vCPU/16 GB 常確保のマネージド・SaaS 全般（Northflank $247〜283、Fargate ARM $284〜、Fargate x86 $356〜、Morph $360〜、E2B/Daytona/Blaxel $600〜、Modal/Depot $850〜、Vercel $1,227〜）、EC2 オンデマンド（$261〜368）、CodeBuild（$1,080〜）。
+- **B（高利用期, 1680〜1890 VM 時/月）**: compute 小計が $200 以下 = Hetzner CAX31 時間課金（$64〜73、Arm）、Azure Spot（$127〜143）。いずれも保持・復元・未確認費用を足すと**条件次第**。EC2/GCE Spot は $240〜331 で**超過**。固定費型（CPX42 等）は月額が動かないが、容量・収容数が未検証のため**条件次第**。
+- **C（ビルド中のみ, 観測 Cargo 時間そのまま約 64 VM 時/月）**: **参考ケース**。compute 小計は $2〜92 で、観測時間のままなら多くの候補が $200 以下だが、観測時間は**下限でも上限でもない**（command 削除による欠損で過少、承認待ち・待機を含み得る点で過大の両方）。同期・起動・cache 復元の時間は含まれていない。請求時間が観測の何倍で $200 に達するかは §4.4 末尾の感度表。「ビルドだけをクラウドへ出す」案の予算上の余地は大きそうだが、**結論ではなく実測で確認すべき仮説**。
+- **D（lane 作成から最大 8 時間起動, 1086〜2007 VM 時/月）**: compute 小計が $200 以下になり得るのは Hetzner 時間課金（CAX31 $42〜77、CPX42 €121〜224 ≈ $139〜258 の下側）と Azure Spot（$82〜152）。停止できる前提でも**条件次第**で、他は**超過**。**停止（suspend/stop）できない従量型はこの使い方を避けること。**
 - **lane 存続中ずっと起動（上限なし, 約 5,024 VM 時/月）** は、どの時間課金型でも成立しない（最安の Hetzner CAX31 時間課金でも約 $194、Azure Spot で約 $380、他は更に高額）。
-- 利用が直近 5 日の水準（A 相当 約 114〜129 VM 時/日 = 3,420〜3,856 VM 時/月、シナリオ E として追加）で続くなら、**固定費型以外はすべて予算を超える**（Spot で $488〜674）。**利用量が伸びる傾向にあることが、固定費型を最優先に置く最大の理由。**
+- 利用が直近 5 日の水準（A 相当 約 114〜129 VM 時/日 = 3,420〜3,856 VM 時/月、シナリオ E として追加）で続く場合、compute 小計が $200 以下なのは **Hetzner CAX31 時間課金（$133〜149。実働分のみ課金・Arm・160 GB の前提）** と **固定費型の CPX42×1〜2（$80〜160。容量・収容数は未検証）** だけで、いずれも**条件次第**。Spot は $259〜674 で**超過**。**利用量が伸びる傾向にあることが、固定費型を第 1 候補（条件付き）に置く理由**だが、その収容性は未検証。
 
 ### 1.3 最初に決めたいこと（議論の入り口。詳細は §8）
 
@@ -47,7 +49,7 @@
 
 ## 2. 候補の比較
 
-目安: Rust 大型 workspace をビルドするには 8〜16 vCPU / 16〜32 GB / 50〜100 GB（evorch 自体のビルドプールは約 340 GB、§5.2）。
+目安: Rust 大型 workspace をビルドするには 8〜16 vCPU / 16〜32 GB / 50〜100 GB（evorch 自体のビルドプールは約 348 GiB、§5.2）。
 
 凡例: ○ = 目安を満たす構成を確認、△ = 一部不足・構成依存、× = 確認できた上限が目安未満。
 
@@ -55,7 +57,7 @@
 
 | 候補 | 価格 | 起動の速さ | CPU/メモリ/ディスク上限 | 永続ボリューム・snapshot | ネットワーク制御 | API |
 |---|---|---|---|---|---|---|
-| **Lambda MicroVMs**（2026-06-22 発表、GA。ARM64、US East/West、Ireland、Tokyo）△ | us-east-1 ARM: CPU $0.0000276944/vCPU 秒、メモリ $0.0000036667/GB 秒。8 vCPU/16 GB = **$1.0089/時**、16/32 = $2.0179/時、1/2 = $0.1261/時（算術）。snapshot 書込 $0.0038/GB、読込 $0.00155/GB、保存 $0.08/GB 月（イメージ最低保持 1 週間）。停止中は compute 課金なし | AWS は snapshot からの起動・再開を *near-instant* と説明（数値保証は未確認） | 発表ブログ: 最大 16 vCPU/32 GB/**ローカル disk 32 GB**、総 runtime 最大 8 時間（料金ページは「最大 8 時間 suspend」と説明、両者の関係は未確認）。**矛盾**: 料金ページの一般説明は自動スケール上限 4 vCPU/8 GB、別の料金例は 16/32。**確保できるサイズは未確認**。32 GB では `target/` に不足 | suspend でメモリ+ディスクを保存し再開。EFS・S3 Files をマウント可（VPC 無しも可、外部 VPC からは既定無効、IAM・同一リージョン要）。**Cargo の小ファイル/rename/ロックの性能は未検証** | VPC 構成あり/なし両対応。egress 制御の詳細は未確認 | 専用 lifecycle API・CLI |
+| **Lambda MicroVMs**（2026-06-22 発表、GA。ARM64、US East/West、Ireland、Tokyo）△ | us-east-1 ARM: CPU $0.0000276944/vCPU 秒、メモリ $0.0000036667/GB 秒。8 vCPU/16 GB = **$1.0089/時**、16/32 = $2.0179/時、1/2 = $0.1261/時（算術）。snapshot 書込 $0.0038/GB、読込 $0.00155/GB、保存 $0.08/GB 月（イメージ最低保持 1 週間）。停止中は compute 課金なし | AWS は snapshot からの起動・再開を *near-instant* と説明（定性的。cold start・resume とも数値は未確認） | 発表ブログ: 最大 16 vCPU/32 GB/**ローカル disk 32 GB**、総 runtime 最大 8 時間（料金ページは「最大 8 時間 suspend」と説明、両者の関係は未確認）。**矛盾**: 料金ページの一般説明は自動スケール上限 4 vCPU/8 GB、別の料金例は 16/32。**確保できるサイズは未確認**。32 GB では `target/` に不足 | suspend でメモリ+ディスクを保存し再開。EFS・S3 Files をマウント可（VPC 無しも可、外部 VPC からは既定無効、IAM・同一リージョン要）。**Cargo の小ファイル/rename/ロックの性能は未検証** | VPC 構成あり/なし両対応。egress 制御の詳細は未確認 | 専用 lifecycle API・CLI |
 | **Nitro Sandboxes**（2026-11-09 GA、追加料金なし）△ | sandbox 自体は無料。下層 EC2、EBS、通信、EKS 管理料は別 | 公式の数値保証は未確認 | 親 EC2 の容量を利用（EKS Pod / ECS Task / EC2 上の軽量 VM）。sandbox ごとの上限は未確認 | EBS/EFS/S3 は利用可。**pause/resume・snapshot/restore は非対応**（EC2 ドキュメントの検索結果。原文 403 で再確認要）。EBS の disk snapshot と実行状態（メモリ）snapshot は別物 | VPC CNI、SG/VPC | EKS/ECS/EC2 の API |
 | **Fargate（ECS/EKS）** ○ | 公式の料金例単価。x86 Linux 8 vCPU/16 GiB = **$0.395/時**（`3600×(8×0.000011244+16×0.000001235)`）、ephemeral 合計 100 GiB で $0.404、**ARM 8/16 = $0.316/時**。秒課金・Linux 最低 1 分。Fargate Spot は **ECS のみ**（価格は未確認） | 未確認 | 8 vCPU/16 GB、16 vCPU/32 GB の組合せに対応。料金ページには最大 32 vCPU/244 GB の組合せも掲載。最大実行時間は未確認。ephemeral は既定 20 GB（追加可） | ephemeral は終了時に消失。永続化は外部ストレージ（EFS/EBS の具体条件・性能は未確認） | VPC/SG | ECS/EKS API。コンテナ内 Docker は未確認 |
 | **EC2 オンデマンド/Spot/Graviton** ○ | 第三者一覧（usage.ai）。8/16 us-east-1 OD / Spot: c7i.2xlarge $0.357 / $0.1497、c7g.2xlarge $0.290 / $0.1749、c8g.2xlarge $0.319 / $0.1851、c7a.2xlarge $0.411 / $0.1661。東京は OD で約 +26%（c7i.2xlarge OD $0.4494 / Spot $0.1783、c7g $0.3638 / $0.1730）。16/32 の OD は 2xlarge の 2 倍＝**推測**（c7i.4xlarge 約 $0.714）、Spot は掲載値（c7i.4xlarge $0.2761、c7g.4xlarge $0.2295、c8g.4xlarge $0.2689）。Spot は時点・ゾーンで変動。gp3 100 GB = $8/月（東京 $9.6）、public IPv4 $3.65/月 | 数十秒〜1 分程度（**推測**。AMI 構築・プール復元は別途） | 事実上任意（8〜16+ vCPU、数百 GB EBS） | EBS（停止中も課金）、EBS snapshot、AMI | SG/NACL/VPC。egress は NAT・プロキシで制御可（**推測**） | EC2 API（成熟）。Graviton は ARM64 互換性要確認 |
@@ -69,7 +71,7 @@
 | 候補 | 価格 | 起動 | 上限 | 永続・snapshot | NW 制御 | API |
 |---|---|---|---|---|---|---|
 | **GCP Cloud Run Jobs**（Tier 1: Tokyo/Iowa）○ | CPU $0.000018/vCPU 秒、メモリ $0.000002/GiB 秒。8/16 = **$0.6336/時**。無料枠 月 240,000 vCPU 秒/450,000 GiB 秒（約 $5 引き）。最低 1 分。Iowa の ephemeral disk $0.000109589/GiB 時（Tokyo 同額かは未確認） | 未確認 | 最大 **8 vCPU/32 GiB**（上限付近）、CPU task 最大 7 日。ephemeral disk 最大 100 GiB（検索結果）、既定の合計 quota 10 GiB | ephemeral は終了時に消失。永続は別設計 | VPC egress（詳細未確認） | Cloud Run Admin API。第 2 世代実行環境（第 1 世代の gVisor と同一とは仮定しない）。nested Docker は未確認 |
-| **Agent Sandbox on GKE**（K8s SIG Apps OSS）△ | 下層ノード課金（クラスタ管理料等は未確認） | warm pool 利用時は公式が通常 1 秒未満と説明 | Pod・node・PV の設計次第 | suspend は Pod を削除し PV を保持。メモリ保持は Pod snapshot が必要で、**gVisor 必須・microVM 非対応** | template 経由は既定 deny の NetworkPolicy | Kubernetes CRD/SDK。コントローラの導入・更新は利用者責任 |
+| **Agent Sandbox on GKE**（K8s SIG Apps OSS）△ | 下層ノード課金（クラスタ管理料等は未確認） | warm pool 利用時は公式が通常 1 秒未満と説明（通常値。warm pool 無しの cold start は未確認） | Pod・node・PV の設計次第 | suspend は Pod を削除し PV を保持。メモリ保持は Pod snapshot が必要で、**gVisor 必須・microVM 非対応** | template 経由は既定 deny の NetworkPolicy | Kubernetes CRD/SDK。コントローラの導入・更新は利用者責任 |
 | **GCE**（第三者一覧 usage.ai、Billing Catalog 由来、2026-12-04 更新）○ | Iowa OD / Spot: c3-standard-8（8/32）$0.4032 / $0.1428、c4-standard-8（8/30）$0.3953 / $0.2366、n2d-standard-8 $0.338 / $0.1879、t2d-standard-8 $0.338 / $0.2028。Tokyo OD / Spot: c3 $0.5178 / $0.1885、c4 $0.5077 / $0.3038、n2d $0.4336 / $0.2594、t2d $0.4336 / **$0.1028（Iowa より極端に安く要確認）** | 数十秒（推測） | 任意 | PD、snapshot | VPC/FW | Compute API |
 | **Cloud Workstations** | 未確認 | 未確認 | 構成依存。無人 lane への適性は未確認 | 永続開発環境向け | 未確認 | 未確認 |
 | **Azure Container Apps dynamic sessions**（Code Interpreter / custom container）| Dedicated プランの pool 課金。**1 session あたりの $/時は算出不可**（リージョン別 E16 単価未取得）。ready session も容量コスト。E16 は pool 基盤であり session 上限ではない | ready session を事前確保可。数値は未確認 | **custom container の 1 session 最大 CPU/メモリ/disk は未確認**。Timed の idle cooldown は 300〜3,600 秒（総寿命上限とは限らない） | 未確認 | Hyper-V 分離。outbound は既定無効で pool 単位で有効化（検索結果） | あり |
@@ -87,13 +89,13 @@
 | **Morph Cloud** | 1 MCU = 1 vCPU・4 GiB・16 GiB disk の組。標準 $0.05/MCU 時。`max(8, ceil(16/4), ceil(50/16)) = 8` MCU → **約 $0.40/時**。Developer $0 月額（MCU 購入）、Team $40/月・1,000 MCU、Scale $250/月・7,500 MCU。snapshot 別課金 | 未確認 | 公開の Developer MorphVM 上限は 64 vCPU・256 GB・1,024 GB（Devbox と MorphVM の制限を混同しない）。最大寿命、メモリ/プロセスの保持範囲、同時 fork の整合性は未確認 | instance の snapshot、snapshot から別 instance を起動、instance/snapshot それぞれに TTL | 未確認 | REST、Python SDK（Rust は HTTP が候補） |
 | **Modal Sandboxes** | non-preemptible $0.00003942/物理コア秒、$0.00000667/GiB 秒。公式の「1 物理コア = 2 vCPU 相当」で 4 コア+16 GiB ≈ **$0.952/時**（CPU/RAM のみ。disk・snapshot 別）。Starter $0/月、$30/月 credit、1 TiB/月 egress 込み | 未確認 | sandbox 寿命最大 24 時間。コンテナ disk 既定 512 GiB（worker 容量依存で 50 GiB の保証・永続性ではない）。物理コアと vCPU の実効性能は同一ではない | filesystem snapshot（root の差分、保持 30 日、同一 snapshot から複数 sandbox を作成可、mounted Volume は含まれない）。memory snapshot は実験的（7 日、作成時に元 sandbox が終了し TCP 切断） | 未確認 | Python SDK 等 |
 | **Daytona** | **$0.6673/時**（CPU $0.0504/vCPU 時 + RAM $0.0162/GiB 時 + disk $0.000108/GiB 時、最初の 5 GiB 無料を仮定。検索結果、料金ページ 403・暫定）。秒課金 | 未確認 | 上限・最低月額・無料枠は未確認 | VM sandbox の pause（停止中は disk のみ課金）、snapshot（残存中課金） | 未確認 | あり（言語未確認） |
-| **Blaxel** | RAM 課金 $0.0000115/GB 秒 → 16 GB で $0.6624/時 + volume $0.12/GB 月 → 約 **$0.6706/時**。PAYG、無料 tier の sandbox 上限 10。**16 GB 構成で 8 vCPU が確保されるかは未確認** | resume 約 **25 ms**（公式記載） | 数秒〜複数日の workload | idle で自動停止、プロセスを含む snapshot（standby $0.20/GB 月） | 送信先 allow-list、専用 egress gateway（料金に含む） | あり（SDK 言語は未確認）。hardware-isolated microVM。**顧客 VPC に bare-metal を置く方式あり**（OSS セルフホストではない） |
-| **Namespace Devbox** | Linux M: **boost 最大 8 vCPU/16 GB**、$0.004/分 = $0.48/時 + 永続 50 GB で約 **$0.4937/時**。persistent storage $0.20/使用 GB 月。Devbox Plus $250/月の掲載あり | 未確認 | **8 vCPU は boost 最大値で専有保証ではない**。full VM | 永続データは使用量課金。停止後の状態・寿命・snapshot/fork は未確認 | egress filtering あり | SDK/CLI（Rust SDK 未確認） |
+| **Blaxel** | RAM 課金 $0.0000115/GB 秒 → 16 GB で $0.6624/時 + volume $0.12/GB 月 → 約 **$0.6706/時**。PAYG、無料 tier の sandbox 上限 10。**16 GB 構成で 8 vCPU が確保されるかは未確認** | resume 約 **25 ms**（公式記載の公称値。cold start は未確認） | 数秒〜複数日の workload | idle で自動停止、プロセスを含む snapshot（standby $0.20/GB 月） | 送信先 allow-list、専用 egress gateway（料金に含む） | あり（SDK 言語は未確認）。hardware-isolated microVM。**顧客 VPC に bare-metal を置く方式あり**（OSS セルフホストではない） |
+| **Namespace Devbox** | Linux M: **boost 最大 8 vCPU/16 GB**、**$0.48/時**（材料の Linux M 掲載値）+ 永続 50 GB（$0.20/使用 GB 月 ÷ 730 時間 ≈ $0.0137/時）で約 **$0.4937/時**。別記載の「Devbox Minute $0.004」の単位・対象構成は確認できず、**$0.004/分とすると $0.24/時で Linux M の $0.48/時と一致しない**（同じ値とは扱わない）。仮に $0.004/分が Linux M に適用されるなら $0.24 + $0.0137 ≈ $0.2537/時（§4.4 に両案）。Devbox Plus $250/月の掲載あり | 未確認 | **8 vCPU は boost 最大値で専有保証ではない**。full VM | 永続データは使用量課金。停止後の状態・寿命・snapshot/fork は未確認 | egress filtering あり | SDK/CLI（Rust SDK 未確認） |
 | **Fly Machines** | performance-8x/16 GB = **$0.3667/時**（検索結果）。volume $0.15/GB 月（50 GB = $7.5/月）、snapshot $0.08/GB 月 | 未確認（stopped→start は高速とされるが数値は未確認） | リージョン差・volume 最低課金・egress・IPv4 は未確認。1 台常時稼働は約 $275/月 | volume あり、snapshot あり。最大継続時間・pause/fork は未確認 | 未確認 | Machines API |
 | **Fly Sprites**（公式製品ページを確認） | CPU 実使用 $0.0385/CPU 時、RAM 実使用 $0.021875/GB 時、hot storage $0.000683/GB 時、cold $0.000027/GB 時。**使用量課金**（確保量ではない）。8 CPU+16 GB+50 GB hot の常時使用で **$0.692/時**（CPU/RAM のみなら $0.658） | 未確認 | 100 GB filesystem。**16 GB RAM の保証、最大寿命は未確認**。hardware-isolated VM。公式は bandwidth を現時点で非計測と記載 | 永続 filesystem、checkpoint、sleep/wake。**checkpoint が process/RAM をどう扱うかは未確認** | egress policy あり | HTTP API、TS/Go/Elixir/Python の例 |
 | **E2B** | CPU $0.000014/vCPU 秒、RAM $0.0000045/GiB 秒 → 8/16 は算術上 **$0.6624/時**。Hobby 無料、**Pro $150/月 + 使用料** | 未確認 | **算術例であり 8 vCPU/16 GiB/50 GiB の提供確認ではない**。Hobby は最大 8 vCPU/8 GiB・disk 10 GiB・セッション 1 時間。Pro は掲載 disk 20 GiB、CPU/RAM はカスタム、セッション 24 時間。Enterprise は複数日・永続セッション・BYOC の掲載 | 未確認 | 未確認 | SDK |
 | **Vercel Sandbox** | 8 vCPU/16 GB で CPU 全使用時 **約 $1.3632/時**（`8×$0.128+16×$0.0212`。CPU は active 時のみ、RAM は割当量。disk 含まず。検索結果・暫定）。Pro/Enterprise 構成 | 未確認 | 連続セッション最大 24 時間（Pro/Enterprise）。サイズ上限は未確認（Conductor 経由では **4 vCPU/8 GB/32 GB エフェメラル NVMe、Amazon Linux 2023、us-east-1**） | エフェメラル。snapshot・永続 storage は未確認 | 未確認 | あり |
-| **Cloudflare Containers / Sandbox SDK** × | Workers Paid $5/月。超過 CPU $0.000020/vCPU 秒、RAM $0.0000025/GiB 秒、disk $0.00000007/GB 秒（公式検索結果）。仮に 8/16/50 が使えるなら算術 $0.733/時（CPU 全使用、**提供不可**のため試算対象外） | 未確認 | 確認できた標準最大は **4 vCPU/12 GiB/20 GB**で目標未達。大型構成の可否は未確認 | 未確認 | 未確認 | SDK。Rust/HTTP は未確認 |
+| **Cloudflare Containers / Sandbox SDK** × | Workers Paid $5/月。超過 CPU $0.000020/vCPU 秒、RAM $0.0000025/GiB 秒、disk $0.00000007/GB 秒（公式検索結果）。仮に 8/16/50 が使えるなら算術 $0.733/時（CPU 全使用、**提供不可**のため試算対象外） | 未確認 | 確認できた標準最大は **4 vCPU/12 GiB/20 GB**で標準構成では目標未達。上位構成の可否は未確認 | 未確認 | 未確認 | SDK。Rust/HTTP は未確認 |
 | **Northflank** | CPU $0.01667/vCPU 時、RAM $0.00833/GB 時、永続 disk $0.11657/GiB 月 → **約 $0.2746/時**（検索結果の暫定値。適用条件未検証）。最大 $20/月の無料資源 | 未確認 | 未確認 | volume と pause を提供（検索結果。pause 中の課金・fork は未検証） | 未確認 | API/CLI、BYOC、microVM sandboxing の記載。SDK 言語未確認 |
 | **Depot Sandboxes** | 8 vCPU $0.0004/秒 = **$1.44/時** + Developer $20/月（2 vCPU 換算 2,000 分込み）（検索結果・暫定、docs 403） | 未確認 | RAM・disk 未確認 | 未確認 | 未確認 | 未確認 |
 | **Koyeb** | Eco 2xlarge（8/16/20 GB）$0.1152/時（**50 GB に不足**）。Standard 2xlarge（16 vCPU/16 GB/160 GB）**$0.2304/時** | 未確認 | instance は microVM 上のコンテナ。Standard の 160 GB local disk は永続 volume ではない。Eco は永続 volume 不可 | 再配置後の成果物保持に注意 | 未確認 | あり。対話型 agent 適合性は未検証 |
@@ -105,8 +107,8 @@
 | 候補 | 価格 | 起動 | 上限 | 永続・snapshot | NW 制御 | API |
 |---|---|---|---|---|---|---|
 | **Hetzner CPX42**（共有 AMD 8/16/320 GB、ドイツ） | **€0.1114/時、月上限 €69.49**（検索結果、公式原文未取得）。税・IPv4 別 | 未確認 | 8/16/320 GB | **停止しても存在する限り課金**（一般則、要確認）。snapshot あり | FW あり（詳細未確認） | Hetzner Cloud API |
-| **Hetzner CAX31**（共有 **Arm** 8/16/160 GB） | **€0.0336/時、月上限 €20.99** | 未確認 | Arm: Rust 依存・ネイティブライブラリ・CEF/ブラウザ・コンテナ image の対応確認が必須 | 同上 | 同上 | 同上 |
-| **Hetzner CCX33**（専用 8/32） | **€0.2219/時、月上限 €138.49** | 未確認 | 専用 vCPU。16 GB でなく 32 GB。disk・転送は再確認 | 同上 | 同上 | 同上 |
+| **Hetzner CAX31**（共有 **Arm** 8/16/160 GB） | **€0.0336/時、月上限 €20.99**（検索結果ベース、公式原文未取得） | 未確認 | Arm: Rust 依存・ネイティブライブラリ・CEF/ブラウザ・コンテナ image の対応確認が必須 | 同上 | 同上 | 同上 |
+| **Hetzner CCX33**（専用 8/32） | **€0.2219/時、月上限 €138.49**（検索結果ベース、公式原文未取得） | 未確認 | 専用 vCPU。16 GB でなく 32 GB。disk・転送は再確認 | 同上 | 同上 | 同上 |
 | **Hetzner AX/オークション**（専有サーバ） | AX42（8 コア 16 スレッド/64 GB/2×512 GB NVMe）が**旧販促資料で €46.19/月 + 初期 €39。旧価格につき見積りに使えない**。オークションは個体ごと（在庫・設置費・納期が異なる） | プロビジョニングは時間〜日（推測） | 64 GB RAM/1 TB NVMe クラス | ローカル NVMe（障害に注意） | 自前（FW） | robot API（未確認） |
 | **DigitalOcean Basic** | 共有 8/16/320 GiB **$0.14286/時、$96/月**、転送 6,000 GiB 込み | 未確認 | CPU 共有 | snapshot（細則未確認） | 未確認 | あり |
 | **Vultr** | HP 8/16/350 GB NVMe $96/月（**第三者のみ、公式未確認**） | 未確認 | — | — | — | — |
@@ -158,7 +160,7 @@
 | **Coder** | Terraform template で workspace、devcontainer 対応 | Coder Desktop は VPN tunnel・port forwarding・**双方向ファイル同期**、`coder ssh`/IDE 接続 | workspace 内で git | 自社インフラに展開可。workspace 接続用 agent と AI 機能 Coder Agents は別概念（agent loop は control plane 側）。同期の conflict・worktree 固有挙動は未確認 |
 | **DevPod** | devcontainer、provider ごとの VM/container（AWS、SSH 等）。同じ repo に複数 workspace | Git URL または**ローカルフォルダを remote に同期して開始**（開始時のみ確認。継続双方向・ignored の扱いは未確認）、Git 資格情報転送 | SSH/IDE で remote 上の git | OSS |
 | **Warp Cloud Agents** | image・repo・setup を environment に定義。hosted または自社基盤（managed worker / unmanaged execution） | local/cloud **handoff**（未コミットを含むか、差分転送の仕組みは未確認） | branch、PR、report、transcript。Warp/web/CLI/API で run を確認 | 自社基盤の料金は未確認 |
-| **Sculptor**（Imbue） | desktop + worktree。remote/container backend は**実験的**（UI が起動したコマンドの stdout から接続 URL を得る。SSH remote や cloud VM への応用が説明されるが、backend interface は不安定と明記） | ローカル worktree/branch | merge または PR | OSS。remote の同期・provisioning は提供しない |
+| **Sculptor**（Imbue） | desktop + worktree。remote/container backend は**実験的**（UI が起動したコマンドの stdout から接続 URL を得る。SSH remote や cloud VM への応用が説明されるが、backend interface は不安定と明記） | ローカル worktree/branch | merge または PR | OSS。remote の同期・provisioning は未確認（custom backend は完成済みの provisioning/同期機構とは限らず、interface は不安定と明記） |
 | **container-use**（Dagger） | 環境ごとに **branch → worktree → Dagger container**。自動 commit、container 状態・操作ログを **Git notes** に記録 | ローカル bare repo/worktree（`container-use` remote は GitHub とは限らない） | `cu merge`（履歴保持）、`cu apply`（自分の commit にできる） | OSS。任意クラウドへの自動オフロードは未確認 |
 | **Conductor** | ローカルは macOS worktree、cloud は Vercel Sandbox（4 vCPU/8 GB/32 GB エフェメラル NVMe、Amazon Linux 2023、us-east-1） | 未コミット転送は未確認 | 未確認 | cloud は Pro/Teams/Enterprise、追加 compute 料金なし（将来従量予定）。**自前 cloud machine は未対応** |
 | **Terragon OSS** | agent ごとに sandbox + repo copy | `terry` CLI による local takeover | branch/checkpoint/PR | as-is の OSS snapshot（旧 hosted は終了） |
@@ -208,20 +210,22 @@
 - ディスク・snapshot・転送・IP・無料枠・基本料金は別（§4.5）。表の時間単価が disk を含む候補（Daytona・Blaxel・Namespace・Northflank・Sprites・Fly volume 按分など）は §2 の注記どおり。
 - 為替は **1 EUR = 1.15 USD（仮定）**。
 
-### 4.4 候補ごとの月額（compute のみ、USD）
+### 4.4 候補ごとの月額（**compute 小計のみ**、USD）
 
-| 候補（時間単価） | A | B | C | D | E | 判定（$100〜200） |
+この表は§1.2 の (1) compute 小計。判定列は「compute だけで $200 以下か」を示すだけで、**保持・復元を含む総額の判定は§4.4.1**。
+
+| 候補（時間単価） | A | B | C | D | E | compute 小計の判定 |
 |---|---:|---:|---:|---:|---:|---|
-| **Hetzner CAX31 時間課金**（€0.0336→$0.0386） | 35–40 | 64–73 | 2 | 42–77 | 133–149 | **全シナリオで収まる（Arm 要検証）** |
-| **Azure F8s v2 Spot**（$0.0757） | 68–78 | 127–143 | 5 | 82–152 | 259–292 | A/B/D は収まる。E も約 $260〜290 で超過 |
-| **Hetzner CPX42 時間課金**（€0.1114） | €100–115（≈ $115–132） | €187–211（≈ $215–243） | €7 | €121–224 | €381–430 | A は収まる。B 以降は固定費型の方が安い |
-| **GCE c3-standard-8 Spot** Iowa（$0.1428） | 129–147 | 240–270 | 9 | 155–287 | 488–551 | A のみ収まる |
+| **Hetzner CAX31 時間課金**（€0.0336→$0.0386） | 35–40 | 64–73 | 2 | 42–77 | 133–149 | 全シナリオで $200 以下（**実働分のみ課金には削除・再作成と状態復元が要る**、Arm 要検証、160 GB。§4.4.1） |
+| **Azure F8s v2 Spot**（$0.0757） | 68–78 | 127–143 | 5 | 82–152 | 259–292 | A/B/D は $200 以下。E は約 $260〜290 で超過 |
+| **Hetzner CPX42 時間課金**（€0.1114） | €100–115（≈ $115–132） | €187–211（≈ $215–243） | €7 | €121–224 | €381–430 | A のみ $200 以下。B 以降は固定費型の方が安い（実働分のみ課金には削除・再作成が要る） |
+| **GCE c3-standard-8 Spot** Iowa（$0.1428） | 129–147 | 240–270 | 9 | 155–287 | 488–551 | A のみ $200 以下 |
 | DigitalOcean Basic（$0.14286、CPU 共有） | 129–147 | 240–270 | 9 | 155–287 | 489–551 | A のみ。月上限 $96/台 |
-| **EC2 c7i.2xlarge Spot**（$0.1497） | 135–154 | 251–283 | 10 | 163–300 | 512–577 | A のみ |
-| EC2 c7g.2xlarge Spot（$0.1749） | 157–180 | 294–331 | 11 | 190–351 | 598–674 | A のみ |
+| **EC2 c7i.2xlarge Spot**（$0.1497） | 135–154 | 251–283 | 10 | 163–300 | 512–577 | A のみ $200 以下（EBS 保持を足すと超える。§4.4.1） |
+| EC2 c7g.2xlarge Spot（$0.1749） | 157–180 | 294–331 | 11 | 190–351 | 598–674 | A のみ $200 以下 |
 | OVHcloud c3-16（$0.2154、storage 別） | 194–222 | 362–407 | 14 | 234–432 | 737–831 | 境界〜超過 |
 | Hetzner CCX33 時間課金（€0.2219） | €200–229 | €373–419 | €14 | €241–445 | €759–856 | A も境界超過 |
-| Koyeb Standard 2xlarge（$0.2304、16 vCPU/16 GB/160 GB） | 207–237 | 387–435 | 15 | 250–462 | 788–888 | A で境界（適合性未検証） |
+| Koyeb Standard 2xlarge（$0.2304、16 vCPU/16 GB/160 GB） | 207–237 | 387–435 | 15 | 250–462 | 788–888 | A 下限でも $207 で超過（適合性も未検証） |
 | **Northflank**（約 $0.2746、暫定価格） | 247–283 | 461–519 | 18 | 298–551 | 939–1,059 | A も超過（BYOC・無料資源 $20/月は未反映） |
 | EC2 c7g.2xlarge OD（$0.29） | 261–299 | 487–548 | 19 | 315–582 | 992–1,118 | 超過 |
 | **Fargate ARM 8/16**（公式 $0.316） | 284–325 | 531–597 | 20 | 343–634 | 1,081–1,218 | 超過（ビルドのみ C なら $20） |
@@ -231,7 +235,8 @@
 | **Fargate x86 8/16**（公式 $0.395） | 356–407 | 664–747 | 25 | 429–793 | 1,351–1,523 | 超過（C なら $25） |
 | Morph（約 $0.40、標準単価。Scale $250/月・7,500 MCU 込みなら A で約 $250〜290［推測］） | 360–412 | 672–756 | 26 | 434–803 | 1,368–1,542 | 超過（スペック保証なし） |
 | GCE c3-standard-8 OD Iowa（$0.4032） | 363–415 | 677–762 | 26 | 438–809 | 1,379–1,555 | 超過 |
-| Namespace Devbox（$0.4937、boost 8） | 444–509 | 829–933 | 32 | 536–991 | 1,688–1,904 | 超過 |
+| Namespace Devbox（**$0.4937**、Linux M 掲載 $0.48/時 + 永続 50 GB、boost 8） | 444–509 | 829–933 | 32 | 536–991 | 1,688–1,904 | 超過 |
+| └ Namespace 仮定案（$0.004/分 = $0.24/時 を Linux M に適用した場合、**$0.2537**、確認できない仮定） | 228–261 | 426–479 | 16 | 275–509 | 868–978 | 仮定案でも超過（結論は変わらない） |
 | Lambda MicroVMs 4/8（$0.5045） | 454–520 | 848–954 | 32 | 548–1,013 | 1,725–1,945 | 超過 |
 | CodeSandbox（約 $0.60） | 540–618 | 1,008–1,134 | 38 | 652–1,204 | 2,052–2,314 | 超過 |
 | GCP Cloud Run Jobs 8/16（$0.6336） | 570–653 | 1,064–1,198 | 41 | 688–1,272 | 2,167–2,443 | 超過（ビルドのみ C なら $41） |
@@ -248,6 +253,38 @@
 目標サイズ未達のため試算に入れない: Cloudflare（標準最大 4/12/20 GB）、AgentCore Code Interpreter（2/8/10 GB。$0.255/時）、E2B Hobby。Runloop は除外。Nitro Sandboxes は追加料金なしで、費用は下層 EC2 に従う。
 
 （Hetzner CAX31 の USD は €×1.15 の仮定。他は表の時間単価 × VM 時/月。端数は四捨五入。）
+
+#### C の感度（「観測時間のまま」は参考ケースであり、上下のどちらとも言えない）
+
+請求時間が観測（64 VM 時/月）の何倍になると月 $200 に達するか（`200 ÷ 時間単価`。同期・起動・cache 復元・分単位切上げ・待機の時間は未測定なので倍率として示す）。
+
+| 候補（時間単価） | $200 に達する請求時間/月 | 観測 64 時間の何倍か |
+|---|---:|---:|
+| Fargate ARM（$0.316） | 約 633 時間 | 約 9.9 倍 |
+| Fargate x86（$0.395） | 約 506 時間 | 約 7.9 倍 |
+| Cloud Run Jobs（$0.6336） | 約 316 時間 | 約 4.9 倍 |
+| CodeBuild Large（$1.20、分単位切上げ） | 約 167 時間 | 約 2.6 倍 |
+| Vercel（CPU 全使用 $1.3632） | 約 147 時間 | 約 2.3 倍 |
+| Depot（$1.44） | 約 139 時間 | 約 2.2 倍 |
+
+CodeBuild/Vercel/Depot は観測時間の約 2.2〜2.6 倍で上限に達するため、分単位の丸め・再ビルド・パイプライン化で容易に超え得る。Fargate や Cloud Run Jobs は余裕があるが、cache 復元を含めた実測がないと結論は出せない。
+
+### 4.4.1 推奨候補の保持・復元込みの総額判定（シナリオ A、月額 USD）
+
+前提: 自メモの「平均同時存在 lane ≈ 7.0」（§4.5。過大評価の可能性）を保持する仮定。EBS gp3 は材料の $8/100 GB 月、約 $4/50 GB 月。**Azure managed disk・GCE PD・Hetzner volume/snapshot の単価は材料になく未確認**なので、「EBS 同額」を**仮定**した参考値にとどめる。通信・NAT・IPv4・snapshot 単価・Spot 中断の再実行はどの行も未算入。
+
+| 候補 | compute 小計 | 保持・復元を含む試算 | 未確認費用 | 判定 |
+|---|---:|---|---|---|
+| EC2 c7i.2xlarge Spot | 135–154 | 7 lane × 100 GB EBS = +$56 → **$191–210**（50 GB なら +$28 → $163–182） | 通信・NAT・IPv4 $3.65/個·月・EBS snapshot・Spot 中断復旧 | **条件次第**（100 GB 保持で上限をまたぐ） |
+| EC2 c7g.2xlarge Spot（Arm） | 157–180 | +$56 → $213–236（50 GB: $185–208） | 同上 + Arm 互換 | **条件次第**（50 GB の場合のみ境界、100 GB は超過） |
+| GCE c3-standard-8 Spot Iowa | 129–147 | PD 単価未確認。EBS 同額を仮定すると +$28〜56 → $157–203 | PD 単価・snapshot・通信・Spot 中断 | **条件次第** |
+| Azure F8s v2 Spot | 68–78 | managed disk 単価未確認。EBS 同額を仮定すると +$28〜56 → $96–134 | disk 単価・snapshot・通信・Spot eviction | **条件次第**（仮定上は $200 以下だが disk 単価未確認） |
+| Hetzner CAX31 時間課金（Arm、160 GB） | 35–40 | (i) 実働分のみ課金: lane 停止時にサーバを**削除し snapshot/volume から再作成**。snapshot/volume 単価は未確認。(ii) 状態をサーバごと保持（存在中は課金）: 7 台 × 月上限 €20.99 ≈ **$169**（月上限を適用した場合。上限を適用しない時間課金の合計は lane 存続中ずっと起動の $194） | snapshot/volume 単価・IPv4・転送。160 GB でプール不可、Arm 未検証 | **条件次第**（(i) は削除・復元の実装と未確認単価に依存、(ii) は $169〜194 で境界） |
+| Hetzner CPX42 時間課金 | 115–132 | (i) 削除・再作成前提。(ii) サーバ保持: 7 台 × €69.49 ≈ **$559** | snapshot/volume 単価・IPv4 | **条件次第**（(ii) は超過） |
+| Koyeb Standard | 207–237 | — | — | **超過** |
+| **固定費型 CPX42×1／×2／CCX33×1** | 月額固定 $80／$160／$159 | 保持費用は上記に含まれる（サーバのローカル disk）。ただし**プール容量は 320 GB を超える（§1.1）** | 追加 volume 単価・IPv4・転送。収容数・同時ビルド制御は未検証 | **条件次第**（金額は収まるが容量・収容性が条件） |
+
+結論: 保持・復元を含めると、無条件に「収まる」候補はない。推奨候補の判定はすべて**条件次第**で、条件を解消するには「削除・再作成と状態復元の実装」「disk/volume/snapshot 単価の確認」「プール縮小または追加 disk」「収容数の実測」が必要。
 
 ### 4.5 ストレージ・snapshot・転送・基本料金（入れられる範囲）
 
@@ -269,18 +306,22 @@
 
 ### 4.7 固定費型（Hetzner 等）と同時数の収容
 
-需要の整理: **平均同時 1.25〜1.43、直近 5 日は 4.8〜5.4、分単位ピーク 20〜21（12-02）**。Cargo 処理は活動時間の約 2〜7%（欠損下限）なので、同時にビルドが重なる期待値は直近でも約 0.3〜0.4 本（5.4 lane × 6.5%。推測）。**ピークに合わせて「20 lane × 8 vCPU = 160 vCPU」を常時確保する必要はない。**
+需要の整理: **平均同時 1.25〜1.43、直近 5 日は 4.8〜5.4、分単位ピーク 20〜21（12-02）**。Cargo 処理は観測できた範囲で活動時間の約 2〜7%（command 削除による欠損あり）。
 
-| 構成 | 月額 | 収容の考え方 | 懸念 |
+**収容数は集計からは導けず、未検証**: 全 run の Cargo 比率に同時 lane 数を掛けても、ビルド同士が重なる頻度（lane 内のビルド重複・複数 lane の同時ビルド・タイミングの相関）は分からない。固定費型の収容判定には **lane 内/lane 間のビルド重複の分単位集計、または実機での同時ビルド実測**が必要。したがって、ピークに合わせて 160 vCPU を確保する必要があるか否かも現時点では言えない。同時ビルドの制御についても、既存 `ShellCpuBudget` は CPU 帯域の集約上限（`crates/sandbox/src/cpu_budget.rs:1,49–79`）であって、ビルドの直列化・同時数制限ではないため、排他/キューは別途設計が要る（未検証）。
+
+**容量**: ビルドプールは約 348 GiB（≈ 374 GB。§5.2）。下表の現行価格構成はどれも disk がこれ未満（CPX42 320 GB、CAX31 160 GB。CCX33 は未確認）で、**そのままではプールが載らない**。縮小プール（作業集合のみ + GC。目標容量は推測で未実測）か追加 volume（単価未確認）が前提。
+
+| 構成 | 月額 | 収容の考え方（未検証） | 懸念 |
 |---|---:|---|---|
-| Hetzner CPX42 ×1（8/16/320 GB） | €69.49 ≈ **$80** | lane = コンテナ/microVM、CPU は共有、ビルドは `ShellCpuBudget` で直列〜2 並列 | RAM 16 GB は 20 lane のピークに不足（推測）。平均 1.4〜5 lane なら可 |
-| **Hetzner CPX42 ×2** | €138.98 ≈ **$160** | 2 台で分散、片系障害時は残りで縮退 | プール（340 GB）を 2 台に持つとディスク二重 |
-| Hetzner CCX33 ×1（専用 8/32） | €138.49 ≈ **$159** | 専用 vCPU、RAM 32 GB | ディスク容量はプランの表で再確認 |
-| Hetzner CAX31 ×2（Arm 8/16/160 GB） | €41.98 ≈ **$48** | 最安 | **Arm 互換未検証**、160 GB ではプール不足（要トリミング） |
-| Hetzner AX（専有、64 GB/2×512 GB NVMe） | **現行価格未確認**（旧 €46.19/月 + €39） | 1 台でプール常駐＋多数 lane。8 コア 16 スレッドは「8 vCPU lane ×2 専有」ではない | 旧価格で試算不可、オークションは個体差、HW 障害時の復旧 |
-| **1 台固定 + 超過分のみ時間課金 VM** | €69.49 + 超過 VM 時 × €0.1114 | 上限を超えた lane だけ一時 VM | 超過時間は本メモの集計では未算出（`同時 lane 数 − 容量` の分単位集計が追加で必要） |
+| Hetzner CPX42 ×1（8/16/320 GB） | €69.49 ≈ **$80**（検索結果ベース） | lane = コンテナ/microVM、CPU は共有。同時ビルド数の制御は別途設計 | **プール 348 GiB が 320 GB に載らない**（縮小要）。RAM 16 GB は多数 lane のピークに不足（推測）。収容数は未実測 |
+| **Hetzner CPX42 ×2** | €138.98 ≈ **$160** | 2 台で分散、片系障害時は残りで縮退 | 各ホストにプールを持つので**各台の 320 GB に収める必要**（共有する設計は別途）。ディスク二重 |
+| Hetzner CCX33 ×1（専用 8/32） | €138.49 ≈ **$159**（検索結果ベース） | 専用 vCPU、RAM 32 GB | **disk 容量は未確認**（プランの表で要確認） |
+| Hetzner CAX31 ×2（Arm 8/16/160 GB） | €41.98 ≈ **$48**（参考値。推奨価格帯に含めない） | 最安 | **Arm 互換未検証**、160 GB ではプール不足（大幅な縮小が必要） |
+| Hetzner AX（専有、64 GB/2×512 GB NVMe） | **現行価格未確認**（旧 €46.19/月 + €39。**旧価格は見積もりに使わない**） | 1 台でプール常駐＋多数 lane の可能性。8 コア 16 スレッドは「8 vCPU lane ×2 専有」ではない | 現行価格・在庫の確認が先。オークションは個体差、HW 障害時の復旧 |
+| **1 台固定 + 超過分のみ時間課金 VM** | €69.49 + 超過 VM 時 × €0.1114 | 上限を超えた lane だけ一時 VM | 超過時間は本メモの集計では未算出（`同時 lane 数 − 容量` の分単位集計が追加で必要）。一時 VM にプールをどう持たせるかも未設計 |
 
-**固定費型の方針**: 平均が低い時期は割高に見えるが、利用が E（直近 5 日の水準）まで伸びると月 $160 で収まり、従量型（Spot 最安でも $259〜674）を下回る。
+**固定費型の方針（条件付き）**: 月額は動かないので、利用が E（直近 5 日の水準）まで伸びた場合の compute 小計では従量型（Spot 最安でも $259〜674）を下回る見込み（$80〜160）。ただし**この比較は容量（プール縮小または追加 disk）と収容数・同時ビルド制御が満たされることが前提で、いずれも未検証**。
 
 ---
 
@@ -294,7 +335,7 @@
 - **Nix を正式にサポートする製品は統合報告でも確認できなかった**（汎用 VM に Nix を入れられることと製品サポートは別。devcontainer は DevPod と Coder で公式確認）。**VM 型（固定費型・Spot）は Nix 導入の自由度が高い。microVM SaaS はカスタム image の可否を要確認。**
 - アーキテクチャ: Arm（Lambda MicroVMs、CAX、Graviton、Fargate ARM）を使う場合は Nix 全体と CEF が aarch64 で動くか未検証。
 
-### 5.2 cargo の共有ビルドプール（約 340 GB）
+### 5.2 cargo の共有ビルドプール（約 348 GiB）
 
 実測の前提: `~/.cargo/targets` は約 **348 GiB**（evorch-a24028d2 が **303 GiB**、shared-deps **36 GiB**。`du` は前任 worker による）。これは**過去の全 worktree/コミットの累積**で、1 つの commit のビルドに必要な作業集合はこれより大幅に小さい（**推測**。実測が必要）。
 
@@ -302,8 +343,8 @@ fork は `CARGO_TARGET_DIR` を無視し、`${CARGO_HOME:-~/.cargo}/targets/<wor
 
 | 選択肢 | 概要 | 長所 | 短所 |
 |---|---|---|---|
-| **A. サーバ常駐プール（固定費型）** | 専有/大 VM のローカル NVMe にプールを持ち、全 lane が read-write で共有 | 一番単純、cold start なし | サーバ 1 台に依存、並行 GC の整合（`turtton.5` 以上） |
-| **B. プール snapshot から復元** | EBS/PD snapshot（lazy load）、または SaaS snapshot に焼く | lane 起動が均一 | 340 GB の lazy 復元は初回遅い（**未測定**）。snapshot 保管料。古い GC 対象の肥大 |
+| **A. サーバ常駐プール（固定費型）** | 専有/大 VM のローカル NVMe にプールを持ち、全 lane が read-write で共有 | 一番単純、cold start なし | サーバ 1 台に依存、並行 GC の整合（`turtton.5` 以上）。**現行価格の候補は disk が 348 GiB 未満（§4.7）なので、縮小プールか追加 volume が前提** |
+| **B. プール snapshot から復元** | EBS/PD snapshot（lazy load）、または SaaS snapshot に焼く | lane 起動が均一 | 348 GiB の lazy 復元は初回遅い（**未測定**）。snapshot 保管料。古い GC 対象の肥大 |
 | **C. 作業集合だけを golden snapshot に** | main の最新 commit 1 つ分のビルドを済ませた image を定期更新 | 小さく速い。差分だけ再ビルド | 更新ジョブの運用。mtime/パス env で再ビルドされる分は残る |
 | **D. sccache + remote cache（S3/GCS 等）** | `upstream-cargo` shell が前提 | 追加サーバ不要 | **fork の shell は sccache を使わない**。**sccache は workspace crate・proc-macro・build script をキャッシュしない**（`docs/development.md`）＝大型 workspace で効きにくい。cache 10 GiB 既定 |
 | **E. ビルド結果のみ持ち出す（binary artifact）** | CI 型：ビルド・テストをリモート専用 runner（CodeBuild / Cloud Run Jobs / Fargate）で行い、結果だけ戻す | プール不要 | lane の対話性が下がる。cache の置き場を別に設計する必要（C シナリオ） |
@@ -385,7 +426,7 @@ shell の `network` はファイル境界・private HOME・フィルタ環境を
 | 段階 | 目的 | 内容 | 判断基準 |
 |---|---|---|---|
 | **0. 実測（PoC・課金なし/最小）** | 前提の確認 | 8/16 級 VM で evorch の cargo build/nextest 時間、プール復元時間、Nix 起動時間を測る。Lambda MicroVMs の 4/8 vs 16/32、S3 Files 上の Cargo、Sprites の 16 GB 保証、Nitro Sandboxes の起動時間、Fargate/Cloud Run Jobs の起動時間・ephemeral 性能を確認 | 実測時間が許容か、予算内か |
-| **1a. 直接サービス連携: ビルド/テスト切り出し** | 一番価値が高く安い（C） | `SandboxFactory` に `RemoteSandbox`（差し込み #1）。provider は **SSH 先（固定費型サーバ）を最初の 1 つ**、次に SaaS（Sprites/Morph/Blaxel など）またはバッチ型（Fargate/Cloud Run Jobs/CodeBuild）を 1 つ。入力は片方向 snapshot、出力は log と diff。**ローカル core は従来どおり** | 切り出しで体験が改善するか、月 $100〜200 に収まるか |
+| **1a. 直接サービス連携: ビルド/テスト切り出し** | 価値が高そう（C。観測 Cargo 時間そのままでは安いが参考ケースで、上限でも下限でもない） | `SandboxFactory` に `RemoteSandbox`（差し込み #1）。provider は **SSH 先（固定費型サーバ）を最初の 1 つ**、次に SaaS（Sprites/Morph/Blaxel など）またはバッチ型（Fargate/Cloud Run Jobs/CodeBuild）を 1 つ。入力は片方向 snapshot、出力は log と diff。**ローカル core は従来どおり** | 切り出しで体験が改善するか、月 $100〜200 に収まるか |
 | **1b. 直接サービス連携: lane まるごと** | 隔離実行 | ツール実行境界（#2）、lane の `execution_target`、manifest プレビュー、結果の戻し方（branch/PR/patch/適用）、コスト表示 | 日次 lane 数・同時数・コスト |
 | **2. provider 抽象** | 取り替え可能にする | Amp 型の `spawn/pause/resume/delete`（snapshot は任意）の provider trait。EC2 Spot、Hetzner、SaaS の 2〜3 実装。コスト台帳・停止忘れ対策 | SaaS が予算に入るか／固定費型が必要か |
 | **3. 独自サービス化** | 自前基盤の提供 | 専有サーバ群 + Kata/Cloud Hypervisor/Firecracker での lane microVM、独自の API/snapshot/egress/課金/監視。必要ならリモート core（#3） | 需要・運用負荷。**firecracker-containerd は避ける**（2026-11-10 保守終了） |
@@ -396,13 +437,13 @@ pre-v1 の互換方針（内部ストレージは壊してよい）に従い、l
 
 ## 8. ユーザーと議論したい論点
 
-1. **目的の優先順位**: (a) ビルド/テストの切り出し（C: 月数十ドル）、(b) 隔離された安全な実行、(c) 並列数の拡大（ピーク 20〜21 lane）、(d) ローカルを閉じても動かし続けたい、のどれが主目的か。
+1. **目的の優先順位**: (a) ビルド/テストの切り出し（C: 観測 Cargo 時間そのままなら月数十ドルだが参考値。§4.4 の感度表）、(b) 隔離された安全な実行、(c) 並列数の拡大（ピーク 20〜21 lane）、(d) ローカルを閉じても動かし続けたい、のどれが主目的か。
 2. **予算の定義**: 月 $100〜200 は上限か目安か。利用が増えた場合（E: 3,420 VM 時/月）に従量型を許すか、固定費型に寄せるか。
 3. **固定費型の許容**: Hetzner 等の専有/共有サーバの自前運用（障害・OS 更新・隔離）を引き受けるか。Arm（CAX）を許すか。
 4. **単位**: lane を実行環境の単位にしてよいか。project root を使う thread はローカルのままでよいか。lane close と VM の停止・削除をどう結びつけるか（現行の lane close は run・worktree に触れない）。
 5. **同期の既定**: 片方向 snapshot（commit + patch）でよいか。未コミット変更・untracked・ignored の既定（含める/除外）。secret 除外ルール。
 6. **認証**: provider はローカル代理（推奨）でよいか。VM に置く場合のサブスクリプション OAuth の規約確認。GitHub 資格情報の範囲、署名は取り込み時の再署名でよいか。
-7. **プール**: 340 GB のプールをどう扱うか（サーバ常駐／golden snapshot／ビルドのみ持ち出し）。古い worktree 分のトリミングを先にやるか。
+7. **プール**: 約 348 GiB のプールをどう扱うか（縮小して固定費型の disk に載せる／追加 volume／golden snapshot／ビルドのみ持ち出し）。古い worktree 分のトリミングを先にやるか。
 8. **結果の戻し方**: branch/PR を既定にするか、patch/ローカル適用を既定にするか。追従ミラー（Amp 型）は必要か。
 9. **データの所在**: ソース内容・ログがクラウドや SaaS に出ることの許容範囲。egress の allow-list をどこまで厳密にするか。
 10. **SaaS／マネージドの許容**: 8 vCPU/16 GB を確保できない・スペック保証のないもの（Sprites、Namespace Devbox、Morph、Blaxel）を PoC として使ってよいか。ビルド切り出しにバッチ型（Fargate/Cloud Run Jobs/CodeBuild）を使うか。
