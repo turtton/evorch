@@ -57,7 +57,7 @@ body {
 /* ================= ネイティブ GUI (egui) — tokens.rs Palette ================= */
 .native {
   /* Graphite（既定） tokens.rs Palette::graphite */
-  --CANVAS:#0a0a0a; --SURFACE:#111111; --SURFACE_RAISED:#141414; --OVERLAY:#191919; --SIDEBAR:#000000;
+  --CANVAS:#0a0a0a; --SURFACE:#111111; --SURFACE_RAISED:#141414; --OVERLAY:#191919;
   --TEXT:#f5f5f5; --TEXT_MUTED:#818181; --BORDER:#191919; --INPUT:#1e1e1e;
   --ACCENT:#346bf1; --ACCENT_FG:#ffffff;
   --HOVER_ROW:#131313; --ACTIVE_ROW:#1a1b1b; --SELECTED_ROW:#111111;
@@ -86,7 +86,7 @@ body {
 body:has(#n-hc:checked) .native { --SEL_BG: var(--WARNING_FG); --SEL_STROKE: var(--ACCENT); }
 /* TokyoNight tokens.rs Palette::tokyo_night */
 body:has(#n-tokyo:checked) .native {
-  --CANVAS:#1a1b26; --SURFACE:#1f2335; --SURFACE_RAISED:#292e42; --OVERLAY:#323850; --SIDEBAR:#16161e;
+  --CANVAS:#1a1b26; --SURFACE:#1f2335; --SURFACE_RAISED:#292e42; --OVERLAY:#323850;
   --TEXT:#c0caf5; --TEXT_MUTED:#737aa2; --BORDER:#292e42; --INPUT:#16161e;
   --ACCENT:#7aa2f7; --ACCENT_FG:#1a1b26;
   --HOVER_ROW:#1f2335; --ACTIVE_ROW:#283457; --SELECTED_ROW:#283457;
@@ -427,7 +427,7 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
 <!-- ============================================================= -->
 <section class="platform native" aria-labelledby="native-h">
   <h2 id="native-h">ネイティブ GUI（egui）— <span class="only-g"><span class="not-hc">Graphite</span><span class="only-hc">HighContrast</span></span><span class="only-t">TokyoNight</span></h2>
-  <p class="lead">theme/tokens.rs <code>Palette</code>・theme/style.rs <code>visuals_for</code>。HighContrast は Graphite と同じ Palette で、テキスト選択色（背景 WARNING_FG / 線 ACCENT）だけが異なる。すべて暗色 Visuals。</p>
+  <p class="lead">theme/tokens.rs <code>Palette</code>・theme/style.rs <code>visuals_for</code>。HighContrast は Graphite と同じ Palette で、テキスト選択色（背景 WARNING_FG / 線 ACCENT）だけが異なる（高コントラスト化された配色ではない）。すべて暗色 Visuals。</p>
 
   <div class="sec">
     <h3>カラートークン <small>tokens.rs Palette（表示中テーマの hex）</small></h3>
@@ -436,7 +436,6 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
       <div class="sw"><i style="background:var(--SURFACE)"></i><span><b>SURFACE</b><span class="only-g">#111111</span><span class="only-t">#1f2335</span></span></div>
       <div class="sw"><i style="background:var(--SURFACE_RAISED)"></i><span><b>SURFACE_RAISED</b><span class="only-g">#141414</span><span class="only-t">#292e42</span></span></div>
       <div class="sw"><i style="background:var(--OVERLAY)"></i><span><b>OVERLAY</b><span class="only-g">#191919</span><span class="only-t">#323850</span></span></div>
-      <div class="sw"><i style="background:var(--SIDEBAR)"></i><span><b>SIDEBAR</b><span class="only-g">#000000</span><span class="only-t">#16161e</span></span></div>
       <div class="sw"><i style="background:var(--TEXT)"></i><span><b>TEXT</b><span class="only-g">#f5f5f5</span><span class="only-t">#c0caf5</span></span></div>
       <div class="sw"><i style="background:var(--TEXT_MUTED)"></i><span><b>TEXT_MUTED</b><span class="only-g">#818181</span><span class="only-t">#737aa2</span></span></div>
       <div class="sw"><i style="background:var(--BORDER)"></i><span><b>BORDER</b><span class="only-g">#191919</span><span class="only-t">#292e42</span></span></div>
@@ -548,7 +547,7 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
       </div>
       <div class="specimen">
         <p style="margin:0">本文中の <span class="n-selection">選択されたテキスト</span> の表示</p>
-        <span class="tok">選択背景: Graphite <b>ACCENT</b>／HighContrast <b>WARNING_FG</b>／TokyoNight <b>SELECTED_ROW</b>。選択線 1: Graphite <b>ACCENT_FG</b>／他 <b>ACCENT</b>。HighContrast の選択文字コントラストはテスト内コメントで既知の問題とされている</span>
+        <span class="tok">選択背景: Graphite <b>ACCENT</b>／HighContrast <b>WARNING_FG</b>／TokyoNight <b>SELECTED_ROW</b>。選択線 1: Graphite <b>ACCENT_FG</b>／他 <b>ACCENT</b>。HighContrast は Graphite と同じ配色で、選択ハイライトだけが異なる（Theme settings の hover で案内）。その選択文字コントラストはテスト内コメントで既知の問題とされており、未解決</span>
       </div>
     </div>
   </div>
@@ -733,7 +732,7 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
         </div>
       </div>
     </div>
-    <span class="tok">サイドバー比 0.24（最小も 0.24）、左上下 0.65、右上下 0.5。Terminal は既定で折りたたみ（タブバーだけ見える。上の中央列）。展開したときの Conversation/Terminal の比は 0.7（TERMINAL_FRACTION）。ペイン本体 <b>CANVAS</b>・余白 SP_2。separator 1px <b>BORDER</b> → hover <b>TEXT_MUTED</b> → drag <b>ACCENT</b>（右の区切りは drag 状態）。<b>SIDEBAR</b> トークンは定義されているが、描画で使う箇所はテスト以外に見当たらない</span>
+    <span class="tok">サイドバー比 0.24（最小も 0.24）、左上下 0.65、右上下 0.5。Terminal は既定で折りたたみ（タブバーだけ見える。上の中央列）。展開したときの Conversation/Terminal の比は 0.7（TERMINAL_FRACTION）。ペイン本体 <b>CANVAS</b>・余白 SP_2。separator 1px <b>BORDER</b> → hover <b>TEXT_MUTED</b> → drag <b>ACCENT</b>（右の区切りは drag 状態）。サイドバーの面は専用トークンを持たず、dock のタブ本体と同じ <b>CANVAS</b> の上に行を重ねる</span>
   </div>
 
   <div class="sec">
@@ -754,7 +753,7 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
           <tr><td>2</td><td>even 行: SURFACE</td></tr>
           <tr><td>3</td><td>塗りなし</td></tr>
         </table>
-        <span class="tok">表: ヘッダ行 <b>SURFACE_RAISED</b>、偶数 index 行 <b>SURFACE</b>、罫線 <b>BORDER</b>（セル余白は推測）</span>
+        <span class="tok">表: ヘッダ行 <b>SURFACE_RAISED</b>、偶数 index 行 <b>SURFACE</b>、罫線 <b>BORDER</b>、セル余白 横 <b>CELL_PAD_X</b>（=SP_2 8）・縦 SP_1 4</span>
       </div>
     </div>
   </div>

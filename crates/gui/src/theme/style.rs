@@ -145,7 +145,7 @@ pub fn style_for(preset: ThemePreset) -> Style {
     style.spacing.menu_margin = Margin::same(SP_2 as i8);
     style.spacing.window_margin = Margin::same(SP_2 as i8);
     style.spacing.indent = SP_4;
-    style.spacing.interact_size = egui::vec2(40.0, TAB_HEIGHT);
+    style.spacing.interact_size = egui::vec2(INTERACT_MIN_WIDTH, INTERACT_MIN_HEIGHT);
     style.spacing.text_edit_width = 280.0;
     style.spacing.scroll = ScrollStyle::thin();
     style

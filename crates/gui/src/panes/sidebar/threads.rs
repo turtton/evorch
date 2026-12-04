@@ -27,8 +27,9 @@ mod tests {
                     assert_ne!(fg, other_fg);
                     assert_ne!(tone.surface, other.surface);
                 }
-                // And: a surface is neither the sidebar's own nor a selection / hover fill
-                assert_ne!(tone.surface, p.SIDEBAR);
+                // And: a surface is neither the dock's body (the canvas rows rest on) nor a
+                // selection / hover fill
+                assert_ne!(tone.surface, p.CANVAS);
                 assert_ne!(tone.surface, p.ACTIVE_ROW);
                 assert_ne!(tone.surface, p.HOVER_ROW);
             }

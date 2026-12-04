@@ -9,11 +9,10 @@ use egui::{Align, Layout, Stroke, Ui, epaint::RectShape};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer, RenderLinkMenuFn, TextMarksFn};
 
 use super::conversation_links::{self, Linked};
-use crate::theme::tokens::{SP_1, SP_2, palette};
+use crate::theme::tokens::{CELL_PAD_X, SP_1, palette};
 
 /// Narrowest column that still reads as text rather than a letter stack.
 const MIN_COLUMN: f32 = 72.0;
-const CELL_PAD_X: f32 = SP_2;
 const CELL_PAD_Y: f32 = SP_1;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
