@@ -589,7 +589,11 @@ impl Inner {
             }
             return ReplyStatus::Unavailable;
         }
-        let (result, status) = match self.adapter.post_reply(binding, epochs, reply).await {
+        let (result, status) = match self
+            .adapter
+            .post_reply_gated(binding, epochs, reply, &authorized)
+            .await
+        {
             Ok(PostOutcome::Sent { .. }) => (DiscordReplyResult::Sent, ReplyStatus::Sent),
             Ok(PostOutcome::NotDelivered(RestError::Unauthorized)) => (
                 DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Unauthorized),

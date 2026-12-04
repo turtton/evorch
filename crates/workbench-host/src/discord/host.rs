@@ -105,13 +105,33 @@ impl KeyringConnector {
     }
 }
 
+/// The production guard: the keyring entry of the binding, read afresh for each request, must
+/// hold the token the transport was made with.
+struct KeyringGuard {
+    binding: DiscordBinding,
+    credential: CredentialDigest,
+}
+
+#[async_trait::async_trait]
+impl super::rest::CredentialGuard for KeyringGuard {
+    async fn holds(&self) -> bool {
+        KeyringConnector::token(&self.binding)
+            .await
+            .is_ok_and(|token| digest_of(&token) == self.credential)
+    }
+}
+
 #[async_trait::async_trait]
 impl Connector for KeyringConnector {
     async fn connect(&self, binding: &DiscordBinding) -> Result<Connected, ConnectFailure> {
         let token = Self::token(binding).await?;
         let credential = digest_of(&token);
-        let adapter =
-            DiscordAdapter::connect(binding, token).map_err(|_| ConnectFailure::Transport)?;
+        let guard = Arc::new(KeyringGuard {
+            binding: binding.clone(),
+            credential,
+        });
+        let adapter = DiscordAdapter::connect(binding, token, guard)
+            .map_err(|_| ConnectFailure::Transport)?;
         Ok(Connected {
             adapter,
             credential,
@@ -600,17 +620,21 @@ impl DiscordHost {
         Some(connection)
     }
 
-    fn drop_connection(&self, connection: &Connection) {
+    /// Forget `connection` and look at the binding again later. A late call for an old
+    /// connection leaves a newer one of the same name and generation alone.
+    fn drop_connection(&self, connection: &Arc<Connection>) {
         let mut connections = self
             .connections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if connections
+        if !connections
             .get(&connection.name)
-            .is_some_and(|c| c.generation == connection.generation)
+            .is_some_and(|c| Arc::ptr_eq(c, connection))
         {
-            connections.remove(&connection.name);
+            return;
         }
+        connections.remove(&connection.name);
+        drop(connections);
         self.retry_at_ms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -618,6 +642,16 @@ impl DiscordHost {
                 connection.name.clone(),
                 self.clock.now_ms() + CONNECT_RETRY_MS,
             );
+    }
+
+    /// End a connection whose credential is gone: it sends nothing more (the transport itself
+    /// refuses, this only tidies), what waits for the owner lapses, and the next tick connects
+    /// again from the keyring. Called from the poller and the tool entries, never from the
+    /// approval task, which `shutdown` would wait for.
+    async fn end_connection(&self, connection: &Arc<Connection>) {
+        connection.credential_valid.store(false, Ordering::Release);
+        self.drop_connection(connection);
+        connection.reply.shutdown().await;
     }
 
     /// Whether the credential stored now is the one the connection was made with. A removed,
@@ -636,9 +670,7 @@ impl DiscordHost {
         {
             return true;
         }
-        connection.credential_valid.store(false, Ordering::Release);
-        self.drop_connection(connection);
-        connection.reply.shutdown().await;
+        self.end_connection(connection).await;
         false
     }
 
@@ -701,8 +733,11 @@ impl DiscordHost {
                                 match connection.adapter.member_roles(&message.author).await {
                                     Ok(MemberRoles::Resolved(roles)) => Some(roles),
                                     Ok(MemberRoles::NotAMember) => None,
-                                    Err(RestError::Unauthorized) => {
-                                        return Err(RestError::Unauthorized);
+                                    Err(
+                                        error @ (RestError::Unauthorized
+                                        | RestError::CredentialLost),
+                                    ) => {
+                                        return Err(error);
                                     }
                                     Err(_) => None,
                                 }
@@ -750,6 +785,10 @@ impl DiscordHost {
             Ok(())
         }
         .await;
+        if outcome == Err(RestError::CredentialLost) {
+            self.end_connection(connection).await;
+            return;
+        }
         if let Err(error) = outcome {
             self.on_poll_error(connection, live, error, now);
         }
@@ -789,7 +828,7 @@ impl DiscordHost {
         Ok(())
     }
 
-    fn on_poll_error(&self, connection: &Connection, live: &Live, error: RestError, now: i64) {
+    fn on_poll_error(&self, connection: &Arc<Connection>, live: &Live, error: RestError, now: i64) {
         let channel = live.binding.channel_id.to_string();
         let generation = live.resolved.generation.get();
         match error {

@@ -20,6 +20,10 @@ use config::{
 use serde_json::{Value, json};
 
 use super::adapter::{DiscordAdapter, MemberRoles, PageAnchor, ReadMessage};
+use super::rest::RestError;
+
+/// The credential changed under the read: nothing that was fetched is handed over.
+struct CredentialLost;
 
 /// Messages shown when the agent names no limit.
 pub const DEFAULT_LIMIT: usize = 10;
@@ -92,7 +96,10 @@ pub async fn read(
             if floor.excludes(&message.detected.id) {
                 break 'pages;
             }
-            if let Some(value) = visible(adapter, binding, epochs, message, &mut lookups).await {
+            let Ok(value) = visible(adapter, binding, epochs, message, &mut lookups).await else {
+                return None;
+            };
+            if let Some(value) = value {
                 shown.push(Shown {
                     id: message.detected.id.clone(),
                     value,
@@ -119,16 +126,17 @@ async fn visible(
     epochs: &DiscordEpochs,
     message: &ReadMessage,
     lookups: &mut HashMap<DiscordId, Option<Vec<DiscordId>>>,
-) -> Option<Value> {
+) -> Result<Option<Value>, CredentialLost> {
     let detected = &message.detected;
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
-        return None;
+        return Ok(None);
     }
     let roles = if binding.requires_role_resolution(&detected.author) {
         if !lookups.contains_key(&detected.author) {
             let found = if lookups.len() < MAX_MEMBER_LOOKUPS {
                 match adapter.member_roles(&detected.author).await {
                     Ok(MemberRoles::Resolved(roles)) => Some(roles),
+                    Err(RestError::CredentialLost) => return Err(CredentialLost),
                     Ok(MemberRoles::NotAMember) | Err(_) => None,
                 }
             } else {
@@ -146,10 +154,10 @@ async fn visible(
     };
     let decision = current_visibility(binding, &detected.author, resolution);
     if !decision.visibility.can_read() {
-        return None;
+        return Ok(None);
     }
     let reference = ScopedRef::issue(RefKind::Message, binding, epochs, detected.id.clone());
-    Some(json!({
+    Ok(Some(json!({
         "message_ref": reference.encode(),
         "standing": match decision.standing {
             DiscordStanding::Owner => "owner",
@@ -162,7 +170,7 @@ async fn visible(
         "text_truncated": message.content_truncated
             || message.content.chars().count() > TEXT_SCALARS,
         "text": message.content.chars().take(TEXT_SCALARS).collect::<String>(),
-    }))
+    })))
 }
 
 fn render(

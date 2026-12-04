@@ -27,7 +27,8 @@ use super::host::{
     ConnectFailure, Connected, Connector, CredentialDigest, DiscordHost, DiscordHostParts,
     digest_of,
 };
-use super::reply::Clock;
+use super::reply::{Clock, ReplyStatus};
+use sandbox::approval::{ApprovalDecision, ApprovalProvenance, ApprovalRegistry};
 
 const API: &str = "/api/v10";
 const THREAD: &str = "thread-intake";
@@ -61,10 +62,45 @@ impl Clock for Time {
     }
 }
 
+/// What the production guard does with the keyring, against the test's flags: it reads them
+/// afresh at every request and can be held at an exact request of the connection.
+pub(super) struct TestGuard {
+    gone: Arc<Mutex<bool>>,
+    refuse: Arc<Mutex<bool>>,
+    pub(super) calls: std::sync::atomic::AtomicUsize,
+    block_at: Mutex<Option<usize>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl TestGuard {
+    /// Hold the check of the `n`-th request (counted over the whole guard) until released.
+    pub(super) fn block_at(&self, n: usize) {
+        *self.block_at.lock().unwrap() = Some(n);
+    }
+}
+
+#[async_trait::async_trait]
+impl super::rest::CredentialGuard for TestGuard {
+    async fn holds(&self) -> bool {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let blocked = {
+            let mut at = self.block_at.lock().unwrap();
+            (*at == Some(n)).then(|| at.take())
+        };
+        if blocked.is_some() {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        !*self.gone.lock().unwrap() && !*self.refuse.lock().unwrap()
+    }
+}
+
 /// Connects to the mock, or fails the way the keyring does.
 struct Loopback {
     origin: String,
     refuse: Arc<Mutex<bool>>,
+    guard: Arc<TestGuard>,
     /// The keyring entry is gone after the connection was made.
     gone: Arc<Mutex<bool>>,
     connects: Arc<Mutex<usize>>,
@@ -91,11 +127,12 @@ impl Connector for Loopback {
                 super::credential::CredentialFailure::Locked,
             ));
         }
-        let adapter = DiscordAdapter::connect_to_loopback_mock(
+        let adapter = DiscordAdapter::connect_to_loopback_mock_guarded(
             binding,
             BotToken::for_test(TOKEN),
             &self.origin,
             Duration::from_secs(30),
+            self.guard.clone(),
         )
         .map_err(|_| ConnectFailure::Transport)?;
         Ok(Connected {
@@ -197,6 +234,7 @@ pub(super) struct Rig {
     pub(super) host: Arc<DiscordHost>,
     connects: Arc<Mutex<usize>>,
     refuse: Arc<Mutex<bool>>,
+    guard: Arc<TestGuard>,
     gone: Arc<Mutex<bool>>,
     time: Arc<Time>,
     /// Whether the run that makes the tool calls is still the live one (not stopped).
@@ -360,7 +398,16 @@ visibility = "ignore"
         let refuse = Arc::new(Mutex::new(false));
         let gone = Arc::new(Mutex::new(false));
         let time = Arc::new(Time(AtomicI64::new(1_000_000)));
+        let guard = Arc::new(TestGuard {
+            gone: gone.clone(),
+            refuse: refuse.clone(),
+            calls: Default::default(),
+            block_at: Mutex::new(None),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
         let connector = Arc::new(Loopback {
+            guard: guard.clone(),
             origin: server.uri(),
             refuse: refuse.clone(),
             gone: gone.clone(),
@@ -398,6 +445,7 @@ visibility = "ignore"
             host,
             connects,
             refuse,
+            guard,
             gone,
             time,
             alive: Arc::new(AtomicBool::new(true)),
@@ -899,4 +947,118 @@ async fn a_credential_removed_while_connected_ends_every_use_of_the_connection()
     rig.time.0.fetch_add(61_000, Ordering::SeqCst);
     rig.host.tick().await;
     assert!(rig.requests().await > before);
+}
+
+fn status_of(answer: DiscordToolAnswer) -> String {
+    json_of(answer)["status"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_confirmation_approved_after_the_keyring_entry_is_gone_sends_no_request() {
+    let rig = Rig::new(true, false).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let answer = rig
+        .host
+        .reply(&caller, ref_of(&read, "1001"), REPLY.into())
+        .await;
+    assert_eq!(status_of(answer), "awaiting_confirmation");
+    // The entry is deleted. No poll and no tool call comes in between: the owner approves
+    // the confirmation that is already on screen.
+    *rig.gone.lock().unwrap() = true;
+    let before = rig.requests().await;
+    let registry = ApprovalRegistry::for_bus(&rig.runtime.event_bus());
+    let snapshot = registry.list_pending(None, 100).pop().expect("one waits");
+    let mut outcomes = rig.host.approved_outcomes("main").unwrap();
+    registry
+        .resolve_verified(
+            &snapshot.id,
+            snapshot.revision,
+            ApprovalDecision::Approve,
+            ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    let outcome = outcomes.recv().await.unwrap();
+    assert_eq!(outcome.status, ReplyStatus::Unavailable);
+    assert_eq!(
+        rig.requests().await,
+        before,
+        "not one request, the look at the target included, leaves with the old token"
+    );
+    assert!(rig.posts().await.is_empty());
+    assert_eq!(rig.count("SELECT COUNT(*) FROM discord_reply_attempts"), 0);
+}
+
+#[tokio::test]
+async fn a_credential_that_changes_while_the_look_at_the_target_waits_sends_nothing() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let target = ref_of(&read, "1001");
+    let before = rig.requests().await;
+    // The first request of the reply is held at its credential check; the entry goes.
+    rig.guard
+        .block_at(rig.guard.calls.load(Ordering::SeqCst) + 1);
+    let host = rig.host.clone();
+    let task = tokio::spawn(async move { host.reply(&caller, target, REPLY.into()).await });
+    rig.guard.entered.notified().await;
+    *rig.gone.lock().unwrap() = true;
+    rig.guard.release.notify_one();
+    assert_eq!(status_of(task.await.unwrap()), "unavailable");
+    assert_eq!(rig.requests().await, before);
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_nothing() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    {
+        let mut channel = rig.channel.0.lock().unwrap();
+        channel.push((1001, "42".into()));
+        channel.push((1002, "42".into()));
+    }
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let (first, second) = (ref_of(&read, "1001"), ref_of(&read, "1002"));
+    // One whole reply costs a fixed number of credential checks; the second reply is
+    // held at the last of them, which is the one right before its POST.
+    let before = rig.guard.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        status_of(rig.host.reply(&caller, first, REPLY.into()).await),
+        "sent"
+    );
+    let per_reply = rig.guard.calls.load(Ordering::SeqCst) - before;
+    rig.guard
+        .block_at(rig.guard.calls.load(Ordering::SeqCst) + per_reply);
+    let host = rig.host.clone();
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { host.reply(&caller, second, REPLY.into()).await }
+    });
+    rig.guard.entered.notified().await;
+    // The check is still waiting when the owner stops the run; it then succeeds.
+    rig.alive.store(false, Ordering::SeqCst);
+    rig.guard.release.notify_one();
+    assert_eq!(status_of(task.await.unwrap()), "unavailable");
+    assert_eq!(
+        rig.posts().await.len(),
+        1,
+        "only the first reply was posted"
+    );
+    assert_eq!(
+        rig.count(
+            "SELECT COUNT(*) FROM discord_reply_attempts WHERE target_message_id='1002' AND state IN ('sent','unknown','reserved')"
+        ),
+        0
+    );
 }
