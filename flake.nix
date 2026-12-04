@@ -2,8 +2,8 @@
   description = "A basic flake with a shell";
 
   nixConfig = {
-    extra-substituters = [ "https://attic.taile2777.ts.net/home" ];
-    extra-trusted-public-keys = [ "home:00byWMpTTw/3xTntv8EF6LQmlWlR9RU5Tl0GVG5Vwn8=" ];
+    extra-substituters = [ "https://attic.taile2777.ts.net/home" "https://attic.taile2777.ts.net/evorch" ];
+    extra-trusted-public-keys = [ "home:00byWMpTTw/3xTntv8EF6LQmlWlR9RU5Tl0GVG5Vwn8=" "evorch:3SVh1bZasXKr2msvXipPMDhIMbfWHCncCRLK1ovZwyQ=" ];
   };
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
