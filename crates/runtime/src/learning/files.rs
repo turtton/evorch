@@ -314,6 +314,9 @@ impl FileSelection {
 pub struct ReviewTarget {
     pub target: FileTarget,
     pub path: PathBuf,
+    /// The directory every write to this file is reached from: the canonical root for a
+    /// project file, the file's own directory for a user file.
+    pub anchor: PathBuf,
 }
 
 impl AgentRuntime {
@@ -568,6 +571,14 @@ fn push_regular(
             key,
             label,
             path: text.to_owned(),
+        },
+        anchor: if scope == FileScope::Project {
+            canonical_root.to_path_buf()
+        } else {
+            canonical
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default()
         },
         path: canonical,
     });

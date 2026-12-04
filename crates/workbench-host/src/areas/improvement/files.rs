@@ -277,20 +277,39 @@ impl InstructionReview {
             return (ApplyResult::NotWritten, Some("nothing to write".into()));
         };
         let token = sanitized(token);
+        let Ok(relative) = found.path.strip_prefix(&found.anchor) else {
+            return (
+                ApplyResult::Stale,
+                Some("the file is outside the place it may be written".into()),
+            );
+        };
         match apply::write_exact(
-            &found.path,
+            &found.anchor,
+            relative,
             &token,
             &proposal.base_hash,
             after_hash,
             &proposal.edits,
-            || {},
+            apply::Hooks::default(),
         ) {
             Ok(apply::Written::Done) => (ApplyResult::Applied, None),
             Ok(apply::Written::Stale(why)) => (ApplyResult::Stale, Some(why.into())),
+            Ok(apply::Written::Unsupported) => (
+                ApplyResult::NotWritten,
+                Some(
+                    "this file system cannot replace a file safely, so nothing was written".into(),
+                ),
+            ),
+            Ok(apply::Written::Kept(name)) => (
+                ApplyResult::Stale,
+                Some(format!(
+                    "another edit was saved while this one was applied; it is kept in the file {name} beside the original"
+                )),
+            ),
             Err(error) => {
                 tracing::warn!(%error, "writing a confirmed file edit failed");
                 (
-                    self.settle(proposal),
+                    self.settle(&found.anchor, relative, proposal),
                     Some("the file could not be written".into()),
                 )
             }
@@ -299,10 +318,8 @@ impl InstructionReview {
 
     /// What the file's bytes say about an apply whose end was not recorded: the result if they
     /// are the result, "not written" if they are the original, stale otherwise.
-    fn settle(&self, proposal: &FileProposal) -> ApplyResult {
-        let current = apply::digest_of(Path::new(&proposal.target.path))
-            .ok()
-            .flatten();
+    fn settle(&self, anchor: &Path, relative: &Path, proposal: &FileProposal) -> ApplyResult {
+        let current = apply::digest_of(anchor, relative).ok().flatten();
         match current {
             Some(digest) if Some(&digest) == proposal.after_hash.as_ref() => ApplyResult::Applied,
             Some(digest) if digest == proposal.base_hash => ApplyResult::NotWritten,
@@ -322,7 +339,12 @@ impl InstructionReview {
             let Some(operation) = proposal.apply_operation_id.clone() else {
                 continue;
             };
-            let result = self.settle(&proposal);
+            // A read only: the file's own directory is the best anchor left after a stop.
+            let path = Path::new(&proposal.target.path);
+            let result = match (path.parent(), path.file_name()) {
+                (Some(anchor), Some(name)) => self.settle(anchor, Path::new(name), &proposal),
+                _ => ApplyResult::Stale,
+            };
             if let Err(error) = self.storage.write_file_proposal(
                 Write::FinishApply {
                     project: proposal.project.clone(),
