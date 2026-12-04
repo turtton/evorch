@@ -17,6 +17,7 @@ mod include;
 pub mod load;
 pub mod mcp;
 mod merge;
+mod merged_diag;
 mod migrate;
 pub mod model_tool_descriptions;
 pub mod presets;

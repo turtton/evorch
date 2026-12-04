@@ -390,7 +390,8 @@ fn a_failure_that_follows_an_unread_config_d_says_how_to_read_it() {
         "[routing.routes]\nother = [{ profile = 'p' }]\n",
     );
     let message = error_text(Config::load_strict(&options(user)));
-    assert!(message.contains("pool"), "{message}");
+    assert!(!message.contains("pool"), "{message}");
+    assert!(message.contains("agents.worker"), "{message}");
     assert!(!message.contains("no longer read"), "{message}");
 }
 
@@ -565,7 +566,8 @@ fn the_guidance_adds_to_an_existing_list_and_never_asks_for_a_second_include_key
         &format!("include = [\"config.d/a.toml\"]\n{ROUTE_USER}"),
     );
     let message = error_text(Config::load_strict(&options(user)));
-    assert!(message.contains("pool"), "{message}");
+    assert!(!message.contains("pool"), "{message}");
+    assert!(message.contains("agents.worker"), "{message}");
     assert!(message.contains("existing include list"), "{message}");
     assert!(!message.contains("at the top of config.toml"), "{message}");
     assert!(message.contains("\"config.d/*.toml\""), "{message}");
@@ -595,4 +597,144 @@ fn the_guidance_adds_to_an_existing_list_and_never_asks_for_a_second_include_key
             .unwrap()
             .list_defined
     );
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .push_str(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn capture_logs<T>(action: impl FnOnce() -> T) -> (T, String) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, action);
+    let logs = buffer.0.lock().expect("log buffer lock").clone();
+    (result, logs)
+}
+
+/// Every text an error can show: its display, its debug form and each cause.
+fn everything_shown(error: &ConfigError) -> String {
+    let mut shown = format!("{error} {error:?}");
+    let mut cause = std::error::Error::source(error);
+    while let Some(inner) = cause {
+        shown.push_str(&format!(" {inner} {inner:?}"));
+        cause = inner.source();
+    }
+    shown
+}
+
+#[test]
+fn a_failure_after_an_include_names_the_key_and_the_kind_never_the_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    main_with(user, r#"["inc.toml"]"#, &days(1));
+    for (text, key) in [
+        (
+            format!("[metrics]\nretention_days = \"{DUMMY}\"\n"),
+            "metrics.retention_days",
+        ),
+        (
+            format!("[compaction.idle]\ndelay = \"{DUMMY}\"\n"),
+            "compaction.idle",
+        ),
+        (
+            format!("[agents.worker]\nmodels = [{{ route = \"{DUMMY}\" }}]\n"),
+            "agents.worker",
+        ),
+        (format!("{DUMMY} = 1\n"), "(configuration root)"),
+        (
+            format!("[providers.{DUMMY}]\nbad_key = 1\n"),
+            "providers.<name>",
+        ),
+        (
+            format!("[tools.run_js]\nscopes = [\"{DUMMY}\"]\n"),
+            "tools.run_js.scopes[0]",
+        ),
+    ] {
+        write(&user.join("inc.toml"), &text);
+        for strict in [true, false] {
+            let loaded = if strict {
+                Config::load_strict(&options(user))
+            } else {
+                Config::load(&options(user))
+            };
+            let Err(error) = loaded else {
+                // A tolerant load may accept what the strict one refuses.
+                assert!(!strict, "the strict load accepted {text}");
+                continue;
+            };
+            let shown = everything_shown(&error);
+            assert!(!shown.contains(DUMMY), "{key}: {shown}");
+            assert!(shown.contains(key), "{key}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn a_warning_after_an_include_never_carries_the_value_of_the_included_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    main_with(user, r#"["inc.toml"]"#, &days(1));
+    for (text, warning) in [
+        (
+            format!("{DUMMY}_key = 1\n"),
+            "ignoring unknown config field",
+        ),
+        (
+            format!("[agents.worker]\nmodels = [{{ route = \"{DUMMY}\" }}]\n"),
+            "role chain is misconfigured",
+        ),
+        (
+            format!("role_profile = \"{DUMMY}\"\n"),
+            "unknown role profile",
+        ),
+        (
+            format!("version = 2\n[agents.roles.planner]\nlogical_model = \"{DUMMY}\"\n"),
+            "migrated an included file",
+        ),
+    ] {
+        write(&user.join("inc.toml"), &text);
+        let (loaded, logs) = capture_logs(|| Config::load(&options(user)));
+        if let Err(error) = &loaded {
+            assert!(!everything_shown(error).contains(DUMMY), "{error}");
+        }
+        assert!(logs.contains(warning), "{warning}: {logs}");
+        assert!(!logs.contains(DUMMY), "{warning}: {logs}");
+    }
+}
+
+#[test]
+fn the_same_failure_without_an_include_keeps_its_ordinary_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    write(
+        &user.join("config.toml"),
+        "[metrics]\nretention_days = \"plain-value\"\n",
+    );
+    let shown = everything_shown(&Config::load_strict(&options(user)).unwrap_err());
+    assert!(shown.contains("plain-value"), "{shown}");
 }

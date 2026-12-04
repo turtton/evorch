@@ -173,15 +173,15 @@ impl Config {
     ///   エラーバリアントが存在しないため、経緯を文字列に載せた
     ///   [`ConfigError::Migration`] として報告する)。
     pub fn load(opts: &LoadOptions) -> Result<Config, ConfigError> {
-        let mut config = Self::load_with_unknown_field_policy(opts, false)?;
-        config.apply_role_profile();
+        let (mut config, mixed) = Self::load_with_unknown_field_policy(opts, false)?;
+        config.apply_role_profile(mixed);
         Ok(config)
     }
 
     /// 未知フィールドもエラーにする厳格な読み込み。設定の検証に使う。
     pub fn load_strict(opts: &LoadOptions) -> Result<Config, ConfigError> {
-        let mut config = Self::load_with_unknown_field_policy(opts, true)?;
-        config.apply_role_profile();
+        let (mut config, mixed) = Self::load_with_unknown_field_policy(opts, true)?;
+        config.apply_role_profile(mixed);
         Ok(config)
     }
 
@@ -190,7 +190,7 @@ impl Config {
     /// トップレベルの `agents` / `routing` は `default` プロファイルのまま残るため、
     /// 設定画面でプロファイルごとの値を編集する用途に使う。
     pub fn load_unresolved(opts: &LoadOptions) -> Result<Config, ConfigError> {
-        Self::load_with_unknown_field_policy(opts, false)
+        Self::load_with_unknown_field_policy(opts, false).map(|(config, _)| config)
     }
 
     /// Compose the exact raw text at the file's normal layer position.
@@ -207,7 +207,7 @@ impl Config {
         path: &Path,
         text: &str,
     ) -> Result<Config, ConfigError> {
-        Self::load_with_file_text(opts, path, text, false)
+        Self::load_with_file_text(opts, path, text, false).map(|(config, _)| config)
     }
 
     /// [`Self::load_unresolved_with_file_text`] held to the strict load the core starts with:
@@ -220,8 +220,8 @@ impl Config {
         path: &Path,
         text: &str,
     ) -> Result<Config, ConfigError> {
-        let mut config = Self::load_with_file_text(opts, path, text, true)?;
-        config.apply_role_profile();
+        let (mut config, mixed) = Self::load_with_file_text(opts, path, text, true)?;
+        config.apply_role_profile(mixed);
         Ok(config)
     }
 
@@ -230,7 +230,7 @@ impl Config {
         path: &Path,
         text: &str,
         strict: bool,
-    ) -> Result<Config, ConfigError> {
+    ) -> Result<(Config, bool), ConfigError> {
         if opts.file_overrides.contains_key(path) {
             return Err(crate::save::invalid_field(
                 &path.display().to_string(),
@@ -240,15 +240,16 @@ impl Config {
         let mut source = FileSource {
             replacement: Some((path, text)),
             consumed: false,
+            included_read: false,
         };
-        let config = Self::load_with_hint(opts, strict, &mut source, false)?;
+        let loaded = Self::load_with_hint(opts, strict, &mut source, false)?;
         if !source.consumed {
             return Err(crate::save::invalid_field(
                 &path.display().to_string(),
                 "save target was not loaded; files outside the main file and its include list are not supported",
             ));
         }
-        Ok(config)
+        Ok(loaded)
     }
 
     /// Whether the layers (the user file with its drop-ins, the environment and command-line
@@ -269,6 +270,7 @@ impl Config {
         let mut source = FileSource {
             replacement: Some((path, text)),
             consumed: false,
+            included_read: false,
         };
         if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
             merge_user_layer(
@@ -310,14 +312,16 @@ impl Config {
         let mut source = FileSource {
             replacement: Some((Path::new("config.toml"), text)),
             consumed: false,
+            included_read: false,
         };
         Self::load_with_hint(&LoadOptions::default(), false, &mut source, true)
+            .map(|(config, _)| config)
     }
 
     fn load_with_unknown_field_policy(
         opts: &LoadOptions,
         reject_unknown_fields: bool,
-    ) -> Result<Config, ConfigError> {
+    ) -> Result<(Config, bool), ConfigError> {
         Self::load_with_hint(
             opts,
             reject_unknown_fields,
@@ -331,16 +335,17 @@ impl Config {
         reject_unknown_fields: bool,
         source: &mut FileSource<'_>,
         standalone: bool,
-    ) -> Result<Config, ConfigError> {
+    ) -> Result<(Config, bool), ConfigError> {
         let mut unlisted = include::Unlisted::default();
-        Self::load_from_source(
+        let config = Self::load_from_source(
             opts,
             reject_unknown_fields,
             source,
             standalone,
             &mut unlisted,
         )
-        .map_err(|error| include::with_legacy_hint(error, &unlisted))
+        .map_err(|error| include::with_legacy_hint(error, &unlisted))?;
+        Ok((config, source.included_read))
     }
 
     fn load_from_source(
@@ -364,6 +369,9 @@ impl Config {
         } else if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
             merge_user_layer(&mut merged, &dir, opts, source, unlisted)?;
         }
+        // From here on a failure is reported from safe information if an included file was
+        // merged (see `merged_diag`).
+        let diag = crate::merged_diag::Diag::new(source.included_read);
 
         // Executable configuration is trusted only through defaults and user/global files.
         let mut trusted = toml::Value::Table(toml::map::Map::from_iter(
@@ -372,16 +380,20 @@ impl Config {
                 .map(|section| ((*section).to_owned(), merged.value[*section].clone())),
         ));
         if !reject_unknown_fields {
-            for path in crate::strict::remove_unknown_fields(&mut trusted)? {
-                tracing::warn!(field = %path, "ignoring unknown config field");
+            for path in diag.check(crate::strict::remove_unknown_fields(&mut trusted))? {
+                tracing::warn!(field = %diag.field(&path), "ignoring unknown config field");
             }
         }
-        crate::strict::validate_strict(&trusted)?;
+        diag.check(crate::strict::validate_strict(&trusted))?;
+        diag.shape::<crate::CoreConfig>(&trusted["core"], "core")?;
+        diag.shape::<crate::CommentCheckerConfig>(&trusted["comment_checker"], "comment_checker")?;
+        diag.shape::<crate::ToolsConfig>(&trusted["tools"], "tools")?;
+        diag.shape::<crate::PullRequestsConfig>(&trusted["pull_requests"], "pull_requests")?;
         let trusted_core: crate::CoreConfig = trusted["core"]
             .clone()
             .try_into()
             .map_err(|e| ConfigError::Migration(format!("invalid trusted core config: {e}")))?;
-        trusted_core.restart.validate()?;
+        diag.check(trusted_core.restart.validate())?;
         let checker: crate::CommentCheckerConfig = trusted["comment_checker"]
             .clone()
             .try_into()
@@ -397,8 +409,9 @@ impl Config {
                 ConfigError::Migration(format!("invalid trusted pull requests config: {err}"))
             })?;
 
-        let issue_submission = normalize_issue_submission(&trusted["issue_submission"])?;
-        let discord = normalize_discord(&trusted["discord"])?;
+        let issue_submission =
+            diag.check(normalize_issue_submission(&trusted["issue_submission"]))?;
+        let discord = diag.check(normalize_discord(&trusted["discord"]))?;
 
         let trusted_cpu_limit = sandbox_table(&mut merged.value)?.get("cpu_limit").cloned();
         if let Some(value) = &trusted_cpu_limit
@@ -444,46 +457,47 @@ impl Config {
         );
 
         if !reject_unknown_fields {
-            for path in crate::strict::remove_unknown_fields(&mut merged)? {
-                tracing::warn!(field = %path, "ignoring unknown config field");
+            for path in diag.check(crate::strict::remove_unknown_fields(&mut merged))? {
+                tracing::warn!(field = %diag.field(&path), "ignoring unknown config field");
             }
         }
         // Do not accept modes or destinations from untrusted layers.
         merged["issue_submission"] = issue_submission;
         merged["discord"] = discord;
-        crate::strict::validate_strict(&merged)?;
+        diag.check(crate::strict::validate_strict(&merged))?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
         merged["tools"] =
             toml::Value::try_from(tools).map_err(|err| ConfigError::Migration(err.to_string()))?;
         merged["pull_requests"] = toml::Value::try_from(pull_requests)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
+        diag.shape::<Config>(&merged, "")?;
         let config: Config = merged.try_into().map_err(|err| {
             ConfigError::Migration(format!("failed to deserialize merged config: {err}"))
         })?;
-        config.core.restart.validate()?;
-        config.self_improvement.validate()?;
-        config.storage.validate()?;
-        config.pull_requests.validate()?;
-        config.compaction.idle.validate()?;
-        config.validate_model_tool_descriptions()?;
+        diag.check(config.core.restart.validate())?;
+        diag.check(config.self_improvement.validate())?;
+        diag.check(config.storage.validate())?;
+        diag.check(config.pull_requests.validate())?;
+        diag.check(config.compaction.idle.validate())?;
+        diag.check(config.validate_model_tool_descriptions())?;
         // 未定義 route の参照とモデルの種別の不一致 (ADR 0038) は、厳格な読み込みではエラー、
         // 通常の読み込みではそのチェーンを使う時点のエラーに委ねて警告だけにする
         // (他のロールは動かせる)。
         let mut problems = config.chain_problems().into_iter();
         if reject_unknown_fields && let Some(error) = problems.next() {
-            return Err(error);
+            return Err(diag.confine(error));
         }
         for error in problems {
-            tracing::warn!(%error, "role chain is misconfigured; it fails when used");
+            tracing::warn!(error = %diag.confine(error), "role chain is misconfigured; it fails when used");
         }
         // A review route shared with the Worker chain is allowed: the chain is used as
         // written, it just may not give an independent review.
         for (prefix, overlap) in config.review_route_overlap_warnings() {
             tracing::warn!(
-                path = %overlap.path(&prefix),
-                category = overlap.category.as_deref().unwrap_or("base"),
-                route = %overlap.route,
+                path = %diag.field(&overlap.path(&prefix)),
+                category = diag.name(overlap.category.as_deref().unwrap_or("base")),
+                route = %diag.name(&overlap.route),
                 "final-review route is also in the effective Worker chain; \
                  this configuration is accepted but the review may not be independent"
             );
@@ -593,6 +607,7 @@ fn merge_user_layer(
             continue;
         };
         include::reject_nested(&layer.value, file)?;
+        source.included_read = true;
         merged.merge(layer);
     }
     Ok(())
@@ -822,6 +837,9 @@ pub fn project_role_profile(project_dir: &Path) -> Result<Option<String>, Config
 struct FileSource<'a> {
     replacement: Option<(&'a Path, &'a str)>,
     consumed: bool,
+    /// A file named by `include` was merged: a failure of the merged configuration may then
+    /// quote it, so it is reported from safe information only (see `merged_diag`).
+    included_read: bool,
 }
 
 /// Read a layer, preserving the migration-free contract of `file_overrides`.
@@ -883,14 +901,17 @@ fn read_layer(
             });
         }
     };
-    migrate::run_layer(toml::Value::Table(table))
-        .map(Some)
-        .map_err(|error| match error {
-            ConfigError::Migration(message) if included => {
-                ConfigError::Migration(format!("included file {}: {message}", path.display()))
-            }
-            other => other,
-        })
+    let migrated = if included {
+        migrate::run_included_layer(toml::Value::Table(table))
+    } else {
+        migrate::run_layer(toml::Value::Table(table))
+    };
+    migrated.map(Some).map_err(|error| match error {
+        ConfigError::Migration(message) if included => {
+            ConfigError::Migration(format!("included file {}: {message}", path.display()))
+        }
+        other => other,
+    })
 }
 
 /// The 1-based line and column of byte offset `offset` of `text`.

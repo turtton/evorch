@@ -107,10 +107,12 @@ export EVORCH_BIN=<evorch-checkout>/target/release/evorch
 $EVAL/evals/run-js/scripts/make-overlay.sh <profile> <model-id> <effort> <outdir>
 ```
 
-- `<outdir>/config.toml` — 利用者の `config.toml` のコピー（元は `$EVORCH_CONFIG_SRC`、既定 `${XDG_CONFIG_HOME:-~/.config}/evorch`）。秘密値は含まれない。
+- `<outdir>/config.toml` — 利用者の `config.toml`（元は `$EVORCH_CONFIG_SRC`、既定 `${XDG_CONFIG_HOME:-~/.config}/evorch`）。ルートの `include` だけを、利用者の `include` を読み込み側と同じ規則（順序・glob・重複除外）で解決したファイルの複製 `config.d/inc-NNN.toml` と、最後の `config.d/zz-worker.toml` に置き換える。秘密値は含まれない。
+- `<outdir>/config.d/inc-NNN.toml` — 利用者の `include` が指していたファイルの複製。評価の間、元のファイルは読まず、書かない。
 - `<outdir>/config.d/zz-worker.toml` — 候補が 1 件だけの評価専用 route `eval-pinned`（`profile` と `model` を明示）と、`[agents.worker]` / `models = [{ route = "eval-pinned", reasoning_effort = "<effort>" }]`、`[tools.run_js]` の `scopes = ["worker"]`（上記）。5 つの overlay の違いは Worker のモデルと provider だけ。
 - provider の固定: 利用者の `config.toml` の route（`gpt-luna+fast` など）は `codex-work` が先頭候補で、そのままだと `*-work` に解決される。設定の深マージは配列を置き換えるので、既存 route を上書きせず別名の route を足している。候補が 1 件なので他 profile へのフェイルオーバーも起きない。`<profile>` は `codex-personal` / `claude-personal` のみ受け付け、`config.toml` に定義があることも確認する。
-- 生成物はリポジトリにコミットしない（このリポジトリの作業ツリー内への出力は拒否する）。`run-one.sh` は run ごとに作って後で消すので、通常は手で作らない。
+- `<outdir>` は**まだ存在しない場所**を指す。既存のディレクトリ・ファイル・リンク（宛先のない symlink を含む）は、空でも何も書く前に拒否する。元の設定ディレクトリの中と、このリポジトリの作業ツリーの中にも作れない。自分だけが読める新しいディレクトリとして作り、失敗したら消す。組み立てと検査は `crates/config` の example `eval_overlay`（`cargo run -p config --example eval_overlay`、`EVORCH_OVERLAY_HELPER` で作成済みの実行ファイルも指定できる）で、作った設定を厳格に読み込み、`<profile>` が定義されていることを確かめる。
+- 生成物はリポジトリにコミットしない。`run-one.sh` は run ごとに作って後で消すので、通常は手で作らない。
 
 モデルキーと固定先（`scripts/models.sh`）:
 

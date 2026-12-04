@@ -403,7 +403,7 @@ fn dropin_source_secret_rejected() {
             read_env: false,
             ..LoadOptions::default()
         }),
-        &["providers.foo.api_key", "keyring", "env", "credential"],
+        &["providers.<name>", "keyring", "env", "credential"],
     );
 }
 

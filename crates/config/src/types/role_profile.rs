@@ -160,8 +160,9 @@ impl Config {
 
     /// `role_profile` の選択を実効の `agents` / `routing` に反映する。
     ///
-    /// 未知の名前は警告してトップレベル (`default`) のまま扱う。
-    pub(crate) fn apply_role_profile(&mut self) {
+    /// 未知の名前は警告してトップレベル (`default`) のまま扱う。`include_read` のとき、名前は
+    /// 読み込んだ Include 先のものかもしれないので警告に載せない。
+    pub(crate) fn apply_role_profile(&mut self, include_read: bool) {
         let Some(name) = self.role_profile.as_deref() else {
             return;
         };
@@ -172,6 +173,9 @@ impl Config {
             Some(profile) => {
                 self.agents = profile.agents.clone();
                 self.routing = profile.routing.clone();
+            }
+            None if include_read => {
+                tracing::warn!("unknown role profile; using default");
             }
             None => {
                 tracing::warn!(role_profile = %name, "unknown role profile; using default");

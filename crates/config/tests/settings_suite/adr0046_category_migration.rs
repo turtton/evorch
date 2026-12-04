@@ -408,14 +408,18 @@ fn a_candidate_that_still_names_a_retired_category_fails_in_every_layer() {
         std::slice::from_ref(&layout.project),
     )
     .unwrap_err();
+    // An included file contributes, so the key is named and the retired value is not.
     assert!(
-        error.contains("unknown category") && error.contains("deep"),
+        error.contains("tools.run_js.scopes[0]") && !error.contains("deep"),
         "{error}"
     );
 
     let layout = layout_with_dropin("[tools.run_js]\nscopes = [\"worker:deep\"]\n");
     let error = check_candidate(&layout.backup, &layout.candidate, &[]).unwrap_err();
-    assert!(error.contains("worker:deep"), "{error}");
+    assert!(
+        error.contains("tools.run_js.scopes[0]") && !error.contains("worker:deep"),
+        "{error}"
+    );
 }
 
 fn layout_with_dropin(dropin: &str) -> Layout {

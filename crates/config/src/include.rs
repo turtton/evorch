@@ -340,10 +340,6 @@ pub(crate) fn legacy_hint(unlisted: &Unlisted) -> String {
 /// Adds the migration guidance to a load failure when legacy files were left unread, so a
 /// core that stops at start tells why without a GUI.
 pub(crate) fn with_legacy_hint(error: ConfigError, unlisted: &Unlisted) -> ConfigError {
-    let error = match error {
-        ConfigError::Migration(message) => ConfigError::Migration(without_values(&message)),
-        other => other,
-    };
     if unlisted.files.is_empty() {
         return error;
     }
@@ -367,77 +363,9 @@ pub(crate) fn project_legacy_files(project_config_dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// `message` with the quoted values taken out: a deserialization failure of the merged
-/// configuration says `invalid type: string "<value>"`, and the value may come from an included
-/// file whose content is not the main file's to show. The key path stays.
-pub(crate) fn without_values(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(start) = rest.find(['"', '`']) {
-        let (quote, tail) = (&rest[start..=start], &rest[start + 1..]);
-        let is_value = quote == "\""
-            || rest[..start].ends_with("unknown variant ")
-            || rest[..start].ends_with("unknown field ");
-        out.push_str(&rest[..=start]);
-        let Some(close) = closing_quote(tail, quote) else {
-            if is_value {
-                out.push('…');
-                return out;
-            }
-            rest = tail;
-            continue;
-        };
-        if is_value {
-            out.push('…');
-        } else {
-            out.push_str(&tail[..close]);
-        }
-        out.push_str(quote);
-        rest = &tail[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Where the quote that ends a quoted span starts in `text`; a backslash escapes the next one.
-fn closing_quote(text: &str, quote: &str) -> Option<usize> {
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if text[index..].starts_with(quote) {
-            return Some(index);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quoted_values_are_taken_out_and_key_paths_stay() {
-        for (message, shown) in [
-            (
-                "invalid type: string \"dummy-secret-value-42\", expected u32\nin `metrics.retention_days`",
-                "invalid type: string \"…\", expected u32\nin `metrics.retention_days`",
-            ),
-            (
-                "invalid value: string \"a \\\"b\\\" dummy-secret-value-42\", expected x",
-                "invalid value: string \"…\", expected x",
-            ),
-            (
-                "unknown variant `dummy-secret-value-42`, expected one of `a`, `b`",
-                "unknown variant `…`, expected one of `a`, `b`",
-            ),
-            ("an unclosed \"dummy-secret-value-42", "an unclosed \"…"),
-        ] {
-            assert_eq!(without_values(message), shown);
-        }
-    }
 
     #[test]
     fn glob_matches_star_question_and_dots() {

@@ -253,7 +253,8 @@ fn user_marker_names_warn_or_fail_without_replacing_explicit_chains() {
                                 let (loaded, logs) = capture_logs(|| load(&options));
                                 let loaded = loaded.unwrap();
                                 assert!(logs.contains("ignoring unknown config field"), "{logs}");
-                                assert!(logs.contains(&format!("field={expected_path}")), "{logs}");
+                                // An included file contributes: the unknown key is not named, only where it is.
+                                assert!(!logs.contains(marker), "{logs}");
                                 let agents = if scope.is_empty() {
                                     &loaded.agents
                                 } else {
@@ -264,7 +265,27 @@ fn user_marker_names_warn_or_fail_without_replacing_explicit_chains() {
                                 assert_eq!(chain[0].route, "custom", "{source}");
                                 assert_eq!(chain[0].reasoning_effort.as_deref(), Some("low"));
                             }
+                            // An included file contributes: the key is not named, only where it is.
                             match Config::load_strict(&options).unwrap_err() {
+                                config::ConfigError::InvalidField { path, message } => {
+                                    assert!(!path.contains(marker), "{path}");
+                                    assert!(!message.contains(marker), "{message}");
+                                }
+                                error => panic!("unexpected error: {error}"),
+                            }
+                            // The same file without the include: the exact key is named.
+                            let plain = tempfile::tempdir().unwrap();
+                            std::fs::write(
+                                plain.path().join("config.toml"),
+                                source.replacen("include = [\"config.d/*.toml\"]\n", "", 1),
+                            )
+                            .unwrap();
+                            let plain_options = LoadOptions {
+                                user_config_dir: Some(plain.path().to_path_buf()),
+                                read_env: false,
+                                ..Default::default()
+                            };
+                            match Config::load_strict(&plain_options).unwrap_err() {
                                 config::ConfigError::InvalidField { path, message } => {
                                     assert_eq!(path, expected_path);
                                     assert!(message.contains("unknown field"), "{message}");

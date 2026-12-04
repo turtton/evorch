@@ -2424,4 +2424,39 @@ mod tests {
             assert!(message.contains("bad.toml"), "{message}");
         }
     }
+    // Given: an included file that parses but holds a value the configuration rejects
+    // When: a typed save and a whole-file save are refused because of it
+    // Then: the reason names the key and the kind, and the value is nowhere in it
+    #[test]
+    fn a_refusal_over_a_bad_value_in_an_included_file_names_the_key_not_the_value() {
+        const DUMMY: &str = "dummy-secret-value-42";
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        std::fs::write(store.path(), "include = ['bad.toml']\nversion = 3\n").unwrap();
+        std::fs::write(
+            dir.path().join("bad.toml"),
+            format!("[compaction.idle]\ndelay = \"{DUMMY}\"\n"),
+        )
+        .unwrap();
+        let revision = store.revision().unwrap();
+        let results = [
+            store
+                .save_provider(&revision, None, &provider_input("local"))
+                .map(|_| ()),
+            store
+                .save_document(
+                    &revision,
+                    "include = ['bad.toml']\nversion = 3\n# edit\n",
+                    None,
+                )
+                .map(|_| ()),
+        ];
+        for result in results {
+            let Err(SaveError::Invalid(message)) = result else {
+                panic!("expected a refusal, got {result:?}");
+            };
+            assert!(!message.contains(DUMMY), "{message}");
+            assert!(message.contains("compaction.idle"), "{message}");
+        }
+    }
 }

@@ -251,10 +251,13 @@ fn config_dir_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PanelKeybindError {
-    #[error("unknown panel key action: {0}")]
-    Action(String),
-    #[error("invalid panel key chord: {0}")]
-    Chord(String),
+    /// A key of `[panel.keybinds]` is no action. The key is not shown: it comes from a file that
+    /// may be an included one, and what it holds is not the window's to repeat.
+    #[error("a panel.keybinds key names no known action")]
+    Action,
+    /// The chord of a known action does not read. The chord itself is not shown.
+    #[error("the chord given for the panel key action {0:?} is not valid")]
+    Chord(KeyAction),
 }
 
 /// `base` with the `[panel.keybinds]` chords laid over it.
@@ -267,13 +270,12 @@ pub fn panel_keybinds(
 ) -> Result<KeybindSettings, PanelKeybindError> {
     let mut settings = base.clone();
     for (name, value) in panel {
-        let action =
-            KeyAction::from_name(name).ok_or_else(|| PanelKeybindError::Action(name.clone()))?;
+        let action = KeyAction::from_name(name).ok_or(PanelKeybindError::Action)?;
         let chord: KeyChord = value
             .parse()
-            .map_err(|_| PanelKeybindError::Chord(value.clone()))?;
+            .map_err(|_| PanelKeybindError::Chord(action))?;
         if egui::Key::from_name(&chord.key).is_none() {
-            return Err(PanelKeybindError::Chord(value.clone()));
+            return Err(PanelKeybindError::Chord(action));
         }
         settings.bindings.insert(action, chord);
     }
@@ -492,7 +494,7 @@ fn panel_table(
         };
         for (name, value) in layer {
             let value = value.as_str().ok_or_else(|| {
-                format!("{}: panel.keybinds.{name} must be a string", path.display())
+                format!("{}: a panel.keybinds value is not a string", path.display())
             })?;
             keybinds.insert(name.clone(), value.to_owned());
         }
@@ -652,6 +654,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(configured_panel_keybinds_with(&base, dir.path(), []), base);
+    }
+
+    #[test]
+    fn a_binding_that_does_not_resolve_is_reported_without_its_text() {
+        const DUMMY: &str = "dummy-secret-value-42";
+        let base = KeybindSettings::default();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "include = [\"inc.toml\"]\n").unwrap();
+        for (included, shown) in [
+            (
+                format!("[panel.keybinds]\nsave_layout = \"{DUMMY}\"\n"),
+                "SaveLayout",
+            ),
+            (
+                format!("[panel.keybinds]\nsave_layout = \"Alt+`{DUMMY}`\"\n"),
+                "SaveLayout",
+            ),
+            (
+                format!("[panel.keybinds]\n{DUMMY} = \"Alt+S\"\n"),
+                "no known action",
+            ),
+            (
+                format!("[panel.keybinds]\nsave_layout = 7\n{DUMMY} = 1\n"),
+                "not a string",
+            ),
+        ] {
+            std::fs::write(dir.path().join("inc.toml"), &included).unwrap();
+            let table = panel_table(dir.path(), []);
+            let error = match table {
+                Ok(panel) => panel_keybinds(&base, &panel)
+                    .expect_err("the binding must not resolve")
+                    .to_string(),
+                Err(error) => error,
+            };
+            assert!(!error.contains(DUMMY), "{error}");
+            assert!(error.contains(shown), "{error}");
+            assert_eq!(
+                configured_panel_keybinds_with(&base, dir.path(), []),
+                base,
+                "{error}"
+            );
+        }
     }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
