@@ -809,3 +809,20 @@ async fn max_wait_ms_does_not_delay_a_finishing_job_or_apply_to_other_actions() 
         ));
     }
 }
+
+#[test]
+fn every_model_started_command_has_a_lifetime_because_waiting_is_not_budgeted() {
+    assert_eq!(DEFAULT_TIMEOUT_MS, 60 * 60 * 1000);
+    // Explicit yield (synchronous = false) and automatic yield both get the default.
+    assert_eq!(
+        launch_timeout_ms(None, false, false),
+        Some(DEFAULT_TIMEOUT_MS)
+    );
+    assert_eq!(
+        launch_timeout_ms(None, true, true),
+        Some(DEFAULT_TIMEOUT_MS)
+    );
+    assert_eq!(launch_timeout_ms(Some(5), true, true), Some(5));
+    // Only a direct synchronous call (run_js child, verifier) has no default.
+    assert_eq!(launch_timeout_ms(None, true, false), None);
+}

@@ -267,9 +267,7 @@ impl JobRegistry {
             validate_yield(ms, "start")?;
         }
         let auto_yield = ctx.shell_wait_policy == crate::executor::ShellWaitPolicy::AutoYield;
-        // A model start may become a continuing job that polls wait on until it
-        // ends, so it gets the same default lifetime as an explicit-yield job.
-        let timeout_ms = timeout_ms.or((!synchronous || auto_yield).then_some(DEFAULT_TIMEOUT_MS));
+        let timeout_ms = launch_timeout_ms(timeout_ms, synchronous, auto_yield);
         let started = tokio::time::Instant::now();
         // Created before the job exists and held for the whole wait: creating it
         // reserves input that is already pending for the next request.
@@ -400,20 +398,23 @@ impl JobRegistry {
             job: Arc::clone(&job),
             delivered: false,
         };
-        let ended = if yield_ms == Some(0) {
-            PollEnd::Reached
+        // Time this call spent blocked on the child (or on host input). It is
+        // reported as idle so the elapsed budget excludes it, exactly like a poll.
+        let (waited, ended) = if yield_ms == Some(0) {
+            (Duration::ZERO, PollEnd::Reached)
         } else if let Some(ms) = yield_ms {
             job.wait_for_event(None, input_wake, Duration::from_millis(ms))
                 .await
-                .1
         } else if ctx.shell_wait_policy == crate::executor::ShellWaitPolicy::UntilTerminal {
+            let waiting = tokio::time::Instant::now();
             job.until_terminal().await;
-            PollEnd::Reached
+            (waiting.elapsed(), PollEnd::Reached)
         } else {
             // The ten seconds run from the start of the call, not from here.
             let remaining = Duration::from_millis(AUTO_YIELD_MS).saturating_sub(started.elapsed());
-            job.wait_for_event(None, input_wake, remaining).await.1
+            job.wait_for_event(None, input_wake, remaining).await
         };
+        let idle_wait_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
         // Linearize terminal-vs-handoff under one state lock. Completion that
         // won this lock returns the legacy synchronous result; otherwise the
         // continuing handle is exposed and snapshotted atomically.
@@ -429,6 +430,10 @@ impl JobRegistry {
                     .final_result
                     .take()
                     .expect("synchronous completion is finalized once")
+                    .map(|mut result| {
+                        result.idle_wait_ms = idle_wait_ms;
+                        result
+                    })
             } else {
                 state.exposed = true;
                 // Whether the job runs is decided here, under the lock that
@@ -452,6 +457,7 @@ impl JobRegistry {
                 job.changed
                     .send_modify(|version| *version = version.wrapping_add(1));
                 launch.delivered = true;
+                result.idle_wait_ms = idle_wait_ms;
                 return Ok(result);
             }
         };
@@ -933,6 +939,14 @@ fn invalid(detail: &str) -> ToolError {
         detail: detail.into(),
     }
 }
+/// Lifetime of a started command. A model start may become a continuing job that
+/// polls wait on until it ends, so it gets the same default as an explicit-yield
+/// job. The elapsed budget excludes those waits (ADR 0042), so this limit is what
+/// stops a hung command; only a direct synchronous call has none.
+fn launch_timeout_ms(requested: Option<u64>, synchronous: bool, auto_yield: bool) -> Option<u64> {
+    requested.or((!synchronous || auto_yield).then_some(DEFAULT_TIMEOUT_MS))
+}
+
 pub(super) fn validate_yield(ms: u64, action: &str) -> Result<(), ToolError> {
     let max_ms = if matches!(action, "start" | "poll") {
         MAX_WAIT_YIELD_MS
