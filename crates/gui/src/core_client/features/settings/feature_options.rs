@@ -21,8 +21,6 @@ use workbench_protocol::namespaces::settings::{
 
 /// Days a step starts with when it is turned on after being off.
 const DEFAULT_DAYS: u32 = 7;
-const ESCALATION_RESELECT: &str =
-    "Escalation settings changed elsewhere. Select again after they refresh.";
 /// Room kept at the right of a card for its switch.
 const SWITCH_GUTTER: f32 = 56.0;
 const MODAL_WIDTH: f32 = 720.0;
@@ -95,6 +93,8 @@ struct Draft {
     delete: Step,
     /// The switch of idle compaction. Its thresholds and delays are edited in Model Settings.
     idle_enabled: bool,
+    /// The global sandbox review: the default of every thread that has no setting of its own.
+    escalation: SandboxEscalationFeature,
 }
 
 impl Draft {
@@ -108,6 +108,7 @@ impl Draft {
             archive: Step::of(saved.thread_cleanup.auto_archive_after_days),
             delete: Step::of(saved.thread_cleanup.archived_delete_after_days),
             idle_enabled: saved.idle_compaction.enabled,
+            escalation: saved.sandbox_escalation,
         }
     }
 
@@ -118,13 +119,24 @@ impl Draft {
         }
     }
 
+    /// Only the keys that differ, so a save never writes a value the person did not change.
+    fn escalation_patch(&self, saved: &SandboxEscalationFeature) -> Option<SandboxEscalationPatch> {
+        let patch = SandboxEscalationPatch {
+            mode: (self.escalation.mode != saved.mode).then_some(self.escalation.mode),
+            escalate_to_user_on_deny: (self.escalation.escalate_to_user_on_deny
+                != saved.escalate_to_user_on_deny)
+                .then_some(self.escalation.escalate_to_user_on_deny),
+        };
+        (!patch.is_empty()).then_some(patch)
+    }
+
     /// The sections that differ from `saved`, as one patch.
     fn patch(&self, saved: &FeatureValues) -> FeatureSettingsPatch {
         FeatureSettingsPatch {
             pull_requests: (self.pull_requests != saved.pull_requests)
                 .then_some(self.pull_requests),
             agent_web_tools: (self.web_tools != saved.agent_web_tools).then_some(self.web_tools),
-            sandbox_escalation: None,
+            sandbox_escalation: self.escalation_patch(&saved.sandbox_escalation),
             browser: (self.browser.wire() != saved.browser).then(|| self.browser.wire()),
             thread_cleanup: (self.cleanup() != saved.thread_cleanup).then(|| self.cleanup()),
             idle_compaction: (self.idle_enabled != saved.idle_compaction.enabled).then(|| {
@@ -157,6 +169,9 @@ impl Draft {
             cleanup.auto_archive_after_days != saved.thread_cleanup.auto_archive_after_days,
             cleanup.archived_delete_after_days != saved.thread_cleanup.archived_delete_after_days,
             self.idle_enabled != saved.idle_compaction.enabled,
+            self.escalation.mode != saved.sandbox_escalation.mode,
+            self.escalation.escalate_to_user_on_deny
+                != saved.sandbox_escalation.escalate_to_user_on_deny,
         ]
         .into_iter()
         .filter(|changed| *changed)
@@ -164,28 +179,19 @@ impl Draft {
     }
 }
 
-/// A global projection, never kept in a conversation or draft.
+/// The running global review setting, which the shield compares a thread with. Never kept in
+/// a conversation or draft.
 #[derive(Default)]
 pub(in crate::core_client) struct EscalationView {
     pub running: Option<SandboxEscalationFeature>,
-    pub saved_mode: Option<SandboxEscalationMode>,
-    pub editable: bool,
-    pub saving: bool,
     pub status: String,
-}
-
-#[derive(Default)]
-struct EscalationControl {
-    queued: Option<SandboxEscalationPatch>,
-    saving: Option<OperationId>,
-    status: String,
-    read_failed: bool,
 }
 
 /// The Features settings shared by the modal and the global shield.
 pub(super) struct FeatureOptions {
     open: bool,
-    escalation: EscalationControl,
+    /// The running settings could not be read.
+    read_failed: bool,
     stale: bool,
     in_flight: bool,
     pub(super) view: Option<FeatureSettingsView>,
@@ -203,7 +209,7 @@ impl Default for FeatureOptions {
     fn default() -> Self {
         Self {
             open: false,
-            escalation: EscalationControl::default(),
+            read_failed: false,
             stale: true,
             in_flight: false,
             view: None,
@@ -230,7 +236,6 @@ impl FeatureOptions {
     pub(super) fn reset(&mut self) {
         self.stale = true;
         self.in_flight = false;
-        self.escalation.queued = None;
     }
 
     pub(super) fn changed_elsewhere(&mut self) {
@@ -239,7 +244,7 @@ impl FeatureOptions {
 
     fn view_arrived(&mut self, result: Result<QueryReply, FeatureError>) {
         self.in_flight = false;
-        self.escalation.read_failed = true;
+        self.read_failed = true;
         let view = match result {
             Ok(QueryReply::Settings(SettingsReply::FeatureSettings(view))) => *view,
             Ok(_) => return,
@@ -248,7 +253,7 @@ impl FeatureOptions {
                 return;
             }
         };
-        self.escalation.read_failed = false;
+        self.read_failed = false;
         // What tracking is now on in the running core decides what the PR tab shows.
         if self.view.as_ref().is_some_and(|old| {
             old.running.pull_requests.enabled != view.running.pull_requests.enabled
@@ -284,64 +289,21 @@ impl FeatureOptions {
 impl SettingsFeature {
     pub(in crate::core_client) fn escalation_view(&self) -> EscalationView {
         let features = &self.features;
-        let escalation = &features.escalation;
-        let saving = escalation.saving.is_some() || escalation.queued.is_some();
-        let ready = !features.stale && !features.in_flight && !escalation.read_failed && !saving;
+        let ready = !features.stale && !features.in_flight && !features.read_failed;
         let view = features.view.as_ref().filter(|_| ready);
         EscalationView {
-            running: view.map(|view| view.running.sandbox_escalation),
-            saved_mode: view.map(|view| view.saved.sandbox_escalation.mode),
-            editable: features.saving.is_none() && view.is_some_and(|view| view.problem.is_none()),
-            saving,
-            status: if escalation.read_failed {
-                "Could not read the running escalation settings."
+            running: view
+                .filter(|view| view.problem.is_none())
+                .map(|view| view.running.sandbox_escalation),
+            status: if features.read_failed {
+                "Could not read the running sandbox review setting."
             } else if view.is_some_and(|view| view.problem.is_some()) {
-                "The configuration could not be read. Fix it before changing escalation."
+                "The configuration could not be read."
             } else {
-                &escalation.status
+                ""
             }
             .to_owned(),
         }
-    }
-
-    pub(in crate::core_client) fn queue_escalation(&mut self, patch: SandboxEscalationPatch) {
-        if self.escalation_view().editable && !patch.is_empty() {
-            self.features.escalation.queued = Some(patch);
-        }
-    }
-
-    fn send_queued_escalation(&mut self, ctx: &mut FeatureContext<'_>) {
-        let Some(patch) = self.features.escalation.queued.take() else {
-            return;
-        };
-        if !self.escalation_view().editable {
-            self.features.escalation.status = ESCALATION_RESELECT.into();
-            return;
-        }
-        let Some(view) = &self.features.view else {
-            return;
-        };
-        // A mode selection changes only that key; fallback is available only in Auto.
-        if patch.escalate_to_user_on_deny.is_some()
-            && view.running.sandbox_escalation.mode != SandboxEscalationMode::Auto
-        {
-            return;
-        }
-        let operation_id = new_operation();
-        let expected_revision = view.revision.clone();
-        self.features.escalation.saving = Some(operation_id.clone());
-        self.features.escalation.status.clear();
-        self.send(
-            ctx,
-            SettingsCommand::SaveFeatureSettings(SaveFeatureSettings {
-                operation_id,
-                expected_revision,
-                changes: FeatureSettingsPatch {
-                    sandbox_escalation: Some(patch),
-                    ..Default::default()
-                },
-            }),
-        );
     }
 
     /// Opens the Features modal, with what the core holds read again.
@@ -366,12 +328,6 @@ impl SettingsFeature {
 
     /// The ends of a save that did not reach the core, or whose outcome was lost.
     pub(super) fn feature_save_dropped(&mut self, id: &OperationId, note: Option<String>) {
-        if self.features.escalation.saving.as_ref() == Some(id) {
-            self.features.escalation.saving = None;
-            self.features.stale = true;
-            self.features.escalation.status = note.unwrap_or_default();
-            return;
-        }
         if self.compaction_save_dropped(id, note.clone()) {
             return;
         }
@@ -391,20 +347,6 @@ impl SettingsFeature {
         state: OperationState,
         message: Option<String>,
     ) {
-        if self.features.escalation.saving.as_ref() == Some(id) {
-            self.features.escalation.saving = None;
-            self.features.stale = true;
-            self.features.escalation.status = match state {
-                OperationState::Ready => message.unwrap_or_default(),
-                OperationState::Failed {
-                    code: ErrorCode::StaleRevision,
-                } => ESCALATION_RESELECT.into(),
-                OperationState::Failed { code } => super::failed_text(code, message.as_deref()),
-                OperationState::Cancelled { reason } => super::cancelled_text(reason).into(),
-                OperationState::Pending => unreachable!("only final states are handled here"),
-            };
-            return;
-        }
         if self.compaction_save_ended(id, state, message.clone()) {
             return;
         }
@@ -443,7 +385,6 @@ impl SettingsFeature {
         if std::mem::take(&mut self.features.refresh_pull_requests) {
             ctx.pull_request(PullRequestIntent::Refresh);
         }
-        self.send_queued_escalation(ctx);
         // The composer uses the same projection even when neither settings modal is open.
         if (self.composer_shield || self.features.open || self.modal.is_some())
             && self.features.stale
@@ -633,6 +574,93 @@ fn step_row(ui: &mut egui::Ui, step: &mut Step, before: &str, after: &str, label
         });
         ui.label(after);
     });
+}
+
+/// The four modes with the words both the Features card and the thread dialog show.
+pub(in crate::core_client) const REVIEW_MODES: [(SandboxEscalationMode, &str, &str); 4] = [
+    (
+        SandboxEscalationMode::Auto,
+        "Auto",
+        "Review purpose and safety",
+    ),
+    (SandboxEscalationMode::User, "Ask me", "Confirm every time"),
+    (
+        SandboxEscalationMode::Off,
+        "Deny",
+        "Block calls that need escalation",
+    ),
+    (
+        SandboxEscalationMode::Yolo,
+        "Yolo",
+        "No review or confirmation",
+    ),
+];
+
+pub(in crate::core_client) const REVIEW_FALLBACK: &str =
+    "Ask me when automatic review denies a call";
+pub(in crate::core_client) const REVIEW_FALLBACK_HELP: &str =
+    "Only used in Auto mode. Your choice is kept when you switch modes.";
+pub(in crate::core_client) const YOLO_WARNING: &str =
+    "Yolo skips execution review. Independent safety checks still apply.";
+
+/// The short name of a mode, as the composer shows it.
+pub(in crate::core_client) fn review_mode_name(mode: SandboxEscalationMode) -> &'static str {
+    REVIEW_MODES
+        .iter()
+        .find(|(candidate, ..)| *candidate == mode)
+        .map_or("", |(_, name, _)| name)
+}
+
+/// The four modes and the fallback box over `value`; says whether the person clicked one, a
+/// mode already in force included (it still pins a thread to it).
+pub(in crate::core_client) fn review_choices(
+    ui: &mut egui::Ui,
+    value: &mut SandboxEscalationFeature,
+) -> bool {
+    let mut changed = false;
+    for (mode, name, help) in REVIEW_MODES {
+        let text = format!("{name} \u{2014} {help}");
+        let text = if mode == SandboxEscalationMode::Yolo {
+            egui::RichText::new(text).color(palette().WARNING_FG)
+        } else {
+            egui::RichText::new(text)
+        };
+        if ui.radio(value.mode == mode, text).clicked() {
+            value.mode = mode;
+            changed = true;
+        }
+    }
+    if value.mode == SandboxEscalationMode::Yolo {
+        ui.label(muted(YOLO_WARNING));
+    }
+    let auto = value.mode == SandboxEscalationMode::Auto;
+    let mut fallback = value.escalate_to_user_on_deny;
+    let response = ui
+        .add_enabled(auto, egui::Checkbox::new(&mut fallback, REVIEW_FALLBACK))
+        .on_disabled_hover_text(REVIEW_FALLBACK_HELP);
+    if response.changed() {
+        value.escalate_to_user_on_deny = fallback;
+        changed = true;
+    }
+    changed
+}
+
+fn sandbox_review_card(ui: &mut egui::Ui, options: &mut FeatureOptions, editable: bool) {
+    let Some(draft) = &mut options.draft else {
+        return;
+    };
+    let escalation = &mut draft.escalation;
+    card(
+        ui,
+        (icons::SHIELD, "Sandbox review"),
+        false,
+        "How a call that needs to leave the sandbox is reviewed. This is the default of every thread; a thread can set its own from the shield in its composer. Applied to the running core as soon as it is saved.",
+        None,
+        editable,
+        |ui| {
+            review_choices(ui, escalation);
+        },
+    );
 }
 
 fn pull_request_card(
@@ -997,6 +1025,7 @@ fn draw_body(
                     *action = Some(Action::Restart);
                 }
                 let pending = |section| view.restart_pending.contains(&section);
+                sandbox_review_card(ui, options, !busy);
                 pull_request_card(ui, options, pending(FeatureSection::PullRequests), !busy);
                 web_tools_card(ui, options, pending(FeatureSection::AgentWebTools), !busy);
                 browser_card(ui, options, true, !busy);

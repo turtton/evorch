@@ -1,0 +1,362 @@
+//! The sandbox review of one conversation: the shield in the composer's row, the dialog it
+//! opens, the notice of a Yolo that was carried over, and what the first message of a new
+//! conversation asks the core for.
+//!
+//! The global setting is edited in Features. Here a thread is given its own setting or
+//! released from it. A conversation the core does not have yet keeps the person's choice as a
+//! draft of its own screen; nothing reaches the core before the first message, so looking at
+//! the dialog never creates a thread.
+use egui::Ui;
+use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::namespaces::settings::{SandboxEscalationFeature, SandboxEscalationMode};
+use workbench_protocol::namespaces::workspace::{
+    NewThreadReview, ThreadReviewOrigin, ThreadSandboxReview,
+};
+
+use super::{ConversationIo, ConversationPane};
+use crate::core_client::features::settings::{review_choices, review_mode_name};
+use crate::core_client::shell::Effect;
+use crate::theme::icons;
+use crate::theme::text::{h3, muted};
+use crate::theme::tokens::*;
+
+/// What the screen knows of the selected conversation's setting; set every frame.
+#[derive(Default)]
+pub(in crate::core_client) struct ReviewView {
+    /// The conversation the core has: its own setting, once its detail was read (the outer
+    /// `None` is "not read yet", which is not "follows the global setting").
+    pub thread: Option<Option<ThreadSandboxReview>>,
+    /// A choice of this thread waits for the core.
+    pub pending: bool,
+    /// A new conversation: what the project's next thread starts with, once the core said.
+    pub default: Option<Option<SandboxEscalationFeature>>,
+}
+
+/// The choice made on a new conversation's screen, kept until its first message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::core_client) enum DraftReview {
+    Set(SandboxEscalationFeature),
+    Reset,
+}
+
+/// Where the setting in force comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The thread has none of its own.
+    Global,
+    /// A person chose it for this thread.
+    Own,
+    /// It was copied when the thread was created.
+    Carried,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Standing {
+    value: SandboxEscalationFeature,
+    source: Source,
+}
+
+/// The setting in force for the selected conversation, or `None` while it is not known.
+fn standing(
+    pane: &ConversationPane,
+    io: &ConversationIo<'_>,
+    thread: &ThreadId,
+    exists: bool,
+) -> Option<Standing> {
+    let global = io.escalation.running;
+    let following = |source| global.map(|value| Standing { value, source });
+    let held = |review: ThreadSandboxReview| match review.origin {
+        ThreadReviewOrigin::Explicit => Standing {
+            value: review.value,
+            source: Source::Own,
+        },
+        ThreadReviewOrigin::Inherited => Standing {
+            value: review.value,
+            source: Source::Carried,
+        },
+    };
+    if exists {
+        return match pane.review.thread? {
+            Some(review) => Some(held(review)),
+            None => following(Source::Global),
+        };
+    }
+    match pane.draft_reviews.get(thread.as_str()) {
+        Some(DraftReview::Set(value)) => Some(Standing {
+            value: *value,
+            source: Source::Own,
+        }),
+        Some(DraftReview::Reset) => following(Source::Global),
+        None => match pane.review.default? {
+            Some(value) => Some(Standing {
+                value,
+                source: Source::Carried,
+            }),
+            None => following(Source::Global),
+        },
+    }
+}
+
+/// What the first message of a new conversation tells the core about its setting: the
+/// person's choice, or the default the screen showed (a precondition, not a value). `None`
+/// while that default is not known: the message waits for it.
+pub(super) fn creation(pane: &ConversationPane, thread: &ThreadId) -> Option<NewThreadReview> {
+    Some(match pane.draft_reviews.get(thread.as_str()) {
+        Some(DraftReview::Set(value)) => NewThreadReview::Set { value: *value },
+        Some(DraftReview::Reset) => NewThreadReview::Reset,
+        None => NewThreadReview::Inherit {
+            expected_default: pane.review.default?,
+        },
+    })
+}
+
+pub(super) const WAITING_FOR_DEFAULT: &str =
+    "Reading the project's sandbox review default. Send again in a moment.";
+
+fn label(value: SandboxEscalationFeature) -> String {
+    let name = review_mode_name(value.mode);
+    if value.mode == SandboxEscalationMode::Auto && value.escalate_to_user_on_deny {
+        format!("{name}, ask me when denied")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// What the shield shows, taken before the row is laid out.
+pub(super) struct ShieldView {
+    current: Option<Standing>,
+    connected: bool,
+    status: String,
+}
+
+pub(super) fn shield_view(
+    pane: &ConversationPane,
+    io: &ConversationIo<'_>,
+    thread: &ThreadId,
+    exists: bool,
+) -> ShieldView {
+    ShieldView {
+        current: standing(pane, io, thread, exists).filter(|_| io.connected),
+        connected: io.connected,
+        status: io.escalation.status.clone(),
+    }
+}
+
+/// The shield: the mode in force, a dot when the thread has a setting of its own. The row
+/// never says where a carried-over setting came from. True when it was pressed.
+pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
+    let current = view.current;
+    let (text, accessible) = match current {
+        None => (
+            if view.connected {
+                "unavailable"
+            } else {
+                "disconnected"
+            }
+            .to_owned(),
+            "Sandbox review: unavailable".to_owned(),
+        ),
+        Some(now) => {
+            let name = review_mode_name(now.value.mode).to_owned();
+            let own = match now.source {
+                Source::Global => "follows the global setting",
+                Source::Own | Source::Carried => "own setting for this thread",
+            };
+            (name, format!("Sandbox review: {}, {own}", label(now.value)))
+        }
+    };
+    let mut caption = egui::RichText::new(icons::with_icon(icons::SHIELD, text));
+    if let Some(now) = current {
+        if now.value.mode == SandboxEscalationMode::Yolo {
+            caption = caption.color(palette().WARNING_FG);
+        } else if now.source != Source::Global {
+            caption = caption.color(palette().ACCENT);
+        }
+    }
+    let response = ui
+        .add_enabled(current.is_some(), egui::Button::new(caption))
+        .on_hover_text("Sandbox review of this thread")
+        .on_disabled_hover_text(if view.status.is_empty() {
+            "Sandbox review of this thread"
+        } else {
+            view.status.as_str()
+        });
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, current.is_some(), &accessible)
+    });
+    if current.is_some_and(|now| now.source != Source::Global) {
+        ui.label(
+            egui::RichText::new("\u{25CF}")
+                .size(FONT_SMALL)
+                .color(palette().ACCENT),
+        );
+    }
+    response.clicked()
+}
+
+/// The line under the row when the conversation starts in Yolo without anyone choosing it
+/// for this thread: shown without opening anything, and not by colour alone.
+pub(super) fn carried_yolo_notice(
+    ui: &mut Ui,
+    pane: &ConversationPane,
+    io: &ConversationIo<'_>,
+    thread: &ThreadId,
+    exists: bool,
+) {
+    let Some(now) = standing(pane, io, thread, exists) else {
+        return;
+    };
+    if now.source != Source::Carried || now.value.mode != SandboxEscalationMode::Yolo {
+        return;
+    }
+    let notice = ui.add(
+        egui::Label::new(
+            egui::RichText::new(icons::with_icon(
+                icons::WARNING,
+                "Starts in Yolo. Review and confirmation before execution are skipped.",
+            ))
+            .color(palette().WARNING_FG),
+        )
+        .wrap(),
+    );
+    notice.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            "Warning: starts in Yolo. Review and confirmation before execution are skipped.",
+        )
+    });
+}
+
+/// The dialog of the selected conversation, while it is open.
+pub(super) fn dialog(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    io: &ConversationIo<'_>,
+    project: &ProjectId,
+    thread: &ThreadId,
+    exists: bool,
+    effects: &mut Vec<Effect>,
+) {
+    let _ = project;
+    match &pane.review_dialog {
+        None => return,
+        Some(open) if open != thread => {
+            pane.review_dialog = None;
+            return;
+        }
+        Some(_) => {}
+    }
+    let Some(now) = standing(pane, io, thread, exists).filter(|_| io.connected) else {
+        pane.review_dialog = None;
+        return;
+    };
+    // What the person is looking at; a choice is decided on this, not on a newer value.
+    let seen = if exists {
+        pane.review.thread.flatten()
+    } else {
+        None
+    };
+    let editable = io.connected && !pane.review.pending;
+    let mut choice: Option<Option<SandboxEscalationFeature>> = None;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new("sandbox-review-dialog"))
+        .backdrop_color(palette().OVERLAY)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(420.0);
+            ui.label(h3("Sandbox review"));
+            ui.add_space(SP_1);
+            let (state, hint) = match now.source {
+                Source::Global => (
+                    "This thread follows the global setting.",
+                    "Choose a mode to give this thread its own.",
+                ),
+                Source::Own => (
+                    "This thread has its own setting.",
+                    "The global setting does not change it.",
+                ),
+                Source::Carried => (
+                    "Carried over when this thread was created.",
+                    "It is this thread's own copy now; the global setting does not change it.",
+                ),
+            };
+            ui.label(state);
+            ui.label(muted(hint));
+            ui.label(muted(format!(
+                "Global setting: {}",
+                io.escalation
+                    .running
+                    .map_or_else(|| "unavailable".to_owned(), label)
+            )));
+            ui.separator();
+            ui.add_enabled_ui(editable, |ui| {
+                let mut edited = now.value;
+                if review_choices(ui, &mut edited) {
+                    choice = Some(Some(edited));
+                }
+            });
+            ui.label(muted(
+                "Your choice is also used for the next new thread in this project.",
+            ));
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                let reset = ui
+                    .add_enabled(
+                        editable && now.source != Source::Global,
+                        egui::Button::new(icons::with_icon(
+                            icons::ARROW_COUNTER_CLOCKWISE,
+                            "Follow the global setting",
+                        )),
+                    )
+                    .on_hover_text("Also clears what the next new thread in this project starts with")
+                    .on_disabled_hover_text("This thread already follows the global setting");
+                reset.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        editable && now.source != Source::Global,
+                        "Follow the global setting and clear the next thread's default",
+                    )
+                });
+                if reset.clicked() {
+                    choice = Some(None);
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+            ui.label(muted(
+                "Follow the global setting also clears what the next new thread in this project starts with.",
+            ));
+        });
+    if modal.should_close() {
+        close = true;
+    }
+    if let Some(value) = choice {
+        if exists {
+            // Nothing to say when the thread already holds exactly this choice.
+            let unchanged = value.is_some_and(|value| {
+                seen.is_some_and(|held| {
+                    held.origin == ThreadReviewOrigin::Explicit && held.value == value
+                })
+            });
+            if !unchanged {
+                effects.push(Effect::SandboxReview {
+                    thread: thread.clone(),
+                    value,
+                    seen,
+                });
+            }
+        } else {
+            pane.draft_reviews.insert(
+                thread.to_string(),
+                match value {
+                    Some(value) => DraftReview::Set(value),
+                    None => DraftReview::Reset,
+                },
+            );
+        }
+    }
+    if close {
+        pane.review_dialog = None;
+    }
+}

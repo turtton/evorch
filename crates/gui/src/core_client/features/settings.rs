@@ -59,8 +59,10 @@ mod rows;
 mod setup;
 mod setup_diagnostics;
 use self::providers::{LoginAfterSave, ProviderAction};
-pub(in crate::core_client) use feature_options::EscalationView;
 use feature_options::FeatureOptions;
+pub(in crate::core_client) use feature_options::{
+    EscalationView, review_choices, review_mode_name,
+};
 use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;
 use provider_form::{FormAction, FormKind, ProviderForm};
@@ -76,8 +78,6 @@ pub enum SettingsIntent {
     ConfigFile,
     /// Open the Features modal.
     Features,
-    /// Apply a partial edit from the global shield next to the composer.
-    SandboxEscalation(workbench_protocol::namespaces::settings::SandboxEscalationPatch),
     /// Bring the Restart tab forward (from the Features modal's band).
     RestartCore,
     SetupAssistant,

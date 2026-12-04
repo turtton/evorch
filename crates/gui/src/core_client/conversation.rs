@@ -55,6 +55,7 @@ mod eval_approval;
 mod mentions;
 mod new_chat;
 mod queue;
+mod review;
 mod skills;
 mod slash;
 
@@ -82,6 +83,12 @@ pub struct ConversationPane {
     model_thread: Option<ThreadId>,
     model_saving: bool,
     draft_model_choices: BTreeMap<String, workbench_protocol::commands::ModelChoice>,
+    /// What the selected conversation's sandbox review looks like to the core, as of the last frame.
+    review: review::ReviewView,
+    /// The sandbox review chosen on each new conversation's screen, until its first message.
+    draft_reviews: BTreeMap<String, review::DraftReview>,
+    /// The conversation whose sandbox review dialog is open.
+    review_dialog: Option<ThreadId>,
     answers: BTreeMap<String, String>,
     /// The questions beyond the oldest are listed above the composer too.
     questions_expanded: bool,
@@ -126,6 +133,9 @@ impl Default for ConversationPane {
             model_thread: None,
             model_saving: false,
             draft_model_choices: Default::default(),
+            review: Default::default(),
+            draft_reviews: Default::default(),
+            review_dialog: None,
             answers: BTreeMap::new(),
             questions_expanded: false,
             attachment_io: AttachmentIo::default(),
@@ -162,6 +172,24 @@ impl ConversationPane {
             self.request_composer_focus();
         }
         change
+    }
+
+    /// What the core said of the selected conversation's sandbox review. A conversation the core
+    /// has takes the place of its screen's draft.
+    pub(super) fn sync_review(
+        &mut self,
+        detail: Option<&workbench_protocol::namespaces::workspace::ThreadDetail>,
+        pending: bool,
+        default: Option<Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>>,
+    ) {
+        self.review = review::ReviewView {
+            thread: detail.map(|detail| detail.sandbox_review),
+            pending,
+            default,
+        };
+        if let Some(detail) = detail {
+            self.draft_reviews.remove(detail.thread.as_str());
+        }
     }
 
     pub(super) fn sync_model_picker(

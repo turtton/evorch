@@ -4,7 +4,7 @@
 //! left and Stop, Queue and Send on its right.
 use egui::Ui;
 use workbench_protocol::namespaces::execution::AskBtw;
-use workbench_protocol::namespaces::settings::{SandboxEscalationMode, SandboxEscalationPatch};
+
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*};
 
@@ -15,10 +15,7 @@ use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
 use crate::core_client::connection::Action;
-use crate::core_client::features::{
-    Navigation,
-    settings::{EscalationView, SettingsIntent},
-};
+use crate::core_client::features::Navigation;
 use crate::core_client::shell::Effect;
 use crate::panes::attachment_widgets::{
     AttachmentRowStatus, AttachmentRowView, attach_plus_button, attachment_chips, preparing,
@@ -242,12 +239,15 @@ pub(super) fn composer(
                 // The core takes the role when the root run starts and no switch after
                 // it, so the button shows that run's role (the composer's own while
                 // the current root is not known) and waits for a new conversation.
+                let exists = io.cache.threads.contains_key(thread.as_str());
+                let shield = super::review::shield_view(pane, io, thread, exists);
+                let mut shield_pressed = false;
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
                 if let Some(choice) =
                     selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
                         Slot::Before => {
-                            escalation_shield(ui, &io.escalation, io.connected, effects);
+                            shield_pressed |= super::review::shield(ui, &shield);
                         }
                         Slot::After => {
                             if let Some(model) = reminders {
@@ -267,6 +267,11 @@ pub(super) fn composer(
                         pane.model_choice = choice;
                     }
                 }
+                if shield_pressed {
+                    pane.review_dialog = Some(thread.clone());
+                }
+                super::review::carried_yolo_notice(ui, pane, io, thread, exists);
+                super::review::dialog(ui, pane, io, project, thread, exists, effects);
                 let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
                 if !lists.is_empty() {
                     effects.push(Effect::ModelLists(lists));
@@ -518,107 +523,6 @@ fn selectors(
     .inner
 }
 
-fn escalation_shield(
-    ui: &mut Ui,
-    view: &EscalationView,
-    connected: bool,
-    effects: &mut Vec<Effect>,
-) {
-    use SandboxEscalationMode::{Auto, Off, User, Yolo};
-    const SCOPE: &str = "Escalation policy applies to all projects and threads.";
-    // The row shows only the mode beside the shield glyph; the accessible name and the
-    // tooltip keep naming the escalation policy.
-    let (label, current) = match (connected, view.saving, view.running) {
-        (false, _, _) => ("disconnected", None),
-        (true, true, _) => ("saving…", None),
-        (true, false, Some(value)) => (
-            match value.mode {
-                Auto => "Auto",
-                User => "Ask me",
-                Off => "Deny",
-                Yolo => "Yolo",
-            },
-            Some(value),
-        ),
-        _ => ("unavailable", None),
-    };
-    let accessible = format!("Escalation: {label}");
-    let editable = view.editable && current.is_some();
-    let tip = if view.status.is_empty() || !connected {
-        SCOPE.to_owned()
-    } else {
-        format!("{SCOPE}\n{}", view.status)
-    };
-    let response = ui
-        .add_enabled(
-            editable,
-            egui::Button::new(icons::with_icon(icons::SHIELD, label)),
-        )
-        .on_hover_text(&tip)
-        .on_disabled_hover_text(&tip);
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, editable, &accessible));
-    if !editable {
-        return;
-    }
-    let Some(value) = current else {
-        return;
-    };
-    egui::Popup::menu(&response).show(|ui| {
-        ui.set_max_width(270.0);
-        ui.label(SCOPE);
-        if !view.status.is_empty() {
-            ui.colored_label(palette().WARNING_FG, &view.status);
-        }
-        ui.separator();
-        for (mode, text) in [
-            (Auto, "Auto — Review purpose and safety"),
-            (User, "Ask me — Confirm every time"),
-            (Off, "Deny — Block calls that need escalation"),
-            (Yolo, "Yolo — No review or confirmation"),
-        ] {
-            let selected = mode == value.mode;
-            let text = if mode == Yolo {
-                egui::RichText::new(text).color(palette().WARNING_FG)
-            } else {
-                egui::RichText::new(text)
-            };
-            if ui.selectable_label(selected, text).clicked()
-                && (!selected || view.saved_mode != Some(mode))
-            {
-                effects.push(Effect::Settings(SettingsIntent::SandboxEscalation(
-                    SandboxEscalationPatch {
-                        mode: Some(mode),
-                        ..Default::default()
-                    },
-                )));
-            }
-        }
-        ui.small(
-            "Warning: Yolo skips execution review globally. Independent safety checks still apply.",
-        );
-        ui.separator();
-        let mut fallback = value.escalate_to_user_on_deny;
-        if ui
-            .add_enabled(
-                value.mode == Auto,
-                egui::Checkbox::new(&mut fallback, "Ask me when automatic review denies a call"),
-            )
-            .on_disabled_hover_text(
-                "Only used in Auto mode. Your choice is kept when you switch modes.",
-            )
-            .changed()
-        {
-            effects.push(Effect::Settings(SettingsIntent::SandboxEscalation(
-                SandboxEscalationPatch {
-                    escalate_to_user_on_deny: Some(fallback),
-                    ..Default::default()
-                },
-            )));
-        }
-    });
-}
-
 /// The "+" left of the input opens the file picker; it waits while the thread's
 /// message is being sent, as pasted and dropped files do.
 fn attach_button(
@@ -790,7 +694,14 @@ fn submit(
         Outcome::Chat => {}
         // As a message, the text stays until the core accepts it, so a refused
         // command keeps it; the files wait for the next message (see `takes_files`).
-        Outcome::Command(command) => {
+        Outcome::Command(mut command) => {
+            if let Command::Conversation(ConversationCommand::CreateGoal(goal)) = &mut *command {
+                let Some(review) = super::review::creation(pane, thread) else {
+                    pane.notice(thread, super::review::WAITING_FOR_DEFAULT.into());
+                    return;
+                };
+                goal.thread_review = Some(review);
+            }
             effects.push(Effect::send(Action::Command {
                 command: *command,
                 draft: Some((thread.to_string(), draft.revision)),
@@ -874,6 +785,15 @@ fn submit(
             return;
         }
     };
+    let thread_review = if exists {
+        None
+    } else {
+        let Some(review) = super::review::creation(pane, thread) else {
+            pane.notice(thread, super::review::WAITING_FOR_DEFAULT.into());
+            return;
+        };
+        Some(review)
+    };
     let chat = SendChat {
         project: project.clone(),
         thread: thread.clone(),
@@ -891,7 +811,7 @@ fn submit(
             }
         },
         fork_seed: None,
-        thread_review: None,
+        thread_review,
     };
     let command = if exists {
         Command::Conversation(ConversationCommand::SendChat(chat))

@@ -1047,6 +1047,50 @@ mod tests {
         assert_ne!(fingerprint, policy_fingerprint(&fallback).unwrap());
     }
 
+    struct Unused;
+    #[async_trait::async_trait]
+    impl crate::AgentModel for Unused {
+        fn selected_model(&self, _: crate::Role, _: Option<&str>) -> String {
+            "unused".into()
+        }
+        async fn complete(
+            &self,
+            _: &crate::AgentInvocationContext,
+            _: crate::Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+            unreachable!("the fingerprint test makes no request")
+        }
+    }
+
+    // Given: a thread pinned to a pair / When: only the global pair changes
+    // Then: the pinned thread's authority, as the handoff compares it, is the same, while a
+    // thread that follows the global pair and a change of the pin are seen
+    #[test]
+    fn a_handoff_compares_the_threads_effective_pair_not_the_global_one() {
+        use config::EscalationApproval::{Auto, Off, Yolo};
+        let bus = std::sync::Arc::new(event_bus::EventBus::new(8));
+        let runtime = crate::AgentRuntime::new(
+            bus.clone(),
+            std::sync::Arc::new(crate::runtime::ToolExecutor::new(bus)),
+            std::sync::Arc::new(Unused),
+        );
+        let fingerprint = |thread: Option<&str>| {
+            policy_fingerprint(&runtime.execution_policy_for_thread(crate::Role::Worker, thread))
+                .unwrap()
+        };
+        runtime.set_sandbox_escalation(Auto, false);
+        runtime.set_thread_sandbox_review("pinned", Some((Off, false)));
+        let pinned = fingerprint(Some("pinned"));
+        let following = fingerprint(Some("following"));
+        runtime.set_sandbox_escalation(Yolo, true);
+        assert_eq!(pinned, fingerprint(Some("pinned")));
+        assert_ne!(following, fingerprint(Some("following")));
+        runtime.set_thread_sandbox_review("pinned", Some((Yolo, false)));
+        assert_ne!(pinned, fingerprint(Some("pinned")));
+    }
+
     fn sent(tool: &ToolSpec, lite: bool) -> serde_json::Value {
         let mut request: ChatRequest = serde_json::from_value(serde_json::json!({
             "model": "gpt-6-astra",

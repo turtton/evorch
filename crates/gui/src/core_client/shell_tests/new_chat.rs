@@ -561,3 +561,169 @@ fn several_root_runs_lock_the_role_before_the_current_one_is_known() {
     let fresh = screen.harness.get_by_label("Role: Worker");
     assert!(!fresh.accesskit_node().is_disabled());
 }
+
+// The sandbox review of a conversation the core does not have yet.
+
+use std::collections::BTreeMap;
+use workbench_protocol::namespaces::settings::SandboxEscalationMode::{self, Auto, Off, Yolo};
+use workbench_protocol::namespaces::workspace::NewThreadReview;
+
+/// A window with `default` as what the project's next thread starts with and Auto running.
+fn review_window(size: egui::Vec2, default: Option<SandboxEscalationMode>) -> Screen {
+    THREAD_REVIEWS.with_borrow_mut(BTreeMap::clear);
+    NEW_THREAD_DEFAULT.with_borrow_mut(|held| *held = default.map(composer::review_value));
+    let mut screen = screen(size);
+    composer::answer_global_review(&mut screen, Auto);
+    screen
+}
+
+fn creation_of(commands: &[Command]) -> Option<NewThreadReview> {
+    match commands {
+        [Command::Conversation(ConversationCommand::CreateExecution(chat))] => {
+            chat.thread_review.clone()
+        }
+        [Command::Conversation(ConversationCommand::CreateGoal(goal))] => {
+            goal.thread_review.clone()
+        }
+        other => panic!("one creation expected: {other:?}"),
+    }
+}
+
+// Given: a project whose next thread starts in Yolo, and its new-conversation screen, at a usual
+//        and at a narrow width
+// When: the screen is opened, the shield is looked at, and the first message is sent untouched
+// Then: the warning is shown with no dialog open and before anything is sent, the shield has no
+//       "Carried over" tag, looking sends nothing, and the creation carries the default that was
+//       shown as a precondition, not as a value chosen
+#[test]
+fn a_carried_yolo_is_warned_of_before_the_first_message_and_sent_as_the_default_shown() {
+    for (width, tag) in [(1440.0, "wide"), (520.0, "narrow")] {
+        let mut screen = review_window(egui::vec2(width, 900.0), Some(Yolo));
+        let opened = screen.open_new_conversation("evorch");
+        assert!(commands_of(opened).is_empty(), "opening creates nothing");
+        screen
+            .harness
+            .get_by_label_contains("Warning: starts in Yolo");
+        screen
+            .harness
+            .get_by_label("Sandbox review: Yolo, own setting for this thread");
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Carried over")
+                .is_none()
+        );
+        screen.capture(&format!("new-yolo-{tag}"));
+        screen.type_in_composer("hello");
+        screen.press(Key::Enter);
+        let sent = commands_of(screen.settle());
+        assert_eq!(
+            creation_of(&sent),
+            Some(NewThreadReview::Inherit {
+                expected_default: Some(composer::review_value(Yolo))
+            })
+        );
+    }
+}
+
+// Given: a new conversation of a project whose next thread starts in Yolo
+// When: Deny is chosen in the dialog, then "Follow the global setting"; the message is sent after each
+// Then: nothing reaches the core while the dialog is used, the dialog's choice is what the first
+//       message carries, and a draft of one screen is not seen by the next screen of the project
+#[test]
+fn a_choice_on_a_new_conversation_waits_for_its_first_message() {
+    let size = egui::vec2(1440.0, 900.0);
+    let mut screen = review_window(size, Some(Yolo));
+    screen.open_new_conversation("evorch");
+    screen
+        .harness
+        .get_by_label("Sandbox review: Yolo, own setting for this thread")
+        .click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::RadioButton,
+            "Deny \u{2014} Block calls that need escalation",
+        )
+        .click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Close").click();
+    screen.harness.run_steps(3);
+    assert!(
+        commands_of(screen.settle()).is_empty() && composer::review_sets(&mut screen).is_empty(),
+        "nothing is sent before the first message"
+    );
+    screen
+        .harness
+        .get_by_label("Sandbox review: Deny, own setting for this thread");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Warning: starts in Yolo")
+            .is_none(),
+        "the person chose Deny: no Yolo is carried over"
+    );
+    screen.type_in_composer("first");
+    screen.press(Key::Enter);
+    let sent = commands_of(screen.settle());
+    assert_eq!(
+        creation_of(&sent),
+        Some(NewThreadReview::Set {
+            value: composer::review_value(Off)
+        })
+    );
+
+    let mut screen = review_window(size, Some(Yolo));
+    screen.open_new_conversation("evorch");
+    screen
+        .harness
+        .get_by_label("Sandbox review: Yolo, own setting for this thread")
+        .click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Follow the global setting and clear the next thread's default")
+        .click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Close").click();
+    screen.harness.run_steps(3);
+    screen.type_in_composer("/goal ship it");
+    screen.press(Key::Enter);
+    let sent = commands_of(screen.settle());
+    assert_eq!(creation_of(&sent), Some(NewThreadReview::Reset));
+    assert!(matches!(
+        sent.as_slice(),
+        [Command::Conversation(ConversationCommand::CreateGoal(_))]
+    ));
+}
+
+// Given: a new conversation of a project nothing has asked the default of yet
+// When: the screen is drawn before the core answered, and a message is sent
+// Then: the shield says it is unavailable (not that it follows the global setting), nothing is
+//       sent, and the message keeps waiting with a notice until the default is known
+#[test]
+fn an_unread_default_is_not_shown_as_following_the_global_setting() {
+    let mut screen = review_window(egui::vec2(1440.0, 900.0), None);
+    screen.harness.get_by_label("New thread in website").click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Sandbox review: unavailable");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("follows the global setting")
+            .is_none()
+    );
+    screen.type_in_composer("hello");
+    screen.press(Key::Enter);
+    screen.harness.run_steps(3);
+    assert!(
+        std::iter::from_fn(|| screen.actions.try_recv().ok())
+            .all(|action| !matches!(action, Action::Command { .. })),
+        "the message waits for the default"
+    );
+    screen
+        .harness
+        .get_by_label_contains("Reading the project's sandbox review default");
+    assert_eq!(screen.draft_of(&screen.new_thread_of("proj-2")), "hello");
+}

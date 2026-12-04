@@ -181,6 +181,11 @@ impl Screen {
     }
 
     fn switch(&mut self, label: &str) {
+        // The cards below the first screenful are reached by scrolling, as by a person.
+        self.harness
+            .get_by_role_and_label(Role::CheckBox, label)
+            .scroll_to_me();
+        self.harness.run_steps(6);
         self.harness
             .get_by_role_and_label(Role::CheckBox, label)
             .click();
@@ -198,11 +203,11 @@ impl Screen {
 
 // Given: a core whose browser is saved on but runs off (a restart is waiting)
 // When: ⚙ → Features
-// Then: the four cards and nothing else are drawn, the band names the browser and offers
+// Then: the five cards and nothing else are drawn, the band names the browser and offers
 //       the way to the Restart screen, the web tools and PR view say they apply now, and
 //       nothing is sent before Save
 #[test]
-fn the_features_modal_shows_four_cards_and_the_restart_band() {
+fn the_features_modal_shows_five_cards_and_the_restart_band() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let core = Core {
         current: view('a', values(true), &[FeatureSection::Browser]).into(),
@@ -213,6 +218,7 @@ fn the_features_modal_shows_four_cards_and_the_restart_band() {
     screen.open_features_from_menu(&core);
     let harness = &screen.harness;
     for title in [
+        "Sandbox review",
         "Pull request view",
         "Agent web tools",
         "Agent browser",
@@ -220,7 +226,7 @@ fn the_features_modal_shows_four_cards_and_the_restart_band() {
     ] {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
     }
-    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 3);
+    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 4);
     assert!(
         harness
             .query_all_by_label_contains("Restart to apply")
@@ -370,4 +376,66 @@ fn at_the_minimum_window_size_save_stays_in_view_and_the_cards_scroll() {
     screen
         .harness
         .get_by_role_and_label(Role::CheckBox, "Archive inactive threads");
+}
+
+// Given: the Features modal on a view whose global sandbox review is Auto
+// When: Yolo is picked, then Discard is pressed, then Yolo and Save
+// Then: the pick is an unsaved change that Discard takes back; Save sends only the mode,
+//       against the revision read
+#[test]
+fn the_sandbox_review_is_a_global_default_saved_with_the_other_features() {
+    use workbench_protocol::namespaces::settings::{
+        SandboxEscalationMode::Yolo, SandboxEscalationPatch,
+    };
+    for (width, tag) in [(1440.0, "wide"), (520.0, "narrow")] {
+        let mut screen = screen(egui::vec2(width, 900.0));
+        let core = Core {
+            current: view('a', values(false), &[]).into(),
+            tracking: Cell::new(false),
+            reads: Cell::new(0),
+        };
+        screen.open_features_from_menu(&core);
+        let pick = |screen: &mut Screen| {
+            let radio = screen.harness.get_by_role_and_label(
+                Role::RadioButton,
+                "Yolo \u{2014} No review or confirmation",
+            );
+            radio.scroll_to_me();
+            screen.harness.run_steps(6);
+            screen
+                .harness
+                .get_by_role_and_label(Role::RadioButton, "Yolo \u{2014} No review or confirmation")
+                .click();
+            screen.harness.run_steps(4);
+        };
+        pick(&mut screen);
+        screen.harness.get_by_label_contains("1 unsaved change");
+        screen
+            .harness
+            .get_by_label_contains("Yolo skips execution review");
+        screen.capture(&format!("features-sandbox-review-{tag}"));
+        screen.harness.get_by_label("Discard").click();
+        screen.harness.run_steps(4);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("unsaved change")
+                .is_none()
+        );
+        pick(&mut screen);
+        screen.harness.get_by_label("Save").click();
+        let commands = screen.serve_features(&core);
+        let [SettingsCommand::SaveFeatureSettings(save)] = commands.as_slice() else {
+            panic!("one save was expected: {commands:?}");
+        };
+        assert_eq!(save.expected_revision.as_str(), "a".repeat(64));
+        assert_eq!(
+            save.changes.sandbox_escalation,
+            Some(SandboxEscalationPatch {
+                mode: Some(Yolo),
+                escalate_to_user_on_deny: None,
+            })
+        );
+        assert!(save.changes.pull_requests.is_none() && save.changes.thread_cleanup.is_none());
+    }
 }
