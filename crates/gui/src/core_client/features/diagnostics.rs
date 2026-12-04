@@ -382,6 +382,7 @@ impl DiagnosticsFeature {
             self.live_next = Some(now + LIVE_REFRESH);
             let request = GetLiveUsage {
                 operation_id: self.live_read.begin("diagnostics-live"),
+                range: self.range,
                 filter: self.filter.clone(),
             };
             self.live_request = Some(request.clone());
@@ -524,7 +525,7 @@ impl DiagnosticsFeature {
         let waiting = *self.active_phase() == Phase::Waiting;
         ui.horizontal_wrapped(|ui| {
             ui.label(h3("Usage"));
-            if matches!(self.view, View::Overview | View::Breakdown) {
+            if self.view != View::Context {
                 let before = self.range;
                 egui::ComboBox::from_id_salt("usage-range")
                     .selected_text(range_label(self.range))
@@ -534,8 +535,7 @@ impl DiagnosticsFeature {
                         }
                     });
                 if self.range != before {
-                    self.usage_due = true;
-                    self.usage = None;
+                    self.counting_changed();
                 }
                 if let Some(data) = &self.usage {
                     ui.label(muted(format!(
@@ -562,9 +562,11 @@ impl DiagnosticsFeature {
         .inner
     }
 
-    /// What the filter shows and what it does to the reads: every view that counts it asks
-    /// again, and what was read under the old filter is not shown under the new one.
-    fn filter_changed(&mut self) {
+    /// What the filter or the period does to the reads: every view that counts them asks
+    /// again, and what was read under the old ones is not shown under the new ones, even if
+    /// its answer is still on the way.
+    fn counting_changed(&mut self) {
+        self.usage_read.forget();
         self.usage_due = true;
         self.usage = None;
         self.live_read.forget();
@@ -585,14 +587,18 @@ impl DiagnosticsFeature {
             ctx.cache(),
             selected.as_ref(),
         ) {
-            self.filter_changed();
+            self.counting_changed();
         }
-        let excluded = self
-            .usage
-            .as_ref()
-            .map_or(0, |data| data.summary.rolled_up_requests_excluded);
-        let excluded = if self.view == View::Live { 0 } else { excluded };
-        if let Some(note) = filter::thread_note(&self.filter, excluded) {
+        // The counts belong to the period of the summary, which the Live windows do not
+        // follow, so only the Overview and the Breakdown say how many requests were left out.
+        let (rolled_up, older) = match (&self.usage, self.view) {
+            (Some(data), View::Overview | View::Breakdown) => (
+                data.summary.rolled_up_requests_excluded,
+                data.summary.older_requests_excluded,
+            ),
+            _ => (0, 0),
+        };
+        if let Some(note) = filter::thread_note(&self.filter, rolled_up, older) {
             ui.label(muted(note));
         }
     }
@@ -651,7 +657,10 @@ impl DiagnosticsFeature {
                     live,
                     &mut self.live_window,
                     self.quotas.profiles(),
-                    !self.filter.is_empty(),
+                    live::Counting {
+                        basis: self.basis,
+                        filtered: !self.filter.is_empty(),
+                    },
                 );
             });
     }
@@ -1016,8 +1025,15 @@ impl Feature for DiagnosticsFeature {
         self.filter_bar(ui, ctx);
         if self.view == View::Live {
             let now = Instant::now();
+            // The choices of the filter come with the summary of the period, which the view
+            // shown reads for itself: nothing reads it while another view is drawn.
+            self.keep_usage(ctx, now);
             self.keep_live(ctx, now);
-            if let Some(wait) = self.live_refresh_in(now) {
+            let wake = [self.live_refresh_in(now), self.usage_refresh_in(now)]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(wait) = wake {
                 ui.ctx().request_repaint_after(wait);
             }
             self.live_body(ui);

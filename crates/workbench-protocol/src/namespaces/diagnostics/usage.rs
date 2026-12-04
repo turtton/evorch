@@ -10,7 +10,7 @@
 //! another answer: it carries no value and no delta.
 //!
 //! [`ReadOutcome`]: super::ReadOutcome
-use super::UsageTotals;
+use super::{UsageRange, UsageTotals};
 use crate::{
     ids::{OperationId, ProjectId, RunId, ThreadId},
     limits::MAX_NAME_BYTES,
@@ -209,14 +209,23 @@ pub struct GetRunUsage {
 #[serde(deny_unknown_fields)]
 pub struct GetLiveUsage {
     pub operation_id: OperationId,
+    /// The period of the usage summary the client shows beside it: a request counts only if
+    /// its local day lies in it, on top of the minute, today and month windows (the windows
+    /// reach no further back than the month, so only a shorter period narrows them).
+    pub range: UsageRange,
     /// Narrows the minute buckets, today and the month. The quota windows are the
-    /// account's own and are never narrowed.
+    /// account's own and are never narrowed, by the filter or by the period.
     #[serde(default, skip_serializing_if = "UsageFilter::is_empty")]
     pub filter: UsageFilter,
 }
 
 /// Most values of one kind a [`UsageFacets`] lists.
 pub const MAX_USAGE_FACETS: usize = 256;
+
+/// How many local days back, today included, a thread's retained requests are counted in
+/// the usage summary. A rolled-up day keeps no thread, so a thread's usage is what the
+/// ledger still holds in detail inside this window; older detail is not counted.
+pub const THREAD_USAGE_DAYS: u32 = 90;
 
 /// What the usage reads that take it count, all of it at once (each set field must match;
 /// an empty filter counts everything). Values are matched exactly, by id for a project and

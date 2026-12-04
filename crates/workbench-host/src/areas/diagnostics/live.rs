@@ -3,9 +3,11 @@
 //! reads; every read costs what the ledger of the month costs, as the usage tab's
 //! own refresh does. Forecasts and the choice of a shorter window are the
 //! client's.
+use super::current_price::CurrentPricer;
 use super::usage_filter::Resolved;
-use super::{add_daily, add_request, consistent_rows, day_label, day_number, merge};
+use super::{add_daily, add_request, consistent_rows, day_label, day_number, first_day, merge};
 use crate::queries::storage_error;
+use recorder::pricing::UsagePricing;
 use storage::{
     Database,
     usage::{LocalClock, UsageDailyRow, UsageRequestRow},
@@ -13,25 +15,29 @@ use storage::{
 use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     namespaces::diagnostics::{
-        LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES, ProviderQuotas, QuotaProvider,
-        QuotaState, QuotaWindowUsage, UsageFilter, UsageTotals,
+        CurrentCost, LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES, ProviderQuotas,
+        QuotaProvider, QuotaState, QuotaWindowUsage, UsageFilter, UsageRange, UsageTotals,
     },
 };
 
 const MINUTE_NS: i64 = 60_000_000_000;
 
-/// The live usage as of `now_ns`. `filter` narrows the minutes, today and the month; the
-/// quota windows are the account's own and always count every request of the profile.
+/// The live usage as of `now_ns`. `filter` and `range` narrow the minutes, today and the
+/// month (a request counts if its day lies in the period and it matches the filter); the
+/// quota windows are the account's own and always count every request of the profile. Every
+/// total also carries the same requests priced with `pricing`.
 pub(super) fn live_usage_with_quotas(
     database: &Database,
     now_ns: i64,
     quotas: &ProviderQuotas,
     retention_days: u32,
-    filter: &UsageFilter,
+    (filter, range): (&UsageFilter, UsageRange),
+    pricing: &UsagePricing,
 ) -> Result<LiveUsage, WorkbenchError> {
-    let resolved = Resolved::new(database, filter)?;
     let ranges = quota_ranges(quotas, now_ns);
     let clock = database.usage_local_clock().map_err(storage_error)?;
+    let resolved = Resolved::new(database, filter, &clock.today)?;
+    let first_day = first_day(range, &clock.today);
     let (mut from, month_start) = read_range(&clock.today).ok_or_else(|| {
         crate::queries::error(
             ErrorCode::StorageUnavailable,
@@ -47,7 +53,12 @@ pub(super) fn live_usage_with_quotas(
         || database.usage_daily_between(&from, &clock.today),
         || database.usage_requests_in_days(&from, &clock.today),
     )?;
-    let mut live = reduce_live(&requests, &daily, &clock, &month_start, now_ns, &resolved);
+    let counting = Counting {
+        filter: &resolved,
+        first_day: first_day.as_deref(),
+        pricing,
+    };
+    let mut live = reduce_live(&requests, &daily, &clock, &month_start, now_ns, &counting);
     live.quota_windows = sum_quota_windows(&requests, &ranges, now_ns, retention_days);
     Ok(live)
 }
@@ -137,24 +148,47 @@ fn at_ms(ns: i64) -> u64 {
     u64::try_from(ns / 1_000_000).unwrap_or(0)
 }
 
+/// What the live windows count and how they price it.
+pub(super) struct Counting<'a> {
+    pub filter: &'a Resolved,
+    /// The first local day of the period; `None` for all time.
+    pub first_day: Option<&'a str>,
+    pub pricing: &'a UsagePricing,
+}
+
 /// The pure reduction of the ledger rows of [`read_range`] as of `now_ns`; only the rows
-/// `filter` counts are summed.
+/// the filter counts, inside the period, are summed, and priced at `pricing` as well.
 fn reduce_live(
     requests: &[UsageRequestRow],
     daily: &[UsageDailyRow],
     clock: &LocalClock,
     month_start: &str,
     now_ns: i64,
-    filter: &Resolved,
+    counting: &Counting<'_>,
 ) -> LiveUsage {
+    let Counting {
+        filter,
+        first_day,
+        pricing,
+    } = counting;
     let window_start = now_ns - MINUTE_NS * LIVE_USAGE_MINUTES as i64;
+    let mut pricer = CurrentPricer::new(pricing);
+    let priced = || UsageTotals {
+        current: Some(CurrentCost::default()),
+        ..UsageTotals::default()
+    };
     let mut minutes = vec![UsageTotals::default(); LIVE_USAGE_MINUTES];
-    let mut today = UsageTotals::default();
-    let mut month = UsageTotals::default();
+    let mut today = priced();
+    let mut month = priced();
+    let in_period = |day: &str| first_day.is_none_or(|first| day >= first);
     let in_month = |day: &str| day >= month_start && day <= clock.today.as_str();
-    for row in requests.iter().filter(|row| filter.request(row)) {
+    for row in requests
+        .iter()
+        .filter(|row| in_period(&row.day) && filter.request(row))
+    {
         let mut one = UsageTotals::default();
         add_request(&mut one, row);
+        one.current = Some(pricer.request(row));
         let at = row.record.at_ns;
         if (window_start..now_ns).contains(&at) {
             let index = usize::try_from((at - window_start) / MINUTE_NS).unwrap_or(0);
@@ -167,9 +201,13 @@ fn reduce_live(
             merge(&mut today, &one);
         }
     }
-    for row in daily.iter().filter(|row| filter.daily(row)) {
+    for row in daily
+        .iter()
+        .filter(|row| in_period(&row.day) && filter.daily(row))
+    {
         let mut one = UsageTotals::default();
         add_daily(&mut one, row);
+        one.current = Some(pricer.daily(row));
         if in_month(&row.day) {
             merge(&mut month, &one);
         }
@@ -287,8 +325,15 @@ mod tests {
                 issue: None,
             }],
         };
-        let live =
-            live_usage_with_quotas(&database, now, &quotas, 90, &UsageFilter::default()).unwrap();
+        let live = live_usage_with_quotas(
+            &database,
+            now,
+            &quotas,
+            90,
+            (&UsageFilter::default(), UsageRange::AllTime),
+            &UsagePricing::default(),
+        )
+        .unwrap();
         assert_eq!(live.month.requests, 0);
         assert_eq!(
             live.quota_windows[0].totals.recorded_cost_micro_usd,
@@ -343,9 +388,15 @@ mod tests {
                     issue: None,
                 }],
             };
-            let live =
-                live_usage_with_quotas(&database, now, &quotas, retention, &UsageFilter::default())
-                    .unwrap();
+            let live = live_usage_with_quotas(
+                &database,
+                now,
+                &quotas,
+                retention,
+                (&UsageFilter::default(), UsageRange::AllTime),
+                &UsagePricing::default(),
+            )
+            .unwrap();
             let window = &live.quota_windows[0];
             assert_eq!(window.totals.requests, if retention == 0 { 2 } else { 1 });
             assert_eq!(
@@ -401,7 +452,15 @@ mod tests {
             model: Some("model".into()),
             ..UsageFilter::default()
         };
-        let live = live_usage_with_quotas(&database, now, &quotas, 90, &filter).unwrap();
+        let live = live_usage_with_quotas(
+            &database,
+            now,
+            &quotas,
+            90,
+            (&filter, UsageRange::AllTime),
+            &UsagePricing::default(),
+        )
+        .unwrap();
         assert_eq!((live.today.requests, live.month.requests), (1, 1));
         assert_eq!(live.month.recorded_cost_micro_usd, 3_000_000);
         assert_eq!(live.minutes.iter().map(|m| m.requests).sum::<u64>(), 1);
@@ -473,7 +532,11 @@ mod tests {
             &clock("2026-03-01", DAY_START),
             "2026-03-01",
             now,
-            &Resolved::all(),
+            &Counting {
+                filter: &Resolved::all(),
+                first_day: None,
+                pricing: &UsagePricing::default(),
+            },
         );
         assert_eq!(live.minutes.len(), LIVE_USAGE_MINUTES);
         assert_eq!(live.minutes[0].requests, 2, "the first minute, both edges");
@@ -496,11 +559,19 @@ mod tests {
             &clock("2026-03-01", DAY_START),
             "2026-03-01",
             DAY_START,
-            &Resolved::all(),
+            &Counting {
+                filter: &Resolved::all(),
+                first_day: None,
+                pricing: &UsagePricing::default(),
+            },
         );
         assert!(live.minutes.iter().all(|m| *m == UsageTotals::default()));
-        assert_eq!(live.today, UsageTotals::default());
-        assert_eq!(live.month, UsageTotals::default());
+        let nothing = UsageTotals {
+            current: Some(CurrentCost::default()),
+            ..UsageTotals::default()
+        };
+        assert_eq!(live.today, nothing, "priced, at zero");
+        assert_eq!(live.month, nothing);
         assert!(live.quota_windows.is_empty());
         assert!(live.validate().is_ok());
     }
@@ -521,7 +592,11 @@ mod tests {
             &clock("2026-03-01", DAY_START),
             "2026-03-01",
             now,
-            &Resolved::all(),
+            &Counting {
+                filter: &Resolved::all(),
+                first_day: None,
+                pricing: &UsagePricing::default(),
+            },
         );
         let window: u64 = live.minutes.iter().map(|m| m.requests).sum();
         assert_eq!(window, 2, "the window crosses the month boundary");
@@ -551,7 +626,11 @@ mod tests {
             &clock("2026-03-15", start),
             "2026-03-01",
             now,
-            &Resolved::all(),
+            &Counting {
+                filter: &Resolved::all(),
+                first_day: None,
+                pricing: &UsagePricing::default(),
+            },
         );
         assert_eq!(live.today.requests, 1);
         assert_eq!(live.month.requests, 5);
@@ -578,5 +657,111 @@ mod tests {
             ("2024-12-31".into(), "2025-01-01".into())
         );
         assert!(read_range("bad").is_none());
+    }
+
+    fn count(
+        rows: &[UsageRequestRow],
+        daily_rows: &[UsageDailyRow],
+        today: &str,
+        now: i64,
+        first_day: Option<&str>,
+        pricing: &UsagePricing,
+    ) -> LiveUsage {
+        reduce_live(
+            rows,
+            daily_rows,
+            &clock(today, DAY_START),
+            &format!("{}-01", &today[..7]),
+            now,
+            &Counting {
+                filter: &Resolved::all(),
+                first_day,
+                pricing,
+            },
+        )
+    }
+
+    // Given: rows on the 3rd, the 4th and the 10th of a month, and a row just before the
+    //        midnight that starts the 10th
+    // When: the windows are counted for all time, the last 7 days (from the 4th) and today
+    // Then: the period only narrows the windows: the month loses what lies before it, the
+    //      minutes and today lose what lies before the day, and the boundary day counts
+    #[test]
+    fn a_period_narrows_the_minutes_today_and_the_month_by_day() {
+        const TENTH: i64 = DAY_START + 9 * 24 * HOUR_NS;
+        let now = TENTH + 30 * MINUTE_NS;
+        let rows = [
+            request("2026-03-03", DAY_START + 2 * 24 * HOUR_NS, 1.0),
+            request("2026-03-04", DAY_START + 3 * 24 * HOUR_NS, 2.0),
+            request("2026-03-09", TENTH - 10 * MINUTE_NS, 4.0),
+            request("2026-03-10", TENTH + 10 * MINUTE_NS, 8.0),
+        ];
+        let pricing = UsagePricing::default();
+        let figures = |first: Option<&str>| {
+            let live = count(&rows, &[], "2026-03-10", now, first, &pricing);
+            let minutes: u64 = live.minutes.iter().map(|m| m.requests).sum();
+            (minutes, live.today.requests, live.month.requests)
+        };
+        assert_eq!(figures(None), (2, 1, 4), "all time: the windows alone");
+        assert_eq!(figures(Some("2026-03-04")), (2, 1, 3), "the 4th is inside");
+        assert_eq!(figures(Some("2026-03-05")), (2, 1, 2), "the 4th is outside");
+        assert_eq!(
+            figures(Some("2026-03-10")),
+            (1, 1, 1),
+            "today: the request before midnight leaves the minutes too"
+        );
+    }
+
+    // Given: rows of a model that has a price, one raw and one rolled-up day
+    // When: the windows are counted
+    // Then: every total carries the cost at that price next to the recorded one: the raw
+    //      request at its own size, the rolled-up day marked approximate
+    #[test]
+    fn the_windows_carry_the_cost_at_current_prices() {
+        use config::{ModelEntryConfig, ProviderProfileConfig};
+        let model = ModelEntryConfig {
+            input_price: Some(1.0),
+            output_price: Some(10.0),
+            ..ModelEntryConfig::enabled("model")
+        };
+        let pricing = UsagePricing::new(
+            [(
+                "main".to_owned(),
+                ProviderProfileConfig {
+                    models: vec![model],
+                    ..ProviderProfileConfig::default()
+                },
+            )]
+            .into(),
+            None,
+        );
+        let now = DAY_START + 10 * HOUR_NS;
+        let mut raw = request("2026-03-01", now - MINUTE_NS, 99.0);
+        raw.record.profile = Some("main".into());
+        let mut rolled = daily("2026-03-01", 50.0);
+        rolled.profile = Some("main".into());
+        let live = count(
+            std::slice::from_ref(&raw),
+            std::slice::from_ref(&rolled),
+            "2026-03-01",
+            now,
+            None,
+            &pricing,
+        );
+        // 10 input tokens at $1 and 1 output token at $10 per million: 20 millionths.
+        let minute = live.minutes[LIVE_USAGE_MINUTES - 1]
+            .current
+            .clone()
+            .unwrap();
+        assert_eq!(minute.cost_micro_usd, 20);
+        assert_eq!(minute.approx_requests, 0);
+        assert_eq!(
+            live.minutes[LIVE_USAGE_MINUTES - 1].recorded_cost_micro_usd,
+            99_000_000
+        );
+        let month = live.month.current.clone().unwrap();
+        assert_eq!(month.approx_requests, 2, "the rolled-up day is approximate");
+        assert!(month.cost_micro_usd > 20);
+        assert_eq!(live.month.recorded_cost_micro_usd, 149_000_000);
     }
 }

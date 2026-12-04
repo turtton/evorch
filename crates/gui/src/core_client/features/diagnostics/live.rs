@@ -13,7 +13,7 @@ use workbench_protocol::namespaces::diagnostics::{
     UsageTotals,
 };
 
-use super::usage::{add, cells};
+use super::usage::{CostBasis, add, cells, cells_on};
 use crate::format::compact_count as compact_tokens;
 use crate::model::local_day::LocalDay;
 use crate::model::telemetry::pricing::PARTIAL_COST_HINT;
@@ -36,6 +36,9 @@ const DAY_MS_FALLBACK: f64 = 86_400_000.0;
 pub(super) struct Forecast {
     /// The recent window's totals.
     pub recent: UsageCells,
+    /// Everything of today and of the month, as the cost basis reads them.
+    pub today_cells: UsageCells,
+    pub month_cells: UsageCells,
     pub burn_per_hour: f64,
     pub today: f64,
     /// Some of today's requests have no known price or reported no usage.
@@ -66,12 +69,12 @@ fn recent_totals(live: &LiveUsage, window: usize) -> UsageTotals {
     sum
 }
 
-pub(super) fn forecast(live: &LiveUsage, window: usize) -> Forecast {
+pub(super) fn forecast(live: &LiveUsage, window: usize, basis: CostBasis) -> Forecast {
     let recent = recent_totals(live, window);
-    let recent_cells = cells(&recent);
+    let recent_cells = cells_on(&recent, basis);
     let burn_per_hour = recent_cells.cost * 60.0 / window.max(1) as f64;
-    let today_cells = cells(&live.today);
-    let month_cells = cells(&live.month);
+    let today_cells = cells_on(&live.today, basis);
+    let month_cells = cells_on(&live.month, basis);
     let (today, month) = (today_cells.cost, month_cells.cost);
     let day_length = live.day_end_ms.saturating_sub(live.day_start_ms) as f64;
     let day_length = if day_length > 0.0 {
@@ -98,6 +101,8 @@ pub(super) fn forecast(live: &LiveUsage, window: usize) -> Forecast {
     };
     Forecast {
         recent: recent_cells,
+        today_cells,
+        month_cells,
         burn_per_hour,
         today,
         today_lower_bound: today_cells.lower_bound,
@@ -124,14 +129,20 @@ fn window_label(minutes: usize) -> String {
     }
 }
 
-/// `filtered`: the filter of the tab narrows the minutes, today and the month, and not the
-/// quotas below them.
+/// How the tab counts what it shows: `filtered` says the filter narrows the minutes, today and
+/// the month (and not the quotas below them); `basis` is the price the costs are read at.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Counting {
+    pub basis: CostBasis,
+    pub filtered: bool,
+}
+
 pub(super) fn render(
     ui: &mut Ui,
     live: &LiveUsage,
     window: &mut usize,
     quotas: &[ProviderQuota],
-    filtered: bool,
+    counting: Counting,
 ) {
     ui.horizontal(|ui| {
         ui.label(muted("Window"));
@@ -142,11 +153,11 @@ pub(super) fn render(
         }
     });
     let window = *window;
-    let forecast = forecast(live, window);
+    let forecast = forecast(live, window, counting.basis);
     tile_row(ui, &forecast, window);
     let recent: Vec<UsageCells> = live.minutes[live.minutes.len() - window..]
         .iter()
-        .map(cells)
+        .map(|minute| cells_on(minute, counting.basis))
         .collect();
     section(
         ui,
@@ -160,7 +171,7 @@ pub(super) fn render(
         "Input split by cache use, plus output, per minute",
     );
     token_bars(ui, &recent, window);
-    if filtered {
+    if counting.filtered {
         ui.label(muted(super::filter::ACCOUNT_WIDE_NOTE));
     }
     super::quota::provider_quota_table(ui, quotas);
@@ -180,63 +191,57 @@ fn tile_row(ui: &mut Ui, forecast: &Forecast, window: usize) {
 
 fn tiles_of(forecast: &Forecast, window: usize) -> Vec<Tile> {
     let recent = &forecast.recent;
-    let star = |lower: bool| if lower { "*" } else { "" };
-    let hint = |lower: bool| lower.then(|| PARTIAL_COST_HINT.to_owned());
-    let pace_lower = forecast.recent.lower_bound;
+    // The day's forecast is today plus the pace of the window, so it is as uncertain as both.
+    let day_end = UsageCells {
+        lower_bound: forecast.end_of_day_lower_bound(),
+        approximate: forecast.today_cells.approximate || recent.approximate,
+        ..forecast.today_cells
+    };
+    let month = &forecast.month_cells;
     vec![
         Tile {
             title: "Burn rate".to_owned(),
-            value: format!("${:.2}/h{}", forecast.burn_per_hour, star(pace_lower)),
+            value: recent.marked_usd(forecast.burn_per_hour, |cost| format!("${cost:.2}/h")),
             detail: format!(
                 "{} tok/min",
                 compact_tokens((recent.total_tokens() as f64 / window as f64) as u64)
             ),
             sparkline: None,
-            hint: hint(pace_lower),
+            hint: recent.cost_hint(),
             extra: Vec::new(),
         },
         Tile {
             title: "In window".to_owned(),
-            value: format!("{}{}", usd(recent.cost), star(recent.lower_bound)),
+            value: recent.cost_label(),
             detail: format!(
                 "{} requests · {} tok",
                 recent.requests,
                 compact_tokens(recent.total_tokens())
             ),
             sparkline: None,
-            hint: hint(recent.lower_bound),
+            hint: recent.cost_hint(),
             extra: Vec::new(),
         },
         Tile {
             title: "Today".to_owned(),
-            value: format!(
-                "{}{}",
-                usd(forecast.today),
-                star(forecast.today_lower_bound)
-            ),
+            value: forecast.today_cells.cost_label(),
             detail: format!(
-                "≈ {}{} by midnight at this pace",
-                usd(forecast.end_of_day),
-                star(forecast.end_of_day_lower_bound())
+                "≈ {} by midnight at this pace",
+                day_end.marked_usd(forecast.end_of_day, usd)
             ),
             sparkline: None,
-            hint: hint(forecast.end_of_day_lower_bound()),
+            hint: day_end.cost_hint(),
             extra: Vec::new(),
         },
         Tile {
             title: "This month".to_owned(),
-            value: format!(
-                "{}{}",
-                usd(forecast.month),
-                star(forecast.month_lower_bound)
-            ),
+            value: month.cost_label(),
             detail: format!(
-                "≈ {}{} by month end",
-                usd(forecast.end_of_month),
-                star(forecast.month_lower_bound)
+                "≈ {} by month end",
+                month.marked_usd(forecast.end_of_month, usd)
             ),
             sparkline: None,
-            hint: hint(forecast.month_lower_bound),
+            hint: month.cost_hint(),
             extra: Vec::new(),
         },
     ]
@@ -423,14 +428,14 @@ mod tests {
     #[test]
     fn the_pace_of_the_window_is_carried_to_midnight_and_the_month_end() {
         let live = live();
-        let quarter = forecast(&live, 15);
+        let quarter = forecast(&live, 15, CostBasis::Recorded);
         assert_eq!(quarter.recent.cost, 2.0);
         assert_eq!(quarter.recent.requests, 2);
         assert_eq!(quarter.burn_per_hour, 8.0);
         assert_eq!(quarter.today, 3.0);
         assert_eq!(quarter.end_of_day, 3.0 + 8.0 * 12.0);
 
-        let hour = forecast(&live, 60);
+        let hour = forecast(&live, 60, CostBasis::Recorded);
         assert_eq!(hour.recent.cost, 3.0);
         assert_eq!(hour.burn_per_hour, 3.0);
         assert_eq!(hour.end_of_day, 3.0 + 3.0 * 12.0);
@@ -448,7 +453,7 @@ mod tests {
         empty.minutes = vec![UsageTotals::default(); LIVE_USAGE_MINUTES];
         empty.today = UsageTotals::default();
         empty.month = UsageTotals::default();
-        let forecast = forecast(&empty, 180);
+        let forecast = forecast(&empty, 180, CostBasis::Recorded);
         assert_eq!(forecast.burn_per_hour, 0.0);
         assert_eq!(forecast.end_of_day, 0.0);
         assert_eq!(forecast.end_of_month, 0.0);
@@ -569,7 +574,16 @@ mod tests {
                             style.interaction.show_tooltips_only_when_still = false;
                         });
                         let mut window = DEFAULT_WINDOW;
-                        render(ui, live, &mut window, quotas, false);
+                        render(
+                            ui,
+                            live,
+                            &mut window,
+                            quotas,
+                            Counting {
+                                basis: CostBasis::Recorded,
+                                filtered: false,
+                            },
+                        );
                     },
                     (live, quotas),
                 );
@@ -611,11 +625,11 @@ mod tests {
         live.minutes[LIVE_USAGE_MINUTES - 100].unpriced_tokens = 5;
         live.today.unpriced_tokens = 5;
         live.month.unpriced_tokens = 5;
-        let hour = forecast(&live, 60);
+        let hour = forecast(&live, 60, CostBasis::Recorded);
         assert!(!hour.recent.lower_bound);
         assert!(hour.today_lower_bound && hour.month_lower_bound);
         assert!(hour.end_of_day_lower_bound());
-        assert!(forecast(&live, 180).recent.lower_bound);
+        assert!(forecast(&live, 180, CostBasis::Recorded).recent.lower_bound);
 
         let tiles = tiles_of(&hour, 60);
         assert_eq!(tile(&tiles, "Burn rate").value, "$3.00/h");
@@ -637,7 +651,7 @@ mod tests {
     fn a_lower_bound_inside_the_window_marks_the_pace_and_the_forecast() {
         let mut live = live();
         live.minutes[LIVE_USAGE_MINUTES - 1].unreported_requests = 1;
-        let tiles = tiles_of(&forecast(&live, 15), 15);
+        let tiles = tiles_of(&forecast(&live, 15, CostBasis::Recorded), 15);
         assert_eq!(tile(&tiles, "Burn rate").value, "$8.00/h*");
         assert_eq!(tile(&tiles, "In window").value, "$2.00*");
         assert_eq!(
@@ -663,12 +677,37 @@ mod tests {
     fn a_clean_day_stays_exact_when_only_the_month_has_unpriced_tokens() {
         let mut live = live();
         live.month.unpriced_tokens = 9;
-        let forecast = forecast(&live, 60);
+        let forecast = forecast(&live, 60, CostBasis::Recorded);
         assert!(!forecast.today_lower_bound && !forecast.end_of_day_lower_bound());
         assert!(forecast.month_lower_bound);
         let tiles = tiles_of(&forecast, 60);
         assert_eq!(tile(&tiles, "Today").value, "$3.00");
         assert!(tile(&tiles, "Today").hint.is_none());
         assert!(tile(&tiles, "This month").value.ends_with('*'));
+    }
+
+    // Given: a month that holds rolled-up days priced at base prices, and a day with a request
+    //        that has no price at all / When: the tiles are made at current prices
+    // Then: the month and its forecast are marked approximate, the day is unknown rather than
+    //      zero, and the recorded basis marks neither
+    #[test]
+    fn current_prices_mark_approximate_months_and_unknown_days() {
+        use workbench_protocol::namespaces::diagnostics::CurrentCost;
+        let mut live = live();
+        live.month.current = Some(CurrentCost {
+            cost_micro_usd: 40_000_000,
+            approx_cost_micro_usd: 10_000_000,
+            approx_requests: 5,
+            priced_requests: 8,
+            ..CurrentCost::default()
+        });
+        live.today.unreported_requests = 3;
+        live.today.current = Some(CurrentCost::default());
+        let current = tiles_of(&forecast(&live, 60, CostBasis::Current), 60);
+        assert_eq!(tile(&current, "This month").value, "~$40.00");
+        assert!(tile(&current, "This month").detail.starts_with("≈ ~$"));
+        assert_eq!(tile(&current, "Today").value, "—");
+        let recorded = tiles_of(&forecast(&live, 60, CostBasis::Recorded), 60);
+        assert_eq!(tile(&recorded, "This month").value, "$30.00");
     }
 }

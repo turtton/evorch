@@ -627,6 +627,7 @@ mod tests {
             models_omitted: 0,
             facets: Default::default(),
             rolled_up_requests_excluded: 0,
+            older_requests_excluded: 0,
         }
     }
 

@@ -60,6 +60,7 @@ fn today(operation: OperationView, cost_micro_usd: u64) -> FeatureReply {
                 models_omitted: 0,
                 facets: Default::default(),
                 rolled_up_requests_excluded: 0,
+                older_requests_excluded: 0,
             }),
         }),
     ))))
@@ -148,6 +149,7 @@ fn last_week(operation: OperationView) -> FeatureReply {
                 models_omitted: 0,
                 facets: Default::default(),
                 rolled_up_requests_excluded: 0,
+                older_requests_excluded: 0,
             }),
         }),
     ))))

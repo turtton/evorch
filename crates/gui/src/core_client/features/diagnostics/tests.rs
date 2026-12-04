@@ -118,6 +118,7 @@ fn usage(get: &GetUsageSummary, state: OperationState, unpriced: u64) -> Feature
         models_omitted: 0,
         facets: Default::default(),
         rolled_up_requests_excluded: 0,
+        older_requests_excluded: 0,
     });
     FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
         Box::new(ReadOutcome {
@@ -1170,6 +1171,7 @@ fn priced_usage(get: &GetUsageSummary) -> FeatureReply {
                 models_omitted: 0,
                 facets: Default::default(),
                 rolled_up_requests_excluded: 0,
+                older_requests_excluded: 0,
             }),
         }),
     ))))

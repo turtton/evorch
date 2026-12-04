@@ -7,7 +7,7 @@ use workbench_protocol::{
         DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, GetRunUsage,
         GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES,
         MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome, UsageChange, UsageFilter,
-        UsageTotals,
+        UsageRange, UsageTotals,
     },
     operation::{OperationState, OperationView},
     wire::Revision,
@@ -109,6 +109,7 @@ fn the_usage_queries_are_plain_queries_and_data_only_comes_from_a_ready_operatio
         }),
         DiagnosticsQuery::GetLiveUsage(GetLiveUsage {
             operation_id: id.clone(),
+            range: UsageRange::Last7Days,
             filter: UsageFilter::default(),
         }),
     ] {
@@ -182,7 +183,7 @@ fn the_wall_time_of_a_thread_and_a_run_is_required_and_nothing_else_is_accepted(
 fn a_usage_filter_is_omitted_when_empty_and_its_words_are_bounded_lines() {
     use serde_json::json;
     use workbench_protocol::namespaces::diagnostics::{
-        GetUsageSummary, MAX_USAGE_FACETS, UsageFacets, UsageModelRef, UsageRange,
+        GetUsageSummary, MAX_USAGE_FACETS, UsageFacets, UsageModelRef,
     };
 
     let ask = |filter: UsageFilter| GetUsageSummary {

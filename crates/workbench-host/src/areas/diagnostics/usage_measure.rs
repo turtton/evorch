@@ -25,6 +25,7 @@ use std::{
 const CHILD_ENV: &str = "EVORCH_USAGE_MEASURE_CHILD";
 const ROWS_ENV: &str = "EVORCH_USAGE_MEASURE_ROWS";
 const FILTER_ENV: &str = "EVORCH_USAGE_MEASURE_FILTER";
+const READ_ENV: &str = "EVORCH_USAGE_MEASURE_READ";
 const TEST_NAME: &str = "areas::diagnostics::usage_measure::usage_summary_measurement";
 /// Children whose figures are reported, after the discarded warm-up.
 const MEASURED_RUNS: usize = 3;
@@ -93,15 +94,34 @@ fn measured_filter() -> UsageFilter {
     filter
 }
 
-/// The one call whose cost is measured: what a `get_usage_summary` read does.
-fn read_summary(database: &Database) -> UsageSummary {
+/// The one call whose cost is measured: what a `get_usage_summary` read does, or with
+/// `EVORCH_USAGE_MEASURE_READ=live` what a `get_live_usage` read does. It returns the number
+/// of requests counted.
+fn read_measured(database: &Database) -> u64 {
+    let filter = measured_filter();
+    if std::env::var(READ_ENV).as_deref() == Ok("live") {
+        let now = storage::system_time_to_ns(SystemTime::now()).unwrap();
+        return super::live::live_usage_with_quotas(
+            database,
+            now,
+            &Default::default(),
+            90,
+            (&filter, UsageRange::AllTime),
+            &measured_pricing(),
+        )
+        .unwrap()
+        .month
+        .requests;
+    }
     usage_summary(
         database,
         UsageRange::Last90Days,
         &measured_pricing(),
-        &measured_filter(),
+        &filter,
     )
     .unwrap()
+    .totals
+    .requests
 }
 
 fn seed(path: &std::path::Path, rows: i64) {
@@ -218,7 +238,7 @@ fn measure_here(path: &std::path::Path) {
     };
     let at = Instant::now();
     let database = Database::open_read_only(path).unwrap();
-    let summary = read_summary(&database);
+    let requests = read_measured(&database);
     let wall = at.elapsed();
     peak.fetch_max(rss_kib(), Ordering::Relaxed);
     drop(stop);
@@ -227,7 +247,7 @@ fn measure_here(path: &std::path::Path) {
         "MEASURE wall_us={} rss_delta_kib={} requests={}",
         wall.as_micros(),
         peak.load(Ordering::Relaxed).saturating_sub(before),
-        summary.totals.requests
+        requests
     );
 }
 

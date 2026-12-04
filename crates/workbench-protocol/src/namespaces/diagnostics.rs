@@ -44,8 +44,8 @@ mod usage;
 pub use usage::{
     GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
     MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, MAX_USAGE_FACETS, QuotaWindowUsage,
-    RequestTiming, RootTiming, RunUsage, ThreadUsage, UsageChange, UsageFacets, UsageFilter,
-    UsageModelRef, UsageValue,
+    RequestTiming, RootTiming, RunUsage, THREAD_USAGE_DAYS, ThreadUsage, UsageChange, UsageFacets,
+    UsageFilter, UsageModelRef, UsageValue,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];
@@ -197,8 +197,8 @@ pub struct UsageTotals {
     pub ttft_sum_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ttft_count: u64,
-    /// The same requests priced at today's prices. Only a read that prices them (the
-    /// usage summary) fills it; every other read leaves it out, never as zeros.
+    /// The same requests priced at today's prices. Only a read that prices them (the usage
+    /// summary and the live usage) fills it; every other read leaves it out, never as zeros.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<CurrentCost>,
 }
@@ -273,6 +273,12 @@ pub struct UsageSummary {
     /// thread filter.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rolled_up_requests_excluded: u64,
+    /// Retained requests older than [`THREAD_USAGE_DAYS`] local days that the question's other
+    /// conditions match but that a thread filter leaves out (the thread's usage is counted
+    /// over that window only). Zero without a thread filter. Not the rolled-up requests,
+    /// which are `rolled_up_requests_excluded`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub older_requests_excluded: u64,
 }
 
 impl UsageSummary {

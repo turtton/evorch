@@ -5,7 +5,7 @@
 use egui::Ui;
 use workbench_protocol::{
     ids::ThreadId,
-    namespaces::diagnostics::{UsageFacets, UsageFilter},
+    namespaces::diagnostics::{THREAD_USAGE_DAYS, UsageFacets, UsageFilter},
 };
 
 use crate::core_client::cache::Cache;
@@ -237,17 +237,32 @@ fn none_note(ui: &mut Ui, empty: bool) {
 }
 
 /// What a filter leaves out that the reader should know, as a line under the chips. The
-/// requests of rolled-up days keep no thread, so a thread condition counts retained
-/// requests only.
-pub(super) fn thread_note(filter: &UsageFilter, rolled_up_excluded: u64) -> Option<String> {
+/// requests of rolled-up days keep no thread, and a thread's usage is the detail of the last
+/// [`THREAD_USAGE_DAYS`] days, so a thread condition counts those retained requests only.
+pub(super) fn thread_note(
+    filter: &UsageFilter,
+    rolled_up_excluded: u64,
+    older_excluded: u64,
+) -> Option<String> {
     filter.thread.as_ref()?;
-    Some(if rolled_up_excluded > 0 {
-        format!(
-            "Thread filter counts retained requests only: {rolled_up_excluded} requests from rolled-up days cannot be attributed to a thread and are left out."
-        )
-    } else {
-        "Thread filter counts retained requests only: rolled-up days keep no thread.".to_owned()
-    })
+    let mut parts = Vec::new();
+    if older_excluded > 0 {
+        parts.push(format!(
+            "{older_excluded} retained requests older than that are left out."
+        ));
+    }
+    if rolled_up_excluded > 0 {
+        parts.push(format!(
+            "{rolled_up_excluded} requests from rolled-up days cannot be attributed to a thread and are left out."
+        ));
+    }
+    if parts.is_empty() {
+        parts.push("Rolled-up days keep no thread.".to_owned());
+    }
+    Some(format!(
+        "Thread filter counts retained requests of the last {THREAD_USAGE_DAYS} days only: {}",
+        parts.join(" ")
+    ))
 }
 
 /// What the filter does not apply to, for the views that show account-wide values.

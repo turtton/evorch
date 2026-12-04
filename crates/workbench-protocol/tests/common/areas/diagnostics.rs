@@ -72,7 +72,7 @@ pub fn samples() -> AreaSamples {
             ),
             query(
                 "get_live_usage",
-                json!({"operation_id": "op-5", "filter": {"provider": "openai", "model": "gpt"}}),
+                json!({"operation_id": "op-5", "range": "last30_days", "filter": {"provider": "openai", "model": "gpt"}}),
             ),
             query("get_provider_quotas", json!({})),
         ],
@@ -113,7 +113,7 @@ pub fn samples() -> AreaSamples {
                     "models_omitted": 0,
                     "facets": {"models": [{"provider": "openai", "model": "gpt"}], "roles": ["worker"],
                                "purposes": ["agent"], "projects": ["project-1"]},
-                    "rolled_up_requests_excluded": 7}}),
+                    "rolled_up_requests_excluded": 7, "older_requests_excluded": 3}}),
             ),
             reply(
                 "context",

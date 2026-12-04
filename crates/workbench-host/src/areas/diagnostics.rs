@@ -323,17 +323,24 @@ impl DiagnosticsArea {
         let wired = self.wired()?.clone();
         let quotas = self.quotas.snapshot();
         let filter = request.filter.clone();
+        let range = request.range;
         let snapshot = self.reads.submit(
             &request.operation_id,
-            digest_of(&("live_usage", &request.filter)),
+            digest_of(&("live_usage", range, &request.filter)),
             move || {
+                let pricing = wired
+                    .pricing
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
                 live::live_usage_with_quotas(
                     &database,
                     now_ns(),
                     &quotas,
                     wired.retention_days,
-                    &filter,
+                    (&filter, range),
+                    &pricing,
                 )
                 .map(|usage| DiagnosticsRead::LiveUsage(Box::new(usage)))
             },
@@ -578,7 +585,7 @@ fn usage_summary(
 ) -> Result<UsageSummary, WorkbenchError> {
     let clock = database.usage_local_clock().map_err(storage_error)?;
     let from = first_day(range, &clock.today).unwrap_or_else(|| "0000-01-01".to_owned());
-    let resolved = Resolved::new(database, filter)?;
+    let resolved = Resolved::new(database, filter, &clock.today)?;
     let (requests, daily) = consistent_rows(
         || database.usage_daily_between(&from, &clock.today),
         || database.usage_requests_in_days(&from, &clock.today),
@@ -592,6 +599,11 @@ fn usage_summary(
         pricing,
         &resolved,
     ))
+}
+
+/// The earlier of the day held so far and `day`.
+fn earlier<'a>(held: Option<&'a str>, day: &'a str) -> Option<&'a str> {
+    Some(held.map_or(day, |held| held.min(day)))
 }
 
 /// The pure reduction of ledger rows; the days and models are cut to their bounds. Every
@@ -609,6 +621,10 @@ fn reduce(
     let mut pricer = CurrentPricer::new(pricing);
     let mut facets = FacetSets::default();
     let mut rolled_up_requests_excluded = 0_u64;
+    let mut older_requests_excluded = 0_u64;
+    // The first day the ledger holds anything in, whatever the filter counts: an All time
+    // period begins there, so a filter never moves the days the figures are spread over.
+    let mut first_with_data: Option<&str> = None;
     let mut totals = UsageTotals {
         current: Some(CurrentCost::default()),
         ..UsageTotals::default()
@@ -617,7 +633,9 @@ fn reduce(
     let mut models: BTreeMap<(String, String), UsageTotals> = BTreeMap::new();
     for row in requests {
         facets.request(row);
+        first_with_data = earlier(first_with_data, row.day.as_str());
         if !filter.request(row) {
+            older_requests_excluded += u64::from(filter.left_out_by_age(row));
             continue;
         }
         let mut one = UsageTotals::default();
@@ -634,6 +652,7 @@ fn reduce(
     }
     for row in daily {
         facets.daily(row);
+        first_with_data = earlier(first_with_data, row.day.as_str());
         if !filter.daily(row) {
             if filter.daily_left_out_by_thread(row) {
                 rolled_up_requests_excluded += row.request_count;
@@ -652,7 +671,6 @@ fn reduce(
             &one,
         );
     }
-    let first_with_data = days.keys().next().cloned();
     let days_total = days.len();
     let mut days: Vec<UsageDay> = days
         .into_iter()
@@ -682,7 +700,7 @@ fn reduce(
     UsageSummary {
         range,
         from_day: if range == UsageRange::AllTime {
-            first_with_data.unwrap_or_else(|| today.to_owned())
+            first_with_data.unwrap_or(today).to_owned()
         } else {
             from.to_owned()
         },
@@ -695,6 +713,7 @@ fn reduce(
             .unwrap_or(u32::MAX),
         facets: facets.finish(),
         rolled_up_requests_excluded,
+        older_requests_excluded,
     }
 }
 

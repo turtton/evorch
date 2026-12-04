@@ -8,6 +8,7 @@
 //! the ledger's late attribution has bound) and applies to the retained requests only.
 use std::collections::BTreeSet;
 
+use super::{day_label, day_number};
 use crate::queries::storage_error;
 use storage::{
     Database,
@@ -17,7 +18,9 @@ use workbench_protocol::{
     errors::WorkbenchError,
     ids::ProjectId,
     limits::MAX_NAME_BYTES,
-    namespaces::diagnostics::{MAX_USAGE_FACETS, UsageFacets, UsageFilter, UsageModelRef},
+    namespaces::diagnostics::{
+        MAX_USAGE_FACETS, THREAD_USAGE_DAYS, UsageFacets, UsageFilter, UsageModelRef,
+    },
     validation::check_line,
 };
 
@@ -26,6 +29,10 @@ pub(super) struct Resolved {
     filter: UsageFilter,
     /// The runs of the chosen thread; `None` when no thread is chosen.
     runs: Option<BTreeSet<String>>,
+    /// The first local day a thread's retained requests count: [`THREAD_USAGE_DAYS`] days back,
+    /// today included. Only a thread filter has one; every other question keeps the detail it
+    /// finds however old it is.
+    thread_floor: Option<String>,
 }
 
 impl Resolved {
@@ -35,12 +42,17 @@ impl Resolved {
         Self {
             filter: UsageFilter::default(),
             runs: None,
+            thread_floor: None,
         }
     }
 
     /// # Errors
     /// The database cannot be read.
-    pub(super) fn new(database: &Database, filter: &UsageFilter) -> Result<Self, WorkbenchError> {
+    pub(super) fn new(
+        database: &Database,
+        filter: &UsageFilter,
+        today: &str,
+    ) -> Result<Self, WorkbenchError> {
         let runs = match &filter.thread {
             Some(thread) => Some(
                 database
@@ -52,9 +64,14 @@ impl Resolved {
             ),
             None => None,
         };
+        let thread_floor = runs.as_ref().and_then(|_| {
+            let back = i64::from(THREAD_USAGE_DAYS) - 1;
+            Some(day_label(day_number(today)? - back))
+        });
         Ok(Self {
             filter: filter.clone(),
             runs,
+            thread_floor,
         })
     }
 
@@ -67,6 +84,23 @@ impl Resolved {
         if self.is_all() {
             return true;
         }
+        self.request_apart_from_floor(row)
+            && self
+                .thread_floor
+                .as_ref()
+                .is_none_or(|floor| row.day.as_str() >= floor.as_str())
+    }
+
+    /// Whether only the age keeps a retained request out: it matches every condition of the
+    /// question but lies before the window a thread's requests are counted in.
+    pub(super) fn left_out_by_age(&self, row: &UsageRequestRow) -> bool {
+        self.thread_floor
+            .as_ref()
+            .is_some_and(|floor| row.day.as_str() < floor.as_str())
+            && self.request_apart_from_floor(row)
+    }
+
+    fn request_apart_from_floor(&self, row: &UsageRequestRow) -> bool {
         let record = &row.record;
         let filter = &self.filter;
         filter

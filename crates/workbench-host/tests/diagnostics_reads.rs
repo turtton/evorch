@@ -7,7 +7,7 @@ mod support;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use storage::usage::{UsageRequestRecord, UsageStatus};
-use support::{World, operation, ready, world};
+use support::{World, operation, ready, world, world_with};
 use workbench_host::areas::{Areas, diagnostics::DiagnosticsArea};
 use workbench_protocol::WorkbenchError;
 use workbench_protocol::errors::ErrorCode;
@@ -25,7 +25,15 @@ fn diagnostics_world() -> World {
 
 /// A host whose ledger keeps requests for `retention_days` (0: forever).
 fn diagnostics_world_keeping(retention_days: u32) -> World {
-    world(|parts| Areas {
+    diagnostics_world_stored(retention_days, |_| {})
+}
+
+/// Like [`diagnostics_world_keeping`], with the storage configuration adjusted too.
+fn diagnostics_world_stored(
+    retention_days: u32,
+    tune: impl Fn(&mut storage::StorageConfig),
+) -> World {
+    world_with(tune, |parts| Areas {
         diagnostics: DiagnosticsArea::from_parts(
             parts.tasks,
             parts.projection.source("diagnostics").unwrap(),
@@ -374,6 +382,7 @@ fn ask_live_usage(w: &World, id: &str) -> Result<ReadOutcome<LiveUsage>, Workben
     match w.query(Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(
         GetLiveUsage {
             operation_id: operation(id),
+            range: UsageRange::AllTime,
             filter: UsageFilter::default(),
         },
     )))? {
@@ -1046,9 +1055,19 @@ fn live_filtered(
     id: &str,
     filter: UsageFilter,
 ) -> Result<ReadOutcome<LiveUsage>, WorkbenchError> {
+    live_in(w, id, UsageRange::AllTime, filter)
+}
+
+fn live_in(
+    w: &World,
+    id: &str,
+    range: UsageRange,
+    filter: UsageFilter,
+) -> Result<ReadOutcome<LiveUsage>, WorkbenchError> {
     match w.query(Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(
         GetLiveUsage {
             operation_id: operation(id),
+            range,
             filter,
         },
     )))? {
@@ -1069,7 +1088,15 @@ fn live_filtered(
 /// | old-1 | root-1 | p1 | model-a | Worker | |
 /// | old-2 | root-o | p2 | model-a | Worker | |
 fn filtered_world() -> World {
-    let w = diagnostics_world();
+    filtered_world_keeping(90)
+}
+
+/// The same ledger on a host that rolls requests up after `retention_days` (0: never), so
+/// the two old requests stay in detail when that is more than a hundred days.
+fn filtered_world_keeping(retention_days: u32) -> World {
+    let w = diagnostics_world_stored(retention_days, |config| {
+        config.usage_retention_days = retention_days;
+    });
     let writer = w.store.handle();
     let created = now_ns();
     for thread in ["t", "other"] {
@@ -1250,5 +1277,136 @@ fn the_live_usage_counts_the_filtered_rows_in_each_window() {
     assert!(none.validate().is_ok());
 
     let clash = live_filtered(&w, "t", UsageFilter::default());
+    assert_eq!(clash.unwrap_err().code, ErrorCode::Conflict);
+}
+
+// Given: a ledger that keeps detail more than 90 days (365, and 0: never rolls up)
+// When: a thread is chosen, and a project is chosen without one
+// Then: only the thread's last 90 local days count and the older detail it leaves out is
+//       said apart from rolled-up days; a project counts the old detail as it is
+#[test]
+fn a_thread_counts_the_last_ninety_days_of_detail_and_nothing_else_does() {
+    for retention in [365, 0] {
+        let w = filtered_world_keeping(retention);
+        let ask = |id: &str, filter: UsageFilter| {
+            w.read(|| usage_filtered(&w, id, filter.clone()))
+                .data
+                .expect("the summary is read")
+        };
+        let thread = |id: &str| only(|f| f.thread = Some(ThreadId::new(id).unwrap()));
+
+        let all = ask("all", UsageFilter::default());
+        assert_eq!(all.totals.requests, 6, "retention {retention}: all detail");
+        assert_eq!(
+            (all.rolled_up_requests_excluded, all.older_requests_excluded),
+            (0, 0)
+        );
+
+        let t = ask("t", thread("t"));
+        assert_eq!(t.totals.requests, 2, "retention {retention}");
+        assert_eq!(t.totals.recorded_cost_micro_usd, 2_000_000);
+        assert_eq!(
+            t.older_requests_excluded, 1,
+            "old-1 is too old for a thread"
+        );
+        assert_eq!(t.rolled_up_requests_excluded, 0, "nothing was rolled up");
+        let other = ask("other", thread("other"));
+        assert_eq!(
+            (other.totals.requests, other.older_requests_excluded),
+            (1, 1)
+        );
+
+        let p1 = ask(
+            "p1",
+            only(|f| f.project = Some(ProjectId::new("p1").unwrap())),
+        );
+        assert_eq!(p1.totals.requests, 3, "a project keeps the old detail");
+        assert_eq!(p1.older_requests_excluded, 0);
+        let both = ask(
+            "both",
+            only(|f| {
+                f.thread = Some(ThreadId::new("t").unwrap());
+                f.project = Some(ProjectId::new("p1").unwrap());
+            }),
+        );
+        assert_eq!(both.totals.requests, 2);
+        assert_eq!(
+            both.older_requests_excluded, 1,
+            "old-1 matches both conditions of the question; old-2 is another thread's"
+        );
+        let neither = ask(
+            "neither",
+            only(|f| {
+                f.thread = Some(ThreadId::new("t").unwrap());
+                f.project = Some(ProjectId::new("p2").unwrap());
+            }),
+        );
+        assert_eq!(
+            (neither.totals.requests, neither.older_requests_excluded),
+            (0, 0),
+            "no request of thread t is in project p2, old or not"
+        );
+    }
+
+    let rolled = filtered_world_keeping(90);
+    let t = rolled
+        .read(|| {
+            usage_filtered(
+                &rolled,
+                "t",
+                only(|f| f.thread = Some(ThreadId::new("t").unwrap())),
+            )
+        })
+        .data
+        .unwrap();
+    assert_eq!(
+        (t.rolled_up_requests_excluded, t.older_requests_excluded),
+        (2, 0),
+        "what the roll-up took is not older detail"
+    );
+}
+
+// Given: an All time period over a ledger whose oldest day is a hundred days back
+// When: the figures are narrowed by a role that only recent requests have
+// Then: the period still begins at the oldest day of the ledger
+#[test]
+fn an_all_time_period_begins_where_the_ledger_does_whatever_the_filter_counts() {
+    for retention in [365, 90] {
+        let w = filtered_world_keeping(retention);
+        let ask = |id: &str, filter: UsageFilter| {
+            w.read(|| usage_filtered(&w, id, filter.clone()))
+                .data
+                .expect("the summary is read")
+        };
+        let all = ask("all", UsageFilter::default());
+        let reviewer = ask("role", only(|f| f.role = Some("Reviewer".into())));
+        assert_eq!(reviewer.totals.requests, 1);
+        assert_eq!(
+            reviewer.from_day, all.from_day,
+            "retention {retention}: the days of the figures do not move with the filter"
+        );
+        assert_ne!(reviewer.from_day, reviewer.to_day);
+        assert_eq!(
+            ask("none", only(|f| f.model = Some("model-z".into()))).from_day,
+            all.from_day
+        );
+    }
+}
+
+// Given: a Live read in one period / When: the same operation id asks for another period
+// Then: it is another question, and today still counts in the shortest period
+#[test]
+fn the_live_usage_is_asked_for_a_period_and_a_period_is_part_of_the_question() {
+    let w = filtered_world();
+    let today = w
+        .read(|| live_in(&w, "p", UsageRange::Today, UsageFilter::default()))
+        .data
+        .expect("the live usage is read");
+    assert_eq!(today.today.requests, 4);
+    assert!(
+        today.today.current.is_some() && today.month.current.is_some(),
+        "the live totals are priced as well"
+    );
+    let clash = live_in(&w, "p", UsageRange::Last30Days, UsageFilter::default());
     assert_eq!(clash.unwrap_err().code, ErrorCode::Conflict);
 }

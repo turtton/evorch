@@ -4,7 +4,7 @@
 use super::*;
 use workbench_protocol::{
     ids::ProjectId,
-    namespaces::diagnostics::{GetLiveUsage, LiveUsage, UsageFacets, UsageModelRef},
+    namespaces::diagnostics::{CurrentCost, GetLiveUsage, LiveUsage, UsageFacets, UsageModelRef},
 };
 
 fn facets() -> UsageFacets {
@@ -27,6 +27,16 @@ fn facets() -> UsageFacets {
 
 /// An answer to `get` that counts `requests` requests and lists the facets of the period.
 fn summary_reply(get: &GetUsageSummary, requests: u64, excluded: u64) -> FeatureReply {
+    summary_reply_older(get, requests, excluded, 0)
+}
+
+/// [`summary_reply`] that also left out `older` retained requests of more than 90 days.
+fn summary_reply_older(
+    get: &GetUsageSummary,
+    requests: u64,
+    excluded: u64,
+    older: u64,
+) -> FeatureReply {
     let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(mut outcome)))) =
         usage(get, OperationState::Ready, 0)
     else {
@@ -35,6 +45,7 @@ fn summary_reply(get: &GetUsageSummary, requests: u64, excluded: u64) -> Feature
     let data = outcome.data.as_mut().expect("a ready summary");
     data.facets = facets();
     data.rolled_up_requests_excluded = excluded;
+    data.older_requests_excluded = older;
     if requests == 0 {
         data.totals = UsageTotals::default();
         data.days.clear();
@@ -222,12 +233,12 @@ fn a_thread_filter_names_the_thread_by_id_and_says_what_it_leaves_out() {
         .expect("the usage is asked under the thread");
     assert_eq!(get.filter.thread.as_ref().map(ThreadId::as_str), Some("t2"));
     screen.get_by_label(
-        "Thread filter counts retained requests only: rolled-up days keep no thread.",
+        "Thread filter counts retained requests of the last 90 days only: Rolled-up days keep no thread.",
     );
-    answer(&mut screen, ask.tag, summary_reply(&get, 1, 12));
+    answer(&mut screen, ask.tag, summary_reply_older(&get, 1, 12, 5));
     screen.get_by_role_and_label(Role::Button, "Remove filter Thread: Refactor usage");
     screen.get_by_label(
-        "Thread filter counts retained requests only: 12 requests from rolled-up days cannot be attributed to a thread and are left out.",
+        "Thread filter counts retained requests of the last 90 days only: 5 retained requests older than that are left out. 12 requests from rolled-up days cannot be attributed to a thread and are left out.",
     );
 }
 
@@ -324,12 +335,20 @@ fn a_filter_change_asks_the_live_usage_at_once_and_drops_the_old_answer() {
 
     pick_model(&mut screen, "openai / gpt");
     let changed = asked(&mut screen);
-    assert!(
-        !changed.iter().any(|action| matches!(
-            query_of(action),
-            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(_))
-        )),
-        "the Overview is not drawn, so it reads nothing: {changed:?}"
+    // The choices of the filter come with the summary, which the drawn view reads for itself.
+    let summaries: Vec<_> = changed
+        .iter()
+        .filter(|action| {
+            matches!(
+                query_of(action),
+                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(_))
+            )
+        })
+        .collect();
+    assert_eq!(summaries.len(), 1, "{changed:?}");
+    assert_eq!(
+        summary_of(summaries[0]).filter.model.as_deref(),
+        Some("gpt")
     );
     let second = live_asks(&changed);
     assert_eq!(second.len(), 1, "{changed:?}");
@@ -493,4 +512,179 @@ fn the_filtered_overview_and_live_are_drawn_at_two_pane_widths() {
         capture(&mut screen, &format!("filtered-live-{width}"));
         assert_english(&screen);
     }
+}
+
+fn priced_live(get: &GetLiveUsage) -> FeatureReply {
+    let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(mut outcome)))) =
+        live_reply(get, 0)
+    else {
+        unreachable!("the fixture answers a live usage");
+    };
+    let live = outcome.data.as_mut().expect("a ready live usage");
+    let priced = |requests: u64, recorded: u64, current: u64| UsageTotals {
+        requests,
+        input_tokens: 1_000 * requests,
+        recorded_cost_micro_usd: recorded,
+        current: Some(CurrentCost {
+            cost_micro_usd: current,
+            priced_requests: requests,
+            ..CurrentCost::default()
+        }),
+        ..UsageTotals::default()
+    };
+    let last = live.minutes.len() - 1;
+    live.minutes[last] = priced(2, 2_000_000, 4_000_000);
+    live.today = priced(3, 3_000_000, 5_000_000);
+    live.month = priced(3, 30_000_000, 50_000_000);
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(
+        outcome,
+    ))))
+}
+
+// Given: the Live view and a period / When: another period is picked
+// Then: both the live usage and the summary of its choices are asked for that period at once,
+//       and the period is shown beside the view as it is beside the Overview
+#[test]
+fn the_live_view_follows_the_period_of_the_tab() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    let opened = asked(&mut screen);
+    let (tag, live) = live_asks(&opened).pop().expect("Live asks");
+    assert_eq!(live.range, UsageRange::Last7Days);
+    answer(&mut screen, tag, live_reply(&live, 3));
+    assert_eq!(combo_values(&screen)[0], "Last 7 days");
+
+    pick(&mut screen, 0, "Last 30 days");
+    let now = asked(&mut screen);
+    let lives = live_asks(&now);
+    assert_eq!(lives.len(), 1, "{now:?}");
+    assert_eq!(lives[0].1.range, UsageRange::Last30Days);
+    let summary = now
+        .iter()
+        .find_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get)) => Some(get.clone()),
+            _ => None,
+        })
+        .expect("the choices of the period are asked too");
+    assert_eq!(summary.range, UsageRange::Last30Days);
+    assert!(
+        screen
+            .state_mut()
+            .feature
+            .as_diagnostics()
+            .unwrap()
+            .live
+            .is_none(),
+        "what was counted for the old period is not shown for the new one"
+    );
+}
+
+// Given: the Live view with costs recorded and at current prices
+// When: the cost basis is switched
+// Then: the tiles show the other cost at once, nothing is asked again, and the minutes,
+//       today and the month are read at the same basis
+#[test]
+fn the_live_view_reads_its_costs_at_the_chosen_cost_basis() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    let opened = asked(&mut screen);
+    let (tag, live) = live_asks(&opened).pop().expect("Live asks");
+    answer(&mut screen, tag, priced_live(&live));
+    screen.get_by_label("$3.00");
+    screen.get_by_label("$30.00");
+    assert!(screen.query_by_label("$5.00").is_none());
+
+    button(&mut screen, "Current price");
+    screen.get_by_label("$5.00");
+    screen.get_by_label("$50.00");
+    screen.get_by_label("$4.00");
+    assert!(screen.query_by_label("$30.00").is_none());
+    assert!(
+        live_asks(&asked(&mut screen)).is_empty(),
+        "a switch is not a question"
+    );
+
+    button(&mut screen, "Recorded");
+    screen.get_by_label("$3.00");
+    assert_english(&screen);
+}
+
+// Given: the Live view whose connection was lost and made again (the tab forgets what it
+//        read) / When: the core answers the summary the view asks for itself
+// Then: the choices of the filter are back and one of them can be picked in the Live view
+#[test]
+fn a_reconnect_in_the_live_view_brings_the_filter_choices_back() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    let opened = asked(&mut screen);
+    let (tag, live) = live_asks(&opened).pop().expect("Live asks");
+    answer(&mut screen, tag, live_reply(&live, 3));
+
+    screen.state_mut().feature.reset();
+    steps(&mut screen);
+    let after = asked(&mut screen);
+    let summary = after
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get))
+                    if get.range == UsageRange::Last7Days
+            )
+        })
+        .expect("the Live view asks for its choices, with no other view drawn");
+    let get = summary_of(summary).clone();
+    answer(&mut screen, summary.tag, summary_reply(&get, 4, 0));
+
+    pick_model(&mut screen, "anthropic / opus");
+    let chosen = asked(&mut screen);
+    let lives = live_asks(&chosen);
+    assert_eq!(
+        lives
+            .last()
+            .expect("Live asks again")
+            .1
+            .filter
+            .model
+            .as_deref(),
+        Some("opus")
+    );
+    screen.get_by_role_and_label(Role::Button, "Remove filter Model: anthropic / opus");
+}
+
+// Given: a summary asked in the Live view under one filter / When: the filter changes twice
+//        and the first answer arrives last
+// Then: it is dropped: neither its figures nor its choices replace the newer ones
+#[test]
+fn a_late_summary_of_an_earlier_filter_is_dropped_in_the_live_view() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    asked(&mut screen);
+    pick_model(&mut screen, "anthropic / opus");
+    let first = asked(&mut screen);
+    let opus = first
+        .iter()
+        .find_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get)) => {
+                Some((action.tag, get.clone()))
+            }
+            _ => None,
+        })
+        .expect("the summary under the first filter");
+    button(&mut screen, "Remove filter Model: anthropic / opus");
+    asked(&mut screen);
+
+    let mut late = summary_reply(&opus.1, 99, 0);
+    if let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(outcome)))) =
+        &mut late
+    {
+        outcome.data.as_mut().unwrap().facets.roles = vec!["late-role".into()];
+    }
+    answer(&mut screen, opus.0, late);
+    let feature = screen.state_mut().feature.as_diagnostics().unwrap();
+    assert!(feature.usage.is_none(), "no figures of the old filter");
+    assert!(
+        !feature.facets.roles.contains(&"late-role".to_owned()),
+        "no choices of the old filter either"
+    );
 }

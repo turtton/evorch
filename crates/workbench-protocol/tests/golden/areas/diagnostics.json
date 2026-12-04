@@ -15,7 +15,8 @@
           "model": "gpt",
           "provider": "openai"
         },
-        "operation_id": "op-5"
+        "operation_id": "op-5",
+        "range": "last30_days"
       },
       "type": "get_live_usage"
     },
@@ -522,6 +523,7 @@
             }
           ],
           "models_omitted": 0,
+          "older_requests_excluded": 3,
           "range": "last7_days",
           "rolled_up_requests_excluded": 7,
           "to_day": "2026-01-07",

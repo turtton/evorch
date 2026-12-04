@@ -47,14 +47,26 @@ pub fn operation(name: &str) -> OperationId {
 }
 
 pub fn world(areas: impl FnOnce(Parts) -> Areas) -> World {
+    world_with(|_| {}, areas)
+}
+
+/// A [`world`] whose storage configuration `tune` has adjusted.
+pub fn world_with(
+    tune: impl Fn(&mut storage::StorageConfig),
+    areas: impl FnOnce(Parts) -> Areas,
+) -> World {
+    let config = |path: &std::path::Path| {
+        let mut config = storage::StorageConfig {
+            db_path: path.to_owned(),
+            ..Default::default()
+        };
+        tune(&mut config);
+        config
+    };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("host.db");
-    let store = storage::Storage::open(storage::StorageConfig {
-        db_path: database.clone(),
-        ..Default::default()
-    })
-    .unwrap();
+    let store = storage::Storage::open(config(&database)).unwrap();
     let bus = Arc::new(event_bus::EventBus::new(64));
     let reached = Arc::new(tokio::sync::Notify::new());
     let runtime = AgentRuntime::new(
@@ -64,16 +76,7 @@ pub fn world(areas: impl FnOnce(Parts) -> Areas) -> World {
             reached: reached.clone(),
         }),
     )
-    .with_run_store(
-        runtime::RunStore::open(
-            &storage::StorageConfig {
-                db_path: database.clone(),
-                ..Default::default()
-            },
-            store.handle(),
-        )
-        .unwrap(),
-    );
+    .with_run_store(runtime::RunStore::open(&config(&database), store.handle()).unwrap());
     let mut projects = StaticProjects::default();
     projects.insert(&project(), dir.path().to_path_buf());
     let host = CommandHost::new(CommandService::new(runtime.clone(), rt.handle().clone()))
