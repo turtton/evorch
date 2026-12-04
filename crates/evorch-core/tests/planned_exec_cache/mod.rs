@@ -335,6 +335,8 @@ pub(super) enum Scenario {
     ChangedCatalog,
     /// The previous build had none of the three scheduled-reminder tools.
     ReminderToolsCatalog,
+    /// The previous build had the same three tools, but only for single-time reminders.
+    ReminderRecurrenceCatalog,
     DisconnectedMcp,
     ArchivedCatalog,
     RetiredIdleCatalog,
@@ -359,6 +361,7 @@ pub(super) async fn check(scenario: Scenario) {
         scenario,
         Scenario::ChangedCatalog
             | Scenario::ReminderToolsCatalog
+            | Scenario::ReminderRecurrenceCatalog
             | Scenario::DisconnectedMcp
             | Scenario::ArchivedCatalog
             | Scenario::RetiredIdleCatalog
@@ -468,6 +471,8 @@ pub(super) async fn check(scenario: Scenario) {
                 "EVORCH_EXEC_CACHE_OLD_CATALOG",
                 if matches!(scenario, Scenario::ReminderToolsCatalog) {
                     "reminder-tools"
+                } else if matches!(scenario, Scenario::ReminderRecurrenceCatalog) {
+                    "reminder-recurrence"
                 } else if changed_catalog {
                     "1"
                 } else if before_setup_catalog {
@@ -1076,8 +1081,11 @@ pub(super) async fn check(scenario: Scenario) {
         };
         let old_names = names(original);
         let new_names = names(first);
+        let recurrence = matches!(scenario, Scenario::ReminderRecurrenceCatalog);
         let added: &[&str] = if matches!(scenario, Scenario::ReminderToolsCatalog) {
             &["schedule_reminder", "list_reminders", "cancel_reminder"]
+        } else if recurrence {
+            &[]
         } else {
             &["inspect_artifact"]
         };
@@ -1092,17 +1100,55 @@ pub(super) async fn check(scenario: Scenario) {
                 .collect::<Vec<_>>(),
             old_names
         );
-        assert_eq!(
-            first["tools"]
+        let reminder_tools = ["schedule_reminder", "list_reminders", "cancel_reminder"];
+        let others = |request: &Value| {
+            request["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|tool| !added.contains(&tool["function"]["name"].as_str().unwrap()))
+                .filter(|tool| {
+                    let name = tool["function"]["name"].as_str().unwrap();
+                    !added.contains(&name) && !(recurrence && reminder_tools.contains(&name))
+                })
                 .cloned()
-                .collect::<Vec<_>>(),
-            *original["tools"].as_array().unwrap(),
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            others(first),
+            others(original),
             "all other schemas and their order remain exact"
         );
+        if recurrence {
+            let definition = |request: &Value, name: &str| {
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == name)
+                    .unwrap()["function"]
+                    .clone()
+            };
+            for name in reminder_tools {
+                assert_ne!(
+                    definition(original, name),
+                    definition(first, name),
+                    "{name}"
+                );
+            }
+            let properties = |request: &Value| {
+                definition(request, "schedule_reminder")["parameters"]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let (before, after) = (properties(original), properties(first));
+            for added in ["repeat", "timezone", "count", "until"] {
+                assert!(!before.iter().any(|p| p == added), "{added}");
+                assert!(after.iter().any(|p| p == added), "{added}");
+            }
+        }
         assert!(assert_append_only(CacheProtocol::OpenAi, original, first).is_err());
     }
     // Independent wire check: permit tools alone at this one boundary. Entire

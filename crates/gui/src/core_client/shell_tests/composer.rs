@@ -952,6 +952,10 @@ fn the_selector_row_orders_shield_role_model_and_reminders() {
                         can_schedule: true,
                         ..Default::default()
                     },
+                    default_zone: workbench_protocol::conversation::ReminderDefaultZone {
+                        name: "UTC".into(),
+                        origin: workbench_protocol::conversation::ReminderZoneOrigin::Host,
+                    },
                     reminders: Page {
                         items: Vec::new(),
                         next_cursor: None,

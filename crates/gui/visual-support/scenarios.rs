@@ -976,6 +976,10 @@ impl Built {
                             can_schedule: target.thread.as_str() == "thr-1",
                             ..Default::default()
                         },
+                        default_zone: workbench_protocol::conversation::ReminderDefaultZone {
+                            name: "UTC".into(),
+                            origin: workbench_protocol::conversation::ReminderZoneOrigin::Host,
+                        },
                         reminders: Page {
                             items: Vec::new(),
                             next_cursor: None,

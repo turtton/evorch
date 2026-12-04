@@ -223,6 +223,7 @@ impl World {
                 model,
                 hidden,
                 &[runtime::artifacts::INSPECT_ARTIFACT],
+                Vec::new(),
             )),
             None => model,
         };

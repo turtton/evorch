@@ -157,6 +157,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("conversation/get_input_receipts", InputReceipts),
         ("conversation/read_committed_history", CommittedBodies),
         ("conversation/list_reminders", Queries),
+        ("conversation/get_reminder_template", Queries),
         ("workspace/list_projects", Queries),
         ("workspace/list_threads", Queries),
         ("workspace/get_thread", Queries),

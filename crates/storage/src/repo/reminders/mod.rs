@@ -11,6 +11,10 @@ pub(crate) use delivery::*;
 const FROM: &str = "reminders r LEFT JOIN reminders f ON f.id=r.series_id";
 const COLUMNS: &str = "r.id,r.project_id,r.thread_id,r.created_at_ns,r.due_at_ns,r.body,r.creator_kind,r.creator_run_id,r.creator_role,r.state,r.fired_at_ns,r.delivered_at_ns,r.receiver_run_id,r.wake_kind,r.delay_reason,r.failure_code,r.revision,r.series_id,r.series_index,r.covered_end_index,r.covered_last_due_ns,f.recurrence,f.project_id,f.thread_id,f.series_id";
 
+/// SQL form of [`series_row_id`]: the row's id is the one its series and start index give.
+const SERIES_ROW_ID_OK: &str =
+    "((series_index=1 AND id=series_id) OR id=series_id||'-'||series_index)";
+
 pub(crate) fn reject(code: &'static str) -> StorageError {
     StorageError::ReminderRejected(code)
 }
@@ -438,9 +442,13 @@ pub(crate) fn cancel(
         Some(_) => {
             let row: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM reminders WHERE series_id=?1 AND project_id=?2 AND thread_id=?3
-                       AND (?4 OR creator_kind='agent')
-                     ORDER BY state IN ('scheduled','pending') DESC,series_index DESC LIMIT 1",
+                    // Only a row whose id is the one its series and index produce can be
+                    // cancelled: any other pairing refers to some other series' row.
+                    &format!(
+                        "SELECT id FROM reminders WHERE series_id=?1 AND project_id=?2 AND thread_id=?3
+                           AND (?4 OR creator_kind='agent') AND {SERIES_ROW_ID_OK}
+                         ORDER BY state IN ('scheduled','pending') DESC,series_index DESC LIMIT 1"
+                    ),
                     params![id, project, thread, human],
                     |row| row.get(0),
                 )
@@ -463,6 +471,49 @@ pub(crate) fn cancel(
     let result = get(&tx, thread, &target.id)?.ok_or_else(|| reject("unknown_reminder"))?;
     tx.commit()?;
     Ok(result)
+}
+
+/// What re-registering starts from, read without changing anything. Nothing is returned
+/// for a registration of another project: after a project change the text and rule of the
+/// old one are not available. A later delivery row of a series is not a registration.
+pub(crate) fn template(
+    conn: &Connection,
+    project: &str,
+    thread: &str,
+    id: &str,
+) -> Result<Option<ReminderTemplate>, StorageError> {
+    let Some(first) = get(conn, thread, id)? else {
+        return Ok(None);
+    };
+    if first.project_id != project {
+        return Ok(None);
+    }
+    let active = match &first.series {
+        None => matches!(
+            first.state,
+            ReminderState::Scheduled | ReminderState::Pending
+        ),
+        Some(ReminderSeries::Invalid { .. }) => return Err(reject("invalid_recurrence")),
+        Some(ReminderSeries::Valid(row)) if row.series_id != id => return Ok(None),
+        Some(ReminderSeries::Valid(_)) => {
+            let latest: Option<String> = conn
+                .query_row(
+                    &format!(
+                        "SELECT id FROM reminders WHERE series_id=?1 AND project_id=?2 AND thread_id=?3
+                           AND {SERIES_ROW_ID_OK} ORDER BY series_index DESC LIMIT 1"
+                    ),
+                    params![id, project, thread],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let latest = match latest {
+                Some(latest) if latest != id => get(conn, thread, &latest)?,
+                _ => None,
+            };
+            latest.as_ref().unwrap_or(&first).state.is_undelivered()
+        }
+    };
+    Ok(Some(ReminderTemplate { first, active }))
 }
 
 fn series_id_of(series: &ReminderSeries) -> Option<&str> {

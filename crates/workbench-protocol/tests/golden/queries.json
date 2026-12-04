@@ -39,6 +39,17 @@
     },
     "type": "conversation"
   },
+  "conversation/get_reminder_template": {
+    "payload": {
+      "payload": {
+        "id": "reminder-1",
+        "project": "proj-1",
+        "thread": "thr-1"
+      },
+      "type": "get_reminder_template"
+    },
+    "type": "conversation"
+  },
   "conversation/list_reminders": {
     "payload": {
       "payload": {

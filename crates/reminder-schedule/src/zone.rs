@@ -69,7 +69,13 @@ impl ResolvedZone {
                 origin: ZoneOrigin::Explicit,
             }));
         }
-        Ok(Some(match host.and_then(|name| parse_tz(name).ok()) {
+        Ok(Some(Self::host_default(host)))
+    }
+
+    /// The zone a weekday rule gets when it names none: the host's zone, or UTC when the
+    /// host's is unknown or not in the compiled database (`ZoneOrigin::UtcFallback`).
+    pub fn host_default(host: Option<&str>) -> Self {
+        match host.and_then(|name| parse_tz(name).ok()) {
             Some(tz) => Self {
                 tz,
                 origin: ZoneOrigin::Host,
@@ -78,7 +84,7 @@ impl ResolvedZone {
                 tz: Tz::UTC,
                 origin: ZoneOrigin::UtcFallback,
             },
-        }))
+        }
     }
 }
 

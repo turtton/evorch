@@ -84,6 +84,7 @@ pub(crate) fn delivery(r: &store::Reminder) -> Result<wire::ReminderDeliveryView
     };
     Ok(wire::ReminderDeliveryView {
         id: id(&r.id)?,
+        management_id: management_id(r)?,
         creator: creator(&r.creator)?,
         due_at: time(r.due_at_ns),
         delivered_at: time(delivered),
@@ -95,7 +96,54 @@ pub(crate) fn delivery(r: &store::Reminder) -> Result<wire::ReminderDeliveryView
             store::ReminderWake::Running => wire::ReminderWake::Running,
             store::ReminderWake::Restored => wire::ReminderWake::Restored,
         },
+        occurrences: occurrences(r),
     })
+}
+
+/// What cancels or re-registers a row. A foreign id from a row whose series data is
+/// unreadable that is not an id at all falls back to the row's own.
+pub(crate) fn management_id(r: &store::Reminder) -> Result<ReminderId, WorkbenchError> {
+    ReminderId::new(r.management_id()).or_else(|_| id(&r.id))
+}
+
+fn occurrences(r: &store::Reminder) -> Option<wire::ReminderOccurrences> {
+    let Some(store::ReminderSeries::Valid(series)) = &r.series else {
+        return None;
+    };
+    let last = series.covered_end_index?;
+    Some(wire::ReminderOccurrences {
+        first_index: series.index,
+        last_index: last,
+        covered_count: last.checked_sub(series.index)?.checked_add(1)?,
+        last_due_at: time(series.covered_last_due_ns?),
+    })
+}
+
+pub(crate) fn zone_origin(origin: store::ZoneOrigin) -> wire::ReminderZoneOrigin {
+    match origin {
+        store::ZoneOrigin::Explicit => wire::ReminderZoneOrigin::Explicit,
+        store::ZoneOrigin::Host => wire::ReminderZoneOrigin::Host,
+        store::ZoneOrigin::UtcFallback => wire::ReminderZoneOrigin::UtcFallback,
+    }
+}
+
+pub(crate) fn end(end: store::ReminderEnd) -> wire::ReminderEnd {
+    match end {
+        store::ReminderEnd::Count(count) => wire::ReminderEnd::Count { count },
+        store::ReminderEnd::UntilNs(until) => wire::ReminderEnd::Until { until: time(until) },
+    }
+}
+
+/// The normalized rule, its zone and its end, as a person reads them.
+pub(crate) fn repeat(series: &store::SeriesRow) -> wire::ReminderRepeatView {
+    let zone = series.schedule.zone();
+    wire::ReminderRepeatView::Valid {
+        rule: series.schedule.pattern().to_string(),
+        timezone: zone.map(|zone| zone.name().to_owned()),
+        zone_origin: zone.map(|zone| zone_origin(zone.origin)),
+        end: end(series.schedule.end()),
+        occurrence: series.index,
+    }
 }
 
 pub(crate) fn view(
@@ -104,13 +152,19 @@ pub(crate) fn view(
     current_project: &str,
 ) -> Result<wire::ReminderView, WorkbenchError> {
     let state = state(r.state);
+    let same_project = current_project == r.project_id;
+    let unreadable = matches!(r.series, Some(store::ReminderSeries::Invalid { .. }));
     Ok(wire::ReminderView {
         id: id(&r.id)?,
-        body: if current_project == r.project_id {
-            body(&r.body)
-        } else {
+        management_id: management_id(r)?,
+        body: if !same_project {
             // A move carries the failure reason, not text from the previous project.
             "[Previous project text hidden]".into()
+        } else if unreadable {
+            // A row whose recurrence does not read is shown as such, never copied.
+            store::INVALID_REMINDER_DATA.into()
+        } else {
+            body(&r.body)
         },
         creator: creator(&r.creator)?,
         due_at: time(r.due_at_ns),
@@ -125,5 +179,56 @@ pub(crate) fn view(
         delivery: (state == wire::ReminderState::Delivered)
             .then(|| delivery(r))
             .transpose()?,
+        repeat: match &r.series {
+            Some(store::ReminderSeries::Valid(series)) if same_project => Some(repeat(series)),
+            Some(store::ReminderSeries::Invalid { .. }) if same_project => {
+                Some(wire::ReminderRepeatView::Invalid)
+            }
+            _ => None,
+        },
+    })
+}
+
+/// What a core host registers a weekday rule in when none is given.
+pub(crate) fn default_zone(host: Option<&str>) -> wire::ReminderDefaultZone {
+    let zone = store::ResolvedZone::host_default(host);
+    wire::ReminderDefaultZone {
+        name: zone.name().to_owned(),
+        origin: zone_origin(zone.origin),
+    }
+}
+
+/// The first row of a registration as a form's starting point. The original body keeps
+/// the listing's masking.
+pub(crate) fn template(
+    template: &store::ReminderTemplate,
+) -> Result<wire::ReminderTemplate, WorkbenchError> {
+    let r = &template.first;
+    let (timing, zone_origin) = match &r.series {
+        Some(store::ReminderSeries::Valid(series)) => {
+            let zone = series.schedule.zone();
+            (
+                wire::ReminderTiming::Repeat {
+                    rule: series.schedule.pattern().to_string(),
+                    timezone: zone.map(|zone| zone.name().to_owned()),
+                    end: end(series.schedule.end()),
+                },
+                zone.map(|zone| self::zone_origin(zone.origin)),
+            )
+        }
+        _ => (
+            wire::ReminderTiming::Once {
+                due_at: time(r.due_at_ns),
+            },
+            None,
+        ),
+    };
+    Ok(wire::ReminderTemplate {
+        id: management_id(r)?,
+        active: template.active,
+        creator: creator(&r.creator)?,
+        body: body(&r.body),
+        timing,
+        zone_origin,
     })
 }

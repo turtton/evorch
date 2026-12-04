@@ -1212,7 +1212,8 @@ impl Projection {
         match q {
             ConversationQuery::GetSetupReview(_)
             | ConversationQuery::GetSetupAvailability {}
-            | ConversationQuery::ListReminders(_) => Err(queries::error(
+            | ConversationQuery::ListReminders(_)
+            | ConversationQuery::GetReminderTemplate(_) => Err(queries::error(
                 ErrorCode::UnsupportedCapability,
                 "this query requires command host",
             )),

@@ -596,6 +596,7 @@ mod tests {
             compaction: None,
             reminder: Some(Box::new(ReminderDeliveryView {
                 id: ReminderId::new("rem-1").unwrap(),
+                management_id: ReminderId::new("rem-1").unwrap(),
                 creator: ReminderCreator::Human,
                 due_at: UnixMillis(1_000),
                 delivered_at: UnixMillis(2_000),
@@ -603,6 +604,7 @@ mod tests {
                 delay_reason: None,
                 receiver_run: RunId::new("run-a").unwrap(),
                 wake: ReminderWake::Running,
+                occurrences: None,
             })),
         }
     }
