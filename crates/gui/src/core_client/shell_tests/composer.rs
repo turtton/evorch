@@ -1922,6 +1922,10 @@ fn the_shield_dialog_tells_following_own_and_carried_over_apart() {
         screen
             .harness
             .get_by_label("This thread follows the global setting.");
+        crate::theme::widgets::assert_standard_modal(
+            screen.harness.output(),
+            screen.harness.ctx.content_rect(),
+        );
         screen.harness.get_by_label("Global setting: Auto");
         assert!(!follow_is_enabled(&screen), "nothing to give up");
         screen.capture(&format!("shield-follows-{tag}"));

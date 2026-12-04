@@ -2307,3 +2307,22 @@ fn a_sidebar_saved_before_the_review_setting_existed_loads_without_one() {
     assert_eq!(f.detail("t1").sandbox_review, None);
     assert_eq!(new_thread_default(&f), None);
 }
+
+// Given: a project the shared sidebar does not list (the core's own, before its first thread)
+// When: the default of its next thread is asked for
+// Then: the answer is "none" (the creation of its first thread starts without one) and not an
+//       error that would keep a new conversation from ever being sent
+#[test]
+fn a_project_the_sidebar_does_not_list_has_no_next_thread_default() {
+    let f = fixture(vec![thread("t1")]);
+    match f
+        .area
+        .query(&WorkspaceQuery::GetNewThreadDefaults(ProjectTarget {
+            project: workbench_protocol::ids::ProjectId::new("core-own-project").unwrap(),
+        }))
+        .unwrap()
+    {
+        WorkspaceReply::NewThreadDefaults(defaults) => assert_eq!(defaults.sandbox_review, None),
+        other => panic!("{other:?}"),
+    }
+}

@@ -343,8 +343,9 @@ impl WorkspaceArea {
         project: &WireProject,
     ) -> Result<NewThreadDefaults, WorkbenchError> {
         let id = workspace_state::ProjectId::new(project.as_str());
-        let default =
-            project_default(&document.sidebar, &id).ok_or_else(|| not_found("unknown project"))?;
+        // A project the sidebar does not list yet (the core's own project, before its first
+        // thread) has no default; its first thread is created with none, as the creation does.
+        let default = project_default(&document.sidebar, &id).flatten();
         Ok(NewThreadDefaults {
             project: project.clone(),
             sandbox_review: default.map(value_to_wire),

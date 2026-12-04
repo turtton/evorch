@@ -262,6 +262,7 @@ pub(super) fn dialog(
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("sandbox-review-dialog"))
         .backdrop_color(palette().OVERLAY)
+        .frame(crate::theme::widgets::surface_frame(palette().SURFACE_RAISED))
         .show(ui.ctx(), |ui| {
             ui.set_max_width(420.0);
             ui.label(h3("Sandbox review"));
