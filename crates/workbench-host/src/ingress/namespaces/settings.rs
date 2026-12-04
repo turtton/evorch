@@ -3,6 +3,7 @@
 //! for a planned restart: it writes the configuration file or recomposes the
 //! models, so a preparing host refuses it, and one that was accepted finishes
 //! before the host seals (bounded I/O, nothing waits for a person).
+use config::agent_categories::CategoryId;
 use workbench_protocol::commands::{CommandDisposition, CommandReply, CommandResult};
 use workbench_protocol::envelope::Provenance;
 use workbench_protocol::errors::WorkbenchError;
@@ -47,24 +48,27 @@ impl CommandHost {
                 };
                 let root = self.project_root(project)?;
                 let model = self.service.runtime().project_model_snapshot(&root);
-                let role = |role| {
+                let role = |role, category: Option<&str>| {
                     let attributes = model.selected_attributes_for_invocation(
                         &runtime::AgentInvocationContext {
-                            category: Some("conversation".into()),
+                            category: category.map(str::to_owned),
                             ..Default::default()
                         },
                         role,
                     );
                     RoleModelChoice {
-                        model: model.selected_model(role, Some("conversation")),
-                        reasoning_effort: model
-                            .selected_reasoning_effort(role, Some("conversation")),
+                        model: model.selected_model(role, category),
+                        reasoning_effort: model.selected_reasoning_effort(role, category),
                         speed: crate::model_attributes::speed_to_wire(attributes.speed),
                         daybreak: crate::model_attributes::daybreak_to_wire(attributes.daybreak),
                     }
                 };
-                let worker = role(runtime::Role::Worker);
-                let orchestrator = role(runtime::Role::Orchestrator);
+                // Match chat startup: the conversation category belongs only to Worker.
+                let worker = role(
+                    runtime::Role::Worker,
+                    Some(CategoryId::Conversation.as_str()),
+                );
+                let orchestrator = role(runtime::Role::Orchestrator, None);
                 let profiles = model
                     .available_profiles()
                     .into_iter()

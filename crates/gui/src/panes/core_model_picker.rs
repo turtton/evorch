@@ -106,7 +106,20 @@ impl CoreModelPicker {
                 &c.worker
             }
         });
+        // A configured profile can itself start with the core's fallback prefix.
+        let unresolved = default.is_some_and(|d| {
+            d.model.starts_with("unresolved:")
+                && !profiles.iter().any(|p| {
+                    d.model
+                        .strip_prefix(&p.name)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|id| p.models.iter().any(|model| model == id))
+                })
+        });
         let default_label = default.map(|d| {
+            if unresolved {
+                return "No resolved model".into();
+            }
             let mut parts = vec![d.model.clone()];
             parts.extend(d.reasoning_effort.clone());
             parts.extend(attributes_label(d.speed, d.daybreak));
@@ -114,10 +127,12 @@ impl CoreModelPicker {
         });
         // The note that used to be a line under the button is its hover text, so the
         // picker takes no row of its own beside the role button.
-        let hover_note = if matches!(selected, ModelChoice::RoleDefault) {
-            "Role default · Applies to next message"
-        } else {
-            "Applies to next message"
+        let hover_note = match selected {
+            ModelChoice::RoleDefault if unresolved => {
+                "Automatic routing could not resolve the role default model. Check the role's route in Model Settings."
+            }
+            ModelChoice::RoleDefault => "Role default · Applies to next message",
+            ModelChoice::Explicit(_) => "Applies to next message",
         };
         let was_open = self.state.open;
         let chosen = super::model_picker::model_picker_with(
@@ -149,7 +164,80 @@ impl CoreModelPicker {
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
-    use workbench_protocol::namespaces::settings::RoleModelChoice;
+    use workbench_protocol::namespaces::settings::{
+        ModelProfileChoice, ProviderKind, RoleModelChoice,
+    };
+
+    #[test]
+    fn automatic_routing_names_the_orchestrator_model_or_explains_its_absence() {
+        let worker = RoleModelChoice {
+            model: "worker/default".into(),
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        };
+        for (provider, model, expected) in [
+            (
+                Some("claude-personal"),
+                "claude-personal/claude-opus-5-5",
+                "claude-personal/claude-opus-5-5 · high",
+            ),
+            (
+                Some("unresolved:local"),
+                "unresolved:local/claude-opus-5-5",
+                "unresolved:local/claude-opus-5-5 · high",
+            ),
+            (None, "unresolved:orchestrator", "No resolved model"),
+        ] {
+            let catalog = ProjectModelChoices {
+                project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                profiles: provider
+                    .into_iter()
+                    .map(|name| ModelProfileChoice {
+                        name: name.into(),
+                        provider_type: ProviderKind::Anthropic,
+                        models: vec!["claude-opus-5-5".into()],
+                        default_model: Some("claude-opus-5-5".into()),
+                        effort_levels: Default::default(),
+                        attributes: Default::default(),
+                    })
+                    .collect(),
+                worker: worker.clone(),
+                orchestrator: RoleModelChoice {
+                    model: model.into(),
+                    reasoning_effort: Some("high".into()),
+                    ..worker.clone()
+                },
+            };
+            let mut picker = CoreModelPicker::default();
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(450.0, 64.0))
+                .build_ui(|ui| {
+                    ui.horizontal(|ui| {
+                        let _ = ui.button("Orchestrator");
+                        picker.show(
+                            ui,
+                            Some(&catalog),
+                            &ModelDetails::new(),
+                            &ModelChoice::RoleDefault,
+                            true,
+                            PickerAvailability {
+                                enabled: true,
+                                suggest_effort: false,
+                            },
+                        );
+                    });
+                });
+            harness.run_steps(3);
+            harness.get_by_label(expected);
+            if provider == Some("claude-personal")
+                && let Some(dir) = std::env::var_os("EVORCH_GUI_CAPTURE_DIR")
+            {
+                let path = std::path::PathBuf::from(dir).join("orchestrator_automatic_routing.png");
+                harness.render().unwrap().save(path).unwrap();
+            }
+        }
+    }
 
     // Given: a model name far wider than the button's cap, after a button on a wrapping
     //        row, in a row narrower and wider than the cap
