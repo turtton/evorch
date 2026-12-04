@@ -50,7 +50,7 @@ Web（`app.css` の `:root`）:
 
 - **面の階層**: `CANVAS`（ペイン背景）< `SURFACE` < `SURFACE_RAISED`（コード・通常ボタン・タブ active）< `OVERLAY`（ウィンドウ・モーダル背景）。入力欄は `INPUT`。`visuals_for` の割当: panel_fill=`CANVAS`、window_fill=`OVERLAY`、faint_bg=`SURFACE`、code_bg=`SURFACE_RAISED`、extreme_bg / text_edit_bg=`INPUT`。
 - **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `ACCENT`。
-- **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的。§11）。
+- **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的: TokyoNight のテキスト選択背景（§2.2）、plan の選択行、model picker の選択行。値は §9.1）。
 - **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。状態を文字・アイコン・進捗の色で伝えるときは**前景（`*_FG`）と `SUCCESS` / `RUNNING` / `WAITING`** を使い、状態の割当は §7.1・§7.2 を参照する。基本色は状態語の色の基準ではなく、認証状態が `ERROR`、添付失敗の枠が `WARNING` のように一部の枠・強調に残っている。実際の画面は主に `*_FG` と `*_SURFACE` の組を使う。
 - **値ではなく役割でトークンを分ける**: 2 つのトークンが片方のテーマで偶然同値でも、役割が違えば別トークンのまま残す（例: `INFO` と `WAITING` は両テーマで同値だが「情報」と「待機」は別の意味。`BORDER` は Graphite では `OVERLAY`、TokyoNight では `SURFACE_RAISED` と同値になるだけ）。統合してよいのは、利用先が同じで将来も独立に選ぶ理由がないときだけ。かつてあった `SIDEBAR` は、サイドバーの面が dock のタブ本体と同じ `CANVAS` で、どこからも読まれていなかったため削除した。
 - **同じ意味は同じトークン**: Running は `RUNNING`、成功・完了は `SUCCESS`、停止・中断は `WARNING_FG`、失敗は `ERROR_FG`（シェルジョブ・run フェーズ・plan・レーン・PR で共通。§7.2）。意味が違う語は同じ見た目にしない。plan / run の Pending は未着手なので `TEXT_MUTED`、PR の Pending は未完了の CI check があるという判定なので `RUNNING` を使う。
