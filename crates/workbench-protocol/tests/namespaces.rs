@@ -166,6 +166,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("execution/read_shell_output", Queries),
         ("questions/list_questions", Questions),
         ("questions/get_question_group_context", Questions),
+        ("questions/get_legacy_pending_questions", Questions),
         ("approvals/list_approvals", Approvals),
         ("approvals/get_approval_input", Approvals),
         ("lanes/get_lane_management", Queries),

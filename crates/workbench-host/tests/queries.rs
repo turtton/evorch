@@ -941,6 +941,48 @@ fn legacy_questions_discard_stale_routing_payload_and_preserve_unknown_answer_or
 }
 
 #[test]
+fn a_client_connecting_after_the_update_reads_where_old_pending_questions_are_stuck() {
+    let f = Fixture::new();
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    // Rows an earlier version wrote: no group in the payload. Two wait, two are history.
+    for (id, answered, cancelled) in [
+        ("question-old-a", 0, 0),
+        ("question-old-b", 0, 0),
+        ("question-old-answered", 1, 0),
+        ("question-old-cancelled", 0, 1),
+    ] {
+        let payload = serde_json::json!({
+            "id": id, "run_id": "run-1", "root_run_id": "run-1",
+            "root_name": "chat:Worker:thread-1", "recipient_run_ids": [],
+            "title": "old", "options": [], "blocking": true, "answer": null,
+            "answer_origin": null, "cancelled": cancelled == 1,
+        });
+        db.execute(
+            "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload,answered,cancelled) VALUES (?1,'run-1','run-1','chat:Worker:thread-1',?2,?3,?4)",
+            rusqlite::params![id, payload.to_string(), answered, cancelled],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let QueryReply::Questions(QuestionsReply::LegacyPending(view)) = f.query(Query::Questions(
+        QuestionsQuery::GetLegacyPendingQuestions {},
+    )) else {
+        panic!()
+    };
+
+    // Only the two pending ones are told, with their conversation and count.
+    assert_eq!(view.omitted, 0);
+    assert_eq!(view.entries.len(), 1);
+    assert_eq!(
+        view.entries[0].thread.as_ref().unwrap().as_str(),
+        "thread-1"
+    );
+    assert_eq!(view.entries[0].count, 2);
+    assert!(!view.entries[0].lane);
+}
+
+#[test]
 fn snapshot_pages_remain_frozen_and_tombstones_revoke_old_pages_and_replay() {
     log_capture::install();
     let f = Fixture::new();

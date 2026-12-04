@@ -772,3 +772,101 @@ fn capture_question_group_workflow() {
     );
     screen.capture("group-questions");
 }
+
+// Given: a group of three with the lead's note and the lane's reports, opened in the Questions
+//        tab while it waited, and then answered by the person
+// When: the tab shows the sent group
+// Then: it is the same card, read-only: the note, the reports, the heading tabs and each
+//       question with the answer that was sent, and nothing to send
+#[test]
+fn a_sent_group_keeps_the_note_the_reports_and_the_heading_tabs() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.harness.get_by_label("Question details").click();
+    screen.harness.run_steps(4);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        for (slot, answer) in ["Production", "Canary first", "#release"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("question-trio-{slot}");
+            shared.cache.questions.get_mut(&id).unwrap().answer =
+                Some(view(json!({"text": answer})));
+        }
+    }
+    screen.harness.run_steps(4);
+
+    screen.harness.get_by_label_contains("Answered question");
+    screen.harness.get_by_label_contains("Note from the lead");
+    screen
+        .harness
+        .get_by_label_contains("Migration is staged; waiting on a release target.");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("3/3 sent")
+            .count()
+            >= 2
+    );
+    screen.harness.get_by_label_contains("3/3 Notice ✓");
+    screen
+        .harness
+        .get_by_label_contains("Answer sent: Production");
+    assert!(screen.harness.query_by_label("Send answers").is_none());
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_role(Role::MultilineTextInput)
+            .filter(|node| node.rect().max.y <= screen.composer_top())
+            .count(),
+        0,
+        "a sent group has no answer input"
+    );
+
+    screen.open_slot(1);
+    screen
+        .harness
+        .get_by_label_contains("Answer sent: Canary first");
+}
+
+// Given: two unanswered questions of an earlier version in this conversation, and one in another
+// When: the conversation is drawn, and then the Questions tab
+// Then: the conversation says how many cannot be answered and that the agent has to ask again
+#[test]
+fn old_pending_questions_are_told_to_the_conversation_they_belong_to() {
+    use crate::core_client::cache::LegacyQuestions;
+    use workbench_protocol::views::{LegacyPendingQuestionsEntry, LegacyPendingQuestionsView};
+    let mut screen = screen_asking(egui::vec2(1440.0, 900.0), Vec::new());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.legacy_questions = Some(LegacyQuestions::Loaded(Box::new(
+            LegacyPendingQuestionsView {
+                entries: vec![
+                    LegacyPendingQuestionsEntry {
+                        thread: Some(ThreadId::new("thr-1").unwrap()),
+                        lane: false,
+                        count: 2,
+                    },
+                    LegacyPendingQuestionsEntry {
+                        thread: Some(ThreadId::new("thr-other").unwrap()),
+                        lane: true,
+                        count: 1,
+                    },
+                ],
+                omitted: 0,
+            },
+        )));
+    }
+    screen.harness.run_steps(4);
+
+    screen
+        .harness
+        .get_by_label_contains("2 unanswered question(s) from before the update");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("1 unanswered question(s) from before the update")
+            .is_none(),
+        "another conversation's questions are not told here"
+    );
+}

@@ -398,6 +398,13 @@ pub fn show(
             // Read here: inside its panel the height is the panel's own, from the last frame.
             let room =
                 (ui.available_height() * 0.5).min(conversation_height * questions::card::DOCK_MAX);
+            if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.entries.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
+                egui::Panel::bottom(composer_id.with("legacy-questions"))
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(flush(SP_1 as i8, 0))
+                    .show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
+            }
             if !questions.is_empty() {
                 egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)

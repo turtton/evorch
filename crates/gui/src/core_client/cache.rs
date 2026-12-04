@@ -80,6 +80,8 @@ pub struct Cache {
     /// The lane reports read for each question group, by group ID. A slow answer lands under
     /// its own group, never under the group selected when it arrives.
     pub question_contexts: BTreeMap<String, QuestionContext>,
+    /// Where unanswered questions of an earlier version are stuck (read once per projection).
+    pub legacy_questions: Option<LegacyQuestions>,
     /// How many lane changes this projection has delivered: a lane report may have arrived,
     /// so the context of a visible question group is read again.
     pub lane_changes: u64,
@@ -91,6 +93,13 @@ pub struct Cache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestionContext {
     Loaded(Box<workbench_protocol::views::QuestionGroupContextView>),
+    Failed(String),
+}
+
+/// What the read of the unreadable pending questions of the old format found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyQuestions {
+    Loaded(Box<workbench_protocol::views::LegacyPendingQuestionsView>),
     Failed(String),
 }
 

@@ -29,6 +29,8 @@ pub const MAX_QUESTION_GROUP_SIZE: usize = 5;
 pub const MAX_LEAD_NOTE_BYTES: usize = 2048;
 /// Most reports one question group context lists.
 pub const MAX_QUESTION_CONTEXT_REPORTS: usize = 12;
+/// Most conversations one legacy pending question listing names.
+pub const MAX_LEGACY_PENDING_ENTRIES: usize = 64;
 /// Longest chat message or answer, in bytes.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Longest goal objective, in bytes.

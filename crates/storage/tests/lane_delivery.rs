@@ -1071,6 +1071,48 @@ fn lease_expiry_nack_and_owner_epochs_fence_old_claimants() {
 }
 
 #[test]
+fn an_old_summary_lane_user_addressed_pending_question_is_reported_to_its_current_lead() {
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Summary);
+    // Rows as an older build wrote them: no group in the payload, and a Summary lane's
+    // question was addressed to the user, so the route names no lead.
+    let sql = f.sql();
+    for (id, answered, cancelled) in [
+        ("question-old-pending-0", 0, 0),
+        ("question-old-answered-0", 1, 0),
+        ("question-old-cancelled-0", 0, 1),
+    ] {
+        let payload = serde_json::json!({
+            "id": id, "run_id": "run-1", "root_run_id": "run-1",
+            "root_name": "chat:Orchestrator:thread-1", "recipient_run_ids": [],
+            "title": "old question", "options": [], "blocking": true,
+            "answer": if answered == 1 { serde_json::json!("done") } else { serde_json::Value::Null },
+            "answer_origin": null, "cancelled": cancelled == 1,
+        });
+        sql.execute(
+            "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload,answered,cancelled) VALUES (?1,'run-1','run-1','chat:Orchestrator:thread-1',?2,?3,?4)",
+            rusqlite::params![id, payload.to_string(), answered, cancelled],
+        )
+        .unwrap();
+        sql.execute(
+            "INSERT INTO lane_question_routes(question_id,lane_id,requester_run_id,requester_root_run_id,requester_thread_id,responder_thread_id,management_revision,routing_revision,payload) VALUES (?1,'lane-1','run-1','run-1','thread-1',NULL,1,1,'{}')",
+            [id],
+        )
+        .unwrap();
+    }
+    drop(sql);
+    f.create(1, 0, LaneDeliveryBinding::Bound);
+
+    let page = f.h().lane_questions("lead".into(), None).unwrap();
+    // The new Summary question reaches the lead; of the old rows, only the pending one
+    // is reported, and the answered and cancelled ones are not counted as stuck.
+    assert_eq!(page.questions.len(), 1);
+    assert_eq!(page.unreadable_pending.len(), 1);
+    assert_eq!(page.unreadable_pending[0].lane_id, "lane-1");
+    assert_eq!(page.unreadable_pending[0].count, 1);
+}
+
+#[test]
 fn tombstoned_source_lane_is_hidden_from_a_live_lead_question_page() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);

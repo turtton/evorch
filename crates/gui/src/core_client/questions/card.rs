@@ -39,40 +39,56 @@ pub(in crate::core_client) fn group_card(
     let active = state.active.get(&gid).copied().unwrap_or(0).min(size - 1);
     let current = group.members[active];
     let context = view.cache.question_contexts.get(&gid);
+    // A sent group is the same card, read-only: the note, the reports around it, the heading
+    // tabs and each question with the answer that was sent.
+    let sent = group.state() == GroupState::Answered;
     ui.push_id(("question-group", gid.as_str()), |ui| {
-        request_card(ui, "Question for you", R_LG, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(muted(origin_line(view.cache, group, state)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if view.details && ui.add(ghost("Question details")).clicked() {
-                        state.select(group.id);
-                        effects.push(Effect::Open(CoreTab::Questions));
-                    }
+        request_card(
+            ui,
+            if sent {
+                "Answered question"
+            } else {
+                "Question for you"
+            },
+            R_LG,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(muted(origin_line(view.cache, group, state)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if view.details && ui.add(ghost("Question details")).clicked() {
+                            state.select(group.id);
+                            effects.push(Effect::Open(CoreTab::Questions));
+                        }
+                    });
                 });
-            });
-            ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
-            if let Some(note) = &group.members[0].lead_note {
-                ui.add(egui::Label::new(muted(format!("Note from the lead: {note}"))).wrap());
-            }
-            context_lines(ui, context, state.context_requested(group.id), false);
-            heading_tabs(ui, state, group, active);
-            ui.add(egui::Label::new(RichText::new(&current.body)).wrap());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if current.blocking {
-                        "Work that depends on this answer is waiting"
-                    } else {
-                        "Optional answer"
-                    })
-                    .small()
-                    .color(palette().TEXT_MUTED),
-                )
-                .wrap(),
-            );
-            answer_input(ui, state, group, active, size);
-            send_row(ui, state, group, view, effects);
-            context_lines(ui, context, state.context_requested(group.id), true);
-        });
+                ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
+                if let Some(note) = &group.members[0].lead_note {
+                    ui.add(egui::Label::new(muted(format!("Note from the lead: {note}"))).wrap());
+                }
+                context_lines(ui, context, state.context_requested(group.id), false);
+                heading_tabs(ui, state, group, active);
+                ui.add(egui::Label::new(RichText::new(&current.body)).wrap());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if current.blocking {
+                            "Work that depends on this answer is waiting"
+                        } else {
+                            "Optional answer"
+                        })
+                        .small()
+                        .color(palette().TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+                if sent {
+                    sent_answer(ui, current);
+                } else {
+                    answer_input(ui, state, group, active, size);
+                    send_row(ui, state, group, view, effects);
+                }
+                context_lines(ui, context, state.context_requested(group.id), true);
+            },
+        );
     });
 }
 
@@ -93,11 +109,12 @@ fn origin_line(cache: &Cache, group: &QuestionGroup<'_>, state: &QuestionsState)
     } else {
         "Optional".to_owned()
     });
-    parts.push(format!(
-        "{}/{} typed",
-        state.filled(group),
-        group.members.len()
-    ));
+    let size = group.members.len();
+    parts.push(if group.state() == GroupState::Answered {
+        format!("{size}/{size} sent")
+    } else {
+        format!("{}/{size} typed", state.filled(group))
+    });
     parts.join(" · ")
 }
 
@@ -105,7 +122,11 @@ fn heading_tabs(ui: &mut Ui, state: &mut QuestionsState, group: &QuestionGroup<'
     let gid = group.id.as_str();
     ui.horizontal_wrapped(|ui| {
         for (slot, question) in group.members.iter().enumerate() {
-            let filled = valid_answer(state.draft(gid, question.id.as_str()));
+            let filled = if group.state() == GroupState::Answered {
+                question.answer.is_some()
+            } else {
+                valid_answer(state.draft(gid, question.id.as_str()))
+            };
             let label = format!(
                 "{}/{} {}{}",
                 slot + 1,
@@ -121,6 +142,20 @@ fn heading_tabs(ui: &mut Ui, state: &mut QuestionsState, group: &QuestionGroup<'
             }
         }
     });
+}
+
+/// The answer that was sent for a question, and the options it was chosen from.
+fn sent_answer(ui: &mut Ui, question: &workbench_protocol::views::QuestionView) {
+    for option in &question.options {
+        let chosen = question
+            .answer
+            .as_ref()
+            .is_some_and(|answer| answer.text == *option);
+        ui.add_enabled(false, egui::Button::selectable(chosen, option).wrap());
+    }
+    if let Some(answer) = &question.answer {
+        ui.add(egui::Label::new(muted(format!("Answer sent: {}", answer.text))).wrap());
+    }
 }
 
 fn answer_input(
@@ -311,6 +346,48 @@ fn context_lines(ui: &mut Ui, context: Option<&QuestionContext>, requested: bool
             ui.label(muted("Reading the lane's reports…"));
         }
         _ => {}
+    }
+}
+
+/// The warning that unanswered questions of an earlier version can no longer be shown, for the
+/// conversation they were asked in (`Some`) or for every conversation (`None`). They cannot be
+/// answered: the agent has to ask again.
+pub(in crate::core_client) fn legacy_notice(
+    ui: &mut Ui,
+    cache: &Cache,
+    thread: Option<&workbench_protocol::ids::ThreadId>,
+) {
+    use crate::core_client::cache::LegacyQuestions;
+    let Some(LegacyQuestions::Loaded(found)) = &cache.legacy_questions else {
+        return;
+    };
+    let mut lines = Vec::new();
+    for entry in &found.entries {
+        if thread.is_some_and(|wanted| entry.thread.as_ref() != Some(wanted)) {
+            continue;
+        }
+        let name = entry
+            .thread
+            .as_ref()
+            .and_then(|id| cache.threads.get(id.as_str()))
+            .map_or_else(
+                || "A conversation".to_owned(),
+                |thread| thread.title.clone(),
+            );
+        let kind = if entry.lane { "lane" } else { "conversation" };
+        lines.push(format!(
+            "{name} ({kind}): {} unanswered question(s) from before the update can no longer be shown or answered. Ask the agent to ask again.",
+            entry.count
+        ));
+    }
+    if thread.is_none() && found.omitted > 0 {
+        lines.push(format!(
+            "{} more conversation(s) have such questions.",
+            found.omitted
+        ));
+    }
+    for line in lines {
+        ui.add(egui::Label::new(RichText::new(line).small().color(palette().WARNING_FG)).wrap());
     }
 }
 

@@ -442,6 +442,37 @@ async fn pending(
     Ok((questions, approvals))
 }
 
+/// How many unanswered questions that an earlier version stored in `thread` can no longer be read
+/// or answered. They are not in the pending list, so the person is told once that the agent has
+/// to ask again.
+async fn legacy_pending_in(
+    client: &WorkbenchClient,
+    thread: &ThreadId,
+) -> Result<u32, ClientError> {
+    let QueryReply::Questions(QuestionsReply::LegacyPending(view)) = client
+        .query(Query::Questions(
+            QuestionsQuery::GetLegacyPendingQuestions {},
+        ))
+        .await?
+    else {
+        return Ok(0);
+    };
+    Ok(view
+        .entries
+        .iter()
+        .filter(|entry| entry.thread.as_ref() == Some(thread))
+        .map(|entry| entry.count)
+        .fold(0, u32::saturating_add))
+}
+
+/// The line that tells the person about `count` such questions of `thread`.
+fn legacy_warning(thread: &ThreadId, count: u32) -> String {
+    format!(
+        "{count} unanswered question(s) of {} from before the update can no longer be shown or answered; ask the agent to ask again.",
+        thread.as_str()
+    )
+}
+
 /// The groups of `listed` that `owned` raised, that wait on the person and have every
 /// question pending, in the order they were asked. A group that holds a blocking
 /// question is waited for; one of only non-blocking questions never holds the run.
@@ -598,6 +629,12 @@ impl<'a> Asking<'a> {
         run: &workbench_protocol::ids::RunId,
     ) -> Result<Option<Outcome>, ClientError> {
         let (questions, approvals) = pending(self.client, &view.thread, run).await?;
+        if self.first_time(format!("legacy:{}", view.thread.as_str())) {
+            let count = legacy_pending_in(self.client, &view.thread).await?;
+            if count > 0 {
+                eprintln!("{}", legacy_warning(&view.thread, count));
+            }
+        }
         let waiting: Vec<Waiting> = questions
             .into_iter()
             .map(Waiting::Questions)
@@ -1122,6 +1159,17 @@ mod tests {
             failed.render().1.as_deref(),
             Some("the run failed: bad\\ngateway\\u{1b}[2J\\u{9b}1m\\r\\ttab é")
         );
+    }
+
+    #[test]
+    fn the_warning_names_the_conversation_and_the_count() {
+        let thread = ThreadId::new("thr-old").unwrap();
+        let line = legacy_warning(&thread, 3);
+        assert!(
+            line.contains("3 unanswered") && line.contains("thr-old"),
+            "{line}"
+        );
+        assert!(line.contains("ask the agent to ask again"));
     }
 
     #[test]

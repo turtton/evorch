@@ -340,6 +340,22 @@
     },
     "type": "questions"
   },
+  "questions/legacy_pending": {
+    "payload": {
+      "payload": {
+        "entries": [
+          {
+            "count": 2,
+            "lane": true,
+            "thread": "thr-1"
+          }
+        ],
+        "omitted": 0
+      },
+      "type": "legacy_pending"
+    },
+    "type": "questions"
+  },
   "questions/questions": {
     "payload": {
       "payload": {

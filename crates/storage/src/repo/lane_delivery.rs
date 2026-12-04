@@ -910,7 +910,7 @@ fn unreadable_pending(
 ) -> Result<Vec<UnreadableLaneQuestions>, StorageError> {
     use crate::repo::user_questions::NEW_FORMAT_Q;
     let mut statement = conn.prepare(&format!(
-        "SELECT r.lane_id, count(*) FROM lane_question_routes r JOIN lanes l ON l.lane_id=r.lane_id JOIN user_questions q ON q.id=r.question_id WHERE r.responder_thread_id=?1 AND l.lead_thread_id=?1 AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND q.answered=0 AND q.cancelled=0 AND NOT ({NEW_FORMAT_Q}) GROUP BY r.lane_id ORDER BY r.lane_id"
+        "SELECT r.lane_id, count(*) FROM lane_question_routes r JOIN lanes l ON l.lane_id=r.lane_id JOIN user_questions q ON q.id=r.question_id WHERE l.lead_thread_id=?1 AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND q.answered=0 AND q.cancelled=0 AND NOT ({NEW_FORMAT_Q}) GROUP BY r.lane_id ORDER BY r.lane_id"
     ))?;
     Ok(statement
         .query_map([lead], |r| {

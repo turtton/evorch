@@ -151,13 +151,16 @@ impl QuestionsState {
     /// Drafts of groups that were answered or are gone are not kept: only a group that
     /// still waits has anything to keep.
     pub(super) fn forget_settled(&mut self, cache: &Cache) {
-        let open: BTreeSet<String> = groups(cache)
-            .into_iter()
+        let all = groups(cache);
+        let open: BTreeSet<String> = all
+            .iter()
             .filter(|g| g.state() != GroupState::Answered)
             .map(|g| g.id.to_string())
             .collect();
+        // The heading tab of a sent group is looked at too, so it is kept while it is listed.
+        let listed: BTreeSet<String> = all.iter().map(|g| g.id.to_string()).collect();
         self.drafts.retain(|(group, _), _| open.contains(group));
-        self.active.retain(|group, _| open.contains(group));
+        self.active.retain(|group, _| listed.contains(group));
         self.sent.retain(|group, _| open.contains(group));
     }
 

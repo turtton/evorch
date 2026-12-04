@@ -1335,6 +1335,7 @@ impl Projection {
             QuestionsQuery::GetQuestionGroupContext(context) => {
                 return self.question_group_context(context);
             }
+            QuestionsQuery::GetLegacyPendingQuestions {} => return self.legacy_pending_questions(),
         };
         self.with_models(|m| {
             Ok(QuestionsReply::Questions(
@@ -1352,6 +1353,34 @@ impl Projection {
                 )?,
             ))
         })
+    }
+
+    /// Where unanswered questions of the old format are stuck. Read from the stored rows on
+    /// every call, so a client that connects after the update sees them too.
+    fn legacy_pending_questions(&self) -> Result<QuestionsReply, WorkbenchError> {
+        let stuck = self
+            .runtime
+            .with_storage_reader(|db| db.legacy_pending_questions())
+            .map_err(queries::storage_error)?
+            .unwrap_or_default();
+        let total = stuck.len();
+        let entries = stuck
+            .into_iter()
+            .take(workbench_protocol::limits::MAX_LEGACY_PENDING_ENTRIES)
+            .map(
+                |row| workbench_protocol::views::LegacyPendingQuestionsEntry {
+                    thread: row.thread_id.and_then(|id| ThreadId::new(id).ok()),
+                    lane: row.lane_id.is_some(),
+                    count: row.count,
+                },
+            )
+            .collect::<Vec<_>>();
+        Ok(QuestionsReply::LegacyPending(
+            workbench_protocol::views::LegacyPendingQuestionsView {
+                omitted: u32::try_from(total - entries.len()).unwrap_or(u32::MAX),
+                entries,
+            },
+        ))
     }
 
     /// The lane reports around one question group. Only a group the user can see is

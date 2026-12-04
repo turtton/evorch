@@ -6,12 +6,16 @@ use crate::{
     limits::{MAX_QUESTION_ANSWER_BYTES, MAX_QUESTION_GROUP_SIZE},
     queries::PendingQuery,
     validation::{ValidationError, check_count, check_text},
-    views::{Page, QuestionGroupContextView, QuestionView},
+    views::{LegacyPendingQuestionsView, Page, QuestionGroupContextView, QuestionView},
 };
 use serde::{Deserialize, Serialize};
 
 pub const COMMAND_OPERATIONS: &[&str] = &["answer_user_question_group"];
-pub const QUERY_OPERATIONS: &[&str] = &["list_questions", "get_question_group_context"];
+pub const QUERY_OPERATIONS: &[&str] = &[
+    "list_questions",
+    "get_question_group_context",
+    "get_legacy_pending_questions",
+];
 pub const EVENT_TYPES: &[&str] = &["question_changed"];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -67,6 +71,8 @@ pub struct QuestionGroupContextQuery {
 pub enum QuestionsQuery {
     ListQuestions(PendingQuery),
     GetQuestionGroupContext(QuestionGroupContextQuery),
+    /// Unanswered questions an earlier version stored, which can no longer be read.
+    GetLegacyPendingQuestions {},
 }
 
 impl QuestionsQuery {
@@ -78,6 +84,7 @@ impl QuestionsQuery {
         match self {
             Self::ListQuestions(q) => q.page.validate(),
             Self::GetQuestionGroupContext(_) => Ok(()),
+            Self::GetLegacyPendingQuestions {} => Ok(()),
         }
     }
 }
@@ -92,6 +99,7 @@ impl QuestionsQuery {
 pub enum QuestionsReply {
     Questions(Page<QuestionView>),
     GroupContext(QuestionGroupContextView),
+    LegacyPending(LegacyPendingQuestionsView),
 }
 
 impl QuestionsReply {
@@ -99,6 +107,7 @@ impl QuestionsReply {
         match self {
             Self::Questions(page) => page.validate_with(QuestionView::validate),
             Self::GroupContext(context) => context.validate(),
+            Self::LegacyPending(legacy) => legacy.validate(),
         }
     }
 }

@@ -170,6 +170,13 @@
     },
     "type": "projection"
   },
+  "questions/get_legacy_pending_questions": {
+    "payload": {
+      "payload": {},
+      "type": "get_legacy_pending_questions"
+    },
+    "type": "questions"
+  },
   "questions/get_question_group_context": {
     "payload": {
       "payload": {

@@ -13,10 +13,10 @@ use crate::ids::{
     ThreadId,
 };
 use crate::limits::{
-    MAX_INLINE_MESSAGE_BYTES, MAX_LEAD_NOTE_BYTES, MAX_NAME_BYTES, MAX_OPTION_BYTES, MAX_OPTIONS,
-    MAX_PAGE_SIZE, MAX_QUESTION_BODY_BYTES, MAX_QUESTION_CONTEXT_REPORTS, MAX_QUESTION_GROUP_SIZE,
-    MAX_QUESTION_HEADING_BYTES, MAX_QUESTION_TITLE_BYTES, MAX_TEXT_BYTES, MAX_TITLE_BYTES,
-    MIN_BODY_CHUNK_BYTES,
+    MAX_INLINE_MESSAGE_BYTES, MAX_LEAD_NOTE_BYTES, MAX_LEGACY_PENDING_ENTRIES, MAX_NAME_BYTES,
+    MAX_OPTION_BYTES, MAX_OPTIONS, MAX_PAGE_SIZE, MAX_QUESTION_BODY_BYTES,
+    MAX_QUESTION_CONTEXT_REPORTS, MAX_QUESTION_GROUP_SIZE, MAX_QUESTION_HEADING_BYTES,
+    MAX_QUESTION_TITLE_BYTES, MAX_TEXT_BYTES, MAX_TITLE_BYTES, MIN_BODY_CHUNK_BYTES,
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
 use crate::namespaces::conversation::{ReminderDeliveryView, ThreadReminderSummary};
@@ -382,6 +382,36 @@ impl QuestionGroupContextView {
         self.reports
             .iter()
             .try_for_each(|r| check_bytes("summary", &r.summary, MAX_TITLE_BYTES, true))
+    }
+}
+
+/// Unanswered questions that an earlier version stored and this one can no longer read, in one
+/// conversation. Nobody can answer them: the agent has to ask again. Answered and cancelled ones
+/// of that format are history and are not listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPendingQuestionsEntry {
+    /// The conversation they belong to, when it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    /// Whether the conversation is a lane.
+    pub lane: bool,
+    pub count: u32,
+}
+
+/// Where unreadable pending questions are stuck, bounded. Readable by a client that connects
+/// for the first time after the update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPendingQuestionsView {
+    pub entries: Vec<LegacyPendingQuestionsEntry>,
+    /// Conversations beyond the bound, whose counts are not listed.
+    pub omitted: u32,
+}
+
+impl LegacyPendingQuestionsView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("entries", self.entries.len(), MAX_LEGACY_PENDING_ENTRIES)
     }
 }
 

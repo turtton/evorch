@@ -1,13 +1,13 @@
 //! The Questions tab: the groups waiting for the person (and those already answered) on the
 //! left, the selected group's card on the right.
 
-use egui::{RichText, Ui};
+use egui::Ui;
 
 use super::card::{CardView, group_card};
 use super::{GroupState, QuestionGroup, QuestionsState, groups};
 use crate::core_client::cache::Cache;
 use crate::core_client::shell::Effect;
-use crate::theme::text::{h3, muted};
+use crate::theme::text::h3;
 use crate::theme::tokens::*;
 use crate::theme::widgets::empty_state;
 
@@ -26,6 +26,7 @@ pub(in crate::core_client) fn show(
         .filter(|g| g.state() != GroupState::Partial || g.members.iter().any(|q| q.is_pending()))
         .collect();
     if visible.is_empty() {
+        super::card::legacy_notice(ui, cache, None);
         empty_state(
             ui,
             "No questions",
@@ -53,6 +54,7 @@ pub(in crate::core_client) fn show(
             egui::ScrollArea::vertical()
                 .id_salt("questions-list-scroll")
                 .show(ui, |ui| {
+                    super::card::legacy_notice(ui, cache, None);
                     list_section(ui, state, cache, &visible, selected.as_ref(), false);
                     list_section(ui, state, cache, &visible, selected.as_ref(), true);
                 });
@@ -69,16 +71,13 @@ pub(in crate::core_client) fn show(
             egui::ScrollArea::vertical()
                 .id_salt(("questions-detail", group.id.as_str()))
                 .auto_shrink([false, false])
-                .show(ui, |ui| match group.state() {
-                    GroupState::Answered => answered_view(ui, group),
-                    _ => {
-                        let view = CardView {
-                            cache,
-                            connected,
-                            details: false,
-                        };
-                        group_card(ui, state, group, &view, effects);
-                    }
+                .show(ui, |ui| {
+                    let view = CardView {
+                        cache,
+                        connected,
+                        details: false,
+                    };
+                    group_card(ui, state, group, &view, effects);
                 });
         });
 }
@@ -138,28 +137,4 @@ fn list_section(
         }
     }
     ui.add_space(SP_2);
-}
-
-/// A group already answered: each question with the answer that was sent for it.
-fn answered_view(ui: &mut Ui, group: &QuestionGroup<'_>) {
-    ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
-    for question in &group.members {
-        ui.add_space(SP_2);
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "{}/{} {}",
-                    question.group.index + 1,
-                    question.group.size,
-                    question.heading
-                ))
-                .strong(),
-            )
-            .wrap(),
-        );
-        ui.add(egui::Label::new(&question.body).wrap());
-        if let Some(answer) = &question.answer {
-            ui.add(egui::Label::new(muted(format!("Answer: {}", answer.text))).wrap());
-        }
-    }
 }

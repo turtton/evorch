@@ -177,6 +177,17 @@ const SNAPSHOT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// large projection, and a page of this size is still far below the frame limit.
 const SNAPSHOT_PAGE_LIMIT: u32 = workbench_protocol::limits::MAX_PAGE_SIZE;
 
+/// Where unanswered questions of an earlier version are stuck, as the core reports them.
+async fn read_legacy_questions(client: &WorkbenchClient) -> super::cache::LegacyQuestions {
+    let query = workbench_protocol::namespaces::QuestionsQuery::GetLegacyPendingQuestions {};
+    match client.query(Query::Questions(query)).await {
+        Ok(QueryReply::Questions(
+            workbench_protocol::namespaces::QuestionsReply::LegacyPending(view),
+        )) => super::cache::LegacyQuestions::Loaded(Box::new(view)),
+        other => super::cache::LegacyQuestions::Failed(failure_reason(&other)),
+    }
+}
+
 /// The projection at the snapshot cut.
 pub async fn snapshot(
     client: &WorkbenchClient,
@@ -589,6 +600,10 @@ pub async fn serve(
                         }
                         None => {}
                     }
+                    // Once per projection, here and not on a draw: a client that connects after the
+                    // update learns where unanswered questions of an earlier version are stuck.
+                    let legacy = read_legacy_questions(&client).await;
+                    update(&shared, &ctx, |s| s.cache.legacy_questions = Some(legacy));
                     session_at = Some(std::time::Instant::now());
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
