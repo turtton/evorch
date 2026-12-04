@@ -205,8 +205,14 @@ impl AgentRuntime {
     /// by its saved state when the request runs.
     pub(crate) fn boundary_root_eligible(&self, root: RunId) -> bool {
         match lock_runs(&self.shared.runs).get(&root) {
-            Some(entry) => entry.parent.is_none() && !entry.config.learning_internal,
-            None => true,
+            // A Discord intake conversation holds outside text under its own rules and is
+            // never learned from, live or saved.
+            Some(entry) => {
+                entry.parent.is_none()
+                    && !entry.config.learning_internal
+                    && entry.config.purpose.discord_intake().is_none()
+            }
+            None => self.saved_discord_intake(root) == Ok(false),
         }
     }
 
