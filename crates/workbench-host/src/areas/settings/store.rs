@@ -657,9 +657,24 @@ impl ConfigStore {
             .and_then(|original| before.as_ref()?.providers.get(original))
             .map(|profile| unchanged_keys(input, profile))
             .unwrap_or_default();
+        // A limit that is what the effective profile already has is not written: a value that a
+        // drop-in gives must not be copied into this file, and a key this file has stays as it is.
+        let requested = input
+            .max_concurrent_requests()
+            .and_then(std::num::NonZeroU32::new);
+        let current = original_name
+            .or(Some(name))
+            .and_then(|profile| before.as_ref()?.providers.get(profile))
+            .and_then(|profile| profile.max_concurrent_requests);
+        let limit_edit = (requested != current).then_some(requested);
         let revision = self.typed_save(expected, |options, path| {
+            let context = config::LayeredSaveContext::new(options);
+            let context = match limit_edit {
+                Some(limit) => context.with_max_concurrent_requests(limit),
+                None => context,
+            };
             Self::save_provider_unchecked(
-                options,
+                context,
                 path,
                 original_name,
                 input,
@@ -677,6 +692,38 @@ impl ConfigStore {
         })
     }
 
+    /// Set or remove `max_concurrent_requests` of the provider `name` and nothing else, for a
+    /// provider of any type. A limit the effective profile already has writes nothing. A key
+    /// another layer defines, or a provider only another layer defines, is refused.
+    pub(super) fn save_request_limit(
+        &self,
+        expected: &SettingsRevision,
+        name: &str,
+        limit: Option<u32>,
+    ) -> Result<Saved, SaveError> {
+        self.check_revision(expected)?;
+        let before = Config::load_unresolved(&self.options())?;
+        let limit = limit.and_then(std::num::NonZeroU32::new);
+        let current = before
+            .providers
+            .get(name)
+            .ok_or(SaveError::NoSuchProvider)?
+            .max_concurrent_requests;
+        if current == limit {
+            return Ok(Saved {
+                revision: expected.clone(),
+                models_unchanged: true,
+            });
+        }
+        let revision = self.typed_save(expected, |options, path| {
+            config::LayeredSaveContext::new(options).save_provider_request_limit(path, name, limit)
+        })?;
+        Ok(Saved {
+            revision,
+            models_unchanged: false,
+        })
+    }
+
     /// The provider `name` of the file at `expected`, as the effective configuration holds it.
     pub(super) fn provider_at(
         &self,
@@ -691,7 +738,7 @@ impl ConfigStore {
     }
 
     fn save_provider_unchecked(
-        options: &LoadOptions,
+        context: config::LayeredSaveContext<'_>,
         path: &Path,
         original_name: Option<&str>,
         input: &ProviderInput,
@@ -699,12 +746,6 @@ impl ConfigStore {
         effective: &[ModelEntryConfig],
         unchanged: config::UnchangedKeys,
     ) -> Result<(), ConfigError> {
-        let context = config::LayeredSaveContext::new(options);
-        let context = context.with_max_concurrent_requests(
-            input
-                .max_concurrent_requests()
-                .and_then(std::num::NonZeroU32::new),
-        );
         let context = match input {
             ProviderInput::OpenaiCompatible { show_quota, .. }
             | ProviderInput::Codex { show_quota, .. }

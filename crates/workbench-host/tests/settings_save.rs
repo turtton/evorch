@@ -1497,3 +1497,6 @@ async fn the_request_cap_is_written_read_back_and_removed() {
     );
     assert_eq!(local_view(&f).max_concurrent_requests, None);
 }
+
+#[path = "settings_save/request_limit.rs"]
+mod request_limit;

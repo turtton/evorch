@@ -210,6 +210,13 @@ pub(crate) fn save_provider_edit_keeping(
 ) -> Result<(), ConfigError> {
     validate_openai_compatible_provider_input(input)?;
     let mut doc = read_document(path)?;
+    refuse_limit_defined_in_another_layer(
+        path,
+        &doc,
+        original_name.unwrap_or(&input.name),
+        edits,
+        scope,
+    )?;
 
     if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
         && let Some(original) = original_name
@@ -292,7 +299,7 @@ fn refuse_when_defined_in_another_layer(
     if !scope.defines_provider(path, &without.to_string(), original)? {
         return Ok(());
     }
-    let included = included_files_defining(scope, &without.to_string(), original);
+    let included = included_files_defining(scope, &without.to_string(), original, None);
     let places = if included.is_empty() {
         "another configuration layer (an environment or command-line override)".to_owned()
     } else {
@@ -311,7 +318,12 @@ fn refuse_when_defined_in_another_layer(
 }
 
 /// The files the main file `text` includes that have a `[providers.<name>]` table (names only).
-fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<String> {
+fn included_files_defining(
+    scope: SaveScope<'_>,
+    text: &str,
+    name: &str,
+    key: Option<&str>,
+) -> Vec<String> {
     let SaveScope::Layered(options) = scope else {
         return Vec::new();
     };
@@ -329,11 +341,89 @@ fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<
                     table
                         .get("providers")
                         .and_then(toml::Value::as_table)
-                        .is_some_and(|providers| providers.contains_key(name))
+                        .and_then(|providers| providers.get(name))
+                        .is_some_and(|provider| key.is_none_or(|key| provider.get(key).is_some()))
                 })
         })
         .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
         .collect()
+}
+
+/// Refuses to change `max_concurrent_requests` of the provider `name` when a layer other than this
+/// file also defines it (an included file, or an environment or command-line override): the
+/// effective value would not become what was asked for, and the other definition would stay.
+/// Only an edit that sets the key is checked; whether the value changed is for the caller to
+/// decide (an unchanged one is not written at all). Decided on the merge of the layers with this
+/// file's key removed, so a layer that repeats this file's value is found too. No value is named.
+pub(crate) fn refuse_limit_defined_in_another_layer(
+    path: &Path,
+    doc: &DocumentMut,
+    name: &str,
+    edits: ProfileKeyEdits,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    const KEY: &str = "max_concurrent_requests";
+    if !matches!(edits.max_concurrent_requests, MaxConcurrentEdit::Set(_)) {
+        return Ok(());
+    }
+    let mut without = doc.clone();
+    if let Some(profile) = without
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(name))
+        .and_then(Item::as_table_like_mut)
+    {
+        profile.remove(KEY);
+    }
+    if !scope.defines_provider_key(path, &without.to_string(), name, KEY)? {
+        return Ok(());
+    }
+    let included = included_files_defining(scope, &without.to_string(), name, Some(KEY));
+    let places = if included.is_empty() {
+        "another configuration layer (an environment or command-line override)".to_owned()
+    } else {
+        format!("the included file {}", included.join(", "))
+    };
+    Err(invalid_field(
+        &format!("providers.{name}.{KEY}"),
+        &format!(
+            "this limit is also set in {places}, so it cannot be changed from the settings screen without leaving that definition in force; edit it by hand in {} and in the other place",
+            path.file_name().map_or_else(
+                || "the configuration file".into(),
+                |name| name.to_string_lossy()
+            ),
+        ),
+    ))
+}
+
+/// Sets (or, with `None`, removes) `max_concurrent_requests` of the provider `name` in the file
+/// and nothing else of it: the profile is edited in place, so every other key and comment stays.
+/// The profile must be one this file itself defines, and no other layer may define the key.
+pub(crate) fn save_provider_request_limit_in_scope(
+    path: &Path,
+    name: &str,
+    limit: Option<std::num::NonZeroU32>,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let mut doc = read_document(path)?;
+    let edits = ProfileKeyEdits {
+        max_concurrent_requests: MaxConcurrentEdit::Set(limit),
+        ..ProfileKeyEdits::default()
+    };
+    refuse_limit_defined_in_another_layer(path, &doc, name, edits, scope)?;
+    let profile = doc
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(name))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| {
+            invalid_field(
+                &format!("providers.{name}"),
+                "this provider is not defined in the configuration file itself (another layer defines it), so its request limit cannot be saved from the settings screen; edit it where it is defined",
+            )
+        })?;
+    edits.apply(profile);
+    write_document_in_scope(path, &doc, scope)
 }
 
 /// Updates the Anthropic API profile `original` of `doc` to `input` in place. Returns `false`,
@@ -811,11 +901,25 @@ impl ProfileKeyEdits {
             }
         }
         if let MaxConcurrentEdit::Set(limit) = self.max_concurrent_requests {
-            table.remove("max_concurrent_requests");
-            if let Some(limit) = limit {
-                table.insert("max_concurrent_requests", value(i64::from(limit.get())));
-            }
+            set_request_limit(table, limit);
         }
+    }
+}
+
+/// `max_concurrent_requests` を `limit` にする。同じ値なら何も書き換えず、別の値ならコメントを残して
+/// 差し替え、`None` ならキーを消す。
+pub(crate) fn set_request_limit(
+    table: &mut dyn toml_edit::TableLike,
+    limit: Option<std::num::NonZeroU32>,
+) {
+    const KEY: &str = "max_concurrent_requests";
+    let Some(limit) = limit else {
+        table.remove(KEY);
+        return;
+    };
+    let wanted = i64::from(limit.get());
+    if table.get(KEY).and_then(Item::as_integer) != Some(wanted) {
+        set_item(table, KEY, value(wanted));
     }
 }
 

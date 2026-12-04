@@ -148,6 +148,13 @@ pub(crate) fn save_codex_provider_edit_inner(
         ));
     }
     let mut doc = read_document(path)?;
+    crate::save::refuse_limit_defined_in_another_layer(
+        path,
+        &doc,
+        original_name.unwrap_or(&input.name),
+        edits,
+        scope,
+    )?;
     let mut profile = Table::new();
     profile.insert("type", value("openai-codex"));
     profile.insert("api_protocol", value("openai-codex-responses"));

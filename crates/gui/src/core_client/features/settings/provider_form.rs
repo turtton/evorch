@@ -36,8 +36,8 @@ const MAX_CONCURRENT_HELP: &str =
     "The most inference requests sent to this provider at once. Leave empty for no limit.";
 
 /// Why the Max concurrent requests field refuses its text.
-const MAX_CONCURRENT_REASON: &str =
-    "Max concurrent requests: enter a positive whole number, or leave it empty for no limit.";
+pub(super) const MAX_CONCURRENT_REASON: &str =
+    "Enter a whole number from 1 to 4294967295, or leave it empty for no limit.";
 
 impl FormKind {
     /// The name of the kind in the Add menu.
@@ -489,22 +489,8 @@ impl ProviderForm {
 
     /// The cap on inference requests the provider has in flight at once; every kind has it.
     pub(super) fn draw_request_limit(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width();
-        let label = ui.label("Max concurrent requests");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.max_concurrent)
-                .hint_text("Empty for no limit")
-                .desired_width(width)
-                .background_color(palette().INPUT),
-        )
-        .labelled_by(label.id)
-        .on_hover_text(MAX_CONCURRENT_HELP);
-        if self.error_is_request_limit()
-            && let Some(error) = &self.error
-        {
-            crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
-        }
-        ui.label(muted(MAX_CONCURRENT_HELP));
+        let error = self.error.clone().filter(|_| self.error_is_request_limit());
+        request_limit_field(ui, &mut self.max_concurrent, true, error.as_deref());
     }
 
     /// The footer switch of the provider: shown for a kind that has a quota, with what happens
@@ -606,17 +592,7 @@ impl ProviderForm {
     /// The cap the field holds: none for an empty field, else a positive whole number. A reason
     /// is returned for anything else, so the save is refused before it is sent.
     fn max_concurrent_input(&self) -> Result<Option<u32>, String> {
-        let text = self.max_concurrent.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        text.bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| text.parse::<u32>().ok())
-            .flatten()
-            .filter(|limit| *limit > 0)
-            .map(Some)
-            .ok_or_else(|| MAX_CONCURRENT_REASON.to_owned())
+        parse_request_limit(&self.max_concurrent)
     }
 
     fn excluded_models(&self) -> Vec<String> {
@@ -732,6 +708,47 @@ impl ProviderForm {
             },
         })
     }
+}
+
+/// The Max concurrent requests field: its label, the text, the reason the text was refused (when
+/// there is one) and the help. Shared by the provider form and the provider the form cannot write.
+pub(super) fn request_limit_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    enabled: bool,
+    error: Option<&str>,
+) {
+    let width = ui.available_width();
+    let label = ui.label("Max concurrent requests");
+    ui.add_enabled(
+        enabled,
+        egui::TextEdit::singleline(text)
+            .hint_text("Empty for no limit")
+            .desired_width(width)
+            .background_color(palette().INPUT),
+    )
+    .labelled_by(label.id)
+    .on_hover_text(MAX_CONCURRENT_HELP);
+    if let Some(error) = error {
+        crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
+    }
+    ui.label(muted(MAX_CONCURRENT_HELP));
+}
+
+/// The cap a Max concurrent requests text stands for: none for an empty text, else a whole
+/// number from 1 to `u32::MAX`. Anything else gets the reason it is refused for.
+pub(super) fn parse_request_limit(text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse::<u32>().ok())
+        .flatten()
+        .filter(|limit| *limit > 0)
+        .map(Some)
+        .ok_or_else(|| MAX_CONCURRENT_REASON.to_owned())
 }
 
 /// A switch painted as a pill with a knob; its accessible name is `label` and it reads as
@@ -1140,7 +1157,7 @@ mod tests {
             form.max_concurrent = typed.into();
             let reason = form.to_input().unwrap_err();
             assert!(
-                reason.contains("positive whole number"),
+                reason.contains("whole number from 1 to 4294967295"),
                 "{typed:?}: {reason}"
             );
             assert!(reason.contains("leave it empty for no limit"), "{reason}");

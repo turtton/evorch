@@ -280,6 +280,14 @@ pub fn samples() -> AreaSamples {
                     max_concurrent_requests: Some(4),
                 },
             }))),
+            Command::Settings(SettingsCommand::SaveProviderRequestLimit(
+                SaveProviderRequestLimit {
+                    operation_id: op("op-limit"),
+                    expected_revision: revision(0x11),
+                    name: "openai".into(),
+                    max_concurrent_requests: Some(3),
+                },
+            )),
             Command::Settings(SettingsCommand::DeleteProvider(DeleteProvider {
                 operation_id: op("op-delete"),
                 expected_revision: revision(0x11),

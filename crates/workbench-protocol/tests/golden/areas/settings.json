@@ -199,6 +199,18 @@
     },
     "type": "settings"
   },
+  "command/settings/save_provider_request_limit": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "max_concurrent_requests": 3,
+        "name": "openai",
+        "operation_id": "op-limit"
+      },
+      "type": "save_provider_request_limit"
+    },
+    "type": "settings"
+  },
   "command/settings/save_role_binding": {
     "payload": {
       "payload": {

@@ -570,6 +570,30 @@ impl Inner {
                     message: None,
                 })
             }
+            SettingsCommand::SaveProviderRequestLimit(save) => {
+                let store = self.store.clone();
+                let _writer = self.writer.clone().lock_owned().await;
+                let expected = save.expected_revision.clone();
+                let saved = Self::blocking(move || {
+                    store.save_request_limit(
+                        &save.expected_revision,
+                        &save.name,
+                        save.max_concurrent_requests,
+                    )
+                })
+                .await?
+                .map_err(Failure::from)?;
+                self.reread_applying(
+                    saved
+                        .models_unchanged
+                        .then(|| (expected, saved.revision.clone())),
+                )
+                .await?;
+                Ok(Done {
+                    revision: Some(saved.revision),
+                    message: None,
+                })
+            }
             SettingsCommand::FetchProviderModels(fetch) => self.fetch_provider_models(fetch).await,
             SettingsCommand::PrepareInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::ResolveInitialRouting(_) => unreachable!("handled in run"),

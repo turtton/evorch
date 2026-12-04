@@ -719,6 +719,13 @@ impl SettingsFeature {
             }
         };
         ui.label(format!("Credential: {credential}"));
+        let revision = state.list.map(|list| list.revision.clone());
+        let savable = revision.is_some() && !self.waiting_for_saved_write();
+        if self.request_limit_section(ui, view, savable)
+            && let Some(revision) = revision
+        {
+            self.save_request_limit(ctx, &view.name, revision);
+        }
         ui.add_space(SP_2);
         let show_fetch = allow(self, Operation::FetchPanel);
         ui.horizontal(|ui| {
