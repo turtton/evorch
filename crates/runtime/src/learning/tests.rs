@@ -293,6 +293,7 @@ fn learning_tools_require_internal_purpose_and_correct_role() {
         [
             "inspect_learning_source",
             "inspect_lesson_snapshot",
+            "inspect_file_snapshot",
             "stack_lesson_candidate"
         ]
     );

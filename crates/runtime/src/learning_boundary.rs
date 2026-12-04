@@ -494,9 +494,13 @@ fn boundary_project(
     runtime: &AgentRuntime,
     root: RunId,
     whose: &ProjectSource<'_>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, Option<std::path::PathBuf>)>, String> {
     if runtime.shared.project_slugs.get().is_none() {
-        return Ok(Some(whose.startup.clone()));
+        let root = whose
+            .live_root
+            .clone()
+            .or_else(|| runtime.shared.active_project_root());
+        return Ok(Some((whose.startup.clone(), root)));
     }
     let project_root = match &whose.live_root {
         Some(root) => Some(root.clone()),
@@ -518,7 +522,12 @@ fn boundary_project(
                 .map(std::path::PathBuf::from)
         }
     };
-    Ok(project_root.and_then(|root| runtime.shared.project_slug(&root)))
+    Ok(project_root.and_then(|root| {
+        runtime
+            .shared
+            .project_slug(&root)
+            .map(|slug| (slug, Some(root)))
+    }))
 }
 
 /// The checks and storage work of one attempt, in the order that keeps message reads last.
@@ -555,7 +564,7 @@ fn boundary_step(
         return Ok(Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Quota)));
     }
     // Whose lessons these are is settled before any message is read.
-    let Some(project) = boundary_project(runtime, root, &whose)? else {
+    let Some((project, project_root)) = boundary_project(runtime, root, &whose)? else {
         return Ok(Step::Done(BoundaryOutcome::Skipped(
             BoundarySkip::NoProject,
         )));
@@ -591,6 +600,16 @@ fn boundary_step(
     }
     // Only a boundary pass may change the lessons in use; it reads them frozen with its evidence.
     snapshot.subtraction = runtime.capture_subtraction_scope(&project, false);
+    // Its own project's instruction files too, read from the canonical root, never from a
+    // run's sandbox or worktree copy.
+    snapshot.files = project_root.and_then(|root| {
+        runtime.capture_file_scope(
+            &root,
+            &project,
+            &crate::learning::FileSelection::automatic(),
+            false,
+        )
+    });
     let snapshot = Arc::new(snapshot);
     // The last look before the job exists: input that arrived meanwhile withdraws an idle pass.
     if cancel.is_cancelled() {

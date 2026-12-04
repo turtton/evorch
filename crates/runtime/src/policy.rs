@@ -190,6 +190,7 @@ impl ExecutionPolicy {
                 &[
                     "inspect_learning_source",
                     "inspect_lesson_snapshot",
+                    "inspect_file_snapshot",
                     "stack_lesson_candidate",
                 ]
             }
@@ -199,6 +200,7 @@ impl ExecutionPolicy {
                 &[
                     "inspect_learning_source",
                     "inspect_lesson_snapshot",
+                    "inspect_file_snapshot",
                     "list_lesson_candidates",
                     "submit_lesson_review",
                 ]
@@ -479,6 +481,7 @@ mod tests {
             "submit_lesson_review",
             "inspect_learning_source",
             "inspect_lesson_snapshot",
+            "inspect_file_snapshot",
         ] {
             assert!(policy.authorize(tool).is_err(), "{tool}");
             assert!(policy.filter_tool_specs(vec![spec(tool)]).is_empty());
