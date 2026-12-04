@@ -8,13 +8,9 @@
 mod claude_agent_sdk_support;
 mod support;
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use claude_agent_sdk_support::*;
-use event_bus::{AgentRunPhase, Event, EventKind, EventReceiver, ProviderEvent, ToolEvent};
+use event_bus::{AgentRunPhase, Event, EventKind, ProviderEvent};
 use sandbox::approval::{ApprovalDecision, ApprovalProvenance};
-use sandbox::{ApprovalGate, ApprovalMode, ApprovalPolicy, PolicyDecision};
 use serde_json::json;
 
 fn read_call(path: &str) -> String {
@@ -25,32 +21,6 @@ fn read_call(path: &str) -> String {
 /// envelope is SDK-owned (ADR 0048), so the host's content is what comes before it.
 fn host_part(text: &str) -> &str {
     text.split("\n\n<").next().unwrap_or(text)
-}
-
-async fn until_approval(events: &mut EventReceiver) {
-    loop {
-        let event: Event = events.recv().await.unwrap();
-        if matches!(
-            event.kind,
-            EventKind::Tool(ToolEvent::ApprovalRequested { .. })
-        ) {
-            return;
-        }
-    }
-}
-
-fn gate_on_read(
-    registry: &mut Option<Arc<sandbox::approval::ApprovalRegistry>>,
-) -> impl FnOnce(&mut tools::ToolExecutor, &Arc<event_bus::EventBus>) + '_ {
-    move |executor, bus| {
-        let gate = ApprovalGate::new(bus.clone(), Duration::from_secs(300));
-        *registry = Some(gate.registry());
-        executor.set_approval_gate(gate);
-        executor.set_policy(
-            ApprovalPolicy::standard(ApprovalMode::OnRequest)
-                .with_override(READ, PolicyDecision::Ask),
-        );
-    }
 }
 
 fn failures(events: &[Event]) -> Vec<event_bus::ProviderFailureKind> {

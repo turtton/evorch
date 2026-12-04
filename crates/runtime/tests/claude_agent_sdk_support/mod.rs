@@ -547,3 +547,32 @@ impl Rig {
             .expect("the chat starts")
     }
 }
+
+/// Waits for the next approval request of a tool call.
+pub async fn until_approval(events: &mut event_bus::EventReceiver) {
+    loop {
+        let event = events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Tool(event_bus::ToolEvent::ApprovalRequested { .. })
+        ) {
+            return;
+        }
+    }
+}
+
+/// An approval gate that asks before every `read`; the registry is handed out so a test
+/// can answer the request.
+pub fn gate_on_read(
+    registry: &mut Option<Arc<sandbox::approval::ApprovalRegistry>>,
+) -> impl FnOnce(&mut ToolExecutor, &Arc<EventBus>) + '_ {
+    move |executor, bus| {
+        let gate = sandbox::ApprovalGate::new(bus.clone(), std::time::Duration::from_secs(300));
+        *registry = Some(gate.registry());
+        executor.set_approval_gate(gate);
+        executor.set_policy(
+            sandbox::ApprovalPolicy::standard(sandbox::ApprovalMode::OnRequest)
+                .with_override(READ, sandbox::PolicyDecision::Ask),
+        );
+    }
+}

@@ -182,32 +182,96 @@ use serde_json::{Value, json};
 const HOST_INSTRUCTIONS: &str =
     "You are the worker of the SDK backend E2E.\n\nUse tools and preserve context";
 
+const REMINDER_OPEN: &str = concat!("<", "system-reminder", ">");
+const REMINDER_CLOSE: &str = concat!("</", "system-reminder", ">");
+/// How Claude Code introduces a message the user sent while a turn was running, and how
+/// it closes it (`--replay-user-messages` surfaces it next to the tool result).
+const USER_INPUT_HEAD: &str = "The user sent a new message while you were working:\n";
+const USER_INPUT_TAIL: &str = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+
 /// Texts the SDK (Claude Code) wraps around the host's own content.
 fn sdk_owned(block: &Value) -> bool {
     block["type"] == "text"
         && block["text"]
             .as_str()
-            .is_some_and(|text| text.trim_start().starts_with("<system-reminder>"))
+            .is_some_and(|text| text.trim_start().starts_with(REMINDER_OPEN))
+}
+
+/// The host's own input inside Claude Code's frame for a message the user sent while the
+/// turn ran: only the frame is the SDK's, the text between its head and tail is the
+/// host's, byte for byte.
+fn framed_user_input(block: &Value) -> Option<String> {
+    let text = block["text"].as_str()?.trim();
+    let inner = text
+        .strip_prefix(REMINDER_OPEN)?
+        .strip_suffix(REMINDER_CLOSE)?
+        .trim_matches('\n');
+    Some(
+        inner
+            .strip_prefix(USER_INPUT_HEAD)?
+            .strip_suffix(USER_INPUT_TAIL)?
+            .to_owned(),
+    )
+}
+
+/// What the host owns of one block: itself, the input inside the user-input frame (as a
+/// block of its own kind, so it is told apart from tool output), or nothing.
+fn host_block(block: &Value) -> Option<Value> {
+    if !sdk_owned(block) {
+        return Some(block.clone());
+    }
+    framed_user_input(block)
+        .map(|input| json!({"type": "text", "text": input, "surfaced_as": "user_input"}))
 }
 
 /// The host-owned content of a message: its role and its blocks without the SDK's own
 /// reminders and without `cache_control` placement.
 fn host_blocks(message: &Value) -> Value {
-    let mut blocks = match &message["content"] {
+    let blocks = match &message["content"] {
         Value::String(text) => vec![json!({"type": "text", "text": text})],
         Value::Array(blocks) => blocks.clone(),
         _ => Vec::new(),
     };
-    blocks.retain(|block| !sdk_owned(block));
+    let mut blocks: Vec<Value> = blocks.iter().filter_map(host_block).collect();
     for block in &mut blocks {
-        if let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) {
-            inner.retain(|part| !sdk_owned(part));
+        if let Some(Value::Array(inner)) = block.get_mut("content") {
+            *inner = inner.iter().filter_map(host_block).collect();
         }
     }
     let mut value = Value::Array(blocks);
     strip_cache_control(&mut value);
     json!({"role": message["role"], "content": value})
 }
+
+/// Every text the SDK's reminders carry that is not the host's user-input frame.
+fn dropped_texts(request: &Recorded) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if sdk_owned(value) && framed_user_input(value).is_none() {
+                    out.extend(map["text"].as_str().map(str::to_owned));
+                }
+                map.values().for_each(|inner| walk(inner, out));
+            }
+            Value::Array(items) => items.iter().for_each(|inner| walk(inner, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&request.body["messages"], &mut out);
+    out
+}
+
+/// Strings that only the host can have written into a conversation of these tests: none
+/// of them may sit in a reminder the comparison leaves out.
+const HOST_STRINGS: &[&str] = &[
+    "first follow-up",
+    "second follow-up",
+    "third normal turn",
+    "second question",
+    "contents of a.txt",
+    "call-tool",
+];
 
 fn strip_cache_control(value: &mut Value) {
     match value {
@@ -249,6 +313,15 @@ fn catalog(request: &Recorded) -> Vec<Value> {
 /// instructions, the ordered tool catalog with its schemas, and every earlier message
 /// (user text, assistant calls, tool results with call IDs) as a prefix.
 fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<String> {
+    for request in [previous, next] {
+        for text in dropped_texts(request) {
+            if let Some(host) = HOST_STRINGS.iter().find(|host| text.contains(**host)) {
+                return Some(format!(
+                    "host content {host:?} sits in a reminder the comparison drops"
+                ));
+            }
+        }
+    }
     if instruction_blocks(previous) != [HOST_INSTRUCTIONS]
         || instruction_blocks(next) != [HOST_INSTRUCTIONS]
     {
@@ -426,6 +499,203 @@ async fn the_host_owned_input_survives_a_tool_result_and_the_normal_turn_after_i
         })
         .is_some(),
         "the history flattened"
+    );
+
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+// ---- Input that rides a tool result (the user asked for "deliver at the next turn") ----
+
+/// The input the host queued, as the host sent it: two messages, the first with a line
+/// break, a non-ASCII text and a `<`; the SDK carries them as one block of the two joined.
+const FIRST_INPUT: &str = "first follow-up\nline <b> é日本 & `code`";
+const SECOND_INPUT: &str = "second follow-up";
+
+fn tool_result_parts(body: &mut Value) -> &mut Vec<Value> {
+    body["messages"][2]["content"][0]["content"]
+        .as_array_mut()
+        .expect("the tool result's parts")
+}
+
+fn framed_index(parts: &[Value]) -> usize {
+    parts
+        .iter()
+        .position(|part| framed_user_input(part).is_some())
+        .expect("the user-input frame is in the tool result")
+}
+
+// Given: a chat whose tool call waits for approval, two follow-ups queued to be
+// delivered at the next turn, then the approval, and later a normal question
+// When: the three requests the Claude Code process really sent are inspected
+// Then, independently of the SDK's own frame: the result's text and call ID are the
+// host's, apart from the input; the input arrives exactly once, in the host's order and
+// byte for byte, inside the SDK's user-input frame and not as tool output; the request
+// after the question keeps that block, in the same place, as part of its unchanged prefix
+// (the cache covers the previous input); a rewrite, a deletion, a duplicate and a move
+// of the input are each caught, and so is host text in a reminder the comparison drops.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_turn() {
+    let mut registry = None;
+    let rig = Rig::start_with(gate_on_read(&mut registry))
+        .await
+        .with_storage();
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat(
+        "sdk-mixed",
+        &format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    );
+    until_approval(&mut events).await;
+    rig.runtime.send_message(run, FIRST_INPUT.into()).unwrap();
+    rig.runtime.send_message(run, SECOND_INPUT.into()).unwrap();
+    rig.runtime.deliver_follow_ups_next_turn(run).unwrap();
+    let pending = registry.list_pending(None, 1).pop().unwrap();
+    registry
+        .resolve(
+            &pending.id,
+            pending.revision,
+            sandbox::approval::ApprovalDecision::Approve,
+            sandbox::approval::ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    rig.runtime
+        .send_message(run, "third normal turn".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 3, "call, result with the input, question");
+    assert_eq!(rig.executed.count(), 1, "the tool ran once");
+
+    // The result the model gets: the call ID and the tool's own text, then the input.
+    let host = host_messages(&requests[1]);
+    let result = &host[2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["tool_use_id"], "toolu_mock1a");
+    let parts = result["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "tool output, then the input: {parts:?}");
+    assert_eq!(
+        parts[0]["text"].as_str().unwrap().trim_end(),
+        "contents of a.txt"
+    );
+    assert!(
+        parts[0].get("surfaced_as").is_none(),
+        "tool output is not user input"
+    );
+    assert_eq!(parts[1]["surfaced_as"], "user_input");
+    // Content, order and the join of the two messages, byte for byte.
+    assert_eq!(parts[1]["text"], format!("{FIRST_INPUT}\n\n{SECOND_INPUT}"));
+    // Not a user message of its own: the user's turn in this request is the one question.
+    assert_eq!(
+        host.iter().filter(|m| m["role"] == "user").count(),
+        2,
+        "the opening and the result"
+    );
+
+    // Exactly once in every later request, and the question after it.
+    for request in &requests[1..] {
+        let text = serde_json::to_string(&host_messages(request)).unwrap();
+        for input in [FIRST_INPUT, SECOND_INPUT] {
+            let escaped = serde_json::to_string(input).unwrap();
+            let escaped = &escaped[1..escaped.len() - 1];
+            assert_eq!(text.matches(escaped).count(), 1, "{input:?} is not once");
+        }
+    }
+    assert_eq!(
+        requests[2].body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["text"] == "third normal turn")
+            .map(|_| ()),
+        Some(()),
+        "the question is the last message"
+    );
+    assert!(
+        host_messages(&requests[0])
+            .iter()
+            .all(|m| { !serde_json::to_string(m).unwrap().contains("follow-up") }),
+        "nothing was delivered before the result"
+    );
+
+    // The block sits in the same place with the same bytes in the next request, and the
+    // cache covers everything the previous request carried.
+    for pair in requests.windows(2) {
+        assert_eq!(host_continuity_broken(&pair[0], &pair[1]), None);
+        assert_eq!(broken_continuation(&pair[0], &pair[1]), None);
+        assert_eq!(catalog(&pair[0]), catalog(&pair[1]));
+    }
+    let (previous, next) = (&requests[1], &requests[2]);
+    let (before, after) = (host_messages(previous), host_messages(next));
+    assert_eq!(after[..before.len()], before[..], "the same prefix");
+    assert_eq!(
+        after[2]["content"][0]["content"][1]["text"],
+        before[2]["content"][0]["content"][1]["text"]
+    );
+
+    // Each way the input could be damaged between two requests is caught.
+    let mutate = |change: &dyn Fn(&mut Value)| {
+        let mut broken = next.clone();
+        change(&mut broken.body);
+        host_continuity_broken(previous, &broken)
+    };
+    assert!(
+        mutate(&|body| {
+            let parts = tool_result_parts(body);
+            let at = framed_index(parts);
+            let text = parts[at]["text"]
+                .as_str()
+                .unwrap()
+                .replace("é日本", "e-nihon");
+            parts[at]["text"] = json!(text);
+        })
+        .is_some(),
+        "the input rewritten"
+    );
+    assert!(
+        mutate(&|body| {
+            let parts = tool_result_parts(body);
+            let at = framed_index(parts);
+            parts.remove(at);
+        })
+        .is_some(),
+        "the input dropped"
+    );
+    assert!(
+        mutate(&|body| {
+            let parts = tool_result_parts(body);
+            let at = framed_index(parts);
+            let copy = parts[at].clone();
+            parts.insert(at + 1, copy);
+        })
+        .is_some(),
+        "the input duplicated"
+    );
+    assert!(
+        mutate(&|body| {
+            let parts = tool_result_parts(body);
+            let at = framed_index(parts);
+            let moved = parts.remove(at);
+            parts.insert(0, moved);
+        })
+        .is_some(),
+        "the input moved before the tool output"
+    );
+    assert!(
+        mutate(&|body| {
+            // Host text smuggled into a reminder the comparison leaves out.
+            let parts = tool_result_parts(body);
+            let text = format!("{REMINDER_OPEN}\nnote: first follow-up\n{REMINDER_CLOSE}");
+            parts.push(json!({"type": "text", "text": text}));
+        })
+        .is_some(),
+        "host text in a dropped reminder"
     );
 
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
