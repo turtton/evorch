@@ -14,3 +14,14 @@ equivalent hook.
 The shared `depsOnlyArgs.extraDummyScript` in `flake.nix` preserves this vendor
 tree in Crane’s dependency-only source. Registry crates such as `eframe` need
 the patched crates’ real public APIs; empty workspace stubs cannot satisfy them.
+
+That copy is `vendorDepsSrc` in `flake.nix`: the tree without the files directly
+under `vendor/` (this one), and at a crate root the `*.md` files (any case),
+the `LICENSE*` and `COPYING*` files (any case; a `README` without an extension
+stays), `Cargo.toml.orig`, `Cargo.lock` and `.cargo_vcs_info.json`, and the
+`tests`, `benches`, `examples`, `docs` and `.github` directories, so a change to
+one of those does not rebuild the Nix dependency derivations (`src/` and
+`Cargo.toml` always stay). A crate
+manifest that declares an explicit `[[test]]`, `[[bench]]`, `[[example]]` or
+`[[bin]]` target, or enables its auto-discovery, needs that filter adjusted
+first, because cargo checks the declared files exist.
