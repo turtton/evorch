@@ -335,9 +335,8 @@ fn a_started_review_is_followed_until_it_ends_and_each_ending_reads_differently(
         let again = job_asked(&mut screen);
         job_is(&mut screen, again, state, proposals);
         screen.get_by_label_contains(said);
-        assert_eq!(
+        assert!(
             screen.query_by_label_contains("is running").is_none(),
-            true,
             "{state:?} is not shown as running"
         );
         assert_eq!(failed, state != ReviewJobState::Finished);
