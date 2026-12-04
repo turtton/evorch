@@ -276,6 +276,15 @@ fn defines_providers(bytes: &[u8]) -> bool {
     }
 }
 
+/// What a project may select, as the user configuration defines it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ProfileNames {
+    /// Named role configurations, by name.
+    pub(super) names: Vec<String>,
+    /// The name the user configuration selects for every project that selects none.
+    pub(super) user_selected: Option<String>,
+}
+
 /// `text` as the only layer, on top of the built-in one. Two such views differ exactly where the
 /// files' own text differs, whatever the files it includes hold; no file is opened.
 fn local_view(text: &str) -> Result<Config, ConfigError> {
@@ -427,6 +436,27 @@ impl ConfigStore {
     /// The configuration as the core loads it at start, read again after a write.
     pub(super) fn effective_strict(&self) -> Result<Config, SaveError> {
         Ok(Config::load_strict(&self.options())?)
+    }
+
+    /// The named role configurations the user configuration holds (`config.toml` and what it
+    /// is composed of), and the one it selects itself. A configuration that does not load
+    /// offers none.
+    pub(super) fn profile_names(&self) -> ProfileNames {
+        Config::load_unresolved(&self.options()).map_or_else(
+            |_| ProfileNames::default(),
+            |config| ProfileNames {
+                names: config.role_profiles.keys().cloned().collect(),
+                user_selected: config.role_profile,
+            },
+        )
+    }
+
+    /// The layers a project's runs are composed from: the user configuration and the project's.
+    pub(super) fn project_options(&self, root: &Path) -> LoadOptions {
+        LoadOptions {
+            project_dir: Some(root.to_path_buf()),
+            ..self.options()
+        }
     }
 
     pub(super) fn prepare_initial_routing(

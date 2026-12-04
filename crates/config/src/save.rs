@@ -928,7 +928,6 @@ pub(crate) fn checked_text_for_save_text(
     text: String,
     scope: SaveScope<'_>,
 ) -> Result<ValidatedSave, ConfigError> {
-    check_file_structure(&text)?;
     // All library save paths preserve the local executable allowlist, including
     // deletion by omission in a future full-document save. Caller serializes
     // this read/compare/write together with its revision check.
@@ -937,7 +936,20 @@ pub(crate) fn checked_text_for_save_text(
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    let config = checked_beside(&previous, &text, |text| scope.compose(path, text))?;
+    checked_text_beside_previous(path, &previous, text, scope)
+}
+
+/// Like [`checked_text_for_save_text`], with the text the file held given by the caller: the
+/// file at `path` is not read again, so a save that read it once (and holds that read
+/// against its revision) checks exactly the bytes it started from.
+pub(crate) fn checked_text_beside_previous(
+    path: &Path,
+    previous: &str,
+    text: String,
+    scope: SaveScope<'_>,
+) -> Result<ValidatedSave, ConfigError> {
+    check_file_structure(&text)?;
+    let config = checked_beside(previous, &text, |text| scope.compose(path, text))?;
     Ok(ValidatedSave {
         text,
         path: path.to_owned(),

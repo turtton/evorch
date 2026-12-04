@@ -38,8 +38,10 @@
 //!   itself belongs to the `auth` namespace.
 mod bindings;
 mod feature_options;
+mod project_profile;
 pub use bindings::*;
 pub use feature_options::*;
+pub use project_profile::*;
 
 use crate::{
     handshake::{Capability, WireLimits},
@@ -65,6 +67,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "save_role_binding",
     "create_role_profile",
     "delete_role_profile",
+    "set_project_role_profile",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "model_choices",
@@ -75,6 +78,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_provider_models",
     "get_initial_routing_preview",
     "get_binding_settings",
+    "get_project_role_profile",
 ];
 pub const EVENT_TYPES: &[&str] = &["settings_snapshot_changed", "settings_operation_completed"];
 /// The tagged choice inside `save_provider`'s payload that classification names.
@@ -362,6 +366,7 @@ pub enum SettingsOperationKind {
     SaveRoleBinding,
     CreateRoleProfile,
     DeleteRoleProfile,
+    SetProjectRoleProfile,
 }
 
 /// An operation with what a settings client needs to explain its end. The
@@ -639,6 +644,7 @@ pub enum SettingsCommand {
     SaveRoleBinding(Box<SaveRoleBinding>),
     CreateRoleProfile(CreateRoleProfile),
     DeleteRoleProfile(DeleteRoleProfile),
+    SetProjectRoleProfile(SetProjectRoleProfile),
 }
 
 impl SettingsCommand {
@@ -663,6 +669,7 @@ impl SettingsCommand {
             Self::SaveRoleBinding(c) => &c.operation_id,
             Self::CreateRoleProfile(c) => &c.operation_id,
             Self::DeleteRoleProfile(c) => &c.operation_id,
+            Self::SetProjectRoleProfile(c) => &c.operation_id,
         }
     }
 
@@ -682,6 +689,7 @@ impl SettingsCommand {
             Self::SaveRoleBinding(_) => SettingsOperationKind::SaveRoleBinding,
             Self::CreateRoleProfile(_) => SettingsOperationKind::CreateRoleProfile,
             Self::DeleteRoleProfile(_) => SettingsOperationKind::DeleteRoleProfile,
+            Self::SetProjectRoleProfile(_) => SettingsOperationKind::SetProjectRoleProfile,
         }
     }
 
@@ -711,6 +719,7 @@ impl SettingsCommand {
             Self::SaveRoleBinding(c) => c.validate(),
             Self::CreateRoleProfile(c) => c.validate(),
             Self::DeleteRoleProfile(c) => c.validate(),
+            Self::SetProjectRoleProfile(c) => c.validate(),
         }
     }
 }
@@ -780,6 +789,11 @@ pub enum SettingsQuery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
     },
+    /// The role configuration a project selects, read from the project's own file; only the
+    /// project dialog asks for it.
+    GetProjectRoleProfile {
+        project: crate::ids::ProjectId,
+    },
 }
 
 impl SettingsQuery {
@@ -816,6 +830,7 @@ pub enum SettingsReply {
     ProviderModels(ProviderModelCandidates),
     InitialRoutingPreview(InitialRoutingPreview),
     BindingSettings(Box<BindingSettingsView>),
+    ProjectRoleProfile(ProjectRoleProfileReply),
 }
 
 /// A bounded, credential-free view. The host alone holds the proposed bytes.
@@ -1012,6 +1027,7 @@ impl SettingsReply {
             Self::ProviderModels(found) => found.validate(),
             Self::InitialRoutingPreview(preview) => preview.validate(),
             Self::BindingSettings(view) => view.validate(),
+            Self::ProjectRoleProfile(reply) => reply.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {
                 check_count("operations", operations.len(), MAX_OPERATIONS)?;

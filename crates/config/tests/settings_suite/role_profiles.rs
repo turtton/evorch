@@ -180,6 +180,33 @@ fn project_role_profile_selection_round_trips() {
     assert!(save_project_role_profile(&project, Some("Bad Name")).is_err());
 }
 
+// Given: a project that never had a configuration directory
+// When: the selection is cleared
+// Then: nothing is created in the project; and clearing a written selection keeps
+//       `sandbox.cpu_limit`, the comments and the other keys of the file
+#[test]
+fn clearing_an_unwritten_selection_creates_nothing_and_clearing_a_written_one_keeps_the_rest() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    save_project_role_profile(&project, None).expect("clear nothing");
+    assert!(!project.join(".agents").exists(), "no directory is created");
+
+    let path = config::project_main_config_path(&project);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "# kept comment\nversion = 3\nrole_profile = \"fast\"\n[sandbox]\ncpu_limit = 2\n",
+    )
+    .unwrap();
+    save_project_role_profile(&project, None).expect("clear");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("role_profile"), "{text}");
+    for kept in ["# kept comment", "version = 3", "cpu_limit = 2"] {
+        assert!(text.contains(kept), "{kept} in {text}");
+    }
+}
+
 // Given: コメント付きのユーザ設定と名前付きプロファイル
 // When: トップレベルとプロファイルの変更を下見し、そのあと一度に保存する
 // Then: 下見はファイルを変えず、保存後の内容は下見と一致する
@@ -235,4 +262,68 @@ fn several_profiles_are_previewed_then_saved_in_one_write() {
         agents: Some(&agents),
     }];
     assert!(preview_role_profiles_bindings(&path, &missing).is_err());
+}
+
+// Given: a project file text that the caller read, and a user configuration defining `fast`
+// When: the selection of `fast` is prepared and the strict load is asked for with the candidate
+// Then: the candidate keeps the comments and other keys of the text it was given, no file is
+//       read or written (the project has no directory at all), and the strict load sees `fast`
+//       selected, which the files on disk do not say
+#[test]
+fn a_project_selection_is_prepared_and_loaded_from_text_without_touching_files() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let user = tmp.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        "version = 3\n[providers.local]\ntype = 'openai-compatible'\nbase_url = 'http://localhost:1/v1'\napi_key_env = 'KEY'\nmodels = ['m']\ndefault_model = 'm'\n[routing.routes]\nfast = [{ profile = 'local' }]\n[role_profiles.fast.routing.routes]\nfast = [{ profile = 'local' }]\n",
+    )
+    .unwrap();
+    let project = tmp.path().join("project");
+    let layered = LoadOptions {
+        project_dir: Some(project.clone()),
+        ..options(&user)
+    };
+    let context = config::LayeredSaveContext::new(&layered);
+    let original = "# mine\nversion = 3\n[sandbox]\ncpu_limit = 2\n";
+
+    let prepared = context
+        .prepare_project_role_profile(&project, original, Some("fast"))
+        .expect("prepare");
+    let text = prepared.text();
+    for kept in [
+        "# mine",
+        "version = 3",
+        "cpu_limit = 2",
+        "role_profile = \"fast\"",
+    ] {
+        assert!(text.contains(kept), "{kept} in {text}");
+    }
+    assert!(!project.exists(), "preparing writes and creates nothing");
+
+    let path = config::project_main_config_path(&project);
+    let loaded = Config::load_strict_with_file_text(&layered, &path, text).expect("strict");
+    assert_eq!(loaded.active_role_profile(), "fast");
+    assert!(!project.exists());
+    let on_disk = Config::load_strict(&layered).expect("disk");
+    assert_eq!(on_disk.active_role_profile(), "default");
+
+    assert!(
+        context
+            .prepare_project_role_profile(&project, original, Some("Bad Name"))
+            .is_err()
+    );
+    assert!(
+        context
+            .prepare_project_role_profile(&project, "not = [toml", Some("fast"))
+            .is_err()
+    );
+    let cleared = context
+        .prepare_project_role_profile(&project, text, None)
+        .expect("clear");
+    assert!(
+        !cleared.text().contains("role_profile"),
+        "{}",
+        cleared.text()
+    );
 }

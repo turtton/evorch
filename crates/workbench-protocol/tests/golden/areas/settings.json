@@ -269,6 +269,18 @@
     },
     "type": "settings"
   },
+  "command/settings/set_project_role_profile": {
+    "payload": {
+      "payload": {
+        "expected_project_config_revision": "2222222222222222222222222222222222222222222222222222222222222222",
+        "operation_id": "op-project-profile",
+        "profile": "cheap",
+        "project": "project-1"
+      },
+      "type": "set_project_role_profile"
+    },
+    "type": "settings"
+  },
   "query/settings/get_binding_settings": {
     "payload": {
       "payload": {
@@ -291,6 +303,15 @@
         "operation_id": "op-prepare"
       },
       "type": "get_initial_routing_preview"
+    },
+    "type": "settings"
+  },
+  "query/settings/get_project_role_profile": {
+    "payload": {
+      "payload": {
+        "project": "project-1"
+      },
+      "type": "get_project_role_profile"
     },
     "type": "settings"
   },
@@ -658,6 +679,24 @@
         ]
       },
       "type": "operations"
+    },
+    "type": "settings"
+  },
+  "query_reply/settings/project_role_profile": {
+    "payload": {
+      "payload": {
+        "project": "project-1",
+        "view": {
+          "candidates": [
+            "cheap",
+            "wide"
+          ],
+          "effective": "cheap",
+          "revision": "2222222222222222222222222222222222222222222222222222222222222222",
+          "selected": "cheap"
+        }
+      },
+      "type": "project_role_profile"
     },
     "type": "settings"
   },

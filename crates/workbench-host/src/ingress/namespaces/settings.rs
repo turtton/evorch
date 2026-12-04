@@ -22,10 +22,18 @@ impl CommandHost {
         verified: Option<crate::issue_submission::VerifiedLocal>,
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
-        let submitted = self
-            .areas
-            .settings
-            .submit(command, Some(restart), verified)?;
+        let submitted = if let SettingsCommand::SetProjectRoleProfile(set) = &command {
+            // The root comes from the registered project, never from the client; a reserved
+            // workspace is refused before this by the setup classification.
+            let root = self.project_root(&set.project)?;
+            self.areas
+                .settings
+                .submit_for_project(command, root, Some(restart), verified)?
+        } else {
+            self.areas
+                .settings
+                .submit(command, Some(restart), verified)?
+        };
         let mut reply = CommandReply::with_result(CommandResult::Settings(
             SettingsResult::Operation(submitted.view),
         ));
@@ -122,6 +130,15 @@ impl CommandHost {
             ),
             SettingsQuery::GetFeatureSettings {} => {
                 SettingsReply::FeatureSettings(Box::new(settings.feature_settings()?))
+            }
+            SettingsQuery::GetProjectRoleProfile { project } => {
+                let root = self.project_root(project)?;
+                SettingsReply::ProjectRoleProfile(
+                    workbench_protocol::namespaces::settings::ProjectRoleProfileReply {
+                        project: project.clone(),
+                        view: settings.project_role_profile(&root),
+                    },
+                )
             }
             SettingsQuery::GetSettingsOperation { operation_id } => {
                 SettingsReply::Operation(settings.operation(operation_id)?)

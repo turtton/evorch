@@ -20,6 +20,7 @@ pub(crate) use bindings::claude_subscription_effort_levels;
 pub mod feature_options;
 pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
+mod project_profile;
 pub mod provider_models;
 pub(in crate::areas) mod store;
 
@@ -102,6 +103,8 @@ struct Inner {
     source: ProjectionSource,
     features: Arc<dyn feature_options::FeatureRuntime>,
     model_fetch: ModelFetch,
+    /// How a saved project selection reaches the models the project's new runs use.
+    project_models: std::sync::OnceLock<super::ProjectModelsHook>,
     state: Mutex<State>,
     quota_changed: tokio::sync::watch::Sender<u64>,
     /// One writer at a time, held across compare, check and write.
@@ -118,6 +121,9 @@ struct State {
     features: feature_options::SavedFeatures,
     /// The file the Routing and Agent roles views are made from, as it was last read.
     bindings: bindings::SavedBindings,
+    /// The role configurations a project may select, as the last read of the user
+    /// configuration found them.
+    profiles: store::ProfileNames,
     /// Numbers the re-reads in the order they started, and the number of the
     /// newest one whose result was published: a slower, older re-read never
     /// replaces what a newer one already published.
@@ -217,7 +223,29 @@ impl SettingsArea {
             source,
             features: Arc::new(handles.runtime.clone()),
             model_fetch: ModelFetch::production(handles.credentials.clone()),
-        }))
+        })
+        .with_project_models(handles.project_models.clone()))
+    }
+
+    /// How a saved project selection reaches the models the project's new runs use. Set once;
+    /// without it a selection is refused.
+    #[must_use]
+    pub fn with_project_models(self, hook: super::ProjectModelsHook) -> Self {
+        if let Some(inner) = &self.inner {
+            let _ = inner.project_models.set(hook);
+        }
+        self
+    }
+
+    /// The role configuration the project at `root` selects, for its access view. One bounded
+    /// read of the project's own small file; the names come from the last read of the user
+    /// configuration. `None` when the file cannot be shown.
+    pub fn project_role_profile(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<workbench_protocol::namespaces::settings::ProjectRoleProfileView> {
+        let known = lock(&self.inner.as_ref()?.state).profiles.clone();
+        project_profile::view(root, &known)
     }
 
     /// A service over `parts`; what the bootstrap does and what a test of the
@@ -228,6 +256,7 @@ impl SettingsArea {
         let saved = store.saved_text();
         let (snapshot, diagnostic_routes) = store.snapshot_of(&saved, Some(&applied));
         let bindings = bindings::SavedBindings::of(&saved);
+        let profiles = store.profile_names();
         let features = feature_options::SavedFeatures::read(&store);
         Self {
             inner: Some(Arc::new(Inner {
@@ -237,12 +266,14 @@ impl SettingsArea {
                 source: parts.source,
                 features: parts.features,
                 model_fetch: parts.model_fetch,
+                project_models: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,
                     diagnostic_routes,
                     features,
                     bindings,
+                    profiles,
                     reads_started: 0,
                     reads_published: 0,
                     found: Vec::new(),
@@ -306,7 +337,19 @@ impl SettingsArea {
         accepted: Option<HostCommandPermit>,
         verified: Option<crate::issue_submission::VerifiedLocal>,
     ) -> Result<Submitted, WorkbenchError> {
-        self.submit_inner(command, accepted, verified, None)
+        self.submit_inner(command, accepted, verified, None, None)
+    }
+
+    /// [`Self::submit`] for a command that writes into the project at `root`, which the caller
+    /// resolved from a registered project id.
+    pub(crate) fn submit_for_project(
+        &self,
+        command: SettingsCommand,
+        root: std::path::PathBuf,
+        accepted: Option<HostCommandPermit>,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
+    ) -> Result<Submitted, WorkbenchError> {
+        self.submit_inner(command, accepted, verified, None, Some(root))
     }
 
     fn submit_inner(
@@ -315,6 +358,7 @@ impl SettingsArea {
         accepted: Option<HostCommandPermit>,
         verified: Option<crate::issue_submission::VerifiedLocal>,
         proposal: Option<initial_routing::SetupProposal>,
+        project: Option<std::path::PathBuf>,
     ) -> Result<Submitted, WorkbenchError> {
         let inner = self.inner()?;
         let id = command.operation_id().clone();
@@ -365,7 +409,7 @@ impl SettingsArea {
             inner
                 .tasks
                 .spawn_counted_tracked("settings-operation", accepted, move |_stop| {
-                    task.run(task_id, command, verified, proposal)
+                    task.run(task_id, command, verified, proposal, project)
                 });
         if let Err(refused) = spawned {
             lock(&inner.state).operations.forget(&id);
@@ -488,6 +532,7 @@ impl Inner {
         command: SettingsCommand,
         verified: Option<crate::issue_submission::VerifiedLocal>,
         proposal: Option<initial_routing::SetupProposal>,
+        project: Option<std::path::PathBuf>,
     ) -> Result<(), BootstrapError> {
         let review = proposal
             .as_ref()
@@ -502,7 +547,7 @@ impl Inner {
                     Err((failure, written)) => (Err(failure), written),
                 }
             }
-            command => (self.execute(command, verified).await, None),
+            command => (self.execute(command, verified, project).await, None),
         };
         let ready = outcome.is_ok();
         self.finish(&id, outcome, written);
@@ -518,6 +563,7 @@ impl Inner {
         &self,
         command: SettingsCommand,
         verified: Option<crate::issue_submission::VerifiedLocal>,
+        project: Option<std::path::PathBuf>,
     ) -> Result<Done, Failure> {
         match command {
             SettingsCommand::RefreshSettings(_) => {
@@ -642,7 +688,44 @@ impl Inner {
                 )
                 .await
             }
+            SettingsCommand::SetProjectRoleProfile(set) => {
+                self.set_project_role_profile(set, project).await
+            }
         }
+    }
+
+    /// Select (or clear) the role configuration of a project and make its new runs use it.
+    /// The writer lock is held to the end, so no reload or save of the user configuration
+    /// lands between the check of the name and the composition of the project's models.
+    async fn set_project_role_profile(
+        &self,
+        set: workbench_protocol::namespaces::settings::SetProjectRoleProfile,
+        project: Option<std::path::PathBuf>,
+    ) -> Result<Done, Failure> {
+        let (Some(root), Some(apply)) = (project, self.project_models.get().cloned()) else {
+            return Err(Failure {
+                code: ErrorCode::UnsupportedCapability,
+                message: "this core cannot apply a role configuration to a project".into(),
+            });
+        };
+        let store = self.store.clone();
+        let guard = self.writer.clone().lock_owned().await;
+        let revision = Self::blocking(move || {
+            let _writer = guard;
+            project_profile::save(
+                &store,
+                &root,
+                &set.expected_project_config_revision,
+                set.profile.as_deref(),
+                &apply,
+            )
+        })
+        .await?
+        .map_err(Failure::from)?;
+        Ok(Done {
+            revision: Some(revision),
+            message: None,
+        })
     }
 
     /// One edit of the text of the file by a Routing, Agent roles or role profile command. It
@@ -767,11 +850,12 @@ impl Inner {
         let store = self.store.clone();
         // The snapshot and the binding view are made from one read of the file, so the
         // revision a client quotes from either is the one of the same bytes.
-        let ((mut fresh, routes), saved_bindings) = Self::blocking(move || {
+        let ((mut fresh, routes), saved_bindings, profiles) = Self::blocking(move || {
             let saved = store.saved_text();
             (
                 store.snapshot_of(&saved, applied.as_ref()),
                 bindings::SavedBindings::of(&saved),
+                store.profile_names(),
             )
         })
         .await?;
@@ -800,6 +884,7 @@ impl Inner {
         state.reads_published = ticket;
         state.features = saved_features;
         state.bindings = saved_bindings;
+        state.profiles = profiles;
         fresh
             .applied_revision
             .clone_from(&state.snapshot.applied_revision);

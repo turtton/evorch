@@ -12,6 +12,9 @@
 //! provider is saved to another endpoint and the models are reloaded between two
 //! turns of one conversation. The next request must arrive at the new endpoint,
 //! and it must still extend what the first endpoint received.
+#[path = "core_settings_cache/project_profile.rs"]
+mod project_profile;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

@@ -2021,7 +2021,10 @@ impl AgentRuntime {
                 return Err(error);
             }
         }
-        let run = if self.shared.model_for(&config).requires_admission() {
+        let run = if execution
+            .model_for(&self.shared, &config)
+            .requires_admission()
+        {
             let failure_config = config.clone();
             let admitted = self.admit_run(
                 run_id,
@@ -2229,7 +2232,7 @@ impl AgentRuntime {
             .name
             .clone()
             .unwrap_or_else(|| role.name().to_string());
-        let route_model = self.shared.model_for(&config);
+        let route_model = execution.model_for(&self.shared, &config);
         let model = if let Some(basis) = &config.review_basis {
             route_model.selected_model_for_invocation(
                 &crate::AgentInvocationContext {
@@ -2275,7 +2278,7 @@ impl AgentRuntime {
             }
         };
         let task = RunTask {
-            recovery_model: None,
+            recovery_model: Some(Arc::clone(&route_model)),
             startup_failure: execution
                 .startup_failure
                 .lock()

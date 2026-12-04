@@ -326,11 +326,7 @@ impl AgentRuntime {
             &execution,
         );
         self.shared.run_ids.observe(child);
-        let pin_model = if config.review_basis.is_some() {
-            self.shared.model_for(&config)
-        } else {
-            std::sync::Arc::clone(&self.shared.model)
-        };
+        let pin_model = self.shared.model_for(&config);
         pin_model.restore_route_pins(&child.to_string(), &descriptor.route_pins);
         let trigger = AgentMessage {
             message_id: format!("question-answer:{}", question.id),

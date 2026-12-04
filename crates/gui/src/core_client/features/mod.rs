@@ -773,6 +773,24 @@ impl Features {
         {
             workspace.invalidate_model_catalogs();
         }
+        // A project's role configuration ends as a settings operation, which only the settings
+        // feature receives; the project dialog waits for it. A change of the user
+        // configuration (a New profile, say) can change what a project may select, so what the
+        // dialog learned is dropped and read again.
+        if let UiEvent::Settings(settings_event) = event
+            && let Some(workspace) = self.workspace_mut()
+        {
+            use workbench_protocol::namespaces::settings::SettingsEvent;
+            match settings_event {
+                SettingsEvent::SettingsOperationCompleted { operation } => {
+                    workspace.role_profile_ended(operation);
+                    workspace.invalidate_role_profiles();
+                }
+                SettingsEvent::SettingsSnapshotChanged { .. } => {
+                    workspace.invalidate_role_profiles();
+                }
+            }
+        }
     }
 
     /// Route the answer to a request back to the feature that made it.

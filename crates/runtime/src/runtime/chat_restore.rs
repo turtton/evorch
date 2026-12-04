@@ -787,9 +787,6 @@ impl AgentRuntime {
             restored.saved_children = self.prepare_saved_children(store, run_id)?;
         }
         self.reserve_restored_shell_handles(run_id, &restored)?;
-        self.shared
-            .model
-            .restore_route_pins(&run_id.to_string(), &descriptor.route_pins);
         self.restore_committed_handoff(run_id)
             .map_err(|reason| fail(RunRestoreFailure::UnsupportedConfig(reason)))?;
         let pending_handoff = descriptor.pending_escalation.clone();
@@ -1069,6 +1066,11 @@ impl AgentRuntime {
             initial_prompt_id: prompt_id,
             ..authority
         };
+        // The pins go back to the model this run's loop will take: its project's, which is
+        // not the startup model when the project selected its own role configuration.
+        self.shared
+            .model_for(&config)
+            .restore_route_pins(&run_id.to_string(), &descriptor.route_pins);
         let handoff = pending_handoff.map(|pending| RunHandoff {
             continuity: descriptor.continuity.clone(),
             pending_reference_id: descriptor.pending_reference_id.clone(),
@@ -1579,9 +1581,10 @@ impl AgentRuntime {
             provenance,
             context: review,
         });
-        // The continuation is a new run, so its chain pins move to the new ID.
+        // The continuation is a new run, so its chain pins move to the new ID, on the model of
+        // the project it continues in.
         self.shared
-            .model
+            .model_for(&config)
             .restore_route_pins(&run_id.to_string(), &route_pins);
         if let Some(restored) = &restored {
             self.reserve_restored_shell_handles(run_id, restored)?;

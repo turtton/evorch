@@ -449,7 +449,8 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "delete_route"
             | "save_role_binding"
             | "create_role_profile"
-            | "delete_role_profile",
+            | "delete_role_profile"
+            | "set_project_role_profile",
         ) => Some(false),
         (
             "workspace",
