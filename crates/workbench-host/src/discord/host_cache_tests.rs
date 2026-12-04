@@ -327,12 +327,10 @@ fn tool_result_of<'a>(request: &'a Value, call_id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no result for {call_id}"))
 }
 
-fn finish(world: World) -> impl std::future::Future<Output = ()> {
-    async move {
-        let _ = world.rig.runtime.cancel(world.run);
-        let _ = world.rig.runtime.wait(world.run).await;
-        world.rig.host.shutdown().await;
-    }
+async fn finish(world: World) {
+    let _ = world.rig.runtime.cancel(world.run);
+    let _ = world.rig.runtime.wait(world.run).await;
+    world.rig.host.shutdown().await;
 }
 
 #[tokio::test]

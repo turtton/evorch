@@ -105,16 +105,19 @@ impl Connector for Loopback {
     }
 }
 
+/// Something the test runs once while a request of the mock is in flight.
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// The channel as Discord serves it: `(id, author)` pairs, newest first on read.
 #[derive(Clone, Default)]
 pub(super) struct Channel(
     pub(super) Arc<Mutex<Vec<(u64, String)>>>,
     /// Runs once, while the next history request is in flight.
-    Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    Arc<Mutex<Option<Hook>>>,
 );
 
 impl Channel {
-    fn arm(&self, hook: Box<dyn FnOnce() + Send>) {
+    fn arm(&self, hook: Hook) {
         *self.1.lock().unwrap() = Some(hook);
     }
 }
