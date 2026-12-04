@@ -86,6 +86,19 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
             defaults::NEURALWATT_DEFAULT_MODEL,
             defaults::NEURALWATT_API_KEY_ENV,
         ),
+        ProviderTemplate {
+            credential_env: match CredentialRefConfig::default() {
+                CredentialRefConfig::Env { var } => Some(var),
+                CredentialRefConfig::Keyring { .. } => None,
+            },
+            ..template(
+                ProviderKind::Anthropic,
+                "claude-api",
+                defaults::CLAUDE_DEFAULT_BASE_URL,
+                &[defaults::CLAUDE_DEFAULT_MODEL],
+                defaults::CLAUDE_DEFAULT_MODEL,
+            )
+        },
     ]
 }
 
@@ -584,13 +597,44 @@ impl ConfigStore {
         existing: &[ModelEntryConfig],
         effective: &[ModelEntryConfig],
     ) -> Result<(), ConfigError> {
-        let context = config::LayeredSaveContext::new(options).with_show_quota(match input {
+        let context = config::LayeredSaveContext::new(options);
+        let context = match input {
             ProviderInput::OpenaiCompatible { show_quota, .. }
             | ProviderInput::Codex { show_quota, .. }
-            | ProviderInput::Subscription { show_quota, .. } => *show_quota,
-        });
+            | ProviderInput::Subscription { show_quota, .. } => {
+                context.with_show_quota(*show_quota)
+            }
+            ProviderInput::Anthropic { .. } => context,
+        };
         let model_entries = |models: &[ModelInput]| model_entries(models, existing, effective);
+        let credential_input = |credential: &CredentialRef| match credential {
+            CredentialRef::Env { var } => ProviderCredentialInput::Env { var: var.clone() },
+            CredentialRef::Keyring { service, account } => ProviderCredentialInput::Keyring {
+                service: service.clone(),
+                account: account.clone(),
+            },
+        };
         match input {
+            ProviderInput::Anthropic {
+                name,
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
+            } => context.save_openai_compatible_provider_edit(
+                path,
+                &OpenAiCompatibleProviderInput {
+                    name: name.clone(),
+                    provider_type: ProviderTypeConfig::Anthropic,
+                    base_url: base_url.clone(),
+                    credential: credential_input(credential),
+                    models: model_entries(models),
+                    excluded_models: excluded_models.clone(),
+                    default_model: default_model.clone(),
+                },
+                original_name,
+            )?,
             ProviderInput::OpenaiCompatible {
                 name,
                 kind,
@@ -615,17 +659,7 @@ impl ConfigStore {
                         OpenaiCompatibleKind::Neuralwatt => ProviderTypeConfig::Neuralwatt,
                     },
                     base_url: base_url.clone(),
-                    credential: match credential {
-                        CredentialRef::Env { var } => {
-                            ProviderCredentialInput::Env { var: var.clone() }
-                        }
-                        CredentialRef::Keyring { service, account } => {
-                            ProviderCredentialInput::Keyring {
-                                service: service.clone(),
-                                account: account.clone(),
-                            }
-                        }
-                    },
+                    credential: credential_input(credential),
                     models: model_entries(models),
                     excluded_models: excluded_models.clone(),
                     default_model: default_model.clone(),
@@ -1140,6 +1174,7 @@ fn model_entries(
 fn input_name(input: &ProviderInput) -> &str {
     match input {
         ProviderInput::OpenaiCompatible { name, .. }
+        | ProviderInput::Anthropic { name, .. }
         | ProviderInput::Codex { name, .. }
         | ProviderInput::Subscription { name, .. } => name,
     }

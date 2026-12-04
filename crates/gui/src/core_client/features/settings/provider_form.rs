@@ -20,6 +20,7 @@ use workbench_protocol::namespaces::settings::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FormKind {
     OpenaiCompatible,
+    ClaudeApi,
     Kimi,
     OpencodeGo,
     Neuralwatt,
@@ -35,6 +36,7 @@ impl FormKind {
     pub(super) const fn menu_title(self) -> &'static str {
         match self {
             Self::OpenaiCompatible => "OpenAI-compatible",
+            Self::ClaudeApi => "Claude API",
             Self::Kimi => "Kimi",
             Self::OpencodeGo => "OpenCode Go",
             Self::Neuralwatt => "Neuralwatt",
@@ -48,6 +50,7 @@ impl FormKind {
     pub(super) const fn menu_hint(self) -> &'static str {
         match self {
             Self::OpenaiCompatible => "Any /v1 endpoint with an API key",
+            Self::ClaudeApi => "Anthropic API key \u{b7} pay as you go",
             Self::Kimi => "Kimi subscription key",
             Self::OpencodeGo => "Go plan API key",
             Self::Neuralwatt => "Neuralwatt API key \u{b7} search",
@@ -63,13 +66,18 @@ impl FormKind {
             Self::Codex => Some(LoginMethod::Codex),
             Self::ClaudeSubscription => Some(LoginMethod::Claude),
             Self::Cursor => Some(LoginMethod::Cursor),
-            Self::OpenaiCompatible | Self::Kimi | Self::OpencodeGo | Self::Neuralwatt => None,
+            Self::OpenaiCompatible
+            | Self::ClaudeApi
+            | Self::Kimi
+            | Self::OpencodeGo
+            | Self::Neuralwatt => None,
         }
     }
 
     pub(super) const fn new_provider(self) -> NewProvider {
         match self {
             Self::OpenaiCompatible => NewProvider::OpenaiCompatible,
+            Self::ClaudeApi => NewProvider::ClaudeApi,
             Self::Kimi => NewProvider::Kimi,
             Self::OpencodeGo => NewProvider::OpencodeGo,
             Self::Neuralwatt => NewProvider::Neuralwatt,
@@ -84,7 +92,11 @@ impl FormKind {
     const fn names_credential(self) -> bool {
         matches!(
             self,
-            Self::OpenaiCompatible | Self::Kimi | Self::OpencodeGo | Self::Neuralwatt
+            Self::OpenaiCompatible
+                | Self::ClaudeApi
+                | Self::Kimi
+                | Self::OpencodeGo
+                | Self::Neuralwatt
         )
     }
 
@@ -94,7 +106,7 @@ impl FormKind {
 
     /// Whether the kind has a quota the footer can show.
     pub(super) const fn quota_supported(self) -> bool {
-        !matches!(self, Self::OpenaiCompatible)
+        !matches!(self, Self::OpenaiCompatible | Self::ClaudeApi)
     }
 }
 
@@ -480,6 +492,7 @@ impl ProviderForm {
     pub(super) fn from_view(view: &ProviderView) -> Option<Self> {
         let kind = match view.kind {
             ProviderKind::OpenaiCompatible => FormKind::OpenaiCompatible,
+            ProviderKind::Anthropic => FormKind::ClaudeApi,
             ProviderKind::KimiSubscription => FormKind::Kimi,
             ProviderKind::OpencodeGo => FormKind::OpencodeGo,
             ProviderKind::Neuralwatt => FormKind::Neuralwatt,
@@ -590,6 +603,7 @@ impl ProviderForm {
         }
         Ok(match self.kind {
             FormKind::OpenaiCompatible
+            | FormKind::ClaudeApi
             | FormKind::Kimi
             | FormKind::OpencodeGo
             | FormKind::Neuralwatt => {
@@ -606,6 +620,16 @@ impl ProviderForm {
                     }
                     CredentialRef::Keyring { service, account }
                 };
+                if self.kind == FormKind::ClaudeApi {
+                    return Ok(ProviderInput::Anthropic {
+                        name,
+                        base_url,
+                        credential,
+                        models,
+                        excluded_models,
+                        default_model,
+                    });
+                }
                 ProviderInput::OpenaiCompatible {
                     name,
                     kind: match self.kind {
@@ -840,6 +864,7 @@ mod tests {
             (FormKind::OpencodeGo, true),
             (FormKind::Neuralwatt, true),
             (FormKind::OpenaiCompatible, false),
+            (FormKind::ClaudeApi, false),
         ] {
             let mut form = form(kind);
             assert_eq!(form.kind.quota_supported(), supported);
@@ -907,5 +932,89 @@ mod tests {
                 Ok(true)
             );
         }
+    }
+
+    // Given: a Claude API profile under any name, in each credential spelling
+    // When: it is opened in the form and read back, renamed, and a subscription is opened beside it
+    // Then: it stays an Anthropic API-key input with its own reference (a rename keeps the keychain
+    //       account), no quota switch is sent, and the subscription keeps its own input
+    #[test]
+    fn a_claude_api_profile_is_an_anthropic_input_under_any_name_and_keeps_its_reference() {
+        let view = |name: &str, kind, credential| ProviderView {
+            name: name.into(),
+            kind,
+            base_url: "https://api.anthropic.com/v1".into(),
+            credential,
+            models: Vec::new(),
+            excluded_models: vec!["claude-haiku-4-5".into()],
+            default_model: "claude-sonnet-4-6".into(),
+            show_quota: false,
+            quota_supported: false,
+        };
+        for credential in [
+            CredentialRef::Env {
+                var: "WORK_ANTHROPIC_KEY".into(),
+            },
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "work-account".into(),
+            },
+        ] {
+            let mut form = ProviderForm::from_view(&view(
+                "team-claude",
+                ProviderKind::Anthropic,
+                credential.clone(),
+            ))
+            .expect("a Claude API profile is editable");
+            assert_eq!(form.kind, FormKind::ClaudeApi);
+            assert!(form.kind.login().is_none() && !form.kind.quota_supported());
+            form.name = "renamed".into();
+            let ProviderInput::Anthropic {
+                name,
+                credential: sent,
+                excluded_models,
+                ..
+            } = form.to_input().unwrap()
+            else {
+                panic!("expected an Anthropic API-key provider");
+            };
+            assert_eq!(name, "renamed");
+            assert_eq!(sent, credential, "a rename keeps the reference");
+            assert_eq!(excluded_models, ["claude-haiku-4-5"]);
+        }
+        let subscription = ProviderForm::from_view(&view(
+            "claude",
+            ProviderKind::AnthropicSubscription,
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "claude".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(subscription.kind, FormKind::ClaudeSubscription);
+        assert!(matches!(
+            subscription.to_input().unwrap(),
+            ProviderInput::Subscription { .. }
+        ));
+    }
+
+    #[test]
+    fn a_new_claude_api_provider_names_a_reference_and_refuses_an_empty_one() {
+        let mut form = form(FormKind::ClaudeApi);
+        form.env_var = "ANTHROPIC_API_KEY".into();
+        let Ok(ProviderInput::Anthropic { credential, .. }) = form.to_input() else {
+            panic!("expected an Anthropic API-key provider");
+        };
+        assert_eq!(
+            credential,
+            CredentialRef::Env {
+                var: "ANTHROPIC_API_KEY".into()
+            }
+        );
+        form.env_var = " ".into();
+        assert_eq!(
+            form.to_input().unwrap_err(),
+            "Enter the environment variable name."
+        );
     }
 }

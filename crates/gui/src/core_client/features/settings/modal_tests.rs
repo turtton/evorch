@@ -60,7 +60,7 @@ fn slow_route() -> workbench_protocol::namespaces::settings::RouteView {
 
 fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>) -> FeatureReply {
     let mut api = provider("api");
-    api.kind = ProviderKind::Anthropic;
+    api.kind = ProviderKind::Openai;
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
             revision: revision(saved),
@@ -249,7 +249,7 @@ fn a_provider_row_names_its_type_and_is_deleted_only_after_its_confirmation() {
     screen.get_by_label("Where models come from, with their sign-in and model list");
     screen.get_by_label("OpenAI-compatible");
     select_provider(&mut screen, "api");
-    screen.get_by_label("Claude API");
+    screen.get_by_label("OpenAI");
     screen.get_by_label("Open Config file");
     assert!(
         screen.query_by_label("Save").is_none(),

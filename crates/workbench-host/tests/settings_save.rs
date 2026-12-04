@@ -1406,3 +1406,6 @@ async fn a_save_does_not_write_a_drop_in_context_window_into_the_file() {
 
 #[path = "settings_save/initial_routing.rs"]
 mod initial_routing;
+
+#[path = "settings_save/claude_api.rs"]
+mod claude_api;
