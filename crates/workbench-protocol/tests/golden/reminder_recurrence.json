@@ -1,4 +1,22 @@
 {
+  "preview_invalid": {
+    "code": "invalid_rule",
+    "message": "the shortest interval is 60 minutes (`every 1h`)",
+    "state": "invalid"
+  },
+  "preview_valid": {
+    "last": "1794000000000",
+    "now": "1793700000000",
+    "occurrences": 10,
+    "rule": "Mon-Fri 09:00",
+    "state": "valid",
+    "timezone": "Asia/Tokyo",
+    "upcoming": [
+      "1793799134000",
+      "1793885534000"
+    ],
+    "zone_origin": "host"
+  },
   "timing_once": {
     "due_at": "1793799134000",
     "kind": "once"

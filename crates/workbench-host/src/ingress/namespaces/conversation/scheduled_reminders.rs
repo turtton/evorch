@@ -3,7 +3,7 @@ use super::*;
 use runtime::lane_delivery::LaneDeliveryHost;
 use storage::reminders::{
     NewReminder, NewReminderSeries, Reminder, ReminderCreator, ReminderEnd, ReminderPattern,
-    ReminderTime,
+    ReminderSchedule, ReminderTime,
 };
 use workbench_protocol::{
     conversation::{ReminderEnd as WireEnd, ReminderTiming},
@@ -261,6 +261,99 @@ impl CommandHost {
             .ok_or_else(unavailable)?
             .ok_or_else(not_found)?;
         crate::queries::reminders::template(&found)
+    }
+
+    /// What registering a recurring reminder now would register, read without registering
+    /// anything. The rules are the registration's own, and the question is answered only for
+    /// a conversation of this project.
+    pub(super) fn preview_reminder_schedule(
+        &self,
+        query: &workbench_protocol::conversation::PreviewReminderSchedule,
+    ) -> Result<workbench_protocol::conversation::ReminderSchedulePreview, WorkbenchError> {
+        use workbench_protocol::conversation::{
+            MAX_REMINDER_PREVIEW_UPCOMING, ReminderSchedulePreview as Preview,
+        };
+        self.project_root(&query.project)?;
+        let runtime = self.service.runtime();
+        let sidebar = self.sidebar_archive_reader().ok_or_else(unavailable)?;
+        let thread = query.thread.as_str();
+        let not_found = || error(ErrorCode::NotFound, "conversation not found in project");
+        let (project, _) = runtime
+            .with_storage_reader(|db| Ok(sidebar.reminder_thread(db, thread)))
+            .map_err(storage_error)?
+            .flatten()
+            .ok_or_else(not_found)?;
+        if project != query.project.as_str() {
+            return Err(not_found());
+        }
+        let invalid = |code: &str, message: String| Preview::Invalid {
+            code: code.to_owned(),
+            message,
+        };
+        let pattern = match ReminderPattern::parse(&query.rule) {
+            Ok(pattern) => pattern,
+            Err(reason) => return Ok(invalid("invalid_rule", reason.to_string())),
+        };
+        let end = match query.end {
+            WireEnd::Count { count } => ReminderEnd::Count(count),
+            WireEnd::Until { until } => {
+                let ns = i64::try_from(until.get())
+                    .ok()
+                    .and_then(|ms| ms.checked_mul(1_000_000));
+                match ns {
+                    Some(ns) => ReminderEnd::UntilNs(ns),
+                    None => {
+                        return Ok(invalid(
+                            "schedule_overflow",
+                            "the end time is out of range".to_owned(),
+                        ));
+                    }
+                }
+            }
+        };
+        let host = self.service.lane_delivery_host();
+        let now = host.now_ns();
+        let planned = ReminderSchedule::resolve(
+            pattern,
+            query.timezone.as_deref(),
+            host.host_zone().as_deref(),
+            end,
+        )
+        .and_then(|schedule| schedule.plan(now).map(|plan| (schedule, plan)));
+        let (schedule, plan) = match planned {
+            Ok(planned) => planned,
+            Err(reason) => return Ok(invalid(reason.code(), reason.to_string())),
+        };
+        let millis = |ns: i64| {
+            u64::try_from(ns / 1_000_000)
+                .map(workbench_protocol::wire::UnixMillis)
+                .map_err(|_| error(ErrorCode::InvalidRequest, "reminder time is out of range"))
+        };
+        // The first occurrences follow from the first one; each `aggregate` at its own time
+        // consumes only that occurrence and names the next.
+        let mut upcoming = vec![millis(plan.first_due_ns)?];
+        let (mut index, mut due) = (1u32, plan.first_due_ns);
+        while upcoming.len() < MAX_REMINDER_PREVIEW_UPCOMING && index < plan.occurrences {
+            let Some(next) = schedule
+                .aggregate(index, due, due)
+                .ok()
+                .and_then(|step| step.next)
+            else {
+                break;
+            };
+            (index, due) = (next.index, next.due_ns);
+            upcoming.push(millis(due)?);
+        }
+        let zone = schedule.zone();
+        Ok(Preview::Valid {
+            rule: schedule.pattern().to_string(),
+            timezone: zone.map(|zone| zone.name().to_owned()),
+            zone_origin: zone.map(|zone| crate::queries::reminders::zone_origin(zone.origin)),
+            occurrences: plan.occurrences,
+            upcoming,
+            last: millis(plan.last_due_ns)?,
+            now: millis(now)?,
+        })
     }
 }
 
@@ -936,6 +1029,137 @@ mod tests {
                 !shown.contains("weekly note") && !shown.contains("Mon,Wed"),
                 "{shown}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_schedule_preview_applies_the_registrations_rules_and_changes_nothing() {
+        use workbench_protocol::conversation as wire;
+        let r = rig(Some("Asia/Tokyo")).await;
+        let ask = |r: &Rig, rule: &str, zone: Option<&str>, end: WireEnd| {
+            r.host
+                .preview_reminder_schedule(&wire::PreviewReminderSchedule {
+                    project: r.project.clone(),
+                    thread: r.thread.clone(),
+                    rule: rule.into(),
+                    timezone: zone.map(str::to_owned),
+                    end,
+                })
+        };
+        let count = |n| WireEnd::Count { count: n };
+        let wire::ReminderSchedulePreview::Valid {
+            rule,
+            timezone,
+            zone_origin,
+            occurrences,
+            upcoming,
+            last,
+            now,
+        } = ask(&r, "0 9 * * 1-5", None, count(5)).unwrap()
+        else {
+            panic!("a rule the registration accepts")
+        };
+        // The cron form is read as the weekday rule it stands for, in the core host's zone.
+        assert_eq!(rule, "Mon-Fri 09:00");
+        assert_eq!(timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(zone_origin, Some(wire::ReminderZoneOrigin::Host));
+        assert_eq!((occurrences, upcoming.len()), (5, 3));
+        assert!(upcoming.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(upcoming[0] > now && last >= upcoming[2]);
+        // A registration with the same input registers what was shown.
+        let (series, _) = r
+            .schedule("op", Rig::repeat("0 9 * * 1-5", None, 5), "weekday check")
+            .unwrap();
+        assert_eq!(
+            series.due_at_ns / 1_000_000,
+            i64::try_from(upcoming[0].get()).unwrap()
+        );
+        let Some(storage::reminders::ReminderSeries::Valid(row)) = &series.series else {
+            panic!("a readable series")
+        };
+        let planned = row.schedule.plan(series.created_at_ns).unwrap();
+        assert_eq!(planned.occurrences, occurrences);
+        assert_eq!(
+            planned.last_due_ns / 1_000_000,
+            i64::try_from(last.get()).unwrap()
+        );
+
+        // The registration's own refusals come back as a message to correct.
+        for (rule, zone, end, code) in [
+            ("every 30m", None, count(3), "invalid_rule"),
+            ("*/5 9 * * *", None, count(3), "invalid_rule"),
+            ("every 2h", None, count(31), "schedule_too_many_occurrences"),
+            ("every 2h", None, count(0), "schedule_no_occurrence"),
+            ("Mon 09:00", Some("Nowhere/City"), count(3), "invalid_zone"),
+            ("every 2h", Some("UTC"), count(3), "zone_not_applicable"),
+            ("every 7d", None, count(30), "schedule_beyond_horizon"),
+            (
+                "every 2h",
+                None,
+                WireEnd::Until {
+                    until: workbench_protocol::wire::UnixMillis(1),
+                },
+                "schedule_no_occurrence",
+            ),
+        ] {
+            let wire::ReminderSchedulePreview::Invalid { code: got, message } =
+                ask(&r, rule, zone, end).unwrap()
+            else {
+                panic!("{rule} {zone:?} is refused by a registration")
+            };
+            assert_eq!(got, code, "{rule} {message}");
+            assert!(!message.is_empty());
+            // A registration says no to the same input.
+            let timing = ReminderTiming::Repeat {
+                rule: rule.into(),
+                timezone: zone.map(str::to_owned),
+                end,
+            };
+            assert!(r.schedule(&format!("refused-{rule}"), timing, "x").is_err());
+        }
+
+        // Another project, an unserved project and another thread are refused.
+        for (project, thread, code) in [
+            (&r.other, &r.thread, ErrorCode::NotFound),
+            (
+                &r.project,
+                &ThreadId::new("no-such-thread").unwrap(),
+                ErrorCode::NotFound,
+            ),
+        ] {
+            let refused = r
+                .host
+                .preview_reminder_schedule(&wire::PreviewReminderSchedule {
+                    project: project.clone(),
+                    thread: thread.clone(),
+                    rule: "every 3h".into(),
+                    timezone: None,
+                    end: count(3),
+                })
+                .unwrap_err();
+            assert_eq!(refused.code, code);
+        }
+        assert!(
+            r.host
+                .preview_reminder_schedule(&wire::PreviewReminderSchedule {
+                    project: ProjectId::new("unserved").unwrap(),
+                    thread: r.thread.clone(),
+                    rule: "every 3h".into(),
+                    timezone: None,
+                    end: count(3),
+                })
+                .is_err()
+        );
+
+        // Only the one registration above is stored: no preview left a row or a notification.
+        let conn = r.sql();
+        for (table, expected) in [("reminders", 1), ("lane_notifications", 0)] {
+            let rows: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, expected, "{table}");
         }
     }
 

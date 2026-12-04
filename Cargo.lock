@@ -3139,6 +3139,7 @@ dependencies = [
  "ashpd",
  "base64 0.22.1",
  "chrono",
+ "chrono-tz",
  "core-instance",
  "core-launcher",
  "eframe",
