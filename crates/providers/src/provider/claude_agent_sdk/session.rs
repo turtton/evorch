@@ -32,8 +32,9 @@ use tokio::{
 use super::{
     bundle::{BridgeBundle, BundleError},
     protocol::{
-        BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, Isolation, McpServerStatus,
-        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode, tool_result_frames,
+        BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, InputKind, Isolation,
+        McpServerStatus, PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode,
+        encode_stream, input_frames, tool_result_frames,
     },
 };
 
@@ -460,8 +461,19 @@ impl BridgeSession {
 
     async fn send(&mut self, frame: &HostFrame) -> Result<(), BridgeError> {
         let bytes = encode(frame)?;
+        self.write_bytes(&bytes).await
+    }
+
+    /// Writes one block stream. The whole stream is validated and encoded first, so a
+    /// stream that is incomplete, out of order or over a limit writes nothing.
+    async fn send_stream(&mut self, frames: &[HostFrame]) -> Result<(), BridgeError> {
+        let bytes = encode_stream(frames)?;
+        self.write_bytes(&bytes).await
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
         self.stdin
-            .write_all(&bytes)
+            .write_all(bytes)
             .await
             .map_err(ProtocolError::Io)?;
         self.stdin.flush().await.map_err(ProtocolError::Io)?;
@@ -490,16 +502,32 @@ impl BridgeSession {
         Ok(frame)
     }
 
-    /// Starts one turn on the resident session.
+    /// Starts one turn on the resident session with a text input.
     ///
     /// # Errors
     /// The pipe is closed.
     pub async fn send_turn(&mut self, turn_id: &str, text: &str) -> Result<(), BridgeError> {
-        self.send(&HostFrame::Turn {
-            turn_id: turn_id.to_owned(),
-            text: text.to_owned(),
-        })
+        self.send_turn_blocks(
+            turn_id,
+            &[ToolContent::Text {
+                text: text.to_owned(),
+            }],
+        )
         .await
+    }
+
+    /// Starts one turn with ordered text and image blocks. Nothing is sent when the
+    /// blocks are over a limit or invalid.
+    ///
+    /// # Errors
+    /// The blocks do not fit the bridge limits, or the pipe is closed.
+    pub async fn send_turn_blocks(
+        &mut self,
+        turn_id: &str,
+        content: &[ToolContent],
+    ) -> Result<(), BridgeError> {
+        let frames = input_frames(InputKind::Turn, turn_id, content)?;
+        self.send_stream(&frames).await
     }
 
     /// Hands user-side text to the turn that waits for tool results.
@@ -507,11 +535,27 @@ impl BridgeSession {
     /// # Errors
     /// The pipe is closed.
     pub async fn queue_input(&mut self, input_id: &str, text: &str) -> Result<(), BridgeError> {
-        self.send(&HostFrame::QueueInput {
-            input_id: input_id.to_owned(),
-            text: text.to_owned(),
-        })
+        self.queue_input_blocks(
+            input_id,
+            &[ToolContent::Text {
+                text: text.to_owned(),
+            }],
+        )
         .await
+    }
+
+    /// Hands ordered text and image blocks to the turn that waits for tool results.
+    /// Nothing is sent when the blocks are over a limit or invalid.
+    ///
+    /// # Errors
+    /// The blocks do not fit the bridge limits, or the pipe is closed.
+    pub async fn queue_input_blocks(
+        &mut self,
+        input_id: &str,
+        content: &[ToolContent],
+    ) -> Result<(), BridgeError> {
+        let frames = input_frames(InputKind::Queue, input_id, content)?;
+        self.send_stream(&frames).await
     }
 
     /// Answers one pending MCP call, exactly once. The host calls this only after
@@ -531,10 +575,7 @@ impl BridgeSession {
         if !self.pending.remove(call_id) {
             return Err(BridgeError::UnknownCall(call_id.to_owned()));
         }
-        for frame in &frames {
-            self.send(frame).await?;
-        }
-        Ok(())
+        self.send_stream(&frames).await
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &str> {

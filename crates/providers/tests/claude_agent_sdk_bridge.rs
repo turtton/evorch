@@ -30,7 +30,7 @@ use std::{
 use mock::Mock;
 use providers::provider::claude_agent_sdk::{
     BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool,
-    LoopbackUpstream, ToolContent,
+    LoopbackUpstream, PROTOCOL_VERSION, ToolContent,
 };
 use sandbox::{
     ChildKind, SpawnLedger,
@@ -881,7 +881,7 @@ fn old_bridge_bundle(dir: &Path) -> BridgeBundle {
         &stub,
         r#"
 const body = Buffer.from(JSON.stringify({
-  type: "hello", protocol: 1, bridge: "1", node: process.version,
+  type: "hello", protocol: STUB_PROTOCOL, bridge: "1", node: process.version,
   sdk: process.env.STUB_SDK, claude_code: process.env.STUB_CLI,
   isolation: { interfaces: ["lo"], direct: {} },
 }));
@@ -891,6 +891,7 @@ process.stdout.write(Buffer.concat([head, body]));
 process.stdin.on("data", () => process.exit(0));
 process.stdin.on("end", () => process.exit(0));
 "#
+        .replace("STUB_PROTOCOL", &(PROTOCOL_VERSION - 1).to_string())
         .replace("process.env.STUB_SDK", &manifest["sdk_version"].to_string())
         .replace(
             "process.env.STUB_CLI",
@@ -916,7 +917,7 @@ process.stdin.on("end", () => process.exit(0));
     BridgeBundle::open(dir).expect("the stand-in bundle")
 }
 
-// Given: a bridge bundle built before the frame protocol changed (it says protocol 1)
+// Given: a bridge bundle built before the frame protocol changed (it says the previous protocol)
 // When: the core starts a session with it
 // Then: the start is refused at the handshake with the rebuild instructions, before any
 // frame is sent; nothing reaches the upstream and no process outlives the attempt.
@@ -946,7 +947,7 @@ async fn a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent() 
         panic!("not a handshake refusal: {error}");
     };
     assert!(
-        message.contains("protocol 1")
+        message.contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
             && message.contains("nix build .#claude-agent-sdk-bridge")
             && message.contains("offline_mock.bundle"),
         "{message}"
@@ -2069,5 +2070,291 @@ mod continuation {
                 sent[1].cached_bytes, sent[0].prompt_bytes
             );
         }
+    }
+}
+
+// ---- ordered user input blocks (1B-b2 1a) --------------------------------------------
+
+mod block_input {
+    use super::*;
+
+    // A red 1×1 RGB PNG: small enough that the CLI sends it as it is.
+    const SMALL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AP8AAAMBAQCNHeWCAAAAAElFTkSuQmCC";
+
+    /// A valid PNG of about 3.9 MB (stored deflate blocks of pseudo-random pixels): its
+    /// base64 form is above one 4 MiB frame, and a damaged byte makes it undecodable.
+    fn huge_png() -> Vec<u8> {
+        const WIDTH: u32 = 1024;
+        const HEIGHT: u32 = 1270;
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut raw = Vec::with_capacity((1 + 3 * WIDTH as usize) * HEIGHT as usize);
+        for _ in 0..HEIGHT {
+            raw.extend_from_slice(&[0u8]);
+            for _ in 0..3 * WIDTH {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                raw.push((state >> 24) as u8);
+            }
+        }
+        let mut zlib = vec![0x78, 0x01];
+        let mut blocks = raw.chunks(65_535).peekable();
+        while let Some(block) = blocks.next() {
+            zlib.push(u8::from(blocks.peek().is_none()));
+            zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+            zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in &raw {
+            a = (a + u32::from(*byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let crc = |bytes: &[u8]| {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        };
+        let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc(&body).to_be_bytes());
+        };
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&WIDTH.to_be_bytes());
+        header.extend_from_slice(&HEIGHT.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &header);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// The content blocks of the last user message of a Messages request, as the CLI sent it.
+    fn last_user_blocks(body: &Value) -> Vec<Value> {
+        let message = body["messages"]
+            .as_array()
+            .and_then(|messages| messages.iter().rev().find(|m| m["role"] == "user"))
+            .expect("a user message");
+        match &message["content"] {
+            Value::String(text) => vec![json!({"type":"text","text":text})],
+            Value::Array(blocks) => blocks.clone(),
+            other => panic!("unexpected content {other}"),
+        }
+    }
+
+    /// A short description of blocks for failure messages: no image data, cut text.
+    fn outline(blocks: &[Value]) -> String {
+        blocks
+            .iter()
+            .map(|b| match b["type"].as_str() {
+                Some("text") => {
+                    let text = b["text"].as_str().unwrap_or_default();
+                    format!(
+                        "text({} bytes: {:?})",
+                        text.len(),
+                        text.chars().take(24).collect::<String>()
+                    )
+                }
+                Some("image") => format!(
+                    "image({}, {} bytes)",
+                    b["source"]["media_type"],
+                    b["source"]["data"].as_str().map_or(0, str::len)
+                ),
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The CLI ends the last text block of an input with a newline; nothing else is added
+    /// to the host's blocks.
+    fn is_text(block: &Value, text: &str) -> bool {
+        block["type"] == "text"
+            && block["text"]
+                .as_str()
+                .is_some_and(|got| got == text || got.strip_suffix('\n') == Some(text))
+    }
+
+    // Given: a turn of text, an image and text
+    // When: the core sends it as blocks to the resident bridge
+    // Then: the SDK takes it as one user message whose blocks keep their order, and the
+    // text and the image reach the upstream byte for byte; a following text-only turn
+    // is unchanged.
+    #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn text_image_text_crosses_the_pipe_in_order_and_unchanged() {
+        let mut rig = rig().await;
+        // A text above one frame cannot reach the model (the CLI answers "Prompt is too long"),
+        // so that case is covered where the stream is built and received; here the text
+        // is the largest the CLI takes, in the UTF-8 the chunker must not split.
+        let long = format!("長い文é{}", "😀日本語".repeat(14_000));
+        rig.session
+            .send_turn_blocks(
+                "t1",
+                &[
+                    ToolContent::Text {
+                        text: "before the picture".into(),
+                    },
+                    ToolContent::Image {
+                        data: SMALL_PNG.into(),
+                        mime_type: "image/png".into(),
+                    },
+                    ToolContent::Text { text: long.clone() },
+                ],
+            )
+            .await
+            .unwrap();
+        let frames = until(&mut rig.session, |f| {
+            matches!(f, BridgeFrame::TurnResult { .. })
+        })
+        .await;
+        assert!(text_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+        let requests = rig.mock.requests();
+        assert_eq!(requests.len(), 1);
+        let blocks = last_user_blocks(&requests[0].body);
+        let kinds: Vec<&str> = blocks.iter().filter_map(|b| b["type"].as_str()).collect();
+        let image_at = kinds.iter().position(|k| *k == "image").expect("an image");
+        let find = |text: &str| {
+            blocks
+                .iter()
+                .position(|b| is_text(b, text))
+                .unwrap_or_else(|| panic!("{text:.20} is missing: {}", outline(&blocks)))
+        };
+        let (before, after) = (find("before the picture"), find(&long));
+        assert!(before < image_at && image_at < after, "order: {kinds:?}");
+        assert_eq!(blocks[image_at]["source"]["type"], "base64");
+        assert_eq!(blocks[image_at]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[image_at]["source"]["data"], SMALL_PNG);
+
+        // The plain text path is unchanged.
+        let second = run_turn(&mut rig.session, "t2", "plain follow-up").await;
+        assert!(text_of(&second).starts_with("Mock reply"));
+        let requests = rig.mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].last_user_text.contains("plain follow-up"));
+
+        let ledger = rig.ledger.clone();
+        rig.session.shutdown().await.unwrap();
+        assert_ledger_clean(&ledger).await;
+    }
+
+    // Given: an image whose base64 form is above one 4 MiB frame, between two texts
+    // When: the core sends it as a turn
+    // Then: it crosses the pipe in chunks and the CLI decodes it as a picture (a lost,
+    // repeated or reordered byte would break the PNG), after the text that precedes it and
+    // before the text that follows it. The CLI re-encodes a large image, so its bytes on
+    // the wire are the CLI's; the transfer's integrity is what is shown here.
+    #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_image_above_one_frame_reaches_the_cli_as_a_decodable_picture() {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(huge_png());
+        assert!(
+            data.len() > 4 * 1024 * 1024,
+            "above one frame: {}",
+            data.len()
+        );
+        let mut rig = rig().await;
+        rig.session
+            .send_turn_blocks(
+                "t1",
+                &[
+                    ToolContent::Text {
+                        text: "above".into(),
+                    },
+                    ToolContent::Image {
+                        data,
+                        mime_type: "image/png".into(),
+                    },
+                    ToolContent::Text {
+                        text: "below".into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let frames = until(&mut rig.session, |f| {
+            matches!(f, BridgeFrame::TurnResult { .. })
+        })
+        .await;
+        assert!(
+            matches!(
+                frames.last(),
+                Some(BridgeFrame::TurnResult {
+                    is_error: false,
+                    ..
+                })
+            ),
+            "{frames:#?}"
+        );
+        let requests = rig.mock.requests();
+        assert_eq!(requests.len(), 1);
+        let blocks = last_user_blocks(&requests[0].body);
+        let at = |what: &dyn Fn(&Value) -> bool| blocks.iter().position(what).unwrap();
+        eprintln!("wire blocks: {}", outline(&blocks));
+        let above = at(&|b| is_text(b, "above"));
+        let image = at(&|b| b["type"] == "image");
+        let below = at(&|b| is_text(b, "below"));
+        assert!(above < image && image < below, "order: {blocks:#?}");
+        assert_eq!(blocks[image]["source"]["type"], "base64");
+        assert_eq!(
+            blocks[image]["source"]["media_type"], "image/jpeg",
+            "the CLI decoded the PNG and re-encoded it, so every byte of it arrived"
+        );
+        let ledger = rig.ledger.clone();
+        rig.session.shutdown().await.unwrap();
+        assert_ledger_clean(&ledger).await;
+    }
+
+    // Given: no turn is running
+    // When: an image is queued for the running turn
+    // Then: the bridge rejects it after the whole stream arrived, sends nothing upstream,
+    // and the session goes on to serve a normal turn.
+    #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_that_cannot_start_a_turn_is_rejected_whole() {
+        let mut rig = rig().await;
+        rig.session
+            .queue_input_blocks(
+                "q1",
+                &[ToolContent::Image {
+                    data: SMALL_PNG.into(),
+                    mime_type: "image/png".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let frames = until(&mut rig.session, |f| {
+            matches!(f, BridgeFrame::Rejected { .. })
+        })
+        .await;
+        assert!(matches!(
+            frames.last(),
+            Some(BridgeFrame::Rejected { reason, .. }) if reason == "no_turn_in_progress"
+        ));
+        let turn = run_turn(&mut rig.session, "t1", "still alive").await;
+        assert!(text_of(&turn).starts_with("Mock reply"));
+        assert_eq!(
+            rig.mock.requests().len(),
+            1,
+            "the rejected input sent nothing"
+        );
+        let ledger = rig.ledger.clone();
+        rig.session.shutdown().await.unwrap();
+        assert_ledger_clean(&ledger).await;
     }
 }

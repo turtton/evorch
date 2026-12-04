@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAX_CHUNK_BYTES, MAX_RESULT_BYTES, ToolResultAssembler } from "../result-stream.mjs";
-import { ProtocolError } from "../frames.mjs";
+import { InputAssembler, MAX_CHUNK_BYTES, MAX_RESULT_BLOCKS, MAX_RESULT_BYTES, ToolResultAssembler, userContent } from "../result-stream.mjs";
+import { MAX_FRAME_BYTES, ProtocolError, encodeFrame } from "../frames.mjs";
 
 const begin = (blocks, extra = {}) => ({ type: "tool_result_begin", call_id: "c1", is_error: false, blocks, ...extra });
-const chunk = (block, data) => ({ type: "tool_result_chunk", call_id: "c1", block, data });
+const chunk = (block, offset, data) => ({ type: "tool_result_chunk", call_id: "c1", block, offset, data });
 const end = { type: "tool_result_end", call_id: "c1" };
 
 test("text and an image come back with their order, MIME type and bytes", () => {
   const picture = Buffer.alloc(3_932_160, 7).toString("base64");
   const a = new ToolResultAssembler();
   a.begin(begin([{ type: "text", length: 6 }, { type: "image", mimeType: "image/png", length: picture.length }], { is_error: true }));
-  a.chunk(chunk(0, "héllo".slice(0, 1)));
-  a.chunk(chunk(0, "éllo"));
-  for (let i = 0; i < picture.length; i += MAX_CHUNK_BYTES) a.chunk(chunk(1, picture.slice(i, i + MAX_CHUNK_BYTES)));
+  a.chunk(chunk(0, 0, "héllo".slice(0, 1)));
+  a.chunk(chunk(0, 1, "éllo"));
+  for (let i = 0; i < picture.length; i += MAX_CHUNK_BYTES) a.chunk(chunk(1, i, picture.slice(i, i + MAX_CHUNK_BYTES)));
   const result = a.end(end);
   assert.equal(result.callId, "c1");
   assert.equal(result.isError, true);
@@ -34,22 +34,146 @@ test("a result is bounded before anything is kept", () => {
   assert.throws(() => a.begin(begin([{ type: "text", length: MAX_RESULT_BYTES }, { type: "text", length: 1 }])), ProtocolError);
   assert.throws(() => a.begin(begin([])), ProtocolError);
   assert.throws(() => a.begin(begin([{ type: "image", length: 1 }])), ProtocolError);
+  assert.throws(() => a.begin(begin([{ type: "image", mimeType: "image/png", length: 0 }])), ProtocolError);
   assert.throws(() => a.begin(begin([{ type: "video", length: 1 }])), ProtocolError);
 });
 
 test("a short, long, misplaced or interleaved stream is a protocol error", () => {
   let a = new ToolResultAssembler();
   a.begin(begin([{ type: "text", length: 3 }]));
-  a.chunk(chunk(0, "ab"));
+  a.chunk(chunk(0, 0, "ab"));
   assert.throws(() => a.end(end), ProtocolError);
-  assert.throws(() => a.chunk(chunk(0, "cd")), ProtocolError);
+  assert.throws(() => a.chunk(chunk(0, 2, "cd")), ProtocolError);
   a = new ToolResultAssembler();
   a.begin(begin([{ type: "text", length: 2 }, { type: "text", length: 2 }]));
-  assert.throws(() => a.chunk(chunk(1, "xx")), ProtocolError);
+  assert.throws(() => a.chunk(chunk(1, 0, "xx")), ProtocolError);
   assert.throws(() => a.begin(begin([{ type: "text", length: 1 }])), ProtocolError);
-  assert.throws(() => new ToolResultAssembler().chunk(chunk(0, "x")), ProtocolError);
+  assert.throws(() => new ToolResultAssembler().chunk(chunk(0, 0, "x")), ProtocolError);
   assert.throws(() => new ToolResultAssembler().end(end), ProtocolError);
   a = new ToolResultAssembler();
   a.begin(begin([{ type: "text", length: 1 }]));
-  assert.throws(() => a.chunk({ ...chunk(0, "x"), call_id: "other" }), ProtocolError);
+  assert.throws(() => a.chunk({ ...chunk(0, 0, "x"), call_id: "other" }), ProtocolError);
+});
+
+// ---- user input ---------------------------------------------------------------------
+
+const inputBegin = (blocks, input = "turn") => ({ type: "input_begin", input, id: "i1", blocks });
+const inputChunk = (block, offset, data) => ({ type: "input_chunk", id: "i1", block, offset, data });
+const inputEnd = { type: "input_end", id: "i1" };
+
+// Splits `data` into chunks the way the host does (at most MAX_CHUNK_BYTES, whole characters).
+function* chunksOf(data) {
+  let offset = 0;
+  const bytes = Buffer.from(data, "utf8");
+  while (offset < bytes.length) {
+    let cut = Math.min(bytes.length, offset + MAX_CHUNK_BYTES);
+    while (cut < bytes.length && (bytes[cut] & 0xc0) === 0x80) cut -= 1;
+    yield [offset, bytes.subarray(offset, cut).toString("utf8")];
+    offset = cut;
+  }
+}
+
+test("an image and UTF-8 above one frame arrive whole and in the declared order", () => {
+  const picture = Buffer.alloc(3_932_160, 9).toString("base64");
+  const text = `é${"😀日本語".repeat(500_000)}`;
+  assert.ok(picture.length > MAX_FRAME_BYTES && Buffer.byteLength(text) > MAX_FRAME_BYTES);
+  const a = new InputAssembler();
+  a.begin(inputBegin([
+    { type: "text", length: 6 },
+    { type: "image", mimeType: "image/jpeg", length: picture.length },
+    { type: "text", length: Buffer.byteLength(text) },
+  ]));
+  a.chunk(inputChunk(0, 0, "先頭"));
+  for (const [offset, data] of chunksOf(picture)) a.chunk(inputChunk(1, offset, data));
+  for (const [offset, data] of chunksOf(text)) {
+    const frame = inputChunk(2, offset, data);
+    assert.ok(encodeFrame(frame).length <= MAX_FRAME_BYTES + 4, "each chunk is a frame of its own");
+    a.chunk(frame);
+  }
+  const input = a.end(inputEnd);
+  assert.equal(input.id, "i1");
+  assert.equal(input.kind, "turn");
+  assert.deepEqual(input.content.map((block) => block.type), ["text", "image", "text"]);
+  assert.equal(input.content[0].text, "先頭");
+  assert.equal(input.content[1].data, picture);
+  assert.equal(input.content[1].mimeType, "image/jpeg");
+  assert.equal(input.content[2].text, text);
+});
+
+test("input is handed to the SDK as text when it is one text block and as ordered blocks otherwise", () => {
+  assert.equal(userContent([{ type: "text", text: "hello" }]), "hello");
+  assert.deepEqual(
+    userContent([
+      { type: "text", text: "before" },
+      { type: "image", mimeType: "image/png", data: "QUJD" },
+      { type: "text", text: "after" },
+    ]),
+    [
+      { type: "text", text: "before" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } },
+      { type: "text", text: "after" },
+    ],
+  );
+});
+
+test("an input stream with a missing, repeated, misordered or cut-off chunk never completes", () => {
+  const open = () => {
+    const a = new InputAssembler();
+    a.begin(inputBegin([{ type: "text", length: 4 }, { type: "image", mimeType: "image/png", length: 4 }], "queue"));
+    return a;
+  };
+  // missing: the second piece of block 0 starts at 2 but the first piece never came
+  let a = open();
+  assert.throws(() => a.chunk(inputChunk(0, 2, "cd")), ProtocolError);
+  // missing block: block 1 before block 0 is whole
+  a = open();
+  a.chunk(inputChunk(0, 0, "ab"));
+  assert.throws(() => a.chunk(inputChunk(1, 0, "QUJD")), ProtocolError);
+  // repeated
+  a = open();
+  a.chunk(inputChunk(0, 0, "ab"));
+  assert.throws(() => a.chunk(inputChunk(0, 0, "ab")), ProtocolError);
+  // out of order inside a block
+  a = open();
+  assert.throws(() => a.chunk(inputChunk(0, 2, "cd")), ProtocolError);
+  // block order: all of block 0, then block 0 again after block 1 began
+  a = open();
+  a.chunk(inputChunk(0, 0, "abcd"));
+  a.chunk(inputChunk(1, 0, "QU"));
+  assert.throws(() => a.chunk(inputChunk(0, 0, "abcd")), ProtocolError);
+  // too long
+  a = open();
+  assert.throws(() => a.chunk(inputChunk(0, 0, "abcde")), ProtocolError);
+  // a chunk after every block is whole
+  a = open();
+  a.chunk(inputChunk(0, 0, "abcd"));
+  a.chunk(inputChunk(1, 0, "QUJD"));
+  assert.throws(() => a.chunk(inputChunk(1, 4, "x")), ProtocolError);
+  // the end comes early (EOF before the data is whole)
+  a = open();
+  a.chunk(inputChunk(0, 0, "abcd"));
+  assert.throws(() => a.end(inputEnd), ProtocolError);
+  // other streams and kinds
+  a = open();
+  assert.throws(() => a.chunk({ ...inputChunk(0, 0, "ab"), id: "i2" }), ProtocolError);
+  assert.throws(() => a.begin(inputBegin([{ type: "text", length: 1 }])), ProtocolError);
+  assert.throws(() => new InputAssembler().begin(inputBegin([{ type: "text", length: 1 }], "side")), ProtocolError);
+  assert.throws(() => new InputAssembler().chunk(inputChunk(0, 0, "x")), ProtocolError);
+  assert.throws(() => new InputAssembler().end(inputEnd), ProtocolError);
+  // a stream cut off at EOF is still open and reports its id, so the bridge can say so
+  a = open();
+  a.chunk(inputChunk(0, 0, "ab"));
+  assert.equal(a.openId, "i1");
+});
+
+test("an input is bounded before anything is kept", () => {
+  const a = new InputAssembler();
+  assert.throws(() => a.begin(inputBegin([{ type: "text", length: MAX_RESULT_BYTES }, { type: "text", length: 1 }])), ProtocolError);
+  assert.throws(() => a.begin(inputBegin(Array.from({ length: MAX_RESULT_BLOCKS + 1 }, () => ({ type: "text", length: 1 })))), ProtocolError);
+  assert.throws(() => a.begin(inputBegin([])), ProtocolError);
+  assert.throws(() => a.begin(inputBegin([{ type: "image", length: 1 }])), ProtocolError);
+  assert.throws(() => a.begin({ ...inputBegin([{ type: "text", length: 1 }]), id: "" }), ProtocolError);
+  assert.equal(a.openId, null, "a refused begin opens nothing");
+  a.begin(inputBegin([{ type: "text", length: MAX_RESULT_BYTES }]));
+  assert.equal(a.openId, "i1");
 });

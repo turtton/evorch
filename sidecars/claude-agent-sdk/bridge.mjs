@@ -20,7 +20,7 @@ import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
-import { ToolResultAssembler } from "./result-stream.mjs";
+import { InputAssembler, ToolResultAssembler, userContent } from "./result-stream.mjs";
 
 const BRIDGE_VERSION = "1";
 // The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
@@ -109,7 +109,10 @@ async function main() {
   });
   // The host went away: nothing can answer a pending call any more.
   process.stdin.on("end", () => {
-    if (!stopping) void die("host_closed", decoder.pending ? "host closed mid-frame" : "host closed the pipe");
+    if (!stopping) {
+      const where = decoder.pending ? "mid-frame" : session?.streamOpen ? "mid-stream" : null;
+      void die("host_closed", where ? `host closed ${where}` : "host closed the pipe");
+    }
   });
 }
 
@@ -145,6 +148,7 @@ async function startSession(query, start) {
   const held = new Map(); // tool_use id -> resolve(result), calls the host has not answered
   const hostAnswered = new Set();
   const assembler = new ToolResultAssembler();
+  const inputs = new InputAssembler();
   const queued = new Map(); // uuid of a queued user message -> the host's input_id
   const seenCalls = new Set();
 
@@ -388,35 +392,53 @@ async function startSession(query, start) {
     mcp_servers: servers,
   });
 
+  // One stream at a time: a begin while another stream is open is a protocol error.
+  function assertNoOpenStream(type) {
+    const open = assembler.callId ?? inputs.openId;
+    if (open !== null) throw new ProtocolError(`${type} while the stream of ${open} is open`);
+  }
+
   return {
+    // True while a stream of blocks has begun and not yet ended.
+    get streamOpen() {
+      return (assembler.callId ?? inputs.openId) !== null;
+    },
     async handle(frame) {
       switch (frame.type) {
-        case "turn": {
-          if (turn) {
-            send({ type: "rejected", turn_id: frame.turn_id, reason: "turn_in_progress" });
+        case "input_begin":
+          assertNoOpenStream(frame.type);
+          inputs.begin(frame);
+          return;
+        case "input_chunk":
+          inputs.chunk(frame);
+          return;
+        case "input_end": {
+          // Nothing reaches the SDK before every declared byte of every block has arrived.
+          const input = inputs.end(frame);
+          const content = userContent(input.content);
+          if (input.kind === "turn") {
+            if (turn) {
+              send({ type: "rejected", turn_id: input.id, reason: "turn_in_progress" });
+              return;
+            }
+            turn = { id: input.id };
+            inbox.push({ message: { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" } });
+            wake();
             return;
           }
-          if (typeof frame.turn_id !== "string" || typeof frame.text !== "string") throw new ProtocolError("malformed turn");
-          turn = { id: frame.turn_id };
-          inbox.push({ message: { type: "user", message: { role: "user", content: frame.text }, parent_tool_use_id: null, session_id: "" } });
-          wake();
-          return;
-        }
-        case "queue_input": {
           if (!turn) {
             send({ type: "rejected", turn_id: null, reason: "no_turn_in_progress" });
             return;
           }
-          if (typeof frame.text !== "string" || frame.text === "") throw new ProtocolError("malformed queue_input");
-          if (typeof frame.input_id !== "string" || frame.input_id === "") throw new ProtocolError("queue_input has no input_id");
+          if (input.content.every((block) => block.type === "text" && block.text === "")) throw new ProtocolError("malformed queue_input");
           // `next`: the CLI folds it into its next inference, after the tool results it
           // waits for. The CLI echoes the message (isReplay, same uuid) when it folds it in:
           // that echo is the evidence that the SDK took the input.
           const uuid = randomUUID();
-          queued.set(uuid, frame.input_id);
+          queued.set(uuid, input.id);
           const written = new Promise((resolve) => {
             inbox.push({
-              message: { type: "user", message: { role: "user", content: frame.text }, parent_tool_use_id: null, session_id: "", priority: "next", uuid },
+              message: { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "", priority: "next", uuid },
               taken: resolve,
             });
           });
@@ -429,6 +451,7 @@ async function startSession(query, start) {
           return;
         }
         case "tool_result_begin": {
+          assertNoOpenStream(frame.type);
           if (!held.has(frame.call_id)) throw new ProtocolError(`tool_result_begin for unknown or answered call ${frame.call_id}`);
           assembler.begin(frame);
           return;

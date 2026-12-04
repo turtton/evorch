@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { FrameDecoder, MAX_FRAME_BYTES, ProtocolError, encodeFrame } from "../frames.mjs";
 
 test("a frame round-trips, also when split at every byte", () => {
-  const frame = { type: "turn", turn_id: "t1", text: "こんにちは" };
+  const frame = { type: "input_begin", input: "turn", id: "t1", blocks: [{ type: "text", length: 15 }] };
   const bytes = encodeFrame(frame);
   const decoder = new FrameDecoder();
   const out = [];
