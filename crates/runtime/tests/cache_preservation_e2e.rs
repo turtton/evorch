@@ -5793,9 +5793,18 @@ async fn file_proposal_scenario(wire: Wire) {
             assert_eq!(requests[index]["prompt_cache_key"], new_task.to_string());
         }
     }
-    let (tools, system) = normal_run_wire_digests(wire).await;
+    let (mut tools, system) = normal_run_wire_tools_and_system(wire).await;
+    // The question-group change rewrote four tools of this catalog after the baseline was
+    // taken. They are held to their fixed definition, and with them put back to what the
+    // build before had, the catalog is the one the baseline digested.
+    let sent = tools.clone();
+    let pinned = recovery_activation_cache::question_tools_put_back(wire, &mut tools);
     assert_eq!(
-        (tools.as_str(), system.as_str()),
+        sent, pinned,
+        "the rewritten tools are not their fixed definition"
+    );
+    assert_eq!(
+        (digest(&tools).as_str(), system.as_str()),
         normal_run_baseline(wire),
         "a normal run's tool catalog or System changed"
     );
