@@ -816,6 +816,19 @@ impl RunDir {
         self.0.join("config")
     }
 
+    /// Where candidate sessions staged for a summary boundary live: inside the run's own
+    /// directory, so that the end of the run or the deletion of its thread removes them
+    /// together with the run, and apart from `config/` and the active binding, which a
+    /// candidate never touches.
+    pub(super) fn stage_root(&self) -> PathBuf {
+        self.0.join("stage")
+    }
+
+    /// The private directory (its own `config/`) of the candidate session `session_id`.
+    pub(super) fn candidate(&self, session_id: &str) -> Self {
+        Self(self.stage_root().join(session_id))
+    }
+
     #[cfg(test)]
     pub(super) fn exists(&self) -> bool {
         self.0.exists()

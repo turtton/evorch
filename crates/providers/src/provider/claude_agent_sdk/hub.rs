@@ -56,6 +56,15 @@ impl HostServices {
     pub(super) fn scratch_dir(&self, run_id: &str) -> PathBuf {
         self.work_root.join(Self::run_name(run_id))
     }
+
+    /// The scratch directory of the run's candidate session. It is not the live session's
+    /// ([`Self::scratch_dir`]): that one is still being removed when the old session is
+    /// dropped, and a candidate must not share anything with it. A run has one candidate
+    /// at a time (its slot is held), so a fixed name is enough, and one character longer
+    /// keeps the relay socket path inside its limit.
+    pub(super) fn candidate_scratch_dir(&self, run_id: &str) -> PathBuf {
+        self.work_root.join(format!("{}s", Self::run_name(run_id)))
+    }
 }
 
 static HOST: RwLock<Option<HostServices>> = RwLock::new(None);
@@ -154,6 +163,10 @@ pub(super) struct RunSession {
     bridge: Option<BridgeSession>,
     work: Option<WorkDir>,
     pub run_dir: RunDir,
+    /// `Some` for a candidate staged at a summary boundary: the run's own directory, which
+    /// the end of the run removes. `run_dir` is then the candidate's private directory,
+    /// removed when the candidate is dropped (it was never adopted).
+    staged_for: Option<RunDir>,
     pub identity: Identity,
     /// Shapes of the host messages the session already holds, in order.
     pub history: Vec<String>,
@@ -179,6 +192,7 @@ impl RunSession {
             bridge: Some(bridge),
             work: Some(work),
             run_dir,
+            staged_for: None,
             identity,
             history: Vec::new(),
             contents: Vec::new(),
@@ -187,6 +201,13 @@ impl RunSession {
             sdk: None,
             confirmed: None,
         }
+    }
+
+    /// Marks the session as a candidate whose own directory is `run_dir`, staged for the
+    /// run whose directory is `run`.
+    pub(super) fn staged_for(mut self, run: RunDir) -> Self {
+        self.staged_for = Some(run);
+        self
     }
 
     pub(super) fn bridge(&mut self) -> &mut BridgeSession {
@@ -228,7 +249,6 @@ impl RunSession {
     ///
     /// # Errors
     /// The session has no bridge left, or see [`RetireError`].
-    #[expect(dead_code, reason = "S1-P (staging) is the first caller")]
     pub(super) async fn retire_for_boundary(&mut self) -> Result<Retired, RetireError> {
         let Some(bridge) = self.bridge.as_mut() else {
             return Err(RetireError::Unobservable(
@@ -258,10 +278,17 @@ impl Drop for RunSession {
         let (Some(mut bridge), work) = (self.bridge.take(), self.work.take()) else {
             return;
         };
-        let purge = ended()
+        let run_ended = ended()
             .as_mut()
-            .is_some_and(|set| set.remove(&self.identity.run_id))
-            .then(|| self.run_dir.clone());
+            .is_some_and(|set| set.remove(&self.identity.run_id));
+        // A candidate that was never adopted takes its own directory with it; the run's
+        // directory goes only when the run itself ended.
+        let discard = self.staged_for.is_some().then(|| self.run_dir.clone());
+        let purge = run_ended.then(|| {
+            self.staged_for
+                .clone()
+                .unwrap_or_else(|| self.run_dir.clone())
+        });
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let task = handle.spawn(async move {
@@ -274,6 +301,9 @@ impl Drop for RunSession {
                     if let Some(work) = &work {
                         remove_with_retries(&work.0).await;
                     }
+                    if let Some(discard) = discard {
+                        remove_with_retries(&discard.0).await;
+                    }
                     if let Some(run_dir) = purge {
                         remove_with_retries(&run_dir.0).await;
                     }
@@ -285,10 +315,10 @@ impl Drop for RunSession {
             Err(_) => {
                 drop(bridge);
                 drop(work);
-                if let Some(run_dir) = purge
-                    && let Err(error) = run_dir.remove()
-                {
-                    tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
+                for dir in [discard, purge].into_iter().flatten() {
+                    if let Err(error) = dir.remove() {
+                        tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
+                    }
                 }
             }
         }
@@ -357,6 +387,40 @@ impl Reservation {
             }
         };
         drop(kept);
+    }
+}
+
+/// A session staged for a summary boundary: started (handshaken, its catalog connected) on
+/// its own new SDK session ID and its own private directory, and holding the run's slot, so
+/// that no request of the run reaches the old session or a second candidate while it
+/// exists. Nothing has been sent to it, and nothing here can send: being staged is not a
+/// permission to infer.
+///
+/// A candidate is disposable. Dropping it (the stage was not carried on, the run ended, the
+/// thread was deleted) retires its process tree, then removes its directories; the run's
+/// own copy and binding are never touched.
+pub struct StagedCandidate {
+    // The session goes first, so that it is already retiring when the slot is freed.
+    session: Box<RunSession>,
+    _slot: Reservation,
+}
+
+impl StagedCandidate {
+    pub(super) fn new(session: Box<RunSession>, slot: Reservation) -> Self {
+        Self {
+            session,
+            _slot: slot,
+        }
+    }
+
+    /// The SDK session ID of the candidate; never the ID of the run's own session.
+    pub fn session_id(&self) -> &str {
+        &self.session.identity.session_id
+    }
+
+    /// The candidate's private directory (its own transcript copy lives under `config/`).
+    pub fn dir(&self) -> &Path {
+        &self.session.run_dir.0
     }
 }
 

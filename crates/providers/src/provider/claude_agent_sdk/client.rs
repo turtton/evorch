@@ -22,10 +22,10 @@ use tokio::sync::mpsc;
 use super::{
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, WindowSeen},
-    hub::{self, Reservation, RunSession, Taken, WorkDir},
+    hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
     limits,
     protocol::BridgeFrame,
-    session::{BridgeConfig, BridgeError, BridgeSession, LoopbackUpstream},
+    session::{BridgeConfig, BridgeError, BridgeSession, LoopbackUpstream, Retired},
     store,
 };
 use crate::{
@@ -99,6 +99,64 @@ impl ClaudeAgentSdkClient {
             ));
         }
         Ok((observation.run_id.clone(), Generation::of(request)?))
+    }
+
+    fn step_of(
+        &self,
+        request: &ChatRequest,
+        run_id: String,
+        generation: Generation,
+        boundary: Option<ClaimedBoundary>,
+    ) -> Step {
+        Step {
+            settings: self.settings.clone(),
+            run_id,
+            generation,
+            model: request.model.clone(),
+            system: convert::system_text(&request.messages),
+            tools: request.tools.clone(),
+            messages: request
+                .messages
+                .iter()
+                .filter(|message| message.role != Role::System)
+                .cloned()
+                .collect(),
+            boundary,
+            event_bus: self.event_bus.clone(),
+        }
+    }
+
+    /// Starts a candidate session for the run at a summary boundary, without sending anything
+    /// to it (ADR 0048 b2, S1-P). The request names what the candidate is started with: its
+    /// model, instructions, tool catalog and generation settings, as the run's next request
+    /// would. Its conversation is not read: the candidate gets no history.
+    ///
+    /// The run's slot is held first, so a request of the run or a second candidate is refused
+    /// while this one exists. Whatever can be refused without touching the run's live session
+    /// (the pinned bundle, the upstream, the request itself) is checked before it is stopped.
+    /// A live session is then retired kill-first and its tree confirmed gone; only then is the
+    /// candidate started, on a new SDK session ID and a private directory of its own. The run's
+    /// copy and binding are not read, written or removed, and a failure at any point leaves
+    /// them as they were and removes what the candidate had created.
+    ///
+    /// # Errors
+    /// The request is not a run's agent request, another request or candidate of the run holds
+    /// its slot, the live session could not be confirmed stopped, or the candidate could not
+    /// be started.
+    pub async fn stage_candidate(
+        &self,
+        request: &ChatRequest,
+    ) -> Result<StagedCandidate, ProviderError> {
+        let (run_id, generation) = Self::validate(request)?;
+        let step = self.step_of(request, run_id, generation, None);
+        // Refused here, before the slot is taken, so that a refusal never costs the run its
+        // live session: whoever takes the slot and drops the session it holds ends it.
+        if step.system.trim().is_empty() {
+            return Err(unavailable("the request carries no instructions"));
+        }
+        let launchable = preflight(&step)?;
+        let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
+        stage(&step, launchable, reservation, taken).await
     }
 }
 
@@ -239,22 +297,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
             .transpose()
             .map_err(unavailable)?;
         let (reservation, taken) = hub::take(&run_id).map_err(unavailable)?;
-        let step = Step {
-            settings: self.settings.clone(),
-            run_id,
-            generation,
-            model: request.model.clone(),
-            system: convert::system_text(&request.messages),
-            tools: request.tools.clone(),
-            messages: request
-                .messages
-                .iter()
-                .filter(|message| message.role != Role::System)
-                .cloned()
-                .collect(),
-            boundary,
-            event_bus: self.event_bus.clone(),
-        };
+        let step = self.step_of(request, run_id, generation, boundary);
         let observer = AttemptObserver::new(
             self.event_bus.clone(),
             PROVIDER_LABEL,
@@ -612,15 +655,27 @@ async fn open_session(
 enum Launch<'a> {
     Fresh,
     Resume(&'a str),
+    /// A new session on its own ID and private directory, next to the run's own copy and
+    /// binding, which it leaves as they are (unlike `Fresh`, which starts from nothing).
+    Candidate(#[expect(dead_code, reason = "a witness: only its presence is required")] Stopped),
 }
 
-async fn start_session(
-    step: &Step,
-    catalog: Vec<super::protocol::CatalogTool>,
-    catalog_digest: &str,
-    system_digest: &str,
-    launch: Launch<'_>,
-) -> Result<Box<RunSession>, ProviderError> {
+/// What stands between a candidate and its launch: the run's live session is confirmed gone
+/// (the tree observed again after the kill), or there was none. A candidate is never
+/// launched without one of these, so it never overlaps a session of its own run.
+enum Stopped {
+    NoLiveSession,
+    Confirmed(#[expect(dead_code, reason = "a witness: only its presence is required")] Retired),
+}
+
+/// What a launch needs from the host and the profile, checked before anything is created.
+struct Launchable {
+    host: hub::HostServices,
+    bundle: BridgeBundle,
+    upstream: LoopbackUpstream,
+}
+
+fn preflight(step: &Step) -> Result<Launchable, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
     })?;
@@ -631,8 +686,103 @@ async fn start_session(
         step.settings.upstream_ca.clone(),
     )
     .map_err(|error| unavailable(error.to_string()))?;
-    let run_dir = host.run_dir(&step.run_id);
-    let scratch = host.scratch_dir(&step.run_id);
+    Ok(Launchable {
+        host,
+        bundle,
+        upstream,
+    })
+}
+
+/// Removes a candidate's directory if the launch fails before the session owns it.
+struct DiscardUnlessStarted(Option<store::RunDir>);
+
+impl DiscardUnlessStarted {
+    fn started(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DiscardUnlessStarted {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take()
+            && let Err(error) = dir.remove()
+        {
+            tracing::warn!(%error, "could not remove the directory of a candidate that did not start");
+        }
+    }
+}
+
+/// The candidate of a stage: the live session of the run (if any) is retired first, and
+/// only a confirmed retirement lets the candidate start.
+async fn stage(
+    step: &Step,
+    launchable: Launchable,
+    reservation: Reservation,
+    taken: Taken,
+) -> Result<StagedCandidate, ProviderError> {
+    let stopped = match taken {
+        Taken::Session(mut old) => {
+            let retired = old.retire_for_boundary().await.map_err(|error| {
+                unavailable(format!(
+                    "{} has a session that could not be confirmed stopped, so no new session is started: {error}",
+                    step.run_id
+                ))
+            })?;
+            Stopped::Confirmed(retired)
+        }
+        Taken::Absent => Stopped::NoLiveSession,
+    };
+    let catalog = convert::catalog_of(&step.tools);
+    let catalog_digest = convert::digest(&[&serde_json::to_string(&catalog).unwrap_or_default()]);
+    let system_digest = convert::digest(&[&step.system]);
+    let session = launch_session(
+        step,
+        launchable,
+        catalog,
+        &catalog_digest,
+        &system_digest,
+        Launch::Candidate(stopped),
+    )
+    .await?;
+    Ok(StagedCandidate::new(session, reservation))
+}
+
+async fn start_session(
+    step: &Step,
+    catalog: Vec<super::protocol::CatalogTool>,
+    catalog_digest: &str,
+    system_digest: &str,
+    launch: Launch<'_>,
+) -> Result<Box<RunSession>, ProviderError> {
+    let launchable = preflight(step)?;
+    launch_session(
+        step,
+        launchable,
+        catalog,
+        catalog_digest,
+        system_digest,
+        launch,
+    )
+    .await
+}
+
+async fn launch_session(
+    step: &Step,
+    launchable: Launchable,
+    catalog: Vec<super::protocol::CatalogTool>,
+    catalog_digest: &str,
+    system_digest: &str,
+    launch: Launch<'_>,
+) -> Result<Box<RunSession>, ProviderError> {
+    let Launchable {
+        host,
+        bundle,
+        upstream,
+    } = launchable;
+    let own_dir = host.run_dir(&step.run_id);
+    let mut run_dir = own_dir.clone();
+    let mut scratch = host.scratch_dir(&step.run_id);
+    let mut discard = DiscardUnlessStarted(None);
     let (session_id, resume) = match launch {
         Launch::Fresh => {
             // A new session starts from nothing: whatever an earlier attempt left is not
@@ -645,6 +795,24 @@ async fn start_session(
             (uuid::Uuid::new_v4().to_string(), false)
         }
         Launch::Resume(id) => (id.to_owned(), true),
+        Launch::Candidate(_) => {
+            // What an earlier stage of this run left behind (a crash before it could be
+            // collected) belongs to no live candidate: this run's slot is ours.
+            match std::fs::remove_dir_all(own_dir.stage_root()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(unavailable(format!(
+                        "an earlier candidate's directory cannot be removed: {error}"
+                    )));
+                }
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            run_dir = own_dir.candidate(&id);
+            scratch = host.candidate_scratch_dir(&step.run_id);
+            discard = DiscardUnlessStarted(Some(run_dir.clone()));
+            (id, false)
+        }
     };
     if let Some(parent) = run_dir.0.parent() {
         create_private_dirs(parent).map_err(|error| {
@@ -674,7 +842,8 @@ async fn start_session(
     config.resume = resume;
     config.config_dir = Some(run_dir.config_dir());
     let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
-    Ok(Box::new(RunSession::new(
+    discard.started();
+    let session = RunSession::new(
         bridge,
         work,
         run_dir,
@@ -689,7 +858,12 @@ async fn start_session(
             catalog_digest: catalog_digest.to_owned(),
             generation: step.generation.clone(),
         },
-    )))
+    );
+    Ok(Box::new(if matches!(launch, Launch::Candidate(_)) {
+        session.staged_for(own_dir)
+    } else {
+        session
+    }))
 }
 
 fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
