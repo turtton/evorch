@@ -18,11 +18,16 @@
 //! * The list of runs is read again by itself every [`RELIST_PERIOD`] while the
 //!   area is shown and connected. That read changes nothing on screen until its
 //!   answer, and a failed one stops the period until Retry list.
+//! * A pane of the Subagents tab may choose a run of another thread (a lane's). That
+//!   run is watched through the same one watch (`live`): its thread's list is read once
+//!   when it is chosen (see [`Cross`]), never on a period and never for any other lane.
+//!   The selected thread's own list and its period are not touched by it, and what that
+//!   list does not name is not the cross watch's to verify or end.
 mod band;
 mod pixels;
 mod view;
 
-pub use band::{Availability, PaneView};
+pub use band::{Availability, LanePage, PaneView};
 
 #[cfg(test)]
 mod tests;
@@ -96,6 +101,8 @@ enum Request {
         /// Asked on the period: what is on screen stays until the answer.
         background: bool,
     },
+    /// The runs of the thread of a lane's run a pane chose, read once for that choice.
+    CrossList(ObservationTarget),
     Snapshot(ObservationScope),
     /// Whether the scope is still valid, asked when no snapshot of it is.
     Verify(ObservationScope),
@@ -111,6 +118,22 @@ enum Runs {
     Unknown,
     Loading,
     Loaded(Vec<ObservationScope>),
+    Failed(String),
+}
+
+/// What the core said of the page of the run a pane chose from another thread. It is
+/// the answer for that one run only, and it is read again only when the person chooses
+/// the run again or shows its pane again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cross {
+    /// Not asked yet (or to be asked again).
+    Unknown,
+    Loading,
+    /// The core lists the run's page.
+    Found(ObservationScope),
+    /// The core answered, and the run has no page.
+    Absent,
+    /// The core could not say.
     Failed(String),
 }
 
@@ -193,6 +216,12 @@ pub struct ObservationFeature {
     /// The run the user wants to see. It is an intent, not a grant: the core's
     /// list decides whether it can be watched.
     target: Option<ObservationTarget>,
+    /// The target was chosen in a pane for a run of another thread than the one the tab is
+    /// on. It is watched where it is: the selection is not moved to its thread.
+    target_cross: bool,
+    cross: Cross,
+    /// The thread the tab was last on.
+    lead: Option<ThreadId>,
     /// Navigation to the target's thread was asked for.
     navigated: bool,
     runs: Runs,
@@ -230,6 +259,9 @@ impl ObservationFeature {
         Self {
             next_tag: TAG_BASE,
             target: None,
+            target_cross: false,
+            cross: Cross::Unknown,
+            lead: None,
             navigated: false,
             runs: Runs::Unknown,
             relist: false,
@@ -253,7 +285,7 @@ impl ObservationFeature {
 impl ObservationFeature {
     /// The typed View-to-run intent. It does no I/O: the next composition pass does.
     pub fn observe_run(&mut self, target: ObservationTarget) {
-        self.choose(target);
+        self.choose(target, false);
     }
 
     /// How long until the list of runs is asked for again, so that a screen at rest wakes
@@ -279,7 +311,9 @@ impl ObservationFeature {
         tag
     }
 
-    fn choose(&mut self, target: ObservationTarget) {
+    /// `cross`: the run is of another thread than the tab's and is watched there, without
+    /// the selection following it and without the selected thread's list being read for it.
+    fn choose(&mut self, target: ObservationTarget, cross: bool) {
         self.hold = None;
         self.navigated = false;
         if self
@@ -289,11 +323,54 @@ impl ObservationFeature {
         {
             self.end_live(None);
         }
-        let known = matches!(&self.runs, Runs::Loaded(scopes) if scopes.iter().any(|s| s.run == target.run));
+        self.reset_cross();
+        self.target_cross = cross;
+        let known = cross
+            || matches!(&self.runs, Runs::Loaded(scopes) if scopes.iter().any(|s| s.run == target.run));
         if !known {
             self.relist = true;
         }
         self.target = Some(target);
+    }
+
+    /// What was read of a lane run's thread is forgotten, and an answer still to come for it
+    /// is not taken.
+    fn reset_cross(&mut self) {
+        self.cross = Cross::Unknown;
+        self.requests
+            .retain(|_, r| !matches!(r, Request::CrossList(_)));
+    }
+
+    /// The target is a run of another thread than `thread` that a pane chose.
+    fn is_cross(&self, thread: &ThreadId) -> bool {
+        self.target_cross
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|target| target.thread != *thread)
+    }
+
+    /// The scope to subscribe to for the target, if the core has named one.
+    fn candidate(&self, cross: bool) -> Option<ObservationScope> {
+        let target = self.target.as_ref()?;
+        if cross {
+            return match &self.cross {
+                Cross::Found(scope) => Some(scope.clone()),
+                _ => None,
+            };
+        }
+        if self.relist {
+            return None;
+        }
+        let Runs::Loaded(scopes) = &self.runs else {
+            return None;
+        };
+        scopes
+            .iter()
+            .find(|s| {
+                s.run == target.run && s.project == target.project && s.thread == target.thread
+            })
+            .cloned()
     }
 
     /// What the session held is gone with the session (or is to be released): only
@@ -310,6 +387,7 @@ impl ObservationFeature {
         self.cancels.clear();
         self.outbox.clear();
         self.verify.clear();
+        self.cross = Cross::Unknown;
         self.navigated = false;
     }
 
@@ -398,6 +476,19 @@ impl ObservationFeature {
         self.suspect_scopes(&scopes);
     }
 
+    /// A failed list of one thread is a sign about what that thread's list would have named,
+    /// not about a page of another thread that a pane watches.
+    fn suspect_in(&mut self, project: &ProjectId, thread: &ThreadId) {
+        let scopes: Vec<_> = self
+            .stopped
+            .iter()
+            .map(|s| s.scope.clone())
+            .chain(self.live.as_ref().map(|l| l.scope.clone()))
+            .filter(|scope| &scope.project == project && &scope.thread == thread)
+            .collect();
+        self.suspect_scopes(&scopes);
+    }
+
     /// The same entry for scopes a sign names in particular, such as the ones
     /// a fresh run list does not show as current.
     fn suspect_scopes(&mut self, scopes: &[ObservationScope]) {
@@ -436,6 +527,9 @@ impl ObservationFeature {
     fn unlist(&mut self, scope: &ObservationScope) {
         if let Runs::Loaded(scopes) = &mut self.runs {
             scopes.retain(|listed| listed != scope);
+        }
+        if self.cross == Cross::Found(scope.clone()) {
+            self.cross = Cross::Unknown;
         }
     }
 
@@ -532,15 +626,40 @@ impl ObservationFeature {
         // The list shows current pages only. What is kept and not shown there as
         // it is (the run gone, or under another generation) is put to the core,
         // which answers whether it only stopped or was lost.
+        // Only what belongs to the thread that was listed: a lane's page that a pane watches
+        // is not in this list, and its absence says nothing of it.
         let unconfirmed: Vec<_> = self
             .stopped
             .iter()
             .map(|s| s.scope.clone())
             .chain(self.live.as_ref().map(|l| l.scope.clone()))
-            .filter(|scope| !scopes.contains(scope))
+            .filter(|scope| {
+                &scope.project == project && &scope.thread == thread && !scopes.contains(scope)
+            })
             .collect();
         self.suspect_scopes(&unconfirmed);
         self.runs = Runs::Loaded(scopes);
+    }
+
+    fn on_cross_list(&mut self, target: &ObservationTarget, reply: FeatureReply) {
+        if self.cross != Cross::Loading || self.target.as_ref() != Some(target) {
+            return;
+        }
+        self.cross = match reply {
+            FeatureReply::Query(Ok(QueryReply::Browser(BrowserReply::AgentObservation(
+                ObservationReply::Runs { scopes },
+            )))) => scopes
+                .into_iter()
+                .find(|s| {
+                    s.run == target.run && s.project == target.project && s.thread == target.thread
+                })
+                .map_or(Cross::Absent, Cross::Found),
+            FeatureReply::Query(Ok(QueryReply::Browser(BrowserReply::AgentObservation(
+                ObservationReply::State(state),
+            )))) => Cross::Failed(state_note(state).to_owned()),
+            FeatureReply::Query(Err(e)) | FeatureReply::Command(Err(e)) => Cross::Failed(e.message),
+            _ => Cross::Failed(NOTE_UNEXPECTED.to_owned()),
+        };
     }
 
     fn on_subscribe_reply(&mut self, scope: ObservationScope, reply: FeatureReply, tag: u64) {
@@ -721,6 +840,27 @@ impl ObservationFeature {
         }
     }
 
+    /// Reads the list of the thread of the lane run that was chosen, once for the choice.
+    fn drive_cross(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if self.cross != Cross::Unknown || self.hold.as_ref().is_some_and(|h| h.target == target) {
+            return;
+        }
+        let tag = self.tag();
+        self.requests
+            .insert(tag, Request::CrossList(target.clone()));
+        self.cross = Cross::Loading;
+        ctx.query(
+            tag,
+            Query::Browser(BrowserQuery::ListAgentRuns {
+                project: target.project,
+                thread: target.thread,
+            }),
+        );
+    }
+
     /// `watch`: something on screen shows the target, so it may be subscribed. Without it
     /// the list of runs is still kept, and nothing is started.
     fn drive(&mut self, ctx: &mut FeatureContext<'_>, watch: bool) {
@@ -730,6 +870,7 @@ impl ObservationFeature {
         ) else {
             return;
         };
+        let cross = self.is_cross(&thread);
         // One list at a time, whatever asked for it.
         let listing = self
             .requests
@@ -780,17 +921,16 @@ impl ObservationFeature {
                 Query::Browser(BrowserQuery::ListAgentRuns { project, thread }),
             );
         }
+        // A page of a lane's run that a pane chose: its own thread's list is read once, here,
+        // and not on the period nor for any run nobody chose.
+        if cross && watch {
+            self.drive_cross(ctx);
+        }
         if watch
             && self.live.is_none()
-            && !self.relist
-            && let (Some(target), Runs::Loaded(scopes)) = (&self.target, &self.runs)
+            && let Some(target) = &self.target
             && self.hold.as_ref().is_none_or(|h| h.target != *target)
-            && let Some(scope) = scopes
-                .iter()
-                .find(|s| {
-                    s.run == target.run && s.project == target.project && s.thread == target.thread
-                })
-                .cloned()
+            && let Some(scope) = self.candidate(cross)
         {
             let tag = self.tag();
             self.requests.insert(tag, Request::Subscribe(scope.clone()));
@@ -938,15 +1078,23 @@ impl Feature for ObservationFeature {
         self.requests.retain(|_, r| {
             !matches!(
                 r,
-                Request::List { .. } | Request::Snapshot(_) | Request::Verify(_)
+                Request::List { .. }
+                    | Request::CrossList(_)
+                    | Request::Snapshot(_)
+                    | Request::Verify(_)
             )
         });
+        self.cross = Cross::Unknown;
         let selection = ctx.selection();
+        self.lead = selection.thread.clone();
         if self.target.as_ref().is_some_and(|t| {
             selection.project.as_ref() != Some(&t.project)
                 || selection.thread.as_ref() != Some(&t.thread)
         }) {
             self.target = None;
+        }
+        if self.target.is_none() {
+            self.target_cross = false;
         }
         self.flush(ctx);
     }
@@ -1010,7 +1158,7 @@ impl Feature for ObservationFeature {
                     FeatureReply::Query(Err(e)) | FeatureReply::Command(Err(e)) => e.message,
                     _ => NOTE_UNEXPECTED.to_owned(),
                 };
-                self.suspect();
+                self.suspect_in(&project, &thread);
                 self.list_next = None;
                 if background {
                     // What was found stays on screen; the period waits for Retry list.
@@ -1019,6 +1167,7 @@ impl Feature for ObservationFeature {
                     self.runs = Runs::Failed(failure);
                 }
             }
+            Request::CrossList(target) => self.on_cross_list(&target, reply),
             Request::Snapshot(scope) => self.on_snapshot_reply(scope, reply),
             Request::Verify(scope) => {
                 self.settle(&scope, &reply);
@@ -1060,6 +1209,7 @@ impl Feature for ObservationFeature {
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
         let tab_visible = visibility.is_visible();
+        self.lead = ctx.selection().thread.clone();
         // The Subagents tab's panes need no expanded Browser section, only a window that is
         // up and a feature that can be used.
         let usable = visibility.available && !visibility.minimized;
@@ -1077,6 +1227,8 @@ impl Feature for ObservationFeature {
         }
         if watching && !self.was_watching {
             self.hold = None;
+            // Shown again: the page of a lane's run is asked for again.
+            self.reset_cross();
         }
         self.was_discovering = discovering;
         self.was_watching = watching;
@@ -1090,7 +1242,10 @@ impl Feature for ObservationFeature {
         if !discovering {
             return;
         }
-        if tab_visible && let Some(target) = &self.target {
+        if tab_visible
+            && !self.target_cross
+            && let Some(target) = &self.target
+        {
             let selection = ctx.selection();
             if !self.navigated
                 && (selection.project.as_ref() != Some(&target.project)

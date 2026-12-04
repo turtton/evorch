@@ -633,7 +633,7 @@ fn a_lane_root_leaves_the_panes_only_while_it_waits_for_its_next_input() {
 // When: the Agents tab is drawn
 // Then: the heading of the lane's pane is one row inside the tab: the title, the lane mark, the
 //       role, and the menu naming the mode shown share a row; nothing of how the run does is in
-//       it, and the Browser is offered with a reason it cannot be chosen
+//       it
 #[test]
 fn a_pane_heading_is_one_row_even_with_a_long_title() {
     let long = "Investigate the intermittent redirect failure after the session store migration";
@@ -688,7 +688,7 @@ fn a_pane_heading_is_one_row_even_with_a_long_title() {
 // Given: a window as wide as the Finished row and the pane buttons need
 // When: the Agents tab is drawn
 // Then: a lane root's heading keeps the title, the mark, the role and the three buttons on one
-//       row, the Browser button disabled with its reason on hover
+//       row, the Browser button enabled: a lane's page is read when it is chosen
 #[test]
 fn a_wide_pane_heading_is_one_row_with_buttons() {
     let mut screen = scope_screen(vec2(3300.0, 1400.0));
@@ -707,12 +707,12 @@ fn a_wide_pane_heading_is_one_row_with_buttons() {
     };
     assert!(on_row("Lane Alpha") && on_row("orchestrator") && on_row("Lane thread"));
     assert!(
-        screen
+        !screen
             .harness
             .get_by_label("Show Browser of Lane Alpha")
             .accesskit_node()
             .is_disabled(),
-        "a lane's run offers its page in its lane thread"
+        "a lane's run offers its page, which is read once it is chosen"
     );
     assert!(
         !screen
@@ -892,4 +892,239 @@ fn the_lanes_are_listed_on_all_while_the_local_list_is_drilled_into() {
     assert!(screen.has_pane("Lane Alpha") && screen.has_pane("Lane Gamma"));
     assert!(!screen.has_pane("Lane Beta"));
     screen.harness.get_by_label(&band_label(1, 1));
+}
+
+/// What the scripted core says of the page of Alpha's root, which belongs to the lane thread.
+#[derive(Clone, Copy)]
+enum LanePageIs {
+    Listed,
+    None,
+    Refused,
+}
+
+mod lane_browser {
+    use super::*;
+    use workbench_protocol::{
+        commands::{Command, CommandReply, CommandResult},
+        ids::{ProjectId, RunId, ThreadId},
+        namespaces::browser::{
+            BrowserCommand, BrowserQuery, BrowserReply, BrowserResult,
+            observation::{
+                ObservationId, ObservationReply, ObservationResult, ObservationScope,
+                ObservationState,
+            },
+        },
+    };
+
+    fn oid(n: u64) -> ObservationId {
+        ObservationId::new(format!("{n:032x}")).unwrap()
+    }
+
+    fn lane_scope() -> ObservationScope {
+        ObservationScope {
+            project: ProjectId::new("proj-1").unwrap(),
+            thread: ThreadId::new(ALPHA.thread).unwrap(),
+            run: RunId::new(ALPHA.root).unwrap(),
+            incarnation: RunId::new("inc-1").unwrap(),
+            core_epoch: 7,
+            browser_generation: 1,
+            page_generation: 1,
+        }
+    }
+
+    fn observation(reply: ObservationReply) -> FeatureReply {
+        FeatureReply::Query(Ok(QueryReply::Browser(BrowserReply::AgentObservation(
+            reply,
+        ))))
+    }
+
+    fn answer(request: &FeatureRequest, page: LanePageIs) -> FeatureReply {
+        match request {
+            FeatureRequest::Query(Query::Browser(BrowserQuery::ListAgentRuns {
+                thread, ..
+            })) => match (thread.as_str() == ALPHA.thread, page) {
+                (true, LanePageIs::Refused) => {
+                    FeatureReply::Query(Err(FeatureError::new("the core could not list pages")))
+                }
+                (true, LanePageIs::Listed) => observation(ObservationReply::Runs {
+                    scopes: vec![lane_scope()],
+                }),
+                _ => observation(ObservationReply::Runs { scopes: Vec::new() }),
+            },
+            FeatureRequest::Command(Command::Browser(BrowserCommand::SubscribeAgentFrames {
+                ..
+            })) => FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Browser(
+                BrowserResult::AgentObservation(ObservationResult::Subscribed {
+                    subscription: oid(100),
+                    state: ObservationState::Starting,
+                }),
+            )))),
+            FeatureRequest::Query(Query::Browser(BrowserQuery::GetAgentSubscription {
+                subscription,
+            })) => observation(ObservationReply::Subscription {
+                subscription: subscription.clone(),
+                scope: lane_scope(),
+                token: Some(oid(200)),
+                state: ObservationState::Starting,
+            }),
+            FeatureRequest::Query(Query::Browser(BrowserQuery::GetAgentObservation { scope })) => {
+                observation(ObservationReply::Snapshot(Box::new(
+                    workbench_protocol::namespaces::browser::observation::ObservationSnapshot {
+                        scope: scope.clone(),
+                        revision: 1,
+                        state: ObservationState::Live,
+                        tabs: Vec::new(),
+                        active_tab: None,
+                        activity: Vec::new(),
+                    },
+                )))
+            }
+            other => panic!("the browser feature asked {other:?}"),
+        }
+    }
+
+    impl Screen {
+        /// Settles the Agents tab and answers what the browser feature asks, until nothing is
+        /// asked. Returns what it asked.
+        pub(super) fn serve_lane_browser(&mut self, page: LanePageIs) -> Vec<FeatureRequest> {
+            let mut asked = Vec::new();
+            for _ in 0..12 {
+                let (_, others) = self.settle_agents_sending(&LANES);
+                let mut answered = false;
+                for action in others {
+                    let Action::Feature(FeatureAction {
+                        feature: FeatureId::Browser,
+                        tag,
+                        request,
+                    }) = action
+                    else {
+                        continue;
+                    };
+                    let reply = answer(&request, page);
+                    asked.push(request);
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .features
+                        .reply(FeatureId::Browser, tag, reply);
+                    answered = true;
+                }
+                if !answered {
+                    return asked;
+                }
+            }
+            panic!("the browser feature kept asking");
+        }
+
+        /// Chooses the Browser of Lane Alpha's pane, through its menu when the pane is narrow.
+        pub(super) fn choose_lane_browser(&mut self) {
+            let button = "Show Browser of Lane Alpha";
+            if self.harness.query_by_label(button).is_none() {
+                self.harness
+                    .get_by_label_contains("View of Lane Alpha:")
+                    .click();
+                self.harness.run_steps(3);
+            }
+            self.harness.get_by_label(button).click();
+            self.harness.run_steps(3);
+        }
+    }
+
+    pub(super) fn browser_asked_lists(asked: &[FeatureRequest], thread: &str) -> usize {
+        asked
+            .iter()
+            .filter(|request| {
+                matches!(request, FeatureRequest::Query(Query::Browser(
+                    BrowserQuery::ListAgentRuns { thread: t, .. })) if t.as_str() == thread)
+            })
+            .count()
+    }
+
+    pub(super) fn subscribed_runs(asked: &[FeatureRequest]) -> Vec<String> {
+        asked
+            .iter()
+            .filter_map(|request| match request {
+                FeatureRequest::Command(Command::Browser(
+                    BrowserCommand::SubscribeAgentFrames { scope },
+                )) => Some(scope.run.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+use lane_browser::{browser_asked_lists, subscribed_runs};
+
+// Given: Alpha's pane (a lane's run, so of another thread than the one the tab is on), whose
+//        thread lists no page for it
+// When: its Browser is chosen
+// Then: Alpha's thread is asked once and the lead's selection stays; the pane says there is
+//       no page and offers the way back, which restores the transcript; no other lane is read
+#[test]
+fn a_lane_run_with_no_page_says_so_and_goes_back_to_its_transcript() {
+    let mut screen = scope_screen(vec2(1440.0, 1300.0));
+    screen.settle_agents(&LANES);
+    screen.serve_lane_browser(LanePageIs::None);
+    screen.choose_lane_browser();
+    let asked = screen.serve_lane_browser(LanePageIs::None);
+    assert_eq!(browser_asked_lists(&asked, ALPHA.thread), 1, "{asked:?}");
+    assert_eq!(
+        browser_asked_lists(&asked, GAMMA.thread) + browser_asked_lists(&asked, BETA.thread),
+        0,
+        "no other lane is read: {asked:?}"
+    );
+    assert!(subscribed_runs(&asked).is_empty());
+    screen
+        .harness
+        .get_by_label_contains("This run has no browser page open.");
+    assert_eq!(
+        screen.harness.state().selected.as_ref().map(|t| t.as_str()),
+        Some("thr-1"),
+        "the lead's selection stays"
+    );
+    screen.capture("lane-browser-no-page");
+
+    screen
+        .harness
+        .get_by_label("Back to the transcript of Lane Alpha")
+        .click();
+    let later = screen.serve_lane_browser(LanePageIs::None);
+    assert!(later.is_empty(), "{later:?}");
+    assert!(screen.has_pane("Lane Alpha"), "the transcript is back");
+    assert_eq!(screen.count("This run has no browser page open."), 0);
+}
+
+// Given: Alpha's pane whose thread's list is refused
+// When: its Browser is chosen, and then the core lists the page and Retry is pressed
+// Then: the refusal is told as a failure, apart from "no page", with Retry and the way back; Retry
+//       reads the thread again and watches the page, one subscription, the lead's selection kept
+#[test]
+fn a_failed_read_of_a_lane_page_says_why_and_can_be_retried() {
+    let mut screen = scope_screen(vec2(1440.0, 1300.0));
+    screen.settle_agents(&LANES);
+    screen.serve_lane_browser(LanePageIs::Refused);
+    screen.choose_lane_browser();
+    let asked = screen.serve_lane_browser(LanePageIs::Refused);
+    assert_eq!(browser_asked_lists(&asked, ALPHA.thread), 1, "{asked:?}");
+    screen
+        .harness
+        .get_by_label_contains("the core could not list pages");
+    assert_eq!(screen.count("This run has no browser page open."), 0);
+    screen
+        .harness
+        .get_by_label("Back to the transcript of Lane Alpha");
+    screen.capture("lane-browser-failed");
+
+    screen
+        .harness
+        .get_by_label("Retry the browser page of Lane Alpha")
+        .click();
+    let asked = screen.serve_lane_browser(LanePageIs::Listed);
+    assert_eq!(browser_asked_lists(&asked, ALPHA.thread), 1, "{asked:?}");
+    assert_eq!(subscribed_runs(&asked), [ALPHA.root], "{asked:?}");
+    assert_eq!(
+        screen.harness.state().selected.as_ref().map(|t| t.as_str()),
+        Some("thr-1")
+    );
+    assert_eq!(screen.count("the core could not list pages"), 0);
 }
