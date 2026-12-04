@@ -8,21 +8,25 @@ mod boundary_host;
 mod claude_agent_sdk_support;
 use claude_agent_sdk_support::*;
 
+// TODO(b2-replan): Assign the host image PR that replaces these refusals with delivery.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_provider_refuses_user_images_before_dispatch() {
     boundary_host::product_image_refusals().await;
 }
 
+// TODO(b2-replan): Assign the compaction PR that replaces the failed boundary with B and N.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_manual_compaction_does_not_reach_the_sdk() {
     boundary_host::product_manual_compaction().await;
 }
 
+// TODO(b2-replan): Assign the compaction PR that makes ordinary slash input inert.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_plain_slash_compact_can_invoke_the_cli_command_without_a_host_boundary() {
     boundary_host::product_slash_as_user_data().await;
 }
 
+// TODO(b2-replan): Assign the member-switch PR that replaces this refusal with O/B/F/N.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_role_chain_transition_is_refused_before_opus_wire() {
     boundary_host::product_role_chain_boundary().await;
@@ -107,6 +111,154 @@ fn assert_prompt(request: &Recorded, expected: &str) {
     assert_eq!(host, [expected]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_authorization() {
+    let o = observe("interrupted", 3).await;
+    assert_eq!(o.wire.len(), 3);
+    assert_catalog(&o);
+    let checkpoint = |label: &str| {
+        let hits: Vec<_> = o
+            .checkpoints
+            .iter()
+            .filter(|(name, _)| name == label)
+            .collect();
+        assert_eq!(hits.len(), 1, "{label}: {:?}", o.checkpoints);
+        hits[0].1
+    };
+    assert_eq!(checkpoint("held-copy"), 2);
+    // initialize is a control round trip, not a fence against spontaneous inference.
+    assert!((2..=3).contains(&checkpoint("resume-initialized")));
+    assert_eq!(checkpoint("before-host-result"), 3);
+    let env = events(&o, "resume-environment");
+    assert_eq!(env.len(), 1);
+    assert_eq!(env[0]["reason"], "checkpoint_restore");
+    let callbacks = events(&o, "callback");
+    assert_eq!(callbacks.len(), 2);
+    for (i, label) in ["original", "resumed"].into_iter().enumerate() {
+        assert_eq!(callbacks[i]["label"], label);
+        assert_eq!(callbacks[i]["name"], "read");
+        assert_eq!(callbacks[i]["args"], json!({"path":"fixture"}));
+    }
+    assert_eq!(callbacks[0]["toolUseId"], "toolu_mock2a");
+    assert_eq!(callbacks[1]["toolUseId"], "toolu_mock3a");
+    let copy = events(&o, "pending-copy");
+    assert_eq!(copy.len(), 1);
+    assert_eq!(
+        copy[0]["tail"],
+        json!([{
+            "type":"tool_use", "id":"toolu_mock2a", "name":"mcp__evorch__read", "input":{"path":"fixture"}
+        }])
+    );
+    assert_eq!(
+        copy[0]["session_id"],
+        event(&o, "init", "pending")["session_id"]
+    );
+    assert_eq!(copy[0]["session_id"], event(&o, "init", "R")["session_id"]);
+    let refusals = events(&o, "refused-pending-resume");
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0]["expected"]["toolUseId"], "toolu_mock2a");
+    assert_eq!(refusals[0]["actual"]["toolUseId"], "toolu_mock3a");
+    // A callback is not a host dispatch. The probe must not answer the changed ID
+    // or send a normal input after failing to deliver the saved original result.
+    assert!(events(&o, "host-dispatch").is_empty());
+    assert!(events(&o, "saved-result-reply").is_empty());
+    assert_eq!(events(&o, "input").len(), 2);
+    assert_eq!(event(&o, "message_start", "R")["id"], "msg_mock_3");
+    let before = &o.wire[1];
+    let resumed = &o.wire[2];
+    assert!(wire_text(before).contains("INT-pending-"));
+    assert!(!wire_text(before).contains("Continue from where you left off."));
+    assert_eq!(
+        resumed.body["messages"]
+            .to_string()
+            .matches("toolu_mock2a")
+            .count(),
+        0
+    );
+    assert!(resumed.tool_results.is_empty());
+    let mut expected = continuity::host_messages(before);
+    let last = expected.last_mut().unwrap()["content"]
+        .as_array_mut()
+        .unwrap();
+    let pending_text = format!(
+        "INT-pending-{} [call-tool:read:{{\"path\":\"fixture\"}}]",
+        "pending call session content. ".repeat(100)
+    );
+    assert_eq!(
+        last.as_slice(),
+        [json!({"type":"text","text":pending_text})]
+    );
+    last[0]["text"] = json!(pending_text + "\n");
+    last.push(json!({"type":"text","text":"Continue from where you left off."}));
+    assert_eq!(continuity::host_messages(resumed), expected);
+    assert_prompt(resumed, boundary::OLD_PROMPT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_switch_with_snapshot_opt_out_uses_new_prompt_and_preserves_completed_history() {
+    for (mode, has_command) in [
+        ("switch-snapshot-resume", false),
+        ("switch-snapshot-control", true),
+        ("switch-snapshot-start", false),
+    ] {
+        let o = observe(mode, 5).await;
+        assert_eq!(o.wire.len(), 5, "{mode}");
+        assert_catalog(&o);
+        assert_paired_tool(&o, 2); // The sole dispatch is before the switch.
+        let old = &o.wire[1];
+        let session = &event(&o, "init", "O")["session_id"];
+        assert_eq!(old.model, MODEL);
+        assert_prompt(old, boundary::OLD_PROMPT);
+        let old_history = continuity::host_messages(old);
+        assert_eq!(
+            old_history[0],
+            json!({"role":"user","content":[{
+                "type":"text","text":format!("SNAP-opening-{} [call-tool:read:{{\"path\":\"fixture\"}}]",
+                    "old member session content. ".repeat(100))
+            }]})
+        );
+        for (i, stage) in ["B", "F", "N"].into_iter().enumerate() {
+            let request = &o.wire[2 + i];
+            let start = event(&o, "message_start", stage);
+            assert_eq!(start["model"], boundary::OPUS);
+            assert_eq!(start["id"], format!("msg_mock_{}", i + 3));
+            assert_eq!(event(&o, "init", stage)["session_id"], *session);
+            assert_eq!(request.model, boundary::OPUS);
+            assert_prompt(request, boundary::NEW_PROMPT);
+            let current = continuity::host_messages(request);
+            assert!(
+                current.starts_with(&old_history),
+                "{mode}/{stage}: old history"
+            );
+            assert_eq!(
+                current[old_history.len()],
+                json!({"role":"assistant","content":[{
+                    "type":"text","text":"Mock done after tool results"
+                }]})
+            );
+            let last = current.last().unwrap();
+            assert_eq!(last["role"], "user");
+            let blocks = last["content"].as_array().unwrap();
+            assert_eq!(
+                blocks.len(),
+                if stage == "B" && has_command { 4 } else { 1 }
+            );
+            assert_eq!(
+                blocks.last().unwrap(),
+                &json!({"type":"text","text":format!("SNAP-{stage}-{}", "new member session content. ".repeat(100))})
+            );
+            assert_eq!(
+                wire_text(request).contains("<command-name>/model</command-name>"),
+                has_command
+            );
+        }
+        assert_eq!(events(&o, "setModel").len(), usize::from(has_command));
+        assert_eq!(events(&o, "host-dispatch").len(), 1);
+        assert_normal_prefix(&o.wire[2], &o.wire[3]);
+        assert_normal_prefix(&o.wire[3], &o.wire[4]);
+    }
+}
+
 fn assert_catalog(observation: &Observation) {
     let catalog = json!([{"name":"read", "description":HOST_TOOL_DESCRIPTION, "inputSchema":host_tool_schema()}]);
     let actual = events(observation, "mcp-catalog");
@@ -170,6 +322,7 @@ fn assert_paired_tool(observation: &Observation, ordinal: usize) -> &Value {
     result
 }
 
+// TODO(b2-replan): Assign the host image PR that adds ingress coverage; retain the SDK control.
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_user_images_preserve_small_png_and_order() {
     let o = observe("ordinary-image", 2).await;
@@ -205,6 +358,7 @@ async fn ordinary_user_images_preserve_small_png_and_order() {
     assert_normal_prefix(&o.wire[0], &o.wire[1]);
 }
 
+// TODO(b2-replan): Assign the queue image PR that proves ordering despite this SDK baseline.
 #[tokio::test(flavor = "multi_thread")]
 async fn next_queue_echo_does_not_prove_image_order_on_wire() {
     let o = observe("queue-image", 2).await;
@@ -243,6 +397,7 @@ async fn next_queue_echo_does_not_prove_image_order_on_wire() {
     assert!(!wire_text(&o.wire[0]).contains("QUEUE-"));
 }
 
+// TODO(b2-replan): Assign the image PR that keeps this positive control alongside user images.
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_image_comparison_is_nested_in_the_matching_result() {
     let o = observe("tool-image", 2).await;
@@ -253,6 +408,7 @@ async fn tool_image_comparison_is_nested_in_the_matching_result() {
     assert!(!last_user(&o.wire[1]).iter().any(|b| b["type"] == "image"));
 }
 
+// TODO(b2-replan): Assign the image PR that tests the chosen host size/encoding policy.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_user_png_is_reencoded_at_the_cli() {
     let o = observe("large-image", 1).await;
@@ -274,6 +430,7 @@ async fn large_user_png_is_reencoded_at_the_cli() {
     assert_ne!(wire_bytes, png);
 }
 
+// TODO(b2-replan): Assign the compaction PR that tests host cut/tail separately from this SDK cut.
 #[tokio::test(flavor = "multi_thread")]
 async fn compact_as_a_cli_command_replaces_history_using_the_sdk_cut() {
     let o = observe("compact-control", 7).await;
@@ -331,6 +488,7 @@ async fn compact_as_a_cli_command_replaces_history_using_the_sdk_cut() {
     assert!(wire_text(n).contains("CUT-normal-follow-up"));
 }
 
+// TODO(b2-replan): Assign the compaction PR that retains this negative authority check.
 #[tokio::test(flavor = "multi_thread")]
 async fn compact_and_checkpoint_looking_data_are_not_a_boundary() {
     let o = observe("compact-data", 6).await;
@@ -346,6 +504,7 @@ async fn compact_and_checkpoint_looking_data_are_not_a_boundary() {
     assert_normal_prefix(&o.wire[4], &o.wire[5]);
 }
 
+// TODO(b2-replan): Assign the compaction PR that proves literal inputs do not become commands.
 #[tokio::test(flavor = "multi_thread")]
 async fn disabling_slash_commands_does_not_deliver_exact_compact_as_a_normal_turn() {
     let o = observe("compact-literal", 5).await;
@@ -361,6 +520,7 @@ async fn disabling_slash_commands_does_not_deliver_exact_compact_as_a_normal_tur
     assert_normal_prefix(&o.wire[3], &o.wire[4]);
 }
 
+// TODO(b2-replan): Assign the compaction PR that retains the pressure negative control.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook() {
     let disabled = observe("pressure-disabled", 2).await;
@@ -382,6 +542,7 @@ async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook(
     assert!(attempts.iter().all(|e| e["trigger"] == "auto"));
 }
 
+// TODO(b2-replan): Assign the member-switch PR that proves the new prompt and prefix.
 #[tokio::test(flavor = "multi_thread")]
 async fn model_control_keeps_history_but_not_the_required_member_prompt() {
     let o = observe("switch", 7).await;

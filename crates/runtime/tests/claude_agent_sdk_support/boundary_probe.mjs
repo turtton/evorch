@@ -1,9 +1,10 @@
-// G1 only. Run by the Rust harness inside InferenceSandbox (not by a host node).
+// Boundary observations only. Run by the Rust harness inside InferenceSandbox.
 import assert from "node:assert/strict";
 import { randomUUID, createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, watch } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 const spec = JSON.parse(process.argv[1]);
 const dir = dirname(spec.entry);
@@ -26,8 +27,48 @@ const shape = (content) => blocks(content).map((b) => b.type === "image"
 const text = (value) => ({ type: "text", text: value });
 const image = (data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
 let q, cli;
+let checkpointReader, checkpointLines;
 
-function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume, auto = false, noSlash = false }) {
+// The Rust TLS mock counts requests independently before it acknowledges the checkpoint.
+async function checkpoint(name) {
+  checkpointReader ??= createInterface({ input: process.stdin });
+  checkpointLines ??= checkpointReader[Symbol.asyncIterator]();
+  console.log(JSON.stringify({ checkpoint: name }));
+  const ack = await checkpointLines.next();
+  assert.equal(ack.value, "{}");
+}
+
+function pendingOnDisk(id, callId) {
+  const file = join(spec.config, "projects/-work", `${id}.jsonl`);
+  return new Promise((resolve, reject) => {
+    const listener = watch(dirname(file), () => inspect());
+    listener.on("error", reject);
+    function inspect() {
+      try {
+        const data = readFileSync(file, "utf8");
+        const rows = data.slice(0, data.lastIndexOf("\n") + 1).trim().split("\n").filter(Boolean).map(JSON.parse);
+        const history = rows.filter((row) => ["user", "assistant"].includes(row.type));
+        const has = (type, key) => history.some((row) => Array.isArray(row.message?.content)
+          && row.message.content.some((b) => b.type === type && b[key] === callId));
+        assert(!has("tool_result", "tool_use_id"), "copy already holds a result for the call");
+        if (!has("tool_use", "id")) return;
+        const tail = history.at(-1);
+        assert.equal(tail.type, "assistant");
+        assert(tail.message.content.some((b) => b.type === "tool_use" && b.id === callId));
+        listener.close();
+        resolve({ file, sha256: sha(data), tail: shape(tail.message.content) });
+      } catch (error) {
+        if (error.code === "ENOENT") return;
+        listener.close();
+        reject(error);
+      }
+    }
+    inspect();
+  });
+}
+
+function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume, auto = false, noSlash = false,
+    unsnapshotted = false, interrupted = false, onTool }) {
   const id = resume ?? randomUUID();
   const pending = [];
   let wake;
@@ -52,7 +93,9 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
   const catalog = [{ name: "read", description: spec.tool_description, input_schema: spec.tool_schema }];
   const server = createEvorchServer({ catalog, async onCall({ toolUseId, name, input: args }) {
     assert.equal(++callbacks, 1, "unexpected MCP callback");
-    trace.push({ type: "callback", toolUseId, name, args });
+    trace.push({ type: "callback", label, toolUseId, name, args });
+    if (onTool) return onTool({ toolUseId, name, args });
+    trace.push({ type: "host-dispatch", label, toolUseId });
     if (spec.mode === "queue-image") {
       const input = send("queue", [text("QUEUE-left"), image(spec.png), text("QUEUE-right")], "next");
       queued = input.uuid;
@@ -80,11 +123,13 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
     DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", ENABLE_TOOL_SEARCH: "false",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     ...(auto ? {} : { DISABLE_AUTO_COMPACT: "1" }),
-    ...(spec.mode === "switch" ? { ANTHROPIC_DEFAULT_OPUS_MODEL: spec.opus } : {}),
+    ...(spec.mode.startsWith("switch") ? { ANTHROPIC_DEFAULT_OPUS_MODEL: spec.opus } : {}),
+    ...(interrupted ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1", CLAUDE_CODE_RESUME_REASON: "checkpoint_restore" } : {}),
     ...(spec.mode.startsWith("pressure-") ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } : {}),
   };
   q = query({ prompt: input(), options: {
-    cwd: spec.work, pathToClaudeCodeExecutable: spec.cli, env, model, systemPrompt: prompt,
+    cwd: spec.work, pathToClaudeCodeExecutable: spec.cli, env, model,
+    systemPrompt: unsnapshotted ? { type: "custom", prompt, snapshot: false } : prompt,
     ...(resume ? { resume } : { sessionId: id }),
     tools: [], strictMcpConfig: true, settingSources: [], persistSession: true,
     mcpServers: { evorch: { type: "sdk", name: "evorch", instance: server } },
@@ -97,13 +142,18 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
     includePartialMessages: true, extraArgs: { "replay-user-messages": null, ...(noSlash ? { "disable-slash-commands": null } : {}) },
     spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
       assert.equal(command, spec.cli);
+      if (interrupted) {
+        assert.equal(env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1");
+        assert.equal(env.CLAUDE_CODE_RESUME_REASON, "checkpoint_restore");
+        trace.push({ type: "resume-environment", reason: env.CLAUDE_CODE_RESUME_REASON });
+      }
       cli = spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
       cli.stderr.on("data", (chunk) => process.stderr.write(chunk));
       return cli;
     },
   }});
   return { id, async turn(stage, content) {
-    send(stage, content);
+    if (content !== undefined) send(stage, content);
     for (;;) {
       const { done, value: event } = await q.next();
       assert(!done, `SDK ended before ${stage}`);
@@ -112,17 +162,20 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
         trace.push({ type: event.subtype, label, stage, session_id: id, model: event.model,
           compact: event.compact_metadata, status: event.status, trigger: event.trigger,
           compact_result: event.compact_result, compact_error: event.compact_error,
-          compact_listed: event.slash_commands?.includes("compact"), tools: event.tools });
+          compact_listed: event.slash_commands?.includes("compact"), tools: event.tools,
+          resume_held_for_plan: event.resume_held_for_plan });
       } else if (event.type === "user") {
         trace.push({ type: "user-event", stage, replay: event.isReplay === true, queued: event.uuid === queued,
           blocks: shape(event.message.content), uuid: event.uuid });
       } else if (event.type === "assistant") {
-        trace.push({ type: "assistant", stage, model: event.message.model, uuid: event.uuid, blocks: shape(event.message.content) });
+        trace.push({ type: "assistant", stage, model: event.message.model, uuid: event.uuid, blocks: shape(event.message.content),
+          resume_reason: event.resume_reason, user_message_uuid: event.user_message_uuid });
       } else if (event.type === "stream_event" && event.event.type === "message_start") {
         trace.push({ type: "message_start", stage, id: event.event.message.id, model: event.event.message.model });
       } else if (event.type === "result") {
         trace.push({ type: "result", stage, subtype: event.subtype, error: event.is_error,
-          text: event.result?.slice(0, 200), turns: event.num_turns, usage: event.usage });
+          text: event.result?.slice(0, 200), turns: event.num_turns, usage: event.usage,
+          resume_reason: event.resume_reason, user_message_uuid: event.user_message_uuid });
         break;
       }
     }
@@ -137,9 +190,21 @@ async function close() {
   } else q?.close();
 }
 
+async function crash() {
+  const exit = new Promise((resolve) => cli.once("exit", resolve));
+  assert(cli.kill("SIGKILL"));
+  await exit;
+}
+
 try {
-  const s = session({ label: "original", auto: spec.mode === "pressure-enabled", noSlash: spec.mode === "compact-literal" });
   const toolCall = ' [call-tool:read:{"path":"fixture"}]';
+  const held = Promise.withResolvers();
+  const s = session({ label: "original", auto: spec.mode === "pressure-enabled", noSlash: spec.mode === "compact-literal",
+    unsnapshotted: spec.mode === "switch-snapshot-start",
+    onTool: spec.mode === "interrupted" ? (call) => {
+      held.resolve(call);
+      return new Promise(() => {}); // No host result, not even an error, before the interruption.
+    } : undefined });
   switch (spec.mode) {
     case "ordinary-image":
       await s.turn("image-only", [image(spec.png)]);
@@ -189,12 +254,71 @@ try {
       await fresh.turn("fresh", "SWITCH-fresh-probe");
       break;
     }
+    case "switch-snapshot-resume":
+    case "switch-snapshot-start":
+    case "switch-snapshot-control": {
+      await s.turn("O", "SNAP-opening-" + "old member session content. ".repeat(100) + toolCall);
+      await close();
+      const control = spec.mode === "switch-snapshot-control";
+      const resumed = session({ label: "resumed", resume: s.id,
+        model: control ? spec.sonnet : spec.opus, prompt: spec.new_prompt, unsnapshotted: true });
+      if (control) {
+        await q.initializationResult();
+        await q.setModel("opus");
+        trace.push({ type: "setModel", alias: "opus", session_id: s.id });
+      }
+      for (const stage of ["B", "F", "N"]) {
+        await resumed.turn(stage, `SNAP-${stage}-` + "new member session content. ".repeat(100));
+      }
+      break;
+    }
+    case "interrupted": {
+      await s.turn("baseline", "INT-baseline-" + "opened session content. ".repeat(100));
+      const pending = s.turn("pending", "INT-pending-" + "pending call session content. ".repeat(100) + toolCall);
+      const call = await Promise.race([held.promise, pending.then(() => { throw new Error("turn completed before hold"); })]);
+      const copy = await pendingOnDisk(s.id, call.toolUseId);
+      await checkpoint("held-copy");
+      await crash();
+      await pending.catch(() => {});
+      q.close();
+      assert.equal(sha(readFileSync(copy.file)), copy.sha256);
+      trace.push({ type: "pending-copy", session_id: s.id, tail: copy.tail, sha256: copy.sha256 });
+      const restarted = Promise.withResolvers();
+      const answer = Promise.withResolvers();
+      const resumed = session({ label: "resumed", resume: s.id, interrupted: true, async onTool(reissued) {
+        await checkpoint("before-host-result");
+        restarted.resolve(reissued);
+        return answer.promise;
+      } });
+      await q.initializationResult();
+      await checkpoint("resume-initialized");
+      const resumingTurn = resumed.turn("R");
+      const reissued = await Promise.race([restarted.promise, resumingTurn.then(() => null)]);
+      if (!reissued || reissued.toolUseId !== call.toolUseId || reissued.name !== call.name
+          || JSON.stringify(reissued.args) !== JSON.stringify(call.args)) {
+        // A caught callback error or graceful shutdown can make the CLI send a
+        // synthetic tool result. Stop without supplying any answer.
+        trace.push({ type: "refused-pending-resume", expected: call, actual: reissued });
+        await crash();
+        await resumingTurn.catch(() => {});
+        q.close();
+        break;
+      }
+      trace.push({ type: "saved-result-reply", toolUseId: call.toolUseId });
+      answer.resolve({ content: [text("INT-host-confirmed-result")] });
+      await resumingTurn;
+      await checkpoint("before-host-user-input");
+      await resumed.turn("N", "INT-authorized-next-turn");
+      break;
+    }
     default: throw new Error(`no such observation: ${spec.mode}`);
   }
 } catch (error) {
   process.stderr.write(String(error.stack ?? error).slice(0, 4096) + "\n");
   process.exitCode = 1;
 } finally {
+  checkpointReader?.close();
+  process.stdin.pause();
   await close();
   await proxy.close();
   console.log(JSON.stringify({ node: process.version, isolation, trace }));

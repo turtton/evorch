@@ -13,7 +13,10 @@ use sandbox::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::Stdio, sync::Arc};
-use tokio::{io::AsyncReadExt, net::TcpStream};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+};
 
 pub const OPUS: &str = "claude-opus-4-6";
 pub const OLD_PROMPT: &str = "G1 host base. Model preset: OLD-SONNET.";
@@ -22,6 +25,7 @@ pub const NEW_PROMPT: &str = "G1 host base. Model preset: NEW-OPUS.";
 pub struct Observation {
     pub trace: Vec<Value>,
     pub wire: Vec<mock::Recorded>,
+    pub checkpoints: Vec<(String, usize)>,
 }
 
 pub async fn observe(mode: &str, budget: usize) -> Observation {
@@ -107,7 +111,7 @@ pub async fn observe(mode: &str, budget: usize) -> Observation {
         ],
     );
     command
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = OwnedChild::spawn_blocking(
@@ -118,18 +122,36 @@ pub async fn observe(mode: &str, budget: usize) -> Observation {
     )
     .await
     .unwrap();
-    let (mut stdout, mut stderr) = (child.take_stdout().unwrap(), child.take_stderr().unwrap());
-    let (mut out, mut err) = (String::new(), String::new());
-    let status = tokio::select! {
+    let mut stdin = child.take_stdin().unwrap();
+    let mut stdout = BufReader::new(child.take_stdout().unwrap()).lines();
+    let mut stderr = child.take_stderr().unwrap();
+    let mut err = String::new();
+    let mut checkpoints = Vec::new();
+    let read_trace = async {
+        let mut trace = String::new();
+        while let Some(line) = stdout.next_line().await? {
+            let msg: Value = serde_json::from_str(&line)?;
+            if let Some(name) = msg["checkpoint"].as_str() {
+                let count = mock.requests().len();
+                checkpoints.push((name.to_owned(), count));
+                stdin.write_all(b"{}\n").await?;
+            } else {
+                trace = line;
+            }
+        }
+        Ok::<_, std::io::Error>(trace)
+    };
+    let (out, status) = tokio::select! {
         biased;
         () = mock.wait_requests(budget + 1) => {
             child.kill().unwrap();
             child.wait().await.unwrap();
             panic!("{mode}: exceeded budget of {budget} Messages requests");
         }
-        status = async {
-            tokio::try_join!(stdout.read_to_string(&mut out), stderr.read_to_string(&mut err), child.wait()).unwrap().2
-        } => status,
+        result = async {
+            let (trace, _, status) = tokio::try_join!(read_trace, stderr.read_to_string(&mut err), child.wait()).unwrap();
+            (trace, status)
+        } => result,
     };
     ledger.reap_all_children().await.unwrap();
     let stats = ledger.child_stats();
@@ -140,6 +162,7 @@ pub async fn observe(mode: &str, budget: usize) -> Observation {
     eprintln!(
         "{mode}: SDK={} sha256={sdk_sha}; CLI={} sha256={}; Node={}
 SDK trace: {out}
+Wire counts at checkpoints: {checkpoints:?}
 Messages: {}
 Other HTTP: {:?}",
         bundle.sdk_version(),
@@ -161,6 +184,7 @@ Other HTTP: {:?}",
     Observation {
         trace: evidence["trace"].as_array().unwrap().clone(),
         wire,
+        checkpoints,
     }
 }
 
