@@ -83,7 +83,13 @@ fn each_role_receives_its_part_of_the_review_flow_contract() {
     }
 
     let final_reviewer = prompt(Role::Reviewer, None);
-    for term in ["前回の must が対象版で解消されたか", "承認 / 修正要求"] {
+    for term in [
+        "前回の must が対象版で解消されたか",
+        "承認 / 修正要求",
+        "今回の修正で入った",
+        "観点タグ",
+        "`パス:行番号` — 内容",
+    ] {
         assert!(final_reviewer.contains(term), "Reviewer: {term}");
     }
     // The final review is pass / fail; the three verdicts are for plan review only.
