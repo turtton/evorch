@@ -26,6 +26,7 @@ use super::{
     limits,
     protocol::BridgeFrame,
     session::{BridgeConfig, BridgeError, BridgeSession, LoopbackUpstream},
+    store,
 };
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, ProviderAuth, ProviderCapabilities, ProviderClient,
@@ -34,12 +35,17 @@ use crate::{
 
 const PROVIDER_LABEL: &str = "claude";
 const PROTOCOL_LABEL: &str = "claude-agent-sdk";
+/// The account every offline launch runs as: the dummy credential of the loopback mock.
+pub const OFFLINE_ACCOUNT_ID: &str = "offline-dummy";
 
 /// What a profile selects: which bundle runs, and the offline upstream it talks to.
 /// Neither names a real service: the upstream must be a loopback address.
 #[derive(Debug, Clone)]
 pub struct SdkSettings {
     pub profile: String,
+    /// A non-secret identifier of the account the profile signs in as. A session is
+    /// resumed only under the account that created it.
+    pub account_id: String,
     pub models: Vec<String>,
     pub bundle_dir: PathBuf,
     pub upstream_addr: SocketAddr,
@@ -62,7 +68,7 @@ impl ClaudeAgentSdkClient {
     }
 
     fn open_bundle(&self) -> Result<(BridgeBundle, LoopbackUpstream), ProviderError> {
-        let bundle = BridgeBundle::open_trusted(&self.settings.bundle_dir)
+        let bundle = open_pinned_bundle(&self.settings.bundle_dir)
             .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
         let upstream = LoopbackUpstream::new(
             self.settings.upstream_addr,
@@ -155,6 +161,14 @@ impl Generation {
 
 fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
     ProviderError::Request(format!("Claude Agent SDK backend: {detail}"))
+}
+
+/// Opens the bundle the core trusts and checks that its Claude Code is the build the
+/// generation-limit tables describe. Nothing is started before both hold.
+fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
+    let bundle = BridgeBundle::open_trusted(dir).map_err(|error| error.to_string())?;
+    limits::ensure_table_matches(bundle.claude_code_version())?;
+    Ok(bundle)
 }
 
 #[async_trait]
@@ -280,11 +294,12 @@ async fn drive(
 ) {
     observer.emit_started();
     match run_step(&step, taken, &mut observer, &tx).await {
-        Ok((session, response)) => {
+        Ok((mut session, response)) => {
             if !response.usage_reported {
                 observer.mark_usage_missing();
             }
             observer.emit_completed(&response.usage, response.finish_reason.clone());
+            persist(&mut session, true);
             // Idle again before the host sees the response, so its next request
             // finds the session in its place.
             reservation.put(session);
@@ -296,6 +311,58 @@ async fn drive(
             let _ = tx.send(Err(error)).await;
         }
     }
+}
+
+/// Records the position both sides have just confirmed. A failure is logged, not
+/// fatal to the step that already ran: the older record on disk then names a position
+/// the host is past, and a resume from it is refused instead of guessing.
+fn persist(session: &mut RunSession, reread: bool) {
+    if reread {
+        session.sdk = confirm_position(session);
+    }
+    let binding = session.binding(std::process::id());
+    if let Err(error) = session.run_dir.write(&binding) {
+        tracing::warn!(
+            %error,
+            run = %binding.run_id,
+            "the Claude Agent SDK session record could not be saved; the run cannot be resumed after a restart"
+        );
+    }
+}
+
+/// The SDK position to record for the step the host has just confirmed. A position is
+/// confirmed only at the end of a turn, once the transcript copy holds the whole of the
+/// response the SDK reported; while a tool batch is open, or if the copy is behind, there is
+/// none, and the record written says so (a resume of it is refused).
+fn confirm_position(session: &mut RunSession) -> Option<store::SdkPosition> {
+    let confirmed = session.confirmed.take();
+    if !session.pending.is_empty() {
+        return None;
+    }
+    let (message_id, blocks) = confirmed?;
+    match store::confirmed_position(
+        &session.run_dir.config_dir(),
+        &session.identity.session_id,
+        &message_id,
+        &blocks,
+    ) {
+        Ok(position) => Some(position),
+        Err(why) => {
+            tracing::warn!(
+                run = %session.identity.run_id,
+                %why,
+                "the SDK transcript copy cannot be vouched for after this step; the run cannot be resumed after a restart"
+            );
+            None
+        }
+    }
+}
+
+/// A refusal to resume, as the error the run ends with: the reason and the way out
+/// are in the text the lead and the user see, and in the log.
+fn refused(run_id: &str, refusal: store::Refusal) -> ProviderError {
+    tracing::warn!(run = run_id, reason = %refusal.reason, "a Claude Agent SDK session cannot be resumed");
+    unavailable(format!("{run_id} cannot be resumed: {refusal}"))
 }
 
 async fn run_step(
@@ -314,25 +381,21 @@ async fn run_step(
     let mut session = match taken {
         Taken::Session(session) => session,
         Taken::Absent => {
-            if conversation
-                .iter()
-                .any(|message| message.role != Role::User || has_tool_result(message))
-            {
-                return Err(unavailable(
-                    "this run has history but no session (it was interrupted or restored); a \
-                     session cannot be resumed or reseeded in this build",
-                ));
-            }
-            // Refuse input that cannot be delivered before anything is started.
-            convert::plan(&conversation, &[], &[])?;
-            start_session(step, catalog, &catalog_digest, &system_digest).await?
+            open_session(
+                step,
+                catalog,
+                &catalog_digest,
+                &system_digest,
+                &conversation,
+            )
+            .await?
         }
     };
-    if session.profile != step.settings.profile
-        || session.model != step.model
-        || session.system_digest != system_digest
-        || session.catalog_digest != catalog_digest
-        || session.generation != step.generation
+    if session.identity.profile != step.settings.profile
+        || session.identity.model != step.model
+        || session.identity.system_digest != system_digest
+        || session.identity.catalog_digest != catalog_digest
+        || session.identity.generation != step.generation
     {
         return Err(unavailable(
             "the profile, model, instructions, tool catalog, output limit or reasoning effort changed under a live session; it \
@@ -367,10 +430,29 @@ async fn run_step(
         }
     }
     session.pending.clear();
-    let done = pump(session.bridge(), outstanding, awaiting_input, observer, tx).await?;
+    let session_id = session.identity.session_id.clone();
+    let done = pump(
+        session.bridge(),
+        &session_id,
+        outstanding,
+        awaiting_input,
+        observer,
+        tx,
+    )
+    .await?;
+    let start = session.history.len();
     session.history.extend(plan.consumed);
+    session.contents.extend(
+        conversation[start..]
+            .iter()
+            .map(|message| convert::content_digest(message)),
+    );
     session.history.push(convert::shape(&done.response.message));
+    session
+        .contents
+        .push(convert::content_digest(&done.response.message));
     session.pending = done.calls;
+    session.confirmed = done.confirmed;
     Ok((session, done.response))
 }
 
@@ -381,32 +463,146 @@ fn has_tool_result(message: &crate::Message) -> bool {
         .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
+/// The session a request without a live one runs on: a resume of the run's own copy
+/// when the host has a record of one, a new session when the run has no history, and
+/// an explicit refusal otherwise. Nothing is launched before a resume is accepted.
+async fn open_session(
+    step: &Step,
+    catalog: Vec<super::protocol::CatalogTool>,
+    catalog_digest: &str,
+    system_digest: &str,
+    conversation: &[&crate::Message],
+) -> Result<Box<RunSession>, ProviderError> {
+    let has_history = conversation
+        .iter()
+        .any(|message| message.role != Role::User || has_tool_result(message));
+    if !has_history {
+        // Refuse input that cannot be delivered before anything is looked up or started.
+        convert::plan(conversation, &[], &[])?;
+    }
+    let host = hub::host_services().ok_or_else(|| {
+        unavailable("the core has not installed its process ledger and session directory")
+    })?;
+    let run_dir = host.run_dir(&step.run_id);
+    let record = run_dir
+        .read()
+        .map_err(|refusal| refused(&step.run_id, refusal))?;
+    let Some(binding) = record else {
+        if has_history {
+            return Err(refused(&step.run_id, store::missing_record(&step.run_id)));
+        }
+        return start_session(step, catalog, catalog_digest, system_digest, Launch::Fresh).await;
+    };
+    let bundle = open_pinned_bundle(&step.settings.bundle_dir)
+        .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
+    let versions = store::Versions::of(&bundle);
+    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    let now = store::Current {
+        run_id: &step.run_id,
+        profile: &step.settings.profile,
+        account: &step.settings.account_id,
+        versions: &versions,
+        model: &step.model,
+        system_digest,
+        catalog_digest,
+        max_output_tokens: step.generation.max_output_tokens,
+        effort: step.generation.effort.as_deref(),
+        own_pid: std::process::id(),
+        holder_alive: &alive,
+    };
+    let shapes: Vec<String> = conversation.iter().map(|m| convert::shape(m)).collect();
+    let contents: Vec<String> = conversation
+        .iter()
+        .map(|m| convert::content_digest(m))
+        .collect();
+    binding
+        .check_owner(&now)
+        .and_then(|()| binding.check_host(&contents))
+        .and_then(|()| {
+            binding.check_transcript(&store::read_transcript(
+                &run_dir.config_dir(),
+                &binding.session_id,
+            ))
+        })
+        .map_err(|refusal| refused(&step.run_id, refusal))?;
+    // What the host added since the confirmed position must be plain new input: a tail the
+    // session did not produce (the host is ahead of an older record) is refused, not replayed.
+    convert::plan(conversation, &shapes[..binding.host.messages], &[]).map_err(|error| {
+        refused(
+            &step.run_id,
+            store::stale_record(&step.run_id, &error.to_string()),
+        )
+    })?;
+    let mut session = start_session(
+        step,
+        catalog,
+        catalog_digest,
+        system_digest,
+        Launch::Resume(&binding.session_id),
+    )
+    .await?;
+    session.history = shapes[..binding.host.messages].to_vec();
+    session.contents = contents[..binding.host.messages].to_vec();
+    session.turns = binding.turns;
+    session.sdk = binding.sdk.clone();
+    // Ownership moves to this core as soon as the session is up.
+    persist(&mut session, false);
+    Ok(session)
+}
+
+enum Launch<'a> {
+    Fresh,
+    Resume(&'a str),
+}
+
 async fn start_session(
     step: &Step,
     catalog: Vec<super::protocol::CatalogTool>,
     catalog_digest: &str,
     system_digest: &str,
+    launch: Launch<'_>,
 ) -> Result<Box<RunSession>, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
     })?;
-    let bundle = BridgeBundle::open_trusted(&step.settings.bundle_dir)
+    let bundle = open_pinned_bundle(&step.settings.bundle_dir)
         .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
     let upstream = LoopbackUpstream::new(
         step.settings.upstream_addr,
         step.settings.upstream_ca.clone(),
     )
     .map_err(|error| unavailable(error.to_string()))?;
-    // A short name keeps the relay's socket path inside the 108-byte limit.
-    let name = &convert::digest(&[&step.run_id])[..12];
-    let work_dir = host.work_root.join(name);
-    create_session_dir(&host.work_root, &work_dir).map_err(|error| {
+    let run_dir = host.run_dir(&step.run_id);
+    let scratch = host.scratch_dir(&step.run_id);
+    let (session_id, resume) = match launch {
+        Launch::Fresh => {
+            // A new session starts from nothing: whatever an earlier attempt left is not
+            // a position the host agreed to.
+            run_dir.remove().map_err(|error| {
+                unavailable(format!(
+                    "the previous session copy cannot be removed: {error}"
+                ))
+            })?;
+            (uuid::Uuid::new_v4().to_string(), false)
+        }
+        Launch::Resume(id) => (id.to_owned(), true),
+    };
+    if let Some(parent) = run_dir.0.parent() {
+        create_private_dirs(parent).map_err(|error| {
+            unavailable(format!("the session directory cannot be created: {error}"))
+        })?;
+    }
+    create_session_dir(&host.work_root, &scratch).map_err(|error| {
         unavailable(format!("the session directory cannot be created: {error}"))
     })?;
-    let work = WorkDir(work_dir.clone());
+    create_private_dirs(&run_dir.0).map_err(|error| {
+        unavailable(format!("the session directory cannot be created: {error}"))
+    })?;
+    let work = WorkDir(scratch.clone());
+    let versions = store::Versions::of(&bundle);
     let mut config = BridgeConfig::offline(
         bundle,
-        work_dir,
+        scratch,
         step.model.clone(),
         step.system.clone(),
         catalog,
@@ -415,51 +611,68 @@ async fn start_session(
     );
     config.max_output_tokens = step.generation.max_output_tokens;
     config.effort = step.generation.effort.clone();
+    config.session_id = session_id.clone();
+    config.resume = resume;
+    config.config_dir = Some(run_dir.config_dir());
     let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
     Ok(Box::new(RunSession::new(
         bridge,
         work,
-        step.settings.profile.clone(),
-        step.model.clone(),
-        system_digest.to_owned(),
-        catalog_digest.to_owned(),
-        step.generation.clone(),
+        run_dir,
+        hub::Identity {
+            run_id: step.run_id.clone(),
+            profile: step.settings.profile.clone(),
+            account: step.settings.account_id.clone(),
+            session_id,
+            versions,
+            model: step.model.clone(),
+            system_digest: system_digest.to_owned(),
+            catalog_digest: catalog_digest.to_owned(),
+            generation: step.generation.clone(),
+        },
     )))
 }
 
-fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let private = |path: &std::path::Path| -> std::io::Result<()> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-    };
-    private(root)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+    create_private_dirs(root)?;
     match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    private(dir)
+    create_private_dirs(dir)
 }
 
 struct Done {
     response: ChatResponse,
     calls: Vec<String>,
+    /// The SDK message ID and block keys of the response that ends a turn: what the transcript
+    /// copy must hold in full before the position is confirmed. `None` while a tool batch is
+    /// open, when no position is confirmed.
+    confirmed: Option<(String, Vec<String>)>,
 }
 
 /// Reads frames until the host has what it asked for: the finished assistant
 /// message of a tool batch, or of a turn once the SDK reported the turn over.
 async fn pump(
     bridge: &mut BridgeSession,
+    session_id: &str,
     mut outstanding: Vec<HostResult>,
     mut awaiting_input: Option<String>,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, ProviderError> {
     let mut finished: Option<convert::Step> = None;
+    let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
     loop {
         match bridge.next_frame().await.map_err(bridge_error)? {
@@ -470,6 +683,7 @@ async fn pump(
                 }
             }
             BridgeFrame::Completed {
+                message_id,
                 content,
                 stop_reason,
                 usage,
@@ -495,8 +709,13 @@ async fn pump(
                     return Ok(Done {
                         response: step.response,
                         calls: step.calls,
+                        confirmed: None,
                     });
                 }
+                finished_message = Some((
+                    message_id,
+                    content.iter().filter_map(convert::block_key).collect(),
+                ));
                 finished = Some(step);
             }
             BridgeFrame::ToolCall { call_id, .. } => {
@@ -535,6 +754,7 @@ async fn pump(
                     .map(|step| Done {
                         response: step.response,
                         calls: step.calls,
+                        confirmed: finished_message.take(),
                     })
                     .ok_or_else(|| unavailable("the turn ended without a response"));
             }
@@ -554,7 +774,16 @@ async fn pump(
                 }
                 awaiting_input = None;
             }
-            BridgeFrame::SessionInit { .. } => {}
+            BridgeFrame::SessionInit {
+                session_id: reported,
+                ..
+            } => {
+                if reported != session_id {
+                    return Err(unavailable(format!(
+                        "the SDK runs session {reported}, the host's record says {session_id}"
+                    )));
+                }
+            }
             BridgeFrame::Rejected { reason, .. } => {
                 return Err(unavailable(format!(
                     "the bridge refused the turn: {reason}"
@@ -595,6 +824,7 @@ mod tests {
         ClaudeAgentSdkClient::new(
             SdkSettings {
                 profile: "sdk".into(),
+                account_id: OFFLINE_ACCOUNT_ID.into(),
                 models: vec!["claude-test".into()],
                 bundle_dir: "/nix/store/absent-bridge".into(),
                 upstream_addr: "127.0.0.1:9".parse().unwrap(),

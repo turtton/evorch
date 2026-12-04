@@ -30,6 +30,36 @@ pub(super) fn catalog_of(tools: &[ToolSpec]) -> Vec<CatalogTool> {
         .collect()
 }
 
+/// What identifies a content block of an assistant message, whether the SDK reported it as a
+/// stream result or the CLI wrote it to its transcript: its kind and the content the host
+/// records. Opaque provider state (`redacted_thinking`) is a block like any other here: its
+/// presence and payload must be in the copy too, though the host records nothing of it.
+pub(super) fn block_key(block: &Value) -> Option<String> {
+    match block["type"].as_str()? {
+        "redacted_thinking" => Some(format!(
+            "redacted_thinking:{}",
+            block["data"].as_str().unwrap_or_default()
+        )),
+        "text" => Some(format!(
+            "text:{}",
+            block["text"].as_str().unwrap_or_default()
+        )),
+        "thinking" => Some(format!(
+            "thinking:{}",
+            block["thinking"].as_str().unwrap_or_default()
+        )),
+        "tool_use" => Some(format!(
+            "tool_use:{}",
+            canonical(&serde_json::json!({
+                "id": block["id"],
+                "name": block["name"],
+                "input": block["input"],
+            }))
+        )),
+        other => Some(format!("{other}:")),
+    }
+}
+
 pub(super) fn system_text(messages: &[Message]) -> String {
     messages
         .iter()
@@ -82,6 +112,41 @@ pub(super) fn shape(message: &Message) -> String {
         }
     }
     digest(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Digest of everything a message says: every block with its text, tool names, call IDs,
+/// arguments, results and images. Unlike [`shape`] it changes when any of that does; it
+/// is what the binding's fingerprint of the host history is made of.
+pub(super) fn content_digest(message: &Message) -> String {
+    let value = serde_json::to_value(message).unwrap_or(Value::Null);
+    digest(&[&canonical(&value)])
+}
+
+/// JSON with every object's keys in sorted order, so that equal content is equal text
+/// however the value was built or stored.
+pub(super) fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        canonical(&map[key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
+        other => other.to_string(),
+    }
 }
 
 /// A host tool result, ready for the call it answers.

@@ -123,6 +123,8 @@ async function startSession(query, start) {
   for (const key of ["model", "system_prompt", "cwd", "config_dir", "home", "tmp_dir", "relay_socket"]) {
     if (typeof start[key] !== "string" || start[key] === "") throw new ProtocolError(`start.${key} is missing`);
   }
+  if (typeof start.session_id !== "string" || !/^[0-9a-f-]{36}$/.test(start.session_id)) throw new ProtocolError("start.session_id must be a UUID");
+  if (typeof start.resume !== "boolean") throw new ProtocolError("start.resume is missing");
   const cliConfig = start.cli;
   if (!cliConfig || typeof cliConfig.path !== "string" || !cliConfig.path.startsWith("/")) {
     throw new ProtocolError("start.cli.path must be an absolute path");
@@ -299,6 +301,9 @@ async function startSession(query, start) {
       strictMcpConfig: true,
       settingSources: [],
       persistSession: true,
+      // A new session is created under the ID the host chose; a resumed one continues the
+      // transcript copy that holds it. Either way the host knows the ID before anything runs.
+      ...(start.resume ? { resume: start.session_id } : { sessionId: start.session_id }),
       mcpServers: { [SERVER_NAME]: { type: "sdk", name: SERVER_NAME, instance: server, timeout: mcpTimeout } },
       allowedTools: catalog.map((entry) => `${TOOL_PREFIX}${entry.name}`),
       includePartialMessages: true,
