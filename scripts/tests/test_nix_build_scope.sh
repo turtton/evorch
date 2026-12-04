@@ -97,6 +97,8 @@ case_path cargo-config true .cargo/config.toml
 case_path vendor true vendor/egui_commonmark/src/lib.rs
 case_path cef true crates/browser-cef/src/lib.rs
 case_path push-attic true scripts/push-attic.sh
+case_path setup-attic true scripts/setup-attic.sh
+case_path setup-attic-test true scripts/tests/test_setup_attic.sh
 case_path scope-script true scripts/nix-build-scope.sh
 case_path scope-test true scripts/tests/test_nix_build_scope.sh
 case_path verdict-script true scripts/nix-build-verdict.sh
