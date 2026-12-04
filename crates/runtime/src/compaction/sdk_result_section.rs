@@ -6,6 +6,10 @@
 //! answers, ...) are not read here. A caller that extracted such values passes them as
 //! typed [`CallValues`]; this module alone turns them into text, escaping every value, so
 //! no value (from a result body, an argument or a typed field) can leave its quote or row.
+//! Text taken from a result body is only ever written inside the quote: a host row holds
+//! host-made text, escaped argument values and typed values, never a string read from a body.
+//! A cut body keeps the artifact token that ends a text part, if short enough, after its
+//! excerpt, in the quote and ahead of the excerpt in the budget.
 //!
 //! Not wired into routing yet: no product path calls it, so the items are only exercised
 //! by the unit tests until the projection is connected.
@@ -98,7 +102,9 @@ pub(crate) enum ResultSectionError {
 }
 
 /// One rendered call, in batch order. `shown_bytes`/`original_bytes` count the UTF-8
-/// bytes of the result text (text parts joined by `\n`) that were kept / existed.
+/// bytes of the result text (text parts joined by `\n`) that were kept / existed. In a cut
+/// body that keeps trailing references, `shown_bytes` counts the excerpt's head and those
+/// references together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResultEntry {
     pub(crate) call_id: String,
@@ -110,6 +116,9 @@ pub(crate) struct ResultEntry {
     pub(crate) evidence_offset: usize,
     pub(crate) original_bytes: usize,
     pub(crate) shown_bytes: usize,
+    /// Bytes of the trailing references (see [`reserved_reference`]) the cut body keeps
+    /// after its head, whether or not this body was cut.
+    pub(crate) reference_bytes: usize,
     pub(crate) image_parts: usize,
 }
 
@@ -139,33 +148,58 @@ struct Matched<'a> {
     content: &'a [ToolResultContent],
 }
 
+/// One call's page content. `rest` is the body without its trailing references and the
+/// excerpt is a prefix of `rest`; a cut body shows that prefix and then its references
+/// whole, in the quote. Without references `rest` is the body.
 struct Piece {
     head: String,
     body: String,
+    rest: String,
+    references: Vec<String>,
 }
 
 impl Piece {
-    /// What the page carries for the body when `shown` of its bytes (a UTF-8 prefix) are
-    /// kept: the excerpt marker (only when the body is cut) and the quoted prefix.
-    fn tail(&self, shown: usize) -> String {
-        if shown >= self.body.len() {
+    fn reference_bytes(&self) -> usize {
+        self.references.iter().map(String::len).sum()
+    }
+
+    /// Whether keeping `kept` bytes of `rest` shows the whole body, as the body is.
+    fn is_whole(&self, kept: usize) -> bool {
+        kept >= self.rest.len()
+    }
+
+    /// What the page carries for the body when the first `kept` bytes of `rest` (a UTF-8
+    /// prefix) are kept: the whole quoted body, or else the excerpt marker, the quoted
+    /// prefix and, when the body has references, one fixed row and the quoted references.
+    fn tail(&self, kept: usize) -> String {
+        if self.is_whole(kept) {
             return quote_encode(&self.body, usize::MAX).0;
         }
-        let (quoted, consumed) = quote_encode(&self.body[..shown], usize::MAX);
-        debug_assert_eq!(consumed, shown);
-        format!("{}{quoted}", marker_row(shown, self.body.len()))
+        let (quoted, consumed) = quote_encode(&self.rest[..kept], usize::MAX);
+        debug_assert_eq!(consumed, kept);
+        let mut tail = format!(
+            "{}{quoted}",
+            marker_row(kept + self.reference_bytes(), self.body.len())
+        );
+        if !self.references.is_empty() {
+            tail.push_str(&reference_gap_row(self.reference_bytes()));
+            for reference in &self.references {
+                tail.push_str(&quote_encode(reference, usize::MAX).0);
+            }
+        }
+        tail
     }
 
-    fn cost(&self, shown: usize) -> usize {
-        self.tail(shown).len()
+    fn cost(&self, kept: usize) -> usize {
+        self.tail(kept).len()
     }
 
-    /// The next UTF-8 character after `shown` bytes, if any.
-    fn next_step(&self, shown: usize) -> Option<usize> {
-        self.body[shown..]
+    /// The next UTF-8 character of `rest` after `kept` bytes, if any.
+    fn next_step(&self, kept: usize) -> Option<usize> {
+        self.rest[kept..]
             .chars()
             .next()
-            .map(|ch| shown + ch.len_utf8())
+            .map(|ch| kept + ch.len_utf8())
     }
 }
 
@@ -215,16 +249,22 @@ pub(crate) fn render_result_section(
             check_values(found, call_values)?;
         }
         let body = texts.join("\n");
+        let mut references = Vec::new();
+        let mut rest_parts = Vec::with_capacity(texts.len());
+        for text in &texts {
+            match reserved_reference(text) {
+                Some(reference) => {
+                    references.push(reference.to_string());
+                    rest_parts.push(&text[..text.len() - reference.len()]);
+                }
+                None => rest_parts.push(text),
+            }
+        }
         pieces.push(Piece {
-            head: head_rows(
-                index,
-                total,
-                found,
-                evidence_offset,
-                call_values,
-                &artifact_references(&texts),
-            ),
+            head: head_rows(index, total, found, evidence_offset, call_values),
+            rest: rest_parts.join("\n"),
             body: body.clone(),
+            references,
         });
         entries.push(ResultEntry {
             call_id: found.call.id.to_string(),
@@ -235,6 +275,7 @@ pub(crate) fn render_result_section(
             evidence_offset,
             original_bytes: body.len(),
             shown_bytes: 0,
+            reference_bytes: pieces[index].reference_bytes(),
             image_parts: found.content.len() - texts.len(),
         });
     }
@@ -243,21 +284,25 @@ pub(crate) fn render_result_section(
     let fixed: usize = preamble.len() + pieces.iter().map(|piece| piece.head.len()).sum::<usize>();
     let full: Vec<usize> = pieces
         .iter()
-        .map(|piece| piece.cost(piece.body.len()))
+        .map(|piece| piece.cost(piece.rest.len()))
         .collect();
 
-    let mut shown: Vec<usize> = if fixed + full.iter().sum::<usize>() <= budget_bytes {
-        pieces.iter().map(|piece| piece.body.len()).collect()
+    let mut kept: Vec<usize> = if fixed + full.iter().sum::<usize>() <= budget_bytes {
+        pieces.iter().map(|piece| piece.rest.len()).collect()
     } else {
         plan_common_level(&pieces, &full, fixed, budget_bytes)?
     };
-    grow_into_leftover(&pieces, &mut shown, fixed, budget_bytes);
+    grow_into_leftover(&pieces, &mut kept, fixed, budget_bytes);
 
     let mut text = preamble;
     for (index, piece) in pieces.iter().enumerate() {
         text.push_str(&piece.head);
-        text.push_str(&piece.tail(shown[index]));
-        entries[index].shown_bytes = shown[index].min(piece.body.len());
+        text.push_str(&piece.tail(kept[index]));
+        entries[index].shown_bytes = if piece.is_whole(kept[index]) {
+            piece.body.len()
+        } else {
+            kept[index] + piece.reference_bytes()
+        };
     }
     debug_assert!(text.len() <= budget_bytes);
     Ok(ResultSection { text, entries })
@@ -276,15 +321,19 @@ fn plan_common_level(
 ) -> Result<Vec<usize>, ResultSectionError> {
     let choose = |index: usize, level: usize| -> (usize, usize) {
         let piece = &pieces[index];
-        if piece.body.is_empty() {
-            return (0, 0);
+        let whole = (piece.rest.len(), full[index]);
+        if piece.rest.is_empty() {
+            return whole;
         }
-        let shown = quote_encode(&piece.body, level).1;
-        let cut = piece.cost(shown);
+        let kept = quote_encode(&piece.rest, level).1;
+        if piece.is_whole(kept) {
+            return whole;
+        }
+        let cut = piece.cost(kept);
         if full[index] <= cut {
-            (piece.body.len(), full[index])
+            whole
         } else {
-            (shown, cut)
+            (kept, cut)
         }
     };
     let total_at = |level: usize| -> usize {
@@ -297,7 +346,8 @@ fn plan_common_level(
     if required > budget {
         return Err(ResultSectionError::RequiredOverflow { required, budget });
     }
-    // Invariant: `low` fits, `high` (everything whole) does not.
+    // Invariant: `low` fits, `high` (everything whole) does not. `rest` is the body minus
+    // its references, so its quote is never wider than the whole body's.
     let (mut low, mut high) = (0, full.iter().copied().max().unwrap_or(0));
     while high - low > 1 {
         let middle = low + (high - low) / 2;
@@ -314,41 +364,42 @@ fn plan_common_level(
 
 /// Hand out what the common level leaves. Rounds go over the rows in original order and
 /// each unfinished row is tried once per round with every other row held fixed:
-/// (a) first, the prefix with one more UTF-8 character at its real cost (marker
-/// included); only when that does not fit, (b) the whole body without a marker. The first
-/// that fits is taken and the remainder is updated before the next row. The loop ends at
-/// the first round in which no row advanced, so no row is filled up ahead of the others.
-fn grow_into_leftover(pieces: &[Piece], shown: &mut [usize], fixed: usize, budget: usize) {
+/// (a) first, the excerpt with one more UTF-8 character at its real cost (marker
+/// included; a step that reaches the end of the excerptable text is the whole body); only
+/// when that does not fit, (b) the whole body without a marker. The first that fits is
+/// taken and the remainder is updated before the next row. The loop ends at the first
+/// round in which no row advanced, so no row is filled up ahead of the others.
+fn grow_into_leftover(pieces: &[Piece], kept: &mut [usize], fixed: usize, budget: usize) {
     let mut used = fixed
         + pieces
             .iter()
-            .zip(shown.iter())
-            .map(|(piece, kept)| piece.cost(*kept))
+            .zip(kept.iter())
+            .map(|(piece, at)| piece.cost(*at))
             .sum::<usize>();
     loop {
         let mut progressed = false;
-        for (piece, kept) in pieces.iter().zip(shown.iter_mut()) {
-            if *kept >= piece.body.len() {
+        for (piece, at) in pieces.iter().zip(kept.iter_mut()) {
+            if piece.is_whole(*at) {
                 continue;
             }
-            let current = piece.cost(*kept);
-            let Some(next) = piece.next_step(*kept) else {
+            let current = piece.cost(*at);
+            let Some(next) = piece.next_step(*at) else {
                 continue;
             };
             let one_more = piece.cost(next);
-            let whole = piece.cost(piece.body.len());
+            let whole = piece.cost(piece.rest.len());
             // `used - current` is what the other rows and the fixed part take.
             let others = used - current;
             let chosen = if others + one_more <= budget {
                 Some((next, one_more))
             } else if others + whole <= budget {
-                Some((piece.body.len(), whole))
+                Some((piece.rest.len(), whole))
             } else {
                 None
             };
-            if let Some((new_shown, new_cost)) = chosen {
+            if let Some((new_kept, new_cost)) = chosen {
                 used = others + new_cost;
-                *kept = new_shown;
+                *at = new_kept;
                 progressed = true;
             }
         }
@@ -454,72 +505,24 @@ fn check_values(found: &Matched<'_>, values: &CallValues) -> Result<(), ResultSe
     Ok(())
 }
 
-const ARTIFACT_OPEN: &str = "[Output artifact: ";
-const ARTIFACT_CLOSE: &str = ". Use read with offset/limit or grep. Temporary logs can expire.]";
-const ARTIFACT_COMPLETE: &str = "complete";
-const ARTIFACT_PREFIX_ONLY: &str =
-    "prefix only: capture limit reached; preview is the end of the captured prefix";
+/// The most bytes a trailing reference may take to be kept ahead of the excerpt. A reference
+/// the output layer writes is a few hundred bytes (a path and four counts); a longer
+/// "reference" is an ordinary part of the body.
+const MAX_RESERVED_REFERENCE_BYTES: usize = 512;
 
-fn is_count(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 20 && text.bytes().all(|byte| byte.is_ascii_digit())
+/// The whole trailing artifact token of a result text part, when its length allows keeping
+/// it. This is a rule about the budget, not a judgement of the token: any text that ends
+/// like a reference is kept the same way, inside the quote, and nothing about it is ever
+/// written to a host row.
+fn reserved_reference(text: &str) -> Option<&str> {
+    tools::output::artifact_reference(text)
+        .filter(|reference| reference.len() <= MAX_RESERVED_REFERENCE_BYTES)
 }
 
-/// Whether `token` is, from its first to its last byte, the reference that
-/// `tools::output::artifact_result` writes: an absolute path, the captured and original
-/// byte counts, the capture status and the redaction count, with the fixed closing text.
-/// An empty path, a missing or non-numeric count, another status or any other text makes
-/// it a lookalike. The grammar is the only check there is: nothing records which token
-/// the output layer really issued.
-fn is_issued_artifact_reference(token: &str) -> bool {
-    let Some(inner) = token
-        .strip_prefix(ARTIFACT_OPEN)
-        .and_then(|rest| rest.strip_suffix(ARTIFACT_CLOSE))
-    else {
-        return false;
-    };
-    let Some((rest, redactions)) = inner.rsplit_once("; redacted spans: ") else {
-        return false;
-    };
-    let Some(rest) = [ARTIFACT_COMPLETE, ARTIFACT_PREFIX_ONLY]
-        .iter()
-        .find_map(|status| rest.strip_suffix(&format!("; {status}")))
-    else {
-        return false;
-    };
-    let Some((path, counts)) = rest.rsplit_once("; captured ") else {
-        return false;
-    };
-    let Some((saved, original)) = counts
-        .strip_suffix(" bytes")
-        .and_then(|counts| counts.split_once(" of "))
-    else {
-        return false;
-    };
-    is_count(redactions)
-        && is_count(saved)
-        && is_count(original)
-        && path.starts_with('/')
-        && path.len() > 1
-        && !path.contains(']')
-        && !path.contains("; captured ")
-        && !path.chars().any(needs_escape)
-}
-
-/// The issued artifact references that end the result's text parts, in part order: the
-/// whole trailing token of a part (`tools::output::artifact_reference`) when it is an
-/// issued reference. Nothing else is read from a body: a token anywhere but at the end,
-/// an empty or incomplete one and any lookalike are not references and stay in the quote.
-fn artifact_references(texts: &[&str]) -> Vec<String> {
-    let mut references: Vec<String> = Vec::new();
-    for text in texts {
-        if let Some(token) = tools::output::artifact_reference(text)
-            && is_issued_artifact_reference(token)
-            && !references.iter().any(|known| known == token)
-        {
-            references.push(token.to_string());
-        }
-    }
-    references
+/// The host row between a cut body's quoted head and its quoted trailing references. It
+/// carries one byte count, the references' size, which does not change with the excerpt.
+fn reference_gap_row(reference_bytes: usize) -> String {
+    format!("省略: 以下は末尾の参照 {reference_bytes} bytes\n")
 }
 
 fn check_names(fields: &[(String, FieldValue)], what: &str) -> Result<(), String> {
@@ -662,7 +665,6 @@ fn head_rows(
     found: &Matched<'_>,
     evidence_offset: usize,
     values: Option<&CallValues>,
-    references: &[String],
 ) -> String {
     let status = if found.is_error { "error" } else { "completed" };
     let mut head = format!(
@@ -680,10 +682,6 @@ fn head_rows(
         let mut fields = String::new();
         write_fields(&values.fields, &mut fields);
         head.push_str(&format!(" 記録値={fields}"));
-    }
-    if !references.is_empty() {
-        let quoted: Vec<String> = references.iter().map(|r| json_str(r)).collect();
-        head.push_str(&format!(" 参照=[{}]", quoted.join(",")));
     }
     head.push_str(&format!(
         " 原本=history_read(source=self, offset={evidence_offset})\n"

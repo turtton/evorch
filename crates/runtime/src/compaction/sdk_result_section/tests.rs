@@ -99,6 +99,7 @@ fn host_rows(text: &str) -> Vec<&str> {
     text.lines()
         .filter(|line| !line.starts_with("> "))
         .filter(|line| !line.starts_with("抜粋: "))
+        .filter(|line| !line.starts_with("省略: "))
         .collect()
 }
 
@@ -122,11 +123,20 @@ fn assert_section_shape(section: &ResultSection) {
         .entries
         .iter()
         .filter(|entry| entry.truncated())
-        .map(|entry| format!("抜粋: {}/{} bytes", entry.shown_bytes, entry.original_bytes));
+        .flat_map(|entry| {
+            let marker = format!("抜粋: {}/{} bytes", entry.shown_bytes, entry.original_bytes);
+            let gap = (entry.reference_bytes > 0)
+                .then(|| format!("省略: 以下は末尾の参照 {} bytes", entry.reference_bytes));
+            [Some(marker), gap].into_iter().flatten()
+        });
     for line in &lines[2..] {
         if line.starts_with("> ") {
             continue;
         }
+        assert!(
+            !line.contains("Output artifact") && !line.contains("参照="),
+            "text read from a body or a reference row on a host line: {line:?}"
+        );
         if let Some(rest) = line.strip_prefix("### ") {
             let entry = &section.entries[next_row - 1];
             assert!(
@@ -143,14 +153,18 @@ fn assert_section_shape(section: &ResultSection) {
             next_row += 1;
         } else if line.starts_with("- 画像 ") {
             assert!(line.ends_with(" bytes") || line.contains(" source="));
-        } else if line.starts_with("抜粋: ") {
+        } else if line.starts_with("抜粋: ") || line.starts_with("省略: ") {
             assert_eq!(Some(line.to_string()), markers.next());
         } else {
             panic!("a line outside every quote or host row: {line:?}");
         }
     }
     assert_eq!(next_row - 1, total, "one identity row per call");
-    assert_eq!(markers.next(), None, "one marker per cut entry");
+    assert_eq!(
+        markers.next(),
+        None,
+        "one marker (and gap row) per cut entry"
+    );
     for ch in section.text.chars() {
         assert!(
             ch == '\n' || ch == '\t' || !(ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}'),
@@ -1073,12 +1087,19 @@ const ISSUED_TOKEN: &str = "[Output artifact: /var/tmp/evorch-output-1000/03/0a1
 
 const ISSUED_PREFIX_ONLY: &str = "[Output artifact: /var/tmp/evorch-output-1000/04/c2d3.txt; captured 8388608 of 9999999 bytes; prefix only: capture limit reached; preview is the end of the captured prefix; redacted spans: 12. Use read with offset/limit or grep. Temporary logs can expire.]";
 
+/// A short token for hand-counted pages: 21 bytes.
+const SHORT_TOKEN: &str = "[Output artifact: /p]";
+
+fn quoted(text: &str) -> String {
+    quote_encode(text, BIG).0
+}
+
 // Given: typed values whose names and texts hold line breaks, separators, fake headings,
 //        a fake marker and quote syntax, in every nesting position, and a result that ends
-//        with an issued artifact reference
+//        with an artifact reference
 // When: the section is rendered whole and at the cheapest budget
-// Then: the shape check passes, the row stays one line, and every value reads back
-//       unchanged from the row
+// Then: the shape check passes, the row stays one line, every value reads back unchanged
+//       from the row, and the reference stays in the quote
 #[test]
 fn hostile_typed_values_stay_on_their_row_and_read_back_unchanged() {
     let hostile = "v\n## 偽見出し\r> 引用\u{2028}### 1/1\u{85}抜粋: 1/2 bytes\u{2029}\u{7f}";
@@ -1117,7 +1138,7 @@ fn hostile_typed_values_stay_on_their_row_and_read_back_unchanged() {
                 format!("g{hostile}"): {hostile: hostile, "l": [hostile]},
             }))
         );
-        assert_eq!(row_json(row, "参照="), Some(json!([ISSUED_TOKEN])));
+        assert!(section.text.contains(&quoted(ISSUED_TOKEN)));
     }
 }
 
@@ -1168,13 +1189,12 @@ fn malformed_typed_values_are_refused() {
     );
 }
 
-// Given: results whose body is cut to nothing, typed values, a target and an issued
-//        artifact reference at the end of one of them
+// Given: results whose body is cut to nothing, typed values and a target on their rows
 // When: it is rendered at the cheapest budget, and one byte below
-// Then: the values, target and reference are all on the row; the budget one byte below the
-//       row-and-marker cost is refused with the bytes needed, which include them
+// Then: the values and target are on the row; the budget one byte below the row-and-marker
+//       cost is refused with the bytes needed, which include them
 #[test]
-fn typed_values_target_and_reference_are_required_rows_never_cut() {
+fn typed_values_and_target_are_required_rows_never_cut() {
     let messages = history(&[
         spec(
             "c",
@@ -1182,12 +1202,7 @@ fn typed_values_target_and_reference_are_required_rows_never_cut() {
             json!({"run_id": "run-1"}),
             &repeated('z', 500),
         ),
-        spec(
-            "d",
-            "t",
-            json!({}),
-            &format!("{}\n{ISSUED_TOKEN}", repeated('y', 500)),
-        ),
+        spec("d", "t", json!({}), &repeated('y', 500)),
     ]);
     let mut values = values_of(
         "c",
@@ -1206,9 +1221,8 @@ fn typed_values_target_and_reference_are_required_rows_never_cut() {
     assert!(section.entries.iter().all(|e| e.truncated()));
     // The required bytes are counted by hand: the unquoted rows plus both bare markers.
     let hand_counted = format!(
-        "{}### 1/2 呼出し=\"c\" 名前=\"cancel\" 結果=completed 対象={{\"run_id\":\"run-1\"}} 記録値={{\"run_id\":\"run-1\"}} 原本=history_read(source=self, offset=3)\n抜粋: 0/500 bytes\n### 2/2 呼出し=\"d\" 名前=\"t\" 結果=completed 記録値={{\"n\":12}} 参照=[\"{ISSUED_TOKEN}\"] 原本=history_read(source=self, offset=4)\n抜粋: 0/{} bytes\n",
+        "{}### 1/2 呼出し=\"c\" 名前=\"cancel\" 結果=completed 対象={{\"run_id\":\"run-1\"}} 記録値={{\"run_id\":\"run-1\"}} 原本=history_read(source=self, offset=3)\n抜粋: 0/500 bytes\n### 2/2 呼出し=\"d\" 名前=\"t\" 結果=completed 記録値={{\"n\":12}} 原本=history_read(source=self, offset=4)\n抜粋: 0/500 bytes\n",
         literal_preamble(2),
-        500 + 1 + ISSUED_TOKEN.len()
     );
     assert_eq!(section.text, hand_counted);
     assert_eq!(minimum, hand_counted.len());
@@ -1221,129 +1235,405 @@ fn typed_values_target_and_reference_are_required_rows_never_cut() {
     );
 }
 
-/// The references on a call's row, `None` when the row has no `参照=`.
-fn row_references(section: &ResultSection, call: usize) -> Option<Value> {
-    row_json(host_rows(&section.text)[2 + call], " 参照=")
+// Hand-built pages of "t" calls whose bodies are `n` copies of `ch`, then a line break and
+// `token` when there is one. A cut body shows the marker (`抜粋: kept+token / total`), the
+// quoted head of `kept` bytes, one fixed row with the token's size, and the quoted token.
+
+struct Item {
+    ch: char,
+    n: usize,
+    token: Option<&'static str>,
 }
 
-// Given: a result with no typed values that ends with an issued artifact reference after a
-//        long body
-// When: it is rendered at the cheapest budget, with a little body, and whole
-// Then: the whole token is on the row in every case, before any body byte (the cheapest
-//       form holds it with no excerpt), the cut body never has to carry it, and whole
-//       the token is also in the quoted body
-#[test]
-fn an_issued_reference_is_a_required_row_even_without_typed_values() {
-    let body = format!("{}\n{ISSUED_TOKEN}", "build output line\n".repeat(300));
-    let messages = history(&[
-        spec("a", "shell", json!({"command": "make"}), &body),
-        spec("b", "t", json!({}), "short"),
-    ]);
-    let values = TypedValues::new();
-    let minimum = min_budget(&messages, &values);
-    for budget in [minimum, minimum + 40, minimum + 400, BIG] {
-        let section = render(&messages, budget).unwrap();
-        assert_section_shape(&section);
-        assert_eq!(
-            row_references(&section, 0),
-            Some(json!([ISSUED_TOKEN])),
-            "budget {budget}"
-        );
-        assert_eq!(row_references(&section, 1), None);
-        let in_quote = section
-            .text
-            .lines()
-            .any(|line| line.starts_with("> ") && line.contains(ISSUED_TOKEN));
-        assert_eq!(in_quote, !section.entries[0].truncated());
+impl Item {
+    fn body(&self) -> String {
+        let mut body = repeated(self.ch, self.n);
+        if let Some(token) = self.token {
+            body.push('\n');
+            body.push_str(token);
+        }
+        body
     }
-    assert!(render(&messages, minimum).unwrap().entries[0].truncated());
-    // The row's reference is the first thing counted: it is part of the cheapest form.
-    let row = format!(" 参照=[\"{ISSUED_TOKEN}\"] 原本=");
-    assert!(render(&messages, minimum).unwrap().text.contains(&row));
+
+    /// Bytes of the excerptable text: the body without its token.
+    fn rest_len(&self) -> usize {
+        self.n + usize::from(self.token.is_some())
+    }
+
+    /// The tail for `kept` bytes of the excerptable text; the whole body from `rest_len`.
+    fn tail(&self, kept: usize) -> String {
+        let head = repeated(self.ch, self.n);
+        if kept >= self.rest_len() {
+            return match self.token {
+                Some(token) => format!("> {head}\n> {token}\n"),
+                None => format!("> {head}\n"),
+            };
+        }
+        let token_bytes = self.token.map_or(0, str::len);
+        let total = self.body().len();
+        let mut tail = format!("抜粋: {}/{total} bytes\n", kept + token_bytes);
+        if kept > 0 {
+            tail.push_str(&format!("> {}\n", repeated(self.ch, kept)));
+        }
+        if let Some(token) = self.token {
+            tail.push_str(&format!(
+                "省略: 以下は末尾の参照 {} bytes\n> {token}\n",
+                token.len()
+            ));
+        }
+        tail
+    }
+
+    /// Displayed width at which `kept` bytes of the text fit: the level rule.
+    fn kept_at(&self, level: usize) -> usize {
+        if level >= self.n + 3 {
+            self.rest_len()
+        } else if level < 4 {
+            0
+        } else {
+            level - 3
+        }
+    }
 }
 
-// Given: results whose end looks like an artifact reference but is not one the output layer
-//        writes: empty or blank, cut short, without its opening, with no or non-numeric
-//        counts, another status or closing, a relative, empty or control-character path,
-//        with text after it, or one that only sits earlier in the body
-// When: each is rendered whole and at the cheapest budget
-// Then: none of them reaches a host row (no `参照=`, no `Output artifact` outside a
-//       quote), the shape check passes, and whole the text stays in the quoted body
+fn items_messages(items: &[Item]) -> Vec<Message> {
+    let specs: Vec<Spec> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| spec(IDS[index], "t", json!({}), &item.body()))
+        .collect();
+    history(&specs)
+}
+
+fn items_text(items: &[Item], kept: &[usize]) -> String {
+    let calls = items.len();
+    let mut text = literal_preamble(calls);
+    for (index, item) in items.iter().enumerate() {
+        text.push_str(&literal_head(calls, index + 1));
+        text.push_str(&item.tail(kept[index]));
+    }
+    text
+}
+
+/// The rule written from its statement over the hand-built pages, with every cost taken
+/// from the literal tail: the largest common level that fits, then rounds of (a) one more
+/// character else (b) the whole body. `None` when even the cheapest form does not fit.
+fn reference_kept(items: &[Item], extra: usize) -> Option<Vec<usize>> {
+    let cost = |item: &Item, kept: usize| item.tail(kept).len();
+    let whole = |item: &Item| cost(item, item.rest_len());
+    if items.iter().map(whole).sum::<usize>() <= extra {
+        return Some(items.iter().map(Item::rest_len).collect());
+    }
+    let pick = |item: &Item, level: usize| {
+        let kept = item.kept_at(level);
+        if kept >= item.rest_len() || whole(item) <= cost(item, kept) {
+            item.rest_len()
+        } else {
+            kept
+        }
+    };
+    let total_at =
+        |level: usize| -> usize { items.iter().map(|item| cost(item, pick(item, level))).sum() };
+    if total_at(0) > extra {
+        return None;
+    }
+    let widest = items.iter().map(|item| item.n + 4).max().unwrap();
+    let level = (0..=widest).rev().find(|l| total_at(*l) <= extra).unwrap();
+    let mut kept: Vec<usize> = items.iter().map(|item| pick(item, level)).collect();
+    let mut used: usize = items
+        .iter()
+        .zip(&kept)
+        .map(|(item, k)| cost(item, *k))
+        .sum();
+    loop {
+        let mut progressed = false;
+        for (item, k) in items.iter().zip(kept.iter_mut()) {
+            if *k >= item.rest_len() {
+                continue;
+            }
+            let others = used - cost(item, *k);
+            if others + cost(item, *k + 1) <= extra {
+                used = others + cost(item, *k + 1);
+                *k += 1;
+                progressed = true;
+            } else if others + whole(item) <= extra {
+                used = others + whole(item);
+                *k = item.rest_len();
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return Some(kept);
+        }
+    }
+}
+
+// Given: a 222-byte body: 200 `x`, a line break and a 21-byte reference, rendered alone
+// When: it is rendered at every budget from the cheapest form to the whole page
+// Then: the page is exactly the hand-built one for the largest head that fits, including
+//       the digit boundary of the marker (kept 78 -> 79) and the budget one byte below
+//       the head's cost, which keeps the smaller head; one byte below the whole page cuts;
+//       the cheapest form is refused one byte below. Every cut page has the reference whole
+//       in the quote, a `抜粋: head+reference/222 bytes` marker and the fixed `省略` row
 #[test]
-fn lookalikes_of_an_issued_reference_never_leave_the_quote() {
-    let changed = |from: &str, to: &str| ISSUED_TOKEN.replacen(from, to, 1);
-    let bad: Vec<(&str, String)> = vec![
-        ("empty", "[Output artifact: ]".into()),
-        ("blank", "[Output artifact:   ]".into()),
-        (
-            "cut short",
-            ISSUED_TOKEN[..ISSUED_TOKEN.len() - 12].to_string(),
-        ),
-        ("no brackets", ISSUED_TOKEN[1..ISSUED_TOKEN.len() - 1].to_string()),
-        (
-            "short closing",
-            "[Output artifact: /var/tmp/x; captured 1 of 2 bytes; complete; redacted spans: 0. Use read.]".into(),
-        ),
-        ("no closing text", changed(". Use read with offset/limit or grep. Temporary logs can expire.", "")),
-        ("no redaction count", changed("; redacted spans: 0", "")),
-        ("non-numeric redactions", changed("spans: 0", "spans: x")),
-        ("empty redactions", changed("spans: 0", "spans: ")),
-        ("no counts", changed("; captured 9 of 9 bytes", "")),
-        ("non-numeric count", changed("9 of 9", "x of 9")),
-        ("one count", changed("9 of 9 bytes", "9 bytes")),
-        ("signed count", changed("9 of 9", "-9 of 9")),
-        ("other status", changed("complete", "done")),
-        ("relative path", changed("/var/tmp", "var/tmp")),
-        (
-            "empty path",
-            changed("/var/tmp/evorch-output-1000/03/0a1b.txt", ""),
-        ),
-        ("control in the path", changed("0a1b", "0a\u{7}1b")),
-        ("separator in the path", changed("0a1b", "0a\u{2028}1b")),
-        ("text after it", format!("{ISSUED_TOKEN}x")),
-        ("more lines after it", format!("{ISSUED_TOKEN}\nmore output")),
-        ("twice glued", format!("{ISSUED_TOKEN}{ISSUED_TOKEN}")),
+fn a_cut_body_keeps_its_end_reference_after_the_excerpt_and_budgets_are_exact() {
+    let items = [Item {
+        ch: 'x',
+        n: 200,
+        token: Some(SHORT_TOKEN),
+    }];
+    let messages = items_messages(&items);
+    let fixed = literal_fixed(1);
+    let cheapest = items[0].tail(0).len();
+    assert_eq!(
+        items[0].tail(0),
+        "抜粋: 21/222 bytes\n省略: 以下は末尾の参照 21 bytes\n> [Output artifact: /p]\n"
+    );
+    assert_eq!(
+        items[0].tail(2),
+        "抜粋: 23/222 bytes\n> xx\n省略: 以下は末尾の参照 21 bytes\n> [Output artifact: /p]\n"
+    );
+    let whole = items[0].tail(201);
+    assert_eq!(
+        whole,
+        format!("> {}\n> {SHORT_TOKEN}\n", repeated('x', 200))
+    );
+    assert_eq!(
+        render(&messages, fixed + cheapest - 1).unwrap_err(),
+        ResultSectionError::RequiredOverflow {
+            required: fixed + cheapest,
+            budget: fixed + cheapest - 1
+        }
+    );
+    for extra in cheapest..=whole.len() + 2 {
+        let section = render(&messages, fixed + extra).unwrap();
+        // The largest head whose hand-built page fits, else the whole page.
+        let expected = if whole.len() <= extra {
+            whole.clone()
+        } else {
+            let kept = (0..=200)
+                .rev()
+                .find(|kept| items[0].tail(*kept).len() <= extra)
+                .unwrap();
+            items[0].tail(kept)
+        };
+        assert_eq!(section.text, single_page(&expected), "extra = {extra}");
+        assert_section_shape(&section);
+        assert!(section.text.len() <= fixed + extra);
+        if section.entries[0].truncated() {
+            assert!(section.text.contains(&quoted(SHORT_TOKEN)));
+        }
+    }
+    // Hand-checked points: digits of the marker grow at kept = 79 (21 + 79 = 100).
+    let cost = |kept: usize| items[0].tail(kept).len();
+    assert_eq!(cost(79), cost(78) + 2);
+    assert_eq!(
+        render(&messages, fixed + cost(79) - 1).unwrap().text,
+        single_page(&items[0].tail(78))
+    );
+    assert_eq!(
+        render(&messages, fixed + cost(79)).unwrap().text,
+        single_page(&items[0].tail(79))
+    );
+    assert_eq!(
+        render(&messages, fixed + whole.len() - 1).unwrap().text,
+        single_page(&items[0].tail(135))
+    );
+}
+
+/// The page of a single call "a" with the given tail.
+fn single_page(tail: &str) -> String {
+    format!("{}{}{tail}", literal_preamble(1), literal_head(1, 1))
+}
+
+// Given: two bodies, one with an end reference and one without, in both orders, and every
+//        budget up to the whole page
+// When: each is rendered
+// Then: the page equals the hand-built page of the rule's allocation: the largest common
+//       level, then one character per row per round in original order, (a) before (b);
+//       the cost never falls as the level rises, so no budget is more even than that
+#[test]
+fn budgets_with_references_follow_the_same_rule_as_without() {
+    let batches: [[Item; 2]; 3] = [
+        [
+            Item {
+                ch: 'a',
+                n: 120,
+                token: Some(SHORT_TOKEN),
+            },
+            Item {
+                ch: 'b',
+                n: 150,
+                token: None,
+            },
+        ],
+        [
+            Item {
+                ch: 'a',
+                n: 150,
+                token: None,
+            },
+            Item {
+                ch: 'b',
+                n: 120,
+                token: Some(SHORT_TOKEN),
+            },
+        ],
+        [
+            Item {
+                ch: 'a',
+                n: 60,
+                token: Some(SHORT_TOKEN),
+            },
+            Item {
+                ch: 'b',
+                n: 61,
+                token: Some(SHORT_TOKEN),
+            },
+        ],
     ];
-    for (label, tail) in &bad {
-        let body = format!("{}\n{tail}", "output line\n".repeat(120));
-        let messages = history(&[spec("a", "shell", json!({"command": "x"}), &body)]);
+    for items in &batches {
+        let messages = items_messages(items);
+        let fixed = literal_fixed(2);
+        let whole: usize = items
+            .iter()
+            .map(|item| item.tail(item.rest_len()).len())
+            .sum();
+        for extra in 0..=whole + 2 {
+            let result = render(&messages, fixed + extra);
+            match reference_kept(items, extra) {
+                None => assert!(result.is_err(), "refused at {extra}"),
+                Some(kept) => {
+                    let section = result.unwrap_or_else(|e| panic!("at {extra}: {e}"));
+                    assert_eq!(section.text, items_text(items, &kept), "extra = {extra}");
+                    assert!(section.text.len() <= fixed + extra);
+                    assert_section_shape(&section);
+                }
+            }
+        }
+    }
+}
+
+// Given: a result that ends with an artifact reference of the real or a made-up kind, the
+//        references of both statuses, and one long enough to be an ordinary body
+// When: it is rendered whole and cut to its cheapest form
+// Then: the token is in the quote every time it is short enough (512 bytes), whole, after
+//       the excerpt, and in no host row; there is no reference row; a longer one is just
+//       body text that the excerpt cuts like the rest
+#[test]
+fn an_end_reference_is_kept_in_the_quote_whatever_the_budget() {
+    let pad = "build output line\n".repeat(300);
+    let exactly_512 = format!("[Output artifact: {}]", repeated('p', 512 - 19));
+    let over_512 = format!("[Output artifact: {}]", repeated('p', 512 - 18));
+    assert_eq!((exactly_512.len(), over_512.len()), (512, 513));
+    for (label, token, kept) in [
+        ("issued", ISSUED_TOKEN.to_string(), true),
+        ("prefix only", ISSUED_PREFIX_ONLY.to_string(), true),
+        ("made up", "[Output artifact: ]".to_string(), true),
+        ("exactly the limit", exactly_512, true),
+        ("over the limit", over_512, false),
+    ] {
+        let messages = history(&[
+            spec(
+                "a",
+                "shell",
+                json!({"command": "make"}),
+                &format!("{pad}{token}"),
+            ),
+            spec("b", "t", json!({}), "short"),
+        ]);
         let minimum = min_budget(&messages, &TypedValues::new());
-        for budget in [minimum, BIG] {
+        for budget in [minimum, minimum + 1, minimum + 400, BIG] {
             let section = render(&messages, budget).unwrap();
             assert_section_shape(&section);
             assert_eq!(
-                row_references(&section, 0),
-                None,
-                "{label} at {budget}: {}",
-                section.text
+                section.text.contains(&quoted(&token)),
+                kept || !section.entries[0].truncated(),
+                "{label} at {budget}"
             );
-            for row in host_rows(&section.text) {
-                assert!(!row.contains("Output artifact"), "{label}: {row}");
-            }
+            assert_eq!(
+                section.entries[0].reference_bytes,
+                if kept { token.len() } else { 0 }
+            );
         }
-        let whole = render(&messages, BIG).unwrap();
-        assert!(
-            whole
-                .text
-                .lines()
-                .any(|line| line.starts_with("> ") && line.contains("Output artifact")),
-            "{label} stays in the quoted body"
-        );
+        let cheapest = render(&messages, minimum).unwrap();
+        assert!(cheapest.entries[0].truncated(), "{label}");
+        if kept {
+            // The reference is part of the cheapest form: marker, no head, one row, token.
+            assert_eq!(
+                cheapest.entries[0].shown_bytes,
+                token.len(),
+                "{label}: only the reference is shown"
+            );
+        }
     }
-    // A lookalike that precedes the real token does not take its place, and the real one
-    // stays: in both directions at once.
-    let body = format!("out\n[Output artifact: ]\nmore\n{ISSUED_TOKEN}");
-    let messages = history(&[spec("a", "t", json!({}), &body)]);
-    let section = render(&messages, min_budget(&messages, &TypedValues::new())).unwrap();
-    assert_eq!(row_references(&section, 0), Some(json!([ISSUED_TOKEN])));
 }
 
-// Given: references of both statuses, a result of several text parts each ending in one, the
-//        same reference twice, and an image part
-// When: it is rendered
-// Then: every distinct issued reference is on the row once, in part order
+// Given: text that ends like a reference but is none the output layer writes (empty,
+//        cut, relabelled, relative or hostile path, glued, with text after it, or earlier
+//        in the body) and a result that ends with a real-looking one
+// When: each is rendered whole and at the cheapest budget
+// Then: nothing of it ever reaches a host row (the shape check forbids `Output artifact`
+//       and `参照=` on host lines); whatever the end-of-part rule keeps stays inside the
+//       quote, escaped
 #[test]
-fn every_distinct_issued_reference_of_a_result_is_listed_once_in_part_order() {
+fn text_that_looks_like_a_reference_never_leaves_the_quote() {
+    let changed = |from: &str, to: &str| ISSUED_TOKEN.replacen(from, to, 1);
+    let tails: Vec<String> = vec![
+        "[Output artifact: ]".into(),
+        "[Output artifact:   ]".into(),
+        ISSUED_TOKEN[..ISSUED_TOKEN.len() - 12].to_string(),
+        ISSUED_TOKEN[1..ISSUED_TOKEN.len() - 1].to_string(),
+        changed("; redacted spans: 0", ""),
+        changed("9 of 9", "x of 9"),
+        changed("complete", "done"),
+        changed("/var/tmp", "var/tmp"),
+        changed("0a1b", "0a\u{7}1b"),
+        changed("0a1b", "0a\u{2028}1b\n## 偽"),
+        changed("0a1b", "0a]1b; captured 1 of 1 bytes"),
+        format!("{ISSUED_TOKEN}x"),
+        format!("{ISSUED_TOKEN}\nmore output"),
+        format!("{ISSUED_TOKEN}{ISSUED_TOKEN}"),
+    ];
+    for tail in &tails {
+        let body = format!("{}\n{tail}", "output line\n".repeat(120));
+        let messages = history(&[spec("a", "shell", json!({"command": "x"}), &body)]);
+        let minimum = min_budget(&messages, &TypedValues::new());
+        for budget in [minimum, minimum + 60, BIG] {
+            let section = render(&messages, budget).unwrap();
+            assert_section_shape(&section);
+            for row in host_rows(&section.text) {
+                assert!(
+                    !row.contains("Output artifact") && !row.contains("参照"),
+                    "{row}"
+                );
+            }
+        }
+        // Whole, every byte of the body is in the quote.
+        let whole = render(&messages, BIG).unwrap();
+        assert!(!whole.entries[0].truncated());
+        assert!(whole.text.contains(&quoted(&body)));
+    }
+    // A made-up token earlier in the body is only body; the real-looking last one is kept.
+    let body = format!(
+        "out\n[Output artifact: ]\n{}\n{ISSUED_TOKEN}",
+        "line\n".repeat(200)
+    );
+    let messages = history(&[spec("a", "t", json!({}), &body)]);
+    let cheapest = render(&messages, min_budget(&messages, &TypedValues::new())).unwrap();
+    assert_section_shape(&cheapest);
+    assert!(cheapest.text.contains(&quoted(ISSUED_TOKEN)));
+    assert!(!cheapest.text.contains("[Output artifact: ]"));
+}
+
+// Given: a result of several text parts, each ending in a reference (both statuses, one
+//        repeated), an image part between them, and a part after the last reference
+// When: it is rendered whole and at the cheapest budget
+// Then: whole, the body is verbatim and in order; cut, every part's reference is quoted
+//       in part order after the excerpt, the byte counts add up, and the parts that follow
+//       a reference are not shown
+#[test]
+fn references_of_several_text_parts_are_kept_in_part_order() {
     let mut result = spec("a", "t", json!({}), "");
     result.parts = vec![
         text(format!("first\n{ISSUED_PREFIX_ONLY}")),
@@ -1354,51 +1644,48 @@ fn every_distinct_issued_reference_of_a_result_is_listed_once_in_part_order() {
         },
         text(format!("second\n{ISSUED_TOKEN}")),
         text(format!("third\n{ISSUED_PREFIX_ONLY}")),
-        text("fourth, no reference"),
+        text(format!("fourth: {}", "n".repeat(400))),
     ];
     let messages = history(&[result]);
-    for budget in [BIG, min_budget(&messages, &TypedValues::new())] {
-        let section = render(&messages, budget).unwrap();
-        assert_section_shape(&section);
-        assert_eq!(
-            row_references(&section, 0),
-            Some(json!([ISSUED_PREFIX_ONLY, ISSUED_TOKEN]))
-        );
-    }
-}
+    let whole = render(&messages, BIG).unwrap();
+    assert_section_shape(&whole);
+    assert!(!whole.entries[0].truncated());
+    let body = format!(
+        "first\n{ISSUED_PREFIX_ONLY}\nsecond\n{ISSUED_TOKEN}\nthird\n{ISSUED_PREFIX_ONLY}\nfourth: {}",
+        "n".repeat(400)
+    );
+    assert!(whole.text.contains(&quoted(&body)));
 
-// A tool that returns far more than the model is given inline.
-struct LargeOutput;
-
-#[async_trait::async_trait]
-impl tools::Tool for LargeOutput {
-    fn name(&self) -> &'static str {
-        "read"
-    }
-
-    fn schema(&self) -> Value {
-        json!({"type": "object", "properties": {}})
-    }
-
-    fn permissions(&self) -> tools::Permissions {
-        tools::Permissions::read_only()
-    }
-
-    async fn execute(&self, _args: Value) -> Result<tools::ToolResult, tools::ToolError> {
-        Ok(tools::ToolResult::success("build log line\n".repeat(4000)))
-    }
+    let cheapest = render(&messages, min_budget(&messages, &TypedValues::new())).unwrap();
+    assert_section_shape(&cheapest);
+    let entry = &cheapest.entries[0];
+    let references = 2 * ISSUED_PREFIX_ONLY.len() + ISSUED_TOKEN.len();
+    assert_eq!(entry.reference_bytes, references);
+    assert_eq!(entry.original_bytes, body.len());
+    assert!(entry.truncated());
+    // The cheapest form has no head: the references, in part order, after the fixed rows.
+    assert_eq!(entry.shown_bytes, references);
+    let tail = format!(
+        "抜粋: {references}/{} bytes\n省略: 以下は末尾の参照 {references} bytes\n{}{}{}",
+        body.len(),
+        quoted(ISSUED_PREFIX_ONLY),
+        quoted(ISSUED_TOKEN),
+        quoted(ISSUED_PREFIX_ONLY)
+    );
+    assert!(cheapest.text.ends_with(&tail), "{}", cheapest.text);
+    assert!(!cheapest.text.contains("fourth"));
 }
 
 // Given: a result the tool executor really returned for a large output (it saves the whole
-//        output as an artifact and ends the text with its reference), in a
-//        process whose output store is a temporary directory
+//        output as an artifact and ends the text with its reference), in a process whose
+//        output store is a temporary directory
 // When: the batch is rendered at the cheapest budget and at several budgets above it
-// Then: the reference the output layer wrote is on the row every time, whatever part of
-//       the body is cut; and it is a token this renderer accepts as issued
+// Then: the reference the output layer wrote is quoted whole after the excerpt every time,
+//       and never on a host row
 #[test]
-fn a_reference_the_output_layer_really_issued_survives_every_excerpt() {
+fn a_reference_the_output_layer_really_issued_stays_in_the_quote() {
     const CHILD: &str = "EVORCH_SDK_RESULT_SECTION_REAL_ARTIFACT";
-    let name = "compaction::sdk_result_section::tests::a_reference_the_output_layer_really_issued_survives_every_excerpt";
+    let name = "compaction::sdk_result_section::tests::a_reference_the_output_layer_really_issued_stays_in_the_quote";
     if std::env::var_os(CHILD).is_none() {
         // The output store is process-global; run the real return path in a child whose
         // store is a temporary directory.
@@ -1439,6 +1726,10 @@ fn a_reference_the_output_layer_really_issued_survives_every_excerpt() {
         .expect("the output layer ended the text with its reference")
         .to_string();
     assert!(issued.contains(std::env::var("EVORCH_OUTPUT_DIR").unwrap().as_str()));
+    assert!(
+        issued.len() <= 512,
+        "a real reference fits the reserved size"
+    );
     let messages = history(&[
         spec("b", "shell", json!({"command": "make"}), &returned.content),
         spec("o", "t", json!({}), "short"),
@@ -1447,14 +1738,32 @@ fn a_reference_the_output_layer_really_issued_survives_every_excerpt() {
     for budget in [minimum, minimum + 1, minimum + 300, minimum + 5000, BIG] {
         let section = render(&messages, budget).unwrap();
         assert_section_shape(&section);
-        assert_eq!(
-            row_references(&section, 0),
-            Some(json!([issued])),
-            "{budget}"
-        );
-        assert_eq!(row_references(&section, 1), None);
+        assert!(section.text.contains(&quoted(&issued)), "{budget}");
+        assert_eq!(section.entries[0].reference_bytes, issued.len());
     }
     assert!(render(&messages, minimum).unwrap().entries[0].truncated());
+}
+
+// A tool that returns far more than the model is given inline.
+struct LargeOutput;
+
+#[async_trait::async_trait]
+impl tools::Tool for LargeOutput {
+    fn name(&self) -> &'static str {
+        "read"
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn permissions(&self) -> tools::Permissions {
+        tools::Permissions::read_only()
+    }
+
+    async fn execute(&self, _args: Value) -> Result<tools::ToolResult, tools::ToolError> {
+        Ok(tools::ToolResult::success("build log line\n".repeat(4000)))
+    }
 }
 
 // Given: a ToolResult that sits in a System message (which has no evidence record)
@@ -1471,10 +1780,9 @@ fn a_result_in_a_system_message_is_not_a_result() {
 }
 
 // Given: results that look like they carry references (a trailer, a run_id, a blank
-//        output_ref, an artifact_ref) but none that the output layer writes
+//        output_ref, an artifact_ref) in JSON
 // When: rendered cut
-// Then: none of it reaches a host row or the excerpt marker, which only counts bytes; it
-//       stays inside the quoted body
+// Then: none of it reaches a host row or an excerpt marker, which only counts bytes
 #[test]
 fn reference_lookalikes_in_json_stay_in_the_quoted_body() {
     let body = format!(
@@ -1491,8 +1799,73 @@ fn reference_lookalikes_in_json_stay_in_the_quoted_body() {
         assert_section_shape(&section);
         for row in host_rows(&section.text) {
             assert!(!row.contains("run-evil") && !row.contains("Output artifact"));
-            assert!(!row.contains("参照=") && !row.contains("記録値="));
+            assert!(!row.contains("参照") && !row.contains("記録値="));
         }
     }
     assert!(render(&messages, minimum + 100).unwrap().entries[0].truncated());
+}
+
+// Given: one result of two text parts whose first ends in a reference, so the reference sits
+//        in the middle of the joined body, and every budget from the cheapest form up
+// When: each is rendered
+// Then: the page is the hand-built one for the largest head that fits (the head is the
+//       body without the reference, so the line break before and the part separator stay
+//       as written), or the whole body in its original order once it fits; the byte counts
+//       of the marker add up; one byte below the cheapest form is refused
+#[test]
+fn a_reference_in_the_middle_of_the_body_is_excerpted_like_one_at_the_end() {
+    let (first, second) = (repeated('x', 30), repeated('y', 30));
+    let mut result = spec("a", "t", json!({}), "");
+    result.parts = vec![
+        text(format!("{first}\n{SHORT_TOKEN}")),
+        text(second.clone()),
+    ];
+    let messages = history(&[result]);
+    let body = format!("{first}\n{SHORT_TOKEN}\n{second}");
+    let rest = format!("{first}\n\n{second}");
+    assert_eq!((body.len(), rest.len()), (83, 62));
+    // Quoting written for these ASCII lines: every line quoted, a last line ended.
+    let quote = |text: &str| -> String {
+        text.split_inclusive('\n')
+            .map(|line| {
+                let end = if line.ends_with('\n') { "" } else { "\n" };
+                format!("> {line}{end}")
+            })
+            .collect()
+    };
+    let tail = |kept: usize| -> String {
+        format!(
+            "抜粋: {}/83 bytes\n{}省略: 以下は末尾の参照 21 bytes\n{}",
+            kept + 21,
+            quote(&rest[..kept]),
+            quote(SHORT_TOKEN)
+        )
+    };
+    let whole = quote(&body);
+    let fixed = literal_fixed(1);
+    let cheapest = tail(0).len();
+    assert!(cheapest < whole.len());
+    assert_eq!(
+        render(&messages, fixed + cheapest - 1).unwrap_err(),
+        ResultSectionError::RequiredOverflow {
+            required: fixed + cheapest,
+            budget: fixed + cheapest - 1
+        }
+    );
+    for extra in cheapest..=whole.len() + 2 {
+        let section = render(&messages, fixed + extra).unwrap();
+        assert_section_shape(&section);
+        let expected = if whole.len() <= extra {
+            whole.clone()
+        } else {
+            let kept = (0..rest.len())
+                .rev()
+                .find(|kept| tail(*kept).len() <= extra)
+                .unwrap();
+            assert_eq!(section.entries[0].shown_bytes, kept + 21, "extra = {extra}");
+            tail(kept)
+        };
+        assert_eq!(section.text, single_page(&expected), "extra = {extra}");
+        assert_eq!(section.entries[0].original_bytes, 83);
+    }
 }
