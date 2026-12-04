@@ -32,10 +32,14 @@ pub(super) fn catalog_of(tools: &[ToolSpec]) -> Vec<CatalogTool> {
 
 /// What identifies a content block of an assistant message, whether the SDK reported it as a
 /// stream result or the CLI wrote it to its transcript: its kind and the content the host
-/// records. Opaque provider state (`redacted_thinking`) has none.
+/// records. Opaque provider state (`redacted_thinking`) is a block like any other here: its
+/// presence and payload must be in the copy too, though the host records nothing of it.
 pub(super) fn block_key(block: &Value) -> Option<String> {
     match block["type"].as_str()? {
-        "redacted_thinking" => None,
+        "redacted_thinking" => Some(format!(
+            "redacted_thinking:{}",
+            block["data"].as_str().unwrap_or_default()
+        )),
         "text" => Some(format!(
             "text:{}",
             block["text"].as_str().unwrap_or_default()

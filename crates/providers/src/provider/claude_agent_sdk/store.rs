@@ -395,22 +395,26 @@ pub(super) enum Transcript {
 /// Reads the transcript copy of `session_id` under `config_dir`. The CLI writes one JSON
 /// object per line; every line must parse, since a truncated or damaged line means the
 /// copy is not what the SDK wrote.
-pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript {
+fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transcript> {
     let file = format!("{session_id}.jsonl");
     let projects = config_dir.join("projects");
     let Ok(entries) = std::fs::read_dir(projects) else {
-        return Transcript::Missing;
+        return Err(Transcript::Missing);
     };
     let Some(path) = entries
         .flatten()
         .map(|entry| entry.path().join(&file))
         .find(|path| path.is_file())
     else {
-        return Transcript::Missing;
+        return Err(Transcript::Missing);
     };
-    match std::fs::read_to_string(&path) {
+    std::fs::read_to_string(&path).map_err(|error| Transcript::Unreadable(error.to_string()))
+}
+
+pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript {
+    match transcript_text(config_dir, session_id) {
         Ok(text) => position_of(&text).map_or_else(Transcript::Unreadable, Transcript::Found),
-        Err(error) => Transcript::Unreadable(error.to_string()),
+        Err(other) => other,
     }
 }
 
@@ -424,16 +428,17 @@ pub(super) fn confirmed_position(
     message_id: &str,
     blocks: &[String],
 ) -> Result<SdkPosition, String> {
-    let Transcript::Found(found) = read_transcript(config_dir, session_id) else {
-        return Err("the transcript copy is missing or unreadable".into());
-    };
+    // One read: the fingerprint and the blocks are of the same bytes.
+    let text = transcript_text(config_dir, session_id)
+        .map_err(|_| "the transcript copy is missing or unreadable".to_owned())?;
+    let found = position_of(&text)?;
     if found.last_assistant_id.as_deref() != Some(message_id) {
         return Err(format!(
             "the copy ends at {:?}, the confirmed response is {message_id}",
             found.last_assistant_id
         ));
     }
-    let held = blocks_of(config_dir, session_id, message_id)?;
+    let held = blocks_in(&text, message_id);
     if held != blocks {
         return Err(format!(
             "the copy holds {} of the {} blocks of {message_id}",
@@ -442,18 +447,6 @@ pub(super) fn confirmed_position(
         ));
     }
     Ok(found)
-}
-
-fn blocks_of(config_dir: &Path, session_id: &str, message_id: &str) -> Result<Vec<String>, String> {
-    let file = format!("{session_id}.jsonl");
-    let path = std::fs::read_dir(config_dir.join("projects"))
-        .map_err(|error| error.to_string())?
-        .flatten()
-        .map(|entry| entry.path().join(&file))
-        .find(|path| path.is_file())
-        .ok_or_else(|| "the transcript copy is missing".to_owned())?;
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    Ok(blocks_in(&text, message_id))
 }
 
 /// The content blocks of assistant message `message_id`, in file order, as the keys
@@ -780,6 +773,34 @@ mod tests {
         // No copy at all.
         let nothing = tempfile::tempdir().unwrap();
         assert!(confirmed_position(nothing.path(), "s", "msg_2", &reported_blocks()).is_err());
+    }
+
+    #[test]
+    fn an_opaque_block_of_the_response_must_be_in_the_copy_too() {
+        const OPAQUE: &str = r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_2","role":"assistant","content":[{"type":"redacted_thinking","data":"opaque-payload"}]}}"#;
+        const TEXT: &str = r#"{"type":"assistant","uuid":"a3","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"the answer"}]}}"#;
+        let reported: Vec<String> = [
+            serde_json::json!({"type":"redacted_thinking","data":"opaque-payload"}),
+            serde_json::json!({"type":"text","text":"the answer"}),
+        ]
+        .iter()
+        .map(|block| super::super::convert::block_key(block).unwrap())
+        .collect();
+        let whole = copy_with(&[USER_1, ASSISTANT_1, USER_2, OPAQUE, TEXT]);
+        assert!(confirmed_position(whole.path(), "s", "msg_2", &reported).is_ok());
+        // Valid JSONL, the right ID, the visible block present: only the opaque line is missing.
+        let without = copy_with(&[USER_1, ASSISTANT_1, USER_2, TEXT]);
+        let why = confirmed_position(without.path(), "s", "msg_2", &reported).unwrap_err();
+        assert!(why.contains("1 of the 2 blocks"), "{why}");
+        // The payload is part of the match.
+        let other = copy_with(&[
+            USER_1,
+            ASSISTANT_1,
+            USER_2,
+            &OPAQUE.replace("opaque-payload", "another"),
+            TEXT,
+        ]);
+        assert!(confirmed_position(other.path(), "s", "msg_2", &reported).is_err());
     }
 
     #[test]
