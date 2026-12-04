@@ -541,9 +541,11 @@ async fn seal_chat(
     writer: &storage::StorageHandle,
     old_build: String,
     quiesce: bool,
+    during_stop: impl FnOnce(),
 ) -> storage::recovery::restart::RestartTransaction {
     use storage::recovery::restart::{RestartPurpose, clean_stop::SealCommit};
     let attempt = old.begin_clean_stop().unwrap();
+    during_stop();
     let budget = std::time::Duration::from_secs(24 * 60 * 60);
     if quiesce {
         old.wait_quiesced().await.unwrap();
@@ -609,7 +611,7 @@ async fn cold_boot(changed_read: bool) -> Restarted {
     let mut events = rig.bus.subscribe();
     let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
     let mut restarted =
-        cold_boot_of(rig, run, original, session_before, changed_read, true, &[]).await;
+        cold_boot_of(rig, run, original, session_before, changed_read, &[], || {}).await;
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     restarted
 }
@@ -645,8 +647,8 @@ async fn cold_boot_of(
     original: Recorded,
     session_before: Value,
     changed_read: bool,
-    quiesce: bool,
     children: &[RunId],
+    during_stop: impl FnOnce(),
 ) -> Restarted {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let config = storage::StorageConfig {
@@ -664,7 +666,8 @@ async fn cold_boot_of(
         &identity,
         &rig.db.as_ref().unwrap().handle(),
         "predecessor-build".into(),
-        quiesce,
+        true,
+        during_stop,
     )
     .await;
     assert_eq!(sealed.components.len(), 1, "{sealed:?}");
@@ -801,6 +804,7 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         &rig.db.as_ref().unwrap().handle(),
         "predecessor-build".into(),
         false,
+        || {},
     )
     .await;
     assert!(
@@ -824,6 +828,121 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         "nothing more reached the model"
     );
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: a chat whose last step called a host tool that was held for approval when a clean stop
+// began, and whose approval was answered during the stop, so that the call completed on the host
+// and the run parked at the safe point with every result recorded while its SDK session never
+// received them; the stop is sealed and a new process cold-boots from it
+// When: the run is activated and goes on to its next request
+// Then: it is the completed-batch case of that cold restart: the run ends before anything is sent
+// or launched, its reason (which a parent's model reads) carries what to do and no boundary
+// text, the user is told by one diagnostic which cold restart (its boundary and run) the case was
+// found for, and no stored call was dispatched again (the bus was followed from before activation
+// without losing an event).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_of_a_completed_batch_is_reported_by_diagnostic_and_dispatches_nothing() {
+    let mut registry = None;
+    let rig = Rig::start_with(gate_on_read(&mut registry))
+        .await
+        .with_storage();
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            run_config(),
+        )
+        .unwrap();
+    until_approval(&mut events).await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    let sent_before = rig.mock.requests().len();
+    assert_eq!(rig.executed.count(), 0);
+    let answer = || {
+        let pending = registry.list_pending(None, 1).pop().unwrap();
+        registry
+            .resolve(
+                &pending.id,
+                pending.revision,
+                sandbox::approval::ApprovalDecision::Approve,
+                sandbox::approval::ApprovalProvenance::DESKTOP,
+            )
+            .unwrap();
+    };
+    let mut restarted = cold_boot_of(rig, run, original, Value::Null, false, &[], answer).await;
+    let rig = &restarted.rig;
+    let copy = rig.copy_of(run).expect("the run has a copy");
+    let stored: Vec<String> = binding_of(&copy)["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(stored.len(), 1, "the batch was open when the SDK stopped");
+    assert_eq!(binding_of(&copy)["sdk"], Value::Null);
+    assert_eq!(
+        rig.executed.count(),
+        1,
+        "the call completed before the stop"
+    );
+    until_phase(&mut restarted.events, run, AgentRunPhase::Error).await;
+
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was lost");
+    let reason = error_reason(&seen);
+    for needle in [
+        "Start a new run or thread to continue",
+        "finished on the host",
+        "Recovery:",
+        "cannot be resumed",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert!(!reason.contains("boundary"), "{reason:?}");
+    let diagnostics: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(d) if d.source == "providers.claude_agent_sdk" => {
+                Some(d)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].run_id, Some(run.to_string()));
+    assert!(
+        diagnostics[0].detail.contains(&format!(
+            " of {run} (cold): the completed tool batch was not returned to the session"
+        )),
+        "{:?}",
+        diagnostics[0].detail
+    );
+    assert!(
+        !reason.contains(&diagnostics[0].detail),
+        "the diagnostic is not in the reason"
+    );
+    for event in &seen {
+        if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) =
+            &event.kind
+        {
+            assert!(!stored.contains(call_id), "{call_id} was dispatched again");
+        }
+    }
+    restarted.rig.settle().await;
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before,
+        "nothing reached the model"
+    );
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call was not run again"
+    );
+    assert!(restarted.rig.children().is_empty());
 }
 
 async fn until_waiting_with(events: &mut event_bus::EventReceiver, run: RunId, needle: &str) {
@@ -878,7 +997,7 @@ async fn a_run_held_in_a_wait_when_the_core_stopped_is_refused_once_the_wait_end
     let original = rig.mock.requests().last().unwrap().clone();
 
     let mut restarted =
-        cold_boot_of(rig, parent, original, Value::Null, false, true, &[child]).await;
+        cold_boot_of(rig, parent, original, Value::Null, false, &[child], || {}).await;
     until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
     assert_eq!(restarted.rig.mock.requests().len(), sent_before);
 
