@@ -11,8 +11,8 @@ impl LoopState {
     ) -> Self {
         let weak = Arc::downgrade(&runtime.shared);
         let project = runtime.shared.run_project(&config);
-        let mut shared =
-            crate::runtime::loop_shared_for(&weak, project.as_deref(), None).expect("runtime held");
+        let mut shared = crate::runtime::loop_shared_for(&weak, project.as_deref(), None, None)
+            .expect("runtime held");
         shared.resolve_compaction().await;
         let image_model = shared
             .model

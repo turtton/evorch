@@ -244,8 +244,9 @@ impl SettingsArea {
         &self,
         root: &std::path::Path,
     ) -> Option<workbench_protocol::namespaces::settings::ProjectRoleProfileView> {
-        let known = lock(&self.inner.as_ref()?.state).profiles.clone();
-        project_profile::view(root, &known)
+        let inner = self.inner.as_ref()?;
+        let known = lock(&inner.state).profiles.clone();
+        project_profile::view(root, inner.store.dir(), &known)
     }
 
     /// A service over `parts`; what the bootstrap does and what a test of the
@@ -709,12 +710,14 @@ impl Inner {
             });
         };
         let store = self.store.clone();
+        let protected = store.dir().to_path_buf();
         let guard = self.writer.clone().lock_owned().await;
         let revision = Self::blocking(move || {
             let _writer = guard;
             project_profile::save(
                 &store,
                 &root,
+                &protected,
                 &set.expected_project_config_revision,
                 set.profile.as_deref(),
                 &apply,

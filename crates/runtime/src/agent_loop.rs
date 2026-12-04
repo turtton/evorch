@@ -444,11 +444,12 @@ pub(crate) async fn run_agent(
             .as_ref()
             .map_or(&[][..], |basis| basis.models.as_slice())
     });
-    let mut loop_shared =
-        crate::runtime::loop_shared_for(&shared, project.as_deref(), review_entries)?;
-    if let Some(model) = &task.recovery_model {
-        loop_shared.model = Arc::clone(model);
-    }
+    let mut loop_shared = crate::runtime::loop_shared_for(
+        &shared,
+        project.as_deref(),
+        review_entries,
+        task.recovery_model.as_ref(),
+    )?;
     loop_shared.resolve_compaction().await;
     let runtime = crate::AgentRuntime::from_weak(&shared)?;
     let image_model = loop_shared

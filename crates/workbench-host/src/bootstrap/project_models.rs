@@ -175,7 +175,7 @@ impl ProjectModelRegistry {
         candidate: &str,
         runtime: runtime::AgentRuntime,
     ) -> Result<crate::areas::ProjectModelsPublish, String> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = root.to_path_buf();
         let composed = (self.compose)(&root, Some(candidate))?;
         let this = self.clone();
         Ok(Box::new(move || {

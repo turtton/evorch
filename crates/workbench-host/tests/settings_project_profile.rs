@@ -72,15 +72,27 @@ struct Fixture {
 
 impl Fixture {
     fn new(user_text: &str) -> Self {
+        Self::with_projects(user_text, |_| Vec::new())
+    }
+
+    /// The two projects of every test, registered by their canonical paths as registration
+    /// stores them, and the given ones.
+    fn with_projects(
+        user_text: &str,
+        more: impl FnOnce(&Path) -> Vec<(&'static str, PathBuf)>,
+    ) -> Self {
         let user = tempfile::tempdir().unwrap();
         std::fs::write(user.path().join("config.toml"), user_text).unwrap();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let mut projects = StaticProjects::default();
-        projects.insert(&common::project(), first.path().to_path_buf());
+        projects.insert(&common::project(), first.path().canonicalize().unwrap());
+        for (id, path) in more(user.path()) {
+            projects.insert(&ProjectId::new(id).unwrap(), path);
+        }
         projects.insert(
             &ProjectId::new("project-2").unwrap(),
-            second.path().to_path_buf(),
+            second.path().canonicalize().unwrap(),
         );
         let applied: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
         let composed: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -581,12 +593,13 @@ async fn a_change_made_while_the_models_compose_is_a_conflict_and_is_kept() {
     assert!(f.applied.lock().unwrap().is_empty());
 }
 
-// Given: the project's directories checked and opened, and then (while the models compose) the
-//        configuration directory replaced by a link to a place outside the project
-// When: the selection is written
-// Then: the write goes through the directory that was opened, and the outside place stays empty
+// Given: the project's configuration directory held by a save, which is moved away while the
+//        models compose and replaced by a link to a place outside the project
+// When: the selection would be written
+// Then: the save is a conflict: nothing is written through the held directory or the link,
+//       the moved directory keeps its original text, and no model is handed over
 #[tokio::test(flavor = "multi_thread")]
-async fn a_directory_swapped_for_a_link_after_the_check_is_not_followed() {
+async fn a_directory_moved_while_the_models_compose_is_a_conflict() {
     let mut f = Fixture::new(USER);
     let root = f.root();
     write_project_file(&root, "# mine\n");
@@ -597,14 +610,182 @@ async fn a_directory_swapped_for_a_link_after_the_check_is_not_followed() {
         std::os::unix::fs::symlink(&place, root.join(".agents")).unwrap();
     }));
     let revision = f.view(&root).revision;
-    let (state, message) = f
+    let (state, _) = f
         .select("swap", "project-1", Some("cheap"), &revision)
         .await
         .unwrap();
-    assert_eq!(state, OperationState::Ready, "{message}");
+    failed_with(&state, ErrorCode::StaleRevision);
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
-    let moved = std::fs::read_to_string(root.join(".agents-moved/evorch/config.toml")).unwrap();
-    assert!(moved.contains("role_profile = \"cheap\""), "{moved}");
+    let moved = root.join(".agents-moved/evorch");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("config.toml")).unwrap(),
+        "# mine\n"
+    );
+    assert_eq!(
+        std::fs::read_dir(moved).unwrap().count(),
+        1,
+        "no temporary file"
+    );
+    assert!(f.applied.lock().unwrap().is_empty());
+}
+
+// Given: the same configuration directory replaced, while the models compose, by another plain
+//        directory that holds the same text (so that the revision alone cannot tell)
+// When: the selection would be written
+// Then: the save is a conflict, and neither directory is changed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_replaced_by_one_with_the_same_text_is_a_conflict() {
+    let mut f = Fixture::new(USER);
+    let root = f.root();
+    write_project_file(&root, "# mine\n");
+    *f.during.lock().unwrap() = Some(Box::new(|root| {
+        std::fs::rename(root.join(".agents"), root.join(".agents-old")).unwrap();
+        write_project_file(root, "# mine\n");
+    }));
+    let revision = f.view(&root).revision;
+    let (state, _) = f
+        .select("twin", "project-1", Some("cheap"), &revision)
+        .await
+        .unwrap();
+    failed_with(&state, ErrorCode::StaleRevision);
+    assert_eq!(f.project_file(&root).unwrap(), "# mine\n");
+    let old = root.join(".agents-old/evorch/config.toml");
+    assert_eq!(std::fs::read_to_string(old).unwrap(), "# mine\n");
+    assert!(f.applied.lock().unwrap().is_empty());
+}
+
+// Given: a project with no configuration directory yet, whose root is moved away while the
+//        models compose and replaced by another directory
+// When: the first selection would create the directory
+// Then: nothing is created in the moved root, and the save is a conflict
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_moved_before_the_directory_is_created_gets_nothing() {
+    let mut f = Fixture::new(USER);
+    let root = f.root();
+    let moved = f.second.path().join("moved-root");
+    let target = moved.clone();
+    *f.during.lock().unwrap() = Some(Box::new(move |root| {
+        std::fs::rename(root, &target).unwrap();
+        std::fs::create_dir(root).unwrap();
+    }));
+    let revision = f.view(&root).revision;
+    let (state, _) = f
+        .select("moved", "project-1", Some("cheap"), &revision)
+        .await
+        .unwrap();
+    failed_with(&state, ErrorCode::StaleRevision);
+    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    assert!(f.applied.lock().unwrap().is_empty());
+}
+
+// Given: a registered root, and one of its ancestors, that became links after registration
+// When: the view is read and a selection is attempted
+// Then: the link's destination is not shown, written or published to
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registered_root_or_ancestor_that_became_a_link_is_not_followed() {
+    let base = tempfile::tempdir().unwrap();
+    let base_path = base.path().canonicalize().unwrap();
+    let ancestor = base_path.join("ancestor");
+    let project = ancestor.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    write_project_file(&project, "role_profile = \"wide\"\n");
+    let mut f = Fixture::with_projects(USER, |_| vec![("project-3", project.clone())]);
+    let revision = f.view(&project).revision;
+
+    let elsewhere = base_path.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    write_project_file(&elsewhere, "role_profile = \"cheap\"\n");
+
+    std::fs::rename(&project, base_path.join("project-moved")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &project).unwrap();
+    assert!(f.settings.project_role_profile(&project).is_none());
+    let (state, _) = f
+        .select("root-link", "project-3", Some("cheap"), &revision)
+        .await
+        .unwrap();
+    failed_with(&state, ErrorCode::InvalidRequest);
+
+    std::fs::remove_file(&project).unwrap();
+    std::fs::rename(base_path.join("project-moved"), &project).unwrap();
+    std::fs::rename(&ancestor, base_path.join("ancestor-moved")).unwrap();
+    std::os::unix::fs::symlink(base_path.join("ancestor-moved"), &ancestor).unwrap();
+    assert!(f.settings.project_role_profile(&project).is_none());
+    let (state, _) = f
+        .select("ancestor-link", "project-3", Some("cheap"), &revision)
+        .await
+        .unwrap();
+    failed_with(&state, ErrorCode::InvalidRequest);
+
+    assert_eq!(
+        f.project_file(&elsewhere).unwrap(),
+        "role_profile = \"cheap\"\n"
+    );
+    assert_eq!(
+        f.project_file(&base_path.join("ancestor-moved/project"))
+            .unwrap(),
+        "role_profile = \"wide\"\n"
+    );
+    assert!(f.applied.lock().unwrap().is_empty());
+}
+
+// Given: a project registered through its canonical path (what registering through a link
+//        stores), a project that is the core's own configuration directory, one inside it, and
+//        one that merely contains it
+// When: each selects a role configuration
+// Then: the first is written where it was registered; the two that would keep their file in
+//       the core's directory are refused and not read; the one that contains it works
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_inside_the_core_configuration_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let base_path = base.path().canonicalize().unwrap();
+    let real = base_path.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = base_path.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let stored = alias.canonicalize().unwrap();
+    let container = std::env::temp_dir().canonicalize().unwrap();
+    let mut f = Fixture::with_projects(USER, |user| {
+        let user = user.canonicalize().unwrap();
+        std::fs::create_dir(user.join("inside")).unwrap();
+        vec![
+            ("project-3", stored),
+            ("project-4", user.clone()),
+            ("project-5", user.join("inside")),
+            ("project-6", container.clone()),
+        ]
+    });
+    let revision = f.view(&real).revision;
+    let (state, message) = f
+        .select("alias", "project-3", Some("cheap"), &revision)
+        .await
+        .unwrap();
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert!(f.project_file(&real).unwrap().contains("cheap"));
+
+    let user = f.user.path().canonicalize().unwrap();
+    for (index, (id, root)) in [
+        ("project-4", user.clone()),
+        ("project-5", user.join("inside")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(f.settings.project_role_profile(&root).is_none());
+        let (state, _) = f
+            .select(
+                &format!("core-{index}"),
+                id,
+                Some("cheap"),
+                &config_revision_of_nothing(),
+            )
+            .await
+            .unwrap();
+        failed_with(&state, ErrorCode::InvalidRequest);
+        assert!(f.project_file(&root).is_none());
+    }
+    let container = std::env::temp_dir().canonicalize().unwrap();
+    assert!(f.settings.project_role_profile(&container).is_some());
 }
 
 // Given: a project that has no configuration directory yet, which is replaced by a link to a

@@ -310,6 +310,11 @@ impl ConfigStore {
         self.dir.join(CONFIG_FILE)
     }
 
+    /// The core's own configuration directory, which no project may be.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn options(&self) -> LoadOptions {
         LoadOptions {
             user_config_dir: Some(self.dir.clone()),

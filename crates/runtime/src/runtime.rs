@@ -4766,18 +4766,24 @@ pub(crate) fn loop_shared(
     shared: &Weak<Shared>,
     project: Option<&project::ProjectContext>,
 ) -> Option<LoopShared> {
-    loop_shared_for(shared, project, Some(&[]))
+    loop_shared_for(shared, project, Some(&[]), None)
 }
 
 pub(crate) fn loop_shared_for(
     shared: &Weak<Shared>,
     project: Option<&project::ProjectContext>,
     review_entries: Option<&[config::ChainEntryConfig]>,
+    fixed_model: Option<&Arc<dyn AgentModel>>,
 ) -> Option<LoopShared> {
     shared.upgrade().map(|shared| {
-        let model = project.map_or_else(
-            || Arc::clone(&shared.model),
-            |project| Arc::clone(&project.model),
+        let model = fixed_model.map_or_else(
+            || {
+                project.map_or_else(
+                    || Arc::clone(&shared.model),
+                    |project| Arc::clone(&project.model),
+                )
+            },
+            Arc::clone,
         );
         let startup_model = model
             .invocation_snapshot()

@@ -584,9 +584,13 @@ impl AgentRuntime {
             mcp
         };
         let project = self.shared.run_project(config);
-        let shared =
-            super::loop_shared_for(&Arc::downgrade(&self.shared), project.as_deref(), None)
-                .ok_or_else(|| error("no runtime"))?;
+        let shared = super::loop_shared_for(
+            &Arc::downgrade(&self.shared),
+            project.as_deref(),
+            None,
+            None,
+        )
+        .ok_or_else(|| error("no runtime"))?;
         // The actual restored loop registers this same frozen catalog before
         // composing tools. No discovery, credentials or mutable live catalog.
         let raw = crate::agent_loop::tool_catalog::restored_specs(&shared.executor, mcp)
