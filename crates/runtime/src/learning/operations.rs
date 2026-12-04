@@ -340,6 +340,7 @@ pub(crate) fn operation(
         sources: candidate.sources.clone(),
         replacement,
         reason: candidate.reason.clone(),
+        file: None,
     })
 }
 

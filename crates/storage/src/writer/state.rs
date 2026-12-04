@@ -503,6 +503,10 @@ pub(super) fn run_writer_with_index(
                 let result = crate::learning_jobs::write(&state.conn, write);
                 let _ = reply.send(result);
             }
+            Ok(Command::FileProposal(write, at_ns, reply)) => {
+                let result = crate::file_proposals::write(&state.conn, write, at_ns);
+                let _ = reply.send(result);
+            }
             Ok(Command::SaveThreadStartState(start, reply)) => {
                 let result = save_thread_start(&state.conn, &start);
                 let _ = reply.send(result);
