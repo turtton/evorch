@@ -415,7 +415,12 @@ pub struct UsageCells {
     pub cost: f64,
     /// Some tokens had no known price, or some requests reported no usage.
     pub lower_bound: bool,
+    /// Part of the cost is an approximation (rolled-up days at current prices).
+    pub approximate: bool,
+    /// Mean first-token time over the requests that observed one.
     pub ttft_ms: Option<u64>,
+    /// How many requests `ttft_ms` is the mean of.
+    pub ttft_count: u64,
 }
 
 impl UsageCells {
@@ -446,9 +451,27 @@ impl UsageCells {
         (total > 0 && self.cost > 0.0).then(|| self.cost / total as f64 * 1_000_000.0)
     }
 
-    /// USD with a `*` when the cost is a lower bound.
+    /// USD with a `*` when the cost is a lower bound and a leading `~` when part of it is
+    /// an approximation.
     pub fn cost_label(&self) -> String {
-        crate::format::cost_label(self.cost, self.lower_bound)
+        let label = crate::format::cost_label(self.cost, self.lower_bound);
+        if self.approximate {
+            format!("~{label}")
+        } else {
+            label
+        }
+    }
+
+    /// Why the cost is not exact, if it is not.
+    pub fn cost_hint(&self) -> Option<String> {
+        let hints: Vec<&str> = [
+            self.lower_bound.then_some(LOWER_BOUND_HINT),
+            self.approximate.then_some(APPROXIMATE_HINT),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!hints.is_empty()).then(|| hints.join("\n"))
     }
 }
 
@@ -540,6 +563,8 @@ pub const COLUMNS: [(&str, SortColumn, &str); 8] = [
 
 pub const LOWER_BOUND_HINT: &str =
     "Some requests have no known price or reported no usage; the cost is a lower bound.";
+
+pub const APPROXIMATE_HINT: &str = "Part of this cost is approximate: rolled-up days are priced at the standard base price per token kind.";
 
 pub struct TableRow {
     pub label: String,
@@ -652,8 +677,10 @@ fn cells_row(
     for (_, column, _) in COLUMNS {
         row.col(|ui| {
             let response = ui.label(text(column.format(cells)));
-            if column == SortColumn::Cost && cells.lower_bound {
-                response.on_hover_text(LOWER_BOUND_HINT);
+            if column == SortColumn::Cost
+                && let Some(hint) = cells.cost_hint()
+            {
+                response.on_hover_text(hint);
             }
         });
     }
@@ -667,6 +694,7 @@ pub fn overview_tiles_over(
     total: &UsageCells,
     days: &[(LocalDay, UsageCells)],
     day_count: usize,
+    cost_title: &str,
 ) -> Vec<Tile> {
     let daily = |metric: fn(&UsageCells) -> f64| -> Vec<f64> {
         days.iter().map(|(_, cells)| metric(cells)).collect()
@@ -674,7 +702,7 @@ pub fn overview_tiles_over(
     let day_count = day_count.max(1) as f64;
     let tiles: [(&str, String, String, Vec<f64>); 6] = [
         (
-            "Cost",
+            cost_title,
             total.cost_label(),
             format!("${:.2} / day", total.cost / day_count),
             daily(|cells| cells.cost),
@@ -722,14 +750,27 @@ pub fn overview_tiles_over(
             daily(|cells| cells.ttft_ms.unwrap_or_default() as f64),
         ),
     ];
+    let ttft_hint = if total.ttft_count == 0 {
+        "No request observed a first-token time.".to_owned()
+    } else {
+        format!(
+            "Mean first-token time of the {} requests that observed one; the others are not counted.",
+            total.ttft_count
+        )
+    };
     tiles
         .into_iter()
-        .map(|(title, value, detail, values)| Tile {
+        .enumerate()
+        .map(|(index, (title, value, detail, values))| Tile {
             title: title.to_owned(),
             value,
             detail,
             sparkline: Some(values),
-            hint: None,
+            hint: match index {
+                0 | 4 => total.cost_hint(),
+                5 => Some(ttft_hint.clone()),
+                _ => None,
+            },
         })
         .collect()
 }
@@ -923,7 +964,9 @@ mod tests {
             reasoning: 7,
             cost,
             lower_bound,
+            approximate: false,
             ttft_ms: None,
+            ttft_count: 0,
         }
     }
 
@@ -1066,6 +1109,7 @@ mod tests {
             &total,
             &[(day, total), (day.add_days(1), UsageCells::default())],
             2,
+            "Cost",
         );
         let text: Vec<_> = tiles
             .iter()

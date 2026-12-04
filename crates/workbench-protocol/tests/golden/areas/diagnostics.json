@@ -441,12 +441,21 @@
               "totals": {
                 "cache_read_tokens": 800,
                 "cache_write_tokens": 100,
+                "current": {
+                  "approx_cost_micro_usd": 3000,
+                  "approx_requests": 1,
+                  "cost_micro_usd": 14000,
+                  "partial_requests": 0,
+                  "unpriced_tokens": 0
+                },
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
                 "reasoning_tokens": 50,
                 "recorded_cost_micro_usd": 12500,
                 "requests": 3,
+                "ttft_count": 2,
+                "ttft_sum_ms": 2400,
                 "unpriced_tokens": 0,
                 "unreported_requests": 0
               }
@@ -461,12 +470,21 @@
               "totals": {
                 "cache_read_tokens": 800,
                 "cache_write_tokens": 100,
+                "current": {
+                  "approx_cost_micro_usd": 3000,
+                  "approx_requests": 1,
+                  "cost_micro_usd": 14000,
+                  "partial_requests": 0,
+                  "unpriced_tokens": 0
+                },
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
                 "reasoning_tokens": 50,
                 "recorded_cost_micro_usd": 12500,
                 "requests": 3,
+                "ttft_count": 2,
+                "ttft_sum_ms": 2400,
                 "unpriced_tokens": 0,
                 "unreported_requests": 0
               }
@@ -478,12 +496,21 @@
           "totals": {
             "cache_read_tokens": 800,
             "cache_write_tokens": 100,
+            "current": {
+              "approx_cost_micro_usd": 3000,
+              "approx_requests": 1,
+              "cost_micro_usd": 14000,
+              "partial_requests": 0,
+              "unpriced_tokens": 0
+            },
             "failed": 1,
             "input_tokens": 1000,
             "output_tokens": 200,
             "reasoning_tokens": 50,
             "recorded_cost_micro_usd": 12500,
             "requests": 3,
+            "ttft_count": 2,
+            "ttft_sum_ms": 2400,
             "unpriced_tokens": 0,
             "unreported_requests": 0
           }

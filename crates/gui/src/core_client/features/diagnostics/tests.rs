@@ -15,8 +15,8 @@ use egui_kittest::{
 use workbench_protocol::{
     ids::{PageCursor, ThreadId},
     namespaces::diagnostics::{
-        ContextMessageRole, ContextSegment, ReadOutcome, RunContext, UsageDay, UsageModel,
-        UsageSummary,
+        ContextMessageRole, ContextSegment, CurrentCost, ReadOutcome, RunContext, UsageDay,
+        UsageModel, UsageSummary,
     },
     operation::{OperationState, OperationView},
     views::Page,
@@ -985,4 +985,281 @@ fn a_reset_forgets_todays_cost_and_an_unavailable_feature_asks_nothing() {
         None,
         "an answer from before the reset is dropped"
     );
+}
+
+/// One day of the priced fixture: its recorded and its current cost, how many of its
+/// requests are rolled-up ones (priced approximately) and its first-token sum and count.
+struct PricedDay {
+    day: &'static str,
+    requests: u64,
+    input_millions: u64,
+    recorded_micro: u64,
+    current_micro: u64,
+    approx_requests: u64,
+    ttft_sum_ms: u64,
+    ttft_count: u64,
+}
+
+const PRICED_DAYS: [PricedDay; 7] = [
+    PricedDay {
+        day: "2026-10-14",
+        requests: 120,
+        input_millions: 5,
+        recorded_micro: 6_200_000,
+        current_micro: 7_100_000,
+        approx_requests: 120,
+        ttft_sum_ms: 44_000,
+        ttft_count: 110,
+    },
+    PricedDay {
+        day: "2026-10-15",
+        requests: 180,
+        input_millions: 7,
+        recorded_micro: 9_800_000,
+        current_micro: 11_300_000,
+        approx_requests: 180,
+        ttft_sum_ms: 68_000,
+        ttft_count: 170,
+    },
+    PricedDay {
+        day: "2026-10-16",
+        requests: 100,
+        input_millions: 4,
+        recorded_micro: 5_100_000,
+        current_micro: 5_600_000,
+        approx_requests: 0,
+        ttft_sum_ms: 40_000,
+        ttft_count: 100,
+    },
+    PricedDay {
+        day: "2026-10-17",
+        requests: 210,
+        input_millions: 8,
+        recorded_micro: 11_500_000,
+        current_micro: 12_100_000,
+        approx_requests: 0,
+        ttft_sum_ms: 80_000,
+        ttft_count: 200,
+    },
+    PricedDay {
+        day: "2026-10-18",
+        requests: 60,
+        input_millions: 2,
+        recorded_micro: 3_300_000,
+        current_micro: 3_700_000,
+        approx_requests: 0,
+        ttft_sum_ms: 24_000,
+        ttft_count: 60,
+    },
+    PricedDay {
+        day: "2026-10-19",
+        requests: 150,
+        input_millions: 6,
+        recorded_micro: 8_400_000,
+        current_micro: 9_200_000,
+        approx_requests: 0,
+        ttft_sum_ms: 60_000,
+        ttft_count: 150,
+    },
+    PricedDay {
+        day: "2026-10-20",
+        requests: 130,
+        input_millions: 5,
+        recorded_micro: 7_100_000,
+        current_micro: 7_900_000,
+        approx_requests: 0,
+        ttft_sum_ms: 52_000,
+        ttft_count: 130,
+    },
+];
+
+fn priced_day(day: &PricedDay) -> UsageTotals {
+    let approx = day.approx_requests > 0;
+    UsageTotals {
+        requests: day.requests,
+        failed: day.requests / 50,
+        input_tokens: day.input_millions * 1_000_000,
+        output_tokens: day.input_millions * 75_000,
+        cache_read_tokens: day.input_millions * 750_000,
+        reasoning_tokens: day.input_millions * 30_000,
+        recorded_cost_micro_usd: day.recorded_micro,
+        ttft_sum_ms: day.ttft_sum_ms,
+        ttft_count: day.ttft_count,
+        current: Some(CurrentCost {
+            cost_micro_usd: day.current_micro,
+            approx_cost_micro_usd: if approx { day.current_micro } else { 0 },
+            approx_requests: day.approx_requests,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// `totals` cut to `percent` percent of every figure.
+fn share_of(totals: &UsageTotals, percent: u64) -> UsageTotals {
+    let part = |value: u64| value * percent / 100;
+    let current = totals.current.clone().unwrap_or_default();
+    UsageTotals {
+        requests: part(totals.requests),
+        failed: part(totals.failed),
+        input_tokens: part(totals.input_tokens),
+        output_tokens: part(totals.output_tokens),
+        cache_read_tokens: part(totals.cache_read_tokens),
+        reasoning_tokens: part(totals.reasoning_tokens),
+        recorded_cost_micro_usd: part(totals.recorded_cost_micro_usd),
+        ttft_sum_ms: part(totals.ttft_sum_ms),
+        ttft_count: part(totals.ttft_count),
+        current: Some(CurrentCost {
+            cost_micro_usd: part(current.cost_micro_usd),
+            approx_cost_micro_usd: part(current.approx_cost_micro_usd),
+            approx_requests: part(current.approx_requests),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The last 7 days of a synthetic ledger: costs recorded at the time and the same
+/// requests at today's prices (higher), the oldest two days rolled up, and a local model
+/// whose current price lacks an output price.
+fn priced_usage(get: &GetUsageSummary) -> FeatureReply {
+    let days: Vec<UsageDay> = PRICED_DAYS
+        .iter()
+        .map(|day| UsageDay {
+            day: day.day.into(),
+            totals: priced_day(day),
+        })
+        .collect();
+    let mut totals = UsageTotals::default();
+    for day in &days {
+        usage::add(&mut totals, &day.totals);
+    }
+    let model = |provider: &str, name: &str, percent: u64| UsageModel {
+        provider: provider.into(),
+        model: name.into(),
+        totals: share_of(&totals, percent),
+    };
+    let mut models = vec![
+        model("anthropic", "claude-opus", 60),
+        model("openai", "gpt-5", 30),
+        model("local", "llama-3-70b", 10),
+    ];
+    models[2].totals.current.as_mut().unwrap().partial_requests = 95;
+    totals.current.as_mut().unwrap().partial_requests = 95;
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
+        Box::new(ReadOutcome {
+            operation: view(&get.operation_id, OperationState::Ready),
+            data: Some(UsageSummary {
+                range: get.range,
+                from_day: "2026-10-14".into(),
+                to_day: "2026-10-20".into(),
+                totals: totals.clone(),
+                days,
+                days_omitted: 0,
+                models,
+                models_omitted: 0,
+            }),
+        }),
+    ))))
+}
+
+fn priced_screen(width: f32) -> Harness<'static, Screen> {
+    let mut screen = screen(Box::<DiagnosticsFeature>::default(), None);
+    let first = asked(&mut screen);
+    let get = summary_of(&first[1]).clone();
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(width, 1050.0));
+    answer(&mut screen, first[1].tag, priced_usage(&get));
+    screen
+}
+
+/// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` with `-{suffix}` on the stem, when set.
+fn capture(screen: &mut Harness<'_, Screen>, suffix: &str) {
+    let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+        return;
+    };
+    let mut path = std::path::PathBuf::from(path);
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    path.set_file_name(format!("{stem}-{suffix}.png"));
+    screen.render().unwrap().save(path).unwrap();
+}
+
+// Given: a summary that carries recorded and current costs and first-token sums
+// When: the reader switches between Recorded and Current price, at two pane widths
+// Then: nothing is asked again; the costs, the approximation notes and the sort order follow the
+//       basis while the period and the Avg TTFT stay the same; today's footer cost is untouched
+#[test]
+fn the_cost_basis_switches_recorded_and_current_prices_for_the_same_period() {
+    for width in [1008.0, 720.0] {
+        let mut screen = priced_screen(width);
+        screen.get_by_label("2026-10-14 to 2026-10-20");
+        screen.get_by_label("$51.40");
+        screen.get_by_label("Cost");
+        screen.get_by_label("400ms");
+        assert!(screen.query_by_label_contains("approximate").is_none());
+        capture(&mut screen, &format!("recorded-{width}"));
+
+        screen
+            .get_by_role_and_label(Role::Button, "Current price")
+            .click();
+        steps(&mut screen);
+        screen.get_by_label("2026-10-14 to 2026-10-20");
+        screen.get_by_label("~$56.90*");
+        screen.get_by_label("Cost now");
+        screen.get_by_label("400ms");
+        screen.get_by_label_contains("300 requests from rolled-up days are approximate");
+        capture(&mut screen, &format!("current-{width}"));
+
+        screen
+            .get_by_role_and_label(Role::Button, "Recorded")
+            .click();
+        steps(&mut screen);
+        screen.get_by_label("$51.40");
+        assert!(asked(&mut screen).is_empty(), "a switch is not a question");
+        assert_english(&screen);
+    }
+}
+
+// Given: models that rank differently by recorded and by current cost
+// When: the Breakdown is regrouped by model under each basis
+// Then: the table lists them by the cost of the chosen basis, with the approximation marked
+#[test]
+fn the_breakdown_follows_the_cost_basis() {
+    let mut screen = priced_screen(1008.0);
+    screen
+        .get_by_role_and_label(Role::Button, "Breakdown")
+        .click();
+    steps(&mut screen);
+    pick(&mut screen, 1, "Model");
+    screen.get_by_label("$30.84");
+    screen
+        .get_by_role_and_label(Role::Button, "Current price")
+        .click();
+    steps(&mut screen);
+    screen.get_by_label("~$34.14");
+    screen.get_by_label("~$17.07");
+    screen.get_by_label("~$5.69*");
+    screen.get_by_label_contains("300 requests from rolled-up days are approximate");
+    capture(&mut screen, "breakdown-current");
+    assert!(top(&screen, "claude-opus") < top(&screen, "gpt-5"));
+}
+
+// Given: the cost basis is Current price / When: the footer reads today's cost
+// Then: it is the recorded cost, whatever the Usage tab shows
+#[test]
+fn the_cost_of_today_in_the_footer_stays_recorded() {
+    let mut feature = DiagnosticsFeature {
+        basis: CostBasis::Current,
+        ..Default::default()
+    };
+    feature.today = Some(UsageTotals {
+        requests: 2,
+        recorded_cost_micro_usd: 1_500_000,
+        current: Some(CurrentCost {
+            cost_micro_usd: 9_000_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(feature.today_cost().as_deref(), Some("$1.50"));
 }

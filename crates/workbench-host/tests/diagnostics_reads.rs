@@ -33,6 +33,7 @@ fn diagnostics_world_keeping(retention_days: u32) -> World {
             parts.runtime,
             &parts.storage,
             retention_days,
+            Default::default(),
         ),
         ..Default::default()
     })
@@ -944,4 +945,79 @@ fn a_closed_lane_keeps_its_cost_in_the_thread_that_opened_it() {
         "the lane is closed"
     );
     assert_eq!(lanes_of("after"), before);
+}
+
+/// The profile `main` prices `model-a` at `input` dollars per million input tokens and
+/// $10 per million output tokens.
+fn priced(input: f64) -> recorder::pricing::UsagePricing {
+    let entry = config::ModelEntryConfig {
+        input_price: Some(input),
+        output_price: Some(10.0),
+        ..config::ModelEntryConfig::enabled("model-a")
+    };
+    let profile = config::ProviderProfileConfig {
+        models: vec![entry],
+        ..Default::default()
+    };
+    recorder::pricing::UsagePricing::new([("main".to_owned(), profile)].into(), None)
+}
+
+#[test]
+fn a_summary_prices_the_ledger_at_the_prices_of_the_moment_it_begins() {
+    let pricing = std::sync::Arc::new(std::sync::RwLock::new(priced(1.0)));
+    let w = world(|parts| Areas {
+        diagnostics: DiagnosticsArea::from_parts(
+            parts.tasks,
+            parts.projection.source("diagnostics").unwrap(),
+            parts.database,
+            parts.runtime,
+            &parts.storage,
+            90,
+            pricing.clone(),
+        ),
+        ..Default::default()
+    });
+    let mut first = record("r1", "model-a", Some(0.5), true, UsageStatus::Ok);
+    first.ttft_ms = Some(120);
+    let mut second = record("r2", "model-a", Some(0.25), true, UsageStatus::Ok);
+    second.ttft_ms = Some(80);
+    let unpriced = record("r3", "model-b", None, true, UsageStatus::Ok);
+    let writer = w.store.handle();
+    writer
+        .record_usage_requests(vec![first, second, unpriced])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+
+    // Each model-a request: 100 × $1 + 10 × $10 per million = $0.0002.
+    let before = w
+        .read(|| usage(&w, "before", UsageRange::AllTime))
+        .data
+        .unwrap();
+    let current = before.totals.current.clone().expect("the summary prices");
+    assert_eq!(current.cost_micro_usd, 400);
+    assert_eq!((current.unpriced_tokens, current.approx_requests), (110, 0));
+    assert_eq!(before.totals.recorded_cost_micro_usd, 750_000);
+    assert_eq!(
+        (before.totals.ttft_sum_ms, before.totals.ttft_count),
+        (200, 2)
+    );
+    assert_eq!(
+        before.models[0]
+            .totals
+            .current
+            .as_ref()
+            .unwrap()
+            .cost_micro_usd,
+        400
+    );
+
+    // The prices change: the next read prices at $3 (100 × $3 + 10 × $10 = $0.0004 each),
+    // while what the ledger recorded does not move.
+    *pricing.write().unwrap() = priced(3.0);
+    let after = w
+        .read(|| usage(&w, "after", UsageRange::AllTime))
+        .data
+        .unwrap();
+    assert_eq!(after.totals.current.unwrap().cost_micro_usd, 800);
+    assert_eq!(after.totals.recorded_cost_micro_usd, 750_000);
 }

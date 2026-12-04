@@ -102,6 +102,10 @@ pub struct AreaHandles {
     /// `subscribe()` and `phase()`; it never builds a gate or a notification
     /// of its own (PR 16a-2).
     pub restart_gate: crate::bootstrap::restart::HostRestartGate,
+    /// The price snapshot the storage bridge prices new usage requests with. The
+    /// `diagnostics` area copies it when a read begins to price the ledger at today's
+    /// prices; it never writes it.
+    pub usage_pricing: recorder::pricing::SharedUsagePricing,
 }
 
 /// See [`AreaHandles::reload_models`].

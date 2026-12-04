@@ -20,8 +20,10 @@
 use super::{AreaHandles, AreaTasks, ProjectionSource};
 use crate::bootstrap::BootstrapError;
 use crate::queries::{Pager, error, storage_error};
+use current_price::CurrentPricer;
 use providers::{ContentBlock, Message, Role as MessageRole};
 use read_ops::{ReadOps, digest_of, first_line, page_of};
+use recorder::pricing::{SharedUsagePricing, UsagePricing};
 use runtime::AgentRuntime;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::SystemTime};
 use storage::{
@@ -34,8 +36,8 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::diagnostics::{
-        ContextMessage, ContextMessageRole, ContextSegment, DiagnosticsEvent, GetLiveUsage,
-        GetRunContext, GetRunUsage, GetThreadUsage, GetUsageSummary, LiveUsage,
+        ContextMessage, ContextMessageRole, ContextSegment, CurrentCost, DiagnosticsEvent,
+        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageSummary, LiveUsage,
         MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS,
         MAX_USAGE_MODELS, ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage,
         UsageDay, UsageModel, UsageRange, UsageSummary, UsageTotals,
@@ -43,10 +45,13 @@ use workbench_protocol::{
     operation::OperationView,
 };
 
+mod current_price;
 mod live;
 pub mod quota;
 pub mod read_ops;
 mod usage;
+#[cfg(test)]
+mod usage_measure;
 mod usage_notice;
 
 /// What a finished read holds, before the messages are cut into pages.
@@ -82,6 +87,9 @@ struct Wired {
     database: PathBuf,
     /// How long the ledger keeps a request before it is rolled up into days.
     retention_days: u32,
+    /// The prices the recorder prices new requests with; a read that prices the ledger
+    /// at today's prices copies them when it begins.
+    pricing: SharedUsagePricing,
 }
 
 impl DiagnosticsArea {
@@ -96,13 +104,14 @@ impl DiagnosticsArea {
             handles.runtime.clone(),
             &handles.storage,
             handles.config.metrics.retention_days,
+            handles.usage_pricing.clone(),
         ))
     }
 
     /// The service over its parts: the host's tasks, the namespace's event
     /// source, the event database file, the runtime that holds run contexts, the
-    /// storage writer whose usage commits it announces and the ledger's
-    /// retention in days.
+    /// storage writer whose usage commits it announces, the ledger's
+    /// retention in days and the prices the recorder uses.
     pub fn from_parts(
         tasks: AreaTasks,
         source: ProjectionSource,
@@ -110,6 +119,7 @@ impl DiagnosticsArea {
         runtime: AgentRuntime,
         storage: &StorageHandle,
         retention_days: u32,
+        pricing: SharedUsagePricing,
     ) -> Self {
         let notices = Arc::new(UsageNotices::default());
         let observer: Arc<UsageCommitObserver> = {
@@ -152,6 +162,7 @@ impl DiagnosticsArea {
                 runtime,
                 database,
                 retention_days,
+                pricing,
             }),
             _usage_commits: Some(observer),
             _state_changes: Some(state_observer),
@@ -216,8 +227,15 @@ impl DiagnosticsArea {
             &request.operation_id,
             digest_of(&("usage", range)),
             move || {
+                // The prices of the moment the operation begins, kept for the whole read.
+                let pricing = wired
+                    .pricing
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
-                usage_summary(&database, range).map(|s| DiagnosticsRead::Usage(Box::new(s)))
+                usage_summary(&database, range, &pricing)
+                    .map(|s| DiagnosticsRead::Usage(Box::new(s)))
             },
         )?;
         Ok(ReadOutcome {
@@ -465,6 +483,10 @@ fn add_request(totals: &mut UsageTotals, row: &UsageRequestRow) {
         None => {}
     }
     totals.unreported_requests += u64::from(!record.usage_reported);
+    if let Some(ttft) = record.ttft_ms {
+        totals.ttft_sum_ms += ttft;
+        totals.ttft_count += 1;
+    }
 }
 
 fn add_daily(totals: &mut UsageTotals, row: &UsageDailyRow) {
@@ -481,6 +503,8 @@ fn add_daily(totals: &mut UsageTotals, row: &UsageDailyRow) {
         + row.unpriced_cache_read_tokens
         + row.unpriced_cache_write_tokens;
     totals.unreported_requests += row.unreported_count;
+    totals.ttft_sum_ms += row.ttft_sum_ms;
+    totals.ttft_count += row.ttft_count;
 }
 
 fn merge(into: &mut UsageTotals, from: &UsageTotals) {
@@ -494,6 +518,16 @@ fn merge(into: &mut UsageTotals, from: &UsageTotals) {
     into.recorded_cost_micro_usd += from.recorded_cost_micro_usd;
     into.unpriced_tokens += from.unpriced_tokens;
     into.unreported_requests += from.unreported_requests;
+    into.ttft_sum_ms += from.ttft_sum_ms;
+    into.ttft_count += from.ttft_count;
+    if let Some(current) = &from.current {
+        let into = into.current.get_or_insert_default();
+        into.cost_micro_usd += current.cost_micro_usd;
+        into.approx_cost_micro_usd += current.approx_cost_micro_usd;
+        into.approx_requests += current.approx_requests;
+        into.unpriced_tokens += current.unpriced_tokens;
+        into.partial_requests += current.partial_requests;
+    }
 }
 
 /// How often the ledger is read again when a roll-up commits between its two parts.
@@ -522,30 +556,48 @@ fn consistent_rows<D: PartialEq, R>(
     ))
 }
 
-fn usage_summary(database: &Database, range: UsageRange) -> Result<UsageSummary, WorkbenchError> {
+fn usage_summary(
+    database: &Database,
+    range: UsageRange,
+    pricing: &UsagePricing,
+) -> Result<UsageSummary, WorkbenchError> {
     let clock = database.usage_local_clock().map_err(storage_error)?;
     let from = first_day(range, &clock.today).unwrap_or_else(|| "0000-01-01".to_owned());
     let (requests, daily) = consistent_rows(
         || database.usage_daily_between(&from, &clock.today),
         || database.usage_requests_in_days(&from, &clock.today),
     )?;
-    Ok(reduce(range, &from, &clock.today, &requests, &daily))
+    Ok(reduce(
+        range,
+        &from,
+        &clock.today,
+        &requests,
+        &daily,
+        pricing,
+    ))
 }
 
-/// The pure reduction of ledger rows; the days and models are cut to their bounds.
+/// The pure reduction of ledger rows; the days and models are cut to their bounds. Every
+/// total also carries the same requests priced with `pricing`.
 fn reduce(
     range: UsageRange,
     from: &str,
     today: &str,
     requests: &[UsageRequestRow],
     daily: &[UsageDailyRow],
+    pricing: &UsagePricing,
 ) -> UsageSummary {
-    let mut totals = UsageTotals::default();
+    let mut pricer = CurrentPricer::new(pricing);
+    let mut totals = UsageTotals {
+        current: Some(CurrentCost::default()),
+        ..UsageTotals::default()
+    };
     let mut days: BTreeMap<String, UsageTotals> = BTreeMap::new();
     let mut models: BTreeMap<(String, String), UsageTotals> = BTreeMap::new();
     for row in requests {
         let mut one = UsageTotals::default();
         add_request(&mut one, row);
+        one.current = Some(pricer.request(row));
         merge(&mut totals, &one);
         merge(days.entry(row.day.clone()).or_default(), &one);
         merge(
@@ -558,6 +610,7 @@ fn reduce(
     for row in daily {
         let mut one = UsageTotals::default();
         add_daily(&mut one, row);
+        one.current = Some(pricer.daily(row));
         merge(&mut totals, &one);
         merge(days.entry(row.day.clone()).or_default(), &one);
         merge(
@@ -830,7 +883,14 @@ mod tests {
             ..Default::default()
         };
         let rows = [daily("2026-01-01", "a", 2), daily("2026-01-02", "a", 3)];
-        let summary = reduce(UsageRange::AllTime, "0000-01-01", "2026-01-03", &[], &rows);
+        let summary = reduce(
+            UsageRange::AllTime,
+            "0000-01-01",
+            "2026-01-03",
+            &[],
+            &rows,
+            &UsagePricing::default(),
+        );
         assert_eq!(summary.from_day, "2026-01-01");
         assert_eq!(summary.to_day, "2026-01-03");
         assert_eq!(summary.totals.requests, 5);

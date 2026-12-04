@@ -33,6 +33,7 @@ fn diagnostics_world(retention_days: u32) -> World {
             parts.runtime,
             &parts.storage,
             retention_days,
+            Default::default(),
         ),
         ..Default::default()
     })

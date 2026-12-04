@@ -3,10 +3,14 @@
 //! The summary lists days with usage (oldest first) and models; the legacy Usage tab
 //! reads every request instead. What it groups by that the summary does not carry
 //! (project, thread, role, purpose) is not offered.
+//!
+//! Costs come in two bases, chosen by the reader and carried by the same summary: what
+//! the ledger recorded with each request, and the same requests at the prices in force
+//! when the summary was read. Switching changes only what is shown, never the question.
 use std::collections::BTreeMap;
 
 use egui::Ui;
-use workbench_protocol::namespaces::diagnostics::{UsageSummary, UsageTotals};
+use workbench_protocol::namespaces::diagnostics::{CurrentCost, UsageSummary, UsageTotals};
 
 use crate::model::local_day::LocalDay;
 use crate::panes::usage_widgets::{
@@ -16,9 +20,62 @@ use crate::panes::usage_widgets::{
 };
 use crate::theme::text::muted;
 
+/// Which price the costs of the Overview and Breakdown are at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum CostBasis {
+    /// The price recorded with each request when it completed.
+    #[default]
+    Recorded,
+    /// Today's price, applied to the same requests.
+    Current,
+}
+
+impl CostBasis {
+    pub(super) const ALL: [Self; 2] = [Self::Recorded, Self::Current];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Recorded => "Recorded",
+            Self::Current => "Current price",
+        }
+    }
+
+    const fn cost_title(self) -> &'static str {
+        match self {
+            Self::Recorded => "Cost",
+            Self::Current => "Cost now",
+        }
+    }
+}
+
+/// The cost of `totals` on `basis`, in millionths of a dollar.
+fn cost_micro(totals: &UsageTotals, basis: CostBasis) -> u64 {
+    match (basis, &totals.current) {
+        (CostBasis::Current, Some(current)) => current.cost_micro_usd,
+        _ => totals.recorded_cost_micro_usd,
+    }
+}
+
+/// The recorded cost of `totals`; what the footer and the scoped views show.
 pub(super) fn cells(totals: &UsageTotals) -> UsageCells {
+    cells_on(totals, CostBasis::Recorded)
+}
+
+pub(super) fn cells_on(totals: &UsageTotals, basis: CostBasis) -> UsageCells {
     #[allow(clippy::cast_precision_loss)]
-    let cost = totals.recorded_cost_micro_usd as f64 / 1_000_000.0;
+    let cost = cost_micro(totals, basis) as f64 / 1_000_000.0;
+    let (lower_bound, approximate) = match (basis, &totals.current) {
+        (CostBasis::Current, Some(current)) => (
+            current.unpriced_tokens > 0
+                || current.partial_requests > 0
+                || totals.unreported_requests > 0,
+            current.approx_requests > 0,
+        ),
+        _ => (
+            totals.unpriced_tokens > 0 || totals.unreported_requests > 0,
+            false,
+        ),
+    };
     UsageCells {
         requests: totals.requests,
         failed: totals.failed,
@@ -28,8 +85,10 @@ pub(super) fn cells(totals: &UsageTotals) -> UsageCells {
         cache_write: totals.cache_write_tokens,
         reasoning: totals.reasoning_tokens,
         cost,
-        lower_bound: totals.unpriced_tokens > 0 || totals.unreported_requests > 0,
-        ttft_ms: None,
+        lower_bound,
+        approximate,
+        ttft_ms: totals.ttft_sum_ms.checked_div(totals.ttft_count),
+        ttft_count: totals.ttft_count,
     }
 }
 
@@ -44,9 +103,31 @@ pub(super) fn add(into: &mut UsageTotals, other: &UsageTotals) {
     into.recorded_cost_micro_usd += other.recorded_cost_micro_usd;
     into.unpriced_tokens += other.unpriced_tokens;
     into.unreported_requests += other.unreported_requests;
+    into.ttft_sum_ms += other.ttft_sum_ms;
+    into.ttft_count += other.ttft_count;
+    if let Some(current) = &other.current {
+        let into = into.current.get_or_insert_default();
+        into.cost_micro_usd += current.cost_micro_usd;
+        into.approx_cost_micro_usd += current.approx_cost_micro_usd;
+        into.approx_requests += current.approx_requests;
+        into.unpriced_tokens += current.unpriced_tokens;
+        into.partial_requests += current.partial_requests;
+    }
 }
 
 pub(super) fn subtract(from: &UsageTotals, part: &UsageTotals) -> UsageTotals {
+    let current = |from: &CurrentCost, part: Option<&CurrentCost>| {
+        let part = part.cloned().unwrap_or_default();
+        CurrentCost {
+            cost_micro_usd: from.cost_micro_usd.saturating_sub(part.cost_micro_usd),
+            approx_cost_micro_usd: from
+                .approx_cost_micro_usd
+                .saturating_sub(part.approx_cost_micro_usd),
+            approx_requests: from.approx_requests.saturating_sub(part.approx_requests),
+            unpriced_tokens: from.unpriced_tokens.saturating_sub(part.unpriced_tokens),
+            partial_requests: from.partial_requests.saturating_sub(part.partial_requests),
+        }
+    };
     UsageTotals {
         requests: from.requests.saturating_sub(part.requests),
         failed: from.failed.saturating_sub(part.failed),
@@ -66,6 +147,12 @@ pub(super) fn subtract(from: &UsageTotals, part: &UsageTotals) -> UsageTotals {
         unreported_requests: from
             .unreported_requests
             .saturating_sub(part.unreported_requests),
+        ttft_sum_ms: from.ttft_sum_ms.saturating_sub(part.ttft_sum_ms),
+        ttft_count: from.ttft_count.saturating_sub(part.ttft_count),
+        current: from
+            .current
+            .as_ref()
+            .map(|from_current| current(from_current, part.current.as_ref())),
     }
 }
 
@@ -73,17 +160,23 @@ fn total_tokens(totals: &UsageTotals) -> u64 {
     totals.input_tokens + totals.output_tokens
 }
 
-fn cost_order(left: (&str, &UsageTotals), right: (&str, &UsageTotals)) -> std::cmp::Ordering {
-    right
-        .1
-        .recorded_cost_micro_usd
-        .cmp(&left.1.recorded_cost_micro_usd)
+fn cost_order(
+    basis: CostBasis,
+    left: (&str, &UsageTotals),
+    right: (&str, &UsageTotals),
+) -> std::cmp::Ordering {
+    cost_micro(right.1, basis)
+        .cmp(&cost_micro(left.1, basis))
         .then_with(|| total_tokens(right.1).cmp(&total_tokens(left.1)))
         .then_with(|| left.0.cmp(right.0))
 }
 
-fn by_cost(left: &(String, UsageTotals), right: &(String, UsageTotals)) -> std::cmp::Ordering {
-    cost_order((&left.0, &left.1), (&right.0, &right.1))
+fn by_cost(
+    basis: CostBasis,
+    left: &(String, UsageTotals),
+    right: &(String, UsageTotals),
+) -> std::cmp::Ordering {
+    cost_order(basis, (&left.0, &left.1), (&right.0, &right.1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,14 +215,17 @@ impl Group {
 
 pub(super) struct UsageData {
     pub summary: UsageSummary,
+    basis: CostBasis,
     listed: Vec<(LocalDay, UsageTotals)>,
+    /// Every day of the range, a day without usage as zeros.
+    filled: Vec<(LocalDay, UsageTotals)>,
     first: Option<LocalDay>,
     days: Vec<(LocalDay, UsageCells)>,
     range_days: usize,
 }
 
 impl UsageData {
-    pub(super) fn new(summary: UsageSummary) -> Self {
+    pub(super) fn new(summary: UsageSummary, basis: CostBasis) -> Self {
         let listed: Vec<(LocalDay, UsageTotals)> = summary
             .days
             .iter()
@@ -148,17 +244,40 @@ impl UsageData {
         Self {
             range_days,
             first: filled.first().map(|(day, _)| *day),
-            days: filled
-                .iter()
-                .map(|(day, totals)| (*day, cells(totals)))
-                .collect(),
+            days: day_cells(&filled, basis),
+            filled,
+            basis,
             listed,
             summary,
         }
     }
 
+    pub(super) fn set_basis(&mut self, basis: CostBasis) {
+        if self.basis != basis {
+            self.basis = basis;
+            self.days = day_cells(&self.filled, basis);
+        }
+    }
+
+    /// What the costs of `basis` leave out or approximate, to say it where they are shown.
+    fn price_note(&self) -> Option<String> {
+        let current = self.summary.totals.current.as_ref()?;
+        if self.basis != CostBasis::Current || current.approx_requests == 0 {
+            return None;
+        }
+        Some(format!(
+            "Current price: {} requests from rolled-up days are approximate (~): each day is priced at the standard base price per token kind, because the size and speed tier of its requests are no longer known.",
+            current.approx_requests
+        ))
+    }
+
     fn overview_tiles(&self) -> Vec<Tile> {
-        overview_tiles_over(&cells(&self.summary.totals), &self.days, self.range_days)
+        overview_tiles_over(
+            &cells_on(&self.summary.totals, self.basis),
+            &self.days,
+            self.range_days,
+            self.basis.cost_title(),
+        )
     }
 
     pub(super) fn rows(&self, group: Group) -> Vec<TableRow> {
@@ -177,7 +296,7 @@ impl UsageData {
                 .rev()
                 .map(|(label, totals)| TableRow {
                     label,
-                    cells: cells(&totals),
+                    cells: cells_on(&totals, self.basis),
                     children: Vec::new(),
                 })
                 .collect();
@@ -195,12 +314,12 @@ impl UsageData {
             .into_iter()
             .map(|(label, totals)| {
                 let mut models = children.remove(label.as_str()).unwrap_or_default();
-                models.sort_by(by_cost);
+                models.sort_by(|left, right| by_cost(self.basis, left, right));
                 TableRow {
-                    cells: cells(&totals),
+                    cells: cells_on(&totals, self.basis),
                     children: models
                         .iter()
-                        .map(|(model, totals)| (model.clone(), cells(totals)))
+                        .map(|(model, totals)| (model.clone(), cells_on(totals, self.basis)))
                         .collect(),
                     label,
                 }
@@ -214,11 +333,12 @@ impl UsageData {
     pub(super) fn shares(&self, group: Group) -> Vec<ShareRow> {
         const LIMIT: usize = 5;
         let total = &self.summary.totals;
-        let priced = total.recorded_cost_micro_usd > 0;
+        let basis = self.basis;
+        let priced = cost_micro(total, basis) > 0;
         #[allow(clippy::cast_precision_loss)]
         let weight = |totals: &UsageTotals| {
             if priced {
-                totals.recorded_cost_micro_usd as f64
+                cost_micro(totals, basis) as f64
             } else {
                 total_tokens(totals) as f64
             }
@@ -244,7 +364,7 @@ impl UsageData {
                 color: entity_color(&order, &key),
                 label: key,
                 fraction: fraction(&totals),
-                cells: cells(&totals),
+                cells: cells_on(&totals, basis),
             });
         }
         if folded {
@@ -253,7 +373,7 @@ impl UsageData {
                 label: "Other".to_owned(),
                 color: other_color(),
                 fraction: fraction(&rest),
-                cells: cells(&rest),
+                cells: cells_on(&rest, basis),
             });
         }
         rows
@@ -270,9 +390,16 @@ impl UsageData {
             add(groups.entry(key.clone()).or_default(), &model.totals);
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(by_cost);
+        groups.sort_by(|left, right| by_cost(self.basis, left, right));
         groups
     }
+}
+
+fn day_cells(filled: &[(LocalDay, UsageTotals)], basis: CostBasis) -> Vec<(LocalDay, UsageCells)> {
+    filled
+        .iter()
+        .map(|(day, totals)| (*day, cells_on(totals, basis)))
+        .collect()
 }
 
 /// Every day from the start of the range (or the oldest listed day when older ones
@@ -308,6 +435,7 @@ fn fill_days(
 
 pub(super) fn render_overview(ui: &mut Ui, data: &UsageData, distribution: &mut Group) {
     tiles(ui, TILE_WIDTH, data.overview_tiles());
+    price_note(ui, data);
     if data.summary.days_omitted > 0 {
         ui.label(muted(format!(
             "{} older days are not shown.",
@@ -384,12 +512,13 @@ pub(super) fn render_breakdown(ui: &mut Ui, data: &UsageData, controls: Breakdow
                 "core-usage-breakdown",
                 group.label(),
                 &rows,
-                &cells(&data.summary.totals),
+                &cells_on(&data.summary.totals, data.basis),
                 controls.sort,
                 group == Group::Provider && *controls.show_models,
                 false,
             );
         });
+    price_note(ui, data);
     if group.is_time() {
         if data.summary.days_omitted > 0 {
             ui.label(muted(format!(
@@ -399,6 +528,12 @@ pub(super) fn render_breakdown(ui: &mut Ui, data: &UsageData, controls: Breakdow
         }
     } else {
         models_note(ui, data);
+    }
+}
+
+fn price_note(ui: &mut Ui, data: &UsageData) {
+    if let Some(note) = data.price_note() {
+        ui.label(muted(note));
     }
 }
 
@@ -424,6 +559,10 @@ mod tests {
             recorded_cost_micro_usd: micro_usd,
             ..Default::default()
         }
+    }
+
+    fn recorded(summary: UsageSummary) -> UsageData {
+        UsageData::new(summary, CostBasis::Recorded)
     }
 
     fn day(label: &str, totals: UsageTotals) -> UsageDay {
@@ -471,7 +610,7 @@ mod tests {
             day("2026-10-15", totals(2, 100, 0)),
             day("2026-10-17", totals(3, 100, 0)),
         ];
-        let data = UsageData::new(summary("2026-10-14", "2026-10-18", days.clone(), vec![]));
+        let data = recorded(summary("2026-10-14", "2026-10-18", days.clone(), vec![]));
         assert_eq!(
             day_labels(&data),
             [
@@ -485,12 +624,9 @@ mod tests {
 
         let mut cut = summary("2026-01-01", "2026-10-18", days, vec![]);
         cut.days_omitted = 40;
-        assert_eq!(
-            day_labels(&UsageData::new(cut))[0],
-            ("2026-10-15".into(), 2)
-        );
+        assert_eq!(day_labels(&recorded(cut))[0], ("2026-10-15".into(), 2));
 
-        let empty = UsageData::new(summary("2026-10-18", "2026-10-18", vec![], vec![]));
+        let empty = recorded(summary("2026-10-18", "2026-10-18", vec![], vec![]));
         assert_eq!(day_labels(&empty), [("2026-10-18".into(), 0)]);
     }
 
@@ -504,7 +640,7 @@ mod tests {
         );
         cut.totals = totals(5, 500, 10_000_000);
         cut.days_omitted = 4;
-        let data = UsageData::new(cut);
+        let data = recorded(cut);
         assert_eq!(data.days.len(), 2);
         assert_eq!(data.overview_tiles()[0].detail, "$1.00 / day");
     }
@@ -535,7 +671,7 @@ mod tests {
 
     #[test]
     fn weeks_and_months_group_the_listed_days_newest_first() {
-        let data = UsageData::new(summary(
+        let data = recorded(summary(
             "2026-09-28",
             "2026-10-05",
             vec![
@@ -574,7 +710,7 @@ mod tests {
 
     #[test]
     fn providers_sum_their_models_most_expensive_first_and_models_sum_across_providers() {
-        let data = UsageData::new(summary(
+        let data = recorded(summary(
             "2026-10-14",
             "2026-10-14",
             vec![],
@@ -619,7 +755,7 @@ mod tests {
             add(&mut summary.totals, &model.totals);
         }
         summary.models_omitted = omitted;
-        UsageData::new(summary)
+        recorded(summary)
             .shares(Group::Model)
             .into_iter()
             .map(|row| (row.label, format!("{:.2}", row.fraction)))
@@ -659,7 +795,7 @@ mod tests {
 
     #[test]
     fn a_group_keeps_its_colour_by_cost_order() {
-        let data = UsageData::new(summary(
+        let data = recorded(summary(
             "2026-10-14",
             "2026-10-14",
             vec![],
@@ -679,6 +815,185 @@ mod tests {
                 ("dear".to_owned(), usage_widgets::SERIES[0]),
                 ("cheap".to_owned(), usage_widgets::SERIES[1]),
             ]
+        );
+    }
+
+    fn priced(recorded: u64, current: CurrentCost) -> UsageTotals {
+        UsageTotals {
+            requests: 1,
+            input_tokens: 10,
+            output_tokens: 10,
+            recorded_cost_micro_usd: recorded,
+            current: Some(current),
+            ..Default::default()
+        }
+    }
+
+    fn now(micro_usd: u64) -> CurrentCost {
+        CurrentCost {
+            cost_micro_usd: micro_usd,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_basis_decides_the_cost_the_rows_and_the_shares_follow() {
+        // `a` cost more when it was recorded, `b` costs more at today's prices.
+        let models = vec![
+            model("p", "a", priced(900_000, now(100_000))),
+            model("p", "b", priced(100_000, now(900_000))),
+        ];
+        let mut data = recorded(summary("2026-10-14", "2026-10-14", vec![], models.clone()));
+        for model in &models {
+            add(&mut data.summary.totals, &model.totals);
+        }
+        let cost_rows = |data: &UsageData| -> Vec<(String, String)> {
+            data.rows(Group::Model)
+                .into_iter()
+                .map(|row| (row.label, row.cells.cost_label()))
+                .collect()
+        };
+        let share_labels = |data: &UsageData| -> Vec<(String, String)> {
+            data.shares(Group::Model)
+                .into_iter()
+                .map(|row| (row.label, format!("{:.2}", row.fraction)))
+                .collect()
+        };
+        let expected = |first: &str, second: &str, big: &str, small: &str| {
+            vec![
+                (first.to_owned(), big.to_owned()),
+                (second.to_owned(), small.to_owned()),
+            ]
+        };
+
+        assert_eq!(
+            cost_rows(&data),
+            expected("a", "b", "$0.90", "$0.10"),
+            "recorded costs, dearest first"
+        );
+        assert_eq!(share_labels(&data), expected("a", "b", "0.90", "0.10"));
+        data.set_basis(CostBasis::Current);
+        assert_eq!(
+            cost_rows(&data),
+            expected("b", "a", "$0.90", "$0.10"),
+            "current costs, dearest first"
+        );
+        assert_eq!(share_labels(&data), expected("b", "a", "0.90", "0.10"));
+        assert_eq!(
+            cells_on(&data.summary.totals, CostBasis::Current).cost_label(),
+            "$1.00"
+        );
+    }
+
+    #[test]
+    fn the_current_basis_marks_approximate_and_partial_costs() {
+        let day = priced(
+            50_000,
+            CurrentCost {
+                cost_micro_usd: 120_000,
+                approx_cost_micro_usd: 120_000,
+                approx_requests: 30,
+                ..Default::default()
+            },
+        );
+        let cells = cells_on(&day, CostBasis::Current);
+        assert_eq!(cells.cost_label(), "~$0.12");
+        assert!(cells.cost_hint().unwrap().contains("approximate"));
+        assert_eq!(cells_on(&day, CostBasis::Recorded).cost_label(), "$0.05");
+
+        let partial = priced(
+            0,
+            CurrentCost {
+                cost_micro_usd: 20_000,
+                partial_requests: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            cells_on(&partial, CostBasis::Current).cost_label(),
+            "$0.02*"
+        );
+        let unpriced = priced(
+            0,
+            CurrentCost {
+                unpriced_tokens: 5,
+                ..Default::default()
+            },
+        );
+        let unpriced = cells_on(&unpriced, CostBasis::Current);
+        assert_eq!(unpriced.cost_label(), "$0.00*");
+        assert!(unpriced.cost_hint().unwrap().contains("lower bound"));
+    }
+
+    #[test]
+    fn the_approximation_is_said_where_the_current_costs_are_shown() {
+        let rolled_up = priced(
+            0,
+            CurrentCost {
+                cost_micro_usd: 10,
+                approx_cost_micro_usd: 10,
+                approx_requests: 7,
+                ..Default::default()
+            },
+        );
+        let mut data = recorded(summary(
+            "2026-10-14",
+            "2026-10-14",
+            vec![day("2026-10-14", rolled_up.clone())],
+            vec![],
+        ));
+        assert_eq!(data.price_note(), None, "recorded costs are exact");
+        data.set_basis(CostBasis::Current);
+        assert!(data.price_note().unwrap().contains("7 requests"));
+        let exact = priced(0, now(10));
+        let data = UsageData::new(
+            summary(
+                "2026-10-14",
+                "2026-10-14",
+                vec![day("2026-10-14", exact)],
+                vec![],
+            ),
+            CostBasis::Current,
+        );
+        assert_eq!(data.price_note(), None, "nothing is approximate");
+    }
+
+    #[test]
+    fn the_first_token_time_is_a_mean_over_the_requests_that_observed_one() {
+        let observed = UsageTotals {
+            requests: 5,
+            ttft_sum_ms: 3_000,
+            ttft_count: 4,
+            ..Default::default()
+        };
+        let mean = cells(&observed);
+        assert_eq!((mean.ttft_ms, mean.ttft_count), (Some(750), 4));
+        let none = cells(&UsageTotals {
+            requests: 5,
+            ..Default::default()
+        });
+        assert_eq!(none.ttft_ms, None, "no observation is not zero");
+        // The two parts of a split add up to the whole, whatever the basis.
+        let mut whole = observed.clone();
+        add(&mut whole, &observed);
+        assert_eq!((whole.ttft_sum_ms, whole.ttft_count), (6_000, 8));
+        let rest = subtract(&whole, &observed);
+        assert_eq!(rest, observed);
+    }
+
+    #[test]
+    fn subtracting_keeps_the_current_cost_of_the_rest() {
+        let whole = priced(900, now(500));
+        let part = priced(300, now(200));
+        assert_eq!(subtract(&whole, &part).current.unwrap().cost_micro_usd, 300);
+        let unpriced_whole = UsageTotals {
+            requests: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            subtract(&unpriced_whole, &part).current,
+            None,
+            "a total that was not priced stays unpriced"
         );
     }
 }
