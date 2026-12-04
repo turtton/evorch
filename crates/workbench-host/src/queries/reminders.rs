@@ -100,10 +100,10 @@ pub(crate) fn delivery(r: &store::Reminder) -> Result<wire::ReminderDeliveryView
     })
 }
 
-/// What cancels or re-registers a row. A foreign id from a row whose series data is
-/// unreadable that is not an id at all falls back to the row's own.
+/// What cancels or re-registers a row: the series for a readable recurring one, else the
+/// row's own id.
 pub(crate) fn management_id(r: &store::Reminder) -> Result<ReminderId, WorkbenchError> {
-    ReminderId::new(r.management_id()).or_else(|_| id(&r.id))
+    id(r.management_id())
 }
 
 fn occurrences(r: &store::Reminder) -> Option<wire::ReminderOccurrences> {

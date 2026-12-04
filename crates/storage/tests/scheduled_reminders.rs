@@ -1054,7 +1054,12 @@ fn unreadable_series_data_fails_only_its_own_row_before_receipt() {
             .all(|r| matches!(r.series, Some(ReminderSeries::Invalid { .. })))
     );
     assert_eq!(listed[0].management_id(), "bad-rule");
-    assert_eq!(listed[1].management_id(), "ghost");
+    assert_eq!(
+        listed[1].management_id(),
+        "ghost-2",
+        "a stored series id is not trusted"
+    );
+    assert_eq!(listed[2].management_id(), "cross-2");
     assert!(listed[3].series.is_none());
     let tail = Database::open(&db.config)
         .unwrap()
@@ -1297,6 +1302,29 @@ fn a_registration_is_read_for_re_registering_only_inside_its_own_project_and_thr
         .unwrap();
     assert_eq!(revisions(&db), before, "reading changes nothing");
 
+    // A later delivery row whose own series data does not read refuses the template too,
+    // although the first row is fine.
+    deliver(&h, "t", 10 * HOUR);
+    let (state, covered, _, _) = row_of(&db, &second);
+    assert_eq!(state, "delivered");
+    assert!(read("project", "t", &open.id).is_ok());
+    db.sql()
+        .execute(
+            "UPDATE reminders SET covered_end_index='x' WHERE id=?1",
+            [&second],
+        )
+        .unwrap();
+    assert_eq!(
+        read("project", "t", &open.id),
+        Err(StorageError::ReminderRejected("invalid_recurrence"))
+    );
+    db.sql()
+        .execute(
+            "UPDATE reminders SET covered_end_index=?2 WHERE id=?1",
+            rusqlite::params![&second, covered],
+        )
+        .unwrap();
+    assert!(read("project", "t", &open.id).is_ok());
     db.sql()
         .execute(
             "UPDATE reminders SET recurrence='garbage' WHERE id=?1",

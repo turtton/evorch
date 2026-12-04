@@ -454,6 +454,8 @@ mod tests {
         doc: workspace_state::SidebarDocument,
         host: CommandHost,
         project: ProjectId,
+        /// A second project of the same host that owns no conversation of this rig yet.
+        other: ProjectId,
         thread: ThreadId,
         human: Provenance,
         agent: Provenance,
@@ -482,7 +484,13 @@ mod tests {
         let mut doc = workspace_state::SidebarDocument::default();
         let p = workspace_state::ProjectId::new("p");
         let t = workspace_state::ThreadId::new("t");
+        let other = ProjectId::new("q").unwrap();
+        let other_dir = dir.path().join("q");
+        std::fs::create_dir(&other_dir).unwrap();
         doc.sidebar.add_project(p.clone(), "p", dir.path()).unwrap();
+        doc.sidebar
+            .add_project(workspace_state::ProjectId::new("q"), "q", &other_dir)
+            .unwrap();
         doc.sidebar.create_thread(t.clone(), p, "t").unwrap();
         store.write(&store.lock().unwrap(), &doc).unwrap();
         writer
@@ -508,6 +516,7 @@ mod tests {
         );
         let mut projects = StaticProjects::default();
         projects.insert(&project, dir.path().into());
+        projects.insert(&other, other_dir);
         let mut service = CommandService::new(runtime, tokio::runtime::Handle::current())
             .with_reminder_writer(writer.clone())
             .with_sidebar_path(store.path().to_path_buf())
@@ -533,6 +542,7 @@ mod tests {
             doc,
             host,
             project,
+            other,
             thread,
         }
     }
@@ -843,7 +853,7 @@ mod tests {
     #[tokio::test]
     async fn a_template_is_read_only_and_stays_inside_the_threads_current_project() {
         use workbench_protocol::conversation as wire;
-        let r = rig(Some("Asia/Tokyo")).await;
+        let mut r = rig(Some("Asia/Tokyo")).await;
         let (series, _) = r
             .schedule(
                 "series",
@@ -898,22 +908,35 @@ mod tests {
             r.template(&format!("{}-2", series.id)).unwrap_err().code,
             ErrorCode::NotFound
         );
-        // The thread now lives in another project: its old registrations stay with the old one
-        // and neither text nor rule is served to the current project.
-        r.sql()
-            .execute("UPDATE reminders SET project_id='old'", [])
-            .unwrap();
-        assert_eq!(
-            r.template(&series.id).unwrap_err().code,
-            ErrorCode::NotFound
-        );
-        // A project this host does not serve is refused before storage is read.
-        let unknown = r.host.reminder_template(&wire::GetReminderTemplate {
-            project: ProjectId::new("other").unwrap(),
-            thread: r.thread.clone(),
-            id: workbench_protocol::ids::ReminderId::new(&series.id).unwrap(),
-        });
-        assert!(unknown.is_err());
+        // Both projects are served by this host. Project B does not get project A's
+        // registration through A's conversation, and a missing reminder is the same answer.
+        let ask = |r: &Rig, project: &ProjectId| {
+            r.host.reminder_template(&wire::GetReminderTemplate {
+                project: project.clone(),
+                thread: r.thread.clone(),
+                id: workbench_protocol::ids::ReminderId::new(&series.id).unwrap(),
+            })
+        };
+        assert!(ask(&r, &r.project).is_ok());
+        let from_other = ask(&r, &r.other).unwrap_err();
+        assert_eq!(from_other.code, ErrorCode::NotFound);
+        // A project this host does not serve is refused before anything is read.
+        assert!(ask(&r, &ProjectId::new("unserved").unwrap()).is_err());
+
+        // The conversation moves to project B in the sidebar while its reminder rows stay
+        // project A's. Neither the old project nor the current one is served the text or the
+        // rule.
+        r.doc.sidebar.threads[0].project_id = workspace_state::ProjectId::new("q");
+        r.store.write(&r.store.lock().unwrap(), &r.doc).unwrap();
+        for project in [&r.project, &r.other] {
+            let refused = ask(&r, project).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::NotFound, "{project:?}");
+            let shown = format!("{refused:?}");
+            assert!(
+                !shown.contains("weekly note") && !shown.contains("Mon,Wed"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]

@@ -165,13 +165,12 @@ pub struct Reminder {
 
 impl Reminder {
     /// What a registration, a listing and a cancel call this reminder: the series id for a
-    /// recurring one, otherwise its own id. `id` is the delivery row.
+    /// readable recurring one, otherwise its own id. `id` is the delivery row. A row whose
+    /// series data does not read gets its own id only: the series id it stores cannot be
+    /// trusted to name a series of this thread, so it is never offered for cancelling.
     pub fn management_id(&self) -> &str {
         match &self.series {
             Some(ReminderSeries::Valid(row)) => &row.series_id,
-            Some(ReminderSeries::Invalid {
-                series_id: Some(id),
-            }) => id,
             _ => &self.id,
         }
     }

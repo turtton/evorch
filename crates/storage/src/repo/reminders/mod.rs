@@ -510,6 +510,12 @@ pub(crate) fn template(
                 Some(latest) if latest != id => get(conn, thread, &latest)?,
                 _ => None,
             };
+            if matches!(
+                latest.as_ref().and_then(|row| row.series.as_ref()),
+                Some(ReminderSeries::Invalid { .. })
+            ) {
+                return Err(reject("invalid_recurrence"));
+            }
             latest.as_ref().unwrap_or(&first).state.is_undelivered()
         }
     };
