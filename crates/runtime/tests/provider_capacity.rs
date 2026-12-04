@@ -90,6 +90,8 @@ struct World {
     /// Terminal phases already read off the bus, so that a run which ends while the test
     /// waits for another is not lost.
     ended: std::collections::BTreeMap<String, AgentRunPhase>,
+    /// How many fallbacks the bus has announced so far.
+    fallbacks: usize,
 }
 
 /// One profile per script (`a`, `b`, ...), chained in that order for the worker. `limits[i]`
@@ -104,10 +106,51 @@ fn world_holding(
     limits: &[Option<u32>],
     held: &[&Held],
 ) -> World {
+    let layout = Layout::separate_pools(scripts.len());
+    world_laid_out(scripts, limits, held, &layout)
+}
+
+/// Which routing pool each profile belongs to, and which profiles' servers do not advertise
+/// the model (such a profile is not eligible for a request).
+struct Layout {
+    pool_of: Vec<usize>,
+    unadvertised: Vec<usize>,
+    /// Profiles that point at an address nothing listens on, so that verifying them fails.
+    unreachable: Vec<usize>,
+    /// Profiles whose route candidate asks for the fast speed, which an OpenAI-compatible
+    /// profile cannot give: the candidate is refused when its request is prepared.
+    fast: Vec<usize>,
+}
+
+impl Layout {
+    fn separate_pools(count: usize) -> Self {
+        Self {
+            pool_of: (0..count).collect(),
+            unadvertised: Vec::new(),
+            unreachable: Vec::new(),
+            fast: Vec::new(),
+        }
+    }
+}
+
+/// [`world_holding`] with the pools of the chain given. Pools are declared in the order of
+/// their number, the profiles of one pool in the order of their name.
+fn world_laid_out(
+    scripts: Vec<Vec<ScriptedResponse>>,
+    limits: &[Option<u32>],
+    held: &[&Held],
+    layout: &Layout,
+) -> World {
     let servers: Vec<_> = scripts
         .into_iter()
-        .map(|script| {
-            StreamingMockOpenAi::spawn_with_prompt_cache_models(script, vec![MODEL.into()])
+        .enumerate()
+        .map(|(index, script)| {
+            let advertised = if layout.unadvertised.contains(&index) {
+                "other-model"
+            } else {
+                MODEL
+            };
+            StreamingMockOpenAi::spawn_with_prompt_cache_models(script, vec![advertised.into()])
         })
         .collect();
     let names: Vec<String> = (0..servers.len())
@@ -117,18 +160,34 @@ fn world_holding(
     for (index, name) in names.iter().enumerate() {
         text.push_str(&format!(
             "[providers.{name}]\ntype = \"openai-compatible\"\nbase_url = \"{}\"\napi_key_env = \"{KEY_ENV}\"\nmodels = [\"{MODEL}\"]\ndefault_model = \"{MODEL}\"\n",
-            servers[index].base_url(),
+            if layout.unreachable.contains(&index) {
+                "http://127.0.0.1:1".to_owned()
+            } else {
+                servers[index].base_url()
+            },
         ));
         if let Some(limit) = limits[index] {
             text.push_str(&format!("max_concurrent_requests = {limit}\n"));
         }
-        text.push_str(&format!(
-            "[[routing.routes.{name}]]\nprofile = \"{name}\"\n"
-        ));
     }
-    let chain: Vec<String> = names
+    let pools: std::collections::BTreeSet<usize> = layout.pool_of.iter().copied().collect();
+    for pool in &pools {
+        for (index, name) in names.iter().enumerate() {
+            if layout.pool_of[index] == *pool {
+                text.push_str(&format!(
+                    "[[routing.routes.pool{pool}]]\nprofile = \"{name}\"\n{}",
+                    if layout.fast.contains(&index) {
+                        "speed = \"fast\"\n"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+    let chain: Vec<String> = pools
         .iter()
-        .map(|name| format!("{{ route = \"{name}\" }}"))
+        .map(|pool| format!("{{ route = \"pool{pool}\" }}"))
         .collect();
     text.push_str(&format!(
         "[agents.worker]\nmodels = [{}]\n[compaction]\nsummarizer = \"structural\"\n",
@@ -186,6 +245,7 @@ fn world_holding(
         capacity,
         model,
         ended: Default::default(),
+        fallbacks: 0,
     }
 }
 
@@ -218,6 +278,12 @@ impl World {
     }
 
     fn note(&mut self, kind: &EventKind) {
+        if matches!(
+            kind,
+            EventKind::Provider(ProviderEvent::FallbackTriggered { .. })
+        ) {
+            self.fallbacks += 1;
+        }
         if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) = kind
             && matches!(
                 to,
@@ -383,16 +449,22 @@ async fn stopping_a_waiting_run_leaves_no_wait_and_no_slot_behind() {
     assert_eq!(world.capacity.in_use("a"), 0);
 }
 
-// Given: a chain a, b and a limit of 1 on a, whose only slot a first run holds.
+// Given: one routing pool of a, b and a limit of 1 on a, whose only slot a first run holds.
 // Then: a new run's first request goes to b (nothing is sent to a for it), it is pinned to b,
 // and nothing about the pass is a failure or a fallback.
 #[tokio::test]
-async fn a_full_first_choice_sends_a_new_run_to_the_next_member() {
+async fn a_full_first_choice_sends_a_new_run_to_the_next_member_of_the_pool() {
     let mut held = Held::new();
-    let mut world = world_holding(
+    let mut world = world_laid_out(
         vec![vec![held.script("one")], vec![answer("two")]],
         &[Some(1), None],
         &[&held],
+        &Layout {
+            pool_of: vec![0, 0],
+            unadvertised: vec![],
+            unreachable: vec![],
+            fast: vec![],
+        },
     );
     let first = world.start("first");
     held.arrival().await;
@@ -419,19 +491,96 @@ async fn a_full_first_choice_sends_a_new_run_to_the_next_member() {
     assert_eq!(fallbacks, 0);
 }
 
-// Given: both profiles of the chain full, each held by a run.
+// Given: two routing pools, a then b, a limited to 1 and held by a run, b free.
+// Then: a new run waits for a and sends nothing to b, however free b is: crowding alone does
+// not send a run on to the next routing pool. It is served by a when a frees up.
+#[tokio::test]
+async fn a_busy_pool_is_waited_for_and_never_left_for_the_next_pool() {
+    let mut held = Held::new();
+    let mut world = world_holding(
+        vec![
+            vec![held.script("a-one"), answer("a-two")],
+            vec![answer("b-one")],
+        ],
+        &[Some(1), None],
+        &[&held],
+    );
+    let first = world.start("first");
+    held.arrival().await;
+    let second = world.start("second");
+    world.waiting(second).await;
+    assert_eq!(
+        world.pin_position(second),
+        Some(0),
+        "pinned to the pool's first member"
+    );
+    assert_eq!(world.chat_requests(1), 0, "the next pool saw nothing");
+
+    held.release();
+    assert_eq!(world.finished(first).await, AgentRunPhase::Done);
+    assert_eq!(world.finished(second).await, AgentRunPhase::Done);
+    assert_eq!(world.chat_requests(0), 2);
+    assert_eq!(world.chat_requests(1), 0);
+}
+
+// Given: two routing pools; the first pool's only member is full and its server does not
+// advertise the model, so the pool has no eligible member.
+// Then: a new run goes on to the next pool, and the full profile is not waited for.
+#[tokio::test]
+async fn a_pool_without_an_eligible_member_hands_a_new_run_to_the_next_pool() {
+    let world = world_laid_out(
+        vec![vec![], vec![]],
+        &[Some(1), None],
+        &[],
+        &Layout {
+            pool_of: vec![0, 1],
+            unadvertised: vec![0],
+            unreachable: vec![],
+            fast: vec![],
+        },
+    );
+    let _held = world.capacity.try_acquire("a").unwrap();
+    let invocation = AgentInvocationContext {
+        run_id: "next-pool".into(),
+        ..Default::default()
+    };
+    let selection = world
+        .model
+        .select_initial_provider(&invocation, Role::Worker, false)
+        .await
+        .unwrap()
+        .expect("a new run chooses");
+    assert!(selection.reservation.is_some(), "b has a free slot");
+    assert_eq!(world.capacity.in_use("b"), 1);
+    assert_eq!(
+        world
+            .model
+            .route_pins("next-pool")
+            .first()
+            .map(|pin| pin.position),
+        Some(1)
+    );
+}
+
+// Given: both profiles of one pool full, each held by a run.
 // Then: a third run waits on the first member, stays pinned to it when b frees up first, and
 // is served by a when a frees up.
 #[tokio::test]
 async fn with_every_member_full_a_new_run_waits_on_the_first_and_does_not_move() {
     let (mut held_a, mut held_b) = (Held::new(), Held::new());
-    let mut world = world_holding(
+    let mut world = world_laid_out(
         vec![
             vec![held_a.script("a-one"), answer("a-two")],
             vec![held_b.script("b-one")],
         ],
         &[Some(1), Some(1)],
         &[&held_a, &held_b],
+        &Layout {
+            pool_of: vec![0, 0],
+            unadvertised: vec![],
+            unreachable: vec![],
+            fast: vec![],
+        },
     );
     let first = world.start("first");
     held_a.arrival().await;
@@ -483,7 +632,17 @@ async fn without_a_limit_nothing_changes() {
 // finds every member full holds nothing, and a reservation that is dropped frees its slot.
 #[tokio::test]
 async fn a_selection_owns_its_slot_until_it_is_used_or_dropped() {
-    let world = world(vec![vec![], vec![]], &[Some(1), Some(1)]);
+    let world = world_laid_out(
+        vec![vec![], vec![]],
+        &[Some(1), Some(1)],
+        &[],
+        &Layout {
+            pool_of: vec![0, 0],
+            unadvertised: vec![],
+            unreachable: vec![],
+            fast: vec![],
+        },
+    );
     let select = |run: &str| {
         let model = world.model.clone();
         let invocation = AgentInvocationContext {
@@ -627,4 +786,45 @@ async fn applying_a_reloaded_config_changes_the_limit_of_the_same_registry() {
     let more = capacity.try_acquire("a").expect("no limit");
     assert_eq!(capacity.in_use("a"), 2);
     drop((only, more));
+}
+
+// Given: one pool [a, b], both limited to 1; a asks for a speed its profile cannot give and
+// b's only slot is held by someone else.
+// When: a new run takes a's slot with its first choice, and the first request is prepared: a is
+// refused, so the run moves on to b, which is full.
+// Then: the slot taken at the choice is given back before the run waits for b, so a run that
+// waits on one profile never holds another; the run is served when b frees up.
+#[tokio::test]
+async fn a_real_fallback_returns_the_reserved_slot_before_it_waits_for_the_next_member() {
+    let mut world = world_laid_out(
+        vec![vec![], vec![answer("b-one")]],
+        &[Some(1), Some(1)],
+        &[],
+        &Layout {
+            pool_of: vec![0, 0],
+            unadvertised: vec![],
+            unreachable: vec![],
+            fast: vec![0],
+        },
+    );
+    let occupant = world.capacity.try_acquire("b").expect("b is free");
+    let run = world.start("first");
+    world.waiting(run).await;
+    assert_eq!(
+        world.fallbacks, 1,
+        "the run took a's slot first and was moved on to b by a real fallback"
+    );
+    assert_eq!(
+        world.capacity.in_use("a"),
+        0,
+        "the slot of the failed first choice was given back"
+    );
+    assert_eq!(world.capacity.in_use("b"), 1, "only the occupant holds b");
+    assert_eq!(world.chat_requests(1), 0);
+
+    drop(occupant);
+    assert_eq!(world.finished(run).await, AgentRunPhase::Done);
+    assert_eq!(world.chat_requests(1), 1);
+    assert_eq!(world.capacity.in_use("a"), 0);
+    assert_eq!(world.capacity.in_use("b"), 0);
 }

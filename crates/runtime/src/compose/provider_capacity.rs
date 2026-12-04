@@ -104,6 +104,15 @@ impl ProviderCapacity {
         self.apply_limits(&limits);
     }
 
+    /// Gives `profile` the limit `limit` without a config, for tests of this crate.
+    #[cfg(test)]
+    pub(crate) fn set_limit_for_test(&self, profile: &str, limit: u32) {
+        self.apply_limits(&BTreeMap::from([(
+            profile.to_owned(),
+            NonZeroU32::new(limit),
+        )]));
+    }
+
     fn apply_limits(&self, limits: &BTreeMap<String, Option<NonZeroU32>>) {
         let mut woken = Vec::new();
         {
@@ -816,17 +825,22 @@ mod tests {
         let (inner, mut started, release) = gated();
         let client = Arc::new(CapacityClient::new(inner, "a", capacity.clone()));
         let auth = ProviderAuth::new("test-key");
-        let spawn = |client: Arc<CapacityClient>, auth: ProviderAuth| {
+        let first = {
+            let (client, auth) = (Arc::clone(&client), auth.clone());
             tokio::spawn(async move { client.send(&auth, &request()).await })
         };
-        let first = spawn(Arc::clone(&client), auth.clone());
         started.recv().await.unwrap();
-        let second = spawn(Arc::clone(&client), auth);
-        // The second call is blocked on the slot, not at the provider: it is the registry
-        // that holds it, and the provider has seen one call only.
+        // The second call is polled until it is pending on the slot: the registry holds it,
+        // and the provider has seen one call only.
+        let mut second = Box::pin({
+            let client = Arc::clone(&client);
+            async move { client.send(&auth, &request()).await }
+        });
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
         assert!(started.try_recv().is_err());
         release.send(Ok(())).unwrap();
         first.await.unwrap().unwrap();
+        let second = tokio::spawn(second);
         started.recv().await.unwrap();
         release.send(Ok(())).unwrap();
         second.await.unwrap().unwrap();

@@ -29,7 +29,7 @@ mod images;
 mod initial_selection;
 mod output_limits;
 pub use initial_selection::InitialProviderSelection;
-mod provider_capacity;
+pub(crate) mod provider_capacity;
 use provider_capacity::CapacityClient;
 pub use provider_capacity::{ProviderCapacity, ProviderReservation};
 

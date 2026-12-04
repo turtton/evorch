@@ -362,10 +362,12 @@ window keeps a value written by hand when it saves the profile.
 - **Choosing a member for a new run.** Only the first request of a new, unpinned
   run (no explicit model, no restored pin) looks at capacity: the member the
   route would pick is taken if its profile has a free slot, and only when it is
-  full are the later members of the chain tried in order, skipping those that
-  cannot serve the request. When every eligible member is full the run is
-  pinned to the first eligible one and waits there; it does not move when
-  another member frees up. After that first request a run stays on its member
+  full are the other members of the same routing pool tried in order, skipping
+  those that cannot serve the request. When every eligible member of the pool is
+  full the run is pinned to the first eligible one and waits there; it does not
+  move when another member frees up, and it does not go on to the next routing
+  pool of the chain just because the pool is busy. The next pool is reached only
+  when the current one has no eligible member at all. After that first request a run stays on its member
   however busy it is, and a request only moves to another member through the
   usual fallback after a real failure. Runs created by final review keep the
   member review chose.

@@ -240,6 +240,9 @@ pub(crate) struct Shared {
     pub(crate) model_settings: RwLock<Arc<ModelSettings>>,
     budget: OnceLock<crate::budget_tracker::BudgetSettings>,
     pub(crate) run_store: OnceLock<crate::RunStore>,
+    /// The registry that counts the model requests of this core, whose waits `list_agents`
+    /// shows. Set by the composition root that shares it; unset leaves the model to answer.
+    pub(crate) provider_capacity: OnceLock<crate::ProviderCapacity>,
     pub(crate) lanes: crate::lanes::LaneRuntime,
     /// Existing root writer authority and retention binding used by scratch disposal.
     pub(super) disposal_context: OnceLock<disposal_authority::DisposalContext>,
@@ -929,6 +932,7 @@ impl AgentRuntime {
                 model_settings: RwLock::new(Arc::new(ModelSettings::default())),
                 budget: OnceLock::new(),
                 run_store: OnceLock::new(),
+                provider_capacity: OnceLock::new(),
                 lanes: crate::lanes::LaneRuntime::default(),
                 disposal_context: OnceLock::new(),
                 uncollected_lane_open_limit: OnceLock::new(),
@@ -1006,6 +1010,14 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_system_prompt_preamble(self, preamble: String) -> Self {
         let _ = self.shared.system_prompt_preamble.set(preamble);
+        self
+    }
+
+    /// Connects the registry of model request slots whose waits [`Self::list_agents`] shows.
+    /// The first one set stays.
+    #[must_use]
+    pub fn with_provider_capacity(self, capacity: crate::ProviderCapacity) -> Self {
+        let _ = self.shared.provider_capacity.set(capacity);
         self
     }
 
@@ -1373,6 +1385,7 @@ impl AgentRuntime {
                 model_settings: RwLock::new(Arc::new(ModelSettings::default())),
                 budget: OnceLock::new(),
                 run_store: OnceLock::new(),
+                provider_capacity: OnceLock::new(),
                 lanes: crate::lanes::LaneRuntime::default(),
                 disposal_context: OnceLock::new(),
                 uncollected_lane_open_limit: OnceLock::new(),
@@ -4162,6 +4175,16 @@ impl AgentRuntime {
             .idle_compact_due()
     }
 
+    /// Whether an Agent request of the run is blocked on a provider slot. The registry the
+    /// composition root shares answers when there is one, so the answer does not depend on
+    /// which model the runtime started with; otherwise the model does.
+    fn waiting_for_provider_slot(&self, run_id: &str) -> bool {
+        self.shared.provider_capacity.get().map_or_else(
+            || self.shared.model.waiting_for_provider_slot(run_id),
+            |capacity| capacity.is_waiting(run_id),
+        )
+    }
+
     /// 登録済み run の要約を ID 順で返す。
     pub fn list_agents(&self) -> Vec<AgentSummary> {
         let runs = lock_runs(&self.shared.runs);
@@ -4184,8 +4207,6 @@ impl AgentRuntime {
                         AgentRunPhase::Waiting => entry.waiting,
                         // A running run whose Agent request is blocked on a provider slot.
                         AgentRunPhase::Running => self
-                            .shared
-                            .model
                             .waiting_for_provider_slot(&run_id.to_string())
                             .then_some(crate::run::WaitingObservation::ProviderCapacity),
                         _ => None,
@@ -4847,6 +4868,78 @@ mod review_provenance_tests {
             Arc::new(ToolExecutor::new(bus)),
             Arc::new(HangingModel),
         )
+    }
+
+    // Given: a runtime that started on a model that knows nothing of provider slots (as a core
+    //        started without providers does) and a registry shared by its composition root
+    // When: a running run's request blocks on a slot of that registry
+    // Then: `list_agents` shows the wait, which ends with it, whatever model the runtime has;
+    //       the summary an agent reads does not carry it
+    #[tokio::test]
+    async fn a_wait_on_the_shared_registry_shows_whatever_model_the_runtime_started_with() {
+        use crate::compose::provider_capacity::WaitReport;
+
+        let capacity = crate::ProviderCapacity::new();
+        capacity.set_limit_for_test("a", 1);
+        let runtime = bare_runtime().with_provider_capacity(capacity.clone());
+        let bus = runtime.event_bus().clone();
+        let mut events = bus.subscribe();
+        let run = runtime.delegate_background(Role::Worker, "x".into(), RunConfig::default());
+        let id = run.to_string();
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                    run_id,
+                    to: AgentRunPhase::Running,
+                    ..
+                }) if run_id == &id
+            ) {
+                break;
+            }
+        }
+        let shown = |runtime: &AgentRuntime| {
+            runtime
+                .list_agents()
+                .into_iter()
+                .find(|agent| agent.run_id == run)
+                .unwrap()
+        };
+        assert_eq!(shown(&runtime).waiting, None);
+
+        let held = capacity.try_acquire("a").unwrap();
+        let waiter = {
+            let (capacity, bus, id) = (capacity.clone(), bus.clone(), id.clone());
+            tokio::spawn(async move {
+                let report = WaitReport {
+                    run_id: &id,
+                    bus: &bus,
+                };
+                capacity.acquire("a", Some(report)).await
+            })
+        };
+        while !capacity.is_waiting(&id) {
+            let event = events.recv().await.unwrap();
+            drop(event);
+        }
+        let waiting = shown(&runtime);
+        assert_eq!(
+            waiting.waiting,
+            Some(crate::run::WaitingObservation::ProviderCapacity)
+        );
+        assert!(
+            serde_json::to_value(&waiting)
+                .unwrap()
+                .get("waiting")
+                .is_none()
+        );
+
+        drop(held);
+        let granted = waiter.await.unwrap();
+        assert_eq!(shown(&runtime).waiting, None);
+        drop(granted);
+        runtime.cancel(run).unwrap();
     }
 
     #[tokio::test]

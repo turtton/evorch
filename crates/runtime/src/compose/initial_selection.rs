@@ -5,8 +5,10 @@
 //! answered with the diagnostics and fallbacks they always had, when the request is
 //! prepared). Only when that profile is full are the following members of the chain scanned,
 //! in the chain's own order, each judged for eligibility first and for a free slot second.
-//! If every eligible member is full the run waits on the first eligible one and stays there:
-//! a slot freeing elsewhere later does not move it.
+//! If every eligible member of the pool is full the run waits on the first eligible one and
+//! stays there: a slot freeing elsewhere later does not move it, and crowding alone never
+//! sends it on to the next routing pool. The scan reaches the next pool only when the pool
+//! has no eligible member at all.
 use super::*;
 
 /// What the first selection of a run decided.
@@ -71,7 +73,16 @@ impl RoutedModel {
         }
         self.verify_candidates().await;
         let mut waiting_on = None;
+        let mut pool = members[first].entry;
         for position in std::iter::once(first).chain(chain.scan_order(first)) {
+            // A pool that has an eligible member is the pool the run waits in: crowding alone
+            // never sends it on to the next routing pool.
+            if members[position].entry != pool {
+                if waiting_on.is_some() {
+                    break;
+                }
+                pool = members[position].entry;
+            }
             let target = &members[position].target;
             if position != first && !router.is_member_available(target) {
                 continue;

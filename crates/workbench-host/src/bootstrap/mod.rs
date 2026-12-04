@@ -818,7 +818,9 @@ impl BootstrappedHost {
         };
         // Learning configuration resolves a slug with git. Planned constructors
         // must not start even that child before Ready.
-        let runtime = initial_runtime.with_mcp_service(mcp.runs.clone());
+        let runtime = initial_runtime
+            .with_mcp_service(mcp.runs.clone())
+            .with_provider_capacity(provider_capacity.clone());
         let runtime = if planned {
             runtime
         } else {

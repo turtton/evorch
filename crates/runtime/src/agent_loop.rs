@@ -26,6 +26,8 @@ mod observability;
 mod observed_completion_tests;
 #[cfg(test)]
 mod project_rule_tests;
+#[cfg(test)]
+mod provider_reservation_tests;
 mod questions;
 mod retracted_delegates;
 #[cfg(test)]
