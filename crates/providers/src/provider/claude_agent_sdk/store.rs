@@ -45,18 +45,22 @@ impl Versions {
 }
 
 /// The host's side of the agreement: how many conversation messages (without the
-/// instructions) were confirmed, and a digest of their shapes.
+/// instructions) were confirmed, and a digest of everything they say (text, tool names,
+/// call IDs and arguments, results, images).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct HostPosition {
     pub messages: usize,
     pub fingerprint: String,
 }
 
-/// The SDK's side: the distinct assistant messages its transcript holds and the last one.
+/// The SDK's side: the conversation its transcript holds. `fingerprint` covers every user and
+/// assistant entry with its content and identity, in order, so a missing, altered or
+/// appended entry changes it; the count and last ID are for the message shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(super) struct SdkPosition {
     pub assistant_messages: u64,
     pub last_assistant_id: Option<String>,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,19 +213,19 @@ impl Binding {
     }
 
     /// Checks the host's history against the position the session confirmed.
-    pub(super) fn check_host(&self, shapes: &[String]) -> Result<(), Refusal> {
+    pub(super) fn check_host(&self, contents: &[String]) -> Result<(), Refusal> {
         let run = &self.run_id;
-        if shapes.len() < self.host.messages {
+        if contents.len() < self.host.messages {
             return Err(refuse(
                 format!(
                     "The host history of {run} has {} messages but the session confirmed {}: the record is newer than the host (it was rolled back or the last step was never saved).",
-                    shapes.len(),
+                    contents.len(),
                     self.host.messages
                 ),
                 RECOVER_NEW_RUN,
             ));
         }
-        if fingerprint(&shapes[..self.host.messages]) != self.host.fingerprint {
+        if fingerprint(&contents[..self.host.messages]) != self.host.fingerprint {
             return Err(refuse(
                 format!(
                     "The host history of {run} no longer matches the session's first {} messages (it was compacted, edited or answered by another model).",
@@ -234,20 +238,31 @@ impl Binding {
     }
 
     /// Checks the transcript copy against the position the host recorded for the SDK.
-    pub(super) fn check_transcript(&self, transcript: Option<&SdkPosition>) -> Result<(), Refusal> {
+    pub(super) fn check_transcript(&self, transcript: &Transcript) -> Result<(), Refusal> {
         let run = &self.run_id;
-        let Some(found) = transcript else {
-            return Err(refuse(
-                format!("The SDK transcript copy of {run} is missing."),
-                RECOVER_NEW_RUN,
-            ));
+        let found = match transcript {
+            Transcript::Missing => {
+                return Err(refuse(
+                    format!("The SDK transcript copy of {run} is missing."),
+                    RECOVER_NEW_RUN,
+                ));
+            }
+            Transcript::Unreadable(why) => {
+                return Err(refuse(
+                    format!("The SDK transcript copy of {run} cannot be read: {why}."),
+                    RECOVER_NEW_RUN,
+                ));
+            }
+            Transcript::Found(found) => found,
         };
         if *found != self.sdk {
             return Err(refuse(
                 format!(
-                    "The SDK transcript copy of {run} holds {} assistant messages ending at {:?}, the host confirmed {} ending at {:?}: the copy and the host disagree about how far the session got.",
+                    "The SDK transcript copy of {run} (fingerprint {}, {} assistant messages ending at {:?}) is not the one the host confirmed (fingerprint {}, {} ending at {:?}): an entry is missing, altered or was added after the last confirmed step, so the copy and the host disagree about the conversation.",
+                    short(&found.fingerprint),
                     found.assistant_messages,
                     found.last_assistant_id,
+                    short(&self.sdk.fingerprint),
                     self.sdk.assistant_messages,
                     self.sdk.last_assistant_id
                 ),
@@ -258,9 +273,24 @@ impl Binding {
     }
 }
 
+fn short(fingerprint: &str) -> &str {
+    &fingerprint[..fingerprint.len().min(12)]
+}
+
 /// Digest of the shapes the host confirmed, in order.
 pub(super) fn fingerprint(shapes: &[String]) -> String {
     super::convert::digest(&shapes.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The refusal for a record that is older than the host's history: the host holds input the
+/// session never saw, which cannot be replayed into it.
+pub(super) fn stale_record(run_id: &str, detail: &str) -> Refusal {
+    refuse(
+        format!(
+            "The session record of {run_id} is older than the host's conversation: the host went on without it ({detail})."
+        ),
+        RECOVER_NEW_RUN,
+    )
 }
 
 /// The refusal for a run that has history but no record at all.
@@ -334,42 +364,84 @@ impl RunDir {
     }
 }
 
-/// What the transcript copy of `session_id` under `config_dir` holds: `None` when
-/// there is no such file. The CLI writes one JSON object per line and the
-/// assistant lines carry the API message ID, so a message split over several lines
-/// (one per content block) is counted once.
-pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Option<SdkPosition> {
-    let file = format!("{session_id}.jsonl");
-    let projects = config_dir.join("projects");
-    let path = std::fs::read_dir(projects)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path().join(&file))
-        .find(|path| path.is_file())?;
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(position_of(&text))
+/// What reading the transcript copy of a session found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Transcript {
+    Missing,
+    /// The file exists but is not a transcript the host can vouch for.
+    Unreadable(String),
+    Found(SdkPosition),
 }
 
-fn position_of(transcript: &str) -> SdkPosition {
-    let mut ids: Vec<String> = Vec::new();
-    for line in transcript.lines() {
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if entry["type"] != "assistant" {
-            continue;
-        }
-        let Some(id) = entry["message"]["id"].as_str() else {
-            continue;
-        };
-        if ids.last().map(String::as_str) != Some(id) && !ids.iter().any(|seen| seen == id) {
-            ids.push(id.to_owned());
-        }
+/// Reads the transcript copy of `session_id` under `config_dir`. The CLI writes one JSON
+/// object per line; every line must parse, since a truncated or damaged line means the
+/// copy is not what the SDK wrote.
+pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript {
+    let file = format!("{session_id}.jsonl");
+    let projects = config_dir.join("projects");
+    let Ok(entries) = std::fs::read_dir(projects) else {
+        return Transcript::Missing;
+    };
+    let Some(path) = entries
+        .flatten()
+        .map(|entry| entry.path().join(&file))
+        .find(|path| path.is_file())
+    else {
+        return Transcript::Missing;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => position_of(&text).map_or_else(Transcript::Unreadable, Transcript::Found),
+        Err(error) => Transcript::Unreadable(error.to_string()),
     }
-    SdkPosition {
+}
+
+/// The conversation of a transcript: its user and assistant entries, each by identity
+/// (`uuid`, API message ID) and full content, in file order. Bookkeeping entries
+/// (queue operations, attachments, request shapes) are not part of the conversation.
+fn position_of(transcript: &str) -> Result<SdkPosition, String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    for (index, line) in transcript.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| format!("line {} is not valid JSON ({error})", index + 1))?;
+        let kind = entry["type"].as_str().unwrap_or_default();
+        if kind != "assistant" && kind != "user" {
+            continue;
+        }
+        let message = &entry["message"];
+        if message.is_null() {
+            return Err(format!(
+                "line {} is a {kind} entry without a message",
+                index + 1
+            ));
+        }
+        if kind == "assistant" {
+            let id = message["id"]
+                .as_str()
+                .ok_or_else(|| format!("line {} is an assistant entry without an ID", index + 1))?;
+            if !ids.iter().any(|seen| seen == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        let identity = serde_json::json!({
+            "type": kind,
+            "uuid": entry["uuid"],
+            "id": message["id"],
+            "role": message["role"],
+            "content": message["content"],
+        });
+        entries.push(super::convert::canonical(&identity));
+    }
+    Ok(SdkPosition {
         assistant_messages: ids.len() as u64,
         last_assistant_id: ids.pop(),
-    }
+        fingerprint: super::convert::digest(
+            &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -409,6 +481,7 @@ mod tests {
             sdk: SdkPosition {
                 assistant_messages: 2,
                 last_assistant_id: Some("msg_2".into()),
+                fingerprint: "transcript-fp".into(),
             },
             pending: Vec::new(),
             turns: 2,
@@ -450,7 +523,10 @@ mod tests {
         assert_eq!(b.check_host(&shapes(4)), Ok(()));
         // The host may be ahead by the new input of this request.
         assert_eq!(b.check_host(&shapes(6)), Ok(()));
-        assert_eq!(b.check_transcript(Some(&b.sdk.clone())), Ok(()));
+        assert_eq!(
+            b.check_transcript(&Transcript::Found(b.sdk.clone())),
+            Ok(())
+        );
     }
 
     #[test]
@@ -505,38 +581,75 @@ mod tests {
     }
 
     #[test]
-    fn a_transcript_that_is_missing_ahead_or_behind_is_refused() {
+    fn a_transcript_that_is_missing_unreadable_or_different_is_refused() {
         let b = binding();
-        assert!(reason(b.check_transcript(None)).contains("missing"));
-        for (count, last) in [(3, "msg_3"), (1, "msg_1"), (2, "msg_other")] {
+        assert!(reason(b.check_transcript(&Transcript::Missing)).contains("missing"));
+        assert!(
+            reason(b.check_transcript(&Transcript::Unreadable("line 3".into())))
+                .contains("cannot be read")
+        );
+        for (count, last, fingerprint) in [
+            (3, "msg_3", "transcript-fp"),
+            (1, "msg_1", "transcript-fp"),
+            (2, "msg_other", "transcript-fp"),
+            // Same count and same last ID, other content.
+            (2, "msg_2", "an-edited-transcript"),
+        ] {
             let found = SdkPosition {
                 assistant_messages: count,
                 last_assistant_id: Some(last.into()),
+                fingerprint: fingerprint.into(),
             };
             assert!(
-                reason(b.check_transcript(Some(&found))).contains("disagree"),
-                "{count} {last}"
+                reason(b.check_transcript(&Transcript::Found(found))).contains("disagree"),
+                "{count} {last} {fingerprint}"
             );
         }
     }
 
+    fn transcript(lines: &[&str]) -> String {
+        lines.join("\n")
+    }
+
+    const USER_1: &str =
+        r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hello"}}"#;
+    const ASSISTANT_1: &str = r#"{"type":"assistant","uuid":"a1","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"hi"}]}}"#;
+    const NOISE: &str = r#"{"type":"queue-operation","operation":"enqueue"}"#;
+
     #[test]
-    fn a_message_split_over_lines_counts_once() {
-        let text = [
-            r#"{"type":"user","message":{"role":"user"}}"#,
-            r#"{"type":"assistant","message":{"id":"msg_1"}}"#,
-            r#"{"type":"assistant","message":{"id":"msg_1"}}"#,
-            r#"not json"#,
-            r#"{"type":"assistant","message":{"id":"msg_2"}}"#,
-        ]
-        .join("\n");
-        assert_eq!(
-            position_of(&text),
-            SdkPosition {
-                assistant_messages: 2,
-                last_assistant_id: Some("msg_2".into())
-            }
-        );
+    fn a_message_split_over_lines_counts_once_and_bookkeeping_is_not_the_conversation() {
+        let split = r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"more"}]}}"#;
+        let found = position_of(&transcript(&[USER_1, NOISE, ASSISTANT_1, split])).unwrap();
+        assert_eq!(found.assistant_messages, 1);
+        assert_eq!(found.last_assistant_id.as_deref(), Some("msg_1"));
+        let without_noise = position_of(&transcript(&[USER_1, ASSISTANT_1, split])).unwrap();
+        assert_eq!(found, without_noise);
+    }
+
+    #[test]
+    fn a_missing_altered_appended_or_damaged_entry_changes_what_is_found() {
+        let whole = position_of(&transcript(&[USER_1, ASSISTANT_1])).unwrap();
+        let altered = ASSISTANT_1.replace("\"hi\"", "\"bye\"");
+        let appended = r#"{"type":"user","uuid":"u2","message":{"role":"user","content":"more"}}"#;
+        for other in [
+            transcript(&[USER_1]),
+            transcript(&[USER_1, &altered]),
+            transcript(&[USER_1, ASSISTANT_1, appended]),
+            transcript(&[ASSISTANT_1, USER_1]),
+        ] {
+            assert_ne!(position_of(&other).unwrap(), whole, "{other}");
+        }
+        let truncated = &ASSISTANT_1[..ASSISTANT_1.len() - 9];
+        let error = position_of(&transcript(&[USER_1, truncated])).unwrap_err();
+        assert!(error.contains("line 2"), "{error}");
+        assert!(position_of(&transcript(&[r#"{"type":"assistant","uuid":"x"}"#])).is_err());
+    }
+
+    #[test]
+    fn the_host_fingerprint_covers_content_not_only_ids() {
+        let a = vec!["m1".to_owned(), "m2".to_owned()];
+        let b = vec!["m1".to_owned(), "m2-edited".to_owned()];
+        assert_ne!(fingerprint(&a), fingerprint(&b));
     }
 
     #[test]

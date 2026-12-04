@@ -153,6 +153,8 @@ pub(super) struct RunSession {
     pub identity: Identity,
     /// Shapes of the host messages the session already holds, in order.
     pub history: Vec<String>,
+    /// Content digests of the same messages: what the binding's fingerprint covers.
+    pub contents: Vec<String>,
     /// Call IDs of the last assistant batch, until the host answers them.
     pub pending: Vec<String>,
     pub turns: u64,
@@ -173,6 +175,7 @@ impl RunSession {
             run_dir,
             identity,
             history: Vec::new(),
+            contents: Vec::new(),
             pending: Vec::new(),
             turns: 0,
             sdk: SdkPosition::default(),
@@ -181,14 +184,6 @@ impl RunSession {
 
     pub(super) fn bridge(&mut self) -> &mut BridgeSession {
         self.bridge.as_mut().expect("a live session has its bridge")
-    }
-
-    /// Records one finished assistant message the SDK produced.
-    pub(super) fn note_assistant(&mut self, message_id: &str) {
-        if self.sdk.last_assistant_id.as_deref() != Some(message_id) {
-            self.sdk.assistant_messages += 1;
-            self.sdk.last_assistant_id = Some(message_id.to_owned());
-        }
     }
 
     /// The binding of the position both sides have just confirmed.
@@ -208,8 +203,8 @@ impl RunSession {
             max_output_tokens: identity.generation.max_output_tokens,
             effort: identity.generation.effort.clone(),
             host: HostPosition {
-                messages: self.history.len(),
-                fingerprint: fingerprint(&self.history),
+                messages: self.contents.len(),
+                fingerprint: fingerprint(&self.contents),
             },
             sdk: self.sdk.clone(),
             pending: self.pending.clone(),

@@ -201,7 +201,7 @@ async fn releasing_deleted_runs_ends_their_sessions_and_copies_and_spares_the_ot
 // Then: the one run ends with the reason and a way out, nothing was sent to the model for it,
 // no process was started for it, and the neighbouring run resumes and answers.
 async fn one_unmatched_copy_stops_only_its_own_run(
-    prepare: impl FnOnce(&std::path::Path),
+    prepare: impl FnOnce(&std::path::Path, &std::path::Path),
     expect: &[&str],
 ) {
     let rig = Rig::start().await.with_storage();
@@ -210,11 +210,21 @@ async fn one_unmatched_copy_stops_only_its_own_run(
     until_phase(&mut events, broken, AgentRunPhase::Waiting).await;
     let neighbour = rig.chat("sdk-neighbour", &opening("BBBB-2222"));
     until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let previous = tempfile::tempdir().unwrap();
+    sdk::suspend_all().await;
+    rig.settle().await;
+    copy_tree(
+        &rig.copy_of(broken).expect("the broken run has a copy"),
+        previous.path(),
+    );
     turn(&rig, &mut events, broken, "second question").await;
     sdk::suspend_all().await;
     rig.settle().await;
     let requests_before = rig.mock.requests().len();
-    prepare(&rig.copy_of(broken).expect("the broken run has a copy"));
+    prepare(
+        &rig.copy_of(broken).expect("the broken run has a copy"),
+        previous.path(),
+    );
 
     let mut reasons = rig.bus.subscribe();
     rig.runtime
@@ -256,7 +266,7 @@ async fn one_unmatched_copy_stops_only_its_own_run(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_transcript_copy_is_refused_for_that_run_alone() {
     one_unmatched_copy_stops_only_its_own_run(
-        |dir| std::fs::remove_dir_all(dir.join("config")).unwrap(),
+        |dir, _| std::fs::remove_dir_all(dir.join("config")).unwrap(),
         &["transcript copy", "missing"],
     )
     .await;
@@ -265,7 +275,7 @@ async fn a_missing_transcript_copy_is_refused_for_that_run_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_of_another_account_is_refused_for_that_run_alone() {
     one_unmatched_copy_stops_only_its_own_run(
-        |dir| {
+        |dir, _| {
             rewrite_binding(dir, |binding| {
                 binding["account"] = Value::from("someone-else");
             });
@@ -276,18 +286,100 @@ async fn a_copy_of_another_account_is_refused_for_that_run_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_binding_older_than_the_host_history_is_refused_for_that_run_alone() {
-    // The record names the position after the first turn only: the transcript and the
-    // host have both moved on (a restored backup, or a step whose record was never saved).
+async fn a_binding_and_copy_of_the_previous_confirmed_step_are_refused_for_that_run_alone() {
+    // Exactly what the previous step left on disk (binding and copy together, consistent
+    // with each other), restored over a host that has since gone two messages further.
     one_unmatched_copy_stops_only_its_own_run(
-        |dir| {
-            rewrite_binding(dir, |binding| {
-                binding["host"]["messages"] = Value::from(2);
-                binding["host"]["fingerprint"] = Value::from("an older position");
-                binding["sdk"]["assistant_messages"] = Value::from(1);
+        |dir, previous| {
+            std::fs::remove_dir_all(dir).unwrap();
+            copy_tree(previous, dir);
+        },
+        &["older than the host's conversation"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_binding_over_a_copy_that_went_further_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir, previous| {
+            std::fs::copy(previous.join("binding.json"), dir.join("binding.json")).unwrap();
+        },
+        &["is not the one the host confirmed"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_current_binding_over_the_previous_copy_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir, previous| {
+            std::fs::remove_dir_all(dir.join("config")).unwrap();
+            copy_tree(&previous.join("config"), &dir.join("config"));
+        },
+        &["is not the one the host confirmed"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_with_an_altered_entry_but_the_same_ids_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir, _| {
+            edit_transcript(dir, |text| {
+                assert!(text.contains("Mock"), "the mock's reply is in the copy");
+                text.replacen("Mock", "Fake", 1)
             });
         },
-        &["no longer matches"],
+        &["is not the one the host confirmed"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_lost_an_entry_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir, _| {
+            edit_transcript(dir, |text| {
+                let mut lines: Vec<&str> = text.lines().collect();
+                let at = lines
+                    .iter()
+                    .rposition(|line| line.contains("\"type\":\"assistant\""))
+                    .expect("an assistant entry");
+                lines.remove(at);
+                lines.join("\n") + "\n"
+            });
+        },
+        &["is not the one the host confirmed"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_with_an_unconfirmed_entry_appended_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir, _| {
+            edit_transcript(dir, |text| {
+                text.to_owned()
+                    + r#"{"type":"user","uuid":"unconfirmed","message":{"role":"user","content":"a prompt the host never confirmed"}}"#
+                    + "\n"
+            });
+        },
+        &["is not the one the host confirmed"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_cut_in_the_middle_of_a_line_is_refused_for_that_run_alone() {
+    one_unmatched_copy_stops_only_its_own_run(
+        |dir, _| {
+            edit_transcript(dir, |text| {
+                let cut = text.trim_end().len() - 20;
+                text[..cut].to_owned()
+            });
+        },
+        &["cannot be read", "not valid JSON"],
     )
     .await;
 }
@@ -295,7 +387,7 @@ async fn a_binding_older_than_the_host_history_is_refused_for_that_run_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_binding_that_cannot_be_read_is_refused_for_that_run_alone() {
     one_unmatched_copy_stops_only_its_own_run(
-        |dir| std::fs::write(dir.join("binding.json"), b"{ not json").unwrap(),
+        |dir, _| std::fs::write(dir.join("binding.json"), b"{ not json").unwrap(),
         &["cannot be parsed"],
     )
     .await;
@@ -350,4 +442,39 @@ async fn a_call_whose_outcome_is_unknown_after_a_restart_is_never_dispatched_aga
     assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
     assert!(rig.session_dirs().is_empty());
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn transcript_path(dir: &std::path::Path) -> std::path::PathBuf {
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    find(&dir.join("config")).expect("the copy holds a transcript")
+}
+
+fn edit_transcript(dir: &std::path::Path, edit: impl FnOnce(&str) -> String) {
+    let path = transcript_path(dir);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, edit(&text)).unwrap();
 }

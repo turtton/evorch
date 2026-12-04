@@ -294,12 +294,12 @@ async fn drive(
 ) {
     observer.emit_started();
     match run_step(&step, taken, &mut observer, &tx).await {
-        Ok((session, response)) => {
+        Ok((mut session, response)) => {
             if !response.usage_reported {
                 observer.mark_usage_missing();
             }
             observer.emit_completed(&response.usage, response.finish_reason.clone());
-            persist(&session);
+            persist(&mut session, true);
             // Idle again before the host sees the response, so its next request
             // finds the session in its place.
             reservation.put(session);
@@ -316,7 +316,20 @@ async fn drive(
 /// Records the position both sides have just confirmed. A failure is logged, not
 /// fatal to the step that already ran: the older record on disk then names a position
 /// the host is past, and a resume from it is refused instead of guessing.
-fn persist(session: &RunSession) {
+fn persist(session: &mut RunSession, reread: bool) {
+    if reread {
+        match store::read_transcript(&session.run_dir.config_dir(), &session.identity.session_id) {
+            store::Transcript::Found(found) => session.sdk = found,
+            other => {
+                tracing::warn!(
+                    run = %session.identity.run_id,
+                    state = ?other,
+                    "the SDK transcript copy cannot be vouched for after this step; the run cannot be resumed after a restart"
+                );
+                return;
+            }
+        }
+    }
     let binding = session.binding(std::process::id());
     if let Err(error) = session.run_dir.write(&binding) {
         tracing::warn!(
@@ -409,12 +422,18 @@ async fn run_step(
         tx,
     )
     .await?;
+    let start = session.history.len();
     session.history.extend(plan.consumed);
+    session.contents.extend(
+        conversation[start..]
+            .iter()
+            .map(|message| convert::content_digest(message)),
+    );
     session.history.push(convert::shape(&done.response.message));
+    session
+        .contents
+        .push(convert::content_digest(&done.response.message));
     session.pending = done.calls;
-    for id in &done.message_ids {
-        session.note_assistant(id);
-    }
     Ok((session, done.response))
 }
 
@@ -473,17 +492,28 @@ async fn open_session(
         holder_alive: &alive,
     };
     let shapes: Vec<String> = conversation.iter().map(|m| convert::shape(m)).collect();
+    let contents: Vec<String> = conversation
+        .iter()
+        .map(|m| convert::content_digest(m))
+        .collect();
     binding
         .check_owner(&now)
-        .and_then(|()| binding.check_host(&shapes))
+        .and_then(|()| binding.check_host(&contents))
         .and_then(|()| {
-            binding.check_transcript(
-                store::read_transcript(&run_dir.config_dir(), &binding.session_id).as_ref(),
-            )
+            binding.check_transcript(&store::read_transcript(
+                &run_dir.config_dir(),
+                &binding.session_id,
+            ))
         })
         .map_err(|refusal| refused(&step.run_id, refusal))?;
-    // The plain continuation check also refuses a tail the session did not produce.
-    convert::plan(conversation, &shapes[..binding.host.messages], &[])?;
+    // What the host added since the confirmed position must be plain new input: a tail the
+    // session did not produce (the host is ahead of an older record) is refused, not replayed.
+    convert::plan(conversation, &shapes[..binding.host.messages], &[]).map_err(|error| {
+        refused(
+            &step.run_id,
+            store::stale_record(&step.run_id, &error.to_string()),
+        )
+    })?;
     let mut session = start_session(
         step,
         catalog,
@@ -493,10 +523,11 @@ async fn open_session(
     )
     .await?;
     session.history = shapes[..binding.host.messages].to_vec();
+    session.contents = contents[..binding.host.messages].to_vec();
     session.turns = binding.turns;
     session.sdk = binding.sdk.clone();
     // Ownership moves to this core as soon as the session is up.
-    persist(&session);
+    persist(&mut session, false);
     Ok(session)
 }
 
@@ -605,8 +636,6 @@ fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io:
 struct Done {
     response: ChatResponse,
     calls: Vec<String>,
-    /// The API message IDs of the assistant messages the SDK finished in this step.
-    message_ids: Vec<String>,
 }
 
 /// Reads frames until the host has what it asked for: the finished assistant
@@ -620,7 +649,6 @@ async fn pump(
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, ProviderError> {
     let mut finished: Option<convert::Step> = None;
-    let mut message_ids: Vec<String> = Vec::new();
     let mut window: Option<WindowSeen> = None;
     loop {
         match bridge.next_frame().await.map_err(bridge_error)? {
@@ -634,7 +662,6 @@ async fn pump(
                 content,
                 stop_reason,
                 usage,
-                message_id,
                 ..
             } => {
                 if awaiting_input.is_some() {
@@ -653,12 +680,10 @@ async fn pump(
                     ));
                 }
                 let step = convert::step_from_completed(&content, stop_reason.as_deref(), &usage)?;
-                message_ids.push(message_id);
                 if !step.calls.is_empty() {
                     return Ok(Done {
                         response: step.response,
                         calls: step.calls,
-                        message_ids,
                     });
                 }
                 finished = Some(step);
@@ -699,7 +724,6 @@ async fn pump(
                     .map(|step| Done {
                         response: step.response,
                         calls: step.calls,
-                        message_ids,
                     })
                     .ok_or_else(|| unavailable("the turn ended without a response"));
             }

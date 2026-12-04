@@ -84,6 +84,41 @@ pub(super) fn shape(message: &Message) -> String {
     digest(&parts.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+/// Digest of everything a message says: every block with its text, tool names, call IDs,
+/// arguments, results and images. Unlike [`shape`] it changes when any of that does; it
+/// is what the binding's fingerprint of the host history is made of.
+pub(super) fn content_digest(message: &Message) -> String {
+    let value = serde_json::to_value(message).unwrap_or(Value::Null);
+    digest(&[&canonical(&value)])
+}
+
+/// JSON with every object's keys in sorted order, so that equal content is equal text
+/// however the value was built or stored.
+pub(super) fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        canonical(&map[key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// A host tool result, ready for the call it answers.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct HostResult {
