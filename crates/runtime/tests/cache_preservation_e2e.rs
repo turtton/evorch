@@ -5480,7 +5480,8 @@ async fn subtraction_scenario(wire: Wire) {
         Wire::Responses | Wire::Codex => "run-1@7:m4:b0",
     };
     // Appending, validating and promoting a lesson writes three ledger rows.
-    let refs = json!([reference, "lesson:test:seed:1@3", "lesson:test:seed:2@3"]);
+    // The snapshot lists the newest lesson first, so seed:2 is n0 and seed:1 is n1.
+    let refs = json!([reference, "lesson:n0@3", "lesson:n1@3"]);
     let call = |id: &str, name: &str, input: Value| {
         ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])
     };
@@ -5526,6 +5527,7 @@ async fn subtraction_scenario(wire: Wire) {
             text_response("Reviewed"),
             text_response("Second answer"),
             text_response("New task answer"),
+            text_response("New task follow-up answer"),
         ],
         1_000_000,
         Arc::new(BulkRead),
@@ -5539,22 +5541,17 @@ async fn subtraction_scenario(wire: Wire) {
         ..Default::default()
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
-    for (slot, content) in [(1, FIRST), (2, SECOND)] {
-        let lesson = storage::memory::Lesson {
-            id: format!("test:seed:{slot}"),
-            project: "test".into(),
-            task_id: "seed".into(),
-            content: content.into(),
-            evidence: "[\"seed#1\"]".into(),
-            scope: storage::memory::LessonScope::Project,
-        };
-        storage.handle().append_lesson(&lesson).unwrap();
-        storage
-            .handle()
-            .validate_lesson(&lesson.id, &lesson.evidence)
-            .unwrap();
-        storage.handle().promote_lesson(&lesson.id).unwrap();
-    }
+    seed_duplicate_lessons(&storage, &[(1, FIRST), (2, SECOND)]);
+    // The conversation starts with both lessons in its System, as a real one would.
+    let conversation_memory = runtime::memory::MemoryBoundary::capture(&config, "test").unwrap();
+    assert_eq!(conversation_memory.entries().len(), 2);
+    let conversation_config = || RunConfig {
+        interactive: true,
+        keep_alive: true,
+        conversation: true,
+        memory: Some(conversation_memory.clone()),
+        ..Default::default()
+    };
     let clock = ManualIdleClock::new();
     harness.runtime = harness
         .runtime
@@ -5597,12 +5594,7 @@ async fn subtraction_scenario(wire: Wire) {
             None,
             Role::Worker,
             "Summarize the options",
-            RunConfig {
-                interactive: true,
-                keep_alive: true,
-                conversation: true,
-                ..Default::default()
-            },
+            conversation_config(),
         )
         .unwrap();
     let mut events = through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await;
@@ -5658,6 +5650,7 @@ async fn subtraction_scenario(wire: Wire) {
         1,
         "only the merged lesson is in use"
     );
+    // The new task is a conversation too, so it has a follow-up turn whose prefix can be checked.
     let new_task = harness.runtime.reserve_run_id();
     harness
         .runtime
@@ -5668,11 +5661,19 @@ async fn subtraction_scenario(wire: Wire) {
             "Start something new",
             RunConfig {
                 memory: Some(boundary),
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
                 ..Default::default()
             },
         )
         .unwrap();
-    harness.runtime.wait(new_task).await.unwrap();
+    events.extend(through_phase(&mut harness.receiver, new_task, AgentRunPhase::Waiting).await);
+    harness
+        .runtime
+        .send_message(new_task, "And one more thing".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, new_task, AgentRunPhase::Waiting).await);
 
     let requests: Vec<Value> = harness
         .mock
@@ -5681,7 +5682,7 @@ async fn subtraction_scenario(wire: Wire) {
         .filter(|request| request.path == wire.path())
         .map(|request| request.body)
         .collect();
-    assert_eq!(requests.len(), 13);
+    assert_eq!(requests.len(), 14);
     assert_eq!(harness.mock.remaining_scripts(), 0);
     // The conversation: its next request is its last one plus the new input.
     assert_append_only(wire.protocol(), &requests[1], &requests[11]).unwrap();
@@ -5689,11 +5690,31 @@ async fn subtraction_scenario(wire: Wire) {
     for field in ["model", "tools"] {
         assert_eq!(requests[0][field], requests[11][field], "{field}");
     }
-    // The extraction run (2..=5) and the review run (6..=10) each only append.
-    for pair in [(2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9), (9, 10)] {
+    assert_eq!(
+        system_view(&requests[0]),
+        system_view(&requests[11]),
+        "the conversation's System is the one it started with"
+    );
+    // The extraction run (2..=5), the review run (6..=10) and the new task (12, 13) each only
+    // append, with the tools they started with.
+    for pair in [
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (6, 7),
+        (7, 8),
+        (8, 9),
+        (9, 10),
+        (12, 13),
+    ] {
         assert_append_only(wire.protocol(), &requests[pair.0], &requests[pair.1]).unwrap();
         assert_eq!(
             requests[pair.0]["tools"], requests[pair.1]["tools"],
+            "{pair:?}"
+        );
+        assert_eq!(
+            system_view(&requests[pair.0]),
+            system_view(&requests[pair.1]),
             "{pair:?}"
         );
     }
@@ -5717,13 +5738,14 @@ async fn subtraction_scenario(wire: Wire) {
     for index in [2, 6] {
         assert!(tool_names(&requests[index]).contains(&"inspect_lesson_snapshot".to_owned()));
     }
-    for index in [0, 1, 11, 12] {
+    for index in [0, 1, 11, 12, 13] {
         let names = tool_names(&requests[index]);
         for internal in [
             "inspect_lesson_snapshot",
             "stack_lesson_candidate",
             "submit_lesson_review",
             "inspect_learning_source",
+            "list_lesson_candidates",
         ] {
             assert!(
                 !names.contains(&internal.to_owned()),
@@ -5731,20 +5753,58 @@ async fn subtraction_scenario(wire: Wire) {
             );
         }
     }
+    // Every request after a request of the same run reuses what that request sent: the cache
+    // reads reported by the input-derived mock cover the previous request's whole input.
+    let mut internal_runs: Vec<String> = Vec::new();
+    for event in &events {
+        if let EventKind::Provider(ProviderEvent::RequestCompleted {
+            run_id: Some(id), ..
+        }) = &event.kind
+            && *id != root.to_string()
+            && *id != new_task.to_string()
+            && !internal_runs.contains(id)
+        {
+            internal_runs.push(id.clone());
+        }
+    }
+    assert_eq!(internal_runs.len(), 2, "{internal_runs:?}");
+    let reuse = |usage: &[(u64, u64)], who: &str| {
+        for pair in usage.windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].0,
+                "{who} reads its previous request's whole input from the cache: {usage:?}"
+            );
+        }
+    };
     let usage = completed_requests(&events, root);
     assert_eq!(usage.len(), 3, "{usage:?}");
-    assert!(
-        usage[2].1 >= usage[1].0,
-        "the conversation's whole previous input stays cached across the merge: {usage:?}"
-    );
+    reuse(&usage, "the conversation");
+    for (index, (run, requests)) in internal_runs.iter().zip([4, 5]).enumerate() {
+        let usage = completed_requests(&events, run.parse().unwrap());
+        assert_eq!(usage.len(), requests, "internal run {index}: {usage:?}");
+        reuse(&usage, ["the extraction run", "the review run"][index]);
+    }
+    let usage = completed_requests(&events, new_task);
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    reuse(&usage, "the new task");
     if matches!(wire, Wire::Responses) {
         for index in [0, 1, 11] {
             assert_eq!(requests[index]["prompt_cache_key"], root.to_string());
         }
-        assert_eq!(requests[12]["prompt_cache_key"], new_task.to_string());
+        for index in [12, 13] {
+            assert_eq!(requests[index]["prompt_cache_key"], new_task.to_string());
+        }
     }
+    // The conversation keeps what it was sent: both retired lessons stay in its prefix, and the
+    // merged one is never added. Only the new task starts without the retired lessons.
     for retired in [FIRST, SECOND] {
-        for index in [0, 1, 11, 12] {
+        for index in [0, 1, 11] {
+            assert!(
+                requests[index].to_string().contains(retired),
+                "request {index} keeps the lesson it was started with"
+            );
+        }
+        for index in [12, 13] {
             assert!(
                 !requests[index].to_string().contains(retired),
                 "request {index} must not carry a retired lesson"
@@ -5756,11 +5816,128 @@ async fn subtraction_scenario(wire: Wire) {
         "a lesson is not added to the running conversation"
     );
     assert!(requests[12].to_string().contains(MERGED));
+    assert!(requests[13].to_string().contains(MERGED));
+    // A normal run's tool catalog and System are what they were before the lesson changes
+    // existed: the digests were taken from the build before this change.
+    let (tools, system) = normal_run_wire_digests(wire).await;
+    assert_eq!(
+        (tools.as_str(), system.as_str()),
+        normal_run_baseline(wire),
+        "a normal run's tool catalog or System changed"
+    );
     harness
         .runtime
         .stop(root, runtime::StopScope::SelfOnly)
         .unwrap();
     harness.runtime.wait(root).await.unwrap();
+    harness
+        .runtime
+        .stop(new_task, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(new_task).await.unwrap();
+}
+
+fn seed_duplicate_lessons(storage: &storage::Storage, lessons: &[(usize, &str)]) {
+    for (slot, content) in lessons {
+        let lesson = storage::memory::Lesson {
+            id: format!("test:seed:{slot}"),
+            project: "test".into(),
+            task_id: "seed".into(),
+            content: (*content).into(),
+            evidence: "[\"seed#1\"]".into(),
+            scope: storage::memory::LessonScope::Project,
+        };
+        storage.handle().append_lesson(&lesson).unwrap();
+        storage
+            .handle()
+            .validate_lesson(&lesson.id, &lesson.evidence)
+            .unwrap();
+        storage.handle().promote_lesson(&lesson.id).unwrap();
+    }
+}
+
+/// What a request sends as System, on either wire.
+fn system_view(request: &Value) -> Value {
+    let items = request["messages"]
+        .as_array()
+        .or_else(|| request["input"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    json!({
+        "instructions": request.get("instructions"),
+        "system": items
+            .iter()
+            .filter(|item| matches!(item["role"].as_str(), Some("system" | "developer")))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn digest(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(value.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `(tools, System)` digests of the first request of a plain conversation, with no lesson work
+/// configured at all.
+async fn normal_run_wire_digests(wire: Wire) -> (String, String) {
+    let mut harness = harness_with_wire(
+        wire,
+        vec![text_response("Plain answer")],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    let root = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .spawn_reserved(
+            root,
+            None,
+            Role::Worker,
+            "Summarize the options",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await;
+    let request = harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .find(|request| request.path == wire.path())
+        .unwrap()
+        .body;
+    harness
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(root).await.unwrap();
+    (digest(&request["tools"]), digest(&system_view(&request)))
+}
+
+/// Digests taken on main at 42c2a888, before the lesson changes: the same `normal_run_wire_digests`
+/// probe printed these values there.
+fn normal_run_baseline(wire: Wire) -> (&'static str, &'static str) {
+    match wire {
+        Wire::ChatCompletions => (
+            "c9dfdd36956d4cdbcdf612a19de3711b13ab99b0761578a850c7e3957c17f0e3",
+            "141f59e058af0883abd5bb49e735c24019a6e31f0e5f5b4fb2519521548194b0",
+        ),
+        Wire::Responses | Wire::Codex => (
+            "8431de1cd525b0cf581976ff7c3f9c5c2e18fa0c9f6c3754dcc38f253c16b6a7",
+            "c31e9eece076740ea4371ab74c95731b455fd823a720a11d133eb9e44cef5614",
+        ),
+    }
 }
 
 // Given: a duplicate pair of promoted lessons and `auto_on_boundaries` off
@@ -5773,7 +5950,8 @@ async fn a_manual_lesson_review_runs_without_auto_boundaries_and_is_idempotent()
     let call = |id: &str, name: &str, input: Value| {
         ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])
     };
-    let refs = json!(["lesson:test:seed:1@3", "lesson:test:seed:2@3"]);
+    // Newest first: seed:2 is n0 and seed:1 is n1.
+    let refs = json!(["lesson:n0@3", "lesson:n1@3"]);
     let mut harness = harness(
         vec![
             // The source id is run-1 and nothing ran under it; the extraction is run-3.
