@@ -58,6 +58,26 @@ pub(super) fn host_services() -> Option<HostServices> {
 /// A session directory. Removing it is what ends the transcript copy.
 pub(super) struct WorkDir(pub PathBuf);
 
+impl WorkDir {
+    /// Removes the directory, trying again a few times: a socket or file that the
+    /// just-stopped session's helpers were still tearing down can make one attempt
+    /// fail with "directory not empty". Only the last failure is reported.
+    async fn remove(&self) {
+        let mut last = None;
+        for _ in 0..10 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => last = Some(error),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if let Some(error) = last {
+            tracing::warn!(path = %self.0.display(), %error, "could not remove a Claude Agent SDK session directory");
+        }
+    }
+}
+
 impl Drop for WorkDir {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.0)
@@ -127,7 +147,9 @@ impl Drop for RunSession {
                     if let Err(error) = bridge.kill().await {
                         tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
                     }
-                    drop(work);
+                    if let Some(work) = work {
+                        work.remove().await;
+                    }
                 });
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
                 retiring.retain(|task| !task.is_finished());

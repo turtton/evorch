@@ -434,6 +434,22 @@ impl Rig {
         all
     }
 
+    /// Every path under the session directories this core still holds, for a message
+    /// that says what was left behind.
+    pub fn session_dir_files(&self) -> Vec<PathBuf> {
+        fn walk(path: &std::path::Path, out: &mut Vec<PathBuf>) {
+            out.push(path.to_owned());
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                walk(&entry.path(), out);
+            }
+        }
+        let mut out = Vec::new();
+        self.session_dirs()
+            .iter()
+            .for_each(|dir| walk(dir, &mut out));
+        out
+    }
+
     /// The session directories this core still holds.
     pub fn session_dirs(&self) -> Vec<PathBuf> {
         let own = self.work_base.join(std::process::id().to_string());

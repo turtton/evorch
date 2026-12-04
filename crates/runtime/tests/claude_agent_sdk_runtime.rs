@@ -216,7 +216,11 @@ async fn cancelling_a_run_that_waits_for_approval_ends_its_session_without_a_con
         "no inference after the cancel"
     );
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
-    assert!(rig.session_dirs().is_empty());
+    assert!(
+        rig.session_dirs().is_empty(),
+        "left behind: {:?}",
+        rig.session_dir_files()
+    );
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
@@ -272,7 +276,11 @@ async fn a_bridge_that_dies_mid_inference_ends_only_its_own_run() {
         "exactly the doomed run's request failed"
     );
     rig.settle().await;
-    assert!(rig.session_dirs().is_empty());
+    assert!(
+        rig.session_dirs().is_empty(),
+        "left behind: {:?}",
+        rig.session_dir_files()
+    );
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
@@ -294,7 +302,11 @@ async fn a_rate_limit_is_a_rate_limit_for_routing_and_nothing_is_retried() {
     );
     assert_eq!(rig.executed.count(), 0);
     rig.settle().await;
-    assert!(rig.session_dirs().is_empty());
+    assert!(
+        rig.session_dirs().is_empty(),
+        "left behind: {:?}",
+        rig.session_dir_files()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
