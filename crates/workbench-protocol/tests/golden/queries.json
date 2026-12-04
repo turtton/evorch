@@ -65,6 +65,22 @@
     },
     "type": "conversation"
   },
+  "conversation/preview_reminder_schedule": {
+    "payload": {
+      "payload": {
+        "end": {
+          "count": 10,
+          "kind": "count"
+        },
+        "project": "proj-1",
+        "rule": "Mon-Fri 09:00",
+        "thread": "thr-1",
+        "timezone": "Asia/Tokyo"
+      },
+      "type": "preview_reminder_schedule"
+    },
+    "type": "conversation"
+  },
   "conversation/read_committed_history": {
     "payload": {
       "payload": {

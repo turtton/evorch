@@ -11,9 +11,10 @@ use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
 use workbench_protocol::namespaces::conversation::{
     CancelReminder, CompactionLiveState, CompactionLiveView, CompactionPath, ComposingPreview,
-    GetReminderTemplate, ListReminders, PreparingTool, ReasoningPreview, ReminderCreator,
-    ReminderDefaultZone, ReminderEnd, ReminderListStatus, ReminderPage, ReminderTemplate,
-    ReminderTiming, ReminderZoneOrigin, ScheduleReminder,
+    GetReminderTemplate, ListReminders, PreparingTool, PreviewReminderSchedule, ReasoningPreview,
+    ReminderCreator, ReminderDefaultZone, ReminderEnd, ReminderListStatus, ReminderPage,
+    ReminderSchedulePreview, ReminderTemplate, ReminderTiming, ReminderZoneOrigin,
+    ScheduleReminder,
 };
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
@@ -378,6 +379,15 @@ pub fn queries() -> Vec<Query> {
             id: ReminderId::new("reminder-1").unwrap(),
         },
     )));
+    values.push(Query::Conversation(
+        ConversationQuery::PreviewReminderSchedule(PreviewReminderSchedule {
+            project: project(),
+            thread: thread(),
+            rule: "Mon-Fri 09:00".into(),
+            timezone: Some("Asia/Tokyo".into()),
+            end: ReminderEnd::Count { count: 10 },
+        }),
+    ));
     values
 }
 
@@ -777,6 +787,12 @@ pub fn query_replies() -> Vec<QueryReply> {
             },
             zone_origin: Some(ReminderZoneOrigin::Host),
         })),
+        QueryReply::Conversation(ConversationReply::ReminderSchedulePreview(
+            ReminderSchedulePreview::Invalid {
+                code: "invalid_rule".into(),
+                message: "the shortest interval is 60 minutes".into(),
+            },
+        )),
         QueryReply::Projection(ProjectionReply::CommandReceipt(CommandReceipt {
             request_id: request(3),
             state: CommandReceiptState::Applied {

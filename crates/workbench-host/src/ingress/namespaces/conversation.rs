@@ -262,6 +262,9 @@ impl CommandHost {
             ConversationQuery::GetReminderTemplate(q) => {
                 ConversationReply::ReminderTemplate(self.reminder_template(q)?)
             }
+            ConversationQuery::PreviewReminderSchedule(q) => {
+                ConversationReply::ReminderSchedulePreview(self.preview_reminder_schedule(q)?)
+            }
             _ => return self.projection.query(query),
         };
         Ok(QueryReply::Conversation(reply))

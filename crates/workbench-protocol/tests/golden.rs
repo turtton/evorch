@@ -633,5 +633,24 @@ fn reminder_recurrence_samples() -> Vec<(String, Value)> {
             "view_invalid_recurrence".into(),
             to(&view(ReminderRepeatView::Invalid)),
         ),
+        (
+            "preview_valid".into(),
+            to(&ReminderSchedulePreview::Valid {
+                rule: "Mon-Fri 09:00".into(),
+                timezone: Some("Asia/Tokyo".into()),
+                zone_origin: Some(ReminderZoneOrigin::Host),
+                occurrences: 10,
+                upcoming: vec![UnixMillis(1_793_799_134_000), UnixMillis(1_793_885_534_000)],
+                last: UnixMillis(1_794_000_000_000),
+                now: UnixMillis(1_793_700_000_000),
+            }),
+        ),
+        (
+            "preview_invalid".into(),
+            to(&ReminderSchedulePreview::Invalid {
+                code: "invalid_rule".into(),
+                message: "the shortest interval is 60 minutes (`every 1h`)".into(),
+            }),
+        ),
     ]
 }

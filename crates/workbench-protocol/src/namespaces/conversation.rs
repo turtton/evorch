@@ -65,6 +65,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "read_committed_history",
     "list_reminders",
     "get_reminder_template",
+    "preview_reminder_schedule",
 ];
 /// Wire names of the namespace's events.
 pub const EVENT_TYPES: &[&str] = &[
@@ -288,6 +289,7 @@ pub enum ConversationQuery {
     ReadCommittedHistory(ReadCommittedHistory),
     ListReminders(ListReminders),
     GetReminderTemplate(GetReminderTemplate),
+    PreviewReminderSchedule(PreviewReminderSchedule),
 }
 
 impl ConversationQuery {
@@ -296,7 +298,9 @@ impl ConversationQuery {
             Self::GetSetupReview(_) | Self::GetSetupAvailability {} => Capability::SetupAssistant,
             Self::GetInputReceipts(_) | Self::GetInputDraft(_) => Capability::InputReceipts,
             Self::ReadCommittedHistory(_) => Capability::CommittedBodies,
-            Self::ListReminders(_) | Self::GetReminderTemplate(_) => Capability::Queries,
+            Self::ListReminders(_)
+            | Self::GetReminderTemplate(_)
+            | Self::PreviewReminderSchedule(_) => Capability::Queries,
         }
     }
 
@@ -307,6 +311,7 @@ impl ConversationQuery {
             Self::GetInputDraft(_) | Self::GetReminderTemplate(_) => Ok(()),
             Self::ReadCommittedHistory(q) => q.page.validate(),
             Self::ListReminders(q) => q.page.validate(),
+            Self::PreviewReminderSchedule(q) => q.validate(),
         }
     }
 }
@@ -326,6 +331,7 @@ pub enum ConversationReply {
     CommittedHistory(Page<CommittedMessage>),
     Reminders(ReminderPage),
     ReminderTemplate(ReminderTemplate),
+    ReminderSchedulePreview(ReminderSchedulePreview),
 }
 
 impl ConversationReply {
@@ -338,6 +344,7 @@ impl ConversationReply {
             Self::CommittedHistory(page) => page.validate_with(CommittedMessage::validate),
             Self::Reminders(page) => page.reminders.validate_with(ReminderView::validate),
             Self::ReminderTemplate(template) => template.validate(),
+            Self::ReminderSchedulePreview(preview) => preview.validate(),
         }
     }
 }

@@ -18,6 +18,9 @@ base64 = { workspace = true }
 alacritty_terminal = { workspace = true }
 ashpd = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Shows the times of a weekday rule in the zone it runs in; the same pinned database the core's
+# reminder schedule is built on.
+chrono-tz = { version = "=0.10.4", default-features = false }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui_extras = { version = "0.36", default-features = false }

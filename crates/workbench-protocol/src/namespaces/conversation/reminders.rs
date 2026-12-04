@@ -307,3 +307,89 @@ impl ReminderTemplate {
         check_bytes("body", &self.body, MAX_REMINDER_BODY_BYTES, true)
     }
 }
+
+/// How many upcoming times a preview lists.
+pub const MAX_REMINDER_PREVIEW_UPCOMING: usize = 3;
+/// A correction message is a sentence naming an example, not a log.
+pub const MAX_REMINDER_PREVIEW_MESSAGE_BYTES: usize = 512;
+
+/// Read what registering a recurring reminder now would register, without registering it.
+/// The core applies the rules a registration applies; the thread is only the scope of the
+/// question, and nothing is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewReminderSchedule {
+    pub project: ProjectId,
+    pub thread: ThreadId,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub end: ReminderEnd,
+}
+
+impl PreviewReminderSchedule {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("rule", &self.rule, MAX_REMINDER_RULE_BYTES, false)?;
+        if let Some(zone) = &self.timezone {
+            check_line("timezone", zone, MAX_REMINDER_ZONE_BYTES, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a registration made at `now` would be, or why the core would refuse it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReminderSchedulePreview {
+    Valid {
+        /// The normalized rule, such as `Mon-Fri 09:00`.
+        rule: String,
+        /// The zone a weekday rule would be registered in; absent for `every N`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zone_origin: Option<ReminderZoneOrigin>,
+        /// Scheduled occurrences in total.
+        occurrences: u32,
+        /// The first occurrences, at most [`MAX_REMINDER_PREVIEW_UPCOMING`].
+        upcoming: Vec<UnixMillis>,
+        /// The last occurrence.
+        last: UnixMillis,
+        /// The core's time the preview was made at.
+        now: UnixMillis,
+    },
+    /// A message that says what to correct and gives a working example.
+    Invalid { code: String, message: String },
+}
+
+impl ReminderSchedulePreview {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Valid {
+                rule,
+                timezone,
+                upcoming,
+                ..
+            } => {
+                check_line("rule", rule, MAX_REMINDER_RULE_BYTES, false)?;
+                if let Some(zone) = timezone {
+                    check_line("timezone", zone, MAX_REMINDER_ZONE_BYTES, false)?;
+                }
+                crate::validation::check_count(
+                    "upcoming",
+                    upcoming.len(),
+                    MAX_REMINDER_PREVIEW_UPCOMING,
+                )
+            }
+            Self::Invalid { code, message } => {
+                check_line("code", code, 64, false)?;
+                check_bytes(
+                    "message",
+                    message,
+                    MAX_REMINDER_PREVIEW_MESSAGE_BYTES,
+                    false,
+                )
+            }
+        }
+    }
+}

@@ -117,6 +117,17 @@
     },
     "type": "conversation"
   },
+  "conversation/reminder_schedule_preview": {
+    "payload": {
+      "payload": {
+        "code": "invalid_rule",
+        "message": "the shortest interval is 60 minutes",
+        "state": "invalid"
+      },
+      "type": "reminder_schedule_preview"
+    },
+    "type": "conversation"
+  },
   "conversation/reminder_template": {
     "payload": {
       "payload": {
