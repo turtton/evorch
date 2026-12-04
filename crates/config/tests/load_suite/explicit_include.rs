@@ -206,7 +206,7 @@ fn missing_files_are_skipped_and_everything_else_unreadable_is_an_error() {
     main_with(user, r#"["bad.toml"]"#, "");
     assert!(matches!(
         Config::load(&options(user)),
-        Err(ConfigError::Parse { path, .. }) if path == user.join("bad.toml")
+        Err(ConfigError::IncludedParse { path, .. }) if path == user.join("bad.toml")
     ));
 
     write(&user.join("future.toml"), "version = 99\n");
@@ -348,7 +348,7 @@ fn a_config_d_that_the_list_does_not_name_is_never_read() {
     main_with(user, r#"["config.d/*.toml"]"#, &days(1));
     assert!(matches!(
         Config::load(&options(user)),
-        Err(ConfigError::Parse { .. })
+        Err(ConfigError::IncludedParse { .. })
     ));
 }
 
@@ -514,4 +514,85 @@ fn the_shared_parity_cases_hold_for_the_core_loader() {
             assert_eq!(loaded.expect(name).panel.keybinds, expected, "{name}");
         }
     }
+}
+
+const DUMMY: &str = "dummy-secret-value-42";
+
+#[test]
+fn a_failure_in_an_included_file_names_the_file_and_the_place_but_never_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    main_with(user, r#"["inc.toml"]"#, &days(1));
+    let included = user.join("inc.toml");
+    for (text, place) in [
+        (
+            format!("[metrics]\nretention_days = {DUMMY} oops\n"),
+            "line 2",
+        ),
+        (format!("token = \"{DUMMY}\"\n= 1\n"), "line 2"),
+        (format!("version = \"{DUMMY}\"\n"), "version key"),
+        (format!("{DUMMY} = [\n"), "line 1"),
+        (
+            format!("[metrics]\nretention_days = \"{DUMMY}\"\n"),
+            "metrics.retention_days",
+        ),
+    ] {
+        write(&included, &text);
+        let error = Config::load_strict(&options(user)).expect_err("the include is invalid");
+        let shown = error.to_string();
+        assert!(shown.contains(place), "{place}: {shown}");
+        assert!(
+            shown.contains("inc.toml") || place == "metrics.retention_days",
+            "{shown}"
+        );
+        for rendered in [shown, format!("{error:?}")] {
+            assert!(!rendered.contains(DUMMY), "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn the_guidance_adds_to_an_existing_list_and_never_asks_for_a_second_include_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    write(&user.join("config.d/a.toml"), &days(2));
+    write(
+        &user.join("config.d/b.toml"),
+        "[routing.routes]\npool = [{ profile = 'p' }]\n",
+    );
+    write(
+        &user.join("config.toml"),
+        &format!("include = [\"config.d/a.toml\"]\n{ROUTE_USER}"),
+    );
+    let message = error_text(Config::load_strict(&options(user)));
+    assert!(message.contains("pool"), "{message}");
+    assert!(message.contains("existing include list"), "{message}");
+    assert!(!message.contains("at the top of config.toml"), "{message}");
+    assert!(message.contains("\"config.d/*.toml\""), "{message}");
+    assert!(
+        config::inspect_includes(&options(user), None)
+            .unwrap()
+            .list_defined
+    );
+
+    // Following the guidance (the glob joins the list) makes the load work.
+    let fixed = std::fs::read_to_string(user.join("config.toml"))
+        .unwrap()
+        .replacen(
+            "[\"config.d/a.toml\"]",
+            "[\"config.d/a.toml\", \"config.d/*.toml\"]",
+            1,
+        );
+    write(&user.join("config.toml"), &fixed);
+    assert!(Config::load_strict(&options(user)).is_ok());
+
+    // No list at all: a new line at the top is what is asked for.
+    write(&user.join("config.toml"), ROUTE_USER);
+    let message = error_text(Config::load_strict(&options(user)));
+    assert!(message.contains("at the top of config.toml"), "{message}");
+    assert!(
+        !config::inspect_includes(&options(user), None)
+            .unwrap()
+            .list_defined
+    );
 }

@@ -271,7 +271,13 @@ impl Config {
             consumed: false,
         };
         if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
-            merge_user_layer(&mut merged, &dir, opts, &mut source, &mut Vec::new())?;
+            merge_user_layer(
+                &mut merged,
+                &dir,
+                opts,
+                &mut source,
+                &mut include::Unlisted::default(),
+            )?;
         }
         if !source.consumed {
             return Err(crate::save::invalid_field(
@@ -326,7 +332,7 @@ impl Config {
         source: &mut FileSource<'_>,
         standalone: bool,
     ) -> Result<Config, ConfigError> {
-        let mut unlisted = Vec::new();
+        let mut unlisted = include::Unlisted::default();
         Self::load_from_source(
             opts,
             reject_unknown_fields,
@@ -342,7 +348,7 @@ impl Config {
         reject_unknown_fields: bool,
         source: &mut FileSource<'_>,
         standalone: bool,
-        unlisted: &mut Vec<PathBuf>,
+        unlisted: &mut include::Unlisted,
     ) -> Result<Config, ConfigError> {
         let mut merged = migrate::Layer::current(builtin_layer()?);
 
@@ -572,7 +578,7 @@ fn merge_user_layer(
     dir: &Path,
     opts: &LoadOptions,
     source: &mut FileSource<'_>,
-    unlisted: &mut Vec<PathBuf>,
+    unlisted: &mut include::Unlisted,
 ) -> Result<(), ConfigError> {
     let main = dir.join(USER_MAIN_FILE);
     let mut directive = None;
@@ -583,7 +589,7 @@ fn merge_user_layer(
     let (resolution, legacy) = resolve_user_includes(dir, opts, directive.as_deref())?;
     *unlisted = legacy;
     for file in &resolution.files {
-        let Some(layer) = read_file_migrated(file, &opts.file_overrides, source)? else {
+        let Some(layer) = read_included_migrated(file, &opts.file_overrides, source)? else {
             continue;
         };
         include::reject_nested(&layer.value, file)?;
@@ -598,7 +604,7 @@ fn resolve_user_includes(
     dir: &Path,
     opts: &LoadOptions,
     directive: Option<&[String]>,
-) -> Result<(include::Resolution, Vec<PathBuf>), ConfigError> {
+) -> Result<(include::Resolution, include::Unlisted), ConfigError> {
     let base = opts.include_base_dir.as_deref().unwrap_or(dir);
     let main = base.join(USER_MAIN_FILE);
     let resolution = include::resolve(
@@ -610,13 +616,16 @@ fn resolve_user_includes(
             overridden: &opts.file_overrides,
         },
     )?;
-    let unlisted = include::legacy_unlisted(base, &main, &resolution.files);
+    let unlisted = include::Unlisted {
+        files: include::legacy_unlisted(base, &main, &resolution.files),
+        list_defined: directive.is_some(),
+    };
     for path in &resolution.missing {
         tracing::warn!(path = %path.display(), "included config file does not exist; skipping it");
     }
-    if !unlisted.is_empty() {
+    if !unlisted.files.is_empty() {
         tracing::warn!(
-            count = unlisted.len(),
+            count = unlisted.files.len(),
             dir = %base.join("config.d").display(),
             "{}",
             include::legacy_hint(&unlisted)
@@ -661,7 +670,8 @@ pub fn inspect_includes(
     Ok(crate::IncludeReport {
         files: resolution.files,
         missing: resolution.missing,
-        legacy_unlisted,
+        legacy_unlisted: legacy_unlisted.files,
+        list_defined: legacy_unlisted.list_defined,
     })
 }
 
@@ -681,7 +691,7 @@ pub fn role_profile_defining_files(
     let mut defining = Vec::new();
     for file in report.files {
         let Some(layer) =
-            read_file_migrated(&file, &opts.file_overrides, &mut FileSource::default())?
+            read_included_migrated(&file, &opts.file_overrides, &mut FileSource::default())?
         else {
             continue;
         };
@@ -820,6 +830,25 @@ fn read_file_migrated(
     file_overrides: &BTreeMap<PathBuf, toml::Value>,
     source: &mut FileSource<'_>,
 ) -> Result<Option<migrate::Layer>, ConfigError> {
+    read_layer(path, file_overrides, source, false)
+}
+
+/// Read a file the main file includes. A failure names the file and where it fails, never the
+/// text of the file (see [`ConfigError::IncludedParse`]).
+fn read_included_migrated(
+    path: &Path,
+    file_overrides: &BTreeMap<PathBuf, toml::Value>,
+    source: &mut FileSource<'_>,
+) -> Result<Option<migrate::Layer>, ConfigError> {
+    read_layer(path, file_overrides, source, true)
+}
+
+fn read_layer(
+    path: &Path,
+    file_overrides: &BTreeMap<PathBuf, toml::Value>,
+    source: &mut FileSource<'_>,
+    included: bool,
+) -> Result<Option<migrate::Layer>, ConfigError> {
     if let Some(value) = file_overrides.get(path) {
         return Ok(Some(migrate::Layer::current(value.clone())));
     }
@@ -835,12 +864,49 @@ fn read_file_migrated(
         }
     };
 
-    let table: toml::value::Table =
-        toml::from_str(content.as_str()).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    migrate::run_layer(toml::Value::Table(table)).map(Some)
+    let table: toml::value::Table = match toml::from_str(content.as_str()) {
+        Ok(table) => table,
+        Err(failure) if included => {
+            let (line, column) = failure
+                .span()
+                .map_or((1, 1), |span| line_and_column(&content, span.start));
+            return Err(ConfigError::IncludedParse {
+                path: path.to_path_buf(),
+                line,
+                column,
+            });
+        }
+        Err(failure) => {
+            return Err(ConfigError::Parse {
+                path: path.to_path_buf(),
+                source: failure,
+            });
+        }
+    };
+    migrate::run_layer(toml::Value::Table(table))
+        .map(Some)
+        .map_err(|error| match error {
+            ConfigError::Migration(message) if included => {
+                ConfigError::Migration(format!("included file {}: {message}", path.display()))
+            }
+            other => other,
+        })
+}
+
+/// The 1-based line and column of byte offset `offset` of `text`.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |row| row.chars().count())
+        + 1;
+    (line, column)
 }
 
 #[cfg(test)]

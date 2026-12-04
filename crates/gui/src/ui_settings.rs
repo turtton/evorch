@@ -422,6 +422,23 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
+/// The 1-based line and column of byte offset `offset` of `text`. A parse failure is reported
+/// by position alone: the parser's own text quotes the offending line.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |row| row.chars().count())
+        + 1;
+    (line, column)
+}
+
 /// `[panel.keybinds]` of the main file, then of the files its `include` list names, then of
 /// `env`, a later layer winning per action. A file that does not read is an error:
 /// nothing is applied.
@@ -432,9 +449,15 @@ fn panel_table(
     let main = config_dir.join("config.toml");
     let read = |path: &Path| -> Result<Option<toml::Table>, String> {
         match std::fs::read_to_string(path) {
-            Ok(document) => toml::from_str(&document)
-                .map(Some)
-                .map_err(|error| format!("{}: {error}", path.display())),
+            Ok(document) => toml::from_str(&document).map(Some).map_err(|error| {
+                let (line, column) = error
+                    .span()
+                    .map_or((1, 1), |span| line_and_column(&document, span.start));
+                format!(
+                    "{}: invalid TOML at line {line}, column {column}",
+                    path.display()
+                )
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", path.display())),
         }
@@ -725,6 +748,24 @@ mod tests {
         ] {
             assert_eq!(configured_panel_keybinds_with(&base, dir.path(), bad), base);
         }
+    }
+
+    #[test]
+    fn a_broken_included_file_is_reported_by_place_and_never_by_text() {
+        const DUMMY: &str = "dummy-secret-value-42";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "include = [\"inc.toml\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            format!("token = \"{DUMMY}\"\n{DUMMY} = [\n"),
+        )
+        .unwrap();
+        let error = panel_table(dir.path(), []).expect_err("the file is not TOML");
+        assert!(!error.contains(DUMMY), "{error}");
+        assert!(
+            error.contains("inc.toml") && error.contains("line"),
+            "{error}"
+        );
     }
 
     #[test]

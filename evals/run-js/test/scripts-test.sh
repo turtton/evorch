@@ -26,6 +26,26 @@ check "overlay: リポジトリ内は拒否" "! $ev/scripts/make-overlay.sh code
 check "overlay: 不正な model は拒否" "! $ev/scripts/make-overlay.sh codex-personal 'a\"b' high $scratch/ovl2 2>/dev/null"
 check "overlay: *-work の profile は拒否" "! $ev/scripts/make-overlay.sh codex-work gpt-sol high $scratch/ovl3 2>/dev/null; [ ! -e $scratch/ovl3/config.d ]"
 check "overlay: config.toml に無い profile は拒否" "! EVORCH_CONFIG_SRC=$scratch/nocfg $ev/scripts/make-overlay.sh claude-personal claude-opus-5-5 high $scratch/ovl4 2>/dev/null"
+
+# 旧 config.d を include へ移した設定（provider は include 先、include は相対・絶対・~/ の 3 種）
+mkdir -p "$scratch/mig/config.d" "$scratch/mig/extra"
+printf '[providers.codex-personal]\ntype = "openai-codex"\n' >"$scratch/mig/config.d/10-providers.toml"
+printf '[core]\nidle_grace_secs = 7\n' >"$scratch/mig/extra/more.toml"
+printf '# my config\ninclude = [\n  "config.d/*.toml", # providers\n  "%s",\n  \x27~/not-there.toml\x27,\n]\nversion = 3\n\n[diagnostics]\nlog_level = "warn"\n' "$scratch/mig/extra/more.toml" >"$scratch/mig/config.toml"
+EVORCH_CONFIG_SRC=$scratch/mig "$ev/scripts/make-overlay.sh" codex-personal 'gpt-6-luna+fast' high "$scratch/ovl-mig" >/dev/null
+check "overlay(移行済み): 元の include を順序のまま引き継ぎ、zz-worker を最後に足す（相対は元のディレクトリ基準の絶対パス）" "[ \"\$(grep -c '^include' $scratch/ovl-mig/config.toml)\" = 1 ] && grep -qF 'include = [\"$scratch/mig/config.d/*.toml\", \"$scratch/mig/extra/more.toml\", \"~/not-there.toml\", \"config.d/zz-worker.toml\"]' $scratch/ovl-mig/config.toml"
+check "overlay(移行済み): include 以外の行は元のまま" "grep -q '^# my config' $scratch/ovl-mig/config.toml && grep -q '^version = 3' $scratch/ovl-mig/config.toml && grep -q 'log_level = \"warn\"' $scratch/ovl-mig/config.toml"
+check "overlay(移行済み): 評価用レイヤーが作られ、元のディレクトリは変わらない" "[ -f $scratch/ovl-mig/config.d/zz-worker.toml ] && [ ! -e $scratch/mig/config.d/zz-worker.toml ]"
+
+# 出力先が元の設定と同じ実体なら何も変えずに断る（同じディレクトリ、config.toml だけの symlink）
+mkdir -p "$scratch/same"
+printf 'include = ["a.toml"]\n[providers.codex-personal]\ntype = "openai-codex"\n' >"$scratch/same/config.toml"
+sum_before=$(cksum <"$scratch/same/config.toml")
+check "overlay: 出力先が元と同じディレクトリなら拒否し、元の config.toml は不変" "! EVORCH_CONFIG_SRC=$scratch/same $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/same 2>/dev/null; [ \"\$(cksum <$scratch/same/config.toml)\" = \"$sum_before\" ] && [ ! -e $scratch/same/config.d ]"
+mkdir -p "$scratch/linked"
+ln -s "$scratch/same/config.toml" "$scratch/linked/config.toml"
+check "overlay: 出力先の config.toml が元への symlink でも拒否し、元は不変" "! EVORCH_CONFIG_SRC=$scratch/same $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/linked 2>/dev/null; [ \"\$(cksum <$scratch/same/config.toml)\" = \"$sum_before\" ]"
+check "overlay: include を読めない元設定は拒否し、出力先の既存 config.toml は不変" "mkdir -p $scratch/badinc $scratch/keep && printf 'include = [\"a.toml\"\\n[providers.codex-personal]\\n' >$scratch/badinc/config.toml && echo keep >$scratch/keep/config.toml && ! EVORCH_CONFIG_SRC=$scratch/badinc $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/keep 2>/dev/null; [ \"\$(cat $scratch/keep/config.toml)\" = keep ]"
 for k in gpt-sol gpt-luna-fast gpt-astra claude-opus claude-sonnet; do
   check "models: $k は personal profile に固定" "(. $ev/scripts/models.sh; eval_target $k | grep -Eq '^(codex|claude)-personal ')"
 done

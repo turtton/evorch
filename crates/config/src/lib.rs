@@ -44,7 +44,7 @@ pub use discord_epoch::{ConnectionGeneration, DiscordEpochLedger, DiscordEpochs,
 pub use discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
-pub use include::IncludeReport;
+pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, inspect_includes, project_cpu_limit, project_main_config_path,
     project_role_profile, role_profile_defining_files, user_config_dir, user_main_config_path,

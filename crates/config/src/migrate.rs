@@ -56,9 +56,9 @@ pub(crate) fn run_layer(value: toml::Value) -> Result<Layer, ConfigError> {
         {
             Some(version) => version,
             None => {
-                return Err(ConfigError::Migration(format!(
-                    "version key must be a non-negative integer, got: {raw_version}"
-                )));
+                return Err(ConfigError::Migration(
+                    "version key must be a non-negative integer".to_owned(),
+                ));
             }
         },
     };

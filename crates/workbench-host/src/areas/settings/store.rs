@@ -195,8 +195,8 @@ fn notices_for_includes(options: &LoadOptions, document: &str) -> Vec<String> {
             String::new()
         };
         notices.push(format!(
-            "{} file(s) in config.d are not read ({}{more}). Add include = [\"config.d/*.toml\"] \
-             at the top of config.toml, before any [table], to read them.",
+            "{} to read the {} file(s) in config.d that are not read ({}{more}).",
+            config::legacy_include_step(report.list_defined),
             report.legacy_unlisted.len(),
             names.join(", ")
         ));
@@ -2312,6 +2312,25 @@ mod tests {
             notices_for_includes(&options, "include = ['config.d/*.toml']\nversion = 3\n")
                 .is_empty()
         );
+        // The step comes before the file names and fits whole in the bound, whatever the names.
+        let long = "x".repeat(120);
+        for index in 0..3 {
+            std::fs::write(dir.path().join(format!("config.d/{long}{index}.toml")), "").unwrap();
+        }
+        let partial =
+            notices_for_includes(&options, "include = ['config.d/a.toml']\nversion = 3\n");
+        assert_eq!(partial.len(), 1, "{partial:?}");
+        assert!(
+            partial[0].starts_with("Add \"config.d/*.toml\" to the existing include list"),
+            "{partial:?}"
+        );
+        assert!(!partial[0].contains("at the top"), "{partial:?}");
+        assert!(partial[0].len() <= MAX_INCLUDE_NOTICE_BYTES);
+        let fresh = notices_for_includes(&options, plain);
+        assert!(
+            fresh[0].starts_with("Add include = [\"config.d/*.toml\"] at the top of config.toml"),
+            "{fresh:?}"
+        );
         let missing = notices_for_includes(
             &options,
             "include = ['gone.toml', 'config.d/*.toml']\nversion = 3\n",
@@ -2368,5 +2387,41 @@ mod tests {
         assert!(store.read().unwrap().windows(5).any(|w| w == b"local"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         let _ = saved;
+    }
+
+    // Given: an included file that is not valid TOML and holds a value that looks like nothing known
+    // When: a typed save and a whole-file save are refused because of it
+    // Then: the reason names the file and the place, and the value is nowhere in it
+    #[test]
+    fn a_refusal_over_an_included_file_does_not_carry_its_text() {
+        const DUMMY: &str = "dummy-secret-value-42";
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        std::fs::write(store.path(), "include = ['bad.toml']\nversion = 3\n").unwrap();
+        std::fs::write(
+            dir.path().join("bad.toml"),
+            format!("token = \"{DUMMY}\"\n{DUMMY} = [\n"),
+        )
+        .unwrap();
+        let revision = store.revision().unwrap();
+        let results = [
+            store
+                .save_provider(&revision, None, &provider_input("local"))
+                .map(|_| ()),
+            store
+                .save_document(
+                    &revision,
+                    "include = ['bad.toml']\nversion = 3\n# edit\n",
+                    None,
+                )
+                .map(|_| ()),
+        ];
+        for result in results {
+            let Err(SaveError::Invalid(message)) = result else {
+                panic!("expected a refusal, got {result:?}");
+            };
+            assert!(!message.contains(DUMMY), "{message}");
+            assert!(message.contains("bad.toml"), "{message}");
+        }
     }
 }

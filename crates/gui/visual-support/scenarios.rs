@@ -527,7 +527,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
 
 /// What the Config file tab says about the files the include list leaves out or cannot find.
 const INCLUDE_NOTICES: [&str; 2] = [
-    "2 file(s) in config.d are not read (10-work.toml, 20-tools.toml). Add include = [\"config.d/*.toml\"] at the top of config.toml, before any [table], to read them.",
+    "Add include = [\"config.d/*.toml\"] at the top of config.toml, before any [table] to read the 2 file(s) in config.d that are not read (10-work.toml, 20-tools.toml).",
     "Included file not found, so it is skipped: /home/user/dotfiles/evorch/work.toml",
 ];
 

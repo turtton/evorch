@@ -18,6 +18,17 @@ pub enum ConfigError {
         /// パース失敗の原因となったエラー。
         source: toml::de::Error,
     },
+    /// An included file is not valid TOML. Only where it fails is kept: the parser's own text
+    /// quotes the offending line, which may hold a credential of a file that is not the main one.
+    #[error("failed to parse included file {path}: invalid TOML at line {line}, column {column}")]
+    IncludedParse {
+        /// The included file.
+        path: PathBuf,
+        /// 1-based line of the failure.
+        line: usize,
+        /// 1-based column of the failure.
+        column: usize,
+    },
     /// サポート対象外の設定バージョンを読み込んだ (ADR 0014)。
     #[error("unsupported config version: found {found}, current {current}")]
     UnsupportedVersion {

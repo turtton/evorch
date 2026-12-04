@@ -1746,18 +1746,18 @@ fn features_loaded() -> Harness<'static, Screen> {
 #[test]
 fn include_notices_are_shown_and_cleared() {
     let mut screen = loaded('a');
-    let notice = "2 file(s) in config.d are not read (a.toml, b.toml).";
+    let notice = "Add include = [\"config.d/*.toml\"] at the top of config.toml to read the 2 file(s) in config.d that are not read (a.toml, b.toml).";
     read_snapshot_noticing(&mut screen, 'b', vec![], None, vec![notice.into()]);
     assert!(
         screen
-            .query_all_by_label_contains("config.d are not read")
+            .query_all_by_label_contains("that are not read")
             .next()
             .is_some()
     );
     read_snapshot(&mut screen, 'c', vec![], None);
     assert!(
         screen
-            .query_all_by_label_contains("config.d are not read")
+            .query_all_by_label_contains("that are not read")
             .next()
             .is_none()
     );
