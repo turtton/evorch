@@ -16,6 +16,8 @@ use workbench_protocol::{
     queries::Query,
 };
 
+use crate::theme::{tokens::palette, widgets::surface_frame};
+
 use super::{
     Decision, FeatureContext, ImprovementFeature, Pending, Request, Target, Tracked, confirmation,
     new_operation,
@@ -118,9 +120,10 @@ impl ImprovementFeature {
                 }
             }
             state => {
-                egui::Modal::new(egui::Id::new("setup-issue-submission-status")).show(
-                    egui_ctx,
-                    |ui| {
+                egui::Modal::new(egui::Id::new("setup-issue-submission-status"))
+                    .backdrop_color(palette().OVERLAY)
+                    .frame(surface_frame(palette().SURFACE_RAISED))
+                    .show(egui_ctx, |ui| {
                         ui.heading("GitHub report");
                         if let Some(error) = &report.error {
                             ui.label(error);

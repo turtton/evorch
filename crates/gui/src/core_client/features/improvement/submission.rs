@@ -20,6 +20,8 @@ use super::{
     Pending, Phase, new_operation,
 };
 
+use crate::theme::{tokens::palette, widgets::surface_frame};
+
 mod setup;
 
 pub use setup::{SETUP_DISABLED, SetupReport};
@@ -367,6 +369,8 @@ fn confirmation(ctx: &egui::Context, preview: &IssuePreview, setup: bool) -> Dec
         "core-issue-submission-confirm"
     };
     let modal = egui::Modal::new(egui::Id::new(id))
+        .backdrop_color(palette().OVERLAY)
+        .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 48.0).clamp(180.0, 720.0));
             ui.heading("Confirm GitHub issue");
@@ -407,8 +411,10 @@ fn resolution_dialog(
     target: &ResolutionTarget,
     url: &mut String,
 ) -> ResolutionDialog {
-    let modal =
-        egui::Modal::new(egui::Id::new("core-issue-submission-resolution")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::new("core-issue-submission-resolution"))
+        .backdrop_color(palette().OVERLAY)
+        .frame(surface_frame(palette().SURFACE_RAISED))
+        .show(ctx, |ui| {
             ui.heading("Resolve GitHub submission");
             ui.label(format!("Original destination: {}", target.repository));
             ui.label(

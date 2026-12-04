@@ -3690,6 +3690,7 @@ mod execution_tabs;
 mod features;
 mod launch_splash;
 mod many_subagents;
+mod modal_stack;
 mod new_chat;
 mod pull_requests;
 mod questions;
