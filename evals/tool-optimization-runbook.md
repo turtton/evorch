@@ -32,7 +32,7 @@
 
 ## 1. 新しいモデルを登録する
 
-1. `[providers.<profile>]` に provider と model ID を登録する。設定の書き方は [providers.md](providers.md) を見る。
+1. `[providers.<profile>]` に provider と model ID を登録する。設定の書き方は [providers.md](../docs/providers.md) を見る。
 2. 価格と context 上限が解決できることを確認する。価格はまず models.dev から解決される。解決できなければ、設定のモデルエントリに価格を手で書く（ADR 0036 §8）。価格が不明なモデルの費用は、report に `unknown` と出る（0 円にはならない）。
 3. 評価に使う model ID は、routing 候補に指定した実際の slug にする。速度の `speed` と Codex の `daybreak` は routing 候補の属性であり、model ID の suffix ではない。残った `+fast` は literal な別モデル ID として扱われる。`model_tool_descriptions` は、ここで決めた ID と完全に一致するときだけ選ばれる（base ID への暗黙の fallback は無い）。`ultrafast` の評価予算上限では `fast_price` を代用せず、ultrafast の料金が未確定（`unknown`）として扱われる。
 

@@ -144,7 +144,7 @@ run-29ではGUIが現在のownership permitを再発行するにもかかわら�
 - `crates/runtime/tests/restore.rs`、`escalation_handoff.rs`、`escalation_questions.rs`:
   既存の非致命保存失敗、終端通知順序、質問継承失敗時の起動抑止。
 - GUIのgoal復元テスト: 現在のproject/threadの権限、拒否理由、別projectの拒否。
-- 実行結果・再現手順は `docs/harness-validation.md` と `scripts/check-harness.sh`。
+- 再現手順は [docs/harness-reliability.md の Repeatable checks](../../../docs/harness-reliability.md#repeatable-checks) と `scripts/check-harness.sh`。2026-09-23 時点の実行結果は git 履歴を参照（commit abf7761b の `docs/`）。
 
 ## Consequences
 

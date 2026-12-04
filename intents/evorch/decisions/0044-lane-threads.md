@@ -567,7 +567,7 @@ detach は management revision を更新し、以下を一つの管理遷移と�
 ## Validation and limits
 
 - 未実施: 実装、テスト、cache 契約の検証。
-- 段階的実装計画（`docs/lane-phased-implementation-plan.md`）に記載された各 Phase の受け入れ条件および cache e2e 検証に従って検証を行う。
+- 段階的実装計画（削除済み。git 履歴を参照（commit abf7761b の `docs/`））に記載された各 Phase の受け入れ条件および cache e2e 検証に従って検証を行う。
 
 ## Related
 
@@ -580,4 +580,4 @@ detach は management revision を更新し、以下を一つの管理遷移と�
 - [ADR 0035](0035-advisor-consultation-boundary.md)、[ADR 0040](0040-advisor-stuck-point-triggers.md): 相談役（Advisor）と審査役（Reviewer）の境界。
 - [ADR 0042](0042-event-driven-waits.md): イベント駆動待機。
 - [ADR 0043](0043-pull-request-integration.md): PR 状態取得と審査証拠。
-- [段階的実装計画](../../../docs/lane-phased-implementation-plan.md): Phase 1a〜Phase 4 の詳細計画。
+- 段階的実装計画: Phase 1a〜Phase 4 の詳細計画。Phase 4E（#579）まで実装済みのため削除した。git 履歴を参照（commit abf7761b の `docs/`）。

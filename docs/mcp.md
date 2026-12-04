@@ -554,8 +554,8 @@ visible to anyone who can read the project files.
   recovers from an outage, or announces a list change. This keeps the
   provider prompt prefix stable (prompt cache). Start a new run to pick up changes.
   Afterward, a newly delegated child run can use the MCP if its role is listed in
-  the server's `roles`; see [deferred tool loading](deferred-tool-loading.md)
-  for details.
+  the server's `roles`; see
+  [Adding a server to a running conversation](#adding-a-server-to-a-running-conversation).
 - Each new run fetches the tool list again; lists are not cached between runs.
 - A continued or restored conversation keeps the tool list it started with.
   Restoring does not start any server and does not read the configuration or
@@ -573,6 +573,24 @@ visible to anyone who can read the project files.
   Rotating a secret value triggers neither. When a restored or lazily connected
   server is contacted for the first time, the tool being called must also still
   have the definition that was saved; otherwise that call is refused.
+
+### Adding a server to a running conversation
+
+Deferred tool loading was evaluated and, by user decision, is not implemented;
+the behaviour above is the decision. A server added after a run started reaches
+that conversation through a newly delegated child run (awaited or background),
+which discovers servers for its own role while the parent's sent prefix, tools
+and cache affinity stay unchanged. Builtins of a new build arrive on restart
+through the existing one-time tools-only boundary. Rejected: provider-native tool search
+either only trims an already known catalog (Anthropic `defer_loading`, OpenAI
+hosted search) or, for OpenAI Responses client search and late
+`additional_tools`, needs new persisted history items, replay and restore
+support and is unverified on the subscription backends; a fixed "search MCP" /
+"call MCP" builtin pair would add two definitions to every request of the
+affected roles, a round trip before first use, and a one-time tools-only
+boundary for every old conversation of those roles when shipped. Still to do
+in a separate PR: a regression test that, on both delegation paths, only the
+new child gets the tool and the parent's wire stays append-only.
 
 ## Roles
 

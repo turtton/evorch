@@ -299,4 +299,4 @@ HTML プレビュー（ADR 0034 B）は段階 1 として `gui` の `cef` featur
 - Orchestrator 開始時に継承未回答質問を明示し、新 ID で再 ask せず、既存質問に回答するよう案内する。blocking question の回答観測後に finish できる契約を維持する。
 - storage 再起動復元・複数 continuation でも、同一 ID・provenance と現在の担当の追跡を維持する。既存の event fence を緩めず、回答の storage acknowledgement と現在の ownership に基づいて表示を更新する。
 
-受入条件は [Harness reliability improvements](../../../../docs/harness-runtime-improvements.md#escalation-question-inheritance-acceptance) を参照する。
+受入条件は [Escalation question inheritance acceptance](../../../../docs/harness-reliability.md#escalation-question-inheritance-acceptance) を参照する。

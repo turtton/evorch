@@ -1,11 +1,11 @@
 # Conversation index and reindexing
 
 The explicitly started core owns one resident thread-index worker, from bootstrap
-activation through shutdown. The embedded GUI (`evorch-gui --legacy-embedded`, kept
-until stage 20; the default GUI is a core client) also starts an owner; the two
-processes compete for the same fenced SQLite lease, never for concurrent
-index steps. Merely opening a `Storage` does not start indexing. Core, GUI and CLI
-use the same durable request, lease, and step APIs; there is no separate CLI engine.
+activation through shutdown. The GUI is a core client and runs no index owner of
+its own; the core and a CLI reindex compete for the same fenced SQLite lease,
+never for concurrent index steps. Merely opening a `Storage` does not start
+indexing. Core and CLI use the same durable request, lease, and step APIs; there
+is no separate CLI engine.
 
 An owner without a lease retries at each heartbeat. With a live lease it settles
 leftover requests after restart and after retention closes their targets, without
@@ -129,7 +129,7 @@ The command prints one JSON result:
 
 | Status | Meaning |
 | --- | --- |
-| `accepted` | Another core/legacy-GUI/CLI owner holds a live lease. The request is persisted and delegated; it is **not completed**. Includes `request_id`. |
+| `accepted` | Another core/CLI owner holds a live lease. The request is persisted and delegated; it is **not completed**. Includes `request_id`. |
 | `completed` | All fixed targets succeeded, including an empty target set. |
 | `completed_with_gaps` | All targets settled, but some have reasoned gaps. The summary includes success counts, deleted-before-submission counts, and gap reasons/counts. Even an all-gap request is not `failed`. |
 | `failed` | Invalid arguments, an unavailable database, or a control/persistence failure. An ID is present only after acceptance. |
@@ -158,7 +158,7 @@ terminal, with or without `--wait`; it never returns accepted-only and leaves
 no hidden daemon.
 
 Stopping a waiting process does not cancel its durable request. If no owner
-remains after `accepted`, the request waits for the next core/legacy-GUI/CLI owner.
+remains after `accepted`, the request waits for the next core/CLI owner.
 If an application externally cancels a request while the CLI waits, the CLI
 prints a cancellation diagnostic to stderr and exits nonzero without fabricating
 a `failed` JSON result or changing the persisted cancelled state.

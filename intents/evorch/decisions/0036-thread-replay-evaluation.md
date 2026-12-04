@@ -305,7 +305,7 @@ mock-openai と scripted model を使って、次を決定的にテストする�
 実際の失敗から作った sample で、モデルごとのツール説明とプロンプトの精度と context 量を比べたい。
 そのために、本 ADR の評価を次のとおり拡張した（#829 sample の checks、#836 モデル別ツール説明、#844 共通 overlay と changes、#856 judge と report）。
 別の評価基盤、ケース DB、scheduler は作らない。1 thread = 1 sample のまま、既存の thread 再実行を使う。
-手順は [docs/eval-tool-optimization.md](../../../docs/eval-tool-optimization.md) に置く。
+手順は [evals/tool-optimization-runbook.md](../../../evals/tool-optimization-runbook.md) に置く。
 
 以下は §6（overlay の対象）、§7（採点）、§8（費用）、§1 の sample の保存を補う。矛盾する記述はこの追補を優先する。
 
