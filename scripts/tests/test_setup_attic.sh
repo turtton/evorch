@@ -28,7 +28,11 @@ run_case() {
   : > "$CALLS"
   local env_file="$work/$name.env"
   : > "$env_file"
-  env -i PATH="$work/bin:$PATH" CALLS="$CALLS" GITHUB_ENV="$env_file" "$@" bash "$setup" > "$work/$name.out" 2>&1 && echo 0 > "$work/$name.rc" || echo 1 > "$work/$name.rc"
+  if env -i PATH="$work/bin:$PATH" CALLS="$CALLS" GITHUB_ENV="$env_file" "$@" bash "$setup" > "$work/$name.out" 2>&1; then
+    echo 0 > "$work/$name.rc"
+  else
+    echo 1 > "$work/$name.rc"
+  fi
   local got_push got_calls
   got_push=$(sed -n 's/^ATTIC_PUSH_CACHE=//p' "$env_file")
   got_calls=$(paste -sd'|' "$CALLS")
@@ -41,36 +45,12 @@ run_case() {
 }
 
 url=https://attic.taile2777.ts.net
+pr=(EVENT_NAME=pull_request SAME_REPO=true)
 
+# --- push to main: ATTIC_TOKEN, pushes to home only, reads the PR cache best effort
 run_case main-push home \
   "login --set-default home $url main-token|use home|use home-pr" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-with-pr-token home-pr \
-  "login --set-default home $url pr-token|use home|use home-pr" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-without-pr-token "" \
-  "login --set-default home $url main-token|use home|use home-pr" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_TOKEN=main-token
-run_case pr-fork "" \
-  "login --set-default home $url |use home" \
-  EVENT_NAME=pull_request SAME_REPO=false
-run_case pr-fork-with-token "" \
-  "login --set-default home $url main-token|use home|use home-pr" \
-  EVENT_NAME=pull_request SAME_REPO=false ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-cache-missing "" \
-  "login --set-default home $url pr-token|use home|use home-pr" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token FAIL_USE="use home-pr"
-
-run_case pr-custom-cache-name evorch-pr \
-  "login --set-default home $url pr-token|use home|use evorch-pr" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch-pr
-run_case pr-cache-name-is-main "" \
-  "login --set-default home $url pr-token|use home" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home
-run_case pr-empty-cache-name home-pr \
-  "login --set-default home $url pr-token|use home|use home-pr" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=
-
+  EVENT_NAME=push ATTIC_TOKEN=main-token
 run_case main-pr-cache-unreadable home \
   "login --set-default home $url main-token|use home|use home-pr" \
   EVENT_NAME=push ATTIC_TOKEN=main-token FAIL_USE="use home-pr"
@@ -78,32 +58,83 @@ run_case main-pr-cache-is-main home \
   "login --set-default home $url main-token|use home" \
   EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=home
 run_case main-custom-cache-name home \
-  "login --set-default home $url main-token|use home|use evorch-pr" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch-pr
-run_case pr-fallback-pr-cache-unreadable "" \
-  "login --set-default home $url main-token|use home|use home-pr" \
-  EVENT_NAME=pull_request SAME_REPO=true ATTIC_TOKEN=main-token FAIL_USE="use home-pr"
+  "login --set-default home $url main-token|use home|use evorch" \
+  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch
+run_case main-qualified-cache-name home \
+  "login --set-default home $url main-token|use home" \
+  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=other:evorch
 
-# A pull request must never end up pushing to the main cache.
-for name in pr-with-pr-token pr-without-pr-token pr-fork pr-fork-with-token pr-cache-missing pr-fallback-pr-cache-unreadable \
-  pr-custom-cache-name pr-cache-name-is-main pr-empty-cache-name; do
+# --- pull requests: ATTIC_PR_TOKEN only, never ATTIC_TOKEN
+run_case pr-with-pr-token home-pr \
+  "login --set-default home $url pr-token|use home|use home-pr" \
+  "${pr[@]}" ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
+run_case pr-custom-cache-name evorch \
+  "login --set-default home $url pr-token|use home|use evorch" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch
+run_case pr-empty-cache-name home-pr \
+  "login --set-default home $url pr-token|use home|use home-pr" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=
+run_case pr-without-pr-token "" \
+  "login --set-default home $url |use home" \
+  "${pr[@]}" ATTIC_TOKEN=main-token
+run_case pr-fork "" \
+  "login --set-default home $url |use home" \
+  EVENT_NAME=pull_request SAME_REPO=false
+run_case pr-fork-with-tokens "" \
+  "login --set-default home $url |use home" \
+  EVENT_NAME=pull_request SAME_REPO=false ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
+run_case pr-cache-missing "" \
+  "login --set-default home $url pr-token|use home|use home-pr" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use home-pr"
+run_case pr-cache-name-is-main "" \
+  "login --set-default home $url pr-token|use home" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home
+run_case pr-qualified-cache-name "" \
+  "login --set-default home $url pr-token|use home" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home:home
+run_case pr-invalid-cache-name "" \
+  "login --set-default home $url pr-token|use home" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token "ATTIC_PR_CACHE=a b"
+
+# --- the main cache itself must be usable: its failure fails the job and
+# nothing is exported
+run_case main-home-unusable "" \
+  "login --set-default home $url main-token|use home" \
+  EVENT_NAME=push ATTIC_TOKEN=main-token FAIL_USE="use home"
+run_case pr-home-unusable "" \
+  "login --set-default home $url pr-token|use home" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use home"
+
+# A pull request must never end up pushing to the main cache, nor see ATTIC_TOKEN.
+for name in pr-with-pr-token pr-custom-cache-name pr-empty-cache-name pr-without-pr-token \
+  pr-fork pr-fork-with-tokens pr-cache-missing pr-cache-name-is-main pr-qualified-cache-name \
+  pr-invalid-cache-name pr-home-unusable; do
   if grep -qx 'ATTIC_PUSH_CACHE=home' "$work/$name.env"; then
     echo "FAIL $name: a pull request would push to home"
     failures=$((failures + 1))
   fi
+  if grep -q 'main-token' "$work/$name.calls"; then
+    echo "FAIL $name: a pull request used ATTIC_TOKEN"
+    failures=$((failures + 1))
+  fi
 done
 
-# A failing PR cache read is a warning, never a failed job; only the main cache
-# (`attic use home`) may fail the run.
-for name in main-pr-cache-unreadable pr-cache-missing pr-fallback-pr-cache-unreadable; do
+# A failing PR cache read is a warning, never a failed job.
+for name in main-pr-cache-unreadable pr-cache-missing main-qualified-cache-name \
+  pr-qualified-cache-name pr-invalid-cache-name; do
   if ! grep -q '^::warning::' "$work/$name.out"; then
-    echo "FAIL $name: no ::warning:: for the unreadable PR cache"
+    echo "FAIL $name: no ::warning:: for the unusable PR cache"
     failures=$((failures + 1))
   fi
 done
 for f in "$work"/*.rc; do
-  if [ "$(cat "$f")" != 0 ]; then
-    echo "FAIL $(basename "$f" .rc): setup-attic.sh exited non-zero"
+  name=$(basename "$f" .rc)
+  case $name in
+    main-home-unusable | pr-home-unusable) want=1 ;;
+    *) want=0 ;;
+  esac
+  if [ "$(cat "$f")" != "$want" ]; then
+    echo "FAIL $name: setup-attic.sh exited $(cat "$f") (want $want)"
     failures=$((failures + 1))
   fi
 done

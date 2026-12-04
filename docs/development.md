@@ -53,29 +53,34 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 
 ## CI attic caches (main vs pull requests)
 
-The Nix jobs of `.github/workflows/ci.yml` read and write the attic server through `scripts/setup-attic.sh` and `scripts/push-attic.sh`. Pull requests never write to the main cache:
+The Nix jobs of `.github/workflows/ci.yml` read and write the attic server through `scripts/setup-attic.sh` and `scripts/push-attic.sh`. Pull requests never write to the main cache `home`, and they never receive the main token: `ATTIC_TOKEN` (which can push to `home`) is passed to non-pull-request events only, and `ATTIC_PR_TOKEN` to pull requests only.
 
-| Event | Reads | Writes |
-|---|---|---|
-| push to `main` | `home` + PR cache (best effort) | `home` (unchanged; never the PR cache) |
-| same-repository PR, `ATTIC_PR_TOKEN` set and the PR cache (`home-pr`, or `ATTIC_PR_CACHE`) usable | `home`, PR cache | PR cache (CLI and CEF dependencies only) |
-| same-repository PR, `ATTIC_PR_TOKEN` unset or the PR cache unusable | `home` (+ PR cache, best effort, with `ATTIC_TOKEN`) | nothing |
-| fork PR (no secrets) | `home` (without a token) | nothing |
+| Event | Token | Reads | Writes |
+|---|---|---|---|
+| push to `main` | `ATTIC_TOKEN` | `home` + PR cache (best effort) | `home` (never the PR cache) |
+| same-repository PR, `ATTIC_PR_TOKEN` set | `ATTIC_PR_TOKEN` | `home` + PR cache (best effort) | PR cache (CLI and CEF dependencies only), if the PR cache is usable |
+| same-repository PR, `ATTIC_PR_TOKEN` not registered | none | `home` (what it serves without a token) | nothing |
+| fork PR (no secrets) | none | `home` (without a token) | nothing |
 
-The PR cache read is best effort everywhere: if the cache does not exist or the token cannot pull from it, the job prints a `::warning::` and keeps using `home` alone. Only a failure to use `home` fails the job. `main` reads the PR cache so that the first `main` build after a dependency change can substitute what the PR already built; it still pushes to `home` only.
+The PR cache read is best effort everywhere: if the cache does not exist, the token cannot pull from it or `ATTIC_PR_CACHE` is not a plain cache name, the job prints a `::warning::` and keeps using `home` alone (and a pull request pushes nothing). Only a failure to use `home` fails the job. `main` reads the PR cache so that the first `main` build after a dependency change can substitute what a PR already built; it still pushes to `home` only.
+
+The PR cache name is the repository variable `ATTIC_PR_CACHE` (a bare cache name; `server:cache` and the name of the main cache are refused). When the variable is unset the script falls back to `home-pr`. This repository's actual cache is `evorch`; the commands below use that name.
 
 Server-side setup (maintainer, once; the workflow does none of it):
 
 ```sh
 # 1. A cache with a short retention. Paths signed by `home` are skipped on push
-#    (the PR build substitutes them from `home`), so `home-pr` only receives what
-#    the PR itself built. Passing --upstream-cache-key-name replaces the default,
-#    so keep cache.nixos.org-1.
-attic cache create home-pr --upstream-cache-key-name cache.nixos.org-1 --upstream-cache-key-name home
-attic cache configure home-pr --retention-period "14 days"
+#    (the PR build substitutes them from `home`), so the PR cache only receives
+#    what the PR itself built. Passing --upstream-cache-key-name replaces the
+#    default, so keep cache.nixos.org-1.
+attic cache create evorch --upstream-cache-key-name cache.nixos.org-1 --upstream-cache-key-name home
+attic cache configure evorch --retention-period "14 days"
 
-# 2. A token that can push to home-pr only and pull from both caches.
-atticadm make-token --sub github-ci-pr --validity "1y" --pull "home,home-pr" --push "home-pr"
+# 2. A token that can push to the PR cache only and pull from both caches.
+#    atticadm takes one pattern per flag occurrence, not a comma-separated list.
+atticadm make-token --sub github-ci-pr --validity 1y --pull home --pull evorch --push evorch
 ```
 
-Then add the token as the repository secret `ATTIC_PR_TOKEN`. The cache name defaults to `home-pr`; to use another name, set the repository variable `ATTIC_PR_CACHE` (and create the cache, and scope the token, under that name). A name equal to the main cache is refused. The existing `ATTIC_TOKEN` stays as the main-cache token and is used by `main` runs; for `main` to read the PR cache it needs pull permission on it (or make the PR cache public-read). It needs no push permission on the PR cache. Without `ATTIC_PR_TOKEN`, pull requests push nothing and read `home` (plus the PR cache if `ATTIC_TOKEN` can pull from it).
+Register the token as the repository secret `ATTIC_PR_TOKEN` and set the variable `ATTIC_PR_CACHE` to the cache name. `ATTIC_TOKEN` stays the main-cache token: for `main` to read the PR cache it needs pull permission on it (or make the PR cache public-read), and it needs no push permission there.
+
+Not done here: serving the main-cache secret from a protected GitHub environment (restricted to `main`) would keep it out of pull request runs by configuration rather than by the workflow expression.
