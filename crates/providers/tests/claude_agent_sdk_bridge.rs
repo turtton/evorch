@@ -997,3 +997,1007 @@ async fn the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assume
         rig.session.shutdown().await.unwrap();
     }
 }
+
+mod continuation {
+    use super::*;
+    use mock::{BYTES_PER_TOKEN, Recorded};
+    use providers::{ContentBlock, Message, Role, ToolResultContent, ToolSpec};
+    use std::fs;
+
+    // Different images make a user/tool provenance swap observable, even if both blocks survive.
+    const USER_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=";
+    const TOOL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+Avm/qwAAAABJRU5ErkJggg==";
+    const FIRST: &str = "toolu_g0_first";
+    const SECOND: &str = "toolu_g0_second";
+    const ARTIFACT: &str = "artifact://g0/unique-image";
+    const AFTER_IMAGE: &str = "G0 host: text after its image";
+    const BOUNDARY: &str = "G0 host: first new question";
+    const NEXT: &str = "G0 host: next normal question";
+    const ANSWER: &str = "G0 mock: boundary response";
+    const NEXT_ANSWER: &str = "G0 mock: normal response";
+    const SYSTEM: &str = "G0 host: answer from the supplied history.";
+
+    fn text(text: impl AsRef<str>) -> Value {
+        json!({"type":"text","text":text.as_ref()})
+    }
+
+    fn img(media_type: &str, data: &str) -> Value {
+        json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data}})
+    }
+
+    fn message(role: &str, blocks: &[Value]) -> Value {
+        json!({"role":role,"content":blocks})
+    }
+
+    fn list(value: &Value) -> &[Value] {
+        value.as_array().expect("list")
+    }
+
+    fn opaque(label: &str) -> Vec<Value> {
+        // These stand for opaque server-supplied blocks. They are only emitted by
+        // the mock; a host seed must not turn them into purported signatures.
+        vec![
+            json!({"type":"thinking","thinking":format!("mock thought {label}"),
+                "signature":format!("mock-signature-{label}")}),
+            json!({"type":"redacted_thinking","data":format!("mock-redacted-{label}")}),
+        ]
+    }
+
+    struct Specimen([Message; 6]);
+
+    impl Specimen {
+        fn new(label: &str) -> Self {
+            let host_text = |t: &str| ContentBlock::Text { text: t.into() };
+            let result_text = |t: &str| ToolResultContent::Text { text: t.into() };
+            let thought = |label: &str| ContentBlock::Reasoning {
+                text: format!("mock thought {label}"),
+            };
+            let mut batch = vec![
+                thought("batch"),
+                host_text("G0 mock: calling the same tool twice"),
+            ];
+            batch.extend([FIRST, SECOND].map(|id| ContentBlock::ToolUse {
+                id: id.into(),
+                name: "read_file".into(),
+                input: json!({"path":"g0.txt"}),
+            }));
+            let host = |role, content| Message { role, content };
+            Self([
+                host(
+                    Role::User,
+                    vec![
+                        host_text(&format!(
+                            "G0 host: {label} {}",
+                            format!("{label} ").repeat(330)
+                        )),
+                        ContentBlock::Image {
+                            media_type: "image/png".into(),
+                            data: USER_PNG.into(),
+                        },
+                        host_text(AFTER_IMAGE),
+                    ],
+                ),
+                host(
+                    Role::Assistant,
+                    vec![
+                        thought("past"),
+                        host_text("G0 mock: finished answer before the tool batch"),
+                    ],
+                ),
+                host(Role::User, vec![host_text("G0 host: use both tools")]),
+                host(Role::Assistant, batch),
+                host(
+                    Role::User,
+                    vec![
+                        ContentBlock::ToolResult {
+                            tool_call_id: FIRST.into(),
+                            is_error: true,
+                            content: vec![result_text("G0 host: error on first call")],
+                        },
+                        ContentBlock::ToolResult {
+                            tool_call_id: SECOND.into(),
+                            is_error: false,
+                            content: vec![
+                                ToolResultContent::Image {
+                                    media_type: "image/png".into(),
+                                    data: TOOL_PNG.into(),
+                                    source: Some("/host-only/tool-result.png".into()),
+                                },
+                                result_text(ARTIFACT),
+                            ],
+                        },
+                    ],
+                ),
+                host(
+                    Role::Assistant,
+                    vec![host_text("G0 mock: tool turn completed")],
+                ),
+            ])
+        }
+
+        fn history(&self, terminal_result: bool, keep_opaque: bool) -> Vec<Value> {
+            self.0.iter().take(if terminal_result { 5 } else { 6 }).enumerate().map(|(i, m)| {
+                // SDK-owned opaque blocks come separately from the mock response fixture.
+                // For B only the confirmed host Message is projected, never the mock's opaque input.
+                let mut blocks = if keep_opaque && matches!(i, 1 | 3) {
+                    opaque(if i == 1 { "past" } else { "batch" })
+                } else { Vec::new() };
+                for b in &m.content {
+                    blocks.push(match b {
+                        ContentBlock::Text { text: t } => text(t),
+                        ContentBlock::Image { media_type, data } => img(media_type, data),
+                        ContentBlock::ToolUse { id, name, input } => {
+                            json!({"type":"tool_use","id":id,"name":format!("mcp__evorch__{name}"),"input":input})
+                        }
+                        ContentBlock::ToolResult { tool_call_id, is_error, content } => {
+                            let content: Vec<_> = content.iter().map(|part| match part {
+                                ToolResultContent::Text {text:t} => text(t),
+                                ToolResultContent::Image {media_type,data,..} => img(media_type,data),
+                            }).collect();
+                            let mut result = json!({"type":"tool_result","tool_use_id":tool_call_id,"content":content});
+                            if *is_error { result["is_error"] = json!(true); }
+                            result
+                        }
+                        ContentBlock::Reasoning { .. } => continue,
+                        other => panic!("unexpected host fixture block: {other:?}"),
+                    });
+                }
+                json!({"role": m.role, "content": blocks})
+            }).collect()
+        }
+    }
+
+    fn is_opaque(block: &Value) -> bool {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        )
+    }
+
+    fn tool_specs(upgraded: bool) -> Vec<ToolSpec> {
+        let mut tools: Vec<_> = catalog()
+            .into_iter()
+            .map(|t| ToolSpec {
+                name: t.name,
+                description: t.description,
+                input_schema: t.input_schema,
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+            })
+            .collect();
+        if upgraded {
+            tools[1].description = "G0: updated write_file description.".into();
+            tools[1].input_schema["properties"]["content"]["minLength"] = json!(1);
+        }
+        tools
+    }
+
+    fn mcp_catalog(tools: &[ToolSpec]) -> Vec<Value> {
+        tools
+            .iter()
+            .map(
+                |t| json!({"name":t.name,"description":t.description,"inputSchema":t.input_schema}),
+            )
+            .collect()
+    }
+
+    fn wire_catalog(tools: &[ToolSpec]) -> Vec<Value> {
+        tools
+            .iter()
+            .map(|t| {
+                json!({"name":format!("mcp__evorch__{}",t.name),"description":t.description,
+                    "input_schema":t.input_schema})
+            })
+            .collect()
+    }
+
+    fn wire_tools(request: &Recorded) -> Vec<Value> {
+        list(&request.body["tools"])
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                t.as_object_mut().unwrap().remove("cache_control");
+                t
+            })
+            .collect()
+    }
+
+    fn cli_reminder(block: &Value) -> bool {
+        let Some(t) = block["text"].as_str().filter(|_| block["type"] == "text") else {
+            return false;
+        };
+        let Some(t) = t.strip_prefix("<system-reminder>\n") else {
+            return false;
+        };
+        !t.contains("G0 ")
+            && !t.contains(ARTIFACT)
+            && t.trim_end().ends_with("</system-reminder>")
+            && [
+                "# Environment\n",
+                "You are powered by the model named ",
+                "<total_tokens>",
+                "Today's date is ",
+            ]
+            .iter()
+            .any(|head| t.starts_with(head))
+    }
+
+    fn cli_image_source(block: &Value) -> bool {
+        block["type"] == "text"
+            && block["text"].as_str().is_some_and(|t| {
+                (t.starts_with("[Image: source: /tmp/claude-") && t.contains("/images/")
+                    || t.starts_with("[Image: source: /session/config/projects/")
+                        && t.contains("/tool-results/mcp-evorch-blob-"))
+                    && t.ends_with(".png]")
+                    && !t.contains("G0 ")
+                    && !t.contains(ARTIFACT)
+            })
+    }
+
+    fn normalize_blocks(content: &Value) -> Vec<Value> {
+        if let Some(t) = content.as_str() {
+            return vec![text(t)];
+        }
+        let blocks = list(content);
+        blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                if cli_reminder(b) || cli_image_source(b) {
+                    return None;
+                }
+                let mut b = b.clone();
+                b.as_object_mut().unwrap().remove("cache_control");
+                // The CLI adds a newline when joining its source annotation or token
+                // reminder to a preceding text block. Undo only those known joins.
+                if let Some(next) = blocks.get(i + 1) {
+                    if cli_image_source(next)
+                        && b["text"].as_str() == Some(&format!("{AFTER_IMAGE}\n"))
+                    {
+                        b["text"] = json!(AFTER_IMAGE);
+                    }
+                    if cli_reminder(next) && b["text"].as_str() == Some(&format!("{ARTIFACT}\n")) {
+                        b["text"] = json!(ARTIFACT);
+                    }
+                }
+                if b["type"] == "tool_result" {
+                    b["content"] = json!(normalize_blocks(&b["content"]));
+                }
+                Some(b)
+            })
+            .collect()
+    }
+
+    fn wire_messages(request: &Recorded) -> Vec<Value> {
+        list(&request.body["messages"])
+            .iter()
+            .map(|m| {
+                message(
+                    m["role"].as_str().unwrap(),
+                    &normalize_blocks(&m["content"]),
+                )
+            })
+            .collect()
+    }
+
+    fn system(request: &Recorded) -> Vec<Value> {
+        list(&request.body["system"])
+            .iter()
+            .filter_map(|b| {
+                let t = b["text"].as_str().unwrap();
+                (!t.starts_with("x-anthropic-billing-header")).then(|| {
+                    let mut b = b.clone();
+                    b.as_object_mut().unwrap().remove("cache_control");
+                    b
+                })
+            })
+            .collect()
+    }
+
+    fn assert_wire(request: &Recorded, expected: &[Value], tools: &[ToolSpec]) {
+        assert_eq!(request.model, "claude-sonnet-4-6");
+        assert_eq!(
+            system(request)
+                .iter()
+                .filter(|b| b["text"] == SYSTEM)
+                .count(),
+            1
+        );
+        assert_eq!(wire_tools(request), wire_catalog(tools));
+        assert_eq!(wire_messages(request), expected);
+    }
+
+    fn cache_reused(b: &Recorded, n: &Recorded) -> bool {
+        n.cached_bytes + 32 * BYTES_PER_TOKEN >= b.prompt_bytes
+    }
+
+    fn assert_next(b: &Recorded, n: &Recorded, history: &[Value], tools: &[ToolSpec]) {
+        let mut expected = history.to_vec();
+        expected.extend([
+            message("assistant", &[text(ANSWER)]),
+            message("user", &[text(NEXT)]),
+        ]);
+        assert_wire(n, &expected, tools);
+        assert_eq!(system(b), system(n));
+        assert!(
+            cache_reused(b, n),
+            "cache reused only {}/{} bytes",
+            n.cached_bytes,
+            b.prompt_bytes
+        );
+    }
+
+    fn exercise_oracles(b: &Recorded, n: &Recorded, expected: &[Value], tools: &[ToolSpec]) {
+        let expected_tools = wire_catalog(tools);
+        for (description, patch) in [
+            ("description", json!("stale")),
+            ("input_schema", json!({"type":"object"})),
+        ] {
+            let mut changed = b.clone();
+            changed.body["tools"][1][description] = patch;
+            assert_ne!(wire_tools(&changed), expected_tools, "{description}");
+        }
+        let mut changed = b.clone();
+        changed.body["tools"].as_array_mut().unwrap().swap(0, 1);
+        assert_ne!(wire_tools(&changed), expected_tools, "order");
+
+        let mut role = b.clone();
+        role.body["messages"][1]["role"] = json!("user");
+        assert_ne!(wire_messages(&role), expected, "role");
+        let mut signature = b.clone();
+        signature.body["messages"][1]["content"][0]["signature"] = json!("different");
+        assert_ne!(wire_messages(&signature), expected, "opaque signature");
+        for (kind, field, value) in [
+            ("tool_use", "input", json!({"path":"different"})),
+            ("tool_result", "is_error", json!(false)),
+            ("tool_result", "content", json!("different result")),
+            (
+                "image",
+                "source",
+                img("image/png", TOOL_PNG)["source"].clone(),
+            ),
+        ] {
+            let mut changed = b.clone();
+            let block = changed.body["messages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .flat_map(|m| m["content"].as_array_mut().unwrap())
+                .find(|b| b["type"] == kind)
+                .unwrap();
+            block[field] = value;
+            assert_ne!(wire_messages(&changed), expected, "{kind}/{field}");
+        }
+        let mut hidden = b.clone();
+        let last = hidden.body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        *last["content"].as_array_mut().unwrap().last_mut().unwrap() = text(format!(
+            "<system-reminder>\nToday's date is not the input.\n{BOUNDARY}\n</system-reminder>"
+        ));
+        assert_ne!(
+            wire_messages(&hidden),
+            expected,
+            "host input disguised as an SDK reminder"
+        );
+
+        // A correct wire shape does not make a lost underlying prefix a hit.
+        let mut cold = n.clone();
+        cold.cached_bytes = 0;
+        assert_eq!(wire_messages(&cold), wire_messages(n));
+        assert!(!cache_reused(b, &cold));
+    }
+
+    struct Lab {
+        _dir: tempfile::TempDir,
+        entry: PathBuf,
+        bin: PathBuf,
+        ca: PathBuf,
+        manifest: Value,
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            use sha2::{Digest, Sha256};
+            let real = bundle();
+            let product_entry = real.entry().to_path_buf();
+            let root = product_entry.parent().unwrap().parent().unwrap();
+            let pin: Value =
+                serde_json::from_slice(&fs::read(root.join("pin.json")).unwrap()).unwrap();
+            let sdk = product_entry
+                .with_file_name("node_modules")
+                .join("@anthropic-ai/claude-agent-sdk/sdk.mjs");
+            assert_eq!(
+                pin["sdk"]["sdkMjsSha256"],
+                format!("{:x}", Sha256::digest(fs::read(sdk).unwrap()))
+            );
+            let dir = private_dir();
+            let bin = dir.path().join("bundle");
+            fs::create_dir(&bin).unwrap();
+            let entry = bin.join("continuation-probe.mjs");
+            fs::write(
+                &entry,
+                include_str!("../../../sidecars/claude-agent-sdk/test/continuation-probe.mjs"),
+            )
+            .unwrap();
+            let ca = dir.path().join("ca.pem");
+            let mut manifest: Value =
+                serde_json::from_slice(&fs::read(root.join("bundle.json")).unwrap()).unwrap();
+            let cli = bin.join("claude");
+            fs::copy(real.cli(), &cli).unwrap();
+            manifest["entry"] = json!(entry);
+            manifest["cli"] = json!(cli);
+            manifest["ro_paths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(bin));
+            fs::write(bin.join("bundle.json"), manifest.to_string()).unwrap();
+            Self {
+                _dir: dir,
+                entry: product_entry,
+                bin,
+                ca,
+                manifest,
+            }
+        }
+
+        async fn launch(
+            &self,
+            mock: &Mock,
+            config_dir: &Path,
+            session: &str,
+            resume: bool,
+            tools: &[ToolSpec],
+            mut options: Value,
+        ) -> Result<(BridgeSession, SpawnLedger), BridgeError> {
+            options["entry"] = json!(self.entry);
+            fs::write(self.bin.join("probe.json"), options.to_string()).unwrap();
+            fs::write(&self.ca, &mock.ca_pem).unwrap();
+            let ledger = SpawnLedger::new();
+            let mut config = BridgeConfig::offline(
+                BridgeBundle::open(&self.bin).unwrap(),
+                self._dir.path().join("relay"),
+                "claude-sonnet-4-6".into(),
+                SYSTEM.into(),
+                tools
+                    .iter()
+                    .map(|t| CatalogTool {
+                        name: t.name.clone(),
+                        description: t.description.clone(),
+                        input_schema: t.input_schema.clone(),
+                    })
+                    .collect(),
+                ledger.clone(),
+                LoopbackUpstream::new(mock.addr, self.ca.clone()).unwrap(),
+            );
+            config.config_dir = Some(config_dir.into());
+            config.session_id = session.into();
+            config.resume = resume;
+            config.effort = Some("medium".into());
+            Ok((BridgeSession::start(config).await?, ledger))
+        }
+    }
+
+    fn audit(config: &Path, kind: &str) -> Vec<Value> {
+        fs::read_to_string(config.join("g0-audit.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|v| v["kind"] == kind)
+            .map(|v| v["value"].clone())
+            .collect()
+    }
+
+    async fn next_event(
+        session: &mut BridgeSession,
+        stop: impl Fn(&BridgeFrame) -> bool,
+    ) -> Vec<BridgeFrame> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = session.next_frame().await.unwrap();
+            let done = stop(&frame);
+            assert!(
+                done || !matches!(
+                    frame,
+                    BridgeFrame::Fatal { .. }
+                        | BridgeFrame::ToolCall { .. }
+                        | BridgeFrame::TurnResult { .. }
+                ),
+                "unexpected frame: {frame:?}"
+            );
+            frames.push(frame);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    async fn g0_turn(session: &mut BridgeSession, input: &str) -> Vec<BridgeFrame> {
+        session.send_turn(input, input).await.unwrap();
+        next_event(session, |f| matches!(f, BridgeFrame::TurnResult { .. })).await
+    }
+
+    fn check_turn(frames: &[BridgeFrame], expected: &[Value]) {
+        let completions: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                BridgeFrame::Completed { content, .. } => Some(content.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completions, [expected], "exactly one new completion");
+        assert!(matches!(
+            frames.last(),
+            Some(BridgeFrame::TurnResult {
+                is_error: false,
+                ..
+            })
+        ));
+    }
+
+    fn transcript(config: &Path, session: &str) -> PathBuf {
+        jsonl_files(config)
+            .into_iter()
+            .find(|p| p.file_stem().is_some_and(|stem| stem == session))
+            .expect("SDK-created JSONL")
+    }
+
+    fn snapshot(config: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = jsonl_files(&config.join("projects"))
+            .into_iter()
+            .map(|p| {
+                (
+                    p.strip_prefix(config).unwrap().into(),
+                    fs::read(&p).unwrap(),
+                )
+            })
+            .collect();
+        files.sort_by(|a: &(PathBuf, _), b| a.0.cmp(&b.0));
+        files
+    }
+
+    fn copy_snapshot(dst: &Path, files: &[(PathBuf, Vec<u8>)]) {
+        for (relative, original) in files {
+            let path = dst.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, original).unwrap();
+        }
+    }
+
+    async fn generate(
+        lab: &Lab,
+        specimen: &Specimen,
+        config_dir: &Path,
+        id: &str,
+        no_snapshot: bool,
+    ) -> Vec<Recorded> {
+        let history = specimen.history(false, true);
+        let [initial, past, ask_tool, batch, _, done] = history.as_slice() else {
+            unreachable!("completed specimen")
+        };
+        let blocks = |m: &Value| list(&m["content"]).to_vec();
+        let mock = Mock::scripted(vec![blocks(past), blocks(batch), blocks(done)]).await;
+        let tools = tool_specs(false);
+        let (mut s, ledger) = lab
+            .launch(
+                &mock,
+                config_dir,
+                id,
+                false,
+                &tools,
+                json!({
+                    "noSnapshot":no_snapshot,
+                    "userWithImage":{"marker":"g0-first-user","blocks":initial["content"]}
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mock.requests().len(), 0);
+        check_turn(
+            &g0_turn(&mut s, "g0-first-user").await,
+            list(&past["content"]),
+        );
+        s.send_turn("tools", ask_tool["content"][0]["text"].as_str().unwrap())
+            .await
+            .unwrap();
+        for (i, id) in [FIRST, SECOND].iter().enumerate() {
+            let frames = next_event(&mut s, |f| matches!(f, BridgeFrame::ToolCall { .. })).await;
+            assert!(
+                matches!(frames.last().unwrap(), BridgeFrame::ToolCall { call_id, name, input, .. }
+                if call_id == id && name == "mcp__evorch__read_file" && *input == json!({"path":"g0.txt"}))
+            );
+            if i == 0 {
+                assert!(frames.iter().any(|f| matches!(f, BridgeFrame::Completed {content,..} if content == list(&batch["content"]))));
+            }
+            let ContentBlock::ToolResult {
+                content,
+                is_error,
+                tool_call_id,
+            } = &specimen.0[4].content[i]
+            else {
+                unreachable!("tool result specimen")
+            };
+            assert_eq!(tool_call_id, id);
+            let result = content
+                .iter()
+                .map(|block| match block {
+                    ToolResultContent::Text { text } => ToolContent::Text { text: text.clone() },
+                    ToolResultContent::Image {
+                        media_type, data, ..
+                    } => ToolContent::Image {
+                        data: data.clone(),
+                        mime_type: media_type.clone(),
+                    },
+                })
+                .collect();
+            s.reply_tool(id, result, *is_error).await.unwrap();
+        }
+        check_turn(
+            &next_event(&mut s, |f| matches!(f, BridgeFrame::TurnResult { .. })).await,
+            list(&done["content"]),
+        );
+        s.shutdown().await.unwrap();
+        assert_ledger_clean(&ledger).await;
+        let sent = mock.requests();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(audit(config_dir, "mcp_call").len(), 2);
+        assert_wire(&sent[2], &history[..5], &tools);
+        let _file = transcript(config_dir, id);
+        sent
+    }
+
+    #[ignore = "Offline G0 experiment: bwrap and pinned EVORCH_CLAUDE_AGENT_SDK_BUNDLE required"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn g0_sdk_owned_restarts() {
+        let lab = Lab::new();
+        let original = uuid::Uuid::new_v4().to_string();
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let fixture = Specimen::new("G0-R");
+        let default = lab._dir.path().join("default");
+        let no_snapshot = lab._dir.path().join("no-snapshot");
+        let old = generate(&lab, &fixture, &default, &original, false).await;
+        let new = generate(&lab, &fixture, &no_snapshot, &fresh, true).await;
+        for (label, source, id, o, no_snap, fork, upgraded, wire_upgraded) in [
+            (
+                "unchanged",
+                &default,
+                &original,
+                &old[2],
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "old-catalog",
+                &default,
+                &original,
+                &old[2],
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "no-snapshot-at-start",
+                &no_snapshot,
+                &fresh,
+                &new[2],
+                true,
+                false,
+                true,
+                true,
+            ),
+            (
+                "no-snapshot-at-resume",
+                &default,
+                &original,
+                &old[2],
+                true,
+                false,
+                true,
+                true,
+            ),
+            (
+                "forkSession",
+                &default,
+                &original,
+                &old[2],
+                false,
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let path = lab._dir.path().join(label);
+            let saved = snapshot(source);
+            copy_snapshot(&path, &saved);
+            let tools = tool_specs(upgraded);
+            let mock = Mock::scripted(vec![vec![text(ANSWER)], vec![text(NEXT_ANSWER)]]).await;
+            let (mut s, ledger) = lab
+                .launch(
+                    &mock,
+                    &path,
+                    id,
+                    true,
+                    &tools,
+                    json!({
+                        "noSnapshot": no_snap, "fork": fork.then_some(id)
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mock.requests().len(), 0);
+            assert!(audit(&path, "mcp_call").is_empty());
+            assert_eq!(audit(&path, "mcp_catalog"), [json!(mcp_catalog(&tools))]);
+            let b = g0_turn(&mut s, BOUNDARY).await;
+            check_turn(&b, &[text(ANSWER)]);
+            let actual_id = b
+                .iter()
+                .find_map(|f| match f {
+                    BridgeFrame::SessionInit { session_id, .. } => Some(session_id.as_str()),
+                    _ => None,
+                })
+                .expect("SessionInit");
+            if fork {
+                assert_ne!(id, actual_id);
+                assert_eq!(audit(&path, "fork"), [json!({"from":id,"to":actual_id})]);
+            } else {
+                assert_eq!(id, actual_id);
+            }
+            assert_eq!(mock.requests().len(), 1);
+            check_turn(&g0_turn(&mut s, NEXT).await, &[text(NEXT_ANSWER)]);
+            s.shutdown().await.unwrap();
+            assert_ledger_clean(&ledger).await;
+            assert!(audit(&path, "mcp_call").is_empty());
+            assert_eq!(
+                audit(&path, "sdk_input"),
+                [
+                    json!({"role":"user","content":BOUNDARY}),
+                    json!({"role":"user","content":NEXT}),
+                ]
+            );
+            let sent = mock.requests();
+            assert_eq!(sent.len(), 2);
+            let b = &sent[0];
+            let n = &sent[1];
+            assert_eq!(snapshot(source), saved);
+            for (relative, old) in &saved {
+                let current = fs::read(path.join(relative)).unwrap();
+                if fork {
+                    assert_eq!(&current, old);
+                } else {
+                    assert!(
+                        current.starts_with(old),
+                        "{label}: SDK rewrote earlier transcript"
+                    );
+                }
+            }
+            let expected_tools = tool_specs(wire_upgraded);
+            let mut history = fixture.history(false, true);
+            history.push(message("user", &[text(BOUNDARY)]));
+            assert_wire(b, &history, &expected_tools);
+            assert_next(b, n, &history, &expected_tools);
+            assert_eq!(
+                system(o),
+                system(b),
+                "{label}: instructions changed at the boundary"
+            );
+            if upgraded && !wire_upgraded {
+                assert_ne!(
+                    wire_tools(b),
+                    wire_catalog(&tools),
+                    "negative control must fail line 3"
+                );
+            }
+            if label == "no-snapshot-at-resume" {
+                exercise_oracles(b, n, &history, &tools);
+            }
+            eprintln!(
+                "G0 {label}: {id} -> {actual_id}, MCP new={upgraded}, wire new={wire_upgraded}, cache={}/{} bytes",
+                n.cached_bytes, b.prompt_bytes
+            );
+        }
+        eprintln!(
+            "pin: {} {} {} {}",
+            lab.manifest["sdk_version"],
+            lab.manifest["claude_code_version"],
+            lab.manifest["node_version"],
+            lab.manifest["cli_sha256"]
+        );
+    }
+
+    fn stage_b(lab: &Lab, config: &Path, id: &str, history: &[Value]) {
+        // This is not a transcript exporter. In particular an update to pin.json
+        // does not permit us to write these private rows for a different CLI.
+        assert_eq!(lab.manifest["claude_code_version"], "2.1.329");
+        assert_eq!(
+            lab.manifest["cli_sha256"],
+            "30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d"
+        );
+        fs::create_dir(config).expect("B requires a new empty private config dir");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(config, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = config.join("projects/-work");
+        fs::create_dir_all(&project).unwrap();
+        let mut parent: Option<String> = None;
+        let mut calls = std::collections::BTreeMap::new();
+        let mut lines = String::new();
+        for (turn, original) in history.iter().enumerate() {
+            let role = original["role"].as_str().unwrap();
+            let blocks = list(&original["content"]);
+            let results = role == "user" && blocks.iter().all(|b| b["type"] == "tool_result");
+            let parts: Vec<_> = if role == "assistant" || results {
+                blocks.iter().map(std::slice::from_ref).collect()
+            } else {
+                vec![blocks]
+            };
+            for (index, part) in parts.into_iter().enumerate() {
+                assert!(part.iter().all(|b| !is_opaque(b)));
+                let uuid = uuid::Uuid::new_v4().to_string();
+                let mut row = json!({
+                    "type":role, "uuid":uuid, "parentUuid":parent, "sessionId":id, "cwd":"/work",
+                    "isSidechain":false, "timestamp":"2025-01-01T00:00:00.000Z",
+                    "version":"2.1.329", "userType":"external", "entrypoint":"sdk-ts",
+                    "message":message(role, part)
+                });
+                if role == "assistant" {
+                    row["apiBlockIndex"] = json!(index);
+                    let message = row["message"].as_object_mut().unwrap();
+                    message.extend([
+                        ("id".into(), json!(format!("msg_seed_{turn}"))),
+                        ("type".into(), json!("message")),
+                        ("model".into(), json!("claude-sonnet-4-6")),
+                        (
+                            "stop_reason".into(),
+                            json!(if blocks.iter().any(|b| b["type"] == "tool_use") {
+                                "tool_use"
+                            } else {
+                                "end_turn"
+                            }),
+                        ),
+                        ("stop_sequence".into(), Value::Null),
+                        ("usage".into(), json!({"input_tokens":0,"output_tokens":0})),
+                    ]);
+                    if part[0]["type"] == "tool_use" {
+                        let call = part[0]["id"].as_str().unwrap();
+                        assert!(calls.insert(call, uuid.clone()).is_none());
+                    }
+                }
+                if results {
+                    let call = part[0]["tool_use_id"].as_str().unwrap();
+                    row["sourceToolAssistantUUID"] =
+                        json!(calls.remove(call).expect("result for a past call"));
+                }
+                lines.push_str(&row.to_string());
+                lines.push('\n');
+                parent = Some(uuid);
+            }
+        }
+        assert!(
+            calls.is_empty(),
+            "no unresolved calls in the host's confirmed prefix"
+        );
+        fs::write(project.join(format!("{id}.jsonl")), lines).unwrap();
+    }
+
+    const RESULT_STEP: &str = "g0-resume-results-without-user-input";
+
+    #[ignore = "Offline G0 experiment: bwrap and pinned EVORCH_CLAUDE_AGENT_SDK_BUNDLE required"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn g0_synthetic_restarts() {
+        let lab = Lab::new();
+        let origin = lab._dir.path().join("origin");
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let fixture = Specimen::new("G0-B");
+        generate(&lab, &fixture, &origin, &old_id, false).await;
+        let saved = snapshot(&origin);
+        for (label, tool_result_end) in [("past-thinking", false), ("result-end", true)] {
+            let path = lab._dir.path().join(label);
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut expected = fixture.history(tool_result_end, false);
+            let tools = tool_specs(true);
+            let mut replies = vec![vec![text(ANSWER)]];
+            if !tool_result_end {
+                replies.push(vec![text(NEXT_ANSWER)]);
+            }
+            let mock = Mock::scripted(replies).await;
+            stage_b(&lab, &path, &id, &expected);
+            assert_eq!(mock.requests().len(), 0);
+            let (mut s, ledger) = lab
+                .launch(
+                    &mock,
+                    &path,
+                    &id,
+                    true,
+                    &tools,
+                    json!({
+                        "resumeResults": tool_result_end.then_some(RESULT_STEP),
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                mock.requests().len(),
+                0,
+                "loading the synthesized history must not infer"
+            );
+            assert!(audit(&path, "mcp_call").is_empty());
+            assert_eq!(audit(&path, "mcp_catalog"), [json!(mcp_catalog(&tools))]);
+            let b = g0_turn(
+                &mut s,
+                if tool_result_end {
+                    RESULT_STEP
+                } else {
+                    BOUNDARY
+                },
+            )
+            .await;
+            let actual_id = b.iter().find_map(|f| match f {
+                BridgeFrame::SessionInit { session_id, .. } => Some(session_id.as_str()),
+                _ => None,
+            });
+            assert_eq!(actual_id, Some(id.as_str()));
+            check_turn(&b, &[text(ANSWER)]);
+            assert!(audit(&path, "mcp_call").is_empty());
+            let sent = mock.requests();
+            assert_eq!(sent.len(), 1);
+            let input = if tool_result_end {
+                json!([])
+            } else {
+                json!(BOUNDARY)
+            };
+            assert_eq!(
+                audit(&path, "sdk_input"),
+                [json!({"role":"user","content":input})]
+            );
+            if tool_result_end {
+                let wire = wire_messages(&sent[0]);
+                assert_ne!(
+                    wire, expected,
+                    "G0 prediction changed: re-evaluate ToolResult-only continuation"
+                );
+                // This is a negative result, not an accepted encoding of host history.
+                // Stop the branch here: no additional inference after G0 line 2 fails.
+                let injected = [
+                    message("assistant", &[text("No response requested.")]),
+                    message("user", &[]),
+                ];
+                assert_eq!(wire_catalog(&tools), wire_tools(&sent[0]));
+                assert_eq!(wire, [expected.as_slice(), &injected].concat());
+                s.shutdown().await.unwrap();
+                assert_ledger_clean(&ledger).await;
+                assert_eq!(snapshot(&origin), saved);
+                assert_eq!(mock.requests().len(), 1);
+                assert!(audit(&path, "mcp_call").is_empty());
+                eprintln!(
+                    "G0 B-{label}: {old_id} -> {id}, new catalog, G0 line 2 failed: injected assistant sentinel + empty user; no N"
+                );
+                continue;
+            }
+            expected.push(message("user", &[text(BOUNDARY)]));
+            assert_wire(&sent[0], &expected, &tools);
+            check_turn(&g0_turn(&mut s, NEXT).await, &[text(NEXT_ANSWER)]);
+            s.shutdown().await.unwrap();
+            assert_ledger_clean(&ledger).await;
+            assert_eq!(snapshot(&origin), saved);
+            assert_eq!(
+                audit(&path, "sdk_input"),
+                [
+                    json!({"role":"user","content":BOUNDARY}),
+                    json!({"role":"user","content":NEXT}),
+                ]
+            );
+            assert!(audit(&path, "mcp_call").is_empty());
+            let sent = mock.requests();
+            assert_eq!(sent.len(), 2);
+            assert_next(&sent[0], &sent[1], &expected, &tools);
+            eprintln!(
+                "G0 B-{label}: {old_id} -> {id}, new catalog, cache={}/{} bytes",
+                sent[1].cached_bytes, sent[0].prompt_bytes
+            );
+        }
+    }
+}
