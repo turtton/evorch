@@ -51,6 +51,7 @@ const PROVIDER_KEYS: &[&str] = &[
     "edit_tool",
     "show_quota",
     "backend",
+    "max_concurrent_requests",
 ];
 const KEYRING_KEYS: &[&str] = &["type", "service", "account"];
 const MODEL_ENTRY_KEYS: &[&str] = &[

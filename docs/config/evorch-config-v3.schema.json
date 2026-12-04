@@ -2028,6 +2028,15 @@
             "type": "string"
           }
         },
+        "max_concurrent_requests": {
+          "description": "このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。\nキーはプロファイル名で、同じ core の project・role・model をまたいで合算する。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
         "models": {
           "description": "モデル ID と利用可否の一覧。",
           "type": "array",

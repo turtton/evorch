@@ -817,3 +817,35 @@ fn removed_ownership_section_is_refused_with_a_removal_instruction() {
         }
     }
 }
+
+#[test]
+fn max_concurrent_requests_accepts_positive_integers_and_defaults_to_unlimited() {
+    // Given: one profile with a limit and one without
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "[providers.limited]\nmax_concurrent_requests = 2\n[providers.free]\n";
+
+    // When: the config is loaded strictly
+    let config = load_project(&tmp, text).unwrap();
+
+    // Then: only the explicit profile is limited
+    assert_eq!(
+        config.providers["limited"]
+            .max_concurrent_requests
+            .map(std::num::NonZeroU32::get),
+        Some(2)
+    );
+    assert_eq!(config.providers["free"].max_concurrent_requests, None);
+}
+
+#[test]
+fn max_concurrent_requests_rejects_values_that_are_not_positive_u32() {
+    for value in ["0", "-1", "1.5", "\"2\"", "4294967296", "true"] {
+        // Given: an invalid limit
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!("[providers.foo]\nmax_concurrent_requests = {value}\n");
+
+        // When / Then: both loaders refuse it
+        let result = load_project(&tmp, &text);
+        assert!(result.is_err(), "{value} must be rejected");
+    }
+}

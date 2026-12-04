@@ -665,6 +665,10 @@ pub struct ProviderProfileConfig {
     /// 推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は native。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<super::ProviderBackendConfig>,
+    /// このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。
+    /// キーはプロファイル名で、同じ core の project・role・model をまたいで合算する。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<std::num::NonZeroU32>,
 }
 
 impl ProviderProfileConfig {
@@ -822,6 +826,7 @@ impl Default for ProviderProfileConfig {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            max_concurrent_requests: None,
         }
     }
 }
@@ -844,6 +849,7 @@ struct ProviderProfileDe {
     edit_tool: Option<EditToolConfig>,
     show_quota: Option<bool>,
     backend: Option<super::ProviderBackendConfig>,
+    max_concurrent_requests: Option<std::num::NonZeroU32>,
 }
 
 // 省略フィールドは公開構造体の既定値で補完する (コンテナ serde(default) の契約)。
@@ -863,6 +869,7 @@ impl Default for ProviderProfileDe {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            max_concurrent_requests: None,
         }
     }
 }
@@ -969,6 +976,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             edit_tool: value.edit_tool,
             show_quota: value.show_quota,
             backend: value.backend,
+            max_concurrent_requests: value.max_concurrent_requests,
         })
     }
 }
