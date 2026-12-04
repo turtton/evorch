@@ -13,6 +13,7 @@ mod claude_agent_sdk_support;
 mod support;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -103,6 +104,8 @@ struct Restarted {
     original: Recorded,
     session_before: Value,
     boundary_applied: bool,
+    /// Locks and guards of the new process that must outlive the test body.
+    _keep: Vec<Box<dyn std::any::Any>>,
 }
 
 /// A chat with a tool call and result in its history, planned-restarted into a build whose
@@ -328,6 +331,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         original,
         session_before,
         boundary_applied,
+        _keep: Vec::new(),
     }
 }
 
@@ -354,6 +358,10 @@ async fn finish(restarted: Restarted) {
 async fn a_planned_handoff_onto_another_catalog_refuses_the_resume_before_anything_is_sent() {
     let restarted = planned_handoff(true).await;
     assert!(restarted.boundary_applied);
+    refused_resume(restarted).await;
+}
+
+async fn refused_resume(restarted: Restarted) {
     let (run, process) = (restarted.run, &restarted.process);
     let sent_before = restarted.rig.mock.requests().len();
     assert_eq!(sent_before, 3);
@@ -384,14 +392,9 @@ async fn a_planned_handoff_onto_another_catalog_refuses_the_resume_before_anythi
     assert!(restarted.rig.session_dirs().is_empty());
 }
 
-// Given: the same planned handoff onto a build whose catalog is unchanged
-// When: the run takes the same two turns
-// Then: no boundary applies, the request after the restart reuses the whole input
-// of the last one before it, and the catalog is byte-identical.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_with_an_unchanged_catalog_is_a_plain_resume() {
-    let mut restarted = planned_handoff(false).await;
-    assert!(!restarted.boundary_applied);
+/// The run's next two normal turns after a restart that left its catalog alone: the same SDK
+/// session resumes, and nothing the model had or the host recorded moved.
+async fn plain_resume(mut restarted: Restarted) {
     let (run, process) = (restarted.run, &restarted.process);
     turn(process, &mut restarted.events, run, "after the restart").await;
     turn(process, &mut restarted.events, run, "the next normal turn").await;
@@ -400,13 +403,286 @@ async fn a_planned_handoff_with_an_unchanged_catalog_is_a_plain_resume() {
     let (original, after, next) = (&restarted.original, &all[3], &all[4]);
     assert_eq!(wire_tools(original), wire_tools(after));
     assert_eq!(wire_tools(after), wire_tools(next));
-    assert!(reuses_previous_input(original, after));
-    assert!(reuses_previous_input(after, next));
+    let earlier = without_cache_markers(&original.body["messages"]);
+    let earlier = earlier.as_array().unwrap();
+    assert_eq!(
+        &without_cache_markers(&after.body["messages"])
+            .as_array()
+            .unwrap()[..earlier.len()],
+        earlier.as_slice(),
+        "the history the model had is the prefix of what it has now"
+    );
+    assert_eq!(after.message_count, original.message_count + 2);
+    assert_eq!(next.message_count, after.message_count + 2);
+    let [(call, result)] = pairing(original).try_into().unwrap();
+    assert_eq!(call, "toolu_mock1a");
+    assert!(
+        result.starts_with("contents of a.txt"),
+        "the host's result is kept (the CLI may add its own reminder after it): {result:?}"
+    );
     assert_eq!(pairing(after), pairing(original));
+    assert_eq!(pairing(next), pairing(original));
+    assert_eq!(after.body["metadata"], original.body["metadata"]);
+    assert_eq!(after.body["model"], original.body["model"]);
+    assert!(
+        reuses_previous_input(original, after),
+        "the first request after the restart reused {} of {} input bytes",
+        after.cached_bytes,
+        original.prompt_bytes
+    );
+    assert!(
+        reuses_previous_input(after, next),
+        "the next normal turn reused {} of {} input bytes",
+        next.cached_bytes,
+        after.prompt_bytes
+    );
     let binding = binding_of(&restarted.rig.copy_of(run).unwrap());
     assert_eq!(binding["session_id"], restarted.session_before);
-    assert_eq!(restarted.rig.executed.count(), 1);
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call was not run again"
+    );
     finish(restarted).await;
+}
+
+// Given: the same planned handoff onto a build whose catalog is unchanged
+// When: the run takes two normal turns
+// Then: no boundary applies, the same SDK session resumes, the history, the call/result pairing
+// and the identity are unchanged, and the first request after the restart and the next normal turn
+// each reuse the whole input of the request before them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_handoff_with_an_unchanged_catalog_is_a_plain_resume() {
+    let restarted = planned_handoff(false).await;
+    assert!(!restarted.boundary_applied);
+    plain_resume(restarted).await;
+}
+
+// Given: a chat with a tool call and result in its history, stopped cleanly and sealed, and a
+// new process on the same storage that prepares a cold boot and adopts the seal (a restart that
+// is not a handoff)
+// When: the run takes two normal turns
+// Then: as for the planned handoff with an unchanged catalog.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_with_an_unchanged_catalog_resumes_the_session_and_reuses_the_prefix() {
+    let restarted = cold_boot(false).await;
+    plain_resume(restarted).await;
+}
+
+// Given: the same cold boot onto a build with another effective `read` schema
+// When: the run receives its next turn
+// Then: the run ends before anything is sent, with the reason and a way out; no process starts
+// and the call that ran before the restart is not run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_onto_another_catalog_refuses_the_resume_before_anything_is_sent() {
+    refused_resume(cold_boot(true).await).await;
+}
+
+const SNAPSHOT_VERSION: u32 = 5;
+
+async fn seal_chat(
+    old: &runtime::AgentRuntime,
+    run: RunId,
+    identity: &core_instance::ConfigIdentity,
+    writer: &storage::StorageHandle,
+    old_build: String,
+) -> storage::recovery::restart::RestartTransaction {
+    use storage::recovery::restart::{RestartPurpose, clean_stop::SealCommit};
+    let attempt = old.begin_clean_stop().unwrap();
+    old.wait_quiesced().await.unwrap();
+    let budget = std::time::Duration::from_secs(24 * 60 * 60);
+    old.interrupt_clean_stop(&attempt, tokio::time::Instant::now() + budget)
+        .unwrap();
+    let capture = old.reserve_clean_stop_capture(&attempt).unwrap();
+    old.retire_clean_stop(&attempt).unwrap();
+    old.join_clean_stop_runs().await.unwrap();
+
+    let id = "sdk-cold-boot";
+    let mut metadata = support::fixture_restart_metadata(id);
+    metadata.purpose = RestartPurpose::CleanStop;
+    metadata.config_identity = identity.identity().into();
+    metadata.old_build = old_build;
+    metadata.snapshot_version = SNAPSHOT_VERSION;
+    metadata.storage_version = *storage::supported_schema_versions().unwrap().end();
+    metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
+    let tx = writer
+        .mutate_restart(id.into(), None, RestartMutation::Create(Box::new(metadata)))
+        .unwrap();
+    let recipes = BTreeMap::from([(
+        run,
+        RecoveryRecipe {
+            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: ResumePolicy::CoreOwned,
+            goal_id: None,
+            lane: None,
+            descriptor: None,
+        },
+    )]);
+    let captured = old
+        .write_clean_stop_capture(&capture, &recipes, &std::collections::BTreeSet::new(), tx)
+        .unwrap();
+    let commit = SealCommit::new(std::time::Instant::now() + budget);
+    writer.barrier_for_clean_stop(&commit).unwrap();
+    writer
+        .mutate_restart(
+            id.into(),
+            Some(captured.revision),
+            RestartMutation::SealCleanStop {
+                capture_digest: captured.manifest_digest.unwrap(),
+                commit,
+            },
+        )
+        .unwrap()
+}
+
+/// A chat with a tool call and result in its history, stopped cleanly and sealed by a build
+/// that is not this one, then brought up by a new process whose `read` has `changed_read`'s
+/// schema. Returns once the run is active again.
+async fn cold_boot(changed_read: bool) -> Restarted {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
+    cold_boot_of(rig, run, original, session_before, changed_read).await
+}
+
+async fn chat_with_history(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+) -> (RunId, Recorded, Value) {
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            run_config(),
+        )
+        .unwrap();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    rig.runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    assert_eq!(rig.mock.requests().len(), 3);
+    assert_eq!(rig.executed.count(), 1);
+    let session = binding_of(&rig.copy_of(run).expect("the run has a copy"))["session_id"].clone();
+    (run, original, session)
+}
+
+async fn cold_boot_of(
+    mut rig: Rig,
+    run: RunId,
+    original: Recorded,
+    session_before: Value,
+    changed_read: bool,
+) -> Restarted {
+    use core_instance::{ConfigIdentity, Instance, LaunchGuard};
+    let config = storage::StorageConfig {
+        db_path: rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    };
+    let dirs = test_socket_dir::SplitDir::new();
+    let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
+    let sealed = seal_chat(
+        &rig.runtime,
+        run,
+        &identity,
+        &rig.db.as_ref().unwrap().handle(),
+        "predecessor-build".into(),
+    )
+    .await;
+    assert_eq!(sealed.components.len(), 1, "{sealed:?}");
+    let manifest = sealed.components[0].manifest_id.clone();
+    sdk::suspend_all().await;
+    rig.settle().await;
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+    assert!(
+        rig.copy_of(run).is_some(),
+        "a clean stop is not the run's end: the copy stays"
+    );
+    // The new process opens the storage the old one closed.
+    rig.db.take().unwrap().close();
+    rig.db = Some(storage::Storage::open(config.clone()).unwrap());
+
+    let process = rig.next_process(changed_read);
+    let restarted = &process.runtime;
+    let events = process.bus.subscribe();
+    let launch = LaunchGuard::acquire(&identity).unwrap();
+    let instance = Arc::new(Instance::acquire(&launch, dirs.sockets()).unwrap());
+    let ownership = rig.dir.path().join("ownership");
+    let leases =
+        storage::shared_with_wait(&config.db_path, &ownership, std::time::Duration::ZERO).unwrap();
+    let startup = leases
+        .recovery_startup_complete(&config.db_path, &ownership)
+        .unwrap();
+    let boot = restarted
+        .prepare_clean_cold_boot(
+            instance
+                .cold_boot_proof(sealed.metadata.old_epoch + 1)
+                .unwrap(),
+            startup.try_clone().unwrap(),
+            &ownership,
+            SNAPSHOT_VERSION,
+        )
+        .unwrap();
+    let [seal] = restarted
+        .inspect_clean_stop_seals(boot.storage_evidence())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    restarted.adopt_clean_restart(boot, seal).unwrap();
+    restarted.bind_thread_root(THREAD, run).unwrap();
+    let plan = restarted.recovery_plan().unwrap();
+    let [component] = plan.components.as_slice() else {
+        panic!("{plan:?}")
+    };
+    let mut paused = restarted
+        .prepare_component(component, startup, &ownership)
+        .unwrap();
+    restarted
+        .restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    let authority = CurrentRecoveryAuthority {
+        members: BTreeMap::from([(run, run_config())]),
+    };
+    let reservation = restarted.reserve_automatic_activation(&manifest).unwrap();
+    let (activated, publication) = restarted
+        .activate_component(paused, authority, reservation)
+        .unwrap();
+    assert_eq!(activated, [run]);
+    publication.release();
+    let mut events = events;
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    Restarted {
+        rig,
+        process,
+        events,
+        run,
+        original,
+        session_before,
+        boundary_applied: false,
+        _keep: vec![
+            Box::new(leases),
+            Box::new(instance),
+            Box::new(launch),
+            Box::new(dirs),
+        ],
+    }
+}
+
+/// The CLI moves its cache markers to the end of the newest message; they are not content.
+fn without_cache_markers(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, inner)| (key.clone(), without_cache_markers(inner)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_cache_markers).collect()),
+        other => other.clone(),
+    }
 }
 
 fn error_reason(events: &[event_bus::Event]) -> String {
