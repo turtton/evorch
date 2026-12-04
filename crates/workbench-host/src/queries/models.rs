@@ -39,11 +39,13 @@ impl Models {
     }
 }
 /// The reason a live run waits, carried from the runtime's typed cause. `None` unless the run is
-/// still `Waiting` for one of the two causes the user sees apart.
+/// still `Waiting` for one of the two causes the user sees apart, or `Running` with its model
+/// request blocked on a provider slot.
 pub(crate) fn waiting_kind(agent: &runtime::AgentSummary) -> Option<RunWaitingKind> {
     agent.waiting.map(|waiting| match waiting {
         runtime::WaitingObservation::TurnCompleted => RunWaitingKind::TurnCompleted,
         runtime::WaitingObservation::BlockingQuestions => RunWaitingKind::BlockingQuestions,
+        runtime::WaitingObservation::ProviderCapacity => RunWaitingKind::ProviderCapacity,
     })
 }
 pub(crate) fn phase(phase: AgentRunPhase) -> RunPhase {

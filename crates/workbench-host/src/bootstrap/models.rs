@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use runtime::AgentModel as _;
 
-use runtime::compose::{CompositionError, RoutedModel, compose_routed_model};
+use runtime::compose::{
+    CompositionError, ProviderCapacity, RoutedModel, compose_routed_model_shared,
+};
 
 #[derive(Clone)]
 pub struct ProductionModel {
@@ -15,9 +17,23 @@ pub struct ProductionModel {
     pub model_catalog_dir: Option<std::path::PathBuf>,
 }
 
+/// Composes a model with request counts of its own, holding the limits `config` declares.
+/// The core composes with [`compose_production_model_shared`] so that every model counts in
+/// one registry.
 pub fn compose_production_model(
     config: &config::Config,
     context: &ProductionModel,
+) -> Result<Arc<RoutedModel>, CompositionError> {
+    compose_production_model_shared(config, context, ProviderCapacity::from_config(config))
+}
+
+/// [`compose_production_model`] counting requests in `capacity`, shared with the core's other
+/// models. The limits in `config` are not applied to it: the owner of the registry applies
+/// them when the core starts and when a reload has succeeded.
+pub fn compose_production_model_shared(
+    config: &config::Config,
+    context: &ProductionModel,
+    capacity: ProviderCapacity,
 ) -> Result<Arc<RoutedModel>, CompositionError> {
     let user_dir = context
         .load_options
@@ -34,7 +50,7 @@ pub fn compose_production_model(
         }
         .into());
     }
-    compose_routed_model(
+    compose_routed_model_shared(
         config,
         routing::ComposeDeps {
             credential_store: context.credential_store.clone(),
@@ -49,6 +65,7 @@ pub fn compose_production_model(
             },
         },
         context.model_catalog_dir.clone(),
+        capacity,
     )
 }
 

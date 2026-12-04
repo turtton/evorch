@@ -295,20 +295,24 @@ pub struct AgentSummary {
     pub model: String,
     /// ワーカーに指定されたカテゴリ。
     pub category: Option<String>,
-    /// 現在 `Waiting` にいる間だけ、その型付き理由が表示対象の二種のときに入る。
+    /// `Waiting` の間はその型付き理由が表示対象の二種のときに、`Running` の間は推論要求が
+    /// provider の空き枠を待っているときだけ入る。
     /// GUI 向けの観測値であり、agent へ返す JSON には含めない。
     #[serde(skip)]
     pub waiting: Option<WaitingObservation>,
 }
 
-/// `Waiting` の型付き理由のうち、利用者向けの表示が区別する二種。
-/// それ以外の理由 (`wait` ツール・同期 delegate・入力境界) は観測しない。
+/// 利用者向けの表示が区別する待ち。`TurnCompleted` と `BlockingQuestions` は `Waiting` の
+/// 型付き理由で、それ以外の理由 (`wait` ツール・同期 delegate・入力境界) は観測しない。
+/// `ProviderCapacity` だけは `Running` の run が持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitingObservation {
     /// interactive ターンを終えて次の入力を待っている。
     TurnCompleted,
     /// 回答必須の質問への回答を待っている。
     BlockingQuestions,
+    /// 実行中の run の推論要求が、provider の同時実行上限の空き枠を待っている。
+    ProviderCapacity,
 }
 
 impl WaitingObservation {

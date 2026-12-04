@@ -4180,9 +4180,16 @@ impl AgentRuntime {
                     category: entry.config.category.clone(),
                     // Read with the phase under the registry lock, and only while the run is
                     // still `Waiting`: a value left by an earlier wait is never shown.
-                    waiting: (phase == AgentRunPhase::Waiting)
-                        .then_some(entry.waiting)
-                        .flatten(),
+                    waiting: match phase {
+                        AgentRunPhase::Waiting => entry.waiting,
+                        // A running run whose Agent request is blocked on a provider slot.
+                        AgentRunPhase::Running => self
+                            .shared
+                            .model
+                            .waiting_for_provider_slot(&run_id.to_string())
+                            .then_some(crate::run::WaitingObservation::ProviderCapacity),
+                        _ => None,
+                    },
                 }
             })
             .collect();

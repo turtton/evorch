@@ -145,6 +145,7 @@ fn fixture_for_runtime(
         delegate_wait_calls: Vec::new(),
         foreground_completions: Vec::new(),
         last_provider_input: None,
+        initial_provider_reservation: None,
         provider_request_started: false,
         cache_observation: providers::cache_observation::AgentCacheObservation::new("run", "boot"),
         cache_candidate: None,

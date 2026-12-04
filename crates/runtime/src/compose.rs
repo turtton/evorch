@@ -26,7 +26,12 @@ mod hosted_search;
 use health::RunHealth;
 mod image_generation;
 mod images;
+mod initial_selection;
 mod output_limits;
+pub use initial_selection::InitialProviderSelection;
+mod provider_capacity;
+use provider_capacity::CapacityClient;
+pub use provider_capacity::{ProviderCapacity, ProviderReservation};
 
 /// composition root に production の project root と sandbox factory を渡す seam。
 pub struct WorkspaceSeam {
@@ -357,6 +362,10 @@ pub struct RoutedModel {
     model_presets: BTreeMap<String, config::ModelPresetConfig>,
     /// Last sent (or prepared switch boundary) editing interface, per run/role chain.
     edit_tools_by_run: Mutex<BTreeMap<(String, String), config::EditToolConfig>>,
+    /// In-flight request counts per profile, shared with every model of the same core.
+    capacity: ProviderCapacity,
+    /// The profile clients of `providers`, wrapped to take a slot around each inference call.
+    capacity_clients: BTreeMap<String, Arc<CapacityClient>>,
 }
 
 impl RoutedModel {
@@ -417,7 +426,26 @@ impl RoutedModel {
             metadata_catalog_dir: None,
             model_presets: BTreeMap::new(),
             edit_tools_by_run: Mutex::new(BTreeMap::new()),
+            capacity: ProviderCapacity::new(),
+            capacity_clients: BTreeMap::new(),
         }
+    }
+
+    /// Counts every inference call of each profile in `capacity`, which other models of the
+    /// same core share. Without this call the model sends without a limit.
+    #[must_use]
+    pub fn with_capacity(mut self, capacity: ProviderCapacity) -> Self {
+        for (name, provider) in &mut self.providers {
+            let wrapped = Arc::new(CapacityClient::new(
+                Arc::clone(&provider.client),
+                name,
+                capacity.clone(),
+            ));
+            provider.client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
+            self.capacity_clients.insert(name.clone(), wrapped);
+        }
+        self.capacity = capacity;
+        self
     }
 
     async fn accepts_images(
@@ -986,6 +1014,37 @@ impl RoutedModel {
         benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
         replay: Option<&crate::ResponsesReplayState>,
     ) -> Result<ChatResponse, RuntimeError> {
+        self.complete_request_reserved(
+            invocation,
+            role,
+            messages,
+            tools,
+            bus,
+            output_schema,
+            benchmark,
+            replay,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::complete_request`] for a run's first request, which may hold the slot chosen
+    /// with it. The reservation is used by the first send to the profile it belongs to and is
+    /// freed by anything else: a request that goes to another profile, a fallback, a model
+    /// switch, a failure before the send, or a dropped future.
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_request_reserved(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        bus: Option<&EventBus>,
+        output_schema: Option<&providers::JsonSchema>,
+        benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
+        replay: Option<&crate::ResponsesReplayState>,
+        mut reservation: Option<ProviderReservation>,
+    ) -> Result<ChatResponse, RuntimeError> {
         let health = self.run_health(&invocation.run_id);
         let router = self
             .router_for(!tools.is_empty())
@@ -1043,6 +1102,9 @@ impl RoutedModel {
                 )
             };
             if let Some(failure) = unavailable {
+                // The move to another member is a real fallback: the slot is given back
+                // before anything can wait on the next one.
+                reservation = None;
                 let detail = format!(
                     "profile={} model={}{}: {failure}",
                     route.profile,
@@ -1225,7 +1287,12 @@ impl RoutedModel {
                     },
                 );
             }
-            let result = structured::send(provider, &mut request, bus).await;
+            let held = reservation
+                .take()
+                .and_then(|reservation| reservation.claim(&self.capacity, &route.profile))
+                .zip(self.capacity_clients.get(&route.profile))
+                .map(|(slot, client)| (Arc::clone(client.inner()), slot));
+            let result = structured::send(provider, &mut request, bus, held).await;
             if invocation.purpose == event_bus::RequestPurpose::Agent {
                 let affinity_key =
                     if provider.profile.api_protocol == model::ApiProtocol::OpenAiCodexResponses {
@@ -1399,6 +1466,44 @@ struct FallbackAttempt<'a> {
 impl AgentModel for RoutedModel {
     fn prompt_config(&self) -> Option<&config::Config> {
         self.prompt_config.as_ref()
+    }
+
+    async fn select_initial_provider(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        requires_tools: bool,
+    ) -> Result<Option<InitialProviderSelection>, RuntimeError> {
+        self.initial_provider_selection(invocation, role, requires_tools)
+            .await
+    }
+
+    async fn complete_streaming_with_replay_reserved(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        bus: &EventBus,
+        replay: &crate::ResponsesReplayState,
+        reservation: Option<ProviderReservation>,
+    ) -> Result<ChatResponse, RuntimeError> {
+        self.complete_request_reserved(
+            invocation,
+            role,
+            messages,
+            tools,
+            Some(bus),
+            None,
+            None,
+            Some(replay),
+            reservation,
+        )
+        .await
+    }
+
+    fn waiting_for_provider_slot(&self, run_id: &str) -> bool {
+        self.capacity.is_waiting(run_id)
     }
 
     fn initial_prompt_selection(
@@ -2384,13 +2489,31 @@ pub fn compose_routed_model(
     deps: ComposeDeps,
     model_catalog_dir: Option<PathBuf>,
 ) -> Result<Arc<RoutedModel>, CompositionError> {
+    compose_routed_model_shared(
+        config,
+        deps,
+        model_catalog_dir,
+        ProviderCapacity::from_config(config),
+    )
+}
+
+/// [`compose_routed_model`] counting requests in `capacity`, which the caller shares with
+/// the other models of the same core. The limits in `config` are not applied to it: whoever
+/// owns the registry decides when its limits change.
+pub fn compose_routed_model_shared(
+    config: &config::Config,
+    deps: ComposeDeps,
+    model_catalog_dir: Option<PathBuf>,
+    capacity: ProviderCapacity,
+) -> Result<Arc<RoutedModel>, CompositionError> {
     let event_bus = deps.event_bus.clone();
     let composed = routing::compose_providers(config, deps).map_err(|error| match error {
         RoutingError::NoProviders => CompositionError::NoProvidersConfigured,
         other => CompositionError::Routing(other),
     })?;
     let mut model = RoutedModel::new(composed, config.agents.clone())
-        .with_cooldown(config.routing.cooldown.clone());
+        .with_cooldown(config.routing.cooldown.clone())
+        .with_capacity(capacity);
     // Image routes serve the image generator, not conversations, so admission never
     // reports them as unverified conversation fallbacks (ADR 0038).
     model.admission_routes = config

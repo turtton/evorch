@@ -1,0 +1,857 @@
+//! Per-profile limit on in-flight inference requests (`providers.<name>.max_concurrent_requests`).
+//!
+//! One [`ProviderCapacity`] is owned by one core and shared by every model the core composes,
+//! so the limit counts across projects, roles and models. The key is the profile name. The
+//! registry lives in memory only: nothing about a slot is persisted or restored.
+//!
+//! One slot is one outer call into the profile's client ([`CapacityClient`]). A slot is held
+//! until the response, the failure, or the end of the stream. Waiting for a slot never turns
+//! into a provider failure, a cooldown or a fallback.
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use event_bus::{Event, EventBus, LifecycleEvent, RequestPurpose, RunActivity};
+use futures_util::Stream;
+use providers::{
+    ChatRequest, ChatResponse, CodexModelInfo, CompactionResult, Compactor, DeltaStream,
+    HostedWebSearch, HostedWebSearchError, HostedWebSearchRequest, HostedWebSearchResponse,
+    ImageGeneration, ImageGenerationError, ImageGenerationRequest, ImageGenerationResponse,
+    ProviderAuth, ProviderCapabilities, ProviderClient, ProviderError, StreamEvent,
+};
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct Bucket {
+    limit: Option<NonZeroU32>,
+    in_use: u32,
+    wake: Arc<Notify>,
+}
+
+impl Bucket {
+    fn has_room(&self) -> bool {
+        self.limit.is_none_or(|limit| self.in_use < limit.get())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    buckets: BTreeMap<String, Bucket>,
+    /// Runs whose Agent request is blocked on a slot right now, with how many requests.
+    waiting: BTreeMap<String, usize>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The registry of in-flight requests per profile, shared by cloning.
+#[derive(Clone, Default)]
+pub struct ProviderCapacity {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for ProviderCapacity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProviderCapacity")
+    }
+}
+
+/// Who is told when a request has to wait: the run it belongs to and the bus to announce on.
+#[derive(Clone, Copy)]
+pub(crate) struct WaitReport<'a> {
+    pub(crate) run_id: &'a str,
+    pub(crate) bus: &'a EventBus,
+}
+
+impl ProviderCapacity {
+    /// A registry with no limits.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A registry holding the limits `config` declares.
+    #[must_use]
+    pub fn from_config(config: &config::Config) -> Self {
+        let capacity = Self::new();
+        capacity.apply_config(config);
+        capacity
+    }
+
+    /// Replaces every limit with the one `config` declares. A profile the config no longer
+    /// has becomes unlimited, but its bucket and its in-flight count stay, so a profile that
+    /// is removed and added again never splits its count. Work in flight is never cut: a
+    /// lowered limit only holds back new slots until the count is under it.
+    pub fn apply_config(&self, config: &config::Config) {
+        let limits: BTreeMap<String, Option<NonZeroU32>> = config
+            .providers
+            .iter()
+            .map(|(name, profile)| (name.clone(), profile.max_concurrent_requests))
+            .collect();
+        self.apply_limits(&limits);
+    }
+
+    fn apply_limits(&self, limits: &BTreeMap<String, Option<NonZeroU32>>) {
+        let mut woken = Vec::new();
+        {
+            let mut state = self.shared.lock();
+            for (name, bucket) in &mut state.buckets {
+                if !limits.contains_key(name) && bucket.limit.take().is_some() {
+                    woken.push(Arc::clone(&bucket.wake));
+                }
+            }
+            for (name, limit) in limits {
+                let bucket = state.buckets.entry(name.clone()).or_default();
+                if bucket.limit != *limit {
+                    bucket.limit = *limit;
+                    woken.push(Arc::clone(&bucket.wake));
+                }
+            }
+        }
+        for wake in woken {
+            wake.notify_waiters();
+        }
+    }
+
+    /// Whether any profile has a limit now. Without one a request can never wait.
+    #[must_use]
+    pub fn has_limits(&self) -> bool {
+        self.shared
+            .lock()
+            .buckets
+            .values()
+            .any(|bucket| bucket.limit.is_some())
+    }
+
+    /// Whether both handles are the same registry.
+    #[must_use]
+    pub fn same_registry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// Takes a slot of `profile` if one is free. The check and the count change are one step.
+    #[must_use]
+    pub fn try_acquire(&self, profile: &str) -> Option<CapacityGuard> {
+        let mut state = self.shared.lock();
+        let bucket = state.buckets.entry(profile.to_owned()).or_default();
+        bucket.has_room().then(|| {
+            bucket.in_use += 1;
+            self.guard(profile)
+        })
+    }
+
+    fn guard(&self, profile: &str) -> CapacityGuard {
+        CapacityGuard {
+            capacity: self.clone(),
+            profile: profile.to_owned(),
+        }
+    }
+
+    /// Waits for a slot of `profile`. Dropping the future leaves nothing behind. `report`
+    /// names the run to show as waiting while the slot is not free.
+    pub(crate) async fn acquire(
+        &self,
+        profile: &str,
+        report: Option<WaitReport<'_>>,
+    ) -> CapacityGuard {
+        let mut registration = None;
+        loop {
+            let wake = {
+                let mut state = self.shared.lock();
+                Arc::clone(&state.buckets.entry(profile.to_owned()).or_default().wake)
+            };
+            // Subscribed before the check: a slot returned in between wakes this very wait.
+            let mut notified = std::pin::pin!(wake.notified());
+            notified.as_mut().enable();
+            if let Some(guard) = self.try_acquire(profile) {
+                return guard;
+            }
+            if registration.is_none() {
+                registration = report.map(|report| WaitRegistration::begin(self, report));
+            }
+            notified.await;
+        }
+    }
+
+    /// Whether an Agent request of `run_id` is blocked on a slot.
+    #[must_use]
+    pub fn is_waiting(&self, run_id: &str) -> bool {
+        self.shared.lock().waiting.contains_key(run_id)
+    }
+
+    /// Slots of `profile` in use now.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn in_use(&self, profile: &str) -> u32 {
+        self.shared
+            .lock()
+            .buckets
+            .get(profile)
+            .map_or(0, |bucket| bucket.in_use)
+    }
+}
+
+/// One slot. Dropping it frees the slot and wakes the waiters of its profile.
+#[must_use = "a slot is held only while its guard is alive"]
+pub struct CapacityGuard {
+    capacity: ProviderCapacity,
+    profile: String,
+}
+
+impl CapacityGuard {
+    pub(crate) fn profile(&self) -> &str {
+        &self.profile
+    }
+}
+
+impl Drop for CapacityGuard {
+    fn drop(&mut self) {
+        let wake = {
+            let mut state = self.capacity.shared.lock();
+            state.buckets.get_mut(&self.profile).map(|bucket| {
+                bucket.in_use = bucket.in_use.saturating_sub(1);
+                Arc::clone(&bucket.wake)
+            })
+        };
+        if let Some(wake) = wake {
+            wake.notify_waiters();
+        }
+    }
+}
+
+/// A slot taken for a run's first request when it was chosen, handed to that request alone.
+/// Whoever holds it is the only one who can use that slot.
+#[doc(hidden)]
+#[must_use = "a reservation holds a slot until it is used or dropped"]
+pub struct ProviderReservation {
+    guard: CapacityGuard,
+}
+
+impl ProviderReservation {
+    pub(crate) fn new(guard: CapacityGuard) -> Self {
+        Self { guard }
+    }
+
+    /// The slot, if it belongs to `profile` of `capacity`. Otherwise the reservation is
+    /// dropped here, which frees it.
+    pub(crate) fn claim(self, capacity: &ProviderCapacity, profile: &str) -> Option<CapacityGuard> {
+        (self.guard.capacity.same_registry(capacity) && self.guard.profile() == profile)
+            .then_some(self.guard)
+    }
+}
+
+/// Announces a wait on the bus: the registry is updated first, the event goes out after the
+/// lock is released, and the end of the wait (a slot, a cancellation) is announced the same way.
+struct WaitRegistration<'a> {
+    capacity: &'a ProviderCapacity,
+    report: WaitReport<'a>,
+}
+
+impl<'a> WaitRegistration<'a> {
+    fn begin(capacity: &'a ProviderCapacity, report: WaitReport<'a>) -> Self {
+        *capacity
+            .shared
+            .lock()
+            .waiting
+            .entry(report.run_id.to_owned())
+            .or_default() += 1;
+        announce(report);
+        Self { capacity, report }
+    }
+}
+
+impl Drop for WaitRegistration<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.capacity.shared.lock();
+            if let Some(count) = state.waiting.get_mut(self.report.run_id) {
+                *count -= 1;
+                if *count == 0 {
+                    state.waiting.remove(self.report.run_id);
+                }
+            }
+        }
+        announce(self.report);
+    }
+}
+
+/// Re-announces the run's activity so a client reads its summary again.
+fn announce(report: WaitReport<'_>) {
+    report.bus.emit(Event::new(LifecycleEvent::RunProgress {
+        run_id: report.run_id.to_owned(),
+        activity: RunActivity::Model,
+        compaction_operation_id: None,
+        context: None,
+    }));
+}
+
+/// Takes a slot of the profile around every inference call of the client it wraps. The
+/// other methods, including the optional capabilities' presence, are the inner client's own.
+pub(crate) struct CapacityClient {
+    inner: Arc<dyn ProviderClient>,
+    profile: String,
+    capacity: ProviderCapacity,
+    search: Option<CapacitySearch>,
+    images: Option<CapacityImages>,
+    compaction: Option<CapacityCompaction>,
+}
+
+impl CapacityClient {
+    pub(crate) fn new(
+        inner: Arc<dyn ProviderClient>,
+        profile: &str,
+        capacity: ProviderCapacity,
+    ) -> Self {
+        let slot = |capacity: &ProviderCapacity| Slot {
+            inner: Arc::clone(&inner),
+            profile: profile.to_owned(),
+            capacity: capacity.clone(),
+        };
+        Self {
+            search: inner.hosted_web_search().map(|search| CapacitySearch {
+                name: search.provider_name(),
+                slot: slot(&capacity),
+            }),
+            images: inner.image_generation().map(|images| CapacityImages {
+                name: images.provider_name(),
+                slot: slot(&capacity),
+            }),
+            compaction: inner.compactor().map(|_| CapacityCompaction {
+                slot: slot(&capacity),
+            }),
+            inner,
+            profile: profile.to_owned(),
+            capacity,
+        }
+    }
+
+    /// The client this one wraps, for a call whose slot is already held.
+    pub(crate) fn inner(&self) -> &Arc<dyn ProviderClient> {
+        &self.inner
+    }
+
+    async fn slot(&self, request: &ChatRequest, bus: Option<&EventBus>) -> CapacityGuard {
+        let report = request
+            .observation
+            .as_ref()
+            .filter(|observation| observation.purpose == RequestPurpose::Agent)
+            .zip(bus)
+            .map(|(observation, bus)| WaitReport {
+                run_id: &observation.run_id,
+                bus,
+            });
+        self.capacity.acquire(&self.profile, report).await
+    }
+}
+
+/// The parts the optional capabilities need to take a slot of their own.
+struct Slot {
+    inner: Arc<dyn ProviderClient>,
+    profile: String,
+    capacity: ProviderCapacity,
+}
+
+impl Slot {
+    async fn take(&self) -> CapacityGuard {
+        self.capacity.acquire(&self.profile, None).await
+    }
+}
+
+struct CapacitySearch {
+    name: &'static str,
+    slot: Slot,
+}
+
+#[async_trait]
+impl HostedWebSearch for CapacitySearch {
+    fn provider_name(&self) -> &'static str {
+        self.name
+    }
+
+    async fn search(
+        &self,
+        auth: &ProviderAuth,
+        request: &HostedWebSearchRequest,
+    ) -> Result<HostedWebSearchResponse, HostedWebSearchError> {
+        let _slot = self.slot.take().await;
+        match self.slot.inner.hosted_web_search() {
+            Some(inner) => inner.search(auth, request).await,
+            None => Err(HostedWebSearchError::Unsupported),
+        }
+    }
+}
+
+struct CapacityImages {
+    name: &'static str,
+    slot: Slot,
+}
+
+#[async_trait]
+impl ImageGeneration for CapacityImages {
+    fn provider_name(&self) -> &'static str {
+        self.name
+    }
+
+    async fn generate(
+        &self,
+        auth: &ProviderAuth,
+        request: &ImageGenerationRequest,
+    ) -> Result<ImageGenerationResponse, ImageGenerationError> {
+        let _slot = self.slot.take().await;
+        match self.slot.inner.image_generation() {
+            Some(inner) => inner.generate(auth, request).await,
+            None => Err(ImageGenerationError::Rejected(
+                "image generation is unavailable".into(),
+            )),
+        }
+    }
+}
+
+struct CapacityCompaction {
+    slot: Slot,
+}
+
+#[async_trait]
+impl Compactor for CapacityCompaction {
+    async fn compact(&self, request: &ChatRequest) -> Result<CompactionResult, ProviderError> {
+        let _slot = self.slot.take().await;
+        match self.slot.inner.compactor() {
+            Some(inner) => inner.compact(request).await,
+            None => Err(ProviderError::Request(
+                "official compaction is unavailable".into(),
+            )),
+        }
+    }
+}
+
+/// A stream that keeps its slot until it ends, fails or is dropped.
+struct HeldStream {
+    inner: DeltaStream,
+    slot: Option<CapacityGuard>,
+}
+
+impl Stream for HeldStream {
+    type Item = Result<StreamEvent, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = self.inner.as_mut().poll_next(cx);
+        if let Poll::Ready(item) = &polled
+            && matches!(
+                item,
+                None | Some(Err(_) | Ok(StreamEvent::Completed { .. }))
+            )
+        {
+            self.slot = None;
+        }
+        polled
+    }
+}
+
+#[async_trait]
+impl ProviderClient for CapacityClient {
+    async fn resolve_responses_scope(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<Option<providers::ResolvedResponsesScope>, ProviderError> {
+        self.inner.resolve_responses_scope(auth, request).await
+    }
+
+    async fn attribute_refusal(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<Option<String>, ProviderError> {
+        self.inner.attribute_refusal(auth, request).await
+    }
+
+    async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
+        self.inner.list_models(auth).await
+    }
+
+    async fn list_model_catalog(
+        &self,
+        auth: &ProviderAuth,
+    ) -> Result<Option<Vec<CodexModelInfo>>, ProviderError> {
+        self.inner.list_model_catalog(auth).await
+    }
+
+    fn hosted_web_search(&self) -> Option<&dyn HostedWebSearch> {
+        self.search
+            .as_ref()
+            .map(|search| search as &dyn HostedWebSearch)
+    }
+
+    fn image_generation(&self) -> Option<&dyn ImageGeneration> {
+        self.images
+            .as_ref()
+            .map(|images| images as &dyn ImageGeneration)
+    }
+
+    fn compactor(&self) -> Option<&dyn Compactor> {
+        self.compaction
+            .as_ref()
+            .map(|compaction| compaction as &dyn Compactor)
+    }
+
+    fn replays_compaction(&self) -> bool {
+        self.inner.replays_compaction()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn supports_structured_output(&self) -> bool {
+        self.inner.supports_structured_output()
+    }
+
+    async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
+        self.inner.supports_tool_choice_none(request).await
+    }
+
+    fn retry_policy(&self) -> providers::RetryPolicy {
+        self.inner.retry_policy()
+    }
+
+    async fn send(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, ProviderError> {
+        let _slot = self.slot(request, None).await;
+        self.inner.send(auth, request).await
+    }
+
+    async fn stream(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<DeltaStream, ProviderError> {
+        let slot = self.slot(request, None).await;
+        let inner = self.inner.stream(auth, request).await?;
+        Ok(Box::pin(HeldStream {
+            inner,
+            slot: Some(slot),
+        }))
+    }
+
+    async fn send_streaming(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+        bus: &EventBus,
+    ) -> Result<ChatResponse, ProviderError> {
+        let _slot = self.slot(request, Some(bus)).await;
+        self.inner.send_streaming(auth, request, bus).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(entries: &[(&str, Option<u32>)]) -> BTreeMap<String, Option<NonZeroU32>> {
+        entries
+            .iter()
+            .map(|(name, limit)| ((*name).to_owned(), limit.and_then(NonZeroU32::new)))
+            .collect()
+    }
+
+    fn capacity(entries: &[(&str, Option<u32>)]) -> ProviderCapacity {
+        let capacity = ProviderCapacity::new();
+        capacity.apply_limits(&limits(entries));
+        capacity
+    }
+
+    #[test]
+    fn the_last_slot_goes_to_exactly_one_taker() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let first = capacity.try_acquire("a");
+        assert!(first.is_some());
+        assert!(capacity.try_acquire("a").is_none());
+        assert_eq!(capacity.in_use("a"), 1);
+        drop(first);
+        assert!(capacity.try_acquire("a").is_some());
+    }
+
+    #[test]
+    fn a_profile_without_a_limit_never_refuses_but_still_counts() {
+        let capacity = capacity(&[("a", None)]);
+        let guards: Vec<_> = (0..5).map(|_| capacity.try_acquire("a").unwrap()).collect();
+        assert_eq!(capacity.in_use("a"), 5);
+        assert!(!capacity.has_limits());
+        drop(guards);
+        assert_eq!(capacity.in_use("a"), 0);
+    }
+
+    #[test]
+    fn profiles_do_not_share_slots() {
+        let capacity = capacity(&[("a", Some(1)), ("b", Some(1))]);
+        let _a = capacity.try_acquire("a").unwrap();
+        assert!(capacity.try_acquire("b").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_waiter_gets_the_slot_the_moment_it_is_returned() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let held = capacity.try_acquire("a").unwrap();
+        let mut waiter = Box::pin(capacity.acquire("a", None));
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        drop(held);
+        let guard = waiter.await;
+        assert_eq!(capacity.in_use("a"), 1);
+        drop(guard);
+        assert_eq!(capacity.in_use("a"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_waiter_leaves_neither_a_slot_nor_a_wait() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let held = capacity.try_acquire("a").unwrap();
+        let bus = EventBus::new(16);
+        let report = WaitReport {
+            run_id: "run",
+            bus: &bus,
+        };
+        let mut waiter = Box::pin(capacity.acquire("a", Some(report)));
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        assert!(capacity.is_waiting("run"));
+        drop(waiter);
+        assert!(!capacity.is_waiting("run"));
+        assert_eq!(capacity.in_use("a"), 1);
+        drop(held);
+        assert_eq!(capacity.in_use("a"), 0);
+    }
+
+    #[tokio::test]
+    async fn raising_or_removing_a_limit_wakes_the_waiters() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let _held = capacity.try_acquire("a").unwrap();
+        let mut waiter = Box::pin(capacity.acquire("a", None));
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        capacity.apply_limits(&limits(&[("a", Some(2))]));
+        let first = waiter.await;
+        let mut next = Box::pin(capacity.acquire("a", None));
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        capacity.apply_limits(&limits(&[("a", None)]));
+        let second = next.await;
+        assert_eq!(capacity.in_use("a"), 3);
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_lowered_limit_cuts_nothing_but_holds_new_slots_back() {
+        let capacity = capacity(&[("a", Some(3))]);
+        let guards: Vec<_> = (0..3).map(|_| capacity.try_acquire("a").unwrap()).collect();
+        capacity.apply_limits(&limits(&[("a", Some(1))]));
+        assert_eq!(capacity.in_use("a"), 3);
+        let mut guards = guards;
+        guards.pop();
+        guards.pop();
+        assert!(capacity.try_acquire("a").is_none(), "one in use, limit one");
+        guards.pop();
+        assert!(capacity.try_acquire("a").is_some());
+    }
+
+    #[test]
+    fn a_removed_and_added_profile_keeps_one_count() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let held = capacity.try_acquire("a").unwrap();
+        capacity.apply_limits(&limits(&[]));
+        assert!(
+            capacity.try_acquire("a").is_some(),
+            "unlimited while absent"
+        );
+        capacity.apply_limits(&limits(&[("a", Some(1))]));
+        assert_eq!(capacity.in_use("a"), 1, "the count was not split");
+        assert!(capacity.try_acquire("a").is_none());
+        drop(held);
+    }
+
+    #[test]
+    fn a_reservation_is_used_only_by_its_own_registry_and_profile() {
+        let capacity = capacity(&[("a", Some(1)), ("b", Some(1))]);
+        let other = ProviderCapacity::new();
+        let reservation = ProviderReservation::new(capacity.try_acquire("a").unwrap());
+        assert!(reservation.claim(&other, "a").is_none());
+        assert_eq!(capacity.in_use("a"), 0, "a refused reservation is freed");
+        let reservation = ProviderReservation::new(capacity.try_acquire("a").unwrap());
+        assert!(reservation.claim(&capacity, "b").is_none());
+        assert_eq!(capacity.in_use("a"), 0);
+        let reservation = ProviderReservation::new(capacity.try_acquire("a").unwrap());
+        let guard = reservation.claim(&capacity, "a").unwrap();
+        assert_eq!(capacity.in_use("a"), 1);
+        drop(guard);
+        assert_eq!(capacity.in_use("a"), 0);
+    }
+
+    struct GatedClient {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release:
+            tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Result<(), ProviderError>>>,
+    }
+
+    fn gated() -> (
+        Arc<GatedClient>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::mpsc::UnboundedSender<Result<(), ProviderError>>,
+    ) {
+        let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(GatedClient {
+                started,
+                release: tokio::sync::Mutex::new(release),
+            }),
+            started_rx,
+            release_tx,
+        )
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            responses_replay: None,
+            model: "m".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            access_program: None,
+            output_schema: None,
+            tool_choice: None,
+            observation: None,
+        }
+    }
+
+    fn response() -> ChatResponse {
+        ChatResponse {
+            message: providers::Message {
+                role: providers::Role::Assistant,
+                content: Vec::new(),
+            },
+            usage: providers::Usage::default(),
+            usage_reported: true,
+            finish_reason: providers::FinishReason::Stop,
+        }
+    }
+
+    #[async_trait]
+    impl ProviderClient for GatedClient {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                streaming: true,
+                tool_use: false,
+                reasoning: false,
+            }
+        }
+
+        async fn send(
+            &self,
+            _: &ProviderAuth,
+            _: &ChatRequest,
+        ) -> Result<ChatResponse, ProviderError> {
+            self.started.send(()).unwrap();
+            let next = self.release.lock().await.recv().await.unwrap();
+            next.map(|()| response())
+        }
+
+        async fn stream(
+            &self,
+            _: &ProviderAuth,
+            _: &ChatRequest,
+        ) -> Result<DeltaStream, ProviderError> {
+            self.started.send(()).unwrap();
+            Ok(Box::pin(futures_util::stream::unfold((), |()| async {
+                Some((
+                    Ok(StreamEvent::Completed {
+                        response: response(),
+                    }),
+                    (),
+                ))
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_holds_its_slot_until_the_response_or_the_failure() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let (inner, mut started, release) = gated();
+        let client = Arc::new(CapacityClient::new(inner, "a", capacity.clone()));
+        let auth = ProviderAuth::new("test-key");
+        for outcome in [Ok(()), Err(ProviderError::Timeout)] {
+            let call = {
+                let client = Arc::clone(&client);
+                let auth = auth.clone();
+                tokio::spawn(async move { client.send(&auth, &request()).await })
+            };
+            started.recv().await.unwrap();
+            assert_eq!(capacity.in_use("a"), 1, "held while in flight");
+            assert!(capacity.try_acquire("a").is_none());
+            let expected_ok = outcome.is_ok();
+            release.send(outcome).unwrap();
+            assert_eq!(call.await.unwrap().is_ok(), expected_ok);
+            assert_eq!(capacity.in_use("a"), 0, "freed after the call");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_call_starts_only_when_the_first_has_ended() {
+        let capacity = capacity(&[("a", Some(1))]);
+        let (inner, mut started, release) = gated();
+        let client = Arc::new(CapacityClient::new(inner, "a", capacity.clone()));
+        let auth = ProviderAuth::new("test-key");
+        let spawn = |client: Arc<CapacityClient>, auth: ProviderAuth| {
+            tokio::spawn(async move { client.send(&auth, &request()).await })
+        };
+        let first = spawn(Arc::clone(&client), auth.clone());
+        started.recv().await.unwrap();
+        let second = spawn(Arc::clone(&client), auth);
+        // The second call is blocked on the slot, not at the provider: it is the registry
+        // that holds it, and the provider has seen one call only.
+        assert!(started.try_recv().is_err());
+        release.send(Ok(())).unwrap();
+        first.await.unwrap().unwrap();
+        started.recv().await.unwrap();
+        release.send(Ok(())).unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(capacity.in_use("a"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stream_holds_its_slot_until_it_ends_or_is_dropped() {
+        use futures_util::StreamExt;
+
+        let capacity = capacity(&[("a", Some(1))]);
+        let (inner, _started, _release) = gated();
+        let client = CapacityClient::new(inner, "a", capacity.clone());
+        let auth = ProviderAuth::new("test-key");
+
+        let mut stream = client.stream(&auth, &request()).await.unwrap();
+        assert_eq!(capacity.in_use("a"), 1, "held before any delta");
+        let ended = stream.next().await.unwrap().unwrap();
+        assert!(matches!(ended, StreamEvent::Completed { .. }));
+        assert_eq!(capacity.in_use("a"), 0, "freed at the terminal event");
+        drop(stream);
+
+        let stream = client.stream(&auth, &request()).await.unwrap();
+        assert_eq!(capacity.in_use("a"), 1);
+        drop(stream);
+        assert_eq!(capacity.in_use("a"), 0, "freed when dropped");
+    }
+}

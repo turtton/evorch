@@ -74,7 +74,7 @@ impl Chain {
     /// まず `origin` と同じプールの残り (後ろ → 前の順に一周)、次に後続のプール、
     /// 最後に先頭へ戻って前のプールを宣言順に並べる。プールの全メンバーを試すまで
     /// 境界を越えないため、同じモデルの経路を使い切ってから別モデルへ移る。
-    pub(crate) fn scan_order(&self, origin: usize) -> Vec<usize> {
+    pub fn scan_order(&self, origin: usize) -> Vec<usize> {
         let pool = self.members[origin].entry;
         let in_pool = |position: &usize| self.members[*position].entry == pool;
         let after = origin + 1..self.members.len();

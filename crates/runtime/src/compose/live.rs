@@ -314,6 +314,46 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    async fn select_initial_provider(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        requires_tools: bool,
+    ) -> Result<Option<crate::InitialProviderSelection>, RuntimeError> {
+        self.current()
+            .select_initial_provider(invocation, role, requires_tools)
+            .await
+    }
+
+    async fn complete_streaming_with_replay_reserved(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        bus: &event_bus::EventBus,
+        replay: &crate::ResponsesReplayState,
+        reservation: Option<crate::ProviderReservation>,
+    ) -> Result<ChatResponse, RuntimeError> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), tools);
+        current
+            .complete_streaming_with_replay_reserved(
+                invocation,
+                role,
+                messages,
+                &tools,
+                bus,
+                replay,
+                reservation,
+            )
+            .await
+    }
+
+    fn waiting_for_provider_slot(&self, run_id: &str) -> bool {
+        self.current().waiting_for_provider_slot(run_id)
+    }
+
     fn tool_description_identity(
         &self,
         invocation: &AgentInvocationContext,
