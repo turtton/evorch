@@ -1056,3 +1056,94 @@ async fn a_close_during_a_learning_pause_is_admitted_once_and_a_second_pass_wait
     runtime.stop(root, StopScope::SelfOnly).unwrap();
     runtime.wait(root).await.unwrap();
 }
+
+// Given: an idle pass that has passed its last cancel check and waits just before the writer
+// When: new input withdraws it, and only then does the writer take its turn
+// Then: nothing is admitted, no claim or quota is spent and no progress is recorded
+#[tokio::test]
+async fn a_cancel_that_lands_before_the_writer_commits_admits_nothing_and_spends_no_quota() {
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    *runtime.shared.boundary.admit_hold.lock().unwrap() = Some(barrier.clone());
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let meet = barrier.clone();
+    tokio::task::spawn_blocking(move || {
+        meet.wait();
+    })
+    .await
+    .unwrap();
+
+    runtime.send_message(root, "One more thing".into()).unwrap();
+    phase(&mut events, root, AgentRunPhase::Running).await;
+    let part = barrier.clone();
+    tokio::task::spawn_blocking(move || {
+        part.wait();
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        result(&mut results).await,
+        BoundaryOutcome::Cancelled(BoundaryCancel::NewInput)
+    );
+    assert_eq!(table_count(&model, "learning_jobs"), 0);
+    assert_eq!(table_count(&model, "learning_claims"), 0);
+    assert_eq!(progress_revisions(&model, root), Vec::<i64>::new());
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+// Given: an idle pass whose admission is inside the storage writer with every write made
+// When: new input withdraws the pass at that very moment, and only then does the writer commit
+// Then: the withdrawal waits for the commit, so the admission is whole (job, claim, progress)
+//       and the pass is reported as admitted; it is never split between cancelled and stored
+#[tokio::test]
+async fn a_cancel_during_the_writers_commit_leaves_a_whole_admission_not_a_split_one() {
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    *runtime.shared.boundary.commit_hold.lock().unwrap() = Some(barrier.clone());
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let meet = barrier.clone();
+    tokio::task::spawn_blocking(move || {
+        meet.wait();
+    })
+    .await
+    .unwrap();
+
+    // The input ends the idle period; its withdrawal cannot finish until the writer has. The
+    // send itself stores a message through the same writer, so it runs on its own thread.
+    let sending = {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime.send_message(root, "One more thing".into()).unwrap();
+        })
+    };
+    let part = barrier.clone();
+    tokio::task::spawn_blocking(move || {
+        part.wait();
+    })
+    .await
+    .unwrap();
+    sending.await.unwrap();
+
+    let task = admitted(&mut results).await;
+    assert_eq!(table_count(&model, "learning_jobs"), 1);
+    assert_eq!(table_count(&model, "learning_claims"), 1);
+    assert_eq!(progress_revisions(&model, root), [1]);
+    job_ended(&runtime, &task).await;
+    phase(&mut events, root, AgentRunPhase::Running).await;
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}

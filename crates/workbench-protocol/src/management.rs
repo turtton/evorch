@@ -63,6 +63,8 @@ pub enum MemoryStatus {
     Validated,
     Promoted,
     Rejected,
+    /// Taken out of use by a reviewed operation; the history stays, and no action applies.
+    Retired,
 }
 
 /// What a person can do to a lesson.

@@ -15,8 +15,23 @@ impl StorageHandle {
         job: NewLearningJob,
         at: SystemTime,
     ) -> Result<LearningAdmission, StorageError> {
+        self.admit_learning_job_fenced(job, at, None)
+    }
+
+    /// [`Self::admit_learning_job`] that the caller can withdraw: when `fence` is set by the
+    /// time the writer starts the admission, nothing is stored and the result is
+    /// [`LearningAdmission::Cancelled`].
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn admit_learning_job_fenced(
+        &self,
+        job: NewLearningJob,
+        at: SystemTime,
+        fence: Option<std::sync::Arc<crate::learning_jobs::AdmissionFence>>,
+    ) -> Result<LearningAdmission, StorageError> {
         let at_ns = crate::system_time_to_ns(at)?;
-        match self.learning_write(Write::Admit(Box::new(job), at_ns))? {
+        match self.learning_write(Write::Admit(Box::new(job), at_ns, fence))? {
             Written::Admission(admission) => Ok(admission),
             Written::Applied(_) => unreachable!("admit reply"),
         }

@@ -62,6 +62,54 @@ pub struct LearningReviewDecision {
     pub rationale: String,
 }
 
+/// What a reviewed operation does to the lessons in use. `Add` is the extraction batch itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonOperationKind {
+    Retire,
+    Replace,
+    Merge,
+}
+
+/// A lesson an operation consumes, at the revision the extractor read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonSourceRef {
+    pub id: String,
+    pub revision: u64,
+}
+
+/// A typed change to promoted lessons. `replacement` is the one new lesson of a Replace or
+/// Merge (its id is `{project}:{task}:op{n}` for the n-th operation); a Retire has none.
+/// `reason` is the audit text, never lesson content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonOperation {
+    pub kind: LessonOperationKind,
+    pub sources: Vec<LessonSourceRef>,
+    pub replacement: Option<Lesson>,
+    pub reason: String,
+}
+
+/// What publication did with one operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationOutcome {
+    Applied,
+    /// A source changed after the extractor read it, so only this operation was not applied.
+    Stale {
+        reason: String,
+    },
+    /// The reviewer did not approve it.
+    NotApproved,
+}
+
+/// The audit record of one operation: what was proposed, the review rationale and the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationAudit {
+    pub operation: LessonOperation,
+    pub review_rationale: String,
+    pub outcome: OperationOutcome,
+}
+
 #[derive(Debug, Clone)]
 pub enum LearningAttemptChange {
     Start,
@@ -71,6 +119,9 @@ pub enum LearningAttemptChange {
     },
     /// Only the complete, validated extraction batch is durable.
     ExtractionReady(Vec<Lesson>),
+    /// The typed operations of the same extraction, staged beside its lessons. Reviewed and
+    /// published with them; a failed job never publishes any of them.
+    StageOperations(Vec<LessonOperation>),
     ReviewReady(Vec<LearningReviewDecision>),
     Publish,
     Fail(LearningEndReason),
@@ -180,13 +231,32 @@ pub(crate) fn apply_in_transaction(
             }
             bump(tx, id)?;
         }
-        C::ReviewReady(reviews) if job.state == S::Started => {
-            let Some((lessons, previous)) = staging(tx, id)? else {
+        C::StageOperations(operations) if job.state == S::Started => {
+            let Some(batch) = staging(tx, id)? else {
                 return Ok(false);
             };
+            if batch.reviews.is_some()
+                || batch.operations.is_some()
+                || job.extraction_run.is_none()
+                || !operations_well_formed(&operations, &job, batch.lessons.len())
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE learning_job_staging SET operations_json=?2 WHERE task_id=?1",
+                params![id, serde_json::to_string(&operations).map_err(json_error)?],
+            )?;
+            bump(tx, id)?;
+        }
+        C::ReviewReady(reviews) if job.state == S::Started => {
+            let Some(batch) = staging(tx, id)? else {
+                return Ok(false);
+            };
+            let (lessons, previous) = (&batch.lessons, &batch.reviews);
+            let staged = lessons.len() + batch.operations.as_deref().map_or(0, <[_]>::len);
             if previous.is_some()
                 || job.review_run.is_none()
-                || reviews.len() != lessons.len()
+                || reviews.len() != staged
                 || reviews.iter().any(|r| {
                     !matches!(
                         r.status,
@@ -203,17 +273,20 @@ pub(crate) fn apply_in_transaction(
             bump(tx, id)?;
         }
         C::Publish if job.state == S::Started => {
-            let Some((lessons, reviews)) = staging(tx, id)? else {
+            let Some(batch) = staging(tx, id)? else {
                 return Ok(false);
             };
+            let operations = batch.operations.unwrap_or_default();
             // A genuinely empty extraction is complete without a reviewer.
-            if !lessons.is_empty() && reviews.is_none() {
+            if (!batch.lessons.is_empty() || !operations.is_empty()) && batch.reviews.is_none() {
                 return Ok(false);
             }
-            let reviews = reviews.unwrap_or_default();
+            let reviews = batch.reviews.unwrap_or_default();
+            let (adds, for_operations) = reviews.split_at(batch.lessons.len().min(reviews.len()));
             // Guard/validation failures roll back the entire batch, including promotes.
             // The caller then uses Fail, which falls back to no-publication cleanup.
-            publish_batch(tx, &lessons, Some(&reviews))?;
+            publish_batch(tx, &batch.lessons, Some(adds))?;
+            let audit = publish_operations(tx, &job, &operations, for_operations)?;
             finish(
                 tx,
                 &job,
@@ -221,6 +294,7 @@ pub(crate) fn apply_in_transaction(
                 "Reviewed",
                 None,
                 Some(&reviews),
+                (!audit.is_empty()).then_some(audit.as_slice()),
                 at_ns,
             )?;
         }
@@ -296,25 +370,199 @@ fn bump(tx: &Connection, id: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-type Staging = (Vec<Lesson>, Option<Vec<LearningReviewDecision>>);
-fn staging(tx: &Connection, id: &str) -> Result<Option<Staging>, StorageError> {
-    let raw: Option<(String, Option<String>)> = tx
+/// What a job staged: the extraction's lessons, the typed operations beside them and the
+/// review decisions (lessons first, then operations, in staging order).
+struct Staged {
+    lessons: Vec<Lesson>,
+    reviews: Option<Vec<LearningReviewDecision>>,
+    operations: Option<Vec<LessonOperation>>,
+}
+
+fn staging(tx: &Connection, id: &str) -> Result<Option<Staged>, StorageError> {
+    type Raw = (String, Option<String>, Option<String>);
+    let raw: Option<Raw> = tx
         .query_row(
-            "SELECT lessons_json,reviews_json FROM learning_job_staging WHERE task_id=?1",
+            "SELECT lessons_json,reviews_json,operations_json FROM learning_job_staging WHERE task_id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    raw.map(|(lessons, reviews)| {
-        Ok((
-            serde_json::from_str(&lessons).map_err(json_error)?,
-            reviews
+    raw.map(|(lessons, reviews, operations)| {
+        Ok(Staged {
+            lessons: serde_json::from_str(&lessons).map_err(json_error)?,
+            reviews: reviews
                 .map(|v| serde_json::from_str(&v))
                 .transpose()
                 .map_err(json_error)?,
-        ))
+            operations: operations
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .map_err(json_error)?,
+        })
     })
     .transpose()
+}
+
+/// Shape rules every staged operation must satisfy before it is reviewed. Whether its
+/// sources are still current is decided at publication, inside the writer transaction.
+fn operations_well_formed(
+    operations: &[LessonOperation],
+    job: &LearningJob,
+    lessons: usize,
+) -> bool {
+    if operations.is_empty() || lessons + operations.len() > 8 {
+        return false;
+    }
+    let mut consumed = std::collections::BTreeSet::new();
+    operations.iter().enumerate().all(|(slot, operation)| {
+        let reason_ok = !operation.reason.trim().is_empty() && operation.reason.len() <= 1_000;
+        let sources_ok = operation
+            .sources
+            .iter()
+            .all(|source| !source.id.is_empty() && consumed.insert(source.id.clone()));
+        let shape_ok = match (operation.kind, &operation.replacement) {
+            (LessonOperationKind::Retire, None) => operation.sources.len() == 1,
+            (LessonOperationKind::Replace, Some(new)) => {
+                operation.sources.len() == 1 && replacement_ok(new, job, slot)
+            }
+            (LessonOperationKind::Merge, Some(new)) => {
+                operation.sources.len() >= 2 && replacement_ok(new, job, slot)
+            }
+            _ => false,
+        };
+        reason_ok && sources_ok && shape_ok
+    })
+}
+
+fn replacement_ok(new: &Lesson, job: &LearningJob, slot: usize) -> bool {
+    new.id == format!("{}:{}:op{}", job.project, job.task_id, slot + 1)
+        && new.task_id == job.task_id
+        && new.project == job.project
+        && new.scope != crate::memory::LessonScope::Harness
+}
+
+/// Applies each approved operation, so a source that changed after the extractor read it makes
+/// only that operation stale (its stale check precedes every write). Anything else that goes
+/// wrong, including a secret in any text this publication would store, is an error, which
+/// fails the whole publication exactly as it does for the lessons.
+///
+/// The audit keeps a replacement body only for an operation that was applied: a rejected or
+/// stale one stores its reason and the reviewer's rationale, never the body it proposed.
+fn publish_operations(
+    tx: &Connection,
+    job: &LearningJob,
+    operations: &[LessonOperation],
+    reviews: &[LearningReviewDecision],
+) -> Result<Vec<OperationAudit>, StorageError> {
+    let mut audit = Vec::with_capacity(operations.len());
+    for (operation, review) in operations.iter().zip(reviews) {
+        check_operation_text(operation, review)?;
+        let outcome = if review.status != MemoryStatus::Promoted {
+            OperationOutcome::NotApproved
+        } else if let Some(reason) = stale_reason(tx, job, operation)? {
+            OperationOutcome::Stale { reason }
+        } else {
+            if let Some(new) = &operation.replacement {
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_entries WHERE id=?1)",
+                    [&new.id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(corrupt("learning lesson identity already published".into()));
+                }
+                apply(tx, &Mutation::Candidate(new.clone()))?;
+                apply(
+                    tx,
+                    &Mutation::Validate {
+                        id: new.id.clone(),
+                        evidence: new.evidence.clone(),
+                    },
+                )?;
+                apply(tx, &Mutation::Promote(new.id.clone()))?;
+            }
+            for source in &operation.sources {
+                apply(tx, &Mutation::Retire(source.id.clone()))?;
+            }
+            OperationOutcome::Applied
+        };
+        let kept = if outcome == OperationOutcome::Applied {
+            operation.clone()
+        } else {
+            LessonOperation {
+                replacement: None,
+                ..operation.clone()
+            }
+        };
+        audit.push(OperationAudit {
+            operation: kept,
+            review_rationale: review.rationale.clone(),
+            outcome,
+        });
+    }
+    Ok(audit)
+}
+
+/// Every text this publication would store for an operation, whatever its verdict, goes through
+/// the guard the lessons use: the reviewer's free text, the reason, the source ids and the whole
+/// replacement.
+fn check_operation_text(
+    operation: &LessonOperation,
+    review: &LearningReviewDecision,
+) -> Result<(), StorageError> {
+    let guard = crate::entity::SecretGuard::from_env();
+    guard.check_text("memory", "review", &review.rationale)?;
+    guard.check_text("memory", "operation", &operation.reason)?;
+    for source in &operation.sources {
+        guard.check_text("memory", "operation", &source.id)?;
+    }
+    if let Some(new) = &operation.replacement {
+        for text in [
+            &new.id,
+            &new.project,
+            &new.task_id,
+            &new.content,
+            &new.evidence,
+        ] {
+            guard.check_text("memory", "lesson", text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Why an operation can no longer apply, judged against the rows this transaction sees.
+fn stale_reason(
+    tx: &Connection,
+    job: &LearningJob,
+    operation: &LessonOperation,
+) -> Result<Option<String>, StorageError> {
+    let scope = operation.replacement.as_ref().map(|new| new.scope);
+    for source in &operation.sources {
+        let Some(entry) = crate::memory::entry_in(tx, &source.id)? else {
+            return Ok(Some(format!("{} no longer exists", source.id)));
+        };
+        if crate::management::memory_revision_in(tx, &source.id)? != source.revision {
+            return Ok(Some(format!("{} changed after it was read", source.id)));
+        }
+        if entry.status != MemoryStatus::Promoted {
+            return Ok(Some(format!("{} is no longer promoted", source.id)));
+        }
+        if entry.favorite {
+            return Ok(Some(format!("{} is now a favorite", source.id)));
+        }
+        let lesson = &entry.lesson;
+        let in_reach = match lesson.scope {
+            crate::memory::LessonScope::Project => lesson.project == job.project,
+            crate::memory::LessonScope::User => true,
+            crate::memory::LessonScope::Harness => false,
+        };
+        if !in_reach || scope.is_some_and(|scope| scope != lesson.scope) {
+            return Ok(Some(format!(
+                "{} is outside the operation's scope",
+                source.id
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn publish_batch(
@@ -374,7 +622,7 @@ fn terminal(
     } else {
         None
     };
-    if let Some((lessons, _)) = complete {
+    if let Some(Staged { lessons, .. }) = complete {
         // A rejected candidate must not keep sensitive evidence alive forever.
         // A savepoint undoes ALL batch writes, not just the offending lesson.
         tx.execute_batch("SAVEPOINT learning_candidates")?;
@@ -403,10 +651,12 @@ fn terminal(
         outcome,
         Some(reason),
         None,
+        None,
         at_ns,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     tx: &Connection,
     job: &LearningJob,
@@ -414,12 +664,20 @@ fn finish(
     outcome: &str,
     reason: Option<LearningEndReason>,
     reviews: Option<&[LearningReviewDecision]>,
+    operations: Option<&[OperationAudit]>,
     at_ns: i64,
 ) -> Result<(), StorageError> {
     tx.execute(
-        "INSERT INTO learning_job_publications(task_id,attempt,outcome,reviews_json,committed_at_ns)
-         VALUES(?1,?2,?3,?4,?5)",
-        params![job.task_id, job.attempt, outcome, reviews.map(serde_json::to_string).transpose().map_err(json_error)?, at_ns],
+        "INSERT INTO learning_job_publications(task_id,attempt,outcome,reviews_json,operations_json,committed_at_ns)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            job.task_id,
+            job.attempt,
+            outcome,
+            reviews.map(serde_json::to_string).transpose().map_err(json_error)?,
+            operations.map(serde_json::to_string).transpose().map_err(json_error)?,
+            at_ns
+        ],
     )?;
     tx.execute(
         "UPDATE learning_jobs SET state=?2, publication=?3, reason=?4, finished_at_ns=?5,
@@ -469,5 +727,26 @@ impl Database {
         change: &LearningAttemptChange,
     ) -> Result<bool, StorageError> {
         Ok(self.learning_attempt_receipt(key, change)?.is_some())
+    }
+}
+
+impl Database {
+    /// The audit of the operations a job published: what each proposed, the review rationale
+    /// and whether it applied or was stale. `None` when the job published no operations.
+    pub fn learning_publication_operations(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<Vec<OperationAudit>>, StorageError> {
+        let json: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT operations_json FROM learning_job_publications WHERE task_id=?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.flatten()
+            .map(|json| serde_json::from_str(&json).map_err(json_error))
+            .transpose()
     }
 }

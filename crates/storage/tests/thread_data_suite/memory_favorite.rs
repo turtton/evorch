@@ -49,6 +49,7 @@ impl Fixture {
                 handle.promote_lesson(id).unwrap();
             }
             MemoryStatus::Rejected => handle.reject_lesson(id).unwrap(),
+            MemoryStatus::Retired => unreachable!("only a reviewed learning operation retires"),
         }
     }
 

@@ -410,6 +410,7 @@ fn stored_status(status: MemoryStatus) -> StoredStatus {
         MemoryStatus::Validated => StoredStatus::Validated,
         MemoryStatus::Promoted => StoredStatus::Promoted,
         MemoryStatus::Rejected => StoredStatus::Rejected,
+        MemoryStatus::Retired => StoredStatus::Retired,
     }
 }
 
@@ -419,6 +420,7 @@ fn wire_status(status: StoredStatus) -> MemoryStatus {
         StoredStatus::Validated => MemoryStatus::Validated,
         StoredStatus::Promoted => MemoryStatus::Promoted,
         StoredStatus::Rejected => MemoryStatus::Rejected,
+        StoredStatus::Retired => MemoryStatus::Retired,
     }
 }
 

@@ -187,13 +187,18 @@ impl ExecutionPolicy {
             RunPurpose::LessonExtract { .. }
                 if config.learning_internal && self.role_name == Role::Worker.name() =>
             {
-                &["inspect_learning_source", "stack_lesson_candidate"]
+                &[
+                    "inspect_learning_source",
+                    "inspect_lesson_snapshot",
+                    "stack_lesson_candidate",
+                ]
             }
             RunPurpose::LessonReview { .. }
                 if config.learning_internal && self.role_name == Role::Reviewer.name() =>
             {
                 &[
                     "inspect_learning_source",
+                    "inspect_lesson_snapshot",
                     "list_lesson_candidates",
                     "submit_lesson_review",
                 ]
@@ -473,6 +478,7 @@ mod tests {
             "delegate",
             "submit_lesson_review",
             "inspect_learning_source",
+            "inspect_lesson_snapshot",
         ] {
             assert!(policy.authorize(tool).is_err(), "{tool}");
             assert!(policy.filter_tool_specs(vec![spec(tool)]).is_empty());
