@@ -270,7 +270,7 @@ impl ImprovementFeature {
             ui.label(muted(&detail.review_rationale));
         }
         for hunk in &detail.hunks {
-            ui.label(muted(&hunk_place(hunk)));
+            ui.label(muted(hunk_place(hunk)));
             for line in &hunk.lines {
                 let (mark, color) = match line.kind {
                     DiffLineKind::Context => ("  ", ui.visuals().weak_text_color()),
