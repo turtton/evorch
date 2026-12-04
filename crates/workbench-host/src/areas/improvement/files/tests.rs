@@ -26,6 +26,17 @@ const BEFORE: &str = "Run the formatter.\n\nAsk before pushing.\n";
 const AFTER: &str = "Run the formatter before committing.\n\nAsk before pushing.\n";
 const DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
+/// What a test runtime is built from.
+struct Parts<'a> {
+    dir: &'a Path,
+    root: &'a Path,
+    database: &'a Path,
+    storage: &'a storage::StorageHandle,
+    bus: &'a Arc<event_bus::EventBus>,
+}
+
+mod cache;
+
 struct World {
     review: InstructionReview,
     root: PathBuf,
@@ -36,6 +47,32 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_runtime(|parts| {
+            AgentRuntime::new(
+                parts.bus.clone(),
+                Arc::new(tools::ToolExecutor::new(parts.bus.clone())),
+                Arc::new(NoModel),
+            )
+            .with_learning(runtime::memory_queue::LearningSettings {
+                writer: parts.storage.clone(),
+                storage: storage::StorageConfig {
+                    db_path: parts.database.to_path_buf(),
+                    ..Default::default()
+                },
+                project: PROJECT.into(),
+                quick: runtime::ModelPreference {
+                    profile: "quick".into(),
+                    model: None,
+                    reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                },
+            })
+        })
+    }
+
+    /// A world whose runtime `make` builds from the pieces it is given.
+    fn with_runtime(make: impl FnOnce(&Parts<'_>) -> AgentRuntime) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo").canonicalize_or_create();
         std::fs::write(root.join("AGENTS.md"), BEFORE).unwrap();
@@ -45,26 +82,13 @@ impl World {
             ..Default::default()
         })
         .unwrap();
-        let bus = Arc::new(event_bus::EventBus::new(32));
-        let runtime = AgentRuntime::new(
-            bus.clone(),
-            Arc::new(tools::ToolExecutor::new(bus)),
-            Arc::new(NoModel),
-        )
-        .with_learning(runtime::memory_queue::LearningSettings {
-            writer: storage.handle(),
-            storage: storage::StorageConfig {
-                db_path: database.clone(),
-                ..Default::default()
-            },
-            project: PROJECT.into(),
-            quick: runtime::ModelPreference {
-                profile: "quick".into(),
-                model: None,
-                reasoning_effort: None,
-                daybreak: Default::default(),
-                speed: Default::default(),
-            },
+        let bus = Arc::new(event_bus::EventBus::new(1024));
+        let runtime = make(&Parts {
+            dir: dir.path(),
+            root: &root,
+            database: &database,
+            storage: &storage.handle(),
+            bus: &bus,
         });
         let review = InstructionReview::new(
             runtime,
