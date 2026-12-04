@@ -173,7 +173,7 @@ pub(super) fn composer(
     io: &mut ConversationIo<'_>,
     project: &ProjectId,
     thread: &ThreadId,
-    activity: Activity,
+    (activity, reminders): (Activity, Option<&crate::core_client::reminders::Model>),
     effects: &mut Vec<Effect>,
 ) {
     if pane.completion_thread.as_ref() != Some(thread) {
@@ -245,8 +245,17 @@ pub(super) fn composer(
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
                 if let Some(choice) =
-                    selectors(ui, pane, (role, can_switch_role), picker, |ui| {
-                        escalation_shield(ui, &io.escalation, io.connected, effects);
+                    selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
+                        Slot::Before => {
+                            escalation_shield(ui, &io.escalation, io.connected, effects);
+                        }
+                        Slot::After => {
+                            if let Some(model) = reminders {
+                                crate::core_client::reminders::trigger(
+                                    ui, model, project, thread, effects,
+                                );
+                            }
+                        }
                     })
                 {
                     if io.cache.threads.contains_key(thread.as_str()) {
@@ -456,16 +465,24 @@ fn completions(
     items
 }
 
-/// The role and model in one wrapping row, in that order; returns the model chosen
-/// in this frame.
+/// Where an extra control of the selector row sits around the role and model.
+enum Slot {
+    Before,
+    After,
+}
+
+/// The escalation shield, the role, the model and the reminders in one wrapping row, in
+/// that order; returns the model chosen in this frame. `extra` draws the shield for
+/// [`Slot::Before`] and the reminders for [`Slot::After`].
 fn selectors(
     ui: &mut Ui,
     pane: &mut ConversationPane,
     (role, can_switch_role): (ComposerRole, bool),
     picker: PickerAvailability,
-    shield: impl FnOnce(&mut Ui),
+    mut extra: impl FnMut(&mut Ui, Slot),
 ) -> Option<ModelChoice> {
     ui.horizontal_wrapped(|ui| {
+        extra(ui, Slot::Before);
         let (icon, label) = match role {
             ComposerRole::Worker => (icons::ROBOT, "Worker"),
             ComposerRole::Orchestrator => (icons::TREE_STRUCTURE, "Orchestrator"),
@@ -495,7 +512,7 @@ fn selectors(
             role == ComposerRole::Orchestrator,
             picker,
         );
-        shield(ui);
+        extra(ui, Slot::After);
         chosen
     })
     .inner
@@ -509,20 +526,23 @@ fn escalation_shield(
 ) {
     use SandboxEscalationMode::{Auto, Off, User, Yolo};
     const SCOPE: &str = "Escalation policy applies to all projects and threads.";
+    // The row shows only the mode beside the shield glyph; the accessible name and the
+    // tooltip keep naming the escalation policy.
     let (label, current) = match (connected, view.saving, view.running) {
-        (false, _, _) => ("Escalation: disconnected", None),
-        (true, true, _) => ("Escalation: saving…", None),
+        (false, _, _) => ("disconnected", None),
+        (true, true, _) => ("saving…", None),
         (true, false, Some(value)) => (
             match value.mode {
-                Auto => "Escalation: Auto",
-                User => "Escalation: Ask me",
-                Off => "Escalation: Deny",
-                Yolo => "Escalation: Yolo",
+                Auto => "Auto",
+                User => "Ask me",
+                Off => "Deny",
+                Yolo => "Yolo",
             },
             Some(value),
         ),
-        _ => ("Escalation: unavailable", None),
+        _ => ("unavailable", None),
     };
+    let accessible = format!("Escalation: {label}");
     let editable = view.editable && current.is_some();
     let tip = if view.status.is_empty() || !connected {
         SCOPE.to_owned()
@@ -536,7 +556,8 @@ fn escalation_shield(
         )
         .on_hover_text(&tip)
         .on_disabled_hover_text(&tip);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, editable, label));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, editable, &accessible));
     if !editable {
         return;
     }

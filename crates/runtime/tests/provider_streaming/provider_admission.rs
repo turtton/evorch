@@ -53,6 +53,7 @@ fn runtime(urls: &[(&str, String)], bus: &Arc<EventBus>) -> AgentRuntime {
                 default_model: "gpt-4o".into(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         );
     }

@@ -224,9 +224,7 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
         .filter(|(_, tab)| matches!(tab, CoreTab::Run(_)))
         .count();
     assert_eq!(run_tabs, 0, "no subagent opens a dock tab");
-    screen
-        .harness
-        .get_by_label(&format!("Subagents({COUNT}) tab"));
+    screen.harness.get_by_label("Agents tab");
     asked.extend(
         screen.flush_until("the models and every subagent's name", |s| {
             s.unnamed_runs() == 0 && s.harness.query_by_label("work/root").is_some()

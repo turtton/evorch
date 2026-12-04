@@ -101,7 +101,7 @@ fn the_evaluations_join_the_runs_in_the_dropdown_and_in_the_row() {
             "{width}: the band took {took:?}"
         );
         let combo = harness
-            .query_all_by_label("Finished subagents: 3, 2 unread; Evaluations: 2")
+            .query_all_by_label("Finished: 3, 2 unread; Evaluations: 2")
             .count();
         assert_eq!(combo == 1, dropdown, "{width}");
         let chips = evals

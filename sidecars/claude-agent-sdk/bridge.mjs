@@ -12,6 +12,7 @@
 // and the CLI then issues one more inference (sidecars/claude-agent-sdk/GATE.md).
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,13 +20,16 @@ import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
+import { ToolResultAssembler } from "./result-stream.mjs";
 
 const BRIDGE_VERSION = "1";
 // The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
 // ambient environment variable can change it. The host may lower it for tests.
 const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
 const READY_TIMEOUT_MS = 60_000;
+const QUEUE_TIMEOUT_MS = 10_000;
 const STDERR_RING_BYTES = 8192;
+const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 // Nothing but frames may reach stdout.
 for (const method of ["log", "info", "debug", "warn"]) console[method] = (...args) => console.error(...args);
@@ -125,6 +129,10 @@ async function startSession(query, start) {
   }
   const mcpTimeout = start.mcp_timeout_ms ?? DEFAULT_MCP_TIMEOUT_MS;
   if (!Number.isSafeInteger(mcpTimeout) || mcpTimeout < 1000) throw new ProtocolError("start.mcp_timeout_ms is invalid");
+  const maxOutput = start.max_output_tokens ?? null;
+  if (maxOutput !== null && (!Number.isSafeInteger(maxOutput) || maxOutput < 1)) throw new ProtocolError("start.max_output_tokens is invalid");
+  const effort = start.effort ?? null;
+  if (effort !== null && !EFFORT_LEVELS.has(effort)) throw new ProtocolError("start.effort is invalid");
   const startedAt = performance.now();
 
   // ---- turn, batch and call bookkeeping --------------------------------------
@@ -134,6 +142,8 @@ async function startSession(query, start) {
   const waiting = new Map(); // tool_use id -> resolve, calls that arrived before their batch
   const held = new Map(); // tool_use id -> resolve(result), calls the host has not answered
   const hostAnswered = new Set();
+  const assembler = new ToolResultAssembler();
+  const queued = new Map(); // uuid of a queued user message -> the host's input_id
   const seenCalls = new Set();
 
   const sameInput = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -218,7 +228,12 @@ async function startSession(query, start) {
   let wake = () => {};
   async function* input() {
     for (;;) {
-      while (inbox.length) yield inbox.shift();
+      while (inbox.length) {
+        const item = inbox.shift();
+        yield item.message;
+        // The SDK asks for the next input only after it wrote this one.
+        item.taken?.();
+      }
       await new Promise((resolve) => {
         wake = resolve;
       });
@@ -238,6 +253,7 @@ async function startSession(query, start) {
     NO_PROXY: "",
     DISABLE_AUTOUPDATER: "1",
     DISABLE_AUTO_COMPACT: "1",
+    ...(maxOutput === null ? {} : { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxOutput) }),
     DISABLE_TELEMETRY: "1",
     ENABLE_TOOL_SEARCH: "false",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -276,6 +292,7 @@ async function startSession(query, start) {
       pathToClaudeCodeExecutable: cliConfig.path,
       env,
       model: start.model,
+      ...(effort === null ? {} : { effort }),
       systemPrompt: start.system_prompt,
       // No built-in tool, no ambient settings, exactly one MCP server (ADR 0048 §4).
       tools: [],
@@ -285,6 +302,7 @@ async function startSession(query, start) {
       mcpServers: { [SERVER_NAME]: { type: "sdk", name: SERVER_NAME, instance: server, timeout: mcpTimeout } },
       allowedTools: catalog.map((entry) => `${TOOL_PREFIX}${entry.name}`),
       includePartialMessages: true,
+      extraArgs: { "replay-user-messages": null },
       hooks,
       spawnClaudeCodeProcess: ({ command, args, cwd, env: spawnEnv }) => {
         if (command !== cliConfig.path) throw new Error("SDK asked for an unexpected executable");
@@ -314,6 +332,9 @@ async function startSession(query, start) {
           send({ type: "session_init", session_id: m.session_id, model: m.model, tools: m.tools, mcp_servers: m.mcp_servers });
         } else if (m.type === "stream_event") {
           onStreamEvent(m.event);
+        } else if (m.type === "user" && m.isReplay === true && queued.has(m.uuid)) {
+          send({ type: "input_consumed", input_id: queued.get(m.uuid) });
+          queued.delete(m.uuid);
         } else if (m.type === "result") {
           const finished = turn;
           turn = null;
@@ -325,6 +346,20 @@ async function startSession(query, start) {
             num_turns: m.num_turns,
             duration_ms: m.duration_ms,
             usage: m.usage,
+            // Why a failed turn failed: the HTTP status the CLI saw (429 and friends)
+            // and its own short message. Nothing else of the result body is forwarded.
+            api_error_status: m.is_error && Number.isInteger(m.api_error_status) ? m.api_error_status : null,
+            error_text: m.is_error && typeof m.result === "string" ? m.result.slice(0, 512) : null,
+          });
+        } else if (m.type === "rate_limit_event") {
+          // The plan's 5h/7d window as the CLI reports it; the host decides what it means.
+          const info = m.rate_limit_info ?? {};
+          send({
+            type: "rate_limit",
+            status: typeof info.status === "string" ? info.status : null,
+            resets_at: Number.isFinite(info.resetsAt) ? info.resetsAt : null,
+            rate_limit_type: typeof info.rateLimitType === "string" ? info.rateLimitType : null,
+            utilization: Number.isFinite(info.utilization) ? info.utilization : null,
           });
         }
         // `assistant`/`user` echoes are not host history and are never forwarded.
@@ -358,17 +393,51 @@ async function startSession(query, start) {
           }
           if (typeof frame.turn_id !== "string" || typeof frame.text !== "string") throw new ProtocolError("malformed turn");
           turn = { id: frame.turn_id };
-          inbox.push({ type: "user", message: { role: "user", content: frame.text }, parent_tool_use_id: null, session_id: "" });
+          inbox.push({ message: { type: "user", message: { role: "user", content: frame.text }, parent_tool_use_id: null, session_id: "" } });
           wake();
           return;
         }
-        case "tool_result": {
-          const resolve = held.get(frame.call_id);
-          if (!resolve) throw new ProtocolError(`tool_result for unknown or answered call ${frame.call_id}`);
-          if (!Array.isArray(frame.content) || frame.content.length === 0) throw new ProtocolError("tool_result has no content");
-          held.delete(frame.call_id);
-          hostAnswered.add(frame.call_id);
-          resolve({ content: frame.content, isError: frame.is_error === true });
+        case "queue_input": {
+          if (!turn) {
+            send({ type: "rejected", turn_id: null, reason: "no_turn_in_progress" });
+            return;
+          }
+          if (typeof frame.text !== "string" || frame.text === "") throw new ProtocolError("malformed queue_input");
+          if (typeof frame.input_id !== "string" || frame.input_id === "") throw new ProtocolError("queue_input has no input_id");
+          // `next`: the CLI folds it into its next inference, after the tool results it
+          // waits for. The CLI echoes the message (isReplay, same uuid) when it folds it in:
+          // that echo is the evidence that the SDK took the input.
+          const uuid = randomUUID();
+          queued.set(uuid, frame.input_id);
+          const written = new Promise((resolve) => {
+            inbox.push({
+              message: { type: "user", message: { role: "user", content: frame.text }, parent_tool_use_id: null, session_id: "", priority: "next", uuid },
+              taken: resolve,
+            });
+          });
+          wake();
+          // Nothing that follows (the tool results) overtakes the input on the CLI's stdin.
+          await Promise.race([
+            written,
+            new Promise((_, reject) => setTimeout(() => reject(new ProtocolError("the SDK did not take the queued input")), QUEUE_TIMEOUT_MS).unref()),
+          ]);
+          return;
+        }
+        case "tool_result_begin": {
+          if (!held.has(frame.call_id)) throw new ProtocolError(`tool_result_begin for unknown or answered call ${frame.call_id}`);
+          assembler.begin(frame);
+          return;
+        }
+        case "tool_result_chunk":
+          assembler.chunk(frame);
+          return;
+        case "tool_result_end": {
+          // The call is answered only once every byte of its result has arrived.
+          const result = assembler.end(frame);
+          const resolve = held.get(result.callId);
+          held.delete(result.callId);
+          hostAnswered.add(result.callId);
+          resolve({ content: result.content, isError: result.isError });
           return;
         }
         case "shutdown": {

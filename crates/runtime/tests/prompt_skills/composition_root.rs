@@ -64,6 +64,7 @@ fn configured() -> Config {
                 default_model: MODEL.to_string(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         routing: config::RoutingConfig {

@@ -319,6 +319,7 @@ fn base_config(server_uri: &str) -> Config {
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
+            backend: None,
         },
     );
     config.routing.routes.insert(

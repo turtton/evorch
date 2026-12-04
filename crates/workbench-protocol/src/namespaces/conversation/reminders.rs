@@ -104,6 +104,7 @@ pub enum ReminderDelayReason {
 pub enum ReminderFailure {
     ProjectChanged,
     IneligibleRootRole,
+    InvalidRecurrence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

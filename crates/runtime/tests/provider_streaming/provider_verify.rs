@@ -23,6 +23,7 @@ fn model(urls: &[(&str, String)], bus: Arc<EventBus>) -> Arc<RoutedModel> {
             default_model: "gpt-4o".into(),
             edit_tool: None,
             show_quota: None,
+            backend: None,
         };
         config.providers.insert((*name).into(), profile);
     }
@@ -303,6 +304,7 @@ fn codex_model_with_bus_and_cache(
             default_model: "gpt-4o".into(),
             edit_tool: None,
             show_quota: None,
+            backend: None,
         },
     );
     compose_routed_model(

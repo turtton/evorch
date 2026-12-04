@@ -43,6 +43,7 @@ fn subscription_composition_does_not_treat_the_token_bundle_as_a_request_api_key
                 excluded_models: vec![],
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         );
         let composed = compose_providers(

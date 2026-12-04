@@ -473,7 +473,7 @@ fn upgrade_v2_document(doc: &mut DocumentMut) -> Result<(), ConfigError> {
 }
 
 /// 保存入力に現れないため、置き換え前のプロファイルから引き継ぐ手書きのキー。
-const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &["edit_tool", "show_quota"];
+const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &["edit_tool", "show_quota", "backend"];
 
 /// 保存時の `show_quota` の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

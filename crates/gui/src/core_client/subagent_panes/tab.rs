@@ -15,6 +15,7 @@ use workbench_protocol::ids::RunId;
 use super::band::{self, Band, Candidate, EvalCandidate, EvalSection, Pick};
 use super::column::{self, Column, Info, Outcome};
 use super::layout::{self, Below, Metrics};
+use super::scope::Scope;
 use crate::core_client::conversation::{self, RunBody};
 use crate::core_client::features::diagnostics::read::phase_label;
 use crate::core_client::features::evaluation::related::{EvalKey, Related};
@@ -26,14 +27,15 @@ use crate::theme::tokens::{SP_1, SP_2};
 use crate::theme::widgets::ghost;
 
 /// What the band offers: the finished subagents, newest first, with how each ended and
-/// whether that was read.
+/// whether that was read. A lane's root is named as its thread is.
 fn candidates(viewer: &Viewer<'_, '_>) -> Vec<Candidate> {
     let execution = viewer.pass.execution();
     viewer
         .subagents
         .finished()
         .iter()
-        .filter_map(|run| {
+        .filter_map(|entry| {
+            let run = &entry.run;
             let summary = viewer.io.cache.runs.get(run.as_str())?;
             let (phase, unread) = viewer
                 .attention
@@ -41,8 +43,10 @@ fn candidates(viewer: &Viewer<'_, '_>) -> Vec<Candidate> {
                 .unwrap_or((run_phase(summary), false));
             Some(Candidate {
                 run: run.clone(),
-                name: execution
-                    .and_then(|execution| execution.run_name(run))
+                name: viewer
+                    .subagents
+                    .title(run)
+                    .or_else(|| execution.and_then(|execution| execution.run_name(run)))
                     .unwrap_or(run.as_str())
                     .to_owned(),
                 phase,
@@ -61,6 +65,11 @@ struct Evals {
 }
 
 fn evals(viewer: &Viewer<'_, '_>) -> Option<Evals> {
+    // The evaluations are of the thread itself: the lanes' roots have none to show here.
+    let view = viewer.subagents.list_view();
+    if view.lanes && !view.local {
+        return None;
+    }
     let related = viewer.pass.related_evaluations()?;
     let thread = viewer.selection.thread.as_ref()?;
     if related.subject() != Some(thread) {
@@ -78,6 +87,11 @@ fn evals(viewer: &Viewer<'_, '_>) -> Option<Evals> {
 }
 
 pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
+    // The first frame the tab is drawn, the lanes it lists are not asked for yet: the next
+    // frame does.
+    if !viewer.subagents.was_drawn() {
+        ui.ctx().request_repaint();
+    }
     viewer.subagents.mark_drawn();
     if let Some(thread) = viewer.selection.thread.clone() {
         viewer.pass.related_observe(&thread);
@@ -102,9 +116,21 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
         return;
     }
     let two_rows = layout::two_row_heading(layout::pane_width(ui));
-    let pane_min = metrics.pane_min(two_rows, viewer.subagents.modes.foot_lines());
+    // A pane's heading is one row; only the open text's, which names the run as before, is
+    // on two rows when narrow.
+    let pane_min = metrics.pane_min(two_rows && below.open, viewer.subagents.modes.foot_lines());
     if below.splits() {
-        let range = layout::split_range(tab.height(), below, metrics, pane_min);
+        let head = if viewer.subagents.filter_offered() {
+            // The filter's row (a selectable label with its padding, and the gap under it),
+            // and room for the first card's buttons not to sit on the border.
+            metrics.row
+                + 2.0 * ui.spacing().button_padding.y
+                + ui.spacing().item_spacing.y
+                + 3.0 * SP_1
+        } else {
+            0.0
+        };
+        let range = layout::split_range(tab.height(), below, metrics, pane_min, head);
         Panel::top(ui.id().with("subagents-list"))
             .resizable(true)
             .frame(Frame::NONE)
@@ -132,13 +158,47 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     });
 }
 
-/// The list as the feature draws it. Whatever holds it (the tab, a fixed room or the border's
-/// panel), its scroll areas are the same ones, so a change of what is below the list leaves
-/// where it was read as it was.
+/// The list as the feature draws it, under the filter that chooses what the tab shows.
+/// Whatever holds it (the tab, a fixed room or the border's panel), its scroll areas are the
+/// same ones, so a change of what is below the list leaves where it was read as it was.
 fn list(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
+    filter(viewer, ui);
     ui.scope_builder(UiBuilder::new().id(Id::new("subagents-list-body")), |ui| {
         viewer.execution_list(ui);
     });
+}
+
+/// All, This thread, Lanes: one choice for the list, the Finished band and the panes. A lane
+/// thread has no lanes of its own to choose from, so it offers none.
+fn filter(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
+    if !viewer.subagents.filter_offered() {
+        return;
+    }
+    let current = viewer.subagents.scope();
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        for scope in Scope::CHOICES {
+            let selected = scope == current;
+            let response = ui.selectable_label(selected, scope.label());
+            let name = format!("Agents scope: {}", scope.label());
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &name)
+            });
+            if response.clicked() && !selected {
+                picked = Some(scope);
+            }
+        }
+    });
+    let Some(scope) = picked else {
+        return;
+    };
+    viewer.subagents.set_scope(scope);
+    // The lanes' roots have no evaluations, so the one open is closed with the band's.
+    if scope == Scope::Lanes && viewer.subagents.open_eval().is_some() {
+        viewer.subagents.close_eval();
+        viewer.pass.related_select(None);
+    }
+    ui.ctx().request_repaint();
 }
 
 /// The rows under the list, placed one under the other from the room left: the band, the
@@ -347,19 +407,28 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
     let rect = ui.max_rect().shrink2(vec2(SP_2, SP_1));
     let two_rows = layout::two_row_heading(rect.width());
     let displayed = viewer.attention.displayed_finished(run.as_str());
-    let Some(thread) = viewer.selection.thread.clone() else {
+    let Some(thread) = viewer.subagents.owner(run).cloned() else {
         return;
     };
     let summary = viewer.io.cache.runs.get(run.as_str());
     let phase = summary.map(run_phase);
+    let role = summary.map(|summary| summary.role);
     let execution = viewer.pass.execution();
-    let name = execution.and_then(|execution| execution.run_name(run));
+    let name = viewer
+        .subagents
+        .title(run)
+        .or_else(|| execution.and_then(|execution| execution.run_name(run)));
     let model = execution.and_then(|execution| execution.run_model(run));
     let head = Rect::from_min_size(rect.min, vec2(rect.width(), metrics.heading(two_rows)));
     let text = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
     let mut close = false;
-    if let Some(phase) = phase {
-        let info = Info { name, model, phase };
+    if let (Some(phase), Some(role)) = (phase, role) {
+        let info = Info {
+            name,
+            model,
+            phase,
+            role,
+        };
         column::fixed(ui, head, |ui| {
             column::heading(ui, two_rows, info, run, |ui| {
                 close = ui.add(ghost("Close")).clicked();
@@ -412,7 +481,7 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
 /// the panes drew goes to it afterwards, in one piece: it is maintained once in the pass,
 /// with the Browser tab's own wants, and no pane draws or chooses by itself.
 fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics, flat: bool) {
-    let Some(thread) = viewer.selection.thread.clone() else {
+    let Some(selected) = viewer.selection.thread.clone() else {
         return;
     };
     viewer.pass.band_begin(ui.ctx());
@@ -420,17 +489,23 @@ fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics, flat: bool)
     {
         let cache = viewer.io.cache;
         let execution = viewer.pass.execution();
-        let info = |run: &RunId| Info {
-            name: execution.and_then(|execution| execution.run_name(run)),
-            model: execution.and_then(|execution| execution.run_model(run)),
-            phase: cache
-                .runs
-                .get(run.as_str())
-                .map_or(crate::theme::tokens::ThreadRunPhase::Running, run_phase),
+        let titles = &viewer.subagents.titles;
+        let info = |entry: &super::scope::Entry| {
+            let run = &entry.run;
+            let summary = cache.runs.get(run.as_str());
+            Info {
+                name: titles
+                    .get(run)
+                    .map(String::as_str)
+                    .or_else(|| execution.and_then(|execution| execution.run_name(run))),
+                model: None,
+                phase: summary.map_or(crate::theme::tokens::ThreadRunPhase::Running, run_phase),
+                role: summary.map_or(workbench_protocol::views::RunRole::Other, |s| s.role),
+            }
         };
         let chips = viewer.pass.pull_requests().and_then(|prs| prs.chips());
         let column = Column {
-            thread: &thread,
+            selected: &selected,
             project: viewer.selection.project.as_ref(),
             runs: &viewer.subagents.running,
             cache,

@@ -9,6 +9,7 @@ name = "storage"
 
 [dependencies]
 secret-guard = { path = "../secret-guard" }
+reminder-schedule = { path = "../reminder-schedule" }
 # Phase B revisions/counters are u64; out-of-range values fail instead of wrapping.
 rusqlite = { workspace = true, features = ["fallible_uint", "functions", "pointer"] }
 serde = { workspace = true }

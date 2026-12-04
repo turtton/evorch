@@ -136,6 +136,7 @@ async fn claude(
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
+            backend: None,
         },
     );
     for role in ["worker", "orchestrator", "planner", "reviewer"] {

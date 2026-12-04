@@ -89,3 +89,5 @@ native 継続は厳密な wire 制御に有利だが、互換 fingerprint と tr
 | 認証境界 | `question-4eed7e4ff75d284929b6c48f62c7d317` により、**本人が公式ログインした専用 profile の必要最小限の認証面だけ**を SDK 推論子に見せる。一般の tool 子プロセスに対する ADR 0008/0021 の境界は変えない。旧 refresh token は移さず、API key・Console・他アカウント・有料 overflow への無言の fallback はしない。 |
 
 ADR は **Proposed のまま**とする。上記は後日の決定として main に追記し、当初の plan-review や 1A が live 利用を承認していたかのようには書き換えない。
+
+- **SDK restart 時の catalog 差分（暫定）:** 実 CLI（Claude Code 2.1.329）は resume 時に transcript 保存済みの catalog を優先するため、PR 1B-b1 では catalog が変わった restart を推論送信前に run 単位で拒否する。これは `AGENTS.md` の non-handoff restart 規定（do not refuse）からの暫定例外であり、1B-b2（構造化 seed による継続）の merge で解消する。それまでは既定切替および段階2の実アカウント利用を行わない（ユーザー回答 `question-4d1ec203471ff284cae5f5f3fb5731e9`）。

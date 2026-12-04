@@ -4,6 +4,7 @@ use super::{
     run_tabs::RunPane,
     shell::Effect,
 };
+use crate::theme::{icons, widgets::accessible};
 use chrono::{DateTime, Local, NaiveDateTime, TimeDelta, TimeZone};
 use egui::Ui;
 use std::collections::BTreeMap;
@@ -342,7 +343,9 @@ struct Draft {
     error: Option<&'static str>,
 }
 
-pub(super) fn band(
+/// The icon in the composer's selector row that opens the reminders popup. Its accessible
+/// name is "Reminders"; the tooltip adds what is next.
+pub(super) fn trigger(
     ui: &mut Ui,
     model: &Model,
     project: &ProjectId,
@@ -357,8 +360,8 @@ pub(super) fn band(
     if !summary.can_schedule && summary.active_count == 0 && !summary.has_history {
         return;
     }
-    let label = summary.next_due_at.map_or_else(
-        || "Reminders · 0".into(),
+    let status = summary.next_due_at.map_or_else(
+        || "No upcoming reminders".into(),
         |time| {
             format!(
                 "Next {} · {} reminders",
@@ -367,7 +370,9 @@ pub(super) fn band(
             )
         },
     );
-    let response = ui.button(label);
+    let response = ui.button(icons::BELL);
+    accessible(&response, "Reminders");
+    let response = response.on_hover_text(format!("Reminders\n{status}"));
     egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -777,12 +782,11 @@ mod tests {
             ..Default::default()
         };
         let mut effects = Vec::new();
-        let band_label = format!("Next {} · 1 reminders", display(item().due_at, "%H:%M"));
         {
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(640.0, 480.0))
-                .build_ui(|ui| band(ui, &model, &project, &thread, &mut effects));
-            harness.get_by_label(&band_label).click();
+                .build_ui(|ui| trigger(ui, &model, &project, &thread, &mut effects));
+            harness.get_by_label("Reminders").click();
             harness.run_steps(2);
             harness.get_by_label(EXPLANATION);
             harness.get_by_label("Held: archived");

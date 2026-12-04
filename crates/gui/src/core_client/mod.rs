@@ -674,15 +674,18 @@ impl CoreClientScreen {
                 execution.want_model(thread, run, live);
             }
         }
-        // The runs the Subagents tab stacks or has open, not each finished one it offers.
+        // The runs the Agents tab stacks or has open, not each finished one it offers. Only
+        // the open run's heading names a model: a stacked pane's does not.
         for (thread, run) in subagents.shown_runs() {
             if execution.run_name(run).is_none() {
                 execution.want_name(thread.clone(), run.clone());
             }
-            if execution.run_model(run).is_none() {
-                let live = live(&shared.cache, run);
-                execution.want_model(thread.clone(), run.clone(), live);
-            }
+        }
+        if let Some((thread, run)) = subagents.open_owned()
+            && execution.run_model(run).is_none()
+        {
+            let live = live(&shared.cache, run);
+            execution.want_model(thread.clone(), run.clone(), live);
         }
     }
 
@@ -1230,7 +1233,32 @@ impl CoreClientScreen {
             self.run_tabs
                 .prune_hidden(|thread| threads.contains_key(thread.as_str()));
         }
-        let released = self.subagents.sync(self.selected.as_ref(), &shared.cache);
+        let released = {
+            let lanes_shown = shared.features.is_shown(
+                features::FeatureId::Lanes,
+                shared.connected,
+                &shared.capabilities,
+            );
+            let lanes = shared
+                .features
+                .lanes()
+                .filter(|_| lanes_shown)
+                .map(|lanes| lanes as &dyn subagent_panes::scope::LaneSource);
+            self.subagents
+                .sync(self.selected.as_ref(), &shared.cache, lanes)
+        };
+        let lane_intents = self.subagents.take_intents();
+        // Only a connected client reads lanes for the tab; the lookups come again while a
+        // lane is unread, so none is lost by dropping them here.
+        if shared.connected
+            && !lane_intents.is_empty()
+            && let Some(lanes) = shared.features.lanes_mut()
+        {
+            for intent in lane_intents {
+                lanes.enqueue_sidebar(intent);
+            }
+            ui.ctx().request_repaint();
+        }
         if shared.connected {
             Self::follow_subagents(&self.subagents, &mut self.run_tabs, &mut shared);
         }
@@ -1434,6 +1462,10 @@ impl CoreClientScreen {
                 });
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
+            self.attention.observe_listed(
+                self.subagents.finished().iter().map(|entry| &entry.run),
+                &s.cache,
+            );
             // Whether the Subagents tab is drawn is found out again by this frame's dock.
             self.subagents.begin_frame();
             let mut viewer = shell::Viewer {
