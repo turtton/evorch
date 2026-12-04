@@ -1979,9 +1979,10 @@ fn the_shield_dialog_tells_following_own_and_carried_over_apart() {
 // Given: thr-1 following a global Auto, with the dialog open
 // When: Auto is chosen (what it already follows), then, on a thread holding Deny of its own,
 //       Deny again, Yolo, and "Follow the global setting"
-// Then: choosing the value already followed still pins the thread, choosing what the thread
-//       already holds sends nothing, and Reset sends no value; each request quotes the revision
-//       the dialog was read at
+// Then: choosing the value already followed still pins the thread, and so does choosing what the
+//       thread already holds (it also becomes the project's next default, which another thread
+//       may have changed: the core settles that a no-op changes nothing), and Reset sends no
+//       value; each request quotes the revision the dialog was read at
 #[test]
 fn a_choice_in_the_dialog_pins_or_releases_this_thread_only() {
     use SandboxEscalationMode::{Auto, Off, Yolo};
@@ -2012,7 +2013,10 @@ fn a_choice_in_the_dialog_pins_or_releases_this_thread_only() {
         )
     );
 
+    // Another thread made Yolo the project's next default meanwhile; this thread's Deny,
+    // chosen again, is what the next thread starts with once more.
     let mut screen = review_screen(size, Auto, Some((Off, Explicit)));
+    NEW_THREAD_DEFAULT.with_borrow_mut(|default| *default = Some(review_value(Yolo)));
     open_shield(
         &mut screen,
         "Sandbox review: Deny, own setting for this thread",
@@ -2024,7 +2028,17 @@ fn a_choice_in_the_dialog_pins_or_releases_this_thread_only() {
             "Deny \u{2014} Block calls that need escalation",
         )
         .click();
-    assert!(review_sets(&mut screen).is_empty(), "it already holds Deny");
+    let sets = review_sets(&mut screen);
+    let [set] = sets.as_slice() else {
+        panic!("choosing the held Deny again is still said: {sets:?}");
+    };
+    assert_eq!(set.value, Some(review_value(Off)));
+
+    let mut screen = review_screen(size, Auto, Some((Off, Explicit)));
+    open_shield(
+        &mut screen,
+        "Sandbox review: Deny, own setting for this thread",
+    );
     screen
         .harness
         .get_by_role_and_label(

@@ -112,6 +112,66 @@ pub(super) fn creation(pane: &ConversationPane, thread: &ThreadId) -> Option<New
 
 pub(super) const WAITING_FOR_DEFAULT: &str =
     "Reading the project's sandbox review default. The message is sent as soon as it is known.";
+pub(super) const DRAFT_CHANGED_WHILE_WAITING: &str = "The message changed while the project's sandbox review default was read, so it was not sent. Send it again.";
+pub(super) const YOLO_DEFAULT_APPEARED: &str = "The project's default is Yolo, so this starts in Yolo (see the warning). Send it again to start it.";
+
+/// A message sent before the project's default was known, as it was when it was sent: the
+/// draft's revision, its files and its role. It is released only while all three are
+/// unchanged.
+pub(in crate::core_client) struct WaitingSend {
+    pub thread: ThreadId,
+    pub revision: u64,
+    pub attachments: Vec<workbench_protocol::ids::AttachmentId>,
+    pub role: workbench_protocol::commands::ComposerRole,
+    /// A `/run`: the new thread takes the project's default whatever this screen chose.
+    pub inherits: bool,
+}
+
+/// The first message of `thread` waits for the project's default.
+pub(super) fn wait_for_default(
+    pane: &mut ConversationPane,
+    thread: &ThreadId,
+    revision: u64,
+    attachments: Vec<workbench_protocol::ids::AttachmentId>,
+    role: workbench_protocol::commands::ComposerRole,
+    inherits: bool,
+) {
+    pane.notice(thread, WAITING_FOR_DEFAULT.into());
+    pane.review_send_waiting = Some(WaitingSend {
+        thread: thread.clone(),
+        revision,
+        attachments,
+        role,
+        inherits,
+    });
+}
+
+/// What a `/run` creates its thread against: the project's default as this screen shows it.
+pub(super) fn inherited(pane: &ConversationPane) -> Option<NewThreadReview> {
+    Some(NewThreadReview::Inherit {
+        expected_default: pane.review.default?,
+    })
+}
+
+/// The default needed for the message is known.
+pub(super) fn default_known(pane: &ConversationPane, thread: &ThreadId, inherits: bool) -> bool {
+    if inherits {
+        inherited(pane).is_some()
+    } else {
+        creation(pane, thread).is_some()
+    }
+}
+
+fn yolo(value: Option<SandboxEscalationFeature>) -> bool {
+    value.is_some_and(|value| value.mode == SandboxEscalationMode::Yolo)
+}
+
+/// The message would start in a Yolo the person has not been shown: the default only became
+/// known after the message was sent.
+pub(super) fn unseen_yolo(pane: &ConversationPane, thread: &ThreadId, inherits: bool) -> bool {
+    (inherits || !pane.draft_reviews.contains_key(thread.as_str()))
+        && pane.review.default.is_some_and(yolo)
+}
 
 fn label(value: SandboxEscalationFeature) -> String {
     let name = review_mode_name(value.mode);
@@ -202,11 +262,17 @@ pub(super) fn carried_yolo_notice(
     io: &ConversationIo<'_>,
     thread: &ThreadId,
     exists: bool,
+    draft: &str,
 ) {
-    let Some(now) = standing(pane, io, thread, exists) else {
-        return;
-    };
-    if now.source != Source::Carried || now.value.mode != SandboxEscalationMode::Yolo {
+    let carried = standing(pane, io, thread, exists).is_some_and(|now| {
+        now.source == Source::Carried && now.value.mode == SandboxEscalationMode::Yolo
+    });
+    // A `/run` starts another thread, which takes the project's default.
+    let run = matches!(
+        crate::composer_input::slash::parse_input(draft),
+        crate::composer_input::slash::ComposerInput::Command { spec, .. } if spec.name == "run"
+    ) && pane.review.default.is_some_and(yolo);
+    if !carried && !run {
         return;
     }
     let notice = ui.add(
@@ -334,19 +400,13 @@ pub(super) fn dialog(
     }
     if let Some(value) = choice {
         if exists {
-            // Nothing to say when the thread already holds exactly this choice.
-            let unchanged = value.is_some_and(|value| {
-                seen.is_some_and(|held| {
-                    held.origin == ThreadReviewOrigin::Explicit && held.value == value
-                })
+            // Choosing what the thread already holds is still said: it also becomes the project's
+            // next default, and the core settles that a no-op changes nothing.
+            effects.push(Effect::SandboxReview {
+                thread: thread.clone(),
+                value,
+                seen,
             });
-            if !unchanged {
-                effects.push(Effect::SandboxReview {
-                    thread: thread.clone(),
-                    value,
-                    seen,
-                });
-            }
         } else {
             pane.draft_reviews.insert(
                 thread.to_string(),

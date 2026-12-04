@@ -313,6 +313,10 @@ impl AgentRuntime {
         brief: LaneBrief,
         plan: Option<&crate::conversation_plan::lane_link::LanePlanRequest<'_>>,
     ) -> Result<LaneOpened, LaneError> {
+        // Held for the whole opening so a restart cannot begin between the ledger and the start.
+        // The lane's review setting is settled inside it (`settle_lane_review`); that only takes
+        // the sidebar lock for a bounded number of tries (host side), never waits on it without
+        // a limit, and nothing here waits on this gate while holding that lock.
         let _manual = self
             .shared
             .quiesce

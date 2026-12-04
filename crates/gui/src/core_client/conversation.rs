@@ -87,7 +87,7 @@ pub struct ConversationPane {
     /// The conversation whose sandbox review dialog is open.
     review_dialog: Option<ThreadId>,
     /// The new conversation whose first message waits for the project's sandbox review default.
-    review_send_waiting: Option<ThreadId>,
+    review_send_waiting: Option<review::WaitingSend>,
     /// The question groups shown here and in the Questions tab: drafts, the question in
     /// front of each group and what was sent.
     pub(super) questions: super::questions::QuestionsState,

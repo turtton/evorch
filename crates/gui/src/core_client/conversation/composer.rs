@@ -270,7 +270,14 @@ pub(super) fn composer(
                 if shield_pressed {
                     pane.review_dialog = Some(thread.clone());
                 }
-                super::review::carried_yolo_notice(ui, pane, io, thread, exists);
+                super::review::carried_yolo_notice(
+                    ui,
+                    pane,
+                    io,
+                    thread,
+                    exists,
+                    io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
+                );
                 super::review::dialog(ui, pane, io, project, thread, exists, effects);
                 let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
                 if !lists.is_empty() {
@@ -422,27 +429,14 @@ pub(super) fn composer(
         ui.ctx().request_discard("composer input rows changed");
         ui.ctx().request_repaint();
     }
-    // A message sent before the project's default was known goes out once it is, as the person
-    // asked; leaving the screen or a thread that exists now drops the wish.
-    if pane
-        .review_send_waiting
-        .as_ref()
-        .is_some_and(|waiting| waiting != thread)
-        || io.cache.threads.contains_key(thread.as_str())
-    {
-        pane.review_send_waiting = None;
-    }
-    if pane.review_send_waiting.is_some() && super::review::creation(pane, thread).is_some() {
-        pane.review_send_waiting = None;
-        submit(
-            pane,
-            io,
-            project,
-            thread,
-            activity.role(pane.composer_role),
-            effects,
-        );
-    }
+    release_waiting_send(
+        pane,
+        io,
+        project,
+        thread,
+        activity.role(pane.composer_role),
+        effects,
+    );
     // The panel below the transcript is sized from the last pass, so a list of
     // completions or files that appears or goes is laid out again at once instead of
     // spilling under the panels beneath it for a frame.
@@ -688,6 +682,56 @@ pub(in crate::core_client) fn explain(
     start_btw(pane, thread, ask.question, None, effects);
 }
 
+/// A message sent before the project's sandbox review default was known: it goes out once the
+/// default is known, exactly as it was when the person sent it. A changed draft, a Yolo default
+/// that was not shown yet, or leaving the screen cancels it; a send that is not allowed right
+/// now (files still arriving, a model choice being saved) stays queued.
+fn release_waiting_send(
+    pane: &mut ConversationPane,
+    io: &mut ConversationIo<'_>,
+    project: &ProjectId,
+    thread: &ThreadId,
+    role: ComposerRole,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(waiting) = pane.review_send_waiting.as_ref() else {
+        return;
+    };
+    if waiting.thread != *thread || io.cache.threads.contains_key(thread.as_str()) {
+        pane.review_send_waiting = None;
+        return;
+    }
+    let draft = io.drafts.get(thread.as_str());
+    let attached: Vec<_> = io
+        .attachment_drafts
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
+        .collect();
+    if draft.is_none_or(|draft| draft.revision != waiting.revision)
+        || attached != waiting.attachments
+        || role != waiting.role
+    {
+        pane.review_send_waiting = None;
+        pane.notice(thread, super::review::DRAFT_CHANGED_WHILE_WAITING.into());
+        return;
+    }
+    if !super::review::default_known(pane, thread, waiting.inherits) {
+        return;
+    }
+    if super::review::unseen_yolo(pane, thread, waiting.inherits) {
+        pane.review_send_waiting = None;
+        pane.notice(thread, super::review::YOLO_DEFAULT_APPEARED.into());
+        return;
+    }
+    if pane.model_saving || !io.can_send(thread.as_str()) {
+        return;
+    }
+    pane.review_send_waiting = None;
+    submit(pane, io, project, thread, role, effects);
+}
+
 /// Carries out a slash command, or sends the draft as a message.
 fn submit(
     pane: &mut ConversationPane,
@@ -696,13 +740,20 @@ fn submit(
     thread: &ThreadId,
     role: ComposerRole,
     effects: &mut Vec<Effect>,
-) {
+) -> bool {
     if pane.model_saving {
-        return;
+        return false;
     }
     let exists = io.cache.threads.contains_key(thread.as_str());
+    let attachments: Vec<_> = io
+        .attachment_drafts
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
+        .collect();
     let Some(draft) = io.drafts.get_mut(thread.as_str()) else {
-        return;
+        return false;
     };
     let ctx = Ctx {
         project,
@@ -718,9 +769,15 @@ fn submit(
         Outcome::Command(mut command) => {
             if let Command::Conversation(ConversationCommand::CreateGoal(goal)) = &mut *command {
                 let Some(review) = super::review::creation(pane, thread) else {
-                    pane.notice(thread, super::review::WAITING_FOR_DEFAULT.into());
-                    pane.review_send_waiting = Some(thread.clone());
-                    return;
+                    super::review::wait_for_default(
+                        pane,
+                        thread,
+                        draft.revision,
+                        attachments,
+                        role,
+                        false,
+                    );
+                    return false;
                 };
                 goal.thread_review = Some(review);
             }
@@ -729,36 +786,49 @@ fn submit(
                 draft: Some((thread.to_string(), draft.revision)),
             }));
             pane.notices.remove(thread.as_str());
-            return;
+            return true;
         }
         Outcome::Help(text) => {
             clear(draft);
             pane.notice(thread, text);
-            return;
+            return false;
         }
         Outcome::Usage(text) => {
             pane.notice(thread, text);
-            return;
+            return false;
         }
         Outcome::NewConversation => {
             clear(draft);
             pane.navigation = Some(Navigation::NewConversation(project.clone()));
-            return;
+            return false;
         }
         Outcome::Btw(_) if pane.btw_asking => {
             pane.notice(thread, BTW_BUSY.into());
-            return;
+            return false;
         }
         // The draft goes when the core accepts, and a refusal keeps it; the card is
         // registered first so that its read follows the command.
         Outcome::Btw(question) => {
             let draft = Some((thread.to_string(), draft.revision));
             start_btw(pane, thread, question, draft, effects);
-            return;
+            return false;
         }
         // A Worker in a thread of its own: the screen stays on this one, and the files
         // wait for the next message.
         Outcome::Run(text) => {
+            // The new thread takes the project's default, not this screen's choice: the default
+            // shown here is what it is created against, and none known means none started.
+            let Some(review) = super::review::inherited(pane) else {
+                super::review::wait_for_default(
+                    pane,
+                    thread,
+                    draft.revision,
+                    attachments,
+                    role,
+                    true,
+                );
+                return false;
+            };
             let chat = SendChat {
                 project: project.clone(),
                 thread: ThreadId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
@@ -769,7 +839,7 @@ fn submit(
                 attachments: Vec::new(),
                 model_preference: None,
                 fork_seed: None,
-                thread_review: None,
+                thread_review: Some(review),
             };
             effects.push(Effect::send(Action::Command {
                 command: Command::Conversation(ConversationCommand::CreateExecution(chat)),
@@ -777,16 +847,9 @@ fn submit(
             }));
             pane.notices.remove(thread.as_str());
             pane.notice(thread, RUN_STARTED.into());
-            return;
+            return true;
         }
     }
-    let attachments: Vec<_> = io
-        .attachment_drafts
-        .get(thread.as_str())
-        .into_iter()
-        .flatten()
-        .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
-        .collect();
     let mut unlisted = false;
     let known = pane.skills.project.as_ref() == Some(project);
     let state = pane.skills.state.as_ref().filter(|_| known);
@@ -800,20 +863,19 @@ fn submit(
         SkillSend::Wait => {
             effects.push(Effect::RefreshSkills(project.clone()));
             pane.notice(thread, WAITING_FOR_SKILLS.into());
-            return;
+            return false;
         }
         SkillSend::TooMany => {
             pane.notice(thread, TOO_MANY_SKILLS.into());
-            return;
+            return false;
         }
     };
     let thread_review = if exists {
         None
     } else {
         let Some(review) = super::review::creation(pane, thread) else {
-            pane.notice(thread, super::review::WAITING_FOR_DEFAULT.into());
-            pane.review_send_waiting = Some(thread.clone());
-            return;
+            super::review::wait_for_default(pane, thread, draft.revision, attachments, role, false);
+            return false;
         };
         Some(review)
     };
@@ -849,6 +911,7 @@ fn submit(
     if unlisted {
         pane.notice(thread, SKILLS_UNLISTED.into());
     }
+    true
 }
 
 #[cfg(test)]

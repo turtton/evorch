@@ -730,6 +730,19 @@ fn an_unread_default_is_not_shown_as_following_the_global_setting() {
     assert_eq!(screen.draft_of(&screen.new_thread_of("proj-2")), "hello");
 
     // The default arrives: the message the person asked for goes out by itself, once.
+    deliver_defaults(&mut screen, asked);
+    let sent = commands_of(screen.settle());
+    assert_eq!(
+        creation_of(&sent),
+        Some(NewThreadReview::Inherit {
+            expected_default: None
+        })
+    );
+}
+
+/// Answers the queries the screen asked, as the fixture does: the default it holds is the one
+/// the screen learns.
+fn deliver_defaults(screen: &mut Screen, asked: Vec<Action>) {
     for action in asked {
         if let Action::Feature(FeatureAction {
             feature: FeatureId::Workspace,
@@ -752,11 +765,112 @@ fn an_unread_default_is_not_shown_as_following_the_global_setting() {
                 .reply(FeatureId::Workspace, tag, reply);
         }
     }
+}
+
+/// A message sent while the project's default is not known yet, and what the screen asked then.
+fn send_before_the_default_is_known(text: &str) -> (Screen, Vec<Action>) {
+    let mut screen = review_window(egui::vec2(1440.0, 900.0), None);
+    screen.harness.get_by_label("New thread in website").click();
+    screen.harness.run_steps(3);
+    screen.type_in_composer(text);
+    screen.press(Key::Enter);
+    screen.harness.run_steps(3);
+    let asked: Vec<Action> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();
+    assert!(
+        asked
+            .iter()
+            .all(|action| !matches!(action, Action::Command { .. })),
+        "the message waits for the default"
+    );
+    (screen, asked)
+}
+
+// Given: a first message sent before the project's default was known
+// When: the draft is edited while the core has not answered, and the answer arrives
+// Then: nothing is sent (not the edited text either), the edited draft stays, the person is told
+//       so, and sending it again goes out with exactly what is then in the composer
+#[test]
+fn a_message_edited_while_the_default_was_read_is_not_sent() {
+    let (mut screen, asked) = send_before_the_default_is_known("hello");
+    let thread = screen.new_thread_of("proj-2");
+    screen.type_in_composer(" and more");
+    NEW_THREAD_DEFAULT.with_borrow_mut(|held| *held = Some(composer::review_value(Auto)));
+    deliver_defaults(&mut screen, asked);
+    let sent = commands_of(screen.settle());
+    assert!(sent.is_empty(), "the draft changed: {sent:?}");
+    assert_eq!(screen.draft_of(&thread), "hello and more");
+    screen
+        .harness
+        .get_by_label_contains("The message changed while the project's sandbox review default");
+    screen.press(Key::Enter);
+    let sent = commands_of(screen.settle());
+    let [Command::Conversation(ConversationCommand::CreateExecution(chat))] = sent.as_slice()
+    else {
+        panic!("one creation expected: {sent:?}");
+    };
+    assert_eq!(chat.text, "hello and more");
+}
+
+// Given: a first message sent before the project's default was known
+// When: the answer says the project's next thread starts in Yolo
+// Then: nothing is sent, the Yolo warning and the draft stay, and sending it again goes out
+//       against the Yolo default that was shown
+#[test]
+fn a_yolo_default_that_turns_up_after_sending_is_shown_before_anything_starts() {
+    let (mut screen, asked) = send_before_the_default_is_known("hello");
+    let thread = screen.new_thread_of("proj-2");
+    NEW_THREAD_DEFAULT.with_borrow_mut(|held| *held = Some(composer::review_value(Yolo)));
+    deliver_defaults(&mut screen, asked);
+    let sent = commands_of(screen.settle());
+    assert!(
+        sent.is_empty(),
+        "a Yolo nobody saw does not start: {sent:?}"
+    );
+    assert_eq!(screen.draft_of(&thread), "hello");
+    screen
+        .harness
+        .get_by_label_contains("Warning: starts in Yolo");
+    screen
+        .harness
+        .get_by_label_contains("The project's default is Yolo");
+    screen.press(Key::Enter);
     let sent = commands_of(screen.settle());
     assert_eq!(
         creation_of(&sent),
         Some(NewThreadReview::Inherit {
-            expected_default: None
+            expected_default: Some(composer::review_value(Yolo))
         })
     );
+}
+
+// Given: a project whose next thread starts in Yolo, on its new-conversation screen
+// When: "/run fix it" is typed and sent
+// Then: the Yolo warning is shown while it is typed, and the Worker thread is created against
+//       the default that was shown; without a known default nothing is started
+#[test]
+fn run_warns_of_the_yolo_it_inherits_and_creates_against_the_default_shown() {
+    let mut screen = review_window(egui::vec2(1440.0, 900.0), Some(Yolo));
+    screen.open_new_conversation("evorch");
+    screen.type_in_composer("/run fix it");
+    screen
+        .harness
+        .get_by_label_contains("Warning: starts in Yolo");
+    screen.press(Key::Enter);
+    let sent = commands_of(screen.settle());
+    let [Command::Conversation(ConversationCommand::CreateExecution(chat))] = sent.as_slice()
+    else {
+        panic!("one creation expected: {sent:?}");
+    };
+    assert_eq!(chat.text, "fix it");
+    assert_eq!(
+        chat.thread_review,
+        Some(NewThreadReview::Inherit {
+            expected_default: Some(composer::review_value(Yolo))
+        })
+    );
+
+    let (screen, _asked) = send_before_the_default_is_known("/run fix it");
+    screen
+        .harness
+        .get_by_label_contains("Reading the project's sandbox review default");
 }
