@@ -387,7 +387,7 @@ pub(crate) fn refuse_limit_defined_in_another_layer(
     Err(invalid_field(
         &format!("providers.{name}.{KEY}"),
         &format!(
-            "this limit is also set in {places}, so it cannot be changed from the settings screen without leaving that definition in force; edit it by hand in {} and in the other place",
+            "this limit is also set in {places}, so it cannot be changed, removed or carried over to a new name from the settings screen without leaving that definition behind; edit it by hand in {} and in the other place",
             path.file_name().map_or_else(
                 || "the configuration file".into(),
                 |name| name.to_string_lossy()

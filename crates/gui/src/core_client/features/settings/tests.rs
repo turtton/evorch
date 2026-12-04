@@ -3540,3 +3540,177 @@ mod account {
 }
 
 mod initial_routing_review;
+// ---- the Max concurrent requests field of a provider the form cannot write back ----
+
+const LIMIT_LABEL: &str = "Max concurrent requests";
+
+/// A read-only OpenAI API profile `local` (capped at 3) beside the editable `other`, read at `a`.
+fn loaded_with_read_only_limit() -> Harness<'static, Screen> {
+    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let first = asked(&mut screen);
+    let mut openai = provider("local");
+    openai.kind = ProviderKind::Openai;
+    openai.base_url = "https://api.openai.com/v1".into();
+    openai.max_concurrent_requests = Some(3);
+    let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
+        snapshot('a', 'a')
+    else {
+        unreachable!()
+    };
+    snapshot.providers = vec![openai, provider("other")];
+    answer(
+        &mut screen,
+        first[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(snapshot)))),
+    );
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    select_provider(&mut screen, "local");
+    screen
+}
+
+fn type_limit(screen: &mut Harness<'static, Screen>, text: &str) {
+    use egui::{Key, Modifiers};
+    screen
+        .get_by_role_and_label(Role::TextInput, LIMIT_LABEL)
+        .focus();
+    screen.run_steps(2);
+    screen.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    screen.run_steps(2);
+    screen
+        .get_by_role_and_label(Role::TextInput, LIMIT_LABEL)
+        .type_text(text);
+    screen.run_steps(4);
+}
+
+fn limit_save(
+    action: &crate::core_client::features::FeatureAction,
+) -> workbench_protocol::namespaces::settings::SaveProviderRequestLimit {
+    let SettingsCommand::SaveProviderRequestLimit(save) = settings_command(action).clone() else {
+        panic!("a limit save was expected");
+    };
+    save
+}
+
+/// Another client changed the file: this screen reads `saved` with the same providers.
+fn read_other_clients_change(screen: &mut Harness<'static, Screen>, saved: char) {
+    screen.state_mut().feature.reset();
+    let read = settings_asked(screen);
+    assert_eq!(read.len(), 1);
+    let mut openai = provider("local");
+    openai.kind = ProviderKind::Openai;
+    openai.max_concurrent_requests = Some(3);
+    answer_provider_read(screen, &read[0], saved, openai);
+    screen.run_steps(2);
+}
+
+// Given: the limit field of a read-only provider, edited at revision `a`
+// When: another client's change `b` is read, and the field is saved as it is, and then
+//       reopened on the newest settings and saved again
+// Then: the screen warns that saving will be refused and offers a re-read; the first save quotes
+//       `a` (so the core refuses it as stale and the other client's change is kept); a stale
+//       refusal leaves the typed text and the way to re-read; the re-read drops the text, and
+//       the next save quotes `b`
+#[test]
+fn a_limit_of_a_read_only_provider_saves_against_the_revision_it_was_opened_from() {
+    let mut screen = loaded_with_read_only_limit();
+    type_limit(&mut screen, "7");
+    read_other_clients_change(&mut screen, 'b');
+    screen.get_by_label("Reopen with the latest settings");
+    assert!(
+        screen
+            .query_all_by_label_contains("saving will be refused")
+            .next()
+            .is_some()
+    );
+    assert!(
+        screen.query_all_by_value("7").next().is_some(),
+        "what was typed is kept while a newer snapshot is read"
+    );
+
+    screen.get_by_label("Save limit").click();
+    let sent = asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    let save = limit_save(&sent[0]);
+    assert_eq!(save.expected_revision, revision('a'));
+    assert_eq!(save.max_concurrent_requests, Some(7));
+    let mut stale = view(
+        &save.operation_id,
+        SettingsOperationKind::SaveProviderRequestLimit,
+        OperationState::Failed {
+            code: ErrorCode::StaleRevision,
+        },
+    );
+    stale.message = Some("the settings changed since this revision".into());
+    screen.state_mut().feature.event(&completed(stale));
+    screen.run_steps(4);
+    let _ = asked(&mut screen);
+    screen.get_by_label("Reopen with the latest settings");
+    assert!(screen.query_all_by_value("7").next().is_some());
+
+    screen
+        .get_by_label("Reopen with the latest settings")
+        .click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .query_all_by_label_contains("Reopen with the latest settings")
+            .next()
+            .is_none()
+    );
+    assert!(screen.query_all_by_value("3").next().is_some());
+    type_limit(&mut screen, "9");
+    screen.get_by_label("Save limit").click();
+    let sent = asked(&mut screen);
+    assert_eq!(limit_save(&sent[0]).expected_revision, revision('b'));
+}
+
+// Given: a limit typed into the field of a read-only provider and not saved
+// When: another provider is chosen, the modal is closed, and the text is discarded
+// Then: the list stays on the provider and the close asks first, as for an edited form; after
+//       Discard limit both are free again
+#[test]
+fn an_unsaved_limit_of_a_read_only_provider_blocks_leaving_and_asks_before_closing() {
+    let mut screen = loaded_with_read_only_limit();
+    screen.get_by_role_and_label(Role::Button, "other").click();
+    screen.run();
+    screen.get_by_role_and_label(Role::Button, "local").click();
+    screen.run();
+    screen.get_by_label(LIMIT_LABEL);
+
+    type_limit(&mut screen, "7");
+    assert!(
+        screen
+            .get_by_role_and_label(Role::Button, "other")
+            .accesskit_node()
+            .is_disabled(),
+        "another provider cannot be chosen over unsaved text"
+    );
+    let feature = screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .expect("the settings feature");
+    feature.request_close();
+    assert!(feature.confirm_close, "the close asks first");
+    assert!(feature.modal.is_some(), "and the modal stays");
+    feature.confirm_close = false;
+
+    screen.get_by_label("Discard limit").click();
+    screen.run_steps(4);
+    assert!(screen.query_all_by_value("3").next().is_some());
+    assert!(
+        !screen
+            .get_by_role_and_label(Role::Button, "other")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let feature = screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .expect("the settings feature");
+    feature.request_close();
+    assert!(!feature.confirm_close);
+    assert!(feature.modal.is_none(), "an unedited field closes at once");
+}

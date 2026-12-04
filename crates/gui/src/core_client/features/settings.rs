@@ -407,6 +407,7 @@ impl SettingsFeature {
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;
+        self.limit_edit = None;
         // Typed and not saved in Compaction is dropped with the modal: the next one is made from
         // the saved values. A save still running keeps the draft its answer is for.
         self.compaction_close();
@@ -458,7 +459,7 @@ impl SettingsFeature {
         );
         self.saving.remove(id);
         self.quiet_refreshes.remove(id);
-        self.finish_request_limit_save(id);
+        self.finish_request_limit_save(id, false);
         self.provider_quoted.remove(id);
         if let Some((epoch, save)) = self.modal_saves.remove(id)
             && epoch == self.modal_epoch
@@ -585,7 +586,7 @@ impl SettingsFeature {
         }
         if state.is_final() {
             self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
-            self.finish_request_limit_save(&id);
+            self.finish_request_limit_save(&id, state == OperationState::Ready);
         }
         match state {
             OperationState::Pending => {}
@@ -731,6 +732,10 @@ impl SettingsFeature {
             SettingsCommand::DeleteProvider(delete) => {
                 self.provider_quoted
                     .insert(id.clone(), delete.expected_revision.clone());
+            }
+            SettingsCommand::SaveProviderRequestLimit(save) => {
+                self.provider_quoted
+                    .insert(id.clone(), save.expected_revision.clone());
             }
             _ => {}
         }
@@ -985,6 +990,7 @@ impl Feature for SettingsFeature {
                             modal.refresh_ended(&id, Some(error.message.clone()));
                         }
                         self.finish_provider_save(&id, false, None);
+                        self.finish_request_limit_save(&id, false);
                     }
                 }
             },

@@ -211,3 +211,58 @@ async fn the_limit_of_a_provider_only_a_drop_in_defines_is_refused() {
     assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
     assert_eq!(f.file(), before);
 }
+
+fn renamed_with_limit(name: &str, limit: Option<u32>) -> ProviderInput {
+    let mut input = with_limit(limit);
+    if let ProviderInput::OpenaiCompatible { name: slot, .. } = &mut input {
+        *slot = name.into();
+    }
+    input
+}
+
+// Given: a limit that a drop-in defines under the name `local`
+// When: the provider is renamed with the limit the form shows (the effective one, unchanged)
+// Then: it is refused naming the key and the drop-in, and nothing is written; a limit that the
+//       file itself has goes with the provider to its new name
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_does_not_leave_another_layers_limit_behind() {
+    let mut f = Fixture::new(OPENAI);
+    drop_in(
+        &mut f,
+        "limits",
+        "[providers.local]\nmax_concurrent_requests = 2\n",
+    )
+    .await;
+    let before = f.file();
+    let state = edit(
+        &mut f,
+        "rename",
+        "local",
+        renamed_with_limit("moved", Some(2)),
+    )
+    .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
+    let message = f.message.clone().unwrap_or_default();
+    assert!(
+        message.contains("max_concurrent_requests") && message.contains("limits.toml"),
+        "{message}"
+    );
+    assert_eq!(f.file(), before);
+
+    let own = OPENAI.replace(
+        "[providers.local]\n",
+        "[providers.local]\nmax_concurrent_requests = 5\n",
+    );
+    let mut f = Fixture::new(&own);
+    assert_eq!(limit_of(&f, "local"), Some(5));
+    let state = edit(
+        &mut f,
+        "rename",
+        "local",
+        renamed_with_limit("moved", Some(5)),
+    )
+    .await;
+    assert_eq!(state, OperationState::Ready);
+    assert_eq!(limit_of(&f, "moved"), Some(5));
+    assert!(f.snapshot().providers.iter().all(|p| p.name != "local"));
+}

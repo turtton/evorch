@@ -666,7 +666,10 @@ impl ConfigStore {
             .or(Some(name))
             .and_then(|profile| before.as_ref()?.providers.get(profile))
             .and_then(|profile| profile.max_concurrent_requests);
-        let limit_edit = (requested != current).then_some(requested);
+        // A rename leaves what another layer defines under the old name behind (the limit would
+        // vanish from the profile), so it is checked even when the value is the same.
+        let renamed = original_name.is_some_and(|original| original != name);
+        let limit_edit = (requested != current || renamed).then_some(requested);
         let revision = self.typed_save(expected, |options, path| {
             let context = config::LayeredSaveContext::new(options);
             let context = match limit_edit {

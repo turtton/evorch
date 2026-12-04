@@ -921,22 +921,32 @@ fn save_work_of_every_kind(
     path: &Path,
     kind: &str,
 ) -> Result<(), ConfigError> {
+    save_work_as(context, path, kind, "work")
+}
+
+/// The same, as the provider `name` that was `work` before.
+fn save_work_as(
+    context: &config::LayeredSaveContext<'_>,
+    path: &Path,
+    kind: &str,
+    name: &str,
+) -> Result<(), ConfigError> {
     match kind {
         "openai-compatible" => {
             let mut input = input();
-            input.name = "work".into();
+            input.name = name.into();
             context.save_openai_compatible_provider_edit(path, &input, Some("work"))
         }
         "anthropic" => context.save_anthropic_provider_edit(
             path,
-            &claude_api_input("work"),
+            &claude_api_input(name),
             Some("work"),
             config::UnchangedKeys::default(),
         ),
         "codex" => context.save_codex_provider_edit(
             path,
             &config::CodexProviderInput {
-                name: "work".into(),
+                name: name.into(),
                 account: "work".into(),
                 base_url: "https://chatgpt.com/backend-api/codex".into(),
                 models: vec![ModelEntryConfig::enabled("gpt-5-codex")],
@@ -948,7 +958,7 @@ fn save_work_of_every_kind(
         "subscription" => context.save_subscription_provider_edit(
             path,
             &config::SubscriptionProviderInput {
-                name: "work".into(),
+                name: name.into(),
                 provider_type: ProviderTypeConfig::Cursor,
                 account: "work".into(),
                 base_url: "https://api2.cursor.sh".into(),
@@ -1141,4 +1151,55 @@ default_model = \"gpt-5\"\n";
         .to_string();
     assert!(error.contains("providers.other"), "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+}
+
+// Given: a provider of each kind that a drop-in gives a limit of 2 under its name
+// When: it is renamed, the value being the one that is effective (so nothing "changes")
+// Then: the rename is refused, naming the key and the drop-in, and the file is untouched; a
+//       provider without another layer's limit keeps the limit of its file through a rename
+#[test]
+fn a_rename_is_refused_while_another_layer_defines_the_limit_under_the_old_name() {
+    for kind in ["openai-compatible", "anthropic", "codex", "subscription"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".agents/evorch/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let options = layered_options(tmp.path());
+        let plain = config::LayeredSaveContext::new(&options);
+        save_work_of_every_kind(&plain, &path, kind).unwrap();
+
+        // A limit of the file itself goes with the profile.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "[providers.work]",
+                "[providers.work]\nmax_concurrent_requests = 5",
+            ),
+        )
+        .unwrap();
+        let same = config::LayeredSaveContext::new(&options)
+            .with_max_concurrent_requests(std::num::NonZeroU32::new(5));
+        save_work_as(&same, &path, kind, "renamed")
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(limit_of(tmp.path(), "renamed"), Some(5), "{kind}");
+
+        // Another layer's limit stays behind under the old name: refused.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text = text.replace("renamed", "work");
+        text = text.replace("max_concurrent_requests = 5\n", "");
+        std::fs::write(&path, text).unwrap();
+        write_drop_in(tmp.path(), LIMIT_DROP_IN);
+        let before = std::fs::read(&path).unwrap();
+        let effective = config::LayeredSaveContext::new(&options)
+            .with_max_concurrent_requests(std::num::NonZeroU32::new(2));
+        let error = save_work_as(&effective, &path, kind, "renamed")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("providers.work.max_concurrent_requests")
+                && error.contains("limit.toml"),
+            "{kind}: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{kind}");
+    }
 }

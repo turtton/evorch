@@ -176,6 +176,7 @@ impl SettingsFeature {
                     .view()
                     .is_some_and(|view| self.auth.login_of(&view.name)),
                 auth_busy: self.auth.busy(),
+                limit_edited: self.limit_edit_dirty(),
             },
         )
     }
@@ -719,12 +720,12 @@ impl SettingsFeature {
             }
         };
         ui.label(format!("Credential: {credential}"));
-        let revision = state.list.map(|list| list.revision.clone());
-        let savable = revision.is_some() && !self.waiting_for_saved_write();
-        if self.request_limit_section(ui, view, savable)
-            && let Some(revision) = revision
-        {
-            self.save_request_limit(ctx, &view.name, revision);
+        if let Some(list) = state.list {
+            match self.request_limit_section(ui, view, &list.revision) {
+                Some(request_limit::LimitAction::Save) => self.save_request_limit(ctx, &view.name),
+                Some(request_limit::LimitAction::Reopen) => self.limit_edit = None,
+                None => {}
+            }
         }
         ui.add_space(SP_2);
         let show_fetch = allow(self, Operation::FetchPanel);
