@@ -468,8 +468,6 @@ async fn open_session(
     let record = run_dir
         .read()
         .map_err(|refusal| refused(&step.run_id, refusal))?;
-    // Consumed by this resume whether or not the catalog turns out to differ.
-    let catalog_change = hub::take_catalog_change(&step.run_id);
     let Some(binding) = record else {
         if has_history {
             return Err(refused(&step.run_id, store::missing_record(&step.run_id)));
@@ -490,7 +488,6 @@ async fn open_session(
         catalog_digest,
         max_output_tokens: step.generation.max_output_tokens,
         effort: step.generation.effort.as_deref(),
-        catalog_change: catalog_change.as_ref(),
         own_pid: std::process::id(),
         holder_alive: &alive,
     };
@@ -529,27 +526,6 @@ async fn open_session(
     session.contents = contents[..binding.host.messages].to_vec();
     session.turns = binding.turns;
     session.sdk = binding.sdk.clone();
-    session.boundaries = binding.boundaries.clone();
-    if let Some(authorization) = catalog_change
-        && binding.catalog_digest != catalog_digest
-    {
-        tracing::info!(
-            run = %step.run_id,
-            session = %binding.session_id,
-            reason = %authorization.reason,
-            old_build = %authorization.old_build,
-            new_build = %authorization.new_build,
-            old_catalog = %binding.catalog_digest,
-            new_catalog = %catalog_digest,
-            "a Claude Agent SDK session resumed under another tool catalog (tools-only boundary)"
-        );
-        session.boundaries.push(store::CatalogBoundary {
-            authorization,
-            session_id: binding.session_id.clone(),
-            old_catalog_digest: binding.catalog_digest.clone(),
-            new_catalog_digest: catalog_digest.to_owned(),
-        });
-    }
     // Ownership moves to this core as soon as the session is up.
     persist(&mut session, false);
     Ok(session)

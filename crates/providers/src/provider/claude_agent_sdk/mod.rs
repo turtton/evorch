@@ -15,8 +15,7 @@ mod store;
 pub use bundle::{BridgeBundle, BundleError};
 pub use client::{ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings};
 pub use hub::{
-    authorize_catalog_change, install_host_services, live_sessions, release_run, run_copy_dir,
-    suspend_all, wait_retired,
+    install_host_services, live_sessions, release_run, run_copy_dir, suspend_all, wait_retired,
 };
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
@@ -30,4 +29,3 @@ pub use session::{
     BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
     LoopbackUpstream, ReadyInfo, StartupTimings,
 };
-pub use store::CatalogAuthorization;

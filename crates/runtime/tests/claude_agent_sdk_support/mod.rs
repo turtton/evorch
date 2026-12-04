@@ -112,6 +112,11 @@ pub fn host_tool_schema() -> Value {
     json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
 }
 
+/// The schema of `read` in a later build: one more optional argument.
+pub fn changed_read_schema() -> Value {
+    json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]})
+}
+
 pub fn bundle_dir() -> PathBuf {
     std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE")
         .map(PathBuf::from)
@@ -148,6 +153,8 @@ struct HostTool {
     name: &'static str,
     kind: Kind,
     executed: Arc<Executed>,
+    /// The schema a later build gives `read`.
+    changed_schema: bool,
 }
 
 #[async_trait::async_trait]
@@ -161,6 +168,9 @@ impl Tool for HostTool {
     }
 
     fn schema(&self) -> Value {
+        if self.changed_schema && matches!(self.kind, Kind::Read) {
+            return changed_read_schema();
+        }
         host_tool_schema()
     }
 
@@ -194,6 +204,11 @@ impl Tool for HostTool {
 }
 
 pub fn host_tools(executed: &Arc<Executed>) -> Vec<Arc<dyn Tool>> {
+    host_tools_of(executed, false)
+}
+
+/// The same tools as a later build ships them: `read` takes one more argument.
+pub fn host_tools_of(executed: &Arc<Executed>, changed_read: bool) -> Vec<Arc<dyn Tool>> {
     [
         (READ, Kind::Read),
         (SHOT, Kind::Shot),
@@ -206,9 +221,15 @@ pub fn host_tools(executed: &Arc<Executed>) -> Vec<Arc<dyn Tool>> {
             name,
             kind,
             executed: executed.clone(),
+            changed_schema: changed_read,
         }) as Arc<dyn Tool>
     })
     .collect()
+}
+
+pub struct Process {
+    pub runtime: AgentRuntime,
+    pub bus: Arc<EventBus>,
 }
 
 pub struct Rig {
@@ -397,6 +418,30 @@ impl Rig {
 
     pub fn spawn(&self, prompt: &str) -> RunId {
         self.spawn_with_effort(prompt, None)
+    }
+
+    /// The process a restart brings up: a new runtime over the same storage and the same
+    /// offline mock, with its own bus and composed model. `changed_read` gives `read` the
+    /// schema a later build ships. The SDK sessions and their copies belong to the host's
+    /// static services and to disk, which is what a real restart leaves behind.
+    pub fn next_process(&self, changed_read: bool) -> Process {
+        let bus = Arc::new(EventBus::new(1024));
+        let ca = self.dir.sockets().join("mock-ca.pem");
+        let config = config_with(sdk_profile(&self.mock, ca));
+        let model = compose_model(&config, &bus).expect("the SDK profile composes");
+        let mut executor = ToolExecutor::new(bus.clone());
+        for tool in host_tools_of(&self.executed, changed_read) {
+            executor.register(tool).unwrap();
+        }
+        let db = self.db.as_ref().expect("a restart needs storage");
+        let storage_config = storage::StorageConfig {
+            db_path: self.dir.path().join("sdk-e2e.db"),
+            ..Default::default()
+        };
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model)
+            .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
+            .with_system_prompts(prompts());
+        Process { runtime, bus }
     }
 
     /// Like [`Self::spawn`], but the model is chosen by the worker role's route, so the

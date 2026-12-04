@@ -85,33 +85,6 @@ pub(super) struct Binding {
     pub turns: u64,
     /// The core process that owns the session. A core that is gone owns nothing.
     pub holder: u32,
-    /// Every time the tool catalog changed across a restart under a permission the runtime
-    /// consumed, oldest first. The session's own catalog is `catalog_digest`.
-    #[serde(default)]
-    pub boundaries: Vec<CatalogBoundary>,
-}
-
-/// A permission, from the runtime's consumed tools-only evidence of a restart, to resume a
-/// session under another tool catalog once. It is not a history replacement and changes no
-/// model, setting or permission.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogAuthorization {
-    /// Why the catalog may change: a verified planned handoff, or a restart onto a build whose
-    /// effective catalog differs.
-    pub reason: String,
-    pub old_build: String,
-    pub new_build: String,
-    pub old_effective_fingerprint: String,
-    pub new_effective_fingerprint: String,
-}
-
-/// One catalog change that was applied to a resumed session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CatalogBoundary {
-    pub authorization: CatalogAuthorization,
-    pub session_id: String,
-    pub old_catalog_digest: String,
-    pub new_catalog_digest: String,
 }
 
 /// Why a record cannot be resumed, and what the user can do about it.
@@ -150,8 +123,6 @@ pub(super) struct Current<'a> {
     pub catalog_digest: &'a str,
     pub max_output_tokens: Option<u64>,
     pub effort: Option<&'a str>,
-    /// The consumed permission to change the tool catalog, if the runtime gave one.
-    pub catalog_change: Option<&'a CatalogAuthorization>,
     pub own_pid: u32,
     /// Whether the process `holder` still exists.
     pub holder_alive: &'a (dyn Fn(u32) -> bool + Sync),
@@ -215,10 +186,10 @@ impl Binding {
                 RECOVER_VERSION,
             ));
         }
-        if self.catalog_digest != now.catalog_digest && now.catalog_change.is_none() {
+        if self.catalog_digest != now.catalog_digest {
             return Err(refuse(
                 format!(
-                    "The tool catalog of {run} differs from the session's and no restart evidence allows it to change."
+                    "The tool catalog of {run} differs from the one its session was started with (this build ships other tool schemas). A resumed Claude Code keeps the catalog saved in its own transcript, so the model would be shown the old schemas while the host runs the new ones; the resume is refused before anything is sent."
                 ),
                 RECOVER_NEW_RUN,
             ));
@@ -230,7 +201,7 @@ impl Binding {
         {
             return Err(refuse(
                 format!(
-                    "The model, instructions, tool catalog, output limit or reasoning effort of {run} differ from the session's."
+                    "The model, instructions, output limit or reasoning effort of {run} differ from the session's."
                 ),
                 RECOVER_NEW_RUN,
             ));
@@ -522,7 +493,6 @@ mod tests {
             pending: Vec::new(),
             turns: 2,
             holder: 0,
-            boundaries: Vec::new(),
         }
     }
 
@@ -537,7 +507,6 @@ mod tests {
             catalog_digest: "cat",
             max_output_tokens: Some(64),
             effort: None,
-            catalog_change: None,
             own_pid: 10,
             holder_alive: alive,
         }
@@ -597,50 +566,6 @@ mod tests {
         assert_eq!(b.check_owner(&now(&v, &|_| false)), Ok(()));
         b.holder = 10;
         assert_eq!(b.check_owner(&now(&v, &|_| true)), Ok(()), "our own pid");
-    }
-
-    #[test]
-    fn a_changed_catalog_passes_only_with_a_consumed_permission_and_nothing_else_may_change() {
-        let v = versions();
-        let alive = |_: u32| false;
-        let b = binding();
-        let permission = CatalogAuthorization {
-            reason: "verified planned handoff".into(),
-            old_build: "old".into(),
-            new_build: "new".into(),
-            old_effective_fingerprint: "a".into(),
-            new_effective_fingerprint: "b".into(),
-        };
-        let mut changed = now(&v, &alive);
-        changed.catalog_digest = "another-catalog";
-        assert!(reason(b.check_owner(&changed)).contains("no restart evidence"));
-        changed.catalog_change = Some(&permission);
-        assert_eq!(b.check_owner(&changed), Ok(()));
-        // The permission is for the catalog alone.
-        changed.model = "another-model";
-        assert!(reason(b.check_owner(&changed)).contains("differ"));
-        let mut changed = now(&v, &alive);
-        changed.catalog_change = Some(&permission);
-        changed.system_digest = "other-instructions";
-        assert!(reason(b.check_owner(&changed)).contains("differ"));
-    }
-
-    #[test]
-    fn a_permission_is_consumed_once_and_dropped_with_its_run() {
-        use super::super::hub::{authorize_catalog_change, release_run, take_catalog_change};
-        let permission = CatalogAuthorization {
-            reason: "r".into(),
-            old_build: "o".into(),
-            new_build: "n".into(),
-            old_effective_fingerprint: "a".into(),
-            new_effective_fingerprint: "b".into(),
-        };
-        authorize_catalog_change("run-perm-1", permission.clone());
-        assert_eq!(take_catalog_change("run-perm-1"), Some(permission.clone()));
-        assert_eq!(take_catalog_change("run-perm-1"), None);
-        authorize_catalog_change("run-perm-2", permission);
-        release_run("run-perm-2");
-        assert_eq!(take_catalog_change("run-perm-2"), None);
     }
 
     #[test]
