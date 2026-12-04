@@ -190,27 +190,15 @@ fn render(
         if shown.len() > 1 {
             shown.pop();
             has_more = true;
-        } else if let Some(only) = shown.first_mut() {
-            let shorter: String = only.value["text"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(
-                    only.value["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .chars()
-                        .count()
-                        / 2,
-                )
-                .collect();
+        } else {
+            let only = shown.first_mut()?;
+            let text = only.value["text"].as_str().unwrap_or_default();
+            let shorter: String = text.chars().take(text.chars().count() / 2).collect();
             if shorter.is_empty() {
                 return None;
             }
             only.value["text"] = Value::String(shorter);
             only.value["text_truncated"] = Value::Bool(true);
-        } else {
-            return None;
         }
     }
 }

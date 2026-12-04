@@ -86,7 +86,7 @@ impl AgentRuntime {
     }
 
     /// `Err` when the saved descriptor cannot be read: the caller decides what that means.
-    pub fn saved_discord_intake(&self, run: RunId) -> Result<bool, ()> {
+    pub(crate) fn saved_discord_intake(&self, run: RunId) -> Result<bool, ()> {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(false);
         };
@@ -108,6 +108,7 @@ pub(crate) fn read_spec(name: &str) -> ToolSpec {
         codex_nullable_closed_v1: false,
         input_schema: json!({
             "type": "object", "additionalProperties": false,
+            "required": [],
             "properties": {
                 "cursor": {"type": "string", "minLength": 1, "maxLength": REF_MAX},
                 "limit": {"type": "integer", "minimum": 1, "maximum": READ_LIMIT_MAX}

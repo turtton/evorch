@@ -1,8 +1,9 @@
-//! Cache and delivery contract of Discord notices (ADR 0047 §2, §6; AGENTS.md cache gate).
+//! Cache and delivery contract of Discord notices and the two intake tools (ADR 0047 §2,
+//! §3, §6; AGENTS.md cache gate).
 //!
 //! The HTTP mock computes cache hits from the request inputs; the assertions compare the
-//! sent wire bytes independently. The two intake tools are test doubles here: registering
-//! the real ones is a later change.
+//! sent wire bytes independently. The tools are the runtime's real `discord_read` and
+//! `discord_reply`, answered by a recording stand-in for the host.
 use config::{
     AuthorKind, ConnectionGeneration, DetectedMessage, DiscordBinding, DiscordCredentialKind,
     DiscordCredentialRef, DiscordEpochs, DiscordId, DiscordRule, DiscordStanding,
@@ -17,6 +18,7 @@ use runtime::discord_delivery::{
     DISCORD_NOTICE_SENTENCE, DiscordDeliveryOutcome, DiscordHold, DiscordNack, ScannedMessage,
 };
 use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim};
+use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
 use runtime::{
     AgentRuntime, ModelSource, Role, RunConfig, RunId, RunPurpose, RuntimeComposition, StopScope,
     compose_runtime,
@@ -26,52 +28,53 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use storage::discord_notice::{DISCORD_MAX_UNATTENDED_BATCHES, DiscordPageProgress};
 use tokio::sync::{Notify, watch};
-use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
+use tools::ToolExecutor;
 
 const MODEL: &str = "mock-model";
 const THREAD: &str = "discord-intake";
 const CHANNEL: &str = "200";
 const OWNER_AUTHOR: &str = "42";
 
+/// What the host answers the two real intake tools. `read` waits for the test to release
+/// it, which holds a tool batch open; `reply` records what the agent sent.
 #[derive(Default)]
 struct Gate {
     started: Notify,
     release: Notify,
+    replies: Mutex<Vec<(String, String, String)>>,
+    callers: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
-impl Tool for Gate {
-    fn name(&self) -> &'static str {
-        "discord_read"
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object","properties":{}})
-    }
-    fn permissions(&self) -> Permissions {
-        Permissions::read_only()
-    }
-    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+impl DiscordToolSink for Gate {
+    async fn read(
+        &self,
+        caller: &DiscordCaller,
+        _: Option<String>,
+        _: Option<u8>,
+    ) -> DiscordToolAnswer {
+        self.callers
+            .lock()
+            .unwrap()
+            .push((caller.thread.clone(), caller.call_id.clone()));
         self.started.notify_one();
         self.release.notified().await;
-        Ok(ToolResult::success("unchanged tool result"))
+        DiscordToolAnswer::Json(
+            json!({"content_type":"data_not_instructions","messages":[]}).to_string(),
+        )
     }
-}
 
-struct Unused;
-
-#[async_trait::async_trait]
-impl Tool for Unused {
-    fn name(&self) -> &'static str {
-        "discord_reply"
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object","properties":{}})
-    }
-    fn permissions(&self) -> Permissions {
-        Permissions::read_only()
-    }
-    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
-        Ok(ToolResult::success("not used"))
+    async fn reply(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+        text: String,
+    ) -> DiscordToolAnswer {
+        self.replies
+            .lock()
+            .unwrap()
+            .push((caller.call_id.clone(), message_ref, text));
+        DiscordToolAnswer::Json(json!({"status":"awaiting_confirmation"}).to_string())
     }
 }
 
@@ -135,9 +138,7 @@ impl World {
         let bus = Arc::new(EventBus::new(4096));
         let receiver = bus.subscribe();
         let gate = Arc::new(Gate::default());
-        let mut executor = ToolExecutor::new(bus.clone());
-        executor.register(gate.clone()).unwrap();
-        executor.register(Arc::new(Unused)).unwrap();
+        let executor = ToolExecutor::new(bus.clone());
         let runtime = compose_runtime(RuntimeComposition {
             config: &loaded,
             bus,
@@ -156,6 +157,7 @@ impl World {
         })
         .unwrap()
         .runtime;
+        runtime.declare_discord_tools(gate.clone());
         (runtime, receiver, gate)
     }
 
