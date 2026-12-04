@@ -180,6 +180,16 @@
     },
     "type": "improvement"
   },
+  "query/improvement/get_review_job": {
+    "payload": {
+      "payload": {
+        "job": "manual-review:op-9",
+        "project": "project-1"
+      },
+      "type": "get_review_job"
+    },
+    "type": "improvement"
+  },
   "query/improvement/list_file_proposals": {
     "payload": {
       "payload": {
@@ -416,6 +426,16 @@
         }
       },
       "type": "operation"
+    },
+    "type": "improvement"
+  },
+  "query_reply/improvement/review_job": {
+    "payload": {
+      "payload": {
+        "proposals": 0,
+        "state": "finished"
+      },
+      "type": "review_job"
     },
     "type": "improvement"
   },

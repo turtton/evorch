@@ -115,6 +115,10 @@ pub fn samples() -> AreaSamples {
                 "get_file_proposal",
                 json!({"project": "project-1", "proposal": "fp-0123"}),
             ),
+            query(
+                "get_review_job",
+                json!({"project": "project-1", "job": "manual-review:op-9"}),
+            ),
             query("list_review_targets", json!({"project": "project-1"})),
             query("get_improvement_operation", json!({"operation_id": "op-1"})),
             query("get_improvement_update", json!({"operation_id": "op-3"})),
@@ -163,6 +167,7 @@ pub fn samples() -> AreaSamples {
                 json!({"summary": file_summary(), "reason": "Two paragraphs state the same rule.", "review_rationale": "Both say run fmt before commit.", "location": "AGENTS.md",
                        "hunks": [{"start_line": 9, "heading": "# Release", "lines": [{"kind": "context", "text": "Install hooks."}, {"kind": "removed", "text": "Run fmt."}, {"kind": "added", "text": "Run fmt before committing."}, {"kind": "context", "text": "Tag it."}]}]}),
             ),
+            reply("review_job", json!({"state": "finished", "proposals": 0})),
             reply(
                 "review_targets",
                 json!({"enabled": true, "targets": [{"scope": "user", "kind": "skill", "key": "skill:release", "label": "skill release", "location": "~/.agents/skills/release/SKILL.md"}]}),

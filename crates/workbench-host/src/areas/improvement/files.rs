@@ -25,8 +25,9 @@ use workbench_protocol::{
     namespaces::improvement::files::{
         DecideFileProposal, DiffHunk, DiffLine, DiffLineKind, FileDecision, FileKind,
         FileProposalDetail, FileProposalList, FileProposalSummary, FileScope, GetFileProposal,
-        MAX_DIFF_LINES, MAX_HUNKS, MAX_LINE_BYTES, MAX_PROPOSALS, ProposalKind, ProposalState,
-        ReviewSkip, ReviewStart, ReviewTargetList, ReviewTargetView, StartInstructionReview,
+        GetReviewJob, MAX_DIFF_LINES, MAX_HUNKS, MAX_LINE_BYTES, MAX_PROPOSALS, ProposalKind,
+        ProposalState, ReviewJobState, ReviewJobStatus, ReviewSkip, ReviewStart, ReviewTargetList,
+        ReviewTargetView, StartInstructionReview,
     },
 };
 
@@ -97,7 +98,7 @@ impl InstructionReview {
             },
         );
         Ok(match outcome {
-            ManualReviewOutcome::Admitted { .. } => ReviewStart::Started,
+            ManualReviewOutcome::Admitted { task_id } => ReviewStart::Started { job: task_id },
             ManualReviewOutcome::Skipped(skip) => ReviewStart::Skipped {
                 reason: match skip {
                     ManualSkip::Disabled => ReviewSkip::Disabled,
@@ -110,6 +111,37 @@ impl InstructionReview {
                     ManualSkip::Failed(_) => ReviewSkip::Failed,
                 },
             },
+        })
+    }
+
+    /// Where a review this person started stands, read from the learning job itself.
+    pub(crate) fn job_status(
+        &self,
+        root: &Path,
+        get: &GetReviewJob,
+    ) -> Result<ReviewJobStatus, WorkbenchError> {
+        use storage::learning_jobs::LearningJobState as Job;
+        let slug = (self.slug)(root);
+        let job = self
+            .runtime
+            .learning_job_queue()
+            .ok_or_else(|| error(ErrorCode::NotFound, "unknown review"))?
+            .job(&get.job)
+            .map_err(storage_error)?
+            .filter(|job| job.project == slug)
+            .ok_or_else(|| error(ErrorCode::NotFound, "unknown review"))?;
+        let proposals = self
+            .open()?
+            .file_proposals_of_task(&slug, &get.job)
+            .map_err(storage_error)?;
+        Ok(ReviewJobStatus {
+            state: match job.state {
+                Job::Pending | Job::Started | Job::Interrupted => ReviewJobState::Running,
+                Job::Finished => ReviewJobState::Finished,
+                Job::Failed => ReviewJobState::Failed,
+                Job::Abandoned => ReviewJobState::Stopped,
+            },
+            proposals: u32::try_from(proposals).unwrap_or(u32::MAX),
         })
     }
 

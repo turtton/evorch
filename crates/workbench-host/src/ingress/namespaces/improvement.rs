@@ -204,6 +204,12 @@ impl CommandHost {
                 detail.validate()?;
                 ImprovementReply::FileProposal(Box::new(detail))
             }
+            ImprovementQuery::GetReviewJob(get) => {
+                let status = improvement
+                    .instruction_review()?
+                    .job_status(&self.project_root(&get.project)?, get)?;
+                ImprovementReply::ReviewJob(status)
+            }
             ImprovementQuery::ListReviewTargets(list) => {
                 let targets = improvement
                     .instruction_review()?

@@ -15,9 +15,9 @@ use workbench_protocol::{
         ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
         files::{
             DecideFileProposal, DiffHunk, DiffLineKind, FileDecision, FileProposalDetail,
-            FileProposalSummary, FileScope, GetFileProposal, ListFileProposals, ListReviewTargets,
-            ProposalKind, ProposalState, ReviewFileRef, ReviewSkip, ReviewStart, ReviewTargetList,
-            StartInstructionReview,
+            FileProposalSummary, FileScope, GetFileProposal, GetReviewJob, ListFileProposals,
+            ListReviewTargets, ProposalKind, ProposalState, ReviewFileRef, ReviewJobState,
+            ReviewJobStatus, ReviewSkip, ReviewStart, ReviewTargetList, StartInstructionReview,
         },
     },
     queries::{Query, QueryReply},
@@ -47,6 +47,7 @@ pub(super) enum Ask {
     Detail,
     Targets,
     Start,
+    Job,
     Decide,
 }
 
@@ -57,6 +58,9 @@ pub(super) struct Review {
     list_due: bool,
     detail_due: bool,
     targets_due: bool,
+    /// The review this person started and has not seen end.
+    job: Option<String>,
+    job_due: bool,
     proposals: Vec<FileProposalSummary>,
     selected: Option<FileProposalId>,
     detail: Option<FileProposalDetail>,
@@ -86,6 +90,7 @@ impl Review {
     pub(super) fn changed(&mut self) {
         self.list_due = true;
         self.detail_due = self.selected.is_some();
+        self.job_due = self.job.is_some();
     }
 
     pub(super) fn reset(&mut self) {
@@ -128,6 +133,18 @@ impl ImprovementFeature {
                 tag,
                 Query::Improvement(ImprovementQuery::ListFileProposals(ListFileProposals {
                     project: project.clone(),
+                })),
+            );
+        }
+        if std::mem::take(&mut self.files.job_due)
+            && let Some(job) = self.files.job.clone()
+        {
+            let tag = self.tag(Pending::Files(Ask::Job));
+            ctx.query(
+                tag,
+                Query::Improvement(ImprovementQuery::GetReviewJob(GetReviewJob {
+                    project: project.clone(),
+                    job,
                 })),
             );
         }
@@ -409,6 +426,10 @@ impl ImprovementFeature {
                         {
                             self.files.line = start_line(&start);
                             self.files.failed = matches!(start, ReviewStart::Skipped { .. });
+                            if let ReviewStart::Started { job } = start {
+                                self.files.job = Some(job);
+                                self.files.job_due = true;
+                            }
                         }
                     }
                     Err(error) if error.outcome_unknown => {
@@ -419,6 +440,22 @@ impl ImprovementFeature {
                         self.files.line = format!("Could not start the review: {}", error.message);
                         self.files.failed = true;
                     }
+                }
+            }
+            (
+                Ask::Job,
+                FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::ReviewJob(
+                    status,
+                )))),
+            ) => {
+                self.files.line = job_line(&status);
+                self.files.failed = matches!(
+                    status.state,
+                    ReviewJobState::Failed | ReviewJobState::Stopped
+                );
+                if status.state != ReviewJobState::Running {
+                    self.files.job = None;
+                    self.files.list_due = true;
                 }
             }
             (Ask::Decide, FeatureReply::Command(result)) => {
@@ -514,8 +551,8 @@ fn state_word(state: ProposalState) -> &'static str {
 
 fn start_line(start: &ReviewStart) -> String {
     match start {
-        ReviewStart::Started => {
-            "The review is running; its proposals appear here when it ends.".into()
+        ReviewStart::Started { .. } => {
+            "The review is running; its result appears here when it ends.".into()
         }
         ReviewStart::Skipped { reason } => match reason {
             ReviewSkip::Disabled => "Self-improvement is switched off in the settings.".into(),
@@ -525,6 +562,23 @@ fn start_line(start: &ReviewStart) -> String {
             ReviewSkip::Quota => "Today's learning quota is spent.".into(),
             ReviewSkip::Failed => "The review could not be started.".into(),
         },
+    }
+}
+
+/// What a person is told of a review they started: running, or how it ended. Ending with no
+/// proposal is not a failure and not still running.
+pub(super) fn job_line(status: &ReviewJobStatus) -> String {
+    match (status.state, status.proposals) {
+        (ReviewJobState::Running, _) => "The review is running…".into(),
+        (ReviewJobState::Finished, 0) => {
+            "The review finished: nothing needed changing, so there is no proposal.".into()
+        }
+        (ReviewJobState::Finished, 1) => "The review finished: 1 proposal to look at.".into(),
+        (ReviewJobState::Finished, count) => {
+            format!("The review finished: {count} proposals to look at.")
+        }
+        (ReviewJobState::Failed, _) => "The review failed; nothing was proposed.".into(),
+        (ReviewJobState::Stopped, _) => "The review was stopped; nothing was proposed.".into(),
     }
 }
 

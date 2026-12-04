@@ -13,8 +13,9 @@ use workbench_protocol::{
     ids::FileProposalId,
     namespaces::improvement::files::{
         DiffHunk, DiffLine, DiffLineKind, FileDecision, FileKind, FileProposalDetail,
-        FileProposalList, FileProposalSummary, FileScope, ProposalKind, ProposalState, ReviewStart,
-        ReviewTargetList, ReviewTargetView, StartInstructionReview,
+        FileProposalList, FileProposalSummary, FileScope, ProposalKind, ProposalState,
+        ReviewJobState, ReviewJobStatus, ReviewStart, ReviewTargetList, ReviewTargetView,
+        StartInstructionReview,
     },
 };
 
@@ -154,9 +155,13 @@ fn a_user_file_is_reviewed_only_when_it_is_ticked() {
         &mut screen,
         tag,
         FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
-            ImprovementResult::ReviewStart(ReviewStart::Started),
+            ImprovementResult::ReviewStart(ReviewStart::Started {
+                job: "manual-review:op-1".into(),
+            }),
         )))),
     );
+    let job = job_asked(&mut screen);
+    job_is(&mut screen, job, ReviewJobState::Running, 0);
     screen
         .get_by_label_contains("affects every project")
         .click();
@@ -271,4 +276,81 @@ fn a_change_is_shown_with_its_line_and_the_heading_it_stands_under() {
     assert_eq!(hunk_place(&hunk), "line 9, before any heading");
     hunk.start_line = None;
     assert!(hunk_place(&hunk).starts_with("position unknown"));
+}
+
+fn job_asked(screen: &mut TestScreen) -> u64 {
+    let actions = asked(screen);
+    tag_of(
+        &actions,
+        |q| matches!(q, ImprovementQuery::GetReviewJob(get) if get.job == "manual-review:op-1"),
+    )
+}
+
+fn job_is(screen: &mut TestScreen, tag: u64, state: ReviewJobState, proposals: u32) {
+    answer(
+        screen,
+        tag,
+        reply(ImprovementReply::ReviewJob(ReviewJobStatus {
+            state,
+            proposals,
+        })),
+    );
+}
+
+fn start_answered(screen: &mut TestScreen) {
+    let (_, tag) = started(screen);
+    answer(
+        screen,
+        tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::ReviewStart(ReviewStart::Started {
+                job: "manual-review:op-1".into(),
+            }),
+        )))),
+    );
+}
+
+#[test]
+fn a_started_review_is_followed_until_it_ends_and_each_ending_reads_differently() {
+    for (state, proposals, said, failed) in [
+        (
+            ReviewJobState::Finished,
+            0,
+            "nothing needed changing",
+            false,
+        ),
+        (ReviewJobState::Finished, 2, "2 proposals to look at", false),
+        (ReviewJobState::Failed, 0, "The review failed", true),
+        (ReviewJobState::Stopped, 0, "The review was stopped", true),
+    ] {
+        let mut screen = opened(vec![]);
+        start_answered(&mut screen);
+        // Running: asked again whenever the learning jobs change, and told as running.
+        let first = job_asked(&mut screen);
+        job_is(&mut screen, first, ReviewJobState::Running, 0);
+        screen.get_by_label_contains("The review is running");
+        screen.state_mut().feature.event(&UiEvent::Improvement(
+            ImprovementEvent::FileProposalsChanged {},
+        ));
+        let again = job_asked(&mut screen);
+        job_is(&mut screen, again, state, proposals);
+        screen.get_by_label_contains(said);
+        assert_eq!(
+            screen.query_by_label_contains("is running").is_none(),
+            true,
+            "{state:?} is not shown as running"
+        );
+        assert_eq!(failed, state != ReviewJobState::Finished);
+        // Once it ended it is not asked about again.
+        screen.state_mut().feature.event(&UiEvent::Improvement(
+            ImprovementEvent::FileProposalsChanged {},
+        ));
+        assert!(
+            !asked(&mut screen).iter().any(|action| matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetReviewJob(_)))
+            )),
+            "{state:?}"
+        );
+    }
 }

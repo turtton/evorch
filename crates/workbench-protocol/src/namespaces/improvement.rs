@@ -25,7 +25,8 @@ pub mod submission;
 
 use files::{
     DecideFileProposal, FileDecision, FileProposalDetail, FileProposalList, GetFileProposal,
-    ListFileProposals, ListReviewTargets, ReviewStart, ReviewTargetList, StartInstructionReview,
+    GetReviewJob, ListFileProposals, ListReviewTargets, ReviewJobStatus, ReviewStart,
+    ReviewTargetList, StartInstructionReview,
 };
 use submission::{
     ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, PrepareSetupIssue,
@@ -68,6 +69,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_issue_submission",
     "list_file_proposals",
     "get_file_proposal",
+    "get_review_job",
     "list_review_targets",
 ];
 pub const EVENT_TYPES: &[&str] = &[
@@ -386,6 +388,7 @@ pub enum ImprovementQuery {
     GetIssueSubmission(GetIssueSubmission),
     ListFileProposals(ListFileProposals),
     GetFileProposal(GetFileProposal),
+    GetReviewJob(GetReviewJob),
     ListReviewTargets(ListReviewTargets),
 }
 
@@ -402,6 +405,7 @@ impl ImprovementQuery {
             | Self::GetIssueSubmission(_)
             | Self::ListFileProposals(_)
             | Self::GetFileProposal(_)
+            | Self::GetReviewJob(_)
             | Self::ListReviewTargets(_)
             | Self::GetImprovementUpdate(_) => Ok(()),
         }
@@ -423,6 +427,7 @@ pub enum ImprovementReply {
     Submission(SubmissionView),
     FileProposals(FileProposalList),
     FileProposal(Box<FileProposalDetail>),
+    ReviewJob(ReviewJobStatus),
     ReviewTargets(ReviewTargetList),
 }
 
@@ -437,6 +442,7 @@ impl ImprovementReply {
             Self::Submission(view) => view.validate(),
             Self::FileProposals(list) => list.validate(),
             Self::FileProposal(detail) => detail.validate(),
+            Self::ReviewJob(_) => Ok(()),
             Self::ReviewTargets(list) => list.validate(),
         }
     }

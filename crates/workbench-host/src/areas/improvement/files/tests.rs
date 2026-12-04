@@ -50,7 +50,22 @@ impl World {
             bus.clone(),
             Arc::new(tools::ToolExecutor::new(bus)),
             Arc::new(NoModel),
-        );
+        )
+        .with_learning(runtime::memory_queue::LearningSettings {
+            writer: storage.handle(),
+            storage: storage::StorageConfig {
+                db_path: database.clone(),
+                ..Default::default()
+            },
+            project: PROJECT.into(),
+            quick: runtime::ModelPreference {
+                profile: "quick".into(),
+                model: None,
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            },
+        });
         let review = InstructionReview::new(
             runtime,
             storage.handle(),
@@ -446,4 +461,51 @@ async fn the_same_sentence_under_two_headings_is_told_apart_by_place_and_context
             .iter()
             .all(|line| line.kind != DiffLineKind::Context)
     );
+}
+
+#[tokio::test]
+async fn a_review_is_read_from_its_learning_job_and_only_for_its_own_project() {
+    let world = World::new();
+    let queue = world.review.runtime.learning_job_queue().unwrap();
+    let admit = |project: &str, task: &str| {
+        queue
+            .admit(runtime::learning_jobs::AdmitRequest {
+                task_id: task.into(),
+                roots: Vec::new(),
+                goal: false,
+                boundary: true,
+                daily_limit: 100,
+                project: project.into(),
+                source_run_id: format!("run-{task}"),
+                prompt: "p".into(),
+                evidence_json: "{}".into(),
+                progress: Vec::new(),
+            })
+            .unwrap()
+    };
+    admit(PROJECT, "task-fp-1");
+    admit("another/project", "task-other");
+    let status = |job: &str| {
+        world.review.job_status(
+            &world.root,
+            &workbench_protocol::namespaces::improvement::files::GetReviewJob {
+                project: ProjectId::new("p").unwrap(),
+                job: job.into(),
+            },
+        )
+    };
+    use workbench_protocol::namespaces::improvement::files::ReviewJobState;
+    let waiting = status("task-fp-1").unwrap();
+    assert_eq!(
+        (waiting.state, waiting.proposals),
+        (ReviewJobState::Running, 0)
+    );
+    // A proposal the job published is counted; the count belongs to that job alone.
+    world.pending("fp-1");
+    assert_eq!(status("task-fp-1").unwrap().proposals, 1);
+    queue.abandon("task-fp-1", "stopped").unwrap();
+    assert_eq!(status("task-fp-1").unwrap().state, ReviewJobState::Stopped);
+    // Another project's job, and a job nobody knows, are both unknown here.
+    assert_eq!(status("task-other").unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(status("task-none").unwrap_err().code, ErrorCode::NotFound);
 }

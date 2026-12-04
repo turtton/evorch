@@ -442,6 +442,20 @@ impl Database {
         Ok(proposals)
     }
 
+    /// How many proposals the job `task_id` published for `project`.
+    pub fn file_proposals_of_task(
+        &self,
+        project: &str,
+        task_id: &str,
+    ) -> Result<usize, StorageError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM improvement_file_proposals WHERE project=?1 AND task_id=?2",
+            params![project, task_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
     pub fn file_proposal(
         &self,
         project: &str,

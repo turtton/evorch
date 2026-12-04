@@ -112,6 +112,31 @@ pub struct GetFileProposal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GetReviewJob {
+    pub project: ProjectId,
+    pub job: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewJobState {
+    Running,
+    /// It ended; `proposals` says how many it published (none when nothing was worth changing).
+    Finished,
+    Failed,
+    /// It was stopped before it ended.
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewJobStatus {
+    pub state: ReviewJobState,
+    pub proposals: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListReviewTargets {
     pub project: ProjectId,
 }
@@ -135,8 +160,11 @@ pub enum ReviewSkip {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewStart {
-    /// The review runs; its approved proposals appear in `list_file_proposals`.
-    Started,
+    /// The review runs; its approved proposals appear in `list_file_proposals`. `job` names
+    /// the learning job, for `get_review_job`.
+    Started {
+        job: String,
+    },
     Skipped {
         reason: ReviewSkip,
     },
