@@ -134,6 +134,11 @@ impl Harness {
     /// probe's whole process group (`OwnedChild::kill_and_wait`: Node, the CLI and every
     /// descendant) the moment the probe reports that checkpoint, and never acknowledges it.
     pub async fn run(&self, mode: &str, budget: usize, extra: Value, kill_at: Option<&str>) -> Ran {
+        let mock = &self.mock;
+        if mode == "interrupted" {
+            // Capture the self-started request as sent; only the mock reply waits for MCP.
+            mock.hold_response(3);
+        }
         let mut sandbox = InferenceSandbox::detect(
             self.bundle.ro_paths().to_vec(),
             Some(self.bundle.loader().to_path_buf()),
@@ -204,7 +209,6 @@ impl Harness {
             }
             err
         });
-        let mock = &self.mock;
         let mut checkpoints = Vec::new();
         let mut tree_at_kill = Vec::new();
         let root = child.id().expect("a running probe has a pid");
@@ -227,6 +231,9 @@ impl Harness {
                         tree_at_kill = process_tree(root)
                             .unwrap_or_else(|e| panic!("old process tree unobservable: {e}"));
                         return Ok::<_, std::io::Error>((String::new(), true));
+                    }
+                    if mode == "interrupted" && name == "resume-catalog-ready" {
+                        mock.release();
                     }
                     stdin
                         .write_all(format!("{{\"requests\":{requests}}}\n").as_bytes())

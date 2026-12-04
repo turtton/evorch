@@ -56,6 +56,7 @@ pub const BYTES_PER_TOKEN: usize = 4;
 
 struct State {
     requests: Vec<Recorded>,
+    held_ordinal: Option<usize>,
     other_paths: Vec<String>,
     prompts: Vec<Vec<u8>>,
     count: tokio::sync::watch::Sender<usize>,
@@ -65,6 +66,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             requests: Vec::new(),
+            held_ordinal: None,
             other_paths: Vec::new(),
             prompts: Vec::new(),
             count: tokio::sync::watch::channel(0).0,
@@ -157,7 +159,14 @@ impl Mock {
         let _ = seen.wait_for(|n| *n >= count).await;
     }
 
-    /// Lets every request that carries `[hold]`, now and later, answer.
+    /// Records the request normally but holds its reply until `release`.
+    pub fn hold_response(&self, ordinal: usize) {
+        let mut state = self.state.lock().unwrap();
+        assert!(ordinal > state.requests.len());
+        assert!(state.held_ordinal.replace(ordinal).is_none());
+    }
+
+    /// Lets every held request, now and later, answer.
     pub fn release(&self) {
         self.release.send_replace(true);
     }
@@ -252,13 +261,12 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     } else {
         plan_reply(&recorded)
     };
-    let (hold, rate_limited) = (
-        recorded.last_user_text.contains("[hold]"),
-        recorded.last_user_text.contains("[http-429]"),
-    );
+    let rate_limited = recorded.last_user_text.contains("[http-429]");
+    let hold;
     let usage;
     {
         let mut state = state.lock().unwrap();
+        hold = state.held_ordinal == Some(ordinal) || recorded.last_user_text.contains("[hold]");
         // The cache is derived from what this request carries: the longest prefix
         // an earlier request of the mock already carried.
         let cached = state

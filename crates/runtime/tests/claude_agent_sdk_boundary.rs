@@ -153,7 +153,22 @@ async fn interrupted_resume_callback_guard_detects_old_id_after_new_id() {
 async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_authorization() {
     let o = observe("interrupted", 3).await;
     assert_eq!(o.wire.len(), 3);
-    assert_catalog(&o);
+    assert_mcp_catalog(&o);
+    assert!(
+        events(&o, "mcp-catalog")
+            .iter()
+            .any(|event| event["label"] == "resumed")
+    );
+    let catalog = wire_catalog();
+    for wire in &o.wire[..2] {
+        assert_eq!(wire.body["tools"], catalog);
+    }
+    let tools = &o.wire[2].body["tools"];
+    // This pin may send its automatic resume before the MCP catalog is installed.
+    // That race, and the lost old tool-use ID below, rule out P2 in the product.
+    let observed = resumed_catalog_state(tools, &catalog)
+        .unwrap_or_else(|| panic!("unexpected resumed wire catalog: {tools}"));
+    eprintln!("interrupted resume wire catalog: {observed}");
     let checkpoint = |label: &str| {
         let hits: Vec<_> = o
             .checkpoints
@@ -166,6 +181,7 @@ async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_aut
     assert_eq!(checkpoint("held-copy"), 2);
     // initialize is a control round trip, not a fence against spontaneous inference.
     assert!((2..=3).contains(&checkpoint("resume-initialized")));
+    assert!((2..=3).contains(&checkpoint("resume-catalog-ready")));
     assert_eq!(checkpoint("before-host-result"), 3);
     let env = events(&o, "resume-environment");
     assert_eq!(env.len(), 1);
@@ -290,18 +306,50 @@ async fn model_switch_with_snapshot_opt_out_uses_new_prompt_and_preserves_comple
     }
 }
 
-fn assert_catalog(observation: &Observation) {
+fn wire_catalog() -> Value {
+    json!([{"name":"mcp__evorch__read", "description":HOST_TOOL_DESCRIPTION, "input_schema":host_tool_schema()}])
+}
+
+fn resumed_catalog_state(tools: &Value, catalog: &Value) -> Option<&'static str> {
+    match tools {
+        Value::Array(tools) if tools.is_empty() => Some("empty"),
+        tools if tools == catalog => Some("exact match"),
+        _ => None,
+    }
+}
+
+#[test]
+fn interrupted_resume_accepts_only_empty_or_exact_wire_catalog() {
+    let catalog = wire_catalog();
+    assert_eq!(resumed_catalog_state(&json!([]), &catalog), Some("empty"));
+    assert_eq!(
+        resumed_catalog_state(&catalog, &catalog),
+        Some("exact match")
+    );
+    let mut different_schema = catalog.clone();
+    different_schema[0]["input_schema"] = json!({"type": "object"});
+    let mut different_tool = catalog.clone();
+    different_tool[0]["name"] = json!("mcp__evorch__other");
+    let extra_tool = json!([catalog[0], different_tool[0]]);
+    for invalid in [Value::Null, different_schema, different_tool, extra_tool] {
+        assert_eq!(resumed_catalog_state(&invalid, &catalog), None, "{invalid}");
+    }
+}
+
+fn assert_mcp_catalog(observation: &Observation) {
     let catalog = json!([{"name":"read", "description":HOST_TOOL_DESCRIPTION, "inputSchema":host_tool_schema()}]);
     let actual = events(observation, "mcp-catalog");
     assert!(!actual.is_empty());
     for event in actual {
         assert_eq!(event["tools"], catalog);
     }
+}
+
+fn assert_catalog(observation: &Observation) {
+    assert_mcp_catalog(observation);
+    let catalog = wire_catalog();
     for wire in &observation.wire {
-        assert_eq!(
-            wire.body["tools"],
-            json!([{"name":"mcp__evorch__read", "description":HOST_TOOL_DESCRIPTION, "input_schema":host_tool_schema()}])
-        );
+        assert_eq!(wire.body["tools"], catalog);
     }
 }
 

@@ -5,6 +5,7 @@ import { readFileSync, watch } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 
 const spec = JSON.parse(process.argv[1]);
 const dir = dirname(spec.entry);
@@ -39,6 +40,26 @@ async function checkpoint(name, info) {
   const { requests } = JSON.parse(ack.value);
   assert(Number.isInteger(requests), ack.value);
   return requests;
+}
+
+async function waitForResumeCatalog(query) {
+  const deadline = AbortSignal.timeout(5000);
+  let servers;
+  const ready = async () => {
+    while (!deadline.aborted) {
+      servers = await query.mcpServerStatus();
+      const [server] = servers;
+      if (servers.length === 1 && server.name === "evorch" && server.status === "connected"
+          && server.tools?.length === 1 && server.tools[0].name === "read") return true;
+      await delay(10);
+    }
+    return false;
+  };
+  const connected = await Promise.race([
+    ready(),
+    new Promise((resolve) => deadline.addEventListener("abort", () => resolve(false), { once: true })),
+  ]);
+  assert(connected, `resumed MCP catalog did not become ready: ${JSON.stringify(servers)}`);
 }
 
 function pendingOnDisk(id, callId) {
@@ -386,6 +407,12 @@ try {
       } });
       await q.initializationResult();
       await checkpoint("resume-initialized");
+      // With this pin the spontaneous resume can send its request before MCP is
+      // reflected in the catalog. Don't let the offline model's tool_use race
+      // registration as well: release only its response after effective readiness.
+      // P2 still can't be used in the product: the old call is not reissued.
+      await waitForResumeCatalog(q);
+      await checkpoint("resume-catalog-ready");
       const resumingTurn = resumed.turn("R");
       const reissued = await Promise.race([restarted.promise, resumingTurn.then(() => null)]);
       if (!reissued || reissued.toolUseId !== call.toolUseId || reissued.name !== call.name
