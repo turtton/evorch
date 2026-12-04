@@ -299,10 +299,18 @@ async fn a_file_edited_since_the_review_is_stale_and_keeps_the_edit() {
     let id = world.pending("fp-1");
     let seen = world.decide(&id, "op-1", DIGEST);
     std::fs::write(world.path(), "Someone rewrote this.\n").unwrap();
-    let refused = world.review.confirm(&world.root, &seen).unwrap_err();
-    assert_eq!(refused.code, ErrorCode::StaleRevision);
-    assert_eq!(world.state(&id), ProposalState::Pending);
+    let decided = world.review.confirm(&world.root, &seen).unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
     assert_eq!(world.text(), "Someone rewrote this.\n");
+    // Stale holds nothing back: the next automatic review may take the file up again.
+    let holds = storage::Database::open(&storage::StorageConfig {
+        db_path: world.database.clone(),
+        ..Default::default()
+    })
+    .unwrap()
+    .file_target_holds(PROJECT)
+    .unwrap();
+    assert!(holds.is_empty(), "{holds:?}");
 }
 
 #[tokio::test]
@@ -314,9 +322,8 @@ async fn a_link_in_place_of_the_file_is_not_written_through() {
     std::fs::write(&elsewhere, BEFORE).unwrap();
     std::fs::remove_file(world.path()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, world.path()).unwrap();
-    let refused = world.review.confirm(&world.root, &seen).unwrap_err();
-    assert_eq!(refused.code, ErrorCode::StaleRevision);
-    assert_eq!(world.state(&id), ProposalState::Pending);
+    let decided = world.review.confirm(&world.root, &seen).unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), BEFORE);
     assert!(
         std::fs::symlink_metadata(world.path())
@@ -337,9 +344,8 @@ async fn a_proposal_for_another_file_than_the_one_found_is_stale() {
             [],
         )
         .unwrap();
-    let refused = world.review.confirm(&world.root, &seen).unwrap_err();
-    assert_eq!(refused.code, ErrorCode::StaleRevision);
-    assert_eq!(world.state(&id), ProposalState::Pending);
+    let decided = world.review.confirm(&world.root, &seen).unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
     assert_eq!(world.text(), BEFORE);
 }
 
@@ -644,4 +650,34 @@ async fn a_long_heading_does_not_make_the_detail_unreadable() {
     assert_eq!(detail.hunks[0].start_line, Some(3));
     assert!(detail.hunks[0].heading.as_ref().unwrap().len() <= 2048);
     assert!(detail.preview_digest.is_some());
+}
+
+#[tokio::test]
+async fn an_apply_cut_off_after_the_directory_moved_is_never_accounted_as_applied() {
+    let world = World::new();
+    let id = world.pending("fp-1");
+    let decide = world.decide(&id, "op-1", DIGEST);
+    // The receipt was written and the host stopped; the directory the file was in is gone
+    // from its reviewed place, wherever the exchange went.
+    world
+        ._storage
+        .handle()
+        .write_file_proposal(
+            Write::BeginApply {
+                project: PROJECT.into(),
+                id: id.as_str().to_owned(),
+                expected_digest: DIGEST.into(),
+                operation_id: decide.operation_id.as_str().to_owned(),
+            },
+            SystemTime::now(),
+        )
+        .unwrap();
+    let moved = world.root.with_file_name("moved-away");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(world.path(), moved.join("AGENTS.md")).unwrap();
+    std::fs::write(moved.join("AGENTS.md"), AFTER).unwrap();
+    world.review.recover();
+    assert_ne!(world.state(&id), ProposalState::Applied);
+    assert_eq!(world.state(&id), ProposalState::Stale);
+    assert!(!world.path().exists());
 }

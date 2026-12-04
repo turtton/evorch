@@ -46,6 +46,10 @@ pub(super) enum Written {
     /// file of this name, beside the original, because it could not be put back with
     /// certainty.
     Kept(String),
+    /// The directory moved away from where it was reviewed after the names were exchanged,
+    /// and the exchange could not be shown to be undone. The directory may hold the result in
+    /// place of the file; it is neither a success nor a refusal.
+    Unresolved(String),
 }
 
 struct Seen {
@@ -260,11 +264,6 @@ fn write_with(
         if let Some(hook) = hooks.after_check {
             hook();
         }
-        if !parent_is_in_place(&dir, anchor, relative)? {
-            return Ok(Written::Stale(
-                "the file's directory moved while it was being written",
-            ));
-        }
         if let Some(hook) = hooks.before_exchange {
             hook();
         }
@@ -296,8 +295,9 @@ fn write_with(
     outcome
 }
 
-/// Exchanges the result with the file and inspects what was there. The temporary name is
-/// removed only when it is shown to hold the original or our own result.
+/// Exchanges the result with the file and inspects what was there. The directory is looked for
+/// once more just before the exchange; one that is not where it was reviewed is not touched. The
+/// temporary name is removed only when it is shown to hold the original or our own result.
 #[allow(clippy::too_many_arguments)]
 fn switch(
     dir: &OwnedFd,
@@ -309,6 +309,11 @@ fn switch(
     exchanged: &Cell<bool>,
     after_exchange: Option<Box<dyn FnOnce() + '_>>,
 ) -> io::Result<Written> {
+    if !in_place() {
+        return Ok(Written::Stale(
+            "the file's directory moved while it was being written",
+        ));
+    }
     match exchange(dir, temp, name) {
         Ok(()) => exchanged.set(true),
         Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
@@ -321,37 +326,57 @@ fn switch(
     }
     // The name now holds the result and the temporary name the file that was there. The result
     // counts only if the directory is still where it was reviewed: one that moved took the
-    // write with it, so it is put back.
+    // write with it, so the exchange is undone, and what could not be shown undone is reported
+    // as unresolved, never as a success or a refusal.
     let moved = !in_place();
-    let previous = read_regular(dir, temp)?;
-    if !moved
-        && previous
+    let previous = read_regular(dir, temp);
+    if !moved {
+        let seen = previous
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+        if seen
             .as_ref()
             .is_some_and(|previous| content_hash(&previous.bytes) == base_hash)
-    {
-        unlinkat(dir, temp, AtFlags::empty())?;
-        return Ok(Written::Done);
-    }
-    // Someone saved in the last instant: give their file its name back.
-    if exchange(dir, temp, name).is_err() {
-        return Ok(Written::Kept(temp.to_owned()));
-    }
-    match read_regular(dir, temp)? {
-        Some(ours) if content_hash(&ours.bytes) == after_hash => {
+        {
             unlinkat(dir, temp, AtFlags::empty())?;
-            Ok(Written::Stale(if moved {
-                "the file's directory moved while it was being written"
-            } else {
-                "the file changed while it was being written; the newer edit is kept"
-            }))
-        }
-        _ => {
-            // The name held another newer file, now under the temporary name: swap again so
-            // the newest file has its name, and keep the one it displaced beside it.
-            let _ = exchange(dir, temp, name);
-            Ok(Written::Kept(temp.to_owned()))
+            return Ok(Written::Done);
         }
     }
+    // Someone saved in the last instant, or the directory moved: give the file its name back.
+    let unresolved = |why: &str| Ok(Written::Unresolved(format!("{why} ({temp})")));
+    if exchange(dir, temp, name).is_err() {
+        return if moved {
+            unresolved("the exchange in the moved directory could not be undone")
+        } else {
+            Ok(Written::Kept(temp.to_owned()))
+        };
+    }
+    let ours = read_regular(dir, temp);
+    let ours_is_result = matches!(&ours, Ok(Some(ours)) if content_hash(&ours.bytes) == after_hash);
+    if moved && (previous.is_err() || !matches!(&previous, Ok(Some(_)))) {
+        // What was exchanged out could not be read, so it was not shown to be the original.
+        if ours_is_result {
+            let _ = unlinkat(dir, temp, AtFlags::empty());
+        }
+        return unresolved(
+            "the file in the moved directory could not be checked after the exchange",
+        );
+    }
+    if ours_is_result {
+        unlinkat(dir, temp, AtFlags::empty())?;
+        return Ok(Written::Stale(if moved {
+            "the file's directory moved while it was being written"
+        } else {
+            "the file changed while it was being written; the newer edit is kept"
+        }));
+    }
+    if moved {
+        return unresolved("the result in the moved directory could not be checked");
+    }
+    // The name held another newer file, now under the temporary name: swap again so the
+    // newest file has its name, and keep the one it displaced beside it.
+    let _ = exchange(dir, temp, name);
+    Ok(Written::Kept(temp.to_owned()))
 }
 
 #[cfg(test)]
@@ -672,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_moved_between_the_check_and_the_exchange_is_put_back_as_it_was() {
+    fn a_directory_moved_between_the_check_and_the_exchange_is_not_exchanged_at_all() {
         let tree = Tree::new();
         let written = tree.write(Hooks {
             before_exchange: Some(Box::new(|| {
@@ -688,7 +713,7 @@ mod tests {
         assert_eq!(
             tree.bytes("moved/SKILL.md"),
             "old rule\n",
-            "what was briefly written there is exchanged back"
+            "nothing was written there, not even for an instant"
         );
         assert_eq!(tree.files_in("moved"), 1, "no temporary file is left in it");
         assert_eq!(
@@ -746,5 +771,94 @@ mod tests {
             tree.bytes("outer-real/root/skills/release/SKILL.md"),
             "old rule\n"
         );
+    }
+
+    /// Whether permission bits do not stop this process (it runs as root): the unreadable-file
+    /// cases cannot be made then.
+    fn is_root() -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("probe");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o0)).unwrap();
+        std::fs::read(&file).is_ok()
+    }
+
+    const TEMP: &str = ".SKILL.md.evorch-t1.tmp";
+
+    /// The directory moves away right after the names were exchanged, and `unreadable` (the
+    /// file of that name in it) cannot be read afterwards.
+    fn moved_after_the_exchange(tree: &Tree, unreadable: &'static str) -> Written {
+        use std::os::unix::fs::PermissionsExt;
+        tree.write(Hooks {
+            after_exchange: Some(Box::new(move || {
+                std::fs::rename(
+                    tree.root().join("skills/release"),
+                    tree.dir.path().join("moved"),
+                )
+                .unwrap();
+                std::fs::set_permissions(
+                    tree.dir.path().join("moved").join(unreadable),
+                    std::fs::Permissions::from_mode(0o0),
+                )
+                .unwrap();
+            })),
+            ..Hooks::default()
+        })
+    }
+
+    #[test]
+    fn a_directory_moved_after_the_exchange_whose_old_file_cannot_be_read_is_unresolved() {
+        if is_root() {
+            return;
+        }
+        let tree = Tree::new();
+        let written = moved_after_the_exchange(&tree, TEMP);
+        assert!(matches!(written, Written::Unresolved(_)), "{written:?}");
+        assert_ne!(written, Written::Done);
+        // The exchange was undone anyway: the name holds the old file again.
+        assert_eq!(
+            std::fs::metadata(tree.dir.path().join("moved/SKILL.md"))
+                .unwrap()
+                .len(),
+            "old rule\n".len() as u64
+        );
+        assert_eq!(
+            tree.bytes("elsewhere/root/skills/release/SKILL.md"),
+            "old rule\n"
+        );
+    }
+
+    #[test]
+    fn a_directory_moved_after_the_exchange_whose_result_cannot_be_read_is_unresolved() {
+        if is_root() {
+            return;
+        }
+        let tree = Tree::new();
+        // The result is the file under the reviewed name until the exchange is undone.
+        let written = moved_after_the_exchange(&tree, "SKILL.md");
+        assert!(matches!(written, Written::Unresolved(_)), "{written:?}");
+        assert_eq!(
+            tree.bytes("elsewhere/root/skills/release/SKILL.md"),
+            "old rule\n"
+        );
+    }
+
+    #[test]
+    fn a_directory_moved_after_the_exchange_is_undone_and_refused_when_all_can_be_read() {
+        let tree = Tree::new();
+        let written = tree.write(Hooks {
+            after_exchange: Some(Box::new(|| {
+                std::fs::rename(
+                    tree.root().join("skills/release"),
+                    tree.dir.path().join("moved"),
+                )
+                .unwrap();
+            })),
+            ..Hooks::default()
+        });
+        assert!(matches!(written, Written::Stale(_)), "{written:?}");
+        assert_eq!(tree.bytes("moved/SKILL.md"), "old rule\n");
+        assert_eq!(tree.files_in("moved"), 1);
     }
 }

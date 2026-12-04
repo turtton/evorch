@@ -251,10 +251,12 @@ impl InstructionReview {
                     "this change is too large to review in full; close it instead",
                 ));
             }
-            // What is confirmed is what the file shows now with its place: a change whose place
-            // cannot be shown, or that was shown otherwise, is read again first.
+            // While the file is still the one the proposal was made from, what is confirmed is what
+            // it shows now with its place: a change shown otherwise, or whose place cannot be shown,
+            // is read again first. A file that is no longer that one is not read again: the apply
+            // below finds it so and records the proposal as stale.
             let shown = preview_digest(&proposal, &hunks, truncated);
-            if shown.is_none() || shown != decide.preview_digest {
+            if current.is_some() && (shown.is_none() || shown != decide.preview_digest) {
                 return Err(error(
                     ErrorCode::StaleRevision,
                     "the change could not be shown in its place in the file as you saw it; read it again and decide again",
@@ -277,7 +279,15 @@ impl InstructionReview {
             Written::Changed(proposal) => *proposal,
             other => return decision(other, None),
         };
-        let (result, message) = self.write(root, &proposal, &operation);
+        let (result, message) = match self.write(root, &proposal, &operation) {
+            Ok(done) => done,
+            // The write may have left a change in a directory that moved away. The receipt stays
+            // open and the person is told: it is neither applied nor refused.
+            Err(unresolved) => {
+                tracing::error!(proposal = %id, %unresolved, "a confirmed file edit is unresolved");
+                return Err(error(ErrorCode::Internal, &unresolved));
+            }
+        };
         let finished = self
             .storage
             .write_file_proposal(
@@ -299,7 +309,7 @@ impl InstructionReview {
         root: &Path,
         proposal: &FileProposal,
         token: &str,
-    ) -> (ApplyResult, Option<String>) {
+    ) -> Result<(ApplyResult, Option<String>), String> {
         let found = self
             .runtime
             .review_targets(root)
@@ -309,28 +319,28 @@ impl InstructionReview {
                     && candidate.target.key == proposal.target.key
             });
         let Some(found) = found else {
-            return (
+            return Ok((
                 ApplyResult::Stale,
                 Some("the file is no longer found where it was reviewed".into()),
-            );
+            ));
         };
         if found.target.path != proposal.target.path {
-            return (
+            return Ok((
                 ApplyResult::Stale,
                 Some("another file now provides this one".into()),
-            );
+            ));
         }
         let Some(after_hash) = proposal.after_hash.as_deref() else {
-            return (ApplyResult::NotWritten, Some("nothing to write".into()));
+            return Ok((ApplyResult::NotWritten, Some("nothing to write".into())));
         };
         let token = sanitized(token);
         let Ok(relative) = found.path.strip_prefix(&found.anchor) else {
-            return (
+            return Ok((
                 ApplyResult::Stale,
                 Some("the file is outside the place it may be written".into()),
-            );
+            ));
         };
-        match apply::write_exact(
+        let written = apply::write_exact(
             &found.anchor,
             relative,
             &token,
@@ -338,8 +348,14 @@ impl InstructionReview {
             after_hash,
             &proposal.edits,
             apply::Hooks::default(),
-        ) {
+        );
+        Ok(match written {
             Ok(apply::Written::Done) => (ApplyResult::Applied, None),
+            Ok(apply::Written::Unresolved(why)) => {
+                return Err(format!(
+                    "the file's directory moved while the change was being written and it could not be put back: {why}; the file was not confirmed as written or as untouched"
+                ));
+            }
             Ok(apply::Written::Stale(why)) => (ApplyResult::Stale, Some(why.into())),
             Ok(apply::Written::Unsupported) => (
                 ApplyResult::NotWritten,
@@ -360,7 +376,7 @@ impl InstructionReview {
                     Some("the file could not be written".into()),
                 )
             }
-        }
+        })
     }
 
     /// The text of the file a proposal is about, only while it is still the one the proposal

@@ -220,7 +220,8 @@ fn byte_ranges(file: &SnapshotFile, edits: &[ParagraphEdit]) -> Result<Vec<FileE
 }
 
 /// Whether `text` still tells a reader something to do: a line that is not a heading, a comment,
-/// a rule or a fence marker and has a letter or digit.
+/// a rule or a fence marker and has a letter or digit. A paragraph whose last line is only `=` or `-`
+/// under text is a Setext heading and does not count.
 fn has_guidance(text: &str) -> bool {
     let mut kept = String::new();
     let mut rest = text;
@@ -231,15 +232,32 @@ fn has_guidance(text: &str) -> bool {
             .map_or("", |close| &rest[open + close + 3..]);
     }
     kept.push_str(rest);
-    kept.lines().any(|line| {
-        let line = line.trim();
-        let marks = |mark: char| line.chars().all(|c| c == mark || c == ' ');
-        !(line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with("```")
-            || line.starts_with("~~~")
-            || (line.len() >= 3 && (marks('-') || marks('*') || marks('_') || marks('='))))
-            && line.chars().any(char::is_alphanumeric)
+    let marks = |line: &str, mark: char| line.chars().all(|c| c == mark || c == ' ');
+    kept.split("\n\n").any(|block| {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        // Text over a line of only `=` or `-` is a heading, whatever its length.
+        if lines.len() >= 2
+            && lines
+                .last()
+                .is_some_and(|last| marks(last, '=') || marks(last, '-'))
+        {
+            return false;
+        }
+        lines.iter().any(|line| {
+            !(line.starts_with('#')
+                || line.starts_with("```")
+                || line.starts_with("~~~")
+                || (line.len() >= 3
+                    && (marks(line, '-')
+                        || marks(line, '*')
+                        || marks(line, '_')
+                        || marks(line, '='))))
+                && line.chars().any(char::is_alphanumeric)
+        })
     })
 }
 

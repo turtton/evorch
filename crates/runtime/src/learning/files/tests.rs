@@ -181,6 +181,9 @@ fn an_edit_that_leaves_no_guidance_is_refused_and_points_to_an_advisory() {
         "# Usage\n\n---",
         "## Steps\n\n```\n```",
         "<!--\nRun the formatter.\n-->",
+        "Usage\n=====",
+        "Usage\n-----",
+        "Release notes\nfor the team\n=====",
     ] {
         let error = validate_edit(&doc, &[edit(0, all, left)], Vec::new())
             .err()
@@ -188,6 +191,8 @@ fn an_edit_that_leaves_no_guidance_is_refused_and_points_to_an_advisory() {
         assert!(error.contains("advisory"), "{left:?}: {error}");
     }
     for left in [
+        "Usage\n=====\n\nRun the formatter.",
+        "Run the formatter.\n---\nAsk first.",
         "# Usage\n\nRun the formatter.",
         "# Usage\n\n```sh\ncargo fmt\n```",
     ] {
