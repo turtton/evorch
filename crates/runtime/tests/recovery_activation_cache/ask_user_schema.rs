@@ -21,24 +21,38 @@ pub(super) const CHANGED: [&str; 8] = [
     "answer_subagent_question",
 ];
 
-/// For the tests of older predecessors: the tools the question-group change rewrote are
-/// replaced in `expected` by the successor's, since only `assert_transition` here tells them
-/// from the build that change followed.
-pub(super) fn take_rewritten(expected: &mut [ToolSpec], successor: &[ToolSpec]) {
+/// The eight tools as the question-group change defines them, written down in
+/// `successor-question-group-tools.json` and not read back from the build under test:
+/// `assert_transition` pins the current catalog to this definition, and the tests of older
+/// predecessors take it as the expectation for these tools, so a later edit to any of their
+/// words or schemas fails them instead of being copied into the expectation.
+pub(super) fn fixed_successor() -> Vec<ToolSpec> {
+    let fixed: Vec<ToolSpec> =
+        serde_json::from_str(include_str!("successor-question-group-tools.json")).unwrap();
+    assert_eq!(
+        fixed.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        CHANGED
+    );
+    fixed
+}
+
+/// For the tests of older predecessors: each tool the question-group change rewrote is
+/// replaced in `expected` by the fixed definition, marked as the independent Codex oracle
+/// says the current build marks it.
+pub(super) fn take_rewritten(expected: &mut [ToolSpec]) {
+    let fixed = fixed_successor();
     for tool in expected
         .iter_mut()
         .filter(|t| CHANGED.contains(&t.name.as_str()))
     {
-        *tool = successor
-            .iter()
-            .find(|s| s.name == tool.name)
-            .unwrap()
-            .clone();
+        let rewritten = fixed.iter().find(|f| f.name == tool.name).unwrap().clone();
+        *tool = super::nullable_oracle::expected(rewritten);
     }
 }
 
-/// The same for the tools as sent: each rewritten tool of `expected` becomes the one `sent` has.
-pub(super) fn take_rewritten_wire(expected: &mut Value, sent: &Value) {
+/// The same for the tools as sent on `wire`: each rewritten tool of `expected` becomes the
+/// fixed definition in that wire's form (the Codex projection by the independent oracle).
+pub(super) fn take_rewritten_wire(wire: Wire, expected: &mut Value) {
     let name = |tool: &Value| {
         tool["name"]
             .as_str()
@@ -46,17 +60,32 @@ pub(super) fn take_rewritten_wire(expected: &mut Value, sent: &Value) {
             .unwrap_or_default()
             .to_owned()
     };
+    let fixed = super::nullable_oracle::expected_all(&fixed_successor());
+    let in_wire = wait_schema::wire_tools(wire, &fixed);
     for tool in expected.as_array_mut().unwrap() {
         if CHANGED.contains(&name(tool).as_str()) {
-            *tool = sent
+            *tool = in_wire
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|s| name(s) == name(tool))
+                .find(|f| name(f) == name(tool))
                 .unwrap()
                 .clone();
         }
     }
+}
+
+/// What a tool the change rewrote looks like by its fixed definition, as `(description,
+/// parameters)` after the Codex projection: for the tests that compare words and schemas
+/// one tool at a time.
+pub(super) fn fixed_words(name: &str) -> Option<(String, Value)> {
+    fixed_successor()
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| {
+            let parameters = super::nullable_oracle::project(&tool.input_schema);
+            (tool.description, parameters)
+        })
 }
 
 pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
@@ -99,6 +128,12 @@ pub(super) fn assert_transition(
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     assert_eq!(old.len(), new.len());
+    // The build under test has exactly the fixed definition of every rewritten tool.
+    for fixed in fixed_successor() {
+        if let Some(built) = new.iter().find(|tool| tool.name == fixed.name) {
+            assert_eq!(built, &fixed, "{} is not its fixed definition", fixed.name);
+        }
+    }
     assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
     // Only the expectation carries the mark the current build gives these tools.
     let old = &super::nullable_oracle::expected_all(old);

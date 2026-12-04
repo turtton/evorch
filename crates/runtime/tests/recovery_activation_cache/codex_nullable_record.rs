@@ -213,7 +213,7 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
     // build's own request, by the independent oracle.
     let mut expected_tools = super::nullable_oracle::sent_now_all(last["tools"].clone());
     // Rewritten later by the question-group change, proven by `ask_user_schema`.
-    super::ask_user_schema::take_rewritten_wire(&mut expected_tools, &boundary["tools"]);
+    super::ask_user_schema::take_rewritten_wire(h.wire, &mut expected_tools);
     assert_eq!(boundary["tools"], expected_tools);
     assert_ne!(boundary["tools"], last["tools"]);
     let names = |tools: &Value| {
@@ -314,11 +314,14 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
     let mut changed = 0;
     for (old, new) in evidence.old.effective.iter().zip(&evidence.new.effective) {
         assert_eq!(old["name"], new["name"]);
-        // Rewritten after this record by the question-group change (see `ask_user_schema`).
-        if old["name"]
+        // Rewritten after this record by the question-group change: held to its fixed
+        // definition (see `ask_user_schema`), not to this record.
+        if let Some((description, parameters)) = old["name"]
             .as_str()
-            .is_some_and(|n| super::ask_user_schema::CHANGED.contains(&n))
+            .and_then(super::ask_user_schema::fixed_words)
         {
+            assert_eq!(new["description"], description, "{}", old["name"]);
+            assert_eq!(new["input_schema"], parameters, "{}", old["name"]);
             continue;
         }
         assert_eq!(old["description"], new["description"]);

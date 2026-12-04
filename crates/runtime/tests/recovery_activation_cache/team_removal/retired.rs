@@ -80,10 +80,10 @@ async fn previous_team_runs_are_refused_and_old_tools_are_not_offered_or_executa
         &mut coordinator["tools"],
         &new[0]["tools"],
     );
-    super::super::ask_user_schema::take_rewritten_wire(&mut coordinator["tools"], &new[0]["tools"]);
+    super::super::ask_user_schema::take_rewritten_wire(wire, &mut coordinator["tools"]);
     assert_eq!(coordinator["tools"], new[0]["tools"]);
     let mut expected_worker = Value::Array(expected_worker);
-    super::super::ask_user_schema::take_rewritten_wire(&mut expected_worker, &new[3]["tools"]);
+    super::super::ask_user_schema::take_rewritten_wire(wire, &mut expected_worker);
     assert_eq!(new[3]["tools"], expected_worker);
     let tool_result = |body: &Value, id: &str| {
         body["messages"]

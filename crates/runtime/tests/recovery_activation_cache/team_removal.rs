@@ -176,7 +176,7 @@ fn assert_wire(h: &Harness, mode: &str, all_events: &[Event], run: RunId) {
         &boundary["tools"],
     );
     // Rewritten after this record by the question-group change (see `ask_user_schema`).
-    super::ask_user_schema::take_rewritten_wire(&mut expected_prefix["tools"], &boundary["tools"]);
+    super::ask_user_schema::take_rewritten_wire(h.wire, &mut expected_prefix["tools"]);
     assert_eq!(expected_prefix["tools"], boundary["tools"]);
     assert_eq!(boundary["tools"], next["tools"]);
     let history = if matches!(h.wire, Wire::ChatCompletions) {

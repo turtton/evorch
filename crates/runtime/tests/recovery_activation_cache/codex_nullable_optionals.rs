@@ -143,7 +143,7 @@ pub(super) fn assert_transition(
     delegate.input_schema = team_removal::without_retired_task(&delegate.input_schema);
     // The question-group rewrite came after this predecessor; it is proven against its own
     // predecessor by `ask_user_schema`, so here those tools are taken as the successor has them.
-    super::ask_user_schema::take_rewritten(&mut expected_new, new);
+    super::ask_user_schema::take_rewritten(&mut expected_new);
     assert_eq!(
         expected_new, new,
         "only the Codex mark and retired property differ"
@@ -176,11 +176,15 @@ pub(super) fn assert_transition(
         sorted(new)
     );
     let mut changed = Vec::new();
-    // The question-group change rewrote these after this predecessor; `ask_user_schema` proves
-    // them against their own predecessor, so neither their words nor their schema count here.
+    // The question-group change rewrote these after this predecessor: they are held to their
+    // fixed definition in the loop, and whether they change is not the predecessor's to say.
     let rewritten = |name: &str| super::ask_user_schema::CHANGED.contains(&name);
     for (before, after) in old_defs.iter().zip(&new_defs) {
         if rewritten(&before.0) {
+            // Held to the fixed definition, not to the predecessor.
+            let (description, parameters) = super::ask_user_schema::fixed_words(&before.0).unwrap();
+            assert_eq!(after.1, description, "{} description", before.0);
+            assert_eq!(after.2, parameters, "{} parameters", before.0);
             continue;
         }
         assert_eq!(before.1, after.1, "{} description", before.0);
