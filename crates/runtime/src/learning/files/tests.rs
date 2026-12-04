@@ -173,6 +173,29 @@ fn an_edit_that_leaves_no_guidance_is_refused_and_points_to_an_advisory() {
         .err()
         .unwrap();
     assert!(error.contains("advisory"), "{error}");
+    // What is left must tell a reader something: a heading, a comment, a rule or an empty fence
+    // is not guidance.
+    for left in [
+        "# Usage",
+        "# Usage\n\n<!-- keep short -->",
+        "# Usage\n\n---",
+        "## Steps\n\n```\n```",
+        "<!--\nRun the formatter.\n-->",
+    ] {
+        let error = validate_edit(&doc, &[edit(0, all, left)], Vec::new())
+            .err()
+            .unwrap_or_else(|| panic!("{left:?} was accepted"));
+        assert!(error.contains("advisory"), "{left:?}: {error}");
+    }
+    for left in [
+        "# Usage\n\nRun the formatter.",
+        "# Usage\n\n```sh\ncargo fmt\n```",
+    ] {
+        assert!(
+            validate_edit(&doc, &[edit(0, all, left)], Vec::new()).is_ok(),
+            "{left:?}"
+        );
+    }
     // Deleting all but one paragraph is an ordinary edit.
     assert!(validate_edit(&doc, &[edit(0, all - 1, "")], Vec::new()).is_ok());
 }

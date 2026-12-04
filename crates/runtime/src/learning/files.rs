@@ -219,6 +219,30 @@ fn byte_ranges(file: &SnapshotFile, edits: &[ParagraphEdit]) -> Result<Vec<FileE
     Ok(ranges)
 }
 
+/// Whether `text` still tells a reader something to do: a line that is not a heading, a comment,
+/// a rule or a fence marker and has a letter or digit.
+fn has_guidance(text: &str) -> bool {
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("<!--") {
+        kept.push_str(&rest[..open]);
+        rest = rest[open..]
+            .find("-->")
+            .map_or("", |close| &rest[open + close + 3..]);
+    }
+    kept.push_str(rest);
+    kept.lines().any(|line| {
+        let line = line.trim();
+        let marks = |mark: char| line.chars().all(|c| c == mark || c == ' ');
+        !(line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("```")
+            || line.starts_with("~~~")
+            || (line.len() >= 3 && (marks('-') || marks('*') || marks('_') || marks('='))))
+            && line.chars().any(char::is_alphanumeric)
+    })
+}
+
 /// Turns the edits of a `file_edit` candidate into the draft a proposal stores.
 pub(crate) fn validate_edit(
     file: &SnapshotFile,
@@ -233,7 +257,7 @@ pub(crate) fn validate_edit(
     if file.target.kind == FileKind::Skill && !after.starts_with(&file.content[..file.body_start]) {
         return Err("a skill's frontmatter cannot change".into());
     }
-    if !after[file.body_start..].chars().any(char::is_alphanumeric) {
+    if !has_guidance(&after[file.body_start..]) {
         return Err(
             "the edits would leave no guidance in the file; removing a whole file is not an edit, so submit an advisory naming why the whole file looks unneeded".into(),
         );
@@ -639,7 +663,7 @@ pub(crate) fn extractor_instructions(scope: &FileScopeSnapshot) -> String {
 
 /// The criteria of the independent reviewer of a job that has files.
 pub(crate) fn reviewer_instructions(_scope: &FileScopeSnapshot) -> String {
-    "Some candidates edit an instruction file by paragraph (file_edit) or observe one (advisory). For each, read the whole file with inspect_file_snapshot and cite its reference. Approve a file_edit only if you can show that no condition, exception, approver or safety rule of the changed paragraphs is lost, or that what is removed is provably duplicated or contradicted by text you read in the same file or in evidence. Reject an edit whose text contains a line recording what was removed or replaced ('removed: ...', 'was deleted'); that belongs in the reason. Reject an advisory that is not supported by what the file says. Reject any change to a file outside the job's list. A user-scope file reaches every project: approve a change to one only when you can state in cross_project_basis why it holds in all of them.".into()
+    "Some candidates edit an instruction file by paragraph (file_edit) or observe one (advisory). For each, read the whole file with inspect_file_snapshot and cite its reference. Approve a file_edit only if you can show that no condition, exception, approver or safety rule of the changed paragraphs is lost, or that what is removed is provably duplicated or contradicted by text you read in the same file or in evidence. Reject an edit whose text contains a line recording what was removed or replaced ('removed: ...', 'was deleted'); that belongs in the reason. Reject an edit that removes nearly all of a file, even when each paragraph looks duplicated: that is an advisory, not an edit. Reject an advisory that is not supported by what the file says. Reject any change to a file outside the job's list. A user-scope file reaches every project: approve a change to one only when you can state in cross_project_basis why it holds in all of them.".into()
 }
 
 #[cfg(test)]
