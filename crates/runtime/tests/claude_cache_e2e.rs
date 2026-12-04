@@ -318,6 +318,7 @@ async fn harness_with_limit(
             edit_tool: None,
             show_quota: None,
             backend: None,
+            max_concurrent_requests: None,
         },
     );
     config.providers.get_mut("claude").unwrap().models[0].effort_levels = effort_levels;

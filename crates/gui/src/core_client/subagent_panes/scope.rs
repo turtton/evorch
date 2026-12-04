@@ -166,7 +166,7 @@ pub const fn lane_root_placement(run: &RunSummary) -> Placement {
     match run.phase {
         RunPhase::Pending | RunPhase::Running | RunPhase::WaitingForApproval => Placement::Pane,
         RunPhase::WaitingForUser => match run.waiting_kind {
-            None => Placement::Pane,
+            None | Some(RunWaitingKind::ProviderCapacity) => Placement::Pane,
             Some(RunWaitingKind::TurnCompleted | RunWaitingKind::BlockingQuestions) => {
                 Placement::ListOnly
             }

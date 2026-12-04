@@ -1070,6 +1070,44 @@ fn a_card_counts_only_the_runs_own_open_questions_to_the_user() {
     );
 }
 
+// Given: a running run whose request waits for a free slot of its provider, in the cache
+// When: the card's state is chosen
+// Then: the status says so and the run is still a running one; once the wait ends, or when the
+//       run is not running, the status is the plain phase again (no attention or question mark)
+#[test]
+fn a_card_says_when_the_run_waits_for_a_provider_slot() {
+    let mut cache = Cache::default();
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "running", Some("provider_capacity")),
+    );
+    let run = detail("active", "running", "live");
+    let waiting = card::shown(&run, &cache);
+    assert_eq!(waiting.phase, crate::theme::tokens::ThreadRunPhase::Running);
+    assert_eq!(waiting.questions, 0);
+    assert_eq!(
+        card::status_text(&run, waiting),
+        "Waiting for provider slot"
+    );
+
+    cache
+        .runs
+        .insert("run-a".into(), cached_run("run-a", "running", None));
+    let running = card::shown(&run, &cache);
+    assert_eq!(card::status_text(&run, running), "Running");
+
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "done", Some("provider_capacity")),
+    );
+    let done = card::shown(&run, &cache);
+    assert_ne!(
+        card::status_text(&run, done),
+        "Waiting for provider slot",
+        "only a running run shows the wait"
+    );
+}
+
 // Given: runs that finished a turn, ask a question (one or two), wait on an approval
 //        the run's own detail does not carry, wait for another reason, and finished
 // When: the cards are drawn

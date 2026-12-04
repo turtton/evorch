@@ -179,6 +179,7 @@ async fn compact_now_with(
     reason: CompactionReason,
     idle: Option<IdleRun<'_>>,
 ) -> Result<CompactionOutcome, CompactionError> {
+    state.release_initial_provider_reservation();
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
     let mut candidate = state.context.clone();
@@ -819,6 +820,7 @@ pub(crate) async fn prepare_model_switch(
     resummarize: bool,
     member: Option<routing::MemberKey>,
 ) -> Result<(), CompactionError> {
+    state.release_initial_provider_reservation();
     let mut candidate = state.context.clone();
     let selecting_input = state
         .input_selection_transition
@@ -916,6 +918,7 @@ pub(crate) async fn prepare_responses_scope(
     selected: &str,
     scope: Option<providers::ResolvedResponsesScope>,
 ) -> Result<(), CompactionError> {
+    state.release_initial_provider_reservation();
     let mut candidate = state.context.clone();
     // Binding a scope for the first time (a restored run, a conversation without scope yet)
     // moves no replay floor and changes no sent input; only replacing a bound scope does.

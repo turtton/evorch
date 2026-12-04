@@ -31,6 +31,7 @@ fn provider_config(provider_type: ProviderTypeConfig) -> ProviderProfileConfig {
         edit_tool: None,
         show_quota: None,
         backend: None,
+        max_concurrent_requests: None,
     }
 }
 

@@ -254,6 +254,7 @@ mod tests {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            max_concurrent_requests: None,
         };
         let fetch = || (discovery.fetcher)("profile-name".into(), profile.clone());
         let bundle = |access_token: &str, expires_at: u64| {

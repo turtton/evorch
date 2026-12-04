@@ -147,6 +147,46 @@ pub trait AgentModel: Send + Sync {
         Ok(None)
     }
 
+    /// Chooses the member of a new run's first request when providers have request limits,
+    /// pinning the run to it. `requires_tools` says whether the run offers tools.
+    /// The default chooses nothing: the run's first request resolves its member as it
+    /// always did.
+    #[doc(hidden)]
+    async fn select_initial_provider(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+        _requires_tools: bool,
+    ) -> Result<Option<crate::InitialProviderSelection>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// [`Self::complete_streaming_with_replay`] for a request that may hold the slot chosen
+    /// with it. The default frees the slot and sends through the existing method.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_streaming_with_replay_reserved(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        bus: &event_bus::EventBus,
+        replay: &crate::ResponsesReplayState,
+        reservation: Option<crate::ProviderReservation>,
+    ) -> Result<ChatResponse, RuntimeError> {
+        drop(reservation);
+        self.complete_streaming_with_replay(invocation, role, messages, tools, bus, replay)
+            .await
+    }
+
+    /// Whether an Agent request of `run_id` is blocked on a provider slot right now. Display
+    /// only.
+    #[doc(hidden)]
+    fn waiting_for_provider_slot(&self, _run_id: &str) -> bool {
+        false
+    }
+
     /// Pure, fail-closed recovery check. No provider/tool calls or shared route mutation.
     ///
     /// Callers must load and publish any output-limit catalog needed to prove

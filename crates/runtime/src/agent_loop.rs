@@ -18,6 +18,7 @@ mod identical_calls;
 mod idle_adoption_tests;
 mod idle_compaction;
 mod idle_learning;
+mod initial_provider;
 mod mcp_setup;
 mod messages;
 mod observability;
@@ -25,6 +26,8 @@ mod observability;
 mod observed_completion_tests;
 #[cfg(test)]
 mod project_rule_tests;
+#[cfg(test)]
+mod provider_reservation_tests;
 mod questions;
 mod retracted_delegates;
 #[cfg(test)]
@@ -198,6 +201,10 @@ pub(crate) struct LoopState {
     pub(crate) last_provider_input: Option<crate::quiesce::ProviderInput>,
     pub(crate) input_selection_transition: Option<crate::restore::InputSelectionTransition>,
     pub(crate) provider_request_started: bool,
+    /// The provider slot taken when this run chose the member of its first request. The first
+    /// request uses it; anything that has to wait on another request first gives it back
+    /// (a compaction, a model-switch preparation, a park, a wait for input).
+    pub(crate) initial_provider_reservation: Option<crate::ProviderReservation>,
     /// Prompt-cache input diagnosis state of this run (Agent requests only).
     pub(crate) cache_observation: providers::cache_observation::AgentCacheObservation,
     /// Candidate observation state saved with a context that is not committed yet.
@@ -334,6 +341,7 @@ impl LoopState {
             foreground_completions: Vec::new(),
             last_provider_input: None,
             input_selection_transition: None,
+            initial_provider_reservation: None,
             provider_request_started: false,
             cache_observation: providers::cache_observation::AgentCacheObservation::new(
                 task.run_id.to_string(),
@@ -925,6 +933,23 @@ pub(crate) async fn run_agent(
         }
         // tool_specs は state.policy と skill 接続状態 (state.skills()) の両方から
         // 決まるため、LoopState 構築後に確定させる。
+        let initially_selected = if !is_restored
+            && !history_only
+            && !benchmark_mode
+            && state.benchmark.is_none()
+            && state.task.config.review_basis.is_none()
+            && state.channels.model_preference_rx.borrow().is_none()
+        {
+            match state.select_initial_provider().await {
+                Ok(selected) => selected,
+                Err(error) => {
+                    state.finish_error(error.to_string());
+                    return;
+                }
+            }
+        } else {
+            false
+        };
         let selected_model = state
             .benchmark
             .as_ref()
@@ -932,6 +957,12 @@ pub(crate) async fn run_agent(
             .unwrap_or_else(|| {
                 if state.task.config.review_basis.is_some() {
                     compaction::selected_model(&state)
+                } else if initially_selected {
+                    state.shared.model.selected_model_for_run(
+                        &state.task.run_id.to_string(),
+                        state.task.role,
+                        state.task.config.category.as_deref(),
+                    )
                 } else {
                     state
                         .shared
@@ -1795,6 +1826,7 @@ impl LoopState {
             }
             self.publish_context(&visible_messages, estimated, window);
             self.provider_request_started = true;
+            let reservation = self.initial_provider_reservation.take();
             let completion = tokio::select! {
                 biased;
                 changed = self.channels.cancel_rx.changed() => {
@@ -1808,13 +1840,14 @@ impl LoopState {
                     self.clean_retired = true;
                     return;
                 }
-                result = invocation_model.complete_streaming_with_replay(
+                result = invocation_model.complete_streaming_with_replay_reserved(
                     &invocation,
                     self.task.role,
                     &visible_messages,
                     &self.tool_specs,
                     &self.shared.bus,
                     &self.context.responses_replay,
+                    reservation,
                 ) => result,
             };
             if let Some(input) =
@@ -2265,6 +2298,7 @@ impl LoopState {
         completed_turn: bool,
         wait: InputWait,
     ) -> bool {
+        self.release_initial_provider_reservation();
         if let Some(kind) = self.interrupted() {
             self.finish_interrupted(kind);
             return false;

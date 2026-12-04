@@ -49,6 +49,9 @@ impl runtime::SandboxFactory for Unisolated {
     }
 }
 
+#[path = "core_settings_cache/provider_capacity.rs"]
+mod provider_capacity;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_turns_around_the_reload_hook_keep_the_sent_prefix_on_the_production_wire() {
     for subscription in [false, true] {

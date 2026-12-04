@@ -709,9 +709,16 @@ impl BootstrappedHost {
                     .for_project(Some(&options.project_root)),
             ),
         };
+        // One registry of in-flight requests per profile for every model of this core: the
+        // startup model, other projects' models and every reload count in it.
+        let provider_capacity = runtime::ProviderCapacity::from_config(&config);
         let live = if fixed_model.is_none() && !config.providers.is_empty() {
             Some(Arc::new(runtime::compose::SwitchableModel::new(
-                models::compose_production_model(&config, &production)?,
+                models::compose_production_model_shared(
+                    &config,
+                    &production,
+                    provider_capacity.clone(),
+                )?,
             )))
         } else {
             None
@@ -769,8 +776,12 @@ impl BootstrappedHost {
             options.config_dir.join("artifacts"),
             handle.clone(),
         )?);
-        let (project_models, reload_projects) =
-            project_models::resolver(&options, credentials.clone(), bus.clone());
+        let (project_models, reload_projects) = project_models::resolver(
+            &options,
+            credentials.clone(),
+            bus.clone(),
+            provider_capacity.clone(),
+        );
         let initial_runtime = if planned || recovery.is_some() || defer_cold {
             use std::os::unix::ffi::OsStrExt;
             let canonical = std::fs::canonicalize(&options.config_dir)?;
@@ -807,7 +818,9 @@ impl BootstrappedHost {
         };
         // Learning configuration resolves a slug with git. Planned constructors
         // must not start even that child before Ready.
-        let runtime = initial_runtime.with_mcp_service(mcp.runs.clone());
+        let runtime = initial_runtime
+            .with_mcp_service(mcp.runs.clone())
+            .with_provider_capacity(provider_capacity.clone());
         let runtime = if planned {
             runtime
         } else {
@@ -870,14 +883,20 @@ impl BootstrappedHost {
             let replacement = live
                 .as_ref()
                 .map(|_| {
-                    models::compose_production_model(&config, &production)
-                        .map_err(|e| e.to_string())
+                    models::compose_production_model_shared(
+                        &config,
+                        &production,
+                        provider_capacity.clone(),
+                    )
+                    .map_err(|e| e.to_string())
                 })
                 .transpose()?;
             reload_projects()?;
             if let Some((live, model)) = live.as_ref().zip(replacement) {
                 live.replace(model);
             }
+            // Every replacement is built and in place: only now do the limits change.
+            provider_capacity.apply_config(&config);
             if let Some(runtime) = settings_runtime.upgrade() {
                 runtime.reload_model_settings(&config);
             }

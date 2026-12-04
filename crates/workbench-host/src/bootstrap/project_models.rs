@@ -38,6 +38,7 @@ pub(super) fn resolver(
     options: &BootstrapOptions,
     credentials: Arc<dyn sandbox::CredentialStore>,
     bus: Arc<event_bus::EventBus>,
+    capacity: runtime::ProviderCapacity,
 ) -> (runtime::ProjectModelResolver, super::evaluation::Reload) {
     let options = options.clone();
     let models: LiveProjects = Arc::default();
@@ -45,6 +46,7 @@ pub(super) fn resolver(
     let reload_options = options.clone();
     let reload_credentials = credentials.clone();
     let reload_bus = bus.clone();
+    let reload_capacity = capacity.clone();
     let resolver: runtime::ProjectModelResolver = Arc::new(move |root| {
         if root == options.project_root {
             return None;
@@ -61,7 +63,7 @@ pub(super) fn resolver(
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
-            super::models::compose_production_model(
+            super::models::compose_production_model_shared(
                 &config,
                 &super::models::ProductionModel {
                     credential_store: credentials.clone(),
@@ -77,6 +79,7 @@ pub(super) fn resolver(
                         ..Default::default()
                     },
                 },
+                capacity.clone(),
             )
             .map(|m| m as Arc<dyn runtime::AgentModel>)
             .map_err(|e| e.to_string())
@@ -110,8 +113,12 @@ pub(super) fn resolver(
                 model_catalog_dir,
             };
             model.replace(
-                super::models::compose_production_model(&config, &context)
-                    .map_err(|e| e.to_string())?,
+                super::models::compose_production_model_shared(
+                    &config,
+                    &context,
+                    reload_capacity.clone(),
+                )
+                .map_err(|e| e.to_string())?,
             );
         }
         Ok(())

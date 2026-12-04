@@ -163,6 +163,9 @@ pub enum RunWaitingKind {
     TurnCompleted,
     /// The run waits for the answer to a question that blocks it.
     BlockingQuestions,
+    /// The run is `Running` and its model request waits for a free slot of its provider
+    /// profile (`providers.<name>.max_concurrent_requests`).
+    ProviderCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,9 +177,10 @@ pub struct RunSummary {
     pub parent_run: Option<RunId>,
     pub role: RunRole,
     pub phase: RunPhase,
-    /// Why a live run is `WaitingForUser`, only when it is one of the two reasons the user sees
-    /// apart: a finished turn or a question that needs an answer. Absent for every other wait,
-    /// for a run only history knows, and while an approval decides the phase. A change to it
+    /// Why a live run waits, only when it is one of the reasons the user sees apart: a finished
+    /// turn or a question that needs an answer (`WaitingForUser`), or a model request that waits
+    /// for a free provider slot (`Running`). Absent for every other wait, for a run only history
+    /// knows, and while an approval decides the phase. A change to it
     /// moves `revision` but not the ListRuns paging cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_kind: Option<RunWaitingKind>,

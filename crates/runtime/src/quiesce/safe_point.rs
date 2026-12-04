@@ -146,6 +146,8 @@ impl LoopState {
                     }
                 }
             }
+            // Parking waits for the coordinator, not for this run: no slot is held meanwhile.
+            self.release_initial_provider_reservation();
             tokio::select! {
                 biased;
                 changed = self.channels.cancel_rx.changed() => { if changed.is_err() { return SafePointOutcome::Exit; } }

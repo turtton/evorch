@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{FallbackAttempt, RoutedModel, model_error};
 
-enum RouteFailure {
+pub(super) enum RouteFailure {
     Unlisted(String),
     Unavailable(String),
 }
@@ -90,7 +90,7 @@ impl RoutedModel {
                 }
             }
             None => {
-                let (_, choice) = self.resolve_binding(invocation, role, false)?;
+                let (_, choice) = self.resolve_admission_binding(invocation, role)?;
                 choice.chain.member(choice.position).target.clone()
             }
         };
@@ -106,6 +106,43 @@ impl RoutedModel {
         }
         self.report_unverified_routes(&selected, invocation);
         Ok(())
+    }
+
+    /// The member the admitted run's chain resolves to now. While providers have request
+    /// limits, a run with no pin yet is only resolved on a copy of the affinity: its first
+    /// request chooses and pins its member (it may have to pass a full profile by), and a pin
+    /// written here would make it look like a run that has already chosen.
+    fn resolve_admission_binding(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: agents::Role,
+    ) -> Result<
+        (
+            config::types::agents::ResolvedAgentBinding,
+            super::ChainChoice,
+        ),
+        crate::RuntimeError,
+    > {
+        let unpinned = self.capacity.has_limits()
+            && self
+                .affinity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pinned(
+                    &invocation.run_id,
+                    &super::chain_key(role, invocation.category.as_deref()),
+                )
+                .is_none();
+        if !unpinned {
+            return self.resolve_binding(invocation, role, false);
+        }
+        let router = self.existing_run_router(&invocation.run_id, false);
+        let mut scratch = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.resolve_binding_in(&mut scratch, invocation, role, &router)
     }
 
     async fn admit_review_candidates(
@@ -162,7 +199,7 @@ impl RoutedModel {
         }
     }
 
-    fn route_failure(&self, route: &routing::ResolvedRoute) -> Option<RouteFailure> {
+    pub(super) fn route_failure(&self, route: &routing::ResolvedRoute) -> Option<RouteFailure> {
         let base = route.model_id.as_str();
         if let Some(provider) = self.providers.get(&route.profile)
             && !provider.profile.models.is_empty()

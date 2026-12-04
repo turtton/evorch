@@ -1053,3 +1053,88 @@ async fn a_denied_official_compaction_stops_only_the_blue_member() {
     let sent = posts(&harness);
     assert_eq!(program_of(&sent[1]), Some("daybreak_blue"));
 }
+
+fn provider_unavailable(events: &[Event]) -> Vec<&event_bus::DiagnosticEvent> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE =>
+            {
+                Some(diagnostic)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: no provider limit, and a new run whose first member (Blue) the catalog rules out while
+// the second member (standard/off) is usable. The ruled-out member is the one the resolver picks
+// first, so the run is built for it and the refusal is only found when the first request is
+// prepared.
+// Then: from the very start of the run the refusal is reported (one PROVIDER_UNAVAILABLE
+// warning that names the Blue member and says why), one FallbackTriggered moves the run to the
+// standard member, the first wire request is that member's (the Blue member gets no HTTP), and
+// the run is pinned to the standard member. Whatever the provider-capacity feature adds, a run
+// whose first member is the ruled-out one must keep exactly this shape.
+#[tokio::test]
+async fn a_first_member_the_catalog_rules_out_is_diagnosed_and_passed_over_from_the_run_start() {
+    let (mut harness, _db) = with_store(harness_for(
+        vec![blue(), plain()],
+        json!({"available_access_programs": {"cyber": ["standard"]}}),
+        vec![text_response("answer")],
+    ));
+    let (run, events) = first_turn(&mut harness, "ruled-out-first").await;
+
+    let sent = posts(&harness);
+    assert_eq!(sent.len(), 1, "only the standard member is sent anything");
+    assert_eq!(program_of(&sent[0]), None);
+    assert!(sent[0].get("service_tier").is_none());
+    assert_eq!(sent[0]["model"], MODEL);
+    let tool_names: Vec<&str> = sent[0]["tools"]
+        .as_array()
+        .expect("the first request carries the tool catalog")
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(!tool_names.is_empty(), "the worker's tools are offered");
+
+    let diagnostics = provider_unavailable(&events);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0].severity,
+        event_bus::DiagnosticSeverity::Warning
+    );
+    assert_eq!(diagnostics[0].source, "runtime::compose");
+    assert_eq!(
+        diagnostics[0].run_id.as_deref(),
+        Some(run.to_string().as_str())
+    );
+    assert!(
+        diagnostics[0].detail.contains("profile=local")
+            && diagnostics[0].detail.contains("unsupported:"),
+        "{}",
+        diagnostics[0].detail
+    );
+
+    let fallbacks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::FallbackTriggered {
+                from_attributes,
+                to_attributes,
+                ..
+            }) => Some((from_attributes.clone(), to_attributes.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
+    assert!(fallbacks[0].0.is_some(), "the move leaves the Blue member");
+    assert_eq!(fallbacks[0].1, None, "the move lands on standard/off");
+
+    let pinned = pins(&harness, run);
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].position, 1);
+    assert_eq!(pinned[0].attributes.daybreak, config::DaybreakAccess::Off);
+    finish(&harness, run).await;
+}

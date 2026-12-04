@@ -455,9 +455,10 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 13 client is refused here as well.
 // Version 21 added the scope `all_with_system_stats`, which a version 20 core cannot parse, so a
 // version 21 client refuses to talk to it at the handshake instead of at its first subscribe.
+// Version 22 added the run wait kind `provider_capacity`, which a version 21 client cannot decode.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(21));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(22));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -480,6 +481,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(18),
         ProtocolVersion(19),
         ProtocolVersion(20),
+        ProtocolVersion(21),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

@@ -90,6 +90,7 @@ fn compose_routed_model_matches_compose_runtime_output() {
                 edit_tool: None,
                 show_quota: None,
                 backend: None,
+                max_concurrent_requests: None,
             },
         )]),
         routing: RoutingConfig {

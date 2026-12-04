@@ -109,8 +109,10 @@ pub mod tool_descriptions;
 mod tool_input_secret;
 
 pub use compose::{
-    ComposedRuntime, CompositionError, ModelIdentity, ModelSource, RoutedModel, RuntimeComposition,
-    WorkspaceSeam, attributes_label, compose_runtime, compose_runtime_with_catalog_cache,
+    ComposedRuntime, CompositionError, InitialProviderSelection, ModelIdentity, ModelSource,
+    ProviderCapacity, ProviderReservation, RoutedModel, RuntimeComposition, WorkspaceSeam,
+    attributes_label, compose_routed_model_shared, compose_runtime,
+    compose_runtime_with_catalog_cache,
 };
 pub use context::{
     AgentContext, CompactionCheckpoint, ResponsesReplayBinding, ResponsesReplayState,

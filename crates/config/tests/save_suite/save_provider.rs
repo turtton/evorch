@@ -703,3 +703,56 @@ fn save_refuses_a_claude_api_profile_that_the_environment_also_defines() {
         )
         .unwrap();
 }
+
+#[test]
+fn max_concurrent_requests_survives_a_plain_save_and_a_rename() {
+    // Given: a profile whose limit was written by hand
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "[providers.local]",
+            "[providers.local]\nmax_concurrent_requests = 3",
+        ),
+    )
+    .unwrap();
+    let limit = |name: &str| {
+        load(tmp.path()).providers[name]
+            .max_concurrent_requests
+            .map(std::num::NonZeroU32::get)
+    };
+    assert_eq!(limit("local"), Some(3));
+
+    // When: a plain save replaces the profile
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    // Then: the hand-written value survives
+    assert_eq!(limit("local"), Some(3));
+
+    // When: the profile is renamed
+    let mut renamed = input();
+    renamed.name = "renamed".into();
+    config::save::save_openai_compatible_provider_edit(&path, &renamed, Some("local")).unwrap();
+    // Then: the value follows the new name and nothing is left behind
+    assert_eq!(limit("renamed"), Some(3));
+    assert!(!load(tmp.path()).providers.contains_key("local"));
+}
+
+#[test]
+fn profiles_without_a_limit_never_write_the_key() {
+    // Given / When: a freshly saved profile
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_openai_compatible_provider(&path, &input()).unwrap();
+
+    // Then: the unlimited default is not serialized
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("max_concurrent_requests")
+    );
+}

@@ -44,6 +44,7 @@ fn subscription_composition_does_not_treat_the_token_bundle_as_a_request_api_key
                 edit_tool: None,
                 show_quota: None,
                 backend: None,
+                max_concurrent_requests: None,
             },
         );
         let composed = compose_providers(
