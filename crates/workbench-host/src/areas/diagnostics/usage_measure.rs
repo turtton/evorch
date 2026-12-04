@@ -24,6 +24,7 @@ use std::{
 
 const CHILD_ENV: &str = "EVORCH_USAGE_MEASURE_CHILD";
 const ROWS_ENV: &str = "EVORCH_USAGE_MEASURE_ROWS";
+const FILTER_ENV: &str = "EVORCH_USAGE_MEASURE_FILTER";
 const TEST_NAME: &str = "areas::diagnostics::usage_measure::usage_summary_measurement";
 /// Children whose figures are reported, after the discarded warm-up.
 const MEASURED_RUNS: usize = 3;
@@ -80,9 +81,27 @@ fn measured_pricing() -> UsagePricing {
     )
 }
 
+/// The filter of the measured read: none, or (`EVORCH_USAGE_MEASURE_FILTER`) `project` /
+/// `model`, a filter that counts about a fifth / a sixth of the rows.
+fn measured_filter() -> UsageFilter {
+    let mut filter = UsageFilter::default();
+    match std::env::var(FILTER_ENV).as_deref() {
+        Ok("project") => filter.project = workbench_protocol::ids::ProjectId::new("project-0").ok(),
+        Ok("model") => filter.model = Some("model-0".into()),
+        _ => {}
+    }
+    filter
+}
+
 /// The one call whose cost is measured: what a `get_usage_summary` read does.
 fn read_summary(database: &Database) -> UsageSummary {
-    usage_summary(database, UsageRange::Last90Days, &measured_pricing()).unwrap()
+    usage_summary(
+        database,
+        UsageRange::Last90Days,
+        &measured_pricing(),
+        &measured_filter(),
+    )
+    .unwrap()
 }
 
 fn seed(path: &std::path::Path, rows: i64) {

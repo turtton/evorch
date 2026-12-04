@@ -124,7 +124,15 @@ fn window_label(minutes: usize) -> String {
     }
 }
 
-pub(super) fn render(ui: &mut Ui, live: &LiveUsage, window: &mut usize, quotas: &[ProviderQuota]) {
+/// `filtered`: the filter of the tab narrows the minutes, today and the month, and not the
+/// quotas below them.
+pub(super) fn render(
+    ui: &mut Ui,
+    live: &LiveUsage,
+    window: &mut usize,
+    quotas: &[ProviderQuota],
+    filtered: bool,
+) {
     ui.horizontal(|ui| {
         ui.label(muted("Window"));
         for minutes in WINDOWS {
@@ -152,6 +160,9 @@ pub(super) fn render(ui: &mut Ui, live: &LiveUsage, window: &mut usize, quotas: 
         "Input split by cache use, plus output, per minute",
     );
     token_bars(ui, &recent, window);
+    if filtered {
+        ui.label(muted(super::filter::ACCOUNT_WIDE_NOTE));
+    }
     super::quota::provider_quota_table(ui, quotas);
     if !live.quota_windows.is_empty() {
         section(
@@ -182,6 +193,7 @@ fn tiles_of(forecast: &Forecast, window: usize) -> Vec<Tile> {
             ),
             sparkline: None,
             hint: hint(pace_lower),
+            extra: Vec::new(),
         },
         Tile {
             title: "In window".to_owned(),
@@ -193,6 +205,7 @@ fn tiles_of(forecast: &Forecast, window: usize) -> Vec<Tile> {
             ),
             sparkline: None,
             hint: hint(recent.lower_bound),
+            extra: Vec::new(),
         },
         Tile {
             title: "Today".to_owned(),
@@ -208,6 +221,7 @@ fn tiles_of(forecast: &Forecast, window: usize) -> Vec<Tile> {
             ),
             sparkline: None,
             hint: hint(forecast.end_of_day_lower_bound()),
+            extra: Vec::new(),
         },
         Tile {
             title: "This month".to_owned(),
@@ -223,6 +237,7 @@ fn tiles_of(forecast: &Forecast, window: usize) -> Vec<Tile> {
             ),
             sparkline: None,
             hint: hint(forecast.month_lower_bound),
+            extra: Vec::new(),
         },
     ]
 }
@@ -554,7 +569,7 @@ mod tests {
                             style.interaction.show_tooltips_only_when_still = false;
                         });
                         let mut window = DEFAULT_WINDOW;
-                        render(ui, live, &mut window, quotas);
+                        render(ui, live, &mut window, quotas, false);
                     },
                     (live, quotas),
                 );

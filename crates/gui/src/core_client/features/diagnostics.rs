@@ -26,13 +26,14 @@ use workbench_protocol::{
     namespaces::diagnostics::{
         ContextMessage, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage,
         GetRunContext, GetRunUsage, GetUsageSummary, LiveUsage, RunContextOverview, RunUsage,
-        SystemStats, ThreadUsage, UsageRange, UsageTotals,
+        SystemStats, ThreadUsage, UsageFacets, UsageFilter, UsageRange, UsageTotals,
     },
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
 };
 
 mod context;
+mod filter;
 mod live;
 pub(crate) mod metrics;
 pub mod quota;
@@ -106,6 +107,10 @@ pub struct DiagnosticsFeature {
     pending: BTreeMap<u64, Pending>,
     view: View,
     range: UsageRange,
+    /// What the Overview, the Breakdown and the Live view count; kept while the tab is switched.
+    filter: UsageFilter,
+    /// What the filter can be set to, from the latest summary (whatever its filter was).
+    facets: UsageFacets,
     basis: CostBasis,
     distribution: Group,
     group: Group,
@@ -152,6 +157,8 @@ impl Default for DiagnosticsFeature {
             pending: BTreeMap::new(),
             view: View::default(),
             range: UsageRange::Last7Days,
+            filter: UsageFilter::default(),
+            facets: UsageFacets::default(),
             basis: CostBasis::default(),
             distribution: Group::Model,
             group: Group::Day,
@@ -224,6 +231,7 @@ impl DiagnosticsFeature {
             let request = GetUsageSummary {
                 operation_id: self.today_read.begin("diagnostics-today"),
                 range: UsageRange::Today,
+                filter: UsageFilter::default(),
             };
             self.today_request = Some(request);
         } else if !self.today_read.take_ask_again() {
@@ -374,6 +382,7 @@ impl DiagnosticsFeature {
             self.live_next = Some(now + LIVE_REFRESH);
             let request = GetLiveUsage {
                 operation_id: self.live_read.begin("diagnostics-live"),
+                filter: self.filter.clone(),
             };
             self.live_request = Some(request.clone());
             self.send_live(ctx, request);
@@ -426,6 +435,7 @@ impl DiagnosticsFeature {
         let request = GetUsageSummary {
             operation_id,
             range: self.range,
+            filter: self.filter.clone(),
         };
         let tag = self.tag(Pending::Usage {
             generation: self.usage_read.generation(),
@@ -552,6 +562,41 @@ impl DiagnosticsFeature {
         .inner
     }
 
+    /// What the filter shows and what it does to the reads: every view that counts it asks
+    /// again, and what was read under the old filter is not shown under the new one.
+    fn filter_changed(&mut self) {
+        self.usage_due = true;
+        self.usage = None;
+        self.live_read.forget();
+        self.live = None;
+        self.live_due = true;
+        self.live_asked = None;
+        self.live_next = None;
+    }
+
+    /// The `+ Filter` menu and chips, and the note of what a thread condition leaves out,
+    /// under the view switch of the views a filter applies to.
+    fn filter_bar(&mut self, ui: &mut egui::Ui, ctx: &FeatureContext<'_>) {
+        let selected = ctx.selection().thread.clone();
+        if filter::bar(
+            ui,
+            &mut self.filter,
+            &self.facets,
+            ctx.cache(),
+            selected.as_ref(),
+        ) {
+            self.filter_changed();
+        }
+        let excluded = self
+            .usage
+            .as_ref()
+            .map_or(0, |data| data.summary.rolled_up_requests_excluded);
+        let excluded = if self.view == View::Live { 0 } else { excluded };
+        if let Some(note) = filter::thread_note(&self.filter, excluded) {
+            ui.label(muted(note));
+        }
+    }
+
     fn usage_body(&mut self, ui: &mut egui::Ui) {
         if let Phase::Failed(text) = self.usage_read.phase() {
             crate::theme::widgets::reason_label(ui, crate::theme::tokens::palette().ERROR_FG, text);
@@ -563,7 +608,11 @@ impl DiagnosticsFeature {
             return;
         };
         if data.summary.totals.requests == 0 {
-            ui.label(muted("No usage recorded for this period."));
+            ui.label(muted(if self.filter.is_empty() {
+                "No usage recorded for this period."
+            } else {
+                "No usage matches these filters."
+            }));
             return;
         }
         ui.separator();
@@ -597,7 +646,13 @@ impl DiagnosticsFeature {
             .id_salt("usage-live")
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                live::render(ui, live, &mut self.live_window, self.quotas.profiles());
+                live::render(
+                    ui,
+                    live,
+                    &mut self.live_window,
+                    self.quotas.profiles(),
+                    !self.filter.is_empty(),
+                );
             });
     }
 
@@ -780,6 +835,7 @@ impl Feature for DiagnosticsFeature {
         self.today_next = None;
         self.usage_read.forget();
         self.usage = None;
+        self.facets = UsageFacets::default();
         self.usage_due = true;
         self.usage_next = None;
         self.thread_usage.forget();
@@ -876,6 +932,7 @@ impl Feature for DiagnosticsFeature {
                     self.usage_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    self.facets = summary.facets.clone();
                     self.usage = Some(UsageData::new(summary, self.basis));
                 }
             }
@@ -950,9 +1007,13 @@ impl Feature for DiagnosticsFeature {
             }
         });
         if self.view == View::Context {
+            if !self.filter.is_empty() {
+                ui.label(muted(filter::CONTEXT_NOTE));
+            }
             self.context_view(ui, ctx, refresh);
             return;
         }
+        self.filter_bar(ui, ctx);
         if self.view == View::Live {
             let now = Instant::now();
             self.keep_live(ctx, now);

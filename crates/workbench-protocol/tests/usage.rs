@@ -6,7 +6,8 @@ use workbench_protocol::{
     namespaces::diagnostics::{
         DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, GetRunUsage,
         GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES,
-        MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome, UsageChange, UsageTotals,
+        MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome, UsageChange, UsageFilter,
+        UsageTotals,
     },
     operation::{OperationState, OperationView},
     wire::Revision,
@@ -108,6 +109,7 @@ fn the_usage_queries_are_plain_queries_and_data_only_comes_from_a_ready_operatio
         }),
         DiagnosticsQuery::GetLiveUsage(GetLiveUsage {
             operation_id: id.clone(),
+            filter: UsageFilter::default(),
         }),
     ] {
         assert_eq!(query.required_capability(), Capability::Queries);
@@ -174,4 +176,59 @@ fn the_wall_time_of_a_thread_and_a_run_is_required_and_nothing_else_is_accepted(
             "{field} is required of a thread"
         );
     }
+}
+
+#[test]
+fn a_usage_filter_is_omitted_when_empty_and_its_words_are_bounded_lines() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::diagnostics::{
+        GetUsageSummary, MAX_USAGE_FACETS, UsageFacets, UsageModelRef, UsageRange,
+    };
+
+    let ask = |filter: UsageFilter| GetUsageSummary {
+        operation_id: OperationId::new("op-1").unwrap(),
+        range: UsageRange::Last7Days,
+        filter,
+    };
+    let wire = serde_json::to_value(ask(UsageFilter::default())).unwrap();
+    assert!(
+        wire.get("filter").is_none(),
+        "an empty filter is not sent: {wire}"
+    );
+    let decoded: GetUsageSummary = serde_json::from_value(json!({
+        "operation_id": "op-1", "range": "today"}))
+    .unwrap();
+    assert!(
+        decoded.filter.is_empty(),
+        "a question without a filter counts everything"
+    );
+
+    let words = |filter: UsageFilter| {
+        DiagnosticsQuery::GetUsageSummary(ask(filter)).validate(&WireLimits::default())
+    };
+    let named = |value: &str| UsageFilter {
+        model: Some(value.into()),
+        ..UsageFilter::default()
+    };
+    words(named("claude-opus")).unwrap();
+    assert!(words(named("")).is_err(), "an empty word names nothing");
+    assert!(words(named("two\nlines")).is_err());
+    assert!(words(named(&"m".repeat(10_000))).is_err());
+    assert!(
+        serde_json::from_value::<UsageFilter>(json!({"thread": ""})).is_err(),
+        "an id is an id"
+    );
+    assert!(serde_json::from_value::<UsageFilter>(json!({"team": "x"})).is_err());
+
+    let facets = |models: usize| UsageFacets {
+        models: (0..models)
+            .map(|index| UsageModelRef {
+                provider: "p".into(),
+                model: format!("m{index}"),
+            })
+            .collect(),
+        ..UsageFacets::default()
+    };
+    facets(MAX_USAGE_FACETS).validate().unwrap();
+    assert!(facets(MAX_USAGE_FACETS + 1).validate().is_err());
 }

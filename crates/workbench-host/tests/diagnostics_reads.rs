@@ -11,10 +11,10 @@ use support::{World, operation, ready, world};
 use workbench_host::areas::{Areas, diagnostics::DiagnosticsArea};
 use workbench_protocol::WorkbenchError;
 use workbench_protocol::errors::ErrorCode;
-use workbench_protocol::ids::RunId;
+use workbench_protocol::ids::{ProjectId, RunId};
 use workbench_protocol::namespaces::diagnostics::{
     ContextMessageRole, DiagnosticsQuery, DiagnosticsReply, GetRunContext, GetUsageSummary,
-    ReadOutcome, RunContext, UsageRange, UsageSummary,
+    ReadOutcome, RunContext, UsageFilter, UsageRange, UsageSummary,
 };
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{PageRequest, Query, QueryReply};
@@ -48,6 +48,7 @@ fn usage(
         GetUsageSummary {
             operation_id: operation(id),
             range,
+            filter: UsageFilter::default(),
         },
     )))? {
         QueryReply::Diagnostics(DiagnosticsReply::Usage(outcome)) => Ok(*outcome),
@@ -373,6 +374,7 @@ fn ask_live_usage(w: &World, id: &str) -> Result<ReadOutcome<LiveUsage>, Workben
     match w.query(Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(
         GetLiveUsage {
             operation_id: operation(id),
+            filter: UsageFilter::default(),
         },
     )))? {
         QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(outcome)) => Ok(*outcome),
@@ -1020,4 +1022,233 @@ fn a_summary_prices_the_ledger_at_the_prices_of_the_moment_it_begins() {
         .unwrap();
     assert_eq!(after.totals.current.unwrap().cost_micro_usd, 800);
     assert_eq!(after.totals.recorded_cost_micro_usd, 750_000);
+}
+
+fn usage_filtered(
+    w: &World,
+    id: &str,
+    filter: UsageFilter,
+) -> Result<ReadOutcome<UsageSummary>, WorkbenchError> {
+    match w.query(Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(
+        GetUsageSummary {
+            operation_id: operation(id),
+            range: UsageRange::AllTime,
+            filter,
+        },
+    )))? {
+        QueryReply::Diagnostics(DiagnosticsReply::Usage(outcome)) => Ok(*outcome),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn live_filtered(
+    w: &World,
+    id: &str,
+    filter: UsageFilter,
+) -> Result<ReadOutcome<LiveUsage>, WorkbenchError> {
+    match w.query(Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(
+        GetLiveUsage {
+            operation_id: operation(id),
+            filter,
+        },
+    )))? {
+        QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(outcome)) => Ok(*outcome),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A ledger of two threads in two projects. Four requests are recent; two are a hundred
+/// days old and rolled up into days, which keep their project but not their thread.
+///
+/// | request | run | project | model | role | purpose |
+/// |---|---|---|---|---|---|
+/// | recent-1 | root-1 (thread t) | p1 | model-a | Worker | |
+/// | recent-2 | child-1 (thread t) | p1 | model-b | Reviewer | |
+/// | recent-3 | root-o (thread other) | p2 | model-a | Worker | |
+/// | recent-4 | none | | model-a | Worker | title |
+/// | old-1 | root-1 | p1 | model-a | Worker | |
+/// | old-2 | root-o | p2 | model-a | Worker | |
+fn filtered_world() -> World {
+    let w = diagnostics_world();
+    let writer = w.store.handle();
+    let created = now_ns();
+    for thread in ["t", "other"] {
+        writer
+            .upsert_thread_runtime(&thread_row(thread, created))
+            .unwrap();
+    }
+    for run in [
+        run_row("root-1", None, "t"),
+        run_row("child-1", Some("root-1"), "t"),
+        run_row("root-o", None, "other"),
+    ] {
+        writer.upsert_run_context(&run).unwrap();
+    }
+    let attribution = |run: &str, thread: &str, project: &str| storage::usage::RunAttribution {
+        run_id: run.into(),
+        thread_id: thread.into(),
+        project_id: Some(project.into()),
+    };
+    assert!(writer.try_attribute_usage_runs(vec![
+        attribution("root-1", "t", "p1"),
+        attribution("child-1", "t", "p1"),
+        attribution("root-o", "other", "p2"),
+    ]));
+    let at = now_ns();
+    let old = at - 100 * DAY_NS;
+    let with = |id: &str, run: Option<&str>, model: &str, role: &str, at_ns: i64| {
+        let mut one = request_of(id, run, Some(1.0), at_ns);
+        one.model = model.into();
+        one.role = Some(role.into());
+        one
+    };
+    let mut title = with("recent-4", None, "model-a", "Worker", at);
+    title.purpose = Some("title".into());
+    writer
+        .record_usage_requests(vec![
+            with("recent-1", Some("root-1"), "model-a", "Worker", at),
+            with("recent-2", Some("child-1"), "model-b", "Reviewer", at),
+            with("recent-3", Some("root-o"), "model-a", "Worker", at),
+            title,
+            with("old-1", Some("root-1"), "model-a", "Worker", old),
+            with("old-2", Some("root-o"), "model-a", "Worker", old),
+        ])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+    writer.checkpoint_now().unwrap();
+    w
+}
+
+fn only(set: impl FnOnce(&mut UsageFilter)) -> UsageFilter {
+    let mut filter = UsageFilter::default();
+    set(&mut filter);
+    filter
+}
+
+#[test]
+fn a_summary_counts_the_rows_the_filter_names_and_lists_what_it_could_name() {
+    let w = filtered_world();
+    let ask = |id: &str, filter: UsageFilter| {
+        w.read(|| usage_filtered(&w, id, filter.clone()))
+            .data
+            .expect("the summary is read")
+    };
+    let requests = |summary: &UsageSummary| summary.totals.requests;
+    let project = |id: &str| only(|f| f.project = Some(ProjectId::new(id).unwrap()));
+    let thread = |id: &str| only(|f| f.thread = Some(ThreadId::new(id).unwrap()));
+
+    let all = ask("all", UsageFilter::default());
+    assert_eq!(
+        requests(&all),
+        6,
+        "four retained requests and two rolled-up"
+    );
+    assert_eq!(all.rolled_up_requests_excluded, 0);
+    let facets = all.facets.clone();
+    assert_eq!(
+        facets
+            .models
+            .iter()
+            .map(|m| (m.provider.as_str(), m.model.as_str()))
+            .collect::<Vec<_>>(),
+        [("main", "model-a"), ("main", "model-b")]
+    );
+    assert_eq!(facets.roles, ["Reviewer", "Worker"]);
+    assert_eq!(facets.purposes, ["title"]);
+    let projects: Vec<_> = facets.projects.iter().map(ProjectId::as_str).collect();
+    assert_eq!(
+        projects,
+        ["p1", "p2"],
+        "rolled-up days name their project too"
+    );
+
+    // A project is a column of a request and of a rolled-up day alike.
+    assert_eq!(requests(&ask("p1", project("p1"))), 3);
+    assert_eq!(requests(&ask("p2", project("p2"))), 2);
+    // The role, the model and the purpose likewise.
+    assert_eq!(
+        requests(&ask("role", only(|f| f.role = Some("Reviewer".into())))),
+        1
+    );
+    assert_eq!(
+        requests(&ask("title", only(|f| f.purpose = Some("title".into())))),
+        1
+    );
+    let model_b = ask(
+        "model-b",
+        only(|f| {
+            f.provider = Some("main".into());
+            f.model = Some("model-b".into());
+        }),
+    );
+    assert_eq!(requests(&model_b), 1);
+    assert_eq!(model_b.models.len(), 1);
+    assert_eq!(
+        model_b.facets, facets,
+        "a filter does not shrink its own choices"
+    );
+
+    // A thread is its runs, retained requests only: its rolled-up days are left out and
+    // counted, not shared out.
+    let t = ask("t", thread("t"));
+    assert_eq!(requests(&t), 2);
+    assert_eq!(t.rolled_up_requests_excluded, 2);
+    assert_eq!(requests(&ask("other", thread("other"))), 1);
+    assert_eq!(
+        t.totals.recorded_cost_micro_usd, 2_000_000,
+        "no cost of a rolled-up day is in a thread"
+    );
+
+    // The conditions are all required, and the daily rows left out say which.
+    let both = ask(
+        "t-and-p2",
+        only(|f| {
+            f.thread = Some(ThreadId::new("t").unwrap());
+            f.project = Some(ProjectId::new("p2").unwrap());
+        }),
+    );
+    assert_eq!(requests(&both), 0);
+    assert_eq!(
+        both.rolled_up_requests_excluded, 1,
+        "only the rolled-up day of project p2 matches the other conditions"
+    );
+    assert_eq!(both.facets, facets);
+    let nothing = ask("nothing", only(|f| f.model = Some("model-z".into())));
+    assert_eq!(nothing.totals.requests, 0);
+    assert_eq!(nothing.totals.recorded_cost_micro_usd, 0);
+    assert_eq!(nothing.facets, facets);
+
+    // The same operation id under another filter is another question.
+    let clash = usage_filtered(&w, "t", project("p1"));
+    assert_eq!(clash.unwrap_err().code, ErrorCode::Conflict);
+}
+
+#[test]
+fn the_live_usage_counts_the_filtered_rows_in_each_window() {
+    let w = filtered_world();
+    let ask = |id: &str, filter: UsageFilter| {
+        w.read(|| live_filtered(&w, id, filter.clone()))
+            .data
+            .expect("the live usage is read")
+    };
+    let all = ask("all", UsageFilter::default());
+    assert_eq!((all.today.requests, all.month.requests), (4, 4));
+
+    let reviewer = ask("role", only(|f| f.role = Some("Reviewer".into())));
+    assert_eq!((reviewer.today.requests, reviewer.month.requests), (1, 1));
+    assert_eq!(reviewer.minutes.iter().map(|m| m.requests).sum::<u64>(), 1);
+
+    let thread = ask("t", only(|f| f.thread = Some(ThreadId::new("t").unwrap())));
+    assert_eq!(thread.today.requests, 2);
+    let project = ask(
+        "p2",
+        only(|f| f.project = Some(ProjectId::new("p2").unwrap())),
+    );
+    assert_eq!(project.month.requests, 1);
+    let none = ask("none", only(|f| f.model = Some("model-z".into())));
+    assert_eq!(none.today.requests + none.month.requests, 0);
+    assert!(none.validate().is_ok());
+
+    let clash = live_filtered(&w, "t", UsageFilter::default());
+    assert_eq!(clash.unwrap_err().code, ErrorCode::Conflict);
 }

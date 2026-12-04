@@ -3,6 +3,7 @@
 //! reads; every read costs what the ledger of the month costs, as the usage tab's
 //! own refresh does. Forecasts and the choice of a shorter window are the
 //! client's.
+use super::usage_filter::Resolved;
 use super::{add_daily, add_request, consistent_rows, day_label, day_number, merge};
 use crate::queries::storage_error;
 use storage::{
@@ -13,18 +14,22 @@ use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     namespaces::diagnostics::{
         LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES, ProviderQuotas, QuotaProvider,
-        QuotaState, QuotaWindowUsage, UsageTotals,
+        QuotaState, QuotaWindowUsage, UsageFilter, UsageTotals,
     },
 };
 
 const MINUTE_NS: i64 = 60_000_000_000;
 
+/// The live usage as of `now_ns`. `filter` narrows the minutes, today and the month; the
+/// quota windows are the account's own and always count every request of the profile.
 pub(super) fn live_usage_with_quotas(
     database: &Database,
     now_ns: i64,
     quotas: &ProviderQuotas,
     retention_days: u32,
+    filter: &UsageFilter,
 ) -> Result<LiveUsage, WorkbenchError> {
+    let resolved = Resolved::new(database, filter)?;
     let ranges = quota_ranges(quotas, now_ns);
     let clock = database.usage_local_clock().map_err(storage_error)?;
     let (mut from, month_start) = read_range(&clock.today).ok_or_else(|| {
@@ -42,7 +47,7 @@ pub(super) fn live_usage_with_quotas(
         || database.usage_daily_between(&from, &clock.today),
         || database.usage_requests_in_days(&from, &clock.today),
     )?;
-    let mut live = reduce_live(&requests, &daily, &clock, &month_start, now_ns);
+    let mut live = reduce_live(&requests, &daily, &clock, &month_start, now_ns, &resolved);
     live.quota_windows = sum_quota_windows(&requests, &ranges, now_ns, retention_days);
     Ok(live)
 }
@@ -132,20 +137,22 @@ fn at_ms(ns: i64) -> u64 {
     u64::try_from(ns / 1_000_000).unwrap_or(0)
 }
 
-/// The pure reduction of the ledger rows of [`read_range`] as of `now_ns`.
+/// The pure reduction of the ledger rows of [`read_range`] as of `now_ns`; only the rows
+/// `filter` counts are summed.
 fn reduce_live(
     requests: &[UsageRequestRow],
     daily: &[UsageDailyRow],
     clock: &LocalClock,
     month_start: &str,
     now_ns: i64,
+    filter: &Resolved,
 ) -> LiveUsage {
     let window_start = now_ns - MINUTE_NS * LIVE_USAGE_MINUTES as i64;
     let mut minutes = vec![UsageTotals::default(); LIVE_USAGE_MINUTES];
     let mut today = UsageTotals::default();
     let mut month = UsageTotals::default();
     let in_month = |day: &str| day >= month_start && day <= clock.today.as_str();
-    for row in requests {
+    for row in requests.iter().filter(|row| filter.request(row)) {
         let mut one = UsageTotals::default();
         add_request(&mut one, row);
         let at = row.record.at_ns;
@@ -160,7 +167,7 @@ fn reduce_live(
             merge(&mut today, &one);
         }
     }
-    for row in daily {
+    for row in daily.iter().filter(|row| filter.daily(row)) {
         let mut one = UsageTotals::default();
         add_daily(&mut one, row);
         if in_month(&row.day) {
@@ -280,7 +287,8 @@ mod tests {
                 issue: None,
             }],
         };
-        let live = live_usage_with_quotas(&database, now, &quotas, 90).unwrap();
+        let live =
+            live_usage_with_quotas(&database, now, &quotas, 90, &UsageFilter::default()).unwrap();
         assert_eq!(live.month.requests, 0);
         assert_eq!(
             live.quota_windows[0].totals.recorded_cost_micro_usd,
@@ -335,7 +343,9 @@ mod tests {
                     issue: None,
                 }],
             };
-            let live = live_usage_with_quotas(&database, now, &quotas, retention).unwrap();
+            let live =
+                live_usage_with_quotas(&database, now, &quotas, retention, &UsageFilter::default())
+                    .unwrap();
             let window = &live.quota_windows[0];
             assert_eq!(window.totals.requests, if retention == 0 { 2 } else { 1 });
             assert_eq!(
@@ -349,6 +359,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_filter_narrows_the_ledger_windows_and_never_the_quota_windows() {
+        use workbench_protocol::namespaces::diagnostics::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let store = storage::Storage::open(storage::StorageConfig {
+            db_path: path.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let database = Database::open_read_only(&path).unwrap();
+        let clock = database.usage_local_clock().unwrap();
+        let now = clock.day_start_ns + HOUR_NS;
+        let mut mine = request("unused", now - 2, 3.0).record;
+        mine.profile = Some("work".into());
+        let mut theirs = request("unused", now - 1, 5.0).record;
+        theirs.profile = Some("work".into());
+        theirs.model = "other-model".into();
+        let writer = store.handle();
+        writer.record_usage_requests(vec![mine, theirs]).unwrap();
+        writer.flush_usage_now().unwrap();
+        let quotas = ProviderQuotas {
+            profiles: vec![ProviderQuota {
+                profile: "work".into(),
+                provider: QuotaProvider::Codex,
+                state: QuotaState::Ready,
+                fetched_at_ms: Some(at_ms(now)),
+                windows: vec![QuotaWindow {
+                    id: "primary".into(),
+                    label: "1d".into(),
+                    remaining_basis_points: Some(5000),
+                    resets_at_ms: Some(at_ms(clock.day_end_ns)),
+                    duration_seconds: Some(24 * 3600),
+                    usage_label: None,
+                }],
+                issue: None,
+            }],
+        };
+        let filter = UsageFilter {
+            model: Some("model".into()),
+            ..UsageFilter::default()
+        };
+        let live = live_usage_with_quotas(&database, now, &quotas, 90, &filter).unwrap();
+        assert_eq!((live.today.requests, live.month.requests), (1, 1));
+        assert_eq!(live.month.recorded_cost_micro_usd, 3_000_000);
+        assert_eq!(live.minutes.iter().map(|m| m.requests).sum::<u64>(), 1);
+        let window = &live.quota_windows[0];
+        assert_eq!(window.totals.requests, 2, "the account's own window");
+        assert_eq!(window.totals.recorded_cost_micro_usd, 8_000_000);
+    }
     #[test]
     fn codex_windows_keep_profiles_separate_and_include_pre_month_requests() {
         use workbench_protocol::namespaces::diagnostics::*;
@@ -413,6 +473,7 @@ mod tests {
             &clock("2026-03-01", DAY_START),
             "2026-03-01",
             now,
+            &Resolved::all(),
         );
         assert_eq!(live.minutes.len(), LIVE_USAGE_MINUTES);
         assert_eq!(live.minutes[0].requests, 2, "the first minute, both edges");
@@ -435,6 +496,7 @@ mod tests {
             &clock("2026-03-01", DAY_START),
             "2026-03-01",
             DAY_START,
+            &Resolved::all(),
         );
         assert!(live.minutes.iter().all(|m| *m == UsageTotals::default()));
         assert_eq!(live.today, UsageTotals::default());
@@ -459,6 +521,7 @@ mod tests {
             &clock("2026-03-01", DAY_START),
             "2026-03-01",
             now,
+            &Resolved::all(),
         );
         let window: u64 = live.minutes.iter().map(|m| m.requests).sum();
         assert_eq!(window, 2, "the window crosses the month boundary");
@@ -488,6 +551,7 @@ mod tests {
             &clock("2026-03-15", start),
             "2026-03-01",
             now,
+            &Resolved::all(),
         );
         assert_eq!(live.today.requests, 1);
         assert_eq!(live.month.requests, 5);

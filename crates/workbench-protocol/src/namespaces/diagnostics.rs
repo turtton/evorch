@@ -43,8 +43,9 @@ pub use system_stats::{ByteUsage, MAX_CPU_BASIS_POINTS, SystemStats};
 mod usage;
 pub use usage::{
     GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
-    MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, RequestTiming, RootTiming,
-    RunUsage, ThreadUsage, UsageChange, UsageValue,
+    MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, MAX_USAGE_FACETS, QuotaWindowUsage,
+    RequestTiming, RootTiming, RunUsage, ThreadUsage, UsageChange, UsageFacets, UsageFilter,
+    UsageModelRef, UsageValue,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];
@@ -264,10 +265,19 @@ pub struct UsageSummary {
     /// Most requests first; at most [`MAX_USAGE_MODELS`].
     pub models: Vec<UsageModel>,
     pub models_omitted: u32,
+    /// What the filter can be set to in this period, whatever the filter of the question.
+    #[serde(default, skip_serializing_if = "UsageFacets::is_empty")]
+    pub facets: UsageFacets,
+    /// Requests of rolled-up days that the question's other conditions match but that a
+    /// thread filter leaves out, because a rolled-up day keeps no thread. Zero without a
+    /// thread filter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rolled_up_requests_excluded: u64,
 }
 
 impl UsageSummary {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.facets.validate()?;
         check_line("from_day", &self.from_day, 16, false)?;
         check_line("to_day", &self.to_day, 16, false)?;
         check_count("days", self.days.len(), MAX_USAGE_DAYS)?;
@@ -365,6 +375,8 @@ impl RunContext {
 pub struct GetUsageSummary {
     pub operation_id: OperationId,
     pub range: UsageRange,
+    #[serde(default, skip_serializing_if = "UsageFilter::is_empty")]
+    pub filter: UsageFilter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,11 +417,11 @@ impl DiagnosticsQuery {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::ListSetupFailures(_) | Self::GetSetupSummary(_) => Ok(()),
-            Self::GetUsageSummary(_)
-            | Self::GetDiagnosticsOperation(_)
+            Self::GetUsageSummary(query) => query.filter.validate(),
+            Self::GetLiveUsage(query) => query.filter.validate(),
+            Self::GetDiagnosticsOperation(_)
             | Self::GetThreadUsage(_)
             | Self::GetRunUsage(_)
-            | Self::GetLiveUsage(_)
             | Self::GetProviderQuotas(_) => Ok(()),
             Self::GetRunContext(query) => query.page.validate(),
         }

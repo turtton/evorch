@@ -1,0 +1,496 @@
+//! The filter of the Usage tab: chosen in a menu, shown as chips, sent to the core by id and
+//! kept while the views are switched. A read made under another filter is never shown under
+//! this one.
+use super::*;
+use workbench_protocol::{
+    ids::ProjectId,
+    namespaces::diagnostics::{GetLiveUsage, LiveUsage, UsageFacets, UsageModelRef},
+};
+
+fn facets() -> UsageFacets {
+    UsageFacets {
+        models: vec![
+            UsageModelRef {
+                provider: "anthropic".into(),
+                model: "opus".into(),
+            },
+            UsageModelRef {
+                provider: "openai".into(),
+                model: "gpt".into(),
+            },
+        ],
+        roles: vec!["reviewer".into(), "worker".into()],
+        purposes: vec!["agent".into(), "title".into()],
+        projects: vec![ProjectId::new("p").unwrap()],
+    }
+}
+
+/// An answer to `get` that counts `requests` requests and lists the facets of the period.
+fn summary_reply(get: &GetUsageSummary, requests: u64, excluded: u64) -> FeatureReply {
+    let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(mut outcome)))) =
+        usage(get, OperationState::Ready, 0)
+    else {
+        unreachable!("the fixture answers a usage summary");
+    };
+    let data = outcome.data.as_mut().expect("a ready summary");
+    data.facets = facets();
+    data.rolled_up_requests_excluded = excluded;
+    if requests == 0 {
+        data.totals = UsageTotals::default();
+        data.days.clear();
+        data.models.clear();
+    } else {
+        data.totals.requests = requests;
+    }
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
+        outcome,
+    ))))
+}
+
+fn button(screen: &mut Harness<'_, Screen>, label: &str) {
+    screen.get_by_role_and_label(Role::Button, label).click();
+    steps(screen);
+}
+
+/// The tab drawn with the facets of a period that holds two models and a project.
+fn with_facets() -> Harness<'static, Screen> {
+    let mut screen = screen(Box::<DiagnosticsFeature>::default(), Some("t1"));
+    let first = asked(&mut screen);
+    assert!(
+        summary_of(&first[0]).filter.is_empty() && summary_of(&first[1]).filter.is_empty(),
+        "nothing is filtered at first"
+    );
+    let get = summary_of(&first[1]).clone();
+    answer(&mut screen, first[1].tag, summary_reply(&get, 4, 0));
+    screen
+}
+
+fn pick_model(screen: &mut Harness<'_, Screen>, model: &str) {
+    button(screen, "Add a usage filter");
+    button(screen, "Model");
+    button(screen, model);
+}
+
+// Given: a period with two models / When: one is chosen in the menu
+// Then: the question is asked again with that model by id, a chip says so and the cost of
+//       today in the footer is neither asked again nor filtered
+#[test]
+fn a_chosen_model_is_asked_by_id_and_shown_as_a_chip_that_removes_it() {
+    let mut screen = with_facets();
+    let today_before = screen
+        .state_mut()
+        .feature
+        .as_diagnostics()
+        .unwrap()
+        .today_cost();
+
+    pick_model(&mut screen, "anthropic / opus");
+    let now = asked(&mut screen);
+    assert_eq!(now.len(), 1, "only the usage is asked again: {now:?}");
+    let get = summary_of(&now[0]).clone();
+    assert_eq!(get.filter.provider.as_deref(), Some("anthropic"));
+    assert_eq!(get.filter.model.as_deref(), Some("opus"));
+    assert!(get.filter.project.is_none() && get.filter.thread.is_none());
+    screen.get_by_label("Loading usage…");
+    screen.get_by_role_and_label(Role::Button, "Remove filter Model: anthropic / opus");
+
+    answer(&mut screen, now[0].tag, summary_reply(&get, 2, 0));
+    screen.get_by_label("2");
+    assert_eq!(
+        screen
+            .state_mut()
+            .feature
+            .as_diagnostics()
+            .unwrap()
+            .today_cost(),
+        today_before,
+        "the footer's cost of today is not a filtered figure"
+    );
+
+    button(&mut screen, "Remove filter Model: anthropic / opus");
+    let now = asked(&mut screen);
+    assert_eq!(now.len(), 1);
+    assert!(summary_of(&now[0]).filter.is_empty());
+    assert!(
+        screen
+            .query_by_role_and_label(Role::Button, "Remove filter Model: anthropic / opus")
+            .is_none()
+    );
+}
+
+// Given: a question under one filter that is still open / When: the filter changes and the old
+//        answer arrives late
+// Then: the late answer is dropped and the new one is shown
+#[test]
+fn an_answer_to_an_earlier_filter_is_never_shown_under_the_new_one() {
+    let mut screen = with_facets();
+    pick_model(&mut screen, "anthropic / opus");
+    let first = asked(&mut screen);
+    let opus = summary_of(&first[0]).clone();
+
+    button(&mut screen, "Remove filter Model: anthropic / opus");
+    pick_model(&mut screen, "openai / gpt");
+    let rest = asked(&mut screen);
+    let gpt = summary_of(rest.last().expect("the new question")).clone();
+    assert_eq!(gpt.filter.model.as_deref(), Some("gpt"));
+    assert_ne!(gpt.operation_id, opus.operation_id);
+
+    answer(&mut screen, first[0].tag, summary_reply(&opus, 77, 0));
+    screen.get_by_label("Loading usage…");
+    assert!(screen.query_by_label("77").is_none());
+
+    answer(
+        &mut screen,
+        rest.last().unwrap().tag,
+        summary_reply(&gpt, 5, 0),
+    );
+    assert!(screen.query_by_label("Loading usage…").is_none());
+    screen.get_by_label("5");
+}
+
+// Given: a filter / When: the Live view is opened, the Overview again, and the Context
+// Then: Live asks under the same filter, the Overview keeps its answer and chips, and the
+//       Context says the filter does not narrow a saved context
+#[test]
+fn the_filter_is_kept_across_the_views_and_does_not_narrow_the_context() {
+    let mut screen = with_facets();
+    pick_model(&mut screen, "openai / gpt");
+    let asked_now = asked(&mut screen);
+    let get = summary_of(&asked_now[0]).clone();
+    answer(&mut screen, asked_now[0].tag, summary_reply(&get, 3, 0));
+
+    button(&mut screen, "Live");
+    let live = asked(&mut screen);
+    let live_get = live
+        .iter()
+        .find_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(get)) => Some(get.clone()),
+            _ => None,
+        })
+        .expect("the Live view asks under the filter");
+    assert_eq!(live_get.filter, get.filter);
+    screen.get_by_role_and_label(Role::Button, "Remove filter Model: openai / gpt");
+
+    button(&mut screen, "Overview");
+    screen.get_by_role_and_label(Role::Button, "Remove filter Model: openai / gpt");
+    screen.get_by_label("3");
+    assert!(
+        asked(&mut screen).is_empty(),
+        "coming back asks nothing while the answer is fresh"
+    );
+
+    button(&mut screen, "Context");
+    screen.get_by_label(filter::CONTEXT_NOTE);
+    assert!(
+        screen
+            .query_by_role_and_label(Role::Button, "Add a usage filter")
+            .is_none(),
+        "the Context view has no filter of its own"
+    );
+    button(&mut screen, "Overview");
+    screen.get_by_role_and_label(Role::Button, "Remove filter Model: openai / gpt");
+}
+
+// Given: threads in the cache / When: one is chosen
+// Then: the question names it by id and the tab says that only retained requests are counted
+//       and how many requests of rolled-up days are left out
+#[test]
+fn a_thread_filter_names_the_thread_by_id_and_says_what_it_leaves_out() {
+    let mut screen = with_facets();
+    for (id, title) in [("t1", "Fix login"), ("t2", "Refactor usage")] {
+        let summary = serde_json::from_value(serde_json::json!({
+            "id": id, "project": "p", "title": title, "state": "idle",
+            "revision": "1", "updated_at": id.trim_start_matches('t'),
+        }))
+        .unwrap();
+        screen.state_mut().cache.threads.insert(id.into(), summary);
+    }
+    button(&mut screen, "Add a usage filter");
+    button(&mut screen, "Thread");
+    screen.get_by_role_and_label(Role::Button, "Fix login (this thread)");
+    button(&mut screen, "Refactor usage");
+
+    let now = asked(&mut screen);
+    let (ask, get) = now
+        .iter()
+        .find_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get)) => {
+                Some((action, get.clone()))
+            }
+            _ => None,
+        })
+        .expect("the usage is asked under the thread");
+    assert_eq!(get.filter.thread.as_ref().map(ThreadId::as_str), Some("t2"));
+    screen.get_by_label(
+        "Thread filter counts retained requests only: rolled-up days keep no thread.",
+    );
+    answer(&mut screen, ask.tag, summary_reply(&get, 1, 12));
+    screen.get_by_role_and_label(Role::Button, "Remove filter Thread: Refactor usage");
+    screen.get_by_label(
+        "Thread filter counts retained requests only: 12 requests from rolled-up days cannot be attributed to a thread and are left out.",
+    );
+}
+
+// Given: a filter that matches nothing / When: its answer arrives
+// Then: the tab says nothing matches, keeps the chips to remove it and still offers the choices
+#[test]
+fn a_filter_that_matches_nothing_says_so_and_can_be_cleared() {
+    let mut screen = with_facets();
+    pick_model(&mut screen, "anthropic / opus");
+    let asked_now = asked(&mut screen);
+    let get = summary_of(&asked_now[0]).clone();
+    answer(&mut screen, asked_now[0].tag, summary_reply(&get, 0, 0));
+    screen.get_by_label("No usage matches these filters.");
+    assert!(
+        screen
+            .query_by_label("No usage recorded for this period.")
+            .is_none()
+    );
+    screen.get_by_role_and_label(Role::Button, "Remove filter Model: anthropic / opus");
+
+    button(&mut screen, "Clear all");
+    let asked_now = asked(&mut screen);
+    assert!(summary_of(&asked_now[0]).filter.is_empty());
+}
+
+// Given: two conditions / When: both are chosen
+// Then: both are sent together, and removing one keeps the other
+#[test]
+fn conditions_are_sent_together_and_each_chip_removes_only_its_own() {
+    let mut screen = with_facets();
+    pick_model(&mut screen, "openai / gpt");
+    button(&mut screen, "Add a usage filter");
+    button(&mut screen, "Agent role");
+    button(&mut screen, "reviewer");
+    let asked_now = asked(&mut screen);
+    let get = summary_of(asked_now.last().unwrap());
+    assert_eq!(get.filter.model.as_deref(), Some("gpt"));
+    assert_eq!(get.filter.role.as_deref(), Some("reviewer"));
+
+    button(&mut screen, "Remove filter Agent role: reviewer");
+    let asked_now = asked(&mut screen);
+    let get = summary_of(asked_now.last().unwrap());
+    assert_eq!(get.filter.model.as_deref(), Some("gpt"));
+    assert!(get.filter.role.is_none());
+}
+
+fn live_asks(actions: &[FeatureAction]) -> Vec<(u64, GetLiveUsage)> {
+    actions
+        .iter()
+        .filter_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(get)) => {
+                Some((action.tag, get.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn live_reply(get: &GetLiveUsage, today_requests: u64) -> FeatureReply {
+    let day = UsageTotals::default();
+    let live = LiveUsage {
+        as_of_ms: 1_700_000_000_000,
+        minutes: vec![day.clone(); workbench_protocol::namespaces::diagnostics::LIVE_USAGE_MINUTES],
+        local_day: "2026-10-20".into(),
+        day_start_ms: 1_699_999_000_000,
+        day_end_ms: 1_700_085_400_000,
+        today: UsageTotals {
+            requests: today_requests,
+            ..day.clone()
+        },
+        month: day,
+        quota_windows: Vec::new(),
+    };
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(
+        Box::new(ReadOutcome {
+            operation: view(&get.operation_id, OperationState::Ready),
+            data: Some(live),
+        }),
+    ))))
+}
+
+// Given: a Live read that is still open / When: a filter is chosen
+// Then: the live usage is asked at once under the filter, without waiting out the gap between
+//       two live reads, the answer to the old question is dropped and the account's quota
+//       note says the filter does not apply to it
+#[test]
+fn a_filter_change_asks_the_live_usage_at_once_and_drops_the_old_answer() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    let opened = asked(&mut screen);
+    let first = live_asks(&opened);
+    assert_eq!(first.len(), 1, "{opened:?}");
+    assert!(first[0].1.filter.is_empty());
+
+    pick_model(&mut screen, "openai / gpt");
+    let changed = asked(&mut screen);
+    assert!(
+        !changed.iter().any(|action| matches!(
+            query_of(action),
+            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(_))
+        )),
+        "the Overview is not drawn, so it reads nothing: {changed:?}"
+    );
+    let second = live_asks(&changed);
+    assert_eq!(second.len(), 1, "{changed:?}");
+    let model = second[0].1.filter.model.as_deref();
+    assert_eq!(model, Some("gpt"));
+    assert_ne!(second[0].1.operation_id, first[0].1.operation_id);
+
+    answer(&mut screen, first[0].0, live_reply(&first[0].1, 99));
+    assert!(
+        screen
+            .state_mut()
+            .feature
+            .as_diagnostics()
+            .unwrap()
+            .live
+            .is_none(),
+        "the answer to the old filter is not shown under the new one"
+    );
+    answer(&mut screen, second[0].0, live_reply(&second[0].1, 7));
+    assert!(
+        screen
+            .state_mut()
+            .feature
+            .as_diagnostics()
+            .unwrap()
+            .live
+            .is_some()
+    );
+    screen.get_by_label(super::super::filter::ACCOUNT_WIDE_NOTE);
+}
+
+/// What a filter that keeps `percent` percent of the requests would answer for the synthetic
+/// ledger of `priced_usage`: the figures cut down, one day without a request, the models
+/// and the roles of the whole period as the choices.
+fn filtered_priced(get: &GetUsageSummary, percent: u64) -> FeatureReply {
+    let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(mut outcome)))) =
+        priced_usage(get)
+    else {
+        unreachable!("the fixture answers a usage summary");
+    };
+    let data = outcome.data.as_mut().expect("a ready summary");
+    if percent < 100 {
+        data.totals = share_of(&data.totals, percent);
+        for day in &mut data.days {
+            day.totals = share_of(&day.totals, percent);
+        }
+        data.models.truncate(1);
+        data.models[0].totals = data.totals.clone();
+    }
+    data.days.retain(|day| day.day != "2026-10-16");
+    for day in &mut data.days {
+        if day.day == "2026-10-18" {
+            day.totals.failed = day.totals.requests / 5;
+        }
+    }
+    data.facets = UsageFacets {
+        models: vec![
+            UsageModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus".into(),
+            },
+            UsageModelRef {
+                provider: "local".into(),
+                model: "llama-3-70b".into(),
+            },
+            UsageModelRef {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+            },
+        ],
+        roles: vec!["orchestrator".into(), "reviewer".into(), "worker".into()],
+        purposes: vec!["agent".into(), "title".into()],
+        projects: vec![ProjectId::new("p").unwrap()],
+    };
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
+        outcome,
+    ))))
+}
+
+/// A live read with a busy afternoon: requests every few minutes, a pause, a burst.
+fn busy_live(get: &GetLiveUsage) -> FeatureReply {
+    let minutes = workbench_protocol::namespaces::diagnostics::LIVE_USAGE_MINUTES;
+    let spent = |requests: u64| UsageTotals {
+        requests,
+        failed: u64::from(requests > 4),
+        input_tokens: 9_000 * requests,
+        output_tokens: 700 * requests,
+        cache_read_tokens: 6_000 * requests,
+        recorded_cost_micro_usd: 90_000 * requests,
+        ..Default::default()
+    };
+    let per_minute: Vec<UsageTotals> = (0..minutes)
+        .map(|minute| match minute {
+            0..=40 | 120..=139 => spent(0),
+            150..=165 => spent(5 + (minute as u64 % 3)),
+            _ => spent(minute as u64 % 3),
+        })
+        .collect();
+    let mut today = UsageTotals::default();
+    for minute in &per_minute {
+        usage::add(&mut today, minute);
+    }
+    let day_start_ms = 1_770_681_600_000;
+    let live = LiveUsage {
+        as_of_ms: day_start_ms + 15 * 3_600_000,
+        minutes: per_minute,
+        local_day: "2026-02-10".into(),
+        day_start_ms,
+        day_end_ms: day_start_ms + 24 * 3_600_000,
+        month: share_of(&today, 1_200),
+        today,
+        quota_windows: Vec::new(),
+    };
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(
+        Box::new(ReadOutcome {
+            operation: view(&get.operation_id, OperationState::Ready),
+            data: Some(live),
+        }),
+    ))))
+}
+
+// Given: the synthetic ledger and a model and a role chosen in the filter menu
+// When: the Overview and then Live are drawn at the two pane widths
+// Then: both name the filter in chips, the cards and charts are those of the filtered answer,
+//       and the frames are saved to `EVORCH_CORE_CLIENT_CAPTURE` when it is set
+#[test]
+fn the_filtered_overview_and_live_are_drawn_at_two_pane_widths() {
+    for width in [1008.0, 720.0] {
+        let mut screen = screen(Box::<DiagnosticsFeature>::default(), None);
+        let first = asked(&mut screen);
+        let get = summary_of(&first[1]).clone();
+        screen.state_mut().in_pane = true;
+        screen.set_size(egui::vec2(width, 1280.0));
+        answer(&mut screen, first[1].tag, filtered_priced(&get, 100));
+
+        pick_model(&mut screen, "anthropic / claude-opus");
+        button(&mut screen, "Add a usage filter");
+        button(&mut screen, "Agent role");
+        button(&mut screen, "worker");
+        let now = asked(&mut screen);
+        let ask = now.last().expect("the question under the filter");
+        let filtered = summary_of(ask).clone();
+        assert_eq!(filtered.filter.model.as_deref(), Some("claude-opus"));
+        assert_eq!(filtered.filter.role.as_deref(), Some("worker"));
+        answer(&mut screen, ask.tag, filtered_priced(&filtered, 40));
+        screen.get_by_role_and_label(Role::Button, "Remove filter Model: anthropic / claude-opus");
+        screen.get_by_role_and_label(Role::Button, "Remove filter Agent role: worker");
+        for title in ["Requests", "Tokens", "Latency", "Request health"] {
+            screen.get_by_label(title);
+        }
+        capture(&mut screen, &format!("filtered-overview-{width}"));
+        assert_english(&screen);
+
+        button(&mut screen, "Live");
+        let now = asked(&mut screen);
+        let (tag, live) = live_asks(&now).pop().expect("Live asks under the filter");
+        assert_eq!(live.filter, filtered.filter);
+        answer(&mut screen, tag, busy_live(&live));
+        screen.get_by_label(filter::ACCOUNT_WIDE_NOTE);
+        screen.get_by_role_and_label(Role::Button, "Remove filter Model: anthropic / claude-opus");
+        capture(&mut screen, &format!("filtered-live-{width}"));
+        assert_english(&screen);
+    }
+}
