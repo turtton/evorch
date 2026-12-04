@@ -76,7 +76,7 @@ t3code（pingdotgg/t3code、commit b883fc0 調査）を基準レイアウトと�
 - pane_root（Role::Pane）ランドマークでタブ/見出し重複を解消しつつ kittest の has_label 契約を維持。ラベル一意性ガードテスト追加
 - タブアテンション: tab_style_override + U+2022 "•"（U+25CF は egui 同梱フォント欠如で tofu 化）
 - 空状態+CTA: No projects yet / No project selected / No thread selected / No messages yet + Go to Projects / Start a thread / Go to Goal
-- headless 検証基盤: --demo fixture / --activate <panel> / --pointer X Y（hover capture）。crates/gui/docs/screenshots/v03 に before/after 6 枚+再現手順
+- 当時の headless 検証基盤: --demo fixture / --activate <panel> / --pointer X Y（hover capture）。before/after 画像は必要に応じて検証時に撮影し、共有する場合は PR に添付する
 - 既知の制約: kittest click はノード rect 中心の模擬ポインタでクリップ外はクリック不能 → MIN_SIDEBAR_FRACTION=0.30 で最小幅保証。agents グリッドは horizontal scroll で列到達性確保（列幅自動フィットは follow-up 候補）
 
 ## v0.3 demo_loop flake 根治の実装確定（issue #83/#77、PR #84、2026-09-06）
@@ -92,7 +92,7 @@ t3code（pingdotgg/t3code、commit b883fc0 調査）を基準レイアウトと�
 - 状態ドット規約: 直径 DOT_SIZE=10px token（半径は DOT_SIZE/2.0 で導出）、配置は行内テキスト左・垂直中央（compact_row の left_to_right(Align::Center) 固定高レイアウトに委譲）。4px grid の半値例外（body 14px の cap height 光学値）
 - sidebar 行サイジング規約: project/thread 行は ROW_DENSE=28px token 固定高・非折返し単一行。ROW_COMPACT=36px はエディタ系（agent.rs composer）専用として残存。行内末尾要素は with_layout(right_to_left(Align::Center)) で右端配置、タイトルは残り幅に truncate+halign(Align::LEFT)
 - ハードコード禁止の実例: status_dot の 8.0/4.0、projects.rs の 40.0、threads.rs の THREAD_ROW_RIGHT_WIDTH=140.0 を撤去し token 化
-- 検証手順: geometry は headless テストで assert（theme_headless::compact_row_is_dense_and_centers_status_dot / sidebar_headless::sidebar_rows_are_single_line_dense_rows）。before/after 画像は headless_capture --demo [--error-thread] で取得し crates/gui/docs/screenshots/<unit>/ に README 付きで commit。赤ドット検証には --error-thread（demo fixture に Error 状態がないため追加）
+- 検証手順: geometry は headless テストで assert（theme_headless::compact_row_is_dense_and_centers_status_dot / sidebar_headless::sidebar_rows_are_single_line_dense_rows）。before/after 画像は当時 headless_capture --demo [--error-thread] で取得し、共有する場合は PR に添付する。赤ドット検証には --error-thread（demo fixture に Error 状態がないため追加）
 - 落とし穴: horizontal_wrapped + add_sized(固定高 Label) は行を下方向にのみ拡張し小要素が上寄せになる。固定高行には allocate_ui_with_layout + Align::Center を使う
 
 ## v0.3 GUI chat composer の実装確定（issue #91、PR #92、2026-09-06）
