@@ -116,6 +116,9 @@ fn usage(get: &GetUsageSummary, state: OperationState, unpriced: u64) -> Feature
             },
         ],
         models_omitted: 0,
+        facets: Default::default(),
+        rolled_up_requests_excluded: 0,
+        older_requests_excluded: 0,
     });
     FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
         Box::new(ReadOutcome {
@@ -183,8 +186,14 @@ fn the_usage_summary_is_asked_once_and_drawn_as_the_legacy_overview() {
     screen.get_by_label("2026-10-14 to 2026-10-20");
     screen.get_by_role_and_label(Role::Button, "Overview");
     screen.get_by_label("$1.50*");
-    screen.get_by_label("75.0% succeeded");
-    for title in ["Daily tokens", "Daily cost", "Activity", "Distribution"] {
+    screen.get_by_label("1 failed · 25.0% failure rate");
+    for title in [
+        "Token activity",
+        "Request health",
+        "Daily cost",
+        "Activity",
+        "Distribution",
+    ] {
         screen.get_by_label(title);
     }
     screen.get_by_label("opus");
@@ -282,10 +291,10 @@ fn the_overview_charts_are_fed_from_the_days_and_models_of_the_summary() {
         .collect();
     assert_eq!(
         bars.len(),
-        14,
-        "seven uncached-input bars, then seven cost bars"
+        21,
+        "seven uncached-input bars, seven succeeded-request bars, then seven cost bars"
     );
-    let cost = &bars[7..];
+    let cost = &bars[14..];
     let drawn: Vec<usize> = (0..7).filter(|day| cost[*day] > 1.0).collect();
     assert_eq!(drawn, [1, 5], "2026-10-15 and 2026-10-19");
     assert!(
@@ -1160,6 +1169,9 @@ fn priced_usage(get: &GetUsageSummary) -> FeatureReply {
                 days_omitted: 0,
                 models,
                 models_omitted: 0,
+                facets: Default::default(),
+                rolled_up_requests_excluded: 0,
+                older_requests_excluded: 0,
             }),
         }),
     ))))
@@ -1265,3 +1277,5 @@ fn the_cost_of_today_in_the_footer_stays_recorded() {
     });
     assert_eq!(feature.today_cost().as_deref(), Some("$1.50"));
 }
+
+mod filter_tests;

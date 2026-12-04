@@ -53,7 +53,9 @@ pub fn samples() -> AreaSamples {
             ),
             query(
                 "get_usage_summary",
-                json!({"operation_id": "op-1", "range": "last7_days"}),
+                json!({"operation_id": "op-1", "range": "last7_days", "filter": {
+                    "project": "project-1", "thread": "thr-1", "provider": "openai", "model": "gpt",
+                    "role": "worker", "purpose": "agent"}}),
             ),
             query(
                 "get_run_context",
@@ -68,7 +70,10 @@ pub fn samples() -> AreaSamples {
                 "get_run_usage",
                 json!({"operation_id": "op-4", "run": "run-1"}),
             ),
-            query("get_live_usage", json!({"operation_id": "op-5"})),
+            query(
+                "get_live_usage",
+                json!({"operation_id": "op-5", "range": "last30_days", "filter": {"provider": "openai", "model": "gpt"}}),
+            ),
             query("get_provider_quotas", json!({})),
         ],
         ui_events: vec![
@@ -105,7 +110,10 @@ pub fn samples() -> AreaSamples {
                     "totals": priced_totals(),
                     "days": [{"day": "2026-01-07", "totals": priced_totals()}], "days_omitted": 0,
                     "models": [{"provider": "openai", "model": "gpt", "totals": priced_totals()}],
-                    "models_omitted": 0}}),
+                    "models_omitted": 0,
+                    "facets": {"models": [{"provider": "openai", "model": "gpt"}], "roles": ["worker"],
+                               "purposes": ["agent"], "projects": ["project-1"]},
+                    "rolled_up_requests_excluded": 7, "older_requests_excluded": 3}}),
             ),
             reply(
                 "context",

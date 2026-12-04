@@ -11,7 +11,12 @@
   "query/diagnostics/get_live_usage": {
     "payload": {
       "payload": {
-        "operation_id": "op-5"
+        "filter": {
+          "model": "gpt",
+          "provider": "openai"
+        },
+        "operation_id": "op-5",
+        "range": "last30_days"
       },
       "type": "get_live_usage"
     },
@@ -77,6 +82,14 @@
   "query/diagnostics/get_usage_summary": {
     "payload": {
       "payload": {
+        "filter": {
+          "model": "gpt",
+          "project": "project-1",
+          "provider": "openai",
+          "purpose": "agent",
+          "role": "worker",
+          "thread": "thr-1"
+        },
         "operation_id": "op-1",
         "range": "last7_days"
       },
@@ -463,6 +476,23 @@
             }
           ],
           "days_omitted": 0,
+          "facets": {
+            "models": [
+              {
+                "model": "gpt",
+                "provider": "openai"
+              }
+            ],
+            "projects": [
+              "project-1"
+            ],
+            "purposes": [
+              "agent"
+            ],
+            "roles": [
+              "worker"
+            ]
+          },
           "from_day": "2026-01-01",
           "models": [
             {
@@ -493,7 +523,9 @@
             }
           ],
           "models_omitted": 0,
+          "older_requests_excluded": 3,
           "range": "last7_days",
+          "rolled_up_requests_excluded": 7,
           "to_day": "2026-01-07",
           "totals": {
             "cache_read_tokens": 800,

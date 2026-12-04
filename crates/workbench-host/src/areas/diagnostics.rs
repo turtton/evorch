@@ -30,6 +30,7 @@ use storage::{
     Database, StateChangeObserver, StorageHandle, UsageCommitObserver,
     usage::{UsageDailyRow, UsageRequestRow, UsageStatus},
 };
+use usage_filter::{FacetSets, Resolved};
 use usage_notice::{USAGE_NOTICE_INTERVAL, UsageNotices};
 use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
@@ -40,7 +41,7 @@ use workbench_protocol::{
         GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageSummary, LiveUsage,
         MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS,
         MAX_USAGE_MODELS, ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage,
-        UsageDay, UsageModel, UsageRange, UsageSummary, UsageTotals,
+        UsageDay, UsageFilter, UsageModel, UsageRange, UsageSummary, UsageTotals,
     },
     operation::OperationView,
 };
@@ -51,6 +52,7 @@ pub mod quota;
 pub mod read_ops;
 pub mod system_stats;
 mod usage;
+mod usage_filter;
 #[cfg(test)]
 mod usage_measure;
 mod usage_notice;
@@ -225,9 +227,10 @@ impl DiagnosticsArea {
     ) -> Result<ReadOutcome<UsageSummary>, WorkbenchError> {
         let wired = self.wired()?.clone();
         let range = request.range;
+        let filter = request.filter.clone();
         let snapshot = self.reads.submit(
             &request.operation_id,
-            digest_of(&("usage", range)),
+            digest_of(&("usage", range, &request.filter)),
             move || {
                 // The prices of the moment the operation begins, kept for the whole read.
                 let pricing = wired
@@ -236,7 +239,7 @@ impl DiagnosticsArea {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
-                usage_summary(&database, range, &pricing)
+                usage_summary(&database, range, &pricing, &filter)
                     .map(|s| DiagnosticsRead::Usage(Box::new(s)))
             },
         )?;
@@ -319,14 +322,29 @@ impl DiagnosticsArea {
     ) -> Result<ReadOutcome<LiveUsage>, WorkbenchError> {
         let wired = self.wired()?.clone();
         let quotas = self.quotas.snapshot();
-        let snapshot =
-            self.reads
-                .submit(&request.operation_id, digest_of(&"live_usage"), move || {
-                    let database =
-                        Database::open_read_only(&wired.database).map_err(storage_error)?;
-                    live::live_usage_with_quotas(&database, now_ns(), &quotas, wired.retention_days)
-                        .map(|usage| DiagnosticsRead::LiveUsage(Box::new(usage)))
-                })?;
+        let filter = request.filter.clone();
+        let range = request.range;
+        let snapshot = self.reads.submit(
+            &request.operation_id,
+            digest_of(&("live_usage", range, &request.filter)),
+            move || {
+                let pricing = wired
+                    .pricing
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
+                live::live_usage_with_quotas(
+                    &database,
+                    now_ns(),
+                    &quotas,
+                    wired.retention_days,
+                    (&filter, range),
+                    &pricing,
+                )
+                .map(|usage| DiagnosticsRead::LiveUsage(Box::new(usage)))
+            },
+        )?;
         Ok(ReadOutcome {
             operation: snapshot.view,
             data: match snapshot.data {
@@ -563,9 +581,11 @@ fn usage_summary(
     database: &Database,
     range: UsageRange,
     pricing: &UsagePricing,
+    filter: &UsageFilter,
 ) -> Result<UsageSummary, WorkbenchError> {
     let clock = database.usage_local_clock().map_err(storage_error)?;
     let from = first_day(range, &clock.today).unwrap_or_else(|| "0000-01-01".to_owned());
+    let resolved = Resolved::new(database, filter, &clock.today)?;
     let (requests, daily) = consistent_rows(
         || database.usage_daily_between(&from, &clock.today),
         || database.usage_requests_in_days(&from, &clock.today),
@@ -577,11 +597,18 @@ fn usage_summary(
         &requests,
         &daily,
         pricing,
+        &resolved,
     ))
 }
 
+/// The earlier of the day held so far and `day`.
+fn earlier<'a>(held: Option<&'a str>, day: &'a str) -> Option<&'a str> {
+    Some(held.map_or(day, |held| held.min(day)))
+}
+
 /// The pure reduction of ledger rows; the days and models are cut to their bounds. Every
-/// total also carries the same requests priced with `pricing`.
+/// total also carries the same requests priced with `pricing`. Only the rows `filter`
+/// counts are summed; the facets list what every row of the period holds.
 fn reduce(
     range: UsageRange,
     from: &str,
@@ -589,8 +616,15 @@ fn reduce(
     requests: &[UsageRequestRow],
     daily: &[UsageDailyRow],
     pricing: &UsagePricing,
+    filter: &Resolved,
 ) -> UsageSummary {
     let mut pricer = CurrentPricer::new(pricing);
+    let mut facets = FacetSets::default();
+    let mut rolled_up_requests_excluded = 0_u64;
+    let mut older_requests_excluded = 0_u64;
+    // The first day the ledger holds anything in, whatever the filter counts: an All time
+    // period begins there, so a filter never moves the days the figures are spread over.
+    let mut first_with_data: Option<&str> = None;
     let mut totals = UsageTotals {
         current: Some(CurrentCost::default()),
         ..UsageTotals::default()
@@ -598,6 +632,12 @@ fn reduce(
     let mut days: BTreeMap<String, UsageTotals> = BTreeMap::new();
     let mut models: BTreeMap<(String, String), UsageTotals> = BTreeMap::new();
     for row in requests {
+        facets.request(row);
+        first_with_data = earlier(first_with_data, row.day.as_str());
+        if !filter.request(row) {
+            older_requests_excluded += u64::from(filter.left_out_by_age(row));
+            continue;
+        }
         let mut one = UsageTotals::default();
         add_request(&mut one, row);
         one.current = Some(pricer.request(row));
@@ -611,6 +651,14 @@ fn reduce(
         );
     }
     for row in daily {
+        facets.daily(row);
+        first_with_data = earlier(first_with_data, row.day.as_str());
+        if !filter.daily(row) {
+            if filter.daily_left_out_by_thread(row) {
+                rolled_up_requests_excluded += row.request_count;
+            }
+            continue;
+        }
         let mut one = UsageTotals::default();
         add_daily(&mut one, row);
         one.current = Some(pricer.daily(row));
@@ -623,7 +671,6 @@ fn reduce(
             &one,
         );
     }
-    let first_with_data = days.keys().next().cloned();
     let days_total = days.len();
     let mut days: Vec<UsageDay> = days
         .into_iter()
@@ -653,7 +700,7 @@ fn reduce(
     UsageSummary {
         range,
         from_day: if range == UsageRange::AllTime {
-            first_with_data.unwrap_or_else(|| today.to_owned())
+            first_with_data.unwrap_or(today).to_owned()
         } else {
             from.to_owned()
         },
@@ -664,6 +711,9 @@ fn reduce(
         models,
         models_omitted: u32::try_from(models_total.saturating_sub(MAX_USAGE_MODELS))
             .unwrap_or(u32::MAX),
+        facets: facets.finish(),
+        rolled_up_requests_excluded,
+        older_requests_excluded,
     }
 }
 
@@ -893,6 +943,7 @@ mod tests {
             &[],
             &rows,
             &UsagePricing::default(),
+            &Resolved::all(),
         );
         assert_eq!(summary.from_day, "2026-01-01");
         assert_eq!(summary.to_day, "2026-01-03");

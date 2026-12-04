@@ -10,9 +10,9 @@
 //! another answer: it carries no value and no delta.
 //!
 //! [`ReadOutcome`]: super::ReadOutcome
-use super::UsageTotals;
+use super::{UsageRange, UsageTotals};
 use crate::{
-    ids::{OperationId, RunId, ThreadId},
+    ids::{OperationId, ProjectId, RunId, ThreadId},
     limits::MAX_NAME_BYTES,
     validation::{ValidationError, check_count, check_line},
 };
@@ -209,6 +209,109 @@ pub struct GetRunUsage {
 #[serde(deny_unknown_fields)]
 pub struct GetLiveUsage {
     pub operation_id: OperationId,
+    /// The period of the usage summary the client shows beside it: a request counts only if
+    /// its local day lies in it, on top of the minute, today and month windows (the windows
+    /// reach no further back than the month, so only a shorter period narrows them).
+    pub range: UsageRange,
+    /// Narrows the minute buckets, today and the month. The quota windows are the
+    /// account's own and are never narrowed, by the filter or by the period.
+    #[serde(default, skip_serializing_if = "UsageFilter::is_empty")]
+    pub filter: UsageFilter,
+}
+
+/// Most values of one kind a [`UsageFacets`] lists.
+pub const MAX_USAGE_FACETS: usize = 256;
+
+/// How many local days back, today included, a thread's retained requests are counted in
+/// the usage summary. A rolled-up day keeps no thread, so a thread's usage is what the
+/// ledger still holds in detail inside this window; older detail is not counted.
+pub const THREAD_USAGE_DAYS: u32 = 90;
+
+/// What the usage reads that take it count, all of it at once (each set field must match;
+/// an empty filter counts everything). Values are matched exactly, by id for a project and
+/// a thread; names are shown by the client.
+///
+/// A thread is its runs, as the scoped usage of a thread counts them. A rolled-up day keeps
+/// no run or thread, so while a thread is chosen the days are not counted: the figures are
+/// the retained requests of that thread only. A project, a provider, a model, a role and a
+/// purpose are all kept by a rolled-up day and narrow it like a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The agent role that made the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+}
+
+impl UsageFilter {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        for (field, value) in [
+            ("provider", &self.provider),
+            ("model", &self.model),
+            ("role", &self.role),
+            ("purpose", &self.purpose),
+        ] {
+            if let Some(value) = value {
+                check_line(field, value, MAX_NAME_BYTES, false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A provider and one of its models.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageModelRef {
+    pub provider: String,
+    pub model: String,
+}
+
+/// The values a [`UsageFilter`] can be set to: the ones the period holds, whatever the
+/// filter is, so that one value can be replaced by another. Each list is sorted and holds
+/// at most [`MAX_USAGE_FACETS`] values. Threads are not listed: a client knows its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageFacets {
+    pub models: Vec<UsageModelRef>,
+    pub roles: Vec<String>,
+    pub purposes: Vec<String>,
+    pub projects: Vec<ProjectId>,
+}
+
+impl UsageFacets {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("facet models", self.models.len(), MAX_USAGE_FACETS)?;
+        check_count("facet roles", self.roles.len(), MAX_USAGE_FACETS)?;
+        check_count("facet purposes", self.purposes.len(), MAX_USAGE_FACETS)?;
+        check_count("facet projects", self.projects.len(), MAX_USAGE_FACETS)?;
+        for model in &self.models {
+            check_line("provider", &model.provider, MAX_NAME_BYTES, true)?;
+            check_line("model", &model.model, MAX_NAME_BYTES, true)?;
+        }
+        for value in self.roles.iter().chain(&self.purposes) {
+            check_line("facet", value, MAX_NAME_BYTES, false)?;
+        }
+        Ok(())
+    }
 }
 
 /// Which usage a `usage_changed` event says may have changed.

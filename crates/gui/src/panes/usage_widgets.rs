@@ -359,6 +359,8 @@ pub struct Tile {
     pub title: String,
     pub value: String,
     pub detail: String,
+    /// Further muted lines under `detail`.
+    pub extra: Vec<String>,
     pub sparkline: Option<Vec<f64>>,
     /// Why the value is what it is (a lower bound, say), added to its tooltips.
     pub hint: Option<String>,
@@ -398,6 +400,10 @@ pub fn tiles(ui: &mut Ui, width: f32, tiles: Vec<Tile>) {
                             .on_hover_text(tile.tooltip(&tile.value));
                             ui.add(egui::Label::new(muted(tile.detail.clone())).truncate())
                                 .on_hover_text(tile.tooltip(&tile.detail));
+                            for line in &tile.extra {
+                                ui.add(egui::Label::new(muted(line.clone())).truncate())
+                                    .on_hover_text(tile.tooltip(line));
+                            }
                             if let Some(values) = &tile.sparkline {
                                 sparkline(ui, values, SERIES[0], vec2(width, 26.0));
                             }
@@ -448,9 +454,10 @@ impl UsageCells {
         (self.input > 0).then(|| (self.cache_read as f64 / self.input as f64 * 100.0).min(100.0))
     }
 
-    pub fn success_rate(&self) -> Option<f64> {
+    /// Share of requests that failed, in percent; `None` without a request.
+    pub fn failure_rate(&self) -> Option<f64> {
         (self.requests > 0)
-            .then(|| (self.requests - self.failed) as f64 / self.requests as f64 * 100.0)
+            .then(|| self.failed.min(self.requests) as f64 / self.requests as f64 * 100.0)
     }
 
     /// Blended dollars per million total tokens.
@@ -714,8 +721,9 @@ fn cells_row(
 
 pub const TILE_WIDTH: f32 = 132.0;
 
-/// `day_count` is the number of days `total` covers, which can exceed `days` when
-/// older days are left out of the charts.
+/// The four cards of the Overview: Requests, Tokens, Cost and Latency. `day_count` is the
+/// number of days `total` covers, which can exceed `days` when older days are left out of
+/// the charts. Latency is the mean first-token time: no other latency is read yet.
 pub fn overview_tiles_over(
     total: &UsageCells,
     days: &[(LocalDay, UsageCells)],
@@ -726,63 +734,8 @@ pub fn overview_tiles_over(
         days.iter().map(|(_, cells)| metric(cells)).collect()
     };
     let day_count = day_count.max(1) as f64;
-    let tiles: [(&str, String, String, Vec<f64>); 6] = [
-        (
-            cost_title,
-            total.cost_label(),
-            total.marked_usd(total.cost / day_count, |cost| format!("${cost:.2} / day")),
-            daily(|cells| {
-                if cells.cost_unknown {
-                    f64::NAN
-                } else {
-                    cells.cost
-                }
-            }),
-        ),
-        (
-            "Tokens",
-            compact_tokens(total.total_tokens()),
-            format!(
-                "in {} · out {}",
-                compact_tokens(total.input),
-                compact_tokens(total.output)
-            ),
-            daily(|cells| cells.total_tokens() as f64),
-        ),
-        (
-            "Requests",
-            total.requests.to_string(),
-            total
-                .success_rate()
-                .map_or_else(|| "—".into(), |rate| format!("{rate:.1}% succeeded")),
-            daily(|cells| cells.requests as f64),
-        ),
-        (
-            "Cache hit",
-            total
-                .cache_hit_rate()
-                .map_or_else(|| "—".into(), |rate| format!("{rate:.1}%")),
-            format!("{} read", compact_tokens(total.cache_read)),
-            daily(|cells| cells.cache_hit_rate().unwrap_or_default()),
-        ),
-        (
-            "Per 1M tokens",
-            total.cost_per_million().map_or_else(
-                || "—".into(),
-                |cost| total.marked_usd(cost, |cost| format!("${cost:.2}")),
-            ),
-            "blended cost".into(),
-            daily(|cells| cells.cost_per_million().unwrap_or(f64::NAN)),
-        ),
-        (
-            "Avg TTFT",
-            total
-                .ttft_ms
-                .map_or_else(|| "—".into(), |ttft| crate::format::latency(ttft as f64)),
-            format!("{} reasoning", compact_tokens(total.reasoning)),
-            daily(|cells| cells.ttft_ms.map_or(f64::NAN, |ttft| ttft as f64)),
-        ),
-    ];
+    let rate =
+        |rate: Option<f64>| rate.map_or_else(|| "—".to_owned(), |rate| format!("{rate:.1}%"));
     let ttft_hint = if total.ttft_count == 0 {
         "No request observed a first-token time.".to_owned()
     } else {
@@ -791,21 +744,157 @@ pub fn overview_tiles_over(
             total.ttft_count
         )
     };
-    tiles
-        .into_iter()
-        .enumerate()
-        .map(|(index, (title, value, detail, values))| Tile {
-            title: title.to_owned(),
-            value,
-            detail,
-            sparkline: Some(values),
-            hint: match index {
-                0 | 4 => total.cost_hint(),
-                5 => Some(ttft_hint.clone()),
-                _ => None,
+    vec![
+        Tile {
+            title: "Requests".to_owned(),
+            value: total.requests.to_string(),
+            detail: match total.failure_rate() {
+                Some(failure) => format!(
+                    "{} failed · {} failure rate",
+                    total.failed,
+                    rate(Some(failure))
+                ),
+                None => "—".to_owned(),
             },
-        })
-        .collect()
+            extra: Vec::new(),
+            sparkline: Some(daily(|cells| cells.requests as f64)),
+            hint: None,
+        },
+        Tile {
+            title: "Tokens".to_owned(),
+            value: compact_tokens(total.total_tokens()),
+            detail: format!(
+                "in {} · out {}",
+                compact_tokens(total.input),
+                compact_tokens(total.output)
+            ),
+            extra: vec![
+                format!("cache hit {}", rate(total.cache_hit_rate())),
+                format!("{} reasoning", compact_tokens(total.reasoning)),
+            ],
+            sparkline: Some(daily(|cells| cells.total_tokens() as f64)),
+            hint: None,
+        },
+        Tile {
+            title: cost_title.to_owned(),
+            value: total.cost_label(),
+            detail: total.marked_usd(total.cost / day_count, |cost| format!("${cost:.2} / day")),
+            extra: vec![total.cost_per_million().map_or_else(
+                || "— per 1M tokens".to_owned(),
+                |cost| {
+                    format!(
+                        "{} per 1M tokens",
+                        total.marked_usd(cost, |cost| format!("${cost:.2}"))
+                    )
+                },
+            )],
+            sparkline: Some(daily(|cells| {
+                if cells.cost_unknown {
+                    f64::NAN
+                } else {
+                    cells.cost
+                }
+            })),
+            hint: total.cost_hint(),
+        },
+        Tile {
+            title: "Latency".to_owned(),
+            value: total
+                .ttft_ms
+                .map_or_else(|| "—".into(), |ttft| crate::format::latency(ttft as f64)),
+            detail: "avg time to first token".to_owned(),
+            extra: vec![format!(
+                "{} of {} requests",
+                total.ttft_count, total.requests
+            )],
+            sparkline: Some(daily(|cells| {
+                cells.ttft_ms.map_or(f64::NAN, |ttft| ttft as f64)
+            })),
+            hint: Some(ttft_hint),
+        },
+    ]
+}
+
+/// What a day of the request health chart says on hover: its failure rate, or that it has
+/// no data (a day without a request has no rate, not a rate of zero).
+pub fn health_label(day: LocalDay, cells: &UsageCells) -> String {
+    match cells.failure_rate() {
+        Some(failure) => format!(
+            "{day} · {} requests · {} failed · {failure:.1}% failure rate",
+            cells.requests, cells.failed
+        ),
+        None => format!("{day} · No data"),
+    }
+}
+
+/// Requests per day, split into the ones that succeeded and the ones that failed. A day
+/// without a request has no bar of requests, only a short grey marker that says so.
+pub fn daily_request_health_chart(
+    ui: &mut Ui,
+    id: &str,
+    first: LocalDay,
+    days: &[(LocalDay, UsageCells)],
+) {
+    let colors = palette();
+    let busiest = days
+        .iter()
+        .map(|(_, cells)| cells.requests)
+        .max()
+        .unwrap_or(0)
+        .max(1) as f64;
+    let labels: Rc<Vec<String>> = Rc::new(
+        days.iter()
+            .map(|(day, cells)| health_label(*day, cells))
+            .collect(),
+    );
+    let bars = |value: &dyn Fn(&UsageCells) -> f64| -> Vec<Bar> {
+        days.iter()
+            .enumerate()
+            .map(|(index, (_, cells))| Bar::new(index as f64, value(cells)).width(0.7))
+            .collect()
+    };
+    let ok = bars(&|cells| cells.requests.saturating_sub(cells.failed) as f64);
+    let failed = bars(&|cells| cells.failed.min(cells.requests) as f64);
+    let hover = BarHover::default();
+    let label_of = |labels: Rc<Vec<String>>| {
+        move |bar: &Bar| {
+            labels
+                .get(bar.argument as usize)
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    let succeeded_chart = hover.chart(
+        BarChart::new("Succeeded", ok).color(SERIES[0]),
+        label_of(Rc::clone(&labels)),
+    );
+    let failed_chart = hover
+        .chart(
+            BarChart::new("Failed", failed).color(colors.ERROR_FG),
+            label_of(Rc::clone(&labels)),
+        )
+        .stack_on(&[&succeeded_chart]);
+    // A marker, not a measurement: a day with requests has none.
+    let marker = busiest * 0.04;
+    let none: Vec<Bar> = days
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cells))| cells.requests == 0)
+        .map(|(index, _)| Bar::new(index as f64, marker).width(0.7))
+        .collect();
+    let no_data = hover.chart(
+        BarChart::new("No data", none).color(colors.BORDER),
+        label_of(labels),
+    );
+    let plot = day_plot(id, first, 170.0)
+        .legend(Legend::default())
+        .y_axis_formatter(|mark, _| format!("{:.0}", mark.value.max(0.0)))
+        .show(ui, |plot| {
+            plot.bar_chart(succeeded_chart);
+            plot.bar_chart(failed_chart);
+            plot.bar_chart(no_data);
+        });
+    hover.paint(ui, &plot.transform);
 }
 
 pub fn daily_token_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[(LocalDay, UsageCells)]) {
@@ -1085,6 +1174,35 @@ mod tests {
     }
 
     #[test]
+    fn a_day_without_requests_says_no_data_on_hover_at_the_edge() {
+        check_rightmost_bar_hover(
+            daily_request_health_chart,
+            palette().BORDER,
+            "2026-10-15 · No data",
+        );
+    }
+
+    #[test]
+    fn a_day_of_the_request_health_reads_failed_over_requests_and_no_data_is_not_zero() {
+        let day = LocalDay::parse("2026-10-14").unwrap();
+        let busy = UsageCells {
+            requests: 8,
+            failed: 2,
+            ..UsageCells::default()
+        };
+        assert_eq!(
+            health_label(day, &busy),
+            "2026-10-14 · 8 requests · 2 failed · 25.0% failure rate"
+        );
+        assert_eq!(
+            health_label(day, &UsageCells::default()),
+            "2026-10-14 · No data"
+        );
+        assert_eq!(busy.failure_rate(), Some(25.0));
+        assert_eq!(UsageCells::default().failure_rate(), None);
+    }
+
+    #[test]
     fn daily_token_hover_label_fits_when_glyphs_overhang_the_wrap_width() {
         let day = LocalDay::parse("2026-10-14").unwrap();
         let usage = |cache_write| UsageCells {
@@ -1137,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_tiles_name_each_measure_and_an_unknown_latency_is_a_dash() {
+    fn overview_cards_name_each_measure_and_an_unknown_latency_is_a_dash() {
         let day = LocalDay::parse("2026-10-14").unwrap();
         let total = cells(400, 100, 1.5, true);
         let tiles = overview_tiles_over(
@@ -1148,19 +1266,26 @@ mod tests {
         );
         let text: Vec<_> = tiles
             .iter()
-            .map(|tile| format!("{} {} {}", tile.title, tile.value, tile.detail))
+            .map(|tile| {
+                format!(
+                    "{} | {} | {} | {}",
+                    tile.title,
+                    tile.value,
+                    tile.detail,
+                    tile.extra.join(" | ")
+                )
+            })
             .collect();
         assert_eq!(
             text,
             [
-                "Cost $1.50* $0.75 / day*",
-                "Tokens 430 in 400 · out 30",
-                "Requests 4 75.0% succeeded",
-                "Cache hit 25.0% 100 read",
-                "Per 1M tokens $3488.37* blended cost",
-                "Avg TTFT — 7 reasoning",
+                "Requests | 4 | 1 failed · 25.0% failure rate | ",
+                "Tokens | 430 | in 400 · out 30 | cache hit 25.0% | 7 reasoning",
+                "Cost | $1.50* | $0.75 / day* | $3488.37* per 1M tokens",
+                "Latency | — | avg time to first token | 0 of 4 requests",
             ]
         );
-        assert_eq!(tiles[0].sparkline.as_deref(), Some(&[1.5, 0.0][..]));
+        assert_eq!(tiles[2].sparkline.as_deref(), Some(&[1.5, 0.0][..]));
+        assert_eq!(tiles[0].sparkline.as_deref(), Some(&[4.0, 0.0][..]));
     }
 }

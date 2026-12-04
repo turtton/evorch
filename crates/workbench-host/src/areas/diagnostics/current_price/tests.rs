@@ -310,6 +310,7 @@ fn summary(
         requests,
         rolled_up,
         pricing,
+        &super::super::usage_filter::Resolved::all(),
     )
 }
 
