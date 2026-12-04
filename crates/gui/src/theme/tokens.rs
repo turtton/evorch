@@ -32,7 +32,6 @@ pub struct Palette {
     pub SURFACE: Color32,
     pub SURFACE_RAISED: Color32,
     pub OVERLAY: Color32,
-    pub SIDEBAR: Color32,
     pub TEXT: Color32,
     pub TEXT_MUTED: Color32,
     pub BORDER: Color32,
@@ -73,7 +72,6 @@ impl Palette {
             SURFACE_RAISED: Color32::from_rgb(0x29, 0x2e, 0x42),
             // Next blue-gray elevation: raised + (9, 10, 14), preserving its hue.
             OVERLAY: Color32::from_rgb(0x32, 0x38, 0x50),
-            SIDEBAR: Color32::from_rgb(0x16, 0x16, 0x1e),
             TEXT: Color32::from_rgb(0xc0, 0xca, 0xf5),
             TEXT_MUTED: Color32::from_rgb(0x73, 0x7a, 0xa2),
             BORDER: Color32::from_rgb(0x29, 0x2e, 0x42),
@@ -111,7 +109,6 @@ impl Palette {
             SURFACE: Color32::from_rgb(0x11, 0x11, 0x11),
             SURFACE_RAISED: Color32::from_rgb(0x14, 0x14, 0x14),
             OVERLAY: Color32::from_rgb(0x19, 0x19, 0x19),
-            SIDEBAR: Color32::from_rgb(0x00, 0x00, 0x00),
             TEXT: Color32::from_rgb(0xf5, 0xf5, 0xf5),
             TEXT_MUTED: Color32::from_rgb(0x81, 0x81, 0x81),
             BORDER: Color32::from_rgb(0x19, 0x19, 0x19),
@@ -202,8 +199,13 @@ pub const AGENTS_COL_MIN: f32 = 56.0;
 pub const AGENTS_COL_MAX: f32 = 160.0;
 /// Provider settings modal の幅上限。viewport 幅の 60% を超えないよう制限する。
 pub const PROVIDER_MODAL_MAX_WIDTH: f32 = 720.0;
-/// Agents telemetry grid のセル内テキスト左右の最小余白。
-pub const CELL_PAD_X: f32 = 8.0;
+/// Markdown table cell の左右余白。測幅・描画・内幅計算が同じ値を読む (`panes/markdown_render/table.rs`)。
+pub const CELL_PAD_X: f32 = SP_2;
+
+/// 操作部品 (`spacing.interact_size`) の最小幅。タブの寸法 (`TAB_HEIGHT`) とは独立に選ぶ。
+pub const INTERACT_MIN_WIDTH: f32 = 40.0;
+/// 操作部品 (`spacing.interact_size`) の最小高さ。現状はタブ高と同じ値だが、連動は強制しない。
+pub const INTERACT_MIN_HEIGHT: f32 = 24.0;
 
 pub const R_SM: u8 = 6;
 pub const R_MD: u8 = 8;
@@ -411,8 +413,19 @@ mod tests {
             AGENTS_COL_MIN,
             AGENTS_COL_MAX,
             CELL_PAD_X,
+            INTERACT_MIN_WIDTH,
+            INTERACT_MIN_HEIGHT,
         ] {
             assert!(value % 4.0 == 0.0, "{value} is not a multiple of 4");
         }
+    }
+
+    // The dimensions named after being inline literals keep the values they had.
+    #[test]
+    fn named_dimensions_keep_their_values() {
+        assert_eq!((CELL_PAD_X, SP_2), (8.0, 8.0));
+        assert_eq!((INTERACT_MIN_WIDTH, INTERACT_MIN_HEIGHT), (40.0, 24.0));
+        let style = crate::theme::style::style_for(crate::theme::style::ThemePreset::Graphite);
+        assert_eq!(style.spacing.interact_size, egui::vec2(40.0, 24.0));
     }
 }

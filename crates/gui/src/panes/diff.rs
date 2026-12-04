@@ -8,8 +8,20 @@ use egui_extras::syntax_highlighting::{CodeTheme, highlight};
 
 use crate::diff::presentation::{DiffDocument, DiffFile, DiffLine, LineKind};
 use crate::diff::{DiffMode, DiffModel, DiffState};
-use crate::theme::tokens::{FONT_MONO, SP_2, palette};
+use crate::theme::tokens::{FONT_MONO, SP_1, SP_2, palette};
 use crate::theme::widgets::empty_state;
+
+/// One diff row's height. The virtualised list and the row painter read the same value, so
+/// the rows it skips are as tall as the rows it draws.
+const DIFF_ROW_HEIGHT: f32 = 24.0;
+/// Width of the line-number gutter: two numbers and a sign when unified, one when split.
+const DIFF_GUTTER_UNIFIED: f32 = 112.0;
+const DIFF_GUTTER_SPLIT: f32 = 64.0;
+/// Gap between the line numbers and the gutter's right edge.
+const DIFF_NUMBER_INSET: f32 = SP_1;
+/// Offset of the code text from a row's top: an optical value chosen to centre 12px text in
+/// the row, so it is not a grid step.
+const DIFF_TEXT_TOP: f32 = 5.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
@@ -217,12 +229,13 @@ fn diff_body(ui: &mut egui::Ui, text: &str, view: View) {
         egui::ScrollArea::both()
             .id_salt("diff_code")
             .auto_shrink([false, false])
-            .show_rows(ui, 24.0, visible.len(), |ui, range| {
+            .show_rows(ui, DIFF_ROW_HEIGHT, visible.len(), |ui, range| {
                 ui.set_min_width(width);
                 for index in range {
                     let row = visible[index];
                     let file = &cached.document.files[row.file()];
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(width, DIFF_ROW_HEIGHT), Sense::hover());
                     match row {
                         Row::File(_) => file_header(ui, rect, file, &mut collapsed),
                         Row::Line(_, left, right) => {
@@ -340,7 +353,11 @@ fn code_cell(
     let Some(line) = line else {
         return;
     };
-    let gutter_width = if unified { 112.0 } else { 64.0 };
+    let gutter_width = if unified {
+        DIFF_GUTTER_UNIFIED
+    } else {
+        DIFF_GUTTER_SPLIT
+    };
     let gutter = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + gutter_width, rect.max.y));
     let (sign, color) = match kind {
         LineKind::Addition => ("+", p.SUCCESS),
@@ -363,14 +380,17 @@ fn code_cell(
             )
         };
         ui.painter().text(
-            gutter.right_center() - egui::vec2(4.0, 0.0),
+            gutter.right_center() - egui::vec2(DIFF_NUMBER_INSET, 0.0),
             egui::Align2::RIGHT_CENTER,
             numbers,
             FontId::monospace(FONT_MONO),
             color,
         );
     }
-    let content = Rect::from_min_max(egui::pos2(gutter.max.x + SP_2, rect.min.y + 5.0), rect.max);
+    let content = Rect::from_min_max(
+        egui::pos2(gutter.max.x + SP_2, rect.min.y + DIFF_TEXT_TOP),
+        rect.max,
+    );
     let mut child = ui.new_child(UiBuilder::new().max_rect(content));
     let ui = &mut child;
     {
@@ -441,6 +461,18 @@ fn rows(document: &DiffDocument, view: View) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_row_metrics_stay_on_the_four_pixel_grid() {
+        for value in [
+            DIFF_ROW_HEIGHT,
+            DIFF_GUTTER_UNIFIED,
+            DIFF_GUTTER_SPLIT,
+            DIFF_NUMBER_INSET,
+        ] {
+            assert!(value % 4.0 == 0.0, "{value} is not a multiple of 4");
+        }
+    }
 
     #[test]
     fn no_refresh_button_is_drawn_live_or_restored_and_a_scope_choice_still_reads() {

@@ -3,10 +3,9 @@ use egui::Ui;
 
 use super::phase_glyph;
 use crate::theme::tokens::{
-    FONT_BADGE, FONT_SMALL, R_SM, SP_1, STATUS_STROKE, palette, phase_color, phase_hint,
-    phase_label,
+    FONT_BADGE, FONT_SMALL, SP_1, palette, phase_color, phase_hint, phase_label,
 };
-use crate::theme::widgets::badge;
+use crate::theme::widgets::{badge, state_badge_frame};
 
 /// What the mark of a thread that has no run yet says on hover.
 pub const NO_RUN_HINT: &str = "New — nothing has run yet";
@@ -53,24 +52,15 @@ pub fn phase_indicator_with_ack(ui: &mut Ui, phase: ThreadRunPhase, unread: bool
             );
             let filled = phase.needs_user() || (unread && !outline_only);
             let ink = if filled { palette().CANVAS } else { accent };
-            egui::Frame::new()
-                .fill(if filled {
-                    accent
-                } else {
-                    egui::Color32::TRANSPARENT
-                })
-                .stroke(egui::Stroke::new(STATUS_STROKE, accent))
-                .corner_radius(egui::CornerRadius::same(R_SM))
-                .inner_margin(egui::Margin::symmetric(SP_1 as i8, 0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = SP_1;
-                        let hint = phase_hint(phase);
-                        phase_glyph::phase_glyph_in(ui, phase, ink, Some(label));
-                        ui.label(egui::RichText::new(label).size(FONT_BADGE).color(ink))
-                            .on_hover_text(hint);
-                    });
+            state_badge_frame(accent, filled).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SP_1;
+                    let hint = phase_hint(phase);
+                    phase_glyph::phase_glyph_in(ui, phase, ink, Some(label));
+                    ui.label(egui::RichText::new(label).size(FONT_BADGE).color(ink))
+                        .on_hover_text(hint);
                 });
+            });
         }
     });
 }

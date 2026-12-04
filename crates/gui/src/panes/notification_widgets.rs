@@ -3,22 +3,18 @@
 use egui::{Color32, RichText, Ui};
 
 use crate::theme::text::muted;
-use crate::theme::tokens::{FONT_BADGE, R_SM, STATUS_STROKE, palette};
+use crate::theme::tokens::{FONT_BADGE, palette};
+use crate::theme::widgets::state_badge_frame;
 
 /// The kind badge of a notification: filled with `accent` while unread, outlined once read.
 pub fn status_pill(ui: &mut Ui, label: &str, accent: Color32, unread: bool) {
-    egui::Frame::new()
-        .fill(if unread { accent } else { Color32::TRANSPARENT })
-        .stroke(egui::Stroke::new(STATUS_STROKE, accent))
-        .corner_radius(egui::CornerRadius::same(R_SM))
-        .inner_margin(egui::Margin::symmetric(4, 0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(FONT_BADGE).color(if unread {
-                palette().CANVAS
-            } else {
-                accent
-            }));
-        });
+    state_badge_frame(accent, unread).show(ui, |ui| {
+        ui.label(RichText::new(label).size(FONT_BADGE).color(if unread {
+            palette().CANVAS
+        } else {
+            accent
+        }));
+    });
 }
 
 pub struct NotificationRowView<'a> {

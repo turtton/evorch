@@ -104,6 +104,17 @@ pub fn badge(ui: &mut Ui, text: impl Into<String>, fg: Color32, bg: Color32) -> 
         .response
 }
 
+/// The frame of a state badge: an outline in `accent`, filled with it when `filled`.
+/// Only the frame is shared; when to fill, and the label, glyph and hover inside, stay with
+/// the caller. (A fact label such as [`badge`] is a filled pill instead.)
+pub fn state_badge_frame(accent: Color32, filled: bool) -> Frame {
+    Frame::new()
+        .fill(if filled { accent } else { Color32::TRANSPARENT })
+        .stroke(Stroke::new(STATUS_STROKE, accent))
+        .corner_radius(CornerRadius::same(R_SM))
+        .inner_margin(Margin::symmetric(SP_1 as i8, 0))
+}
+
 /// Accent button painted as `icon text`, named `text` for accessibility.
 pub fn primary_icon_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
     let response = primary_button(ui, icons::with_icon(icon, text));
@@ -395,6 +406,9 @@ pub fn spinner_with(ui: &mut Ui, size: f32, color: Option<Color32>) -> Response 
     response
 }
 
+/// A loading spinner's arc stroke width.
+const SPINNER_STROKE_WIDTH: f32 = 3.0;
+
 /// Paints the spinner arc in `rect` and schedules its next step when visible.
 /// The repaint request carries the caller's location for frame diagnostics.
 #[track_caller]
@@ -416,8 +430,10 @@ pub fn paint_spinner(ui: &Ui, rect: egui::Rect, color: Option<Color32>) {
             rect.center() + radius * egui::vec2(cos as f32, sin as f32)
         })
         .collect();
-    ui.painter()
-        .add(egui::Shape::line(arc, Stroke::new(3.0, color)));
+    ui.painter().add(egui::Shape::line(
+        arc,
+        Stroke::new(SPINNER_STROKE_WIDTH, color),
+    ));
 }
 
 /// egui paints a selected button's label and selected text in `selection.stroke`; where
@@ -436,9 +452,17 @@ pub fn readable_selection(ui: &mut Ui) {
     ui.visuals_mut().selection.stroke.color = color;
 }
 
+/// A switch's track size; it is a pill, so its corner radius and the knob's travel follow
+/// from the height.
+const SWITCH_WIDTH: f32 = 32.0;
+const SWITCH_HEIGHT: f32 = 18.0;
+/// Gap between the knob and the track's edge.
+const SWITCH_KNOB_INSET: f32 = 2.0;
+
 /// A switch: `on` is flipped by a click. Its accessible name is `label`.
 pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(32.0, 18.0), Sense::click());
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(SWITCH_WIDTH, SWITCH_HEIGHT), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -453,14 +477,18 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
             (false, _) => p.INPUT,
         };
         let knob = if *on { p.ACCENT_FG } else { p.TEXT_MUTED };
-        ui.painter().rect_filled(rect, 9.0, track);
+        let half = SWITCH_HEIGHT / 2.0;
+        ui.painter().rect_filled(rect, half, track);
         let x = if *on {
-            rect.right() - 9.0
+            rect.right() - half
         } else {
-            rect.left() + 9.0
+            rect.left() + half
         };
-        ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
+        ui.painter().circle_filled(
+            egui::pos2(x, rect.center().y),
+            half - SWITCH_KNOB_INSET,
+            knob,
+        );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -563,6 +591,72 @@ mod tests {
         assert_eq!(egui_delay, std::time::Duration::ZERO);
     }
 
+    // Given: a switch off and on / When: drawn
+    // Then: the track is 32x18 with radius 9; the knob has radius 7 and sits 9 in from the
+    //       end it is at
+    #[test]
+    fn switch_keeps_its_geometry() {
+        use egui_kittest::Harness;
+        for on in [false, true] {
+            let mut harness = Harness::new_ui(move |ui| {
+                let mut value = on;
+                super::switch(ui, &mut value, "Option");
+            });
+            harness.run_steps(2);
+            let shapes: Vec<_> = harness
+                .output()
+                .shapes
+                .iter()
+                .map(|clipped| &clipped.shape)
+                .collect();
+            let track = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect)
+                        if rect.rect.size() == egui::vec2(32.0, 18.0)
+                            && rect.corner_radius != egui::CornerRadius::ZERO =>
+                    {
+                        Some(rect)
+                    }
+                    _ => None,
+                })
+                .expect("track");
+            assert_eq!(track.corner_radius, egui::CornerRadius::same(9));
+            let knob = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Circle(circle) => Some(circle),
+                    _ => None,
+                })
+                .expect("knob");
+            assert_eq!(knob.radius, 7.0);
+            let expected = if on {
+                track.rect.right() - 9.0
+            } else {
+                track.rect.left() + 9.0
+            };
+            assert_eq!(knob.center.x, expected, "on={on}");
+        }
+    }
+
+    // Given: a state badge frame / Then: it is the R_SM outline with 4px sides, filled only
+    //        when asked
+    #[test]
+    fn state_badge_frame_is_an_outline_that_fills_on_request() {
+        use crate::theme::tokens::{R_SM, STATUS_STROKE};
+        use egui::{Color32, CornerRadius, Margin, Stroke};
+        let accent = Color32::from_rgb(1, 2, 3);
+        let open = super::state_badge_frame(accent, false);
+        assert_eq!(open.fill, Color32::TRANSPARENT);
+        let filled = super::state_badge_frame(accent, true);
+        assert_eq!(filled.fill, accent);
+        for frame in [open, filled] {
+            assert_eq!(frame.stroke, Stroke::new(STATUS_STROKE, accent));
+            assert_eq!(frame.corner_radius, CornerRadius::same(R_SM));
+            assert_eq!(frame.inner_margin, Margin::symmetric(4, 0));
+        }
+    }
+
     #[test]
     fn spinner_paints_an_arc_and_reports_a_progress_indicator() {
         use egui_kittest::{Harness, kittest::Queryable};
@@ -575,6 +669,7 @@ mod tests {
             &shape.shape,
             egui::Shape::Path(path)
                 if !path.closed && path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::RED)
+                    && path.stroke.width == 3.0
         )));
     }
 

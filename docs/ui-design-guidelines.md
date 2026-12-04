@@ -35,7 +35,7 @@ evorch のネイティブ GUI（egui、`crates/gui`）と Web UI（`crates/workb
 ネイティブ（`style.rs` の `ThemePreset`、`visuals_for`、`install_preset`）:
 
 - プリセットは **Graphite / HighContrast / TokyoNight** の 3 つ。既定は Graphite。
-- **HighContrast は Graphite と同じ `Palette`** を使い、テキスト選択の色だけが違う（§2.2）。
+- **HighContrast は Graphite と同じ `Palette`** を使い、テキスト選択の色だけが違う（§2.2）。名前に反して高コントラスト化された配色ではなく、選択ハイライト以外は Graphite と同一。Theme settings のラジオに hover で "Same colors as Graphite; only the selection highlight differs" と出る。選択文字のコントラストは既知の未解決事項（§11.1 N6）。
 - 3 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
 - パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()`）。描画側は `palette()` 経由で現在の値を読む。
 
@@ -50,8 +50,9 @@ Web（`app.css` の `:root`）:
 
 - **面の階層**: `CANVAS`（ペイン背景）< `SURFACE` < `SURFACE_RAISED`（コード・通常ボタン・タブ active）< `OVERLAY`（ウィンドウ・モーダル背景）。入力欄は `INPUT`。`visuals_for` の割当: panel_fill=`CANVAS`、window_fill=`OVERLAY`、faint_bg=`SURFACE`、code_bg=`SURFACE_RAISED`、extreme_bg / text_edit_bg=`INPUT`。
 - **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `ACCENT`。
-- **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的。§11）。
+- **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的: TokyoNight のテキスト選択背景（§2.2）、plan の選択行、model picker の選択行。値は §9.1）。
 - **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。状態を文字・アイコン・進捗の色で伝えるときは**前景（`*_FG`）と `SUCCESS` / `RUNNING` / `WAITING`** を使い、状態の割当は §7.1・§7.2 を参照する。基本色は状態語の色の基準ではなく、認証状態が `ERROR`、添付失敗の枠が `WARNING` のように一部の枠・強調に残っている。実際の画面は主に `*_FG` と `*_SURFACE` の組を使う。
+- **値ではなく役割でトークンを分ける**: 2 つのトークンが片方のテーマで偶然同値でも、役割が違えば別トークンのまま残す（例: `INFO` と `WAITING` は両テーマで同値だが「情報」と「待機」は別の意味。`BORDER` は Graphite では `OVERLAY`、TokyoNight では `SURFACE_RAISED` と同値になるだけ）。統合してよいのは、利用先が同じで将来も独立に選ぶ理由がないときだけ。かつてあった `SIDEBAR` は、サイドバーの面が dock のタブ本体と同じ `CANVAS` で、どこからも読まれていなかったため削除した。
 - **同じ意味は同じトークン**: Running は `RUNNING`、成功・完了は `SUCCESS`、停止・中断は `WARNING_FG`、失敗は `ERROR_FG`（シェルジョブ・run フェーズ・plan・レーン・PR で共通。§7.2）。意味が違う語は同じ見た目にしない。plan / run の Pending は未着手なので `TEXT_MUTED`、PR の Pending は未完了の CI check があるという判定なので `RUNNING` を使う。
 - **注意行の専用ペア**: `QUESTION_*`、`UNREAD_*`、`EXTERNAL_WORKING_*`（それぞれ FG と SURFACE）。マージ済み PR は `MERGED_FG`。
 - **テキスト選択**（`visuals_for`）:
@@ -94,8 +95,8 @@ Web で変数を経由しない色: `#fff`（`.button.danger.armed` / `.button.p
 
 ### 3.1 ネイティブ
 
-- 余白は 4px グリッドの `SP_1..SP_4`（4 / 8 / 12 / 16）。`tokens.rs` のテストが主要定数が 4 の倍数であることを検査する。例外は `DOT_SIZE` 10 と `TAB_GAP` 2（コメントで光学補正と明記）。
-- egui の `Style`（`style_for`）: `item_spacing` (8, 4)、`button_padding` (8, 4)、menu / window margin 8、indent 16、`interact_size` (40, 24)、`text_edit_width` 280、スクロールバー `ScrollStyle::thin()`。
+- 余白は 4px グリッドの `SP_1..SP_4`（4 / 8 / 12 / 16）。`tokens.rs` のテストが主要定数が 4 の倍数であることを検査する。例外は `DOT_SIZE` 10 と `TAB_GAP` 2（コメントで光学補正と明記）。部品近傍の局所定数（§9.3。switch の 18、spinner 線幅 3、Diff の本文 Y オフセット 5 など）は部品の寸法に合わせた値で、4 の倍数に丸めない。
+- egui の `Style`（`style_for`）: `item_spacing` (8, 4)、`button_padding` (8, 4)、menu / window margin 8、indent 16、`interact_size` (40, 24。`INTERACT_MIN_WIDTH` / `INTERACT_MIN_HEIGHT`。タブ高 `TAB_HEIGHT` とは独立に選び、現状は高さが同値)、`text_edit_width` 280、スクロールバー `ScrollStyle::thin()`。
 - 角丸は `R_SM 6 / R_MD 8 / R_LG 10 / R_XL 14 / R_2XL 20 / R_PILL 255`。widget（noninteractive / inactive / hovered / active）は `R_SM`、window は `R_LG`、menu は `R_MD`。
 - 線は基本 1（`STATUS_STROKE` 1、widget の bg_stroke 1）。widget の線色は通常 `BORDER`、active のときだけ `ACCENT`。window も `BORDER` 1。
 - フレーム（`widgets.rs`）: `surface_frame(fill)` = 余白 12・角丸 `R_MD`・`BORDER` 1 の線。`soft_frame(fill)` = 余白 (12, 8)・角丸 `R_LG`・線なし。
@@ -174,7 +175,7 @@ Web:
   - タブバー: 背景 `CANVAS`、高さ `TAB_HEIGHT + 2×TAB_GAP` = 28、内側余白 (4, 2)、下線 `BORDER`、あふれたらスクロールバー。
   - タブ: 「ピル」型（角丸 `R_SM`）。active `SURFACE_RAISED`、フォーカス中のリーフの active `ACTIVE_ROW`、inactive は背景 `CANVAS`・文字 `TEXT_MUTED`、hover `HOVER_ROW`。キーボードフォーカス時は outline `ACCENT`。タブ本体の内側余白 8（`SP_2`）、背景 `CANVAS`。
   - 注意タブ（`attention_tab_style`）: inactive の文字色と outline（0.6 倍）を状態色にする。`PaneAttention` の Info=`INFO` / Error=`ERROR_FG`（`crates/gui/src/panes/tab_attention.rs`）。
-- 寸法トークン: `TOPBAR` 52、`ROW_DENSE` 28（サイドバーの project / thread 行）、`ROW_COMPACT` 36、`TAB_MAX_WIDTH` 144、Agents telemetry の列 `AGENTS_COL_MIN` 56 / `MAX` 160、`CELL_PAD_X` 8。
+- 寸法トークン: `TOPBAR` 52、`ROW_DENSE` 28（サイドバーの project / thread 行）、`ROW_COMPACT` 36、`TAB_MAX_WIDTH` 144、Agents telemetry の列 `AGENTS_COL_MIN` 56 / `MAX` 160、Markdown 表のセル左右余白 `CELL_PAD_X` 8（`SP_2`）、操作部品の最小寸法 `INTERACT_MIN_WIDTH` 40 / `INTERACT_MIN_HEIGHT` 24。
 - モーダル（`egui::Modal`）: 多くは `backdrop_color(OVERLAY)` と `surface_frame(SURFACE_RAISED)`。幅は個別（theme settings / thread search は `min(viewport×0.6, PROVIDER_MODAL_MAX_WIDTH 720) − 余白`、model picker は `min(viewport×0.5, 560) − 余白`、設定モーダルは最大 1080×780・外側マージン `SP_4×1.5`・左ナビ 188・ヘッダ `TOPBAR`・フッタ `TOPBAR − SP_2`、Restart/Stop は `viewport−48` を 0..560 に clamp）。共通の幅トークンはない。
 - コンポーザー（`crates/gui/src/core_client/conversation/composer.rs`）: 外枠は `surface_frame(SURFACE_RAISED)` に角丸 `R_2XL` 20・内側余白 (`SP_3`, `SP_2`) = (12, 8)。中の入力は手で伸ばさず、折り返した内容に合わせて高さが自動で伸びる。**入力ビューポートの高さ**は下限 `COMPOSER_MIN_HEIGHT − 2×SP_2` = 32、上限 `COMPOSER_MAX_HEIGHT` 180 で、内容が上限を超えると入力欄の内部でスクロールする。`COMPOSER_MIN_HEIGHT`（48）は外枠込みの目安値で、入力欄そのものの高さではない。入力背景は `INPUT`。
 - ペイン内の一覧の高さとページ読み込み: [`gui-layout-notes.md`](gui-layout-notes.md) を参照（数値は §9.3）。
@@ -267,18 +268,19 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | 危険操作 | 専用の danger ボタン部品は確認していない。画面側で `ERROR_FG` / `ERROR_SURFACE` を使う例がある | — |
 | 入力欄 | 背景 `INPUT`、既定幅 280 | `style.rs` |
 | コンポーザー | 外枠 `SURFACE_RAISED`・`R_2XL` 20・余白 (12, 8)・線 1 `BORDER`。入力ビューポートは自動で伸び、下限 32・上限 180（内部スクロール）。手でのリサイズなし（§6.1） | `crates/gui/src/core_client/conversation/composer.rs` |
-| バッジ | pill（`R_PILL`）、横余白 6・縦 0、文字 `FONT_BADGE`（medium） | `widgets.rs` `badge` |
-| 通知ピル | 角丸 `R_SM`、横余白 4、枠 1、未読=塗り / 既読=枠 | `notification_widgets.rs` `status_pill` |
-| スイッチ | 32×18、角丸 9、つまみ半径 7。on=`ACCENT` / つまみ `ACCENT_FG`、off=`INPUT` / つまみ `TEXT_MUTED`（無効の on は `ACCENT` を 0.5 倍） | `widgets.rs` `switch` |
-| Spinner | 線幅 3、色は既定で strong text、サイズは `interact_size.y`（24）または指定 | `widgets.rs` `spinner` |
+| バッジ | pill（`R_PILL`）、横余白 6・縦 0、文字 `FONT_BADGE`（medium）。塗りのみ・枠なしの「事実ラベル」用（設定の `chip` もこれに委譲） | `widgets.rs` `badge` |
+| 状態バッジの枠 | 角丸 `R_SM`・横余白 `SP_1` 4・枠 `STATUS_STROKE` 1、塗りは引数 `filled`。共有するのは枠の組立だけで、塗る判断・ラベル・グリフ・hover・未読判定は呼出し側。Pending の pill、Running の spinner、等幅の `route_chip` は統合しない | `widgets.rs` `state_badge_frame`（使用: `phase_indicator.rs`、`notification_widgets.rs`） |
+| 通知ピル | `state_badge_frame` を使う。未読=塗り / 既読=枠 | `notification_widgets.rs` `status_pill` |
+| スイッチ | 32×18（`SWITCH_WIDTH` / `SWITCH_HEIGHT`）、角丸とつまみの中心位置は高さの半分 9、つまみ半径はそこから余白 `SWITCH_KNOB_INSET` 2 を引いた 7。on=`ACCENT` / つまみ `ACCENT_FG`、off=`INPUT` / つまみ `TEXT_MUTED`（無効の on は `ACCENT` を 0.5 倍） | `widgets.rs` `switch` |
+| Spinner | 線幅 3（`SPINNER_STROKE_WIDTH`）、色は既定で strong text、サイズは `interact_size.y`（24）または指定 | `widgets.rs` `spinner` |
 | 空状態 | 中央寄せ、H3 + muted の説明 + 任意の primary ボタン | `widgets.rs` `empty_state` |
 | Frame | `surface_frame`（余白 12・角丸 8・線 1）、`soft_frame`（余白 12×8・角丸 10・線なし） | `widgets.rs` |
 | モーダル | §6.1 | — |
-| Markdown | 本文色 `TEXT`、コード背景 `SURFACE_RAISED`。表: 外枠と区切り線 `BORDER` 1、外枠角丸 `R_SM`、セル余白 横 `SP_2` 縦 `SP_1`、ヘッダ行 `SURFACE_RAISED`、本文は偶数行のみ `SURFACE` | `markdown_render.rs`、`markdown_render/table.rs` |
-| Diff | 色の混合は §2.3。gutter 幅は unified 112 / それ以外 64、行番号は等幅 12 で右寄せ、本文は選択可能、行高 24 | `panes/diff.rs` |
+| Markdown | 本文色 `TEXT`、コード背景 `SURFACE_RAISED`。表: 外枠と区切り線 `BORDER` 1、外枠角丸 `R_SM`、セル余白 横 `CELL_PAD_X`（=`SP_2`）縦 `SP_1`、ヘッダ行 `SURFACE_RAISED`、本文は偶数行のみ `SURFACE` | `markdown_render.rs`、`markdown_render/table.rs` |
+| Diff | 色の混合は §2.3。gutter 幅は unified 112（`DIFF_GUTTER_UNIFIED`）/ それ以外 64（`DIFF_GUTTER_SPLIT`）、行番号は等幅 12 で右寄せ・右余白 `SP_1`、本文は選択可能・本文の Y オフセット 5（`DIFF_TEXT_TOP`。光学値でグリッド対象外）、行高 24（`DIFF_ROW_HEIGHT`。仮想化と描画が同じ定数を読む） | `panes/diff.rs` |
 | Usage | 凡例の swatch 10×10・角丸 2、share bar の区間間隔 2・角丸 4、sparkline 線幅 2 | `panes/usage_widgets.rs` `legend_item` / `share_bar` / `sparkline` |
 | ターミナル | 色は §2.3 | `terminal/colors.rs` |
-| テーマ設定 | Graphite / HighContrast / TokyoNight のラジオ | `panes/theme_widgets.rs` |
+| テーマ設定 | Graphite / HighContrast / TokyoNight のラジオ。HighContrast の hover に「Graphite と同じ色で選択ハイライトだけが違う」英語 tooltip（§2.1） | `panes/theme_widgets.rs` |
 
 ### 8.2 Web
 
@@ -300,7 +302,7 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 ## 9. トークン表
 
-「定義」列のパスは実在するファイル。ネイティブの色は `Palette` のフィールド名がそのままトークン名で、`Palette::graphite()` と `Palette::tokyo_night()`（いずれも `crates/gui/src/theme/tokens.rs`）が値を定義する。HighContrast は Graphite と同じパレット。
+「定義」列のパスは実在するファイル。ネイティブの色は `Palette` のフィールド名がそのままトークン名で、`Palette::graphite()` と `Palette::tokyo_night()`（いずれも `crates/gui/src/theme/tokens.rs`）が値を定義する。HighContrast は Graphite と同じパレット。値が同じでも役割が違うトークンは別のまま残す（基準と例は §2.2）。
 
 ### 9.1 ネイティブ: 色（`tokens.rs` の `Palette.<名前>`）
 
@@ -310,7 +312,6 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | `SURFACE` | `#111111` | `#1f2335` | 面（faint_bg） |
 | `SURFACE_RAISED` | `#141414` | `#292e42` | 一段上の面（コード・通常ボタン・タブ active） |
 | `OVERLAY` | `#191919` | `#323850` | ウィンドウ・モーダルの背景 |
-| `SIDEBAR` | `#000000` | `#16161e` | （定義のみ。§11） |
 | `TEXT` | `#f5f5f5` | `#c0caf5` | 通常文字 |
 | `TEXT_MUTED` | `#818181` | `#737aa2` | 弱い文字 |
 | `BORDER` | `#191919` | `#292e42` | 境界線 |
@@ -340,7 +341,7 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
-§2.2 の表（Graphite / HighContrast / TokyoNight で `selection.bg_fill` と `selection.stroke` が異なる）。
+§2.2 の表（Graphite / HighContrast / TokyoNight で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさず、`selected_text_contrasts_with_the_selection_fill` の検査対象から外している（未解決。§11.1 N6）。選択 stroke は入力欄だけでなく選択ボタンなどにも効くため、この色だけを変えて解決済みとはしない。
 
 ### 9.3 ネイティブ: 寸法・文字・時間
 
@@ -355,7 +356,8 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | `TOPBAR` | 52 | モーダルのヘッダ高 | `tokens.rs` |
 | `AGENTS_COL_MIN` / `AGENTS_COL_MAX` | 56 / 160 | Agents telemetry 列幅 | `tokens.rs` |
 | `PROVIDER_MODAL_MAX_WIDTH` | 720 | モーダル幅上限 | `tokens.rs` |
-| `CELL_PAD_X` | 8 | telemetry セルの左右余白 | `tokens.rs` |
+| `CELL_PAD_X` | 8（`SP_2`） | Markdown 表のセル左右余白（測幅・描画・内幅計算が同じ値を読む） | `tokens.rs`（使用: `panes/markdown_render/table.rs`） |
+| `INTERACT_MIN_WIDTH` / `INTERACT_MIN_HEIGHT` | 40 / 24 | 操作部品の最小寸法（`interact_size`）。タブ寸法とは独立。現状は高さが `TAB_HEIGHT` と同値だが連動は強制しない | `tokens.rs`（使用: `style.rs`） |
 | `R_SM` / `R_MD` / `R_LG` / `R_XL` / `R_2XL` / `R_PILL` | 6 / 8 / 10 / 14 / 20 / 255 | 角丸 | `tokens.rs` |
 | `STATUS_STROKE` | 1 | 状態表現の線幅 | `tokens.rs` |
 | `FONT_BODY` / `FONT_SMALL` / `FONT_MONO` | 14 / 12 / 12 | 本文・小・等幅 | `tokens.rs` |
@@ -365,6 +367,9 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | `WEIGHT_MEDIUM` / `WEIGHT_SEMIBOLD` | 500 / 600 | Inter `wght` | `crates/gui/src/theme/text.rs` |
 | `TONE_STRIPE_WIDTH` | 3 | 注意行の左帯幅（非公開 const） | `widgets.rs` |
 | `SPINNER_FRAME` | 150ms | spinner の再描画間隔 | `widgets.rs` |
+| `SWITCH_WIDTH` / `SWITCH_HEIGHT` / `SWITCH_KNOB_INSET` | 32 / 18 / 2 | switch のトラックとつまみの内側余白。角丸・つまみ半径は高さから導出（非公開 const） | `widgets.rs` |
+| `SPINNER_STROKE_WIDTH` | 3 | spinner の線幅（非公開 const） | `widgets.rs` |
+| `DIFF_ROW_HEIGHT` / `DIFF_GUTTER_UNIFIED` / `DIFF_GUTTER_SPLIT` / `DIFF_NUMBER_INSET` / `DIFF_TEXT_TOP` | 24 / 112 / 64 / 4（`SP_1`）/ 5 | Diff の行高・gutter・行番号余白・本文 Y オフセット（非公開 const。最後の 5 は光学値でグリッド対象外） | `panes/diff.rs` |
 | `MIN_SIDEBAR_FRACTION` | 0.24 | サイドバー既定・下限の比率 | `crates/gui/src/dock.rs` |
 | `CONVERSATION_FRACTION` / `TERMINAL_FRACTION` | 0.67 / 0.7 | 既定分割比 | `crates/gui/src/core_client/shell.rs` |
 | `MIN_LIST_HEIGHT` / `LIST_MAX_HEIGHT` | 64 / 240 | 一覧の最小高 / ペイン外の上限 | `crates/gui/src/core_client/features/layout.rs` |
@@ -372,7 +377,7 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | `PICKER_MAX_WIDTH` | 560 | model picker の幅上限 | `crates/gui/src/panes/model_picker.rs` |
 | `GLYPH_SIZE` | 14 | 状態グリフの一辺 | `crates/gui/src/panes/phase_glyph.rs` |
 
-`style_for` が設定する値（`style.rs`）: `item_spacing` (`SP_2`, `SP_1`)、`button_padding` (`SP_2`, `SP_1`)、menu / window margin `SP_2`、indent `SP_4`、`interact_size` (40, `TAB_HEIGHT`)、`text_edit_width` 280。`visuals_for` が設定する角丸: window `R_LG`、menu `R_MD`、widget `R_SM`。
+`style_for` が設定する値（`style.rs`）: `item_spacing` (`SP_2`, `SP_1`)、`button_padding` (`SP_2`, `SP_1`)、menu / window margin `SP_2`、indent `SP_4`、`interact_size` (`INTERACT_MIN_WIDTH` 40, `INTERACT_MIN_HEIGHT` 24)、`text_edit_width` 280。`visuals_for` が設定する角丸: window `R_LG`、menu `R_MD`、widget `R_SM`。
 
 ### 9.4 Web: 色（`app.css` の `:root` と dark 上書き）
 
@@ -417,6 +422,18 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 用途に基づく参考対応であり、実装上の共有ではない。
 
+役割による索引（native のトークン名・値・用途・定義場所は §9.1・§9.3、Web は §9.4。値の一致でも同期義務でもない。対応が弱いものは備考に書く）:
+
+| 役割 | ネイティブ | Web | 備考 |
+|---|---|---|---|
+| 通常文字 / 弱い文字 | `TEXT` / `TEXT_MUTED` | `--text` / `--muted` | D4 |
+| 境界線 | `BORDER` | `--border` | D4 |
+| アクセントとその上の文字 | `ACCENT` / `ACCENT_FG` | `--accent` / `--accent-text` | D5。値は一致しない |
+| ページ・入力の背景 | `CANVAS` と `INPUT` | どちらも `--bg` に近い | D3。Web は専用の入力背景を持たない |
+| 面 / 一段上の面 | `SURFACE` / `SURFACE_RAISED` | `--surface` / `--surface-2`（コードは `--code-bg`） | D3・D27。段数が違う |
+| 失敗 / 警告 / 実行中 | `ERROR_FG` / `WARNING_FG` / `RUNNING` | `--danger` / `--warn` / `--info` | D7〜D9。状態への割当は別（§7.2・§7.3） |
+| 成功・完了 | `SUCCESS` | 汎用の同等物なし（`--ok` は接続 live のみ） | D6 |
+
 | # | 項目 | ネイティブ | Web |
 |---|---|---|---|
 | D1 | テーマの軸 | ユーザーが 3 プリセットから選ぶ。すべて暗色 | OS の light / dark に追従。選択手段なし |
@@ -457,15 +474,8 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 | ID | 場所 | 内容 | 影響 |
 |---|---|---|---|
-| N4 | `tokens.rs`（`Palette`） | 値が同じ別トークンが多い。`INFO` = `WAITING`（両テーマ）、`ACTIVE_ROW` = `SELECTED_ROW`（TokyoNight）、`HOVER_ROW` = `SURFACE`（TokyoNight）、`BORDER` = `SURFACE_RAISED`（TokyoNight）、`BORDER` = `OVERLAY`（Graphite）、`SELECTED_ROW` = `SURFACE`（Graphite）、`UNREAD_FG` = `INFO`（Graphite）/ `ACCENT`（TokyoNight）、`EXTERNAL_WORKING_FG` = `MERGED_FG`（TokyoNight）、`INPUT` = `SIDEBAR`（TokyoNight） | 面や状態の境界が値の上で区別されない場所がある。意味ごとに値を変える／変えないの判断基準がない |
-| N5 | `tokens.rs` `SIDEBAR` | テスト以外で参照が見つからない（サイドバー面は別のトークンを使っている可能性。未精査） | 死んだトークン、または用途の取り違え |
-| N6 | `style.rs` `ThemePreset::HighContrast` | Palette は Graphite と同一で、選択色だけが違う。テスト内コメントで選択文字のコントラストが既知の問題と書かれている | 名称から期待されるコントラスト強化がない |
+| N6 | `style.rs` `ThemePreset::HighContrast` | 配色は変えない。Palette は Graphite と同一で選択色だけが違い、`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさない（`selected_text_contrasts_with_the_selection_fill` が除外。選択 stroke は入力欄以外の選択ボタンなどにも効くため、この色だけを変える解決はしない）。範囲は §2.1・§2.2・§9.2 に書き、Theme settings の hover で「Graphite と同じ色で選択ハイライトだけが違う」ことを案内する | 名称から期待されるコントラスト強化がなく、選択文字の可読性は未解決 |
 | N7 | 各 `egui::Modal`（`pull_request_widgets.rs` ほか。`core_client/clean_stop.rs`、`core_client/features/improvement/submission.rs`） | 枠と暗幕が揃っていない。多数は `backdrop(OVERLAY)` + `surface_frame(SURFACE_RAISED)`、`clean_stop` は暗幕を `OVERLAY` の 0.78 倍、`submission.rs` の 2 つはテーマ指定なし（egui 既定の枠・暗幕）。幅も個別の数値（`viewport−48` を 0..560 / 180..720 に clamp など） | 同種のダイアログの見た目と幅が不揃い。共通のモーダル幅トークンがない |
-| N8 | `tokens.rs` と `panes/markdown_render/table.rs` | `CELL_PAD_X` が同名・同値（8）で二重定義。table.rs 側は `SP_2` から作る | 片方だけ変えると食い違う |
-| N9 | `widgets.rs` `switch` / `paint_spinner` | スイッチ 32×18・角丸 9・つまみ半径 7、spinner 線幅 3、`interact_size` の幅 40 が直書き | トークン化されておらず、寸法の意図が読めない |
-| N10 | `panes/diff.rs` | 行高 24、本文オフセット 5、gutter 幅 112 / 64、行番号の余白 4 が直書き | 同上。4px グリッドのテスト対象外 |
-| N11 | バッジ系の実装（`widgets.rs` `badge`、`notification_widgets.rs` `status_pill`、`phase_indicator.rs`、`rows.rs` `chip`） | 同種の小ラベルが pill（`R_PILL`・横 6）、`R_SM`（横 4）、`R_SM`（横 `SP_1`）と別規則で、塗り / 枠のルールも実装ごと | 見た目が揃わない |
-| N13 | `style.rs` `style_for` | `interact_size` の高さにタブ高さ定数 `TAB_HEIGHT` を使う。操作ボタンの最小高がタブ高の変更に連動する | 命名と依存の取り違えの可能性 |
 
 ### 11.2 Web
 
@@ -487,14 +497,13 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | ID | 内容 | 影響 |
 |---|---|---|
 | X1 | Web の状態色の割当がネイティブと異なる（D7〜D11）。特に承認は native が警告色、Web が危険色。ネイティブ側の割当は §7.1・§7.2 に整理済みで、この項目は Web 側をどちらに合わせるかの判断だけが残る | Web 再構築時に「どちらに合わせるか」の判断が要る。割当表はネイティブ（§7.2）と Web（§7.3）で別々に管理されている |
-| X2 | 両者のトークンを結ぶ共有定義・対応表がない（D2〜D5） | 色を変えるたびに 2 か所を手で追う |
+| X2 | native の名前・値・用途・定義場所は §9.1・§9.3 に、役割による Web との参考対応は §10 の索引にまとめた。残るのは、両者を結ぶ**共有定義**（共通の JSON・生成器・CSS 変数の共有）がないこと（D2〜D5）。この対応は値の一致でも同期義務でもない | 色を変えるたびに 2 か所を手で追う。共有定義を作るかは Web 再構築での判断 |
 
 ## 未確認事項
 
 調査で確認しきれていない点。「存在しない」とは限らない。
 
 - ネイティブ: 全 `.rs` のハードコード色・寸法の網羅（`Color32::from_rgb` 等を grep した範囲で非テストの該当は §2.3 のもののみ。`from_rgb` 以外の生成や寸法リテラルの全件は未確認）。トースト型の通知、disabled の見た目、Markdown 本文（見出し・コード）の個別寸法、コードのシンタックス色（`egui_extras` の `CodeTheme` 依存）、widget のフォーカス表現（egui 既定のまま使っているか）。
-- ネイティブ: `SIDEBAR` トークンが本当に使われていないか（grep でテスト以外の参照が出なかっただけ）。
 - Web: 他の Web UI 資産・Rust 側のマークアップ生成の有無。JS が DOM に付けるクラスのうち CSS が定義していないもの、CSS にあって JS が使っていないもの（未使用変数の厳密な検証は未実施）。
 - 色のコントラスト比は W1 の概算を除き未計算。
 - mock（`assets/ui-guidelines-mock.html`）が実装から近似した箇所は mock 側の注記に従う。
