@@ -4,6 +4,8 @@
 
 Accepted（2026-10-27）。利用者との相談で、poll と wait の待機時間の上限をなくし、出来事が起きたときだけ戻す方式に合意した。poll の `return_on: "output"` は残し、待機時間は実行時間の予算に数えないことも合わせて決めた。
 
+2026-12-04 追記（#1396）: 実行時間の予算から除く待ちに、`shell start` が結果を待つ時間も加えた。
+
 ## Context
 
 ### 計測（2026-10-27、GUI の store から）
@@ -23,8 +25,8 @@ GUI の store（`run_contexts` / `usage_requests` / diagnostics）を読み取�
 - `poll` は `yield_ms` を無視し、待機時間の上限を持たない。次のいずれかで戻る: job の終了、run へのホスト入力、親からのメッセージ。新しい出力だけでは戻らない。
 - 入力やメッセージで戻ったときは job を止めず、最新の出力（末尾優先）と戻った理由を返す。
 - 対話的なプロンプトのため、`return_on: "output"` を指定した `poll` は出力でも戻る。
-- `poll` で待った時間（`ToolResult::idle_wait_ms`、runtime 専用）は `max_elapsed` から除く。
-- 終わらないコマンドを放置しないよう、モデルが起動した shell は既定で 1 時間の `timeout_ms` を持つ。直接呼び出し（`UntilTerminal`）は既定の制限時間を持たない。
+- `poll` で待った時間（`ToolResult::idle_wait_ms`、runtime 専用）は `max_elapsed` から除く。`start` が子プロセスの結果（または run への入力）を待ってブロックした時間（`yield_ms` 指定の待ち、自動 10 秒の待ち）も同じく除く（#1396）。どちらで待つかで予算の消費が変わらないようにするためで、`yield_ms: 0` の即時の戻りは待ちがないので 0 になる。
+- 終わらないコマンドを放置しないよう、モデルが起動した shell は既定で 1 時間の `timeout_ms` を持つ（`start` の `yield_ms` 指定の有無と自動 yield を問わない）。直接呼び出し（`UntilTerminal`）は既定の制限時間を持たない。待ち時間を `max_elapsed` から除くため、ハングしたコマンドを止めるのはこの `timeout_ms` である（1 回の `start` が待てるのは最大 30 分、`poll` は `max_wait_ms` で区切られ、戻るたびに tool call として数えられる）。
 
 ### Orchestrator の wait
 
@@ -46,7 +48,7 @@ GUI の store（`run_contexts` / `usage_requests` / diagnostics）を読み取�
 
 ## Validation and limits
 
-- 回帰テスト: `crates/runtime/tests/event_driven_waits.rs`（数時間の待機が 1 回の `wait` で済む、伝え済みの質問で空回りしない、完了済みの子への繰り返しは止まる）、`shell_jobs_integration.rs`（長い job の poll が実行時間の予算に数えられない、親のメッセージで子の poll が戻る）、`waiting/tests.rs` と `shell/jobs/wait_tests.rs` の単体テスト。
+- 回帰テスト: `crates/runtime/tests/event_driven_waits.rs`（数時間の待機が 1 回の `wait` で済む、伝え済みの質問で空回りしない、完了済みの子への繰り返しは止まる）、`shell_jobs_integration.rs`（長い job の poll と start の待ちが実行時間の予算に数えられない、start が待たずに過ぎた時間は数えられる、親のメッセージで子の poll が戻る）、`waiting/tests.rs` と `shell/jobs/wait_tests.rs` の単体テスト。
 - ツール説明と schema の変更が、実際のモデルの使い方を変えるかは評価していない。主モデルと fallback モデルでの比較（ツール選択の誤り、ターン数、トークン、cache 利用）は未実施。
 - 長い待機後の最初の要求は、provider の cache 保持時間を超えると cache を書き直す。
 - ADR 0022 の「wait timeout は二重の安全網」は成り立たなくなった。親子ツリー規則で相互 await は構造的に起きない、という主たる根拠は変わらない。
