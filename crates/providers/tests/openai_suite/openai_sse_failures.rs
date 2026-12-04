@@ -18,6 +18,7 @@ use wiremock::{Mock, MockServer};
 
 fn request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gpt-contract".into(),

@@ -469,6 +469,7 @@ pub(crate) async fn compact_candidate(
             }
         });
     let invocation = crate::AgentInvocationContext {
+        sdk_boundary: None,
         model_system_destination: None,
         btw: None,
         attempts: None,
@@ -878,6 +879,7 @@ pub(crate) async fn prepare_model_switch(
         result.map_err(|error| CompactionError::PrepareFailed(error.into()))?;
     }
     let invocation = crate::AgentInvocationContext {
+        sdk_boundary: None,
         model_system_destination: None,
         btw: None,
         attempts: None,
@@ -1301,6 +1303,13 @@ fn install_prepared_context_with(
         return Err(failure);
     }
     state.cache_observation.commit(&marks);
+    state.sdk_boundary.declare_committed(
+        &marks,
+        prepared
+            .checkpoints()
+            .last()
+            .map(|checkpoint| checkpoint.id.clone()),
+    );
     state.context = prepared;
     Ok(())
 }

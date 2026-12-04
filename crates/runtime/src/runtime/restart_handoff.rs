@@ -21,6 +21,18 @@ impl PlannedToolSchemaBoundary {
     }
 }
 impl AgentRuntime {
+    /// How this process adopted the restart it is running after, if it adopted one: a planned
+    /// handoff's proof or a clean stop's cold seal.
+    pub(crate) fn restart_origin(&self) -> Option<crate::sdk_boundary::RestartOrigin> {
+        if self.shared.planned_adoption.get().is_some() {
+            Some(crate::sdk_boundary::RestartOrigin::Planned)
+        } else if self.shared.cold_adoption.get().is_some() {
+            Some(crate::sdk_boundary::RestartOrigin::Cold)
+        } else {
+            None
+        }
+    }
+
     /// Mirror bounded file diagnostics through the existing writer when it is
     /// available. The receipt never supplies a phase, deadline or recovery grant.
     pub fn record_restart_boot_receipt(
@@ -812,6 +824,15 @@ impl AgentRuntime {
             return Ok(None);
         }
         let tx = self.read_adopted_recovery(false)?;
+        let consumed = crate::sdk_boundary::ConsumedToolEvidence {
+            cold: self.shared.cold_adoption.get().is_some(),
+            fact: providers::sdk_boundary::RestartFact {
+                old_build: Some(evidence.old_build.clone()),
+                new_build: Some(evidence.new_build.clone()),
+                old_catalog: Some(evidence.old_catalog_fingerprint.clone()),
+                new_catalog: Some(evidence.new_catalog_fingerprint.clone()),
+            },
+        };
         let mutation = match self.shared.cold_adoption.get() {
             Some(cold) => RestartMutation::ConsumeColdTools {
                 run_id: evidence.run_id,
@@ -834,7 +855,7 @@ impl AgentRuntime {
             .handoff_tool_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(run);
+            .insert(run, consumed);
         Ok(Some(PlannedToolSchemaBoundary { old, new }))
     }
 }

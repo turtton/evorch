@@ -1994,3 +1994,77 @@ async fn tool_input_secret_compaction_stops_before_native_or_summary_without_rep
             && reason.contains("reference an existing fixture") && !reason.contains("dummy-test-body"))
     );
 }
+
+// Given: a run that commits a compaction, has a second commit rejected by the store, and then
+// moves to a role-chain member
+// When: the next SDK request's boundary is asked for after each step
+// Then: the commit declares exactly its checkpoint; the rejected commit changes nothing; the
+// move adds its member; the facts stay one boundary until an attempt uses it, and a model
+// switch that is not a member transition adds none
+#[tokio::test]
+async fn committed_compaction_and_member_moves_declare_boundary_facts_and_a_failed_commit_none() {
+    use providers::sdk_boundary::BoundaryFact;
+    let (dir, _storage, runtime, mut state) = stored_fixture().await;
+    let run = state.caller_run_id();
+    let run_id = run.to_string();
+    assert!(state.sdk_boundary.handle(&run_id).is_none());
+
+    let compacted = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+        .await
+        .unwrap();
+    let compaction = BoundaryFact::Compaction {
+        checkpoint: compacted.checkpoint_id.clone(),
+    };
+    let first = state.sdk_boundary.handle(&run_id).unwrap();
+    assert_eq!(first.facts(), std::slice::from_ref(&compaction));
+
+    state.context.push_user("more work");
+    state.compaction.turn_counter += 2;
+    state.compaction.compacted_this_boundary = false;
+    let connection = rusqlite::Connection::open(dir.path().join("continuity.db")).unwrap();
+    connection.execute_batch(
+        "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON run_contexts BEGIN SELECT RAISE(ABORT, 'checkpoint write rejected'); END;",
+    ).unwrap();
+    assert!(matches!(
+        crate::compaction::compact_now(&mut state, CompactionReason::Manual).await,
+        Err(crate::compaction::CompactionError::PrepareFailed(_))
+    ));
+    assert_eq!(
+        state.sdk_boundary.handle(&run_id).unwrap().facts(),
+        std::slice::from_ref(&compaction),
+        "a rejected commit declares nothing"
+    );
+    connection
+        .execute_batch("DROP TRIGGER reject_checkpoint;")
+        .unwrap();
+
+    crate::compaction::prepare_model_switch(&mut state, "codex/B", false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.sdk_boundary.handle(&run_id).unwrap().facts(),
+        std::slice::from_ref(&compaction),
+        "a switch that is no member transition is no boundary fact"
+    );
+    let member = routing::member_key("codex", "B", Default::default());
+    crate::compaction::prepare_model_switch(&mut state, "codex/B", false, Some(member.clone()))
+        .await
+        .unwrap();
+    let second = state.sdk_boundary.handle(&run_id).unwrap();
+    assert_eq!(second.id(), first.id());
+    assert_eq!(
+        second.facts(),
+        [
+            compaction,
+            BoundaryFact::Member {
+                to: crate::cache_boot::member_identity(&member)
+            }
+        ]
+    );
+
+    second
+        .offer(&run_id, &crate::cache_boot::member_identity(&member), true)
+        .unwrap();
+    assert!(state.sdk_boundary.handle(&run_id).is_none());
+    runtime.cancel(run).unwrap();
+}

@@ -22,6 +22,7 @@ const ZERO_USAGE: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta
 
 fn request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gateway-model".into(),

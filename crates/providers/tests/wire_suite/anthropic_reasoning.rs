@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer};
 
 fn request(model: &str, effort: Option<&str>) -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: model.to_owned(),

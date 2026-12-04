@@ -90,6 +90,7 @@ impl AgentModel for SelectionModel {
             affinity_key: invocation.run_id.clone(),
             replay: None,
             request: ChatRequest {
+                sdk_boundary: None,
                 model: invocation
                     .model_preference
                     .as_ref()

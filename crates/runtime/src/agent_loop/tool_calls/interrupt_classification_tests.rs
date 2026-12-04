@@ -61,6 +61,7 @@ impl AgentModel for Model {
                 affinity_key: invocation.run_id.clone(),
                 replay: None,
                 request: providers::ChatRequest {
+                    sdk_boundary: None,
                     model: "test".into(),
                     messages: messages.to_vec(),
                     tools: tools.to_vec(),

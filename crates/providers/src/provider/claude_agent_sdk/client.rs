@@ -30,7 +30,8 @@ use super::{
 };
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, ProviderAuth, ProviderCapabilities, ProviderClient,
-    ProviderError, Role, StreamEvent, observe::AttemptObserver, stream::DeltaStream,
+    ProviderError, Role, StreamEvent, observe::AttemptObserver, sdk_boundary::ClaimedBoundary,
+    stream::DeltaStream,
 };
 
 const PROVIDER_LABEL: &str = "claude";
@@ -224,6 +225,19 @@ impl ProviderClient for ClaudeAgentSdkClient {
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
+        let boundary = request
+            .sdk_boundary
+            .as_ref()
+            .map(|boundary| {
+                let member = request
+                    .observation
+                    .as_ref()
+                    .and_then(|observation| observation.cache_observation.as_ref())
+                    .and_then(|observation| observation.member());
+                boundary.claim(&run_id, member)
+            })
+            .transpose()
+            .map_err(unavailable)?;
         let (reservation, taken) = hub::take(&run_id).map_err(unavailable)?;
         let step = Step {
             settings: self.settings.clone(),
@@ -238,6 +252,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
                 .filter(|message| message.role != Role::System)
                 .cloned()
                 .collect(),
+            boundary,
         };
         let observer = AttemptObserver::new(
             self.event_bus.clone(),
@@ -283,6 +298,8 @@ struct Step {
     tools: Vec<crate::ToolSpec>,
     /// The conversation without the instructions.
     messages: Vec<crate::Message>,
+    /// The continuation boundary this step was accepted for, if the host declared one.
+    boundary: Option<ClaimedBoundary>,
 }
 
 async fn drive(
@@ -360,9 +377,23 @@ fn confirm_position(session: &mut RunSession) -> Option<store::SdkPosition> {
 
 /// A refusal to resume, as the error the run ends with: the reason and the way out
 /// are in the text the lead and the user see, and in the log.
-fn refused(run_id: &str, refusal: store::Refusal) -> ProviderError {
-    tracing::warn!(run = run_id, reason = %refusal.reason, "a Claude Agent SDK session cannot be resumed");
-    unavailable(format!("{run_id} cannot be resumed: {refusal}"))
+///
+/// When the request carries a boundary, a missing copy or a version difference is recorded
+/// against it and named in the text, so the finding belongs to the restart it was made for.
+fn refused(step: &Step, refusal: store::Refusal) -> ProviderError {
+    let run_id = &step.run_id;
+    let diagnosis = step
+        .boundary
+        .as_ref()
+        .zip(refusal.finding.clone())
+        .map(|(boundary, finding)| boundary.diagnose(finding));
+    tracing::warn!(run = run_id, reason = %refusal.reason, boundary = ?diagnosis.as_ref().map(|d| &d.boundary_id), "a Claude Agent SDK session cannot be resumed");
+    match diagnosis {
+        Some(diagnosis) => unavailable(format!(
+            "{run_id} cannot be resumed: {refusal} ({diagnosis})"
+        )),
+        None => unavailable(format!("{run_id} cannot be resumed: {refusal}")),
+    }
 }
 
 async fn run_step(
@@ -484,12 +515,10 @@ async fn open_session(
         unavailable("the core has not installed its process ledger and session directory")
     })?;
     let run_dir = host.run_dir(&step.run_id);
-    let record = run_dir
-        .read()
-        .map_err(|refusal| refused(&step.run_id, refusal))?;
+    let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
     let Some(binding) = record else {
         if has_history {
-            return Err(refused(&step.run_id, store::missing_record(&step.run_id)));
+            return Err(refused(step, store::missing_record(&step.run_id)));
         }
         return start_session(step, catalog, catalog_digest, system_digest, Launch::Fresh).await;
     };
@@ -524,15 +553,11 @@ async fn open_session(
                 &binding.session_id,
             ))
         })
-        .map_err(|refusal| refused(&step.run_id, refusal))?;
+        .map_err(|refusal| refused(step, refusal))?;
     // What the host added since the confirmed position must be plain new input: a tail the
     // session did not produce (the host is ahead of an older record) is refused, not replayed.
-    convert::plan(conversation, &shapes[..binding.host.messages], &[]).map_err(|error| {
-        refused(
-            &step.run_id,
-            store::stale_record(&step.run_id, &error.to_string()),
-        )
-    })?;
+    convert::plan(conversation, &shapes[..binding.host.messages], &[])
+        .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
     let mut session = start_session(
         step,
         catalog,
@@ -818,6 +843,10 @@ fn bridge_error(error: BridgeError) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        cache_observation::AgentCacheObservation,
+        sdk_boundary::{BoundaryFact, Finding, RestartFact, SdkBoundary},
+    };
     use serde_json::json;
 
     fn client() -> ClaudeAgentSdkClient {
@@ -853,6 +882,123 @@ mod tests {
             .await
             .unwrap_err()
             .to_string()
+    }
+
+    fn boundary(facts: Vec<BoundaryFact>) -> SdkBoundary {
+        SdkBoundary::new("b-1", "run-unit", facts).unwrap()
+    }
+
+    fn cold() -> BoundaryFact {
+        BoundaryFact::Cold(RestartFact::default())
+    }
+
+    fn with_boundary(
+        boundary: &SdkBoundary,
+        member: Option<&str>,
+        user: serde_json::Value,
+    ) -> ChatRequest {
+        let mut request = request("agent", user);
+        request.sdk_boundary = Some(boundary.clone());
+        if let Some(member) = member {
+            request.observation.as_mut().unwrap().cache_observation =
+                Some(AgentCacheObservation::new("run-unit", "boot").for_member(member));
+        }
+        request
+    }
+
+    // Given: boundaries that were never offered, are offered toward one member, or were used
+    // When: the request that carries them is sent
+    // Then: each is refused by name before a session is looked up or started
+    #[tokio::test]
+    async fn a_boundary_that_does_not_describe_the_request_is_refused_before_anything_starts() {
+        let text = json!([{"type": "text", "text": "hi"}]);
+        let unoffered = boundary(vec![cold()]);
+        let error = refusal(with_boundary(&unoffered, Some("m"), text.clone())).await;
+        assert!(error.contains("was not offered"), "{error}");
+        let offered = boundary(vec![cold()]);
+        offered.offer("run-unit", "m", true).unwrap();
+        for (member, expected) in [(Some("n"), "another member"), (None, "another member")] {
+            let b = boundary(vec![cold()]);
+            b.offer("run-unit", "m", true).unwrap();
+            let error = refusal(with_boundary(&b, member, text.clone())).await;
+            assert!(error.contains(expected), "{error}");
+        }
+        let error = refusal(with_boundary(
+            &offered,
+            Some("m"),
+            json!([{"type": "image", "media_type": "image/png", "data": "AA"}]),
+        ))
+        .await;
+        assert!(
+            error.contains("text only"),
+            "an existing refusal still stands: {error}"
+        );
+        let error = refusal(with_boundary(&offered, Some("m"), text)).await;
+        assert!(error.contains("already used"), "{error}");
+        assert_eq!(hub::live_sessions(), 0);
+    }
+
+    fn step(boundary: Option<ClaimedBoundary>) -> Step {
+        Step {
+            settings: client().settings,
+            run_id: "run-unit".into(),
+            model: "claude-test".into(),
+            system: "Instructions.".into(),
+            generation: Generation {
+                max_output_tokens: None,
+                effort: None,
+            },
+            tools: Vec::new(),
+            messages: Vec::new(),
+            boundary,
+        }
+    }
+
+    fn claimed(boundary: &SdkBoundary) -> ClaimedBoundary {
+        boundary
+            .offer("run-unit", "m", true)
+            .unwrap()
+            .claim("run-unit", Some("m"))
+            .unwrap()
+    }
+
+    // Given: a refused resume of a run whose request carries a restart boundary
+    // When: the refusal found a missing copy, and when it found something else
+    // Then: the missing copy is recorded against that boundary and named in the text; the
+    // other finding, and a step without a boundary, keep the text they always had
+    #[test]
+    fn a_missing_copy_is_reported_against_the_restart_it_belongs_to() {
+        let b = boundary(vec![
+            cold(),
+            BoundaryFact::Seal {
+                calls: vec!["call-1".into()],
+            },
+        ]);
+        let error =
+            refused(&step(Some(claimed(&b))), store::missing_record("run-unit")).to_string();
+        assert!(
+            error.contains("boundary b-1 of run-unit (cold+seal): the session copy is missing"),
+            "{error}"
+        );
+        assert_eq!(b.diagnosis().unwrap().finding, Finding::CopyMissing);
+
+        let other = boundary(vec![cold()]);
+        let error = refused(
+            &step(Some(claimed(&other))),
+            store::stale_record("run-unit", "x"),
+        )
+        .to_string();
+        assert!(!error.contains("boundary b-1"), "{error}");
+        assert_eq!(other.diagnosis(), None);
+
+        let plain = refused(&step(None), store::missing_record("run-unit")).to_string();
+        assert_eq!(
+            plain,
+            format!(
+                "request failed: Claude Agent SDK backend: run-unit cannot be resumed: {}",
+                store::missing_record("run-unit")
+            )
+        );
     }
 
     #[tokio::test]

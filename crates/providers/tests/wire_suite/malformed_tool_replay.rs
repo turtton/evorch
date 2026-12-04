@@ -11,6 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         model: "claude-test".into(),
         messages: vec![Message {
             role: Role::User,

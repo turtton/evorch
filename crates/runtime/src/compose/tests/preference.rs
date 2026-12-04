@@ -60,6 +60,7 @@ async fn preferred(
     model
         .complete(
             &AgentInvocationContext {
+                sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
                 btw: None,

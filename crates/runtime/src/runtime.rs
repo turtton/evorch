@@ -310,8 +310,10 @@ pub(crate) struct Shared {
     /// Identity of this runtime instance (one process). A saved cache observation written under
     /// another identity proves the run was restored by a different process.
     pub(crate) boot_id: String,
-    /// Runs whose planned-handoff tool evidence was consumed in this process.
-    pub(crate) handoff_tool_runs: Mutex<std::collections::BTreeSet<RunId>>,
+    /// Runs whose restart tool evidence (planned handoff or cold start) was consumed in this
+    /// process, with what that restart changed.
+    pub(crate) handoff_tool_runs:
+        Mutex<std::collections::BTreeMap<RunId, crate::sdk_boundary::ConsumedToolEvidence>>,
     #[cfg(feature = "recovery-test-support")]
     recovery_probe: OnceLock<recovery_activation::RecoveryActivationProbe>,
     #[cfg(feature = "recovery-test-support")]
@@ -2510,7 +2512,7 @@ impl AgentRuntime {
                     .clone()
                     .unwrap_or_else(|| runtime.shared.model_for(&task.config));
                 if model.requires_admission() {
-                    let invocation = crate::AgentInvocationContext {
+                    let invocation = crate::AgentInvocationContext { sdk_boundary: None,
                         model_system_destination: None,
                         btw: None,
                         attempts: None,

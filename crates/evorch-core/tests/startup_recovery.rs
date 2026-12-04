@@ -111,6 +111,7 @@ impl runtime::AgentModel for WaitModel {
                 affinity_key: invocation.run_id.clone(),
                 replay: None,
                 request: providers::ChatRequest {
+                    sdk_boundary: None,
                     model: "startup-wait-model".into(),
                     messages: messages.to_vec(),
                     tools: tools.to_vec(),

@@ -1,7 +1,10 @@
 use super::*;
 use crate::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RunConfig, RuntimeError};
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
-use providers::{ChatRequest, ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
+use providers::{
+    ChatRequest, ChatResponse, ContentBlock, FinishReason, Message, ToolSpec,
+    sdk_boundary::BoundaryFactKind,
+};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -19,6 +22,8 @@ struct WaitModel {
     child_entered: Notify,
     parent_resumed: Notify,
     inputs: Mutex<BTreeMap<String, Vec<ProviderInput>>>,
+    /// The continuation boundary each request of a run carried, in request order.
+    boundaries: Mutex<BTreeMap<String, Vec<Option<Vec<BoundaryFactKind>>>>>,
 }
 #[async_trait::async_trait]
 impl AgentModel for WaitModel {
@@ -55,6 +60,7 @@ impl AgentModel for WaitModel {
             affinity_key: invocation.run_id.clone(),
             replay: None,
             request: ChatRequest {
+                sdk_boundary: None,
                 model: "test".into(),
                 messages: messages.to_vec(),
                 tools: tools.to_vec(),
@@ -75,6 +81,17 @@ impl AgentModel for WaitModel {
             .entry(invocation.run_id.clone())
             .or_default()
             .push(input);
+        self.boundaries
+            .lock()
+            .unwrap()
+            .entry(invocation.run_id.clone())
+            .or_default()
+            .push(
+                invocation
+                    .sdk_boundary
+                    .as_ref()
+                    .map(|boundary| boundary.kinds()),
+            );
         let (root, child) = self.targets.lock().unwrap().unwrap();
         let first = invocation.run_id == root.to_string()
             && !self.requested_wait.swap(true, Ordering::SeqCst);
@@ -163,7 +180,7 @@ fn graph_evidence(
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ResumePath {
     Activate,
     HumanAfterAck,
@@ -220,6 +237,7 @@ async fn assert_recovery_cache(path: ResumePath) {
         child_entered: Notify::new(),
         parent_resumed: Notify::new(),
         inputs: Mutex::default(),
+        boundaries: Mutex::default(),
     });
     let runtime = process(&config, &storage, model.clone());
     let mut events = runtime.shared.bus.subscribe();
@@ -562,6 +580,18 @@ async fn assert_recovery_cache(path: ResumePath) {
         );
     }
     assert_eq!(inputs[&root.to_string()].len(), 2);
+    let boundaries = model.boundaries.lock().unwrap().clone();
+    // The restored run's first request carries what its restart established and nothing else.
+    // After a planned activation that is the planned restart and the seal of the wait. After
+    // the interrupted activation, a human Continue released the wait (no seal) and the process
+    // serving it adopted no handoff for the run, so its restart is a cold one. The request
+    // before the restart and every later one carry no boundary.
+    let expected = if human_after_c3 {
+        vec![BoundaryFactKind::Cold]
+    } else {
+        vec![BoundaryFactKind::Planned, BoundaryFactKind::Seal]
+    };
+    assert_eq!(boundaries[&root.to_string()], [None, Some(expected)]);
     let after = &inputs[&root.to_string()][1];
     assert_eq!(after.profile, before.profile);
     assert_eq!(after.protocol, before.protocol);

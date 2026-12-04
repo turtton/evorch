@@ -733,6 +733,7 @@ mod tests {
 
     fn request() -> ChatRequest {
         ChatRequest {
+            sdk_boundary: None,
             responses_replay: None,
             model: "m".into(),
             messages: Vec::new(),

@@ -81,6 +81,7 @@ fn apply_patch_history_keeps_anthropic_tool_use_and_result_pair() {
 #[test]
 fn canonical_request_converts_to_anthropic_wire_shape() {
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "claude-test".to_string(),
@@ -157,6 +158,7 @@ fn canonical_request_converts_to_anthropic_wire_shape() {
 #[test]
 fn user_only_blocks_follow_anthropic_role_constraints() {
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "claude-test".to_string(),
@@ -202,6 +204,7 @@ fn user_only_blocks_follow_anthropic_role_constraints() {
 fn top_level_schema_combinators_are_omitted_for_anthropic() {
     let nested = json!({"anyOf": [{"type": "string"}, {"type": "integer"}]});
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "claude-test".to_string(),
@@ -366,6 +369,7 @@ fn unsupported_compaction_blocks_do_not_leak_into_wire() {
 #[test]
 fn tool_result_images_are_native_image_blocks() {
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "claude-test".to_string(),

@@ -13,6 +13,7 @@ use serde_json::json;
 
 fn request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "test-model".to_string(),

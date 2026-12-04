@@ -443,6 +443,7 @@ async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_res
     assert!(state.resume_recovery_waits().await);
     assert_eq!(state.context.messages.len(), prefix.len() + 3);
     let request = |messages: &[Message]| providers::ChatRequest {
+        sdk_boundary: None,
         model: "mock-model".into(),
         messages: messages.to_vec(),
         tools: vec![

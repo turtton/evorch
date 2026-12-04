@@ -16,6 +16,7 @@ pub mod provider;
 pub mod responses_replay;
 pub mod retry;
 mod retry_after;
+pub mod sdk_boundary;
 pub mod sse;
 pub mod stream;
 pub mod wire;

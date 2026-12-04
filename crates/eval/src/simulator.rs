@@ -95,6 +95,7 @@ impl UserSimulator {
             },
         ];
         let invocation = AgentInvocationContext {
+            sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,
             btw: None,

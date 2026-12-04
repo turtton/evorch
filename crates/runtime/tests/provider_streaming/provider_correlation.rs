@@ -74,6 +74,7 @@ impl AgentModel for ProviderCorrelatedModel {
         tools: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
         let request = ChatRequest {
+            sdk_boundary: None,
             tool_choice: None,
             responses_replay: None,
             model: "mock-model".to_string(),
