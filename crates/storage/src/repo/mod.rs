@@ -10,6 +10,7 @@ pub mod catalog;
 pub(crate) mod content_blobs;
 pub(crate) mod conversation_plan;
 pub(crate) mod discord_notices;
+pub(crate) mod discord_replies;
 pub(crate) mod eval_sample;
 pub mod event;
 pub(crate) mod host_chat_submission;

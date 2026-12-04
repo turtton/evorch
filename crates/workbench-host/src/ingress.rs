@@ -843,7 +843,7 @@ impl CommandHost {
                 "approval input requires human ingress",
             ));
         }
-        self.approval_input_value(approval_id, epoch, revision, approval_error)
+        self.approval_input_value(approval_id, epoch, revision, provenance, approval_error)
     }
 
     fn approval_input_value(
@@ -851,6 +851,7 @@ impl CommandHost {
         approval_id: &workbench_protocol::ids::ApprovalId,
         epoch: workbench_protocol::wire::InstanceEpoch,
         revision: workbench_protocol::wire::Revision,
+        provenance: &Provenance,
         map_error: fn(sandbox::approval::ApprovalError) -> WorkbenchError,
     ) -> Result<Option<std::sync::Arc<serde_json::Value>>, WorkbenchError> {
         let registry = self.projection.approval_registry();
@@ -861,7 +862,9 @@ impl CommandHost {
         if let Some(approval) = registry.get(&id) {
             self.check_approval_tombstones(&approval)?;
         }
-        registry.full_input(&id, revision.get()).map_err(map_error)
+        registry
+            .full_input_verified(&id, revision.get(), approval_provenance(provenance))
+            .map_err(map_error)
     }
 
     fn check_approval_tombstones(
@@ -914,7 +917,7 @@ impl CommandHost {
             self.check_approval_tombstones(&approval)?;
         }
         let decided = registry
-            .resolve(
+            .resolve_verified(
                 &id,
                 decide.approval_revision.get(),
                 match decide.decision {
@@ -1628,6 +1631,24 @@ fn reply_from_events(
     }
 }
 
+/// What the registry needs to know of the caller: a human through an interface, or not.
+fn approval_provenance(provenance: &Provenance) -> sandbox::approval::ApprovalProvenance {
+    use sandbox::approval::{ApprovalActor, ApprovalProvenance, ApprovalSurface};
+    use workbench_protocol::envelope::{Actor, Surface};
+    ApprovalProvenance {
+        actor: match provenance.actor {
+            Actor::Human => ApprovalActor::Human,
+            Actor::Agent => ApprovalActor::Agent,
+        },
+        surface: match provenance.surface {
+            Surface::Web => ApprovalSurface::Web,
+            Surface::Desktop => ApprovalSurface::Desktop,
+            Surface::Cli => ApprovalSurface::Cli,
+            Surface::None => ApprovalSurface::None,
+        },
+    }
+}
+
 fn approval_error(e: sandbox::approval::ApprovalError) -> WorkbenchError {
     use sandbox::approval::ApprovalError;
     reject_error(
@@ -1642,6 +1663,7 @@ fn approval_error(e: sandbox::approval::ApprovalError) -> WorkbenchError {
                 RejectKind::Conflict
             }
             ApprovalError::InputTooLarge { .. } => RejectKind::Invalid,
+            ApprovalError::VerifiedIngressRequired => RejectKind::Fenced,
         },
         &e.to_string(),
     )

@@ -71,6 +71,7 @@ mod harness_notice_history;
 pub mod history;
 pub use harness_notice_history::{AdoptedHarnessNotice, HarnessNoticeSnapshot};
 pub mod discord_notice;
+pub mod discord_reply;
 #[cfg(feature = "goal-usage-test-support")]
 pub mod goal_usage_test_support;
 pub mod host_input;

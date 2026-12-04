@@ -105,7 +105,7 @@ impl CommandHost {
             Query::Workspace(q) => self.workspace_query(query, q),
             Query::Execution(q) => self.execution_query(query, q, provenance),
             Query::Questions(q) => self.questions_query(query, q),
-            Query::Approvals(q) => self.approvals_query(query, q),
+            Query::Approvals(q) => self.approvals_query(query, q, provenance),
             Query::Lanes(q) => self.lanes_query(q),
             Query::Lifecycle(q) => self.lifecycle_query(query, q),
             Query::Projection(q) => self.projection_query(session, query, q),

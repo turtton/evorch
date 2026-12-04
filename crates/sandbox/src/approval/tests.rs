@@ -525,3 +525,265 @@ async fn complete_input_is_available_and_oversize_confirmation_fails_closed() {
         }
     }
 }
+
+fn discord_confirmation<'a>(call: &'a str) -> DiscordReplyConfirmation<'a> {
+    DiscordReplyConfirmation {
+        run_id: "run-1",
+        thread_id: Some("thread-1"),
+        call_id: call,
+        input: serde_json::json!({
+            "destination": "guild 100 / channel 200",
+            "text": "REPLY-TEXT-MARKER",
+        }),
+        summary: "Discord reply to message 900".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_discord_reply_is_decided_only_by_the_verified_human_ingress() {
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    let pending = registry
+        .register_discord_reply(discord_confirmation("call"), Duration::from_secs(60))
+        .unwrap();
+    let id = pending.id().clone();
+    for refused in [
+        // The generic ingress, with a human or an agent label on it.
+        registry.resolve(
+            &id,
+            1,
+            ApprovalDecision::Approve,
+            ApprovalProvenance::DESKTOP,
+        ),
+        registry.resolve(
+            &id,
+            1,
+            ApprovalDecision::Approve,
+            ApprovalProvenance {
+                actor: ApprovalActor::Agent,
+                surface: ApprovalSurface::None,
+            },
+        ),
+        // The legacy token bridge.
+        registry.resolve_presented(&id.value, true, ApprovalProvenance::CLI),
+        // The verified ingress, but not as a human or not from a surface.
+        registry.resolve_verified(
+            &id,
+            1,
+            ApprovalDecision::Approve,
+            ApprovalProvenance {
+                actor: ApprovalActor::Agent,
+                surface: ApprovalSurface::Desktop,
+            },
+        ),
+        registry.resolve_verified(
+            &id,
+            1,
+            ApprovalDecision::Approve,
+            ApprovalProvenance {
+                actor: ApprovalActor::Human,
+                surface: ApprovalSurface::None,
+            },
+        ),
+    ] {
+        assert_eq!(refused.unwrap_err(), ApprovalError::VerifiedIngressRequired);
+    }
+    assert_eq!(registry.get(&id).unwrap().state, ApprovalState::Pending);
+    assert_eq!(
+        registry
+            .resolve_verified(
+                &id,
+                2,
+                ApprovalDecision::Approve,
+                ApprovalProvenance::DESKTOP
+            )
+            .unwrap_err(),
+        ApprovalError::RevisionMismatch { current: 1 }
+    );
+    registry
+        .resolve_verified(
+            &id,
+            1,
+            ApprovalDecision::Approve,
+            ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    assert_eq!(pending.wait().await, ApprovalOutcome::Approved);
+}
+
+#[tokio::test]
+async fn a_discord_reply_text_is_in_the_full_input_but_in_no_event_or_list_row() {
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    let mut events = bus.subscribe();
+    let pending = registry
+        .register_discord_reply(discord_confirmation("call"), Duration::from_secs(60))
+        .unwrap();
+    let requested = events.recv().await.unwrap();
+    let EventKind::Tool(ToolEvent::ApprovalRequested {
+        input, tool_name, ..
+    }) = requested.kind
+    else {
+        panic!("expected the approval request");
+    };
+    assert_eq!(tool_name, "discord_reply");
+    assert_eq!(input, None, "stored events carry no reply text");
+    let row = registry.list_pending(None, 10).pop().unwrap();
+    assert!(!row.summary.contains("REPLY-TEXT-MARKER"));
+    assert!(row.input_bytes > 0);
+    // Not through the plain read, nor as an agent or without an interface.
+    for refused in [
+        registry.full_input(pending.id(), row.revision),
+        registry.full_input_verified(
+            pending.id(),
+            row.revision,
+            ApprovalProvenance {
+                actor: ApprovalActor::Agent,
+                surface: ApprovalSurface::Desktop,
+            },
+        ),
+        registry.full_input_verified(
+            pending.id(),
+            row.revision,
+            ApprovalProvenance {
+                actor: ApprovalActor::Human,
+                surface: ApprovalSurface::None,
+            },
+        ),
+    ] {
+        assert_eq!(refused.unwrap_err(), ApprovalError::VerifiedIngressRequired);
+    }
+    let full = registry
+        .full_input_verified(pending.id(), row.revision, ApprovalProvenance::DESKTOP)
+        .unwrap()
+        .unwrap();
+    assert_eq!(full["text"], "REPLY-TEXT-MARKER");
+    // The decision event does not carry it either.
+    registry
+        .resolve_verified(
+            pending.id(),
+            row.revision,
+            ApprovalDecision::Deny,
+            ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    let resolved = events.recv().await.unwrap();
+    assert!(!format!("{resolved:?}").contains("REPLY-TEXT-MARKER"));
+    assert_eq!(pending.wait().await, ApprovalOutcome::Denied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_discord_reply_waiting_for_the_owner_leaves_the_core_free_to_exit() {
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    assert!(!registry.has_retaining_pending());
+    let discord = registry
+        .register_discord_reply(discord_confirmation("discord"), Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        !registry.has_retaining_pending(),
+        "a Discord confirmation alone does not keep the core up"
+    );
+    // An ordinary approval behind it, and in front of it, each retain.
+    let ordinary = register(&registry);
+    assert!(registry.has_retaining_pending());
+    decide(&registry, ordinary.id(), ApprovalDecision::Deny).unwrap();
+    assert!(!registry.has_retaining_pending());
+    let later = register(&registry);
+    assert!(registry.has_retaining_pending());
+    drop(later);
+    assert!(!registry.has_retaining_pending());
+    // A lease holds the core while an effect that follows an approval is under way.
+    let lease = registry.retain();
+    let second = registry.retain();
+    assert!(registry.has_retaining_pending());
+    drop(lease);
+    assert!(registry.has_retaining_pending());
+    drop(second);
+    assert!(!registry.has_retaining_pending());
+    // An expired ordinary approval no longer retains.
+    let expiring = registry
+        .register(request("run-1", "short"), Duration::from_secs(1))
+        .unwrap();
+    assert!(registry.has_retaining_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(!registry.has_retaining_pending());
+    drop(expiring);
+    drop(discord);
+}
+
+#[tokio::test]
+async fn a_discord_reply_ends_with_the_core() {
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    let pending = registry
+        .register_discord_reply(discord_confirmation("call"), Duration::from_secs(60))
+        .unwrap();
+    let id = pending.id().clone();
+    registry.fence_for_shutdown();
+    assert_eq!(
+        registry
+            .resolve_verified(
+                &id,
+                2,
+                ApprovalDecision::Approve,
+                ApprovalProvenance::DESKTOP
+            )
+            .unwrap_err(),
+        ApprovalError::Shutdown
+    );
+    let ApprovalOutcome::Shutdown(proof) = pending.wait().await else {
+        panic!("expected shutdown");
+    };
+    assert_eq!(proof.kind(), ApprovalWaitKind::DiscordReply);
+    assert!(
+        registry
+            .register_discord_reply(discord_confirmation("again"), Duration::from_secs(60))
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approval_stays_live_only_until_the_run_stops_or_the_deadline_passes() {
+    let approve = |registry: &Arc<ApprovalRegistry>, pending: &PendingApproval| {
+        registry
+            .resolve_verified(
+                pending.id(),
+                1,
+                ApprovalDecision::Approve,
+                ApprovalProvenance::DESKTOP,
+            )
+            .unwrap();
+    };
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    let ask = |owner: &Arc<ApprovalOwner>, call: &str| {
+        registry.bind_run("run-1", Some("thread-1".into()), owner);
+        registry
+            .register_discord_reply(discord_confirmation(call), Duration::from_secs(60))
+            .unwrap()
+    };
+
+    // Not decided yet, or denied: not live.
+    let owner = Arc::new(ApprovalOwner::default());
+    let undecided = ask(&owner, "undecided");
+    assert!(!registry.approval_still_live(undecided.id()));
+    // Approved and nothing since: live.
+    approve(&registry, &undecided);
+    assert!(registry.approval_still_live(undecided.id()));
+    // The run is stopped after the decision.
+    owner.close();
+    assert!(!registry.approval_still_live(undecided.id()));
+
+    // The deadline passes after the decision.
+    let owner = Arc::new(ApprovalOwner::default());
+    let timed = ask(&owner, "timed");
+    approve(&registry, &timed);
+    assert!(registry.approval_still_live(timed.id()));
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(!registry.approval_still_live(timed.id()));
+
+    // An id this registry never issued.
+    let other = ApprovalRegistry::for_bus(&bus);
+    assert!(!other.approval_still_live(timed.id()));
+}

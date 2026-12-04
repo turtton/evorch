@@ -18,6 +18,7 @@ mod admission;
 mod cleanup;
 mod conversation_plan;
 mod discord_notices;
+mod discord_replies;
 mod index;
 mod lane_control;
 mod lane_delivery;

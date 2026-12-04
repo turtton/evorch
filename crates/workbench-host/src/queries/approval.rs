@@ -22,6 +22,10 @@ pub(crate) fn registry_error(error: ApprovalError) -> WorkbenchError {
             (ErrorCode::LimitExceeded, "approval input exceeds 1 MiB")
         }
         ApprovalError::Unknown => (ErrorCode::NotFound, "unknown approval"),
+        ApprovalError::VerifiedIngressRequired => (
+            ErrorCode::PermissionDenied,
+            "approval requires the verified human ingress",
+        ),
     };
     super::error(code, message)
 }

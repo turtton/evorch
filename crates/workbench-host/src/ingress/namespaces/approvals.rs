@@ -27,6 +27,7 @@ impl CommandHost {
         &self,
         query: &Query,
         approvals: &ApprovalsQuery,
+        provenance: &Provenance,
     ) -> Result<QueryReply, WorkbenchError> {
         match approvals {
             ApprovalsQuery::GetApprovalInput(q) => {
@@ -35,6 +36,7 @@ impl CommandHost {
                     &q.approval_id,
                     q.core_epoch,
                     q.approval_revision,
+                    provenance,
                     crate::queries::approval::registry_error,
                 )?;
                 Ok(QueryReply::Approvals(ApprovalsReply::ApprovalInput(

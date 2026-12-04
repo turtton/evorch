@@ -26,9 +26,11 @@ impl BootstrappedHost {
             || self.runtime.with_storage_reader(|db| db.has_pending_reindex())
                 .map_or(true, |pending| pending.unwrap_or(false))
             || self.runtime.has_pending_question_with_live_recipient().unwrap_or(true)
-            // P9 recovery does not yet restore approval authority.
+            // P9 recovery does not yet restore approval authority. A pending Discord
+            // confirmation is the one approval that does not retain the core (ADR 0047 §3):
+            // it ends with the core, and nothing is sent without a new decision.
             || sandbox::approval::ApprovalRegistry::existing(self.runtime.event_bus().as_ref())
-                .is_some_and(|registry| !registry.list_pending(None, 1).is_empty())
+                .is_some_and(|registry| registry.has_retaining_pending())
             || self.runtime.list_agents().iter().any(|r| {
                 self.executor.has_running_shell_jobs(&r.run_id.to_string())
             })

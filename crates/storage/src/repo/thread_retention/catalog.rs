@@ -254,6 +254,16 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         ReclaimThread,
         "scan position of the deleted intake thread",
     ),
+    (
+        "discord_reply_attempts",
+        Keep,
+        "send budget and one-reply-per-message evidence of a bot in a channel; a deleted or re-registered intake thread must not reset it",
+    ),
+    (
+        "discord_reply_pause",
+        Keep,
+        "a stop that only the owner lifts; it names a bot and a channel, never a thread",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",
