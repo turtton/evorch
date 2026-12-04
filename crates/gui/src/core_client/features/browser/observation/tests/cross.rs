@@ -322,3 +322,117 @@ fn a_lane_page_that_ended_is_watched_again_when_chosen_again() {
     first_frame(&mut rig, 1);
     assert_one_watch(&rig, "run-l");
 }
+
+// Given: a lead run shown in the Browser and kept as a still, then a lane's page watched in
+//        its pane, whose verification the core would refuse
+// When: the lead's run closes its last page and the lead's period list comes due
+// Then: the list completes and only the lead's own still is put to the core (revoked, so it
+//       goes); nothing is asked about the lane's page, it is not released, and it takes frames
+//       on the same subscription
+#[test]
+fn a_lead_run_revoked_by_the_period_does_not_put_the_lane_watch_to_the_core() {
+    let mut rig = lane_rig(false);
+    choose_in(&mut rig, "t", "run-a");
+    first_frame(&mut rig, 1);
+    choose_in(&mut rig, "lane", "run-l");
+    first_frame(&mut rig, 1);
+    assert!(view(&rig, "run-a").texture.is_some() && !view(&rig, "run-a").live);
+    let subscription = rig.subscription();
+    rig.core.denied.push(lane_scope("run-l"));
+    rig.core.revoked.push(scope("run-a"));
+    rig.core.scopes.retain(|s| s.run.as_str() != "run-a");
+    let (asked, commands, cancels) = (
+        rig.core.queries.len(),
+        rig.core.commands.len(),
+        rig.core.cancels.len(),
+    );
+    let lead_lists = lists_of(&rig, "t");
+
+    rig.advance(RELIST_PERIOD);
+
+    assert_eq!(
+        lists_of(&rig, "t"),
+        lead_lists + 1,
+        "the list was asked for"
+    );
+    assert_eq!(
+        rig.state().feature.relist_in(rig.now()),
+        Some(RELIST_PERIOD),
+        "its answer was taken in"
+    );
+    let new: Vec<_> = rig.core.queries[asked..].to_vec();
+    let checked: Vec<_> = new
+        .iter()
+        .filter_map(|q| match q {
+            Query::Browser(BrowserQuery::GetAgentObservation { scope }) => Some(scope.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        checked,
+        [scope("run-a")],
+        "only the lead's own page: {new:?}"
+    );
+    assert!(
+        view(&rig, "run-a").texture.is_none(),
+        "the revoked still went"
+    );
+    assert_eq!(
+        rig.core.commands.len(),
+        commands,
+        "nothing released or subscribed"
+    );
+    assert_eq!(rig.core.cancels.len(), cancels);
+    assert_eq!(rig.subscription(), subscription);
+    rig.publish(rig.live_tag(), frame(&rig.live_scope(), 1, 2));
+    rig.pump();
+    assert!(view(&rig, "run-l").live && view(&rig, "run-l").texture.is_some());
+    assert_one_watch(&rig, "run-l");
+}
+
+// Given: a subscribe for the lead's run asked and not yet answered
+// When: the person chooses the lane's page, and then the old answer arrives
+// Then: the new subscription is not asked before the old one is released, so the core never
+//       holds two
+#[test]
+fn a_switch_waits_for_the_old_subscribe_to_answer_and_be_released() {
+    let mut rig = lane_rig(false);
+    rig.feature().band_observe(target_in("t", "run-a"));
+    rig.harness.run_steps(2);
+    let held = {
+        let frame = &mut rig.harness.state_mut().frame;
+        let at = frame
+            .actions
+            .iter()
+            .position(
+                |a| matches!(&a.request, FeatureRequest::Command(c) if subscribe_of(c).is_some()),
+            )
+            .expect("the subscribe of run-a");
+        frame.actions.remove(at)
+    };
+    rig.pump();
+    choose_in(&mut rig, "lane", "run-l");
+    assert_eq!(
+        rig.core.subscribes(),
+        0,
+        "nothing was asked while A's answer is out"
+    );
+    assert!(rig.core.subscriptions.is_empty());
+
+    rig.answer(held);
+    rig.pump();
+    let mut open = 0_i32;
+    let mut most = 0_i32;
+    for command in &rig.core.commands {
+        if subscribe_of(command).is_some() {
+            open += 1;
+        } else if unsubscribed(command).is_some() {
+            open -= 1;
+        }
+        most = most.max(open);
+    }
+    assert_eq!(most, 1, "never two at once: {:?}", rig.core.commands);
+    assert_eq!(rig.core.subscribes(), 2);
+    first_frame(&mut rig, 1);
+    assert_one_watch(&rig, "run-l");
+}

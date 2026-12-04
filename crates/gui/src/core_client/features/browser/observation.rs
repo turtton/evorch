@@ -476,8 +476,9 @@ impl ObservationFeature {
         self.suspect_scopes(&scopes);
     }
 
-    /// A failed list of one thread is a sign about what that thread's list would have named,
-    /// not about a page of another thread that a pane watches.
+    /// A sign about one thread's pages (its list failed, or one of its scopes was refused or
+    /// revoked) puts that thread's pages to the core, not a page of another thread that a pane
+    /// watches.
     fn suspect_in(&mut self, project: &ProjectId, thread: &ThreadId) {
         let scopes: Vec<_> = self
             .stopped
@@ -518,7 +519,7 @@ impl ObservationFeature {
     fn revoke_scope(&mut self, scope: &ObservationScope) {
         self.drop_scope(scope);
         self.unlist(scope);
-        self.suspect();
+        self.suspect_in(&scope.project, &scope.thread);
     }
 
     /// The core said `scope` is revoked: the list read earlier no longer offers that page, so
@@ -577,8 +578,11 @@ impl ObservationFeature {
 
     /// The incarnation is no longer valid: nothing of the run stays on screen.
     fn revoke(&mut self) {
+        let scope = self.live.as_ref().map(|l| l.scope.clone());
         self.revoke_live();
-        self.suspect();
+        if let Some(scope) = scope {
+            self.suspect_in(&scope.project, &scope.thread);
+        }
     }
 
     fn revoke_live(&mut self) {
@@ -681,7 +685,7 @@ impl ObservationFeature {
             FeatureReply::Query(Ok(_)) => Err(NOTE_UNEXPECTED.to_owned()),
         };
         if !matches!(result, Ok(ObservationResult::Subscribed { .. })) {
-            self.suspect();
+            self.suspect_in(&scope.project, &scope.thread);
         }
         match result {
             Ok(ObservationResult::Subscribed { subscription, .. }) => {
@@ -715,7 +719,7 @@ impl ObservationFeature {
             )))) if *id == subscription && *s == scope
         );
         if !issued {
-            self.suspect();
+            self.suspect_in(&scope.project, &scope.thread);
         }
         let waiting = self.live.as_ref().is_some_and(|l| {
             l.scope == scope && matches!(&l.stage, Stage::Token(s) if *s == subscription)
@@ -780,7 +784,7 @@ impl ObservationFeature {
 
     fn on_snapshot_reply(&mut self, scope: ObservationScope, reply: FeatureReply) {
         if !Self::confirms(&reply, &scope) {
-            self.suspect();
+            self.suspect_in(&scope.project, &scope.thread);
         }
         if self.settle(&scope, &reply) {
             return;
@@ -928,6 +932,10 @@ impl ObservationFeature {
         }
         if watch
             && self.live.is_none()
+            && !self
+                .requests
+                .values()
+                .any(|r| matches!(r, Request::Subscribe(_)))
             && let Some(target) = &self.target
             && self.hold.as_ref().is_none_or(|h| h.target != *target)
             && let Some(scope) = self.candidate(cross)
