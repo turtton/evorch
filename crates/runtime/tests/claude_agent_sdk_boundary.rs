@@ -1023,7 +1023,11 @@ impl EofFixture {
         };
         let mut leader = Command::new("sh")
             .arg("-c")
-            .arg(format!("sh -c \"$0\" <&0 & wait # {marker}"))
+            // dash points a background command's stdin at /dev/null, so the pipe is kept on
+            // fd 3 before the command is backgrounded and handed over from there.
+            .arg(format!(
+                "exec 3<&0; sh -c \"$0\" <&3 3<&- & wait # {marker}"
+            ))
             .arg("echo $$; read _")
             .stdin(Stdio::from(gate_reader))
             .stdout(Stdio::piped())
