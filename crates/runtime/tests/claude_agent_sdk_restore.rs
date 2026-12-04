@@ -177,7 +177,8 @@ async fn releasing_deleted_runs_ends_their_sessions_and_copies_and_spares_the_ot
     for deleted in [a, d] {
         sdk::release_run(&deleted.to_string());
     }
-    rig.settle().await;
+    // The other sessions are still alive, so only the ended ones can be waited for.
+    sdk::wait_retired().await;
     assert!(rig.copy_of(a).is_none() && rig.copy_of(d).is_none());
     assert!(rig.copy_of(b).is_some(), "a spared run's copy is untouched");
     assert!(rig.copy_of(c).is_some());
