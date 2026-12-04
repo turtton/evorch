@@ -136,6 +136,8 @@ impl LoopState {
             ApprovalWaitKind::EvalStart => before_effect(ShutdownOperation::EvalStart),
             ApprovalWaitKind::EvalApplyConfig => before_effect(ShutdownOperation::EvalApplyConfig),
             ApprovalWaitKind::Retry => Some(FirstAttemptCompletedRetryInterrupted),
+            // Host-owned (ADR 0047): a tool call never waits on one, so none ends here.
+            ApprovalWaitKind::DiscordReply => None,
         };
         let execution_attempt = self.shutdown_approval_owner(&id, proof);
         if outcome.is_none()

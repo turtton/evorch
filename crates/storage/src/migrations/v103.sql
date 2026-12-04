@@ -1,71 +1,39 @@
--- apply_migrations supplies the transaction and user_version guard.
--- A lesson that is no longer used is Retired: a status of its own, so its history rows
--- stay and only the projection leaves the active set. SQLite cannot widen a CHECK in
--- place, so rebuild the ledger and the projection exactly as v42 did, preserving every
--- sequence number and projection rowid. A retired lesson is never a favorite.
--- The staging and publication of a learning job also carry the typed operations
--- (retire, replace, merge) next to the lessons they already hold.
-CREATE TEMP TABLE memory_ledger_v101 AS
-    SELECT seq, entry_id, project, task_id, content, evidence, status, kind, scope
-    FROM memory_ledger;
-CREATE TEMP TABLE memory_entries_v101 AS
-    SELECT rowid AS entry_rowid, id, project, task_id, content, evidence, status,
-           ledger_seq, scope, favorite
-    FROM memory_entries;
-DROP TABLE memory_entries;
-DROP TABLE memory_ledger;
-CREATE TABLE memory_ledger (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    entry_id TEXT NOT NULL,
-    project TEXT NOT NULL,
-    task_id TEXT NOT NULL,
-    content TEXT NOT NULL,
-    evidence TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('candidate','validated','promoted','rejected','retired')),
-    kind TEXT NOT NULL DEFAULT 'lesson'
-        CHECK(kind IN ('lesson', 'finding', 'eval_trace', 'favorite', 'unfavorite')),
-    scope TEXT NOT NULL DEFAULT 'project' CHECK(scope IN ('project', 'harness', 'user'))
+-- Discord reply ledger (ADR 0047 §3). What may be sent is decided before the POST and
+-- what became of it is recorded after, so a restart or a second caller cannot add a send.
+-- Only opaque IDs, a digest and states are kept: never the reply text, nor the text of the
+-- message answered.
+CREATE TABLE discord_reply_attempts (
+ attempt_id INTEGER PRIMARY KEY,
+ bot_user_id TEXT NOT NULL,
+ channel_id TEXT NOT NULL,
+ generation INTEGER NOT NULL CHECK(generation >= 1),
+ policy INTEGER NOT NULL CHECK(policy >= 1),
+ target_message_id TEXT NOT NULL,
+ -- Binds the attempt to the one confirmed payload (connection, policy, destination,
+ -- target, text and mention policy); a hash, not the text.
+ digest TEXT NOT NULL,
+ mode TEXT NOT NULL CHECK(mode IN ('auto','confirmed')),
+ -- reserved: written before the POST. sent: Discord created the message. not_delivered:
+ -- Discord did not. unknown: it may have; never posted again for this target.
+ state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','sent','not_delivered','unknown')),
+ -- The core that reserved it: a reservation of another core is a crash between the
+ -- reservation and its result.
+ core_epoch TEXT NOT NULL,
+ reserved_at INTEGER NOT NULL,
+ settled_at INTEGER,
+ CHECK((state = 'reserved') = (settled_at IS NULL))
 );
-INSERT INTO memory_ledger(seq, entry_id, project, task_id, content, evidence, status, kind, scope)
-    SELECT seq, entry_id, project, task_id, content, evidence, status, kind, scope
-    FROM memory_ledger_v101 ORDER BY seq;
-CREATE INDEX idx_memory_ledger_entry ON memory_ledger(entry_id, seq);
-CREATE UNIQUE INDEX idx_eval_trace_identity ON memory_ledger(entry_id) WHERE kind='eval_trace';
-CREATE INDEX idx_eval_trace_project ON memory_ledger(project, seq) WHERE kind='eval_trace';
-CREATE TRIGGER memory_ledger_no_update BEFORE UPDATE ON memory_ledger
-BEGIN SELECT RAISE(ABORT, 'memory ledger is append-only'); END;
-CREATE TRIGGER memory_ledger_no_delete BEFORE DELETE ON memory_ledger
-BEGIN SELECT RAISE(ABORT, 'memory ledger is append-only'); END;
-CREATE TABLE memory_entries (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    task_id TEXT NOT NULL,
-    content TEXT NOT NULL,
-    evidence TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('candidate','validated','promoted','rejected','retired')),
-    ledger_seq INTEGER NOT NULL REFERENCES memory_ledger(seq),
-    scope TEXT NOT NULL DEFAULT 'project' CHECK(scope IN ('project', 'harness', 'user')),
-    favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1)),
-    CHECK(NOT (favorite = 1 AND status IN ('rejected', 'retired')))
+-- One message is answered once, whoever sent it and however it was approved. An attempt
+-- that certainly did not reach Discord frees the target; an uncertain one never does.
+CREATE UNIQUE INDEX discord_reply_target_taken ON discord_reply_attempts(channel_id, target_message_id)
+ WHERE state IN ('reserved','sent','unknown');
+CREATE INDEX discord_reply_budget ON discord_reply_attempts(bot_user_id, channel_id, mode, reserved_at);
+-- A row means automatic and confirmed replies of the bot in the channel are stopped until
+-- the owner says otherwise. It outlives a changed connection or policy on purpose.
+CREATE TABLE discord_reply_pause (
+ bot_user_id TEXT NOT NULL,
+ channel_id TEXT NOT NULL,
+ reason TEXT NOT NULL CHECK(reason IN ('outcome_unknown','unauthorized','forbidden','identity')),
+ paused_at INTEGER NOT NULL,
+ PRIMARY KEY(bot_user_id, channel_id)
 );
-INSERT INTO memory_entries(rowid, id, project, task_id, content, evidence, status, ledger_seq, scope, favorite)
-    SELECT entry_rowid, id, project, task_id, content, evidence, status, ledger_seq, scope, favorite
-    FROM memory_entries_v101 ORDER BY entry_rowid;
-CREATE INDEX idx_memory_entries_project_status ON memory_entries(project, status);
-CREATE INDEX idx_memory_entries_scope_status ON memory_entries(scope, status);
-CREATE TRIGGER memory_entries_insert AFTER INSERT ON memory_entries BEGIN
-    INSERT INTO memory_fts(rowid, content) VALUES(new.rowid, new.content);
-END;
-CREATE TRIGGER memory_entries_update AFTER UPDATE ON memory_entries BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-    INSERT INTO memory_fts(rowid, content) VALUES(new.rowid, new.content);
-END;
-CREATE TRIGGER memory_entries_delete AFTER DELETE ON memory_entries BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-END;
--- The trigger-maintained index was filled before the rebuild; refill it from the rows.
-INSERT INTO memory_fts(memory_fts) VALUES('rebuild');
-DROP TABLE memory_entries_v101;
-DROP TABLE memory_ledger_v101;
-ALTER TABLE learning_job_staging ADD COLUMN operations_json TEXT;
-ALTER TABLE learning_job_publications ADD COLUMN operations_json TEXT;
