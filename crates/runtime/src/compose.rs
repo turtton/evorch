@@ -833,6 +833,7 @@ impl RoutedModel {
             return Ok(Some(problem));
         }
         let probe = ChatRequest {
+            sdk_boundary: None,
             tool_choice: None,
             model: route.model_id.clone(),
             messages: Vec::new(),
@@ -928,6 +929,7 @@ impl RoutedModel {
         let route = self.resolve_invocation(invocation, role, tools)?.route;
         let provider = &self.providers[&route.profile];
         let request = ChatRequest {
+            sdk_boundary: None,
             tool_choice: None,
             model: route.model_id.clone(),
             messages: Vec::new(),
@@ -1211,6 +1213,17 @@ impl RoutedModel {
                 .accepts_images(messages, &route.profile, base_model_id)
                 .await;
             let mut request = ChatRequest {
+                // Offered to the first attempt of the invocation only, and only to the SDK backend.
+                sdk_boundary: (invocation.purpose == event_bus::RequestPurpose::Agent)
+                    .then_some(invocation.sdk_boundary.as_ref())
+                    .flatten()
+                    .and_then(|boundary| {
+                        boundary.offer(
+                            &invocation.run_id,
+                            &crate::cache_boot::member_identity(&route.member_key()),
+                            provider.profile.backend.is_some(),
+                        )
+                    }),
                 tool_choice: None,
                 responses_replay: Some(replay_metadata(&route)),
                 output_schema: output_schema.cloned(),
@@ -1311,7 +1324,10 @@ impl RoutedModel {
                             edit_tool: provider.profile.edit_tool_for(&route.model_id),
                             affinity_key,
                             replay: request.responses_replay.clone(),
-                            request: request.clone(),
+                            request: ChatRequest {
+                                sdk_boundary: None,
+                                ..request.clone()
+                            },
                         },
                     );
             }
@@ -1822,6 +1838,7 @@ impl AgentModel for RoutedModel {
             .accepts_images(messages, &route.profile, base_model_id)
             .await;
         let mut request = ChatRequest {
+            sdk_boundary: None,
             tool_choice: None,
             responses_replay: Some(replay_metadata(&route)),
             model: base_model_id.to_owned(),

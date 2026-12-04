@@ -70,6 +70,7 @@ impl AgentModel for HttpModel {
             .send_streaming(
                 &ProviderAuth::new("offline-key"),
                 &ChatRequest {
+                    sdk_boundary: None,
                     tool_choice: None,
                     responses_replay: None,
                     model: "gpt-contract".into(),

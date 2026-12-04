@@ -31,6 +31,7 @@ async fn send(base_url: &str, bus: &EventBus) -> Result<ChatResponse, ProviderEr
     })
     .expect("OpenAI client");
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gpt-contract".into(),

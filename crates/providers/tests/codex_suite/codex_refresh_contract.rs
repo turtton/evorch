@@ -18,6 +18,7 @@ const SUCCESS_SSE: &str = include_str!("../../fixtures/codex/responses_success.s
 
 fn request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gpt-5.1-codex".to_string(),

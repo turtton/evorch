@@ -541,6 +541,11 @@ pub struct ChatRequest {
     /// 観測相関コンテキスト。OpenAI では run ID が cache affinity にも使われる。
     #[serde(default, skip_serializing)]
     pub observation: Option<ObservationContext>,
+    /// Why this request is a continuation boundary of the Claude Agent SDK backend. Never
+    /// part of a wire request and read by no other provider; two requests never differ
+    /// because of it.
+    #[serde(skip)]
+    pub sdk_boundary: Option<crate::sdk_boundary::SdkBoundary>,
 }
 
 /// チャット完了レスポンス。
@@ -677,6 +682,7 @@ mod tests {
     #[test]
     fn chat_request_round_trip_uses_canonical_field_names() {
         let request = ChatRequest {
+            sdk_boundary: None,
             tool_choice: None,
             responses_replay: None,
             model: "gpt-test".to_string(),

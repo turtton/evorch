@@ -149,6 +149,7 @@ fn fixture_for_runtime(
         provider_request_started: false,
         cache_observation: providers::cache_observation::AgentCacheObservation::new("run", "boot"),
         cache_candidate: None,
+        sdk_boundary: Default::default(),
         consumed_intent_inputs: Vec::new(),
         input_adoptions: Vec::new(),
         wake_adoption: None,

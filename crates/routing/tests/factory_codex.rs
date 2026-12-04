@@ -97,6 +97,7 @@ fn temp_file_store() -> (tempfile::TempDir, Arc<dyn CredentialStore>) {
 /// codex 契約テストで使用する最小リクエスト。
 fn chat_request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: MODEL.to_string(),

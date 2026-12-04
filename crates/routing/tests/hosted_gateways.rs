@@ -46,6 +46,7 @@ fn store() -> (tempfile::TempDir, Arc<dyn CredentialStore>) {
 
 fn request(model: &str) -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: model.to_owned(),

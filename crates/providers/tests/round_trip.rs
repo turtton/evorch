@@ -68,6 +68,7 @@ use serde_json::{Value, json};
 
 fn representative_request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "cross-provider-test".to_string(),
@@ -260,6 +261,7 @@ fn openai_response_converts_to_anthropic_request_shape() {
 
     let response = openai_wire::from_wire_response(&wire).expect("OpenAI response converts");
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "claude-round-trip".to_string(),

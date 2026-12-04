@@ -150,6 +150,7 @@ impl AgentModel for PublishingModel {
         {
             btw.publish(
                 &ChatRequest {
+                    sdk_boundary: None,
                     responses_replay: None,
                     model: "stub-model".into(),
                     messages: messages.to_vec(),

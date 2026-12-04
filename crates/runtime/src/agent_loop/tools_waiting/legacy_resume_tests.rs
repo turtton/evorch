@@ -98,6 +98,7 @@ fn outputs(messages: &[Message]) -> Vec<(&str, bool, String)> {
 
 fn request(messages: Vec<Message>, tools: Vec<ToolSpec>) -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         model: "fixture-model".into(),
         messages,
         tools,

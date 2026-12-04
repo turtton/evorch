@@ -96,6 +96,9 @@ pub struct AgentInvocationContext {
     /// The run-owned prompt-cache input diagnosis state (Agent requests only). Observation only:
     /// it reaches no wire request and never differs between contexts.
     pub cache_observation: Option<providers::cache_observation::AgentCacheObservation>,
+    /// Why the run's next SDK request is a continuation boundary. Observation of facts only:
+    /// it reaches no wire request, authorises nothing, and never differs between contexts.
+    pub sdk_boundary: Option<providers::sdk_boundary::SdkBoundary>,
 }
 
 /// Final-review candidates as configured, plus the same-route overlap with the Worker chain.
@@ -816,6 +819,7 @@ mod tests {
         ];
 
         let invocation = AgentInvocationContext {
+            sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,
             btw: None,

@@ -209,6 +209,8 @@ pub(crate) struct LoopState {
     pub(crate) cache_observation: providers::cache_observation::AgentCacheObservation,
     /// Candidate observation state saved with a context that is not committed yet.
     pub(crate) cache_candidate: Option<providers::cache_observation::CacheObservationSnapshot>,
+    /// Facts about the next Claude Agent SDK request that no attempt has used yet.
+    pub(crate) sdk_boundary: crate::sdk_boundary::PendingBoundary,
     pub(crate) consumed_intent_inputs: Vec<String>,
     /// Bridge inbox consumption to published execution, including unwinding.
     input_adoptions: Vec<crate::runtime::user_inbox::InputAdoption>,
@@ -348,6 +350,7 @@ impl LoopState {
                 String::new(),
             ),
             cache_candidate: None,
+            sdk_boundary: Default::default(),
             consumed_intent_inputs: Vec::new(),
             input_adoptions: Vec::new(),
             wake_adoption: None,
@@ -635,7 +638,7 @@ pub(crate) async fn run_agent(
             .handoff_tool_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&state.task.run_id);
+            .contains_key(&state.task.run_id);
         state.cache_observation = providers::cache_observation::AgentCacheObservation::restore(
             cache_snapshot.as_ref(),
             state.task.run_id.to_string(),
@@ -703,6 +706,7 @@ pub(crate) async fn run_agent(
     state.benchmark_checked = benchmark_replay;
     state.benchmark_replay = benchmark_replay;
     state.recovery_waits = recovery_waits;
+    state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
     state.host_input_ledger =
@@ -1484,6 +1488,7 @@ impl LoopState {
             // Resolve D3 and scope before manual/automatic/window compaction so
             // no preparation request can see the previous route's reasoning.
             let preparation_invocation = AgentInvocationContext {
+                sdk_boundary: None,
                 btw: None,
                 attempts: None,
                 turn: Some(self.turn.clone()),
@@ -1667,7 +1672,8 @@ impl LoopState {
                     }
                 }
             }
-            let invocation = AgentInvocationContext {
+            let mut invocation = AgentInvocationContext {
+                sdk_boundary: None,
                 attempts: None,
                 turn: Some(self.turn.clone()),
                 category: self.task.config.category.clone(),
@@ -1827,6 +1833,9 @@ impl LoopState {
             self.publish_context(&visible_messages, estimated, window);
             self.provider_request_started = true;
             let reservation = self.initial_provider_reservation.take();
+            // Every preparation above has declared its facts by now. The boundary goes to the
+            // first attempt of this request only.
+            invocation.sdk_boundary = self.sdk_boundary.handle(&self.task.run_id.to_string());
             let completion = tokio::select! {
                 biased;
                 changed = self.channels.cancel_rx.changed() => {
@@ -1850,6 +1859,9 @@ impl LoopState {
                     reservation,
                 ) => result,
             };
+            // Whether that attempt succeeded or not, it used the boundary up.
+            self.sdk_boundary.settle();
+            invocation.sdk_boundary = None;
             if let Some(input) =
                 invocation_model.checkpoint_provider_input(&self.task.run_id.to_string())
             {

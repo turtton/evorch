@@ -65,6 +65,7 @@ pub async fn product_image_refusals() {
     );
     let auth = ProviderAuth::new(OFFLINE_ACCOUNT_ID);
     let request = |run_id: &str, messages| ChatRequest {
+        sdk_boundary: None,
         responses_replay: None,
         model: MODEL.into(),
         messages,

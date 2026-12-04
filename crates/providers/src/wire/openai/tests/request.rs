@@ -118,6 +118,7 @@ fn wire_request_maps_reasoning_effort_when_configured() {
 #[test]
 fn canonical_request_maps_to_chat_completions_json() {
     let request = ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gpt-test".to_string(),
@@ -254,6 +255,7 @@ fn unsupported_compaction_blocks_do_not_leak_into_wire() {
 
 fn image_result_request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gpt-test".to_string(),

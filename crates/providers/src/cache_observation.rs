@@ -485,6 +485,12 @@ impl AgentCacheObservation {
         }
     }
 
+    /// The boundary evidence committed or restored and not yet claimed by an attempt.
+    #[must_use]
+    pub fn pending_marks(&self) -> CacheMarks {
+        self.lock().pending.clone()
+    }
+
     pub(crate) fn member(&self) -> Option<&str> {
         self.member.as_deref()
     }

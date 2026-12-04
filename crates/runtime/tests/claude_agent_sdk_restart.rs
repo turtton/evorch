@@ -474,6 +474,64 @@ async fn a_cold_boot_onto_another_catalog_refuses_the_resume_before_anything_is_
     refused_resume(cold_boot(true).await).await;
 }
 
+// Given: a cold boot of a chat whose transcript copy was lost while the core was down
+// When: the run receives its next turn
+// Then: it ends before anything is sent and no call runs again; the reason, which a parent's
+// model would read as the child's outcome, is the plain refusal, and the user is told by a
+// diagnostic which cold restart (its boundary and run) the missing copy was found for
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_whose_copy_is_missing_reports_it_by_diagnostic_not_in_the_reason() {
+    let restarted = cold_boot(false).await;
+    let (run, process) = (restarted.run, &restarted.process);
+    let sent_before = restarted.rig.mock.requests().len();
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    std::fs::remove_dir_all(copy.join("config")).unwrap();
+    let mut reasons = process.bus.subscribe();
+    let mut events = process.bus.subscribe();
+    process
+        .runtime
+        .send_message(run, "after the loss".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    let seen = reasons.drain_pending_snapshot();
+    let reason = error_reason(&seen);
+    for needle in [
+        "Recovery:",
+        "cannot be resumed",
+        "transcript copy",
+        "is missing",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert!(!reason.contains("boundary"), "{reason:?}");
+    let diagnostics: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(d) if d.source == "providers.claude_agent_sdk" => {
+                Some(d)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].run_id, Some(run.to_string()));
+    assert!(
+        diagnostics[0]
+            .detail
+            .contains(&format!(" of {run} (cold): the session copy is missing")),
+        "{:?}",
+        diagnostics[0].detail
+    );
+    restarted.rig.settle().await;
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call was not run again"
+    );
+    assert!(restarted.rig.children().is_empty());
+}
+
 const SNAPSHOT_VERSION: u32 = 5;
 
 async fn seal_chat(
