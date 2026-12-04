@@ -2,9 +2,16 @@
 //! Timestamps supplied here are UTC Unix nanoseconds, not local time.
 
 use crate::lane_delivery::LaneDeliveryClaim;
+pub use reminder_schedule::{
+    Aggregate, End as ReminderEnd, Pattern as ReminderPattern, Schedule as ReminderSchedule,
+    ScheduleError,
+};
 use serde::{Deserialize, Serialize};
 
 pub const REMINDER_ACTIVE_LIMIT: u32 = 8;
+/// Recurring series an agent has open on one thread, across runs. Each takes one of the
+/// [`REMINDER_ACTIVE_LIMIT`] slots however many occurrences remain.
+pub const REMINDER_AGENT_SERIES_LIMIT: u32 = 2;
 pub const REMINDER_BODY_BYTES: usize = 2048;
 const MINUTE_NS: i64 = 60_000_000_000;
 pub const REMINDER_MIN_DELAY_NS: i64 = 5 * MINUTE_NS;
@@ -31,6 +38,21 @@ pub struct NewReminder {
     pub creation_key: String,
     pub time: ReminderTime,
     pub body: String,
+}
+
+/// A recurring reminder. `timezone` is what the registrant gave (None when omitted) and
+/// `host_zone` the registering core's own IANA zone, used only when `timezone` is omitted
+/// on a weekday rule; the zone that results is saved with the series.
+pub struct NewReminderSeries {
+    pub project_id: String,
+    pub thread_id: String,
+    pub creator: ReminderCreator,
+    pub creation_key: String,
+    pub body: String,
+    pub pattern: ReminderPattern,
+    pub timezone: Option<String>,
+    pub host_zone: Option<String>,
+    pub end: ReminderEnd,
 }
 
 macro_rules! sql_enum {
@@ -67,7 +89,42 @@ sql_enum!(ReminderWake {
 });
 sql_enum!(ReminderFailure {
     ProjectChanged => "project_changed", IneligibleRootRole => "ineligible_root_role",
+    InvalidRecurrence => "invalid_recurrence",
 });
+
+/// The series a delivery row belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum ReminderSeries {
+    Valid(SeriesRow),
+    /// The series columns of this row cannot be read, or its first row is missing, belongs to
+    /// another thread or project, or holds a rule that does not decode. Nothing else about
+    /// the series is trusted.
+    Invalid {
+        series_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SeriesRow {
+    /// The first row's id: what a registration, a listing and a cancel call the series.
+    pub series_id: String,
+    /// Number of the first occurrence this row stands for.
+    pub index: u32,
+    pub schedule: ReminderSchedule,
+    /// The last occurrence this row consumed and its scheduled time (delivered rows).
+    pub covered_end_index: Option<u32>,
+    pub covered_last_due_ns: Option<i64>,
+}
+
+/// Id of the delivery row that starts at occurrence `index` of a series; the first row
+/// (index 1) keeps the registration id.
+pub fn series_row_id(series_id: &str, index: u32) -> String {
+    if index == 1 {
+        series_id.to_owned()
+    } else {
+        format!("{series_id}-{index}")
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Reminder {
@@ -86,6 +143,31 @@ pub struct Reminder {
     pub delay_reason: Option<ReminderDelay>,
     pub failure_code: Option<ReminderFailure>,
     pub revision: u64,
+    pub series: Option<ReminderSeries>,
+}
+
+impl Reminder {
+    /// What a registration, a listing and a cancel call this reminder: the series id for a
+    /// recurring one, otherwise its own id. `id` is the delivery row.
+    pub fn management_id(&self) -> &str {
+        match &self.series {
+            Some(ReminderSeries::Valid(row)) => &row.series_id,
+            Some(ReminderSeries::Invalid {
+                series_id: Some(id),
+            }) => id,
+            _ => &self.id,
+        }
+    }
+
+    /// For an undelivered row of a readable series, what a delivery at `now_ns` consumes.
+    pub fn series_aggregate(&self, now_ns: i64) -> Option<Result<Aggregate, ScheduleError>> {
+        match &self.series {
+            Some(ReminderSeries::Valid(row)) => {
+                Some(row.schedule.aggregate(row.index, self.due_at_ns, now_ns))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,18 @@
+[package]
+name = "reminder-schedule"
+description = "Pure parsing, normalization and occurrence math for recurring scheduled reminders"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "reminder_schedule"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+# The IANA database is compiled in, so a series resolves the same zone on every host.
+# Pinned exactly: a tz database update must be a reviewed dependency change.
+chrono-tz = { version = "=0.10.4", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

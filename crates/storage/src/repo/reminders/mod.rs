@@ -6,7 +6,10 @@ use sha2::{Digest, Sha256};
 mod delivery;
 pub(crate) use delivery::*;
 
-const COLUMNS: &str = "id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creator_run_id,creator_role,state,fired_at_ns,delivered_at_ns,receiver_run_id,wake_kind,delay_reason,failure_code,revision";
+/// A delivery row with its series' first row, where the rule is kept. Every query reads
+/// through this so that a row whose series cannot be resolved is still returned.
+const FROM: &str = "reminders r LEFT JOIN reminders f ON f.id=r.series_id";
+const COLUMNS: &str = "r.id,r.project_id,r.thread_id,r.created_at_ns,r.due_at_ns,r.body,r.creator_kind,r.creator_run_id,r.creator_role,r.state,r.fired_at_ns,r.delivered_at_ns,r.receiver_run_id,r.wake_kind,r.delay_reason,r.failure_code,r.revision,r.series_id,r.series_index,r.covered_end_index,r.covered_last_due_ns,f.recurrence,f.project_id,f.thread_id,f.series_id";
 
 pub(crate) fn reject(code: &'static str) -> StorageError {
     StorageError::ReminderRejected(code)
@@ -25,10 +28,12 @@ fn json(value: &impl serde::Serialize) -> Result<String, StorageError> {
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Reminder> {
+    let (project_id, thread_id): (String, String) = (r.get(1)?, r.get(2)?);
+    let series = series(r, &project_id, &thread_id);
     Ok(Reminder {
         id: r.get(0)?,
-        project_id: r.get(1)?,
-        thread_id: r.get(2)?,
+        project_id,
+        thread_id,
         created_at_ns: r.get(3)?,
         due_at_ns: r.get(4)?,
         body: r.get(5)?,
@@ -48,6 +53,38 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Reminder> {
         delay_reason: r.get(14)?,
         failure_code: r.get(15)?,
         revision: r.get(16)?,
+        series,
+    })
+}
+
+/// The series columns, read apart from the rest of the row: whatever is wrong with them
+/// only makes this row's series `Invalid`, never the read of the row or of its page.
+fn series(r: &Row<'_>, project: &str, thread: &str) -> Option<ReminderSeries> {
+    let id: String = match r.get::<_, Option<String>>(17) {
+        Ok(id) => id?,
+        Err(_) => return Some(ReminderSeries::Invalid { series_id: None }),
+    };
+    let parsed = (|| -> Option<SeriesRow> {
+        let first_project: String = r.get(22).ok()?;
+        let first_thread: String = r.get(23).ok()?;
+        let first_series: String = r.get(24).ok()?;
+        let recurrence: String = r.get(21).ok()?;
+        if first_project != project || first_thread != thread || first_series != id {
+            return None;
+        }
+        Some(SeriesRow {
+            series_id: id.clone(),
+            index: r.get(18).ok()?,
+            schedule: ReminderSchedule::decode(&recurrence).ok()?,
+            covered_end_index: r.get(19).ok()?,
+            covered_last_due_ns: r.get(20).ok()?,
+        })
+    })();
+    Some(match parsed {
+        Some(row) => ReminderSeries::Valid(row),
+        None => ReminderSeries::Invalid {
+            series_id: Some(id),
+        },
     })
 }
 
@@ -57,7 +94,7 @@ pub(crate) fn get(
     id: &str,
 ) -> Result<Option<Reminder>, StorageError> {
     Ok(conn.query_row(
-        &format!("SELECT {COLUMNS} FROM reminders WHERE id=?1 AND thread_id=?2 AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"),
+        &format!("SELECT {COLUMNS} FROM {FROM} WHERE r.id=?1 AND r.thread_id=?2 AND r.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"),
         params![id, thread], row,
     ).optional()?)
 }
@@ -133,13 +170,13 @@ pub(crate) fn page(
     let comparison = if active { ">" } else { "<" };
     let order = if active { "ASC" } else { "DESC" };
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM reminders
-         WHERE thread_id=?1 AND (project_id=?2 OR
-              (?3=0 AND state='failed' AND failure_code='project_changed'))
-           AND (state IN ('scheduled','pending'))=?3
-           AND (?4 IS NULL OR (due_at_ns,id) {comparison} (?4,?5))
-           AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
-         ORDER BY due_at_ns {order},id {order} LIMIT ?6"
+        "SELECT {COLUMNS} FROM {FROM}
+         WHERE r.thread_id=?1 AND (r.project_id=?2 OR
+              (?3=0 AND r.state='failed' AND r.failure_code='project_changed'))
+           AND (r.state IN ('scheduled','pending'))=?3
+           AND (?4 IS NULL OR (r.due_at_ns,r.id) {comparison} (?4,?5))
+           AND r.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
+         ORDER BY r.due_at_ns {order},r.id {order} LIMIT ?6"
     ))?;
     Ok(statement
         .query_map(
@@ -160,16 +197,16 @@ pub(crate) fn for_delivery_receipt(
     Ok(conn
         .query_row(
             &format!(
-                "SELECT {COLUMNS} FROM reminders WHERE id=?2 AND state='delivered'
-           AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
-           AND receiver_run_id NOT IN (SELECT run_id FROM run_tombstones)
+                "SELECT {COLUMNS} FROM {FROM} WHERE r.id=?2 AND r.state='delivered'
+           AND r.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
+           AND r.receiver_run_id NOT IN (SELECT run_id FROM run_tombstones)
            AND EXISTS(SELECT 1 FROM host_input_receipts h
              WHERE h.prompt_id=?1 AND h.status='delivered'
-               AND h.run_id=reminders.receiver_run_id AND h.root_run_id=h.run_id
-               AND h.accepted_at_ns=reminders.delivered_at_ns
+               AND h.run_id=r.receiver_run_id AND h.root_run_id=h.run_id
+               AND h.accepted_at_ns=r.delivered_at_ns
                AND json_extract(h.provenance_json,'$.kind')='reminder'
-               AND json_extract(h.provenance_json,'$.destination_thread_id')=reminders.thread_id
-               AND json_extract(h.provenance_json,'$.notification_id')='reminder:'||reminders.id)"
+               AND json_extract(h.provenance_json,'$.destination_thread_id')=r.thread_id
+               AND json_extract(h.provenance_json,'$.notification_id')='reminder:'||r.id)"
             ),
             params![prompt, id],
             row,
@@ -177,18 +214,67 @@ pub(crate) fn for_delivery_receipt(
         .optional()?)
 }
 
+/// What differs between registering a one-time reminder and a series.
+enum Spec<'a> {
+    Once(ReminderTime),
+    Series(&'a NewReminderSeries),
+}
+
+struct Registration<'a> {
+    project_id: &'a str,
+    thread_id: &'a str,
+    creator: &'a ReminderCreator,
+    creation_key: &'a str,
+    body: &'a str,
+    spec: Spec<'a>,
+}
+
 pub(crate) fn create(
     conn: &Connection,
     new: &NewReminder,
     now: i64,
 ) -> Result<Reminder, StorageError> {
-    let (kind, run, role) = match &new.creator {
+    register(
+        conn,
+        &Registration {
+            project_id: &new.project_id,
+            thread_id: &new.thread_id,
+            creator: &new.creator,
+            creation_key: &new.creation_key,
+            body: &new.body,
+            spec: Spec::Once(new.time),
+        },
+        now,
+    )
+}
+
+pub(crate) fn create_series(
+    conn: &Connection,
+    new: &NewReminderSeries,
+    now: i64,
+) -> Result<Reminder, StorageError> {
+    register(
+        conn,
+        &Registration {
+            project_id: &new.project_id,
+            thread_id: &new.thread_id,
+            creator: &new.creator,
+            creation_key: &new.creation_key,
+            body: &new.body,
+            spec: Spec::Series(new),
+        },
+        now,
+    )
+}
+
+fn register(conn: &Connection, new: &Registration<'_>, now: i64) -> Result<Reminder, StorageError> {
+    let (kind, run, role) = match new.creator {
         ReminderCreator::Human => ("human", None, None),
         ReminderCreator::Agent { run_id, role } => {
             ("agent", Some(run_id.as_str()), Some(role.as_str()))
         }
     };
-    if [new.project_id.as_str(), &new.thread_id, &new.creation_key]
+    if [new.project_id, new.thread_id, new.creation_key]
         .into_iter()
         .chain(run)
         .chain(role)
@@ -199,11 +285,11 @@ pub(crate) fn create(
     if new.body.len() > REMINDER_BODY_BYTES || new.body.trim().is_empty() {
         return Err(reject("invalid_body"));
     }
-    crate::entity::SecretGuard::from_env().check_text("reminder", "body", &new.body)?;
+    crate::entity::SecretGuard::from_env().check_text("reminder", "body", new.body)?;
     let tx = immediate(conn)?;
     let exists = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id=?1 AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones))",
-        [&new.thread_id], |r| r.get::<_, bool>(0),
+        [new.thread_id], |r| r.get::<_, bool>(0),
     )?;
     if !exists {
         return Err(reject("unknown_thread"));
@@ -212,21 +298,30 @@ pub(crate) fn create(
     // transaction (the sidebar lease only serializes manual archive).
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM lanes WHERE thread_id=?1 AND current_close_id IS NOT NULL)",
-        [&new.thread_id],
+        [new.thread_id],
         |r| r.get::<_, bool>(0),
     )? {
         return Err(reject("archived"));
     }
-    let time_spec = json(&new.time)?;
+    // What was asked for, not what it resolved to: a retry compares equal even if the host's
+    // zone or the clock has moved on, and is answered with the original registration.
+    let time_spec = match &new.spec {
+        Spec::Once(time) => json(time)?,
+        Spec::Series(series) => json(&serde_json::json!({
+            "repeat": series.pattern.to_string(),
+            "timezone": series.timezone,
+            "end": series.end,
+        }))?,
+    };
     let digest = Sha256::digest(json(&(
-        &new.project_id,
-        &new.thread_id,
+        new.project_id,
+        new.thread_id,
         kind,
         run,
-        &new.creation_key,
+        new.creation_key,
     ))?);
     let id = format!("{digest:x}");
-    if let Some(old) = get(&tx, &new.thread_id, &id)? {
+    if let Some(old) = get(&tx, new.thread_id, &id)? {
         let saved_spec: String =
             tx.query_row("SELECT time_spec FROM reminders WHERE id=?1", [&id], |r| {
                 r.get(0)
@@ -237,37 +332,67 @@ pub(crate) fn create(
             Err(reject("operation_conflict"))
         };
     }
-    let due = match new.time {
-        ReminderTime::Absolute(at) => at,
-        ReminderTime::AfterNs(after) => now
-            .checked_add(after)
-            .ok_or_else(|| reject("deadline_range"))?,
+    let (due, recurrence) = match &new.spec {
+        Spec::Once(time) => {
+            let due = match time {
+                ReminderTime::Absolute(at) => *at,
+                ReminderTime::AfterNs(after) => now
+                    .checked_add(*after)
+                    .ok_or_else(|| reject("deadline_range"))?,
+            };
+            if !due.checked_sub(now).is_some_and(|delta| {
+                (REMINDER_MIN_DELAY_NS..=REMINDER_MAX_DELAY_NS).contains(&delta)
+            }) {
+                return Err(reject("deadline_range"));
+            }
+            (due, None)
+        }
+        Spec::Series(series) => {
+            let schedule = ReminderSchedule::resolve(
+                series.pattern,
+                series.timezone.as_deref(),
+                series.host_zone.as_deref(),
+                series.end,
+            )
+            .map_err(|error| reject(error.code()))?;
+            let plan = schedule.plan(now).map_err(|error| reject(error.code()))?;
+            (plan.first_due_ns, Some(schedule.encode()))
+        }
     };
-    if !due
-        .checked_sub(now)
-        .is_some_and(|delta| (REMINDER_MIN_DELAY_NS..=REMINDER_MAX_DELAY_NS).contains(&delta))
-    {
-        return Err(reject("deadline_range"));
-    }
+    // An open series is one row at a time, so counting open rows counts a series once.
     let active: u32 = tx.query_row(
         "SELECT COUNT(*) FROM reminders WHERE thread_id=?1 AND state IN ('scheduled','pending')",
-        [&new.thread_id],
+        [new.thread_id],
         |r| r.get(0),
     )?;
     if active >= REMINDER_ACTIVE_LIMIT {
         return Err(reject("active_limit"));
     }
     if kind == "agent" {
+        if recurrence.is_some() {
+            let open: u32 = tx.query_row(
+                "SELECT COUNT(*) FROM reminders WHERE thread_id=?1 AND creator_kind='agent' AND series_id IS NOT NULL AND state IN ('scheduled','pending')",
+                [new.thread_id],
+                |r| r.get(0),
+            )?;
+            if open >= REMINDER_AGENT_SERIES_LIMIT {
+                return Err(reject("agent_series_limit"));
+            }
+        }
+        // Only registrations count, never the rows a series later creates for itself.
         // Use checked_sub to preserve the open lower endpoint at i64::MIN.
-        let total: u32 = tx.query_row("SELECT COUNT(*) FROM reminders WHERE thread_id=?1 AND creator_kind='agent' AND (?2 IS NULL OR created_at_ns>?2) AND created_at_ns<=?3",
+        let total: u32 = tx.query_row("SELECT COUNT(*) FROM reminders WHERE thread_id=?1 AND creator_kind='agent' AND (series_id IS NULL OR series_id=id) AND (?2 IS NULL OR created_at_ns>?2) AND created_at_ns<=?3",
             params![new.thread_id, now.checked_sub(REMINDER_DAY_NS), now], |r| r.get(0))?;
         if total >= REMINDER_ACTIVE_LIMIT {
             return Err(reject("agent_daily_limit"));
         }
     }
-    tx.execute("INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creator_run_id,creator_role,creation_key,time_spec) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-        params![id,new.project_id,new.thread_id,now,due,new.body,kind,run,role,new.creation_key,time_spec])?;
-    let result = get(&tx, &new.thread_id, &id)?.ok_or_else(|| reject("unknown_reminder"))?;
+    let (series_id, series_index) = recurrence
+        .as_ref()
+        .map_or((None, None), |_| (Some(&id), Some(1)));
+    tx.execute("INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creator_run_id,creator_role,creation_key,time_spec,series_id,series_index,recurrence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![id,new.project_id,new.thread_id,now,due,new.body,kind,run,role,new.creation_key,time_spec,series_id,series_index,recurrence])?;
+    let result = get(&tx, new.thread_id, &id)?.ok_or_else(|| reject("unknown_reminder"))?;
     tx.commit()?;
     Ok(result)
 }
@@ -277,6 +402,9 @@ fn obsolete(conn: &Connection, id: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Cancel a one-time reminder, or a series by its id: the series' one undelivered row and
+/// its unread outbox row together. A series with nothing left to deliver answers with its
+/// last row's outcome, so a repeated cancel is the same answer.
 pub(crate) fn cancel(
     conn: &Connection,
     project: &str,
@@ -290,16 +418,46 @@ pub(crate) fn cancel(
             r.project_id == project && (human || matches!(r.creator, ReminderCreator::Agent { .. }))
         })
         .ok_or_else(|| reject("unknown_reminder"))?;
-    match r.state {
+    let target = match &r.series {
+        None => r,
+        // A later row is not a registration; only the series id cancels it.
+        Some(series) if series_id_of(series) != Some(id) => {
+            return Err(reject("unknown_reminder"));
+        }
+        Some(_) => {
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM reminders WHERE series_id=?1
+                 ORDER BY state IN ('scheduled','pending') DESC,series_index DESC LIMIT 1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match row {
+                Some(row) if row != id => {
+                    get(&tx, thread, &row)?.ok_or_else(|| reject("unknown_reminder"))?
+                }
+                _ => r,
+            }
+        }
+    };
+    match target.state {
         ReminderState::Delivered => return Err(reject("already_delivered")),
-        ReminderState::Cancelled => return Ok(r),
+        ReminderState::Cancelled => return Ok(target),
         ReminderState::Failed => return Err(reject("already_failed")),
         ReminderState::Pending | ReminderState::Scheduled => {}
     }
-    cancel_row(&tx, id)?;
-    let result = get(&tx, thread, id)?.ok_or_else(|| reject("unknown_reminder"))?;
+    cancel_row(&tx, &target.id)?;
+    let result = get(&tx, thread, &target.id)?.ok_or_else(|| reject("unknown_reminder"))?;
     tx.commit()?;
     Ok(result)
+}
+
+fn series_id_of(series: &ReminderSeries) -> Option<&str> {
+    match series {
+        ReminderSeries::Valid(row) => Some(&row.series_id),
+        ReminderSeries::Invalid { series_id } => series_id.as_deref(),
+    }
 }
 
 /// The one cancel step: the reminder and its unread outbox row change together.

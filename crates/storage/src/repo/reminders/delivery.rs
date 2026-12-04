@@ -87,8 +87,42 @@ impl OutboxNotice for ReminderNoticeRef {
         } else {
             ReminderWake::Running
         };
-        if conn.execute("UPDATE reminders SET state='delivered', delivered_at_ns=?2, receiver_run_id=?3, wake_kind=?4, revision=revision+1 WHERE id=?1 AND state='pending'", params![self.reminder_id,now,claim.owner.root_run_id,wake_kind.as_str()])? != 1 {
+        let reminder = get(conn, &claim.destination_thread_id, &self.reminder_id)?
+            .ok_or_else(|| reject("unknown_reminder"))?;
+        // A series row consumes every occurrence that has elapsed by the receipt time, and
+        // the next row is created in this same transaction: the receipt and the next
+        // occurrence are one fact. The runtime builds the input from the same rule and the
+        // same `now`.
+        let covered = match &reminder.series {
+            None => None,
+            Some(ReminderSeries::Valid(row)) => {
+                let aggregate = row
+                    .schedule
+                    .aggregate(row.index, reminder.due_at_ns, now)
+                    .map_err(|_| reject("invalid_recurrence"))?;
+                Some((row, aggregate))
+            }
+            Some(ReminderSeries::Invalid { .. }) => return Err(reject("invalid_recurrence")),
+        };
+        let consumed = covered.as_ref().map(|(_, a)| (a.end_index, a.last_due_ns));
+        if conn.execute("UPDATE reminders SET state='delivered', delivered_at_ns=?2, receiver_run_id=?3, wake_kind=?4, covered_end_index=?5, covered_last_due_ns=?6, revision=revision+1 WHERE id=?1 AND state='pending'",
+            params![self.reminder_id,now,claim.owner.root_run_id,wake_kind.as_str(),consumed.map(|c| c.0),consumed.map(|c| c.1)])? != 1 {
             return Err(reject("stale_reminder"));
+        }
+        if let Some((row, aggregate)) = covered
+            && let Some(next) = aggregate.next
+        {
+            conn.execute(
+                "INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creator_run_id,creator_role,creation_key,time_spec,series_id,series_index)
+                 SELECT ?2,project_id,thread_id,created_at_ns,?3,body,creator_kind,creator_run_id,creator_role,?2,time_spec,series_id,?4
+                 FROM reminders WHERE id=?1",
+                params![
+                    self.reminder_id,
+                    series_row_id(&row.series_id, next.index),
+                    next.due_ns,
+                    next.index
+                ],
+            )?;
         }
         Ok(())
     }

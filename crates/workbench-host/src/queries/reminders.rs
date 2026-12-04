@@ -120,6 +120,7 @@ pub(crate) fn view(
         failure: r.failure_code.map(|reason| match reason {
             store::ReminderFailure::ProjectChanged => wire::ReminderFailure::ProjectChanged,
             store::ReminderFailure::IneligibleRootRole => wire::ReminderFailure::IneligibleRootRole,
+            store::ReminderFailure::InvalidRecurrence => wire::ReminderFailure::InvalidRecurrence,
         }),
         delivery: (state == wire::ReminderState::Delivered)
             .then(|| delivery(r))
