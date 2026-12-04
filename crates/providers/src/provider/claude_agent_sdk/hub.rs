@@ -25,9 +25,13 @@ use std::{
 use sandbox::SpawnLedger;
 
 use super::{
-    session::BridgeSession,
+    session::{BridgeSession, LinuxProc, RetireError, Retired},
     store::{RunDir, SdkPosition, Versions},
 };
+
+/// How long a dropped session's tree is looked at again before the drop gives up (and
+/// says so). Nobody waits on a drop for a confirmation; this only bounds the task.
+const DROP_RETIRE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the core owns on behalf of every session: the ledger that accounts for each
 /// child, this process's directory for per-session scratch (the relay socket), and
@@ -216,6 +220,24 @@ impl RunSession {
         }
     }
 
+    /// Kill-first retirement of the old session at a summary boundary: its input is closed,
+    /// its tree is taken, killed and observed again until nothing of it runs (see
+    /// [`BridgeSession::retire`]). A pending MCP call is neither answered nor failed. Only
+    /// `Ok` lets a new session start; any error leaves the old one possibly alive, and the
+    /// session is still reaped when it is dropped.
+    ///
+    /// # Errors
+    /// The session has no bridge left, or see [`RetireError`].
+    #[expect(dead_code, reason = "S1-P (staging) is the first caller")]
+    pub(super) async fn retire_for_boundary(&mut self) -> Result<Retired, RetireError> {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err(RetireError::Unobservable(
+                "the session's bridge was already taken".to_owned(),
+            ));
+        };
+        bridge.retire().await
+    }
+
     /// Stops the session's processes for good but keeps the run's copy, recording that
     /// no core owns it any more: a planned stop of the whole core.
     async fn suspend(mut self) {
@@ -243,7 +265,10 @@ impl Drop for RunSession {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let task = handle.spawn(async move {
-                    if let Err(error) = bridge.kill().await {
+                    // The same retirement as at a boundary, so that a session whose earlier
+                    // retirement failed is killed again and its tree looked at again. This is
+                    // recovery, not a proof for anyone: nobody waits on the result.
+                    if let Err(error) = bridge.retire_with(&LinuxProc, DROP_RETIRE_DEADLINE).await {
                         tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
                     }
                     if let Some(work) = &work {

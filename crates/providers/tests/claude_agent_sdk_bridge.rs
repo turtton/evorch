@@ -29,8 +29,8 @@ use std::{
 
 use mock::Mock;
 use providers::provider::claude_agent_sdk::{
-    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool,
-    LoopbackUpstream, PROTOCOL_VERSION, ToolContent,
+    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool, LinuxProc,
+    LoopbackUpstream, PROTOCOL_VERSION, ProcId, ProcSource, ProcStat, RetireError, ToolContent,
 };
 use sandbox::{
     ChildKind, SpawnLedger,
@@ -502,6 +502,232 @@ async fn cancelling_from_the_host_leaves_no_descendant() {
     rig.session.kill().await.unwrap();
     assert_all_gone(&pids).await;
     assert_eq!(rig.mock.requests().len(), 1);
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+// ---- S1-K: kill-first retirement -------------------------------------------------
+
+/// A process table that cannot be observed at all.
+struct Blind;
+
+impl ProcSource for Blind {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        Err("cannot list /proc: blind".to_owned())
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        Err(format!("pid {pid}: blind"))
+    }
+}
+
+/// The real table, except that one process is reported as still running whatever it does.
+struct Lingering {
+    stuck: ProcId,
+}
+
+impl ProcSource for Lingering {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        let mut pids = LinuxProc.pids()?;
+        if !pids.contains(&self.stuck.pid) {
+            pids.push(self.stuck.pid);
+        }
+        Ok(pids)
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        if pid == self.stuck.pid {
+            return Ok(Some(ProcStat {
+                state: 'S',
+                ppid: 1,
+                pgid: pid,
+                start: self.stuck.start,
+            }));
+        }
+        LinuxProc.stat(pid)
+    }
+}
+
+/// A held call: the CLI is blocked on the host's answer, which never comes.
+async fn hold_a_call(rig: &mut Rig) -> Vec<u32> {
+    rig.session
+        .send_turn("t1", r#"[call-tool:read_file:{"path":"a.txt"}]"#)
+        .await
+        .unwrap();
+    until(&mut rig.session, |f| {
+        matches!(f, BridgeFrame::ToolCall { .. })
+    })
+    .await;
+    assert_eq!(rig.session.pending_calls().count(), 1);
+    assert_eq!(rig.mock.requests().len(), 1);
+    let tree = descendants(&rig.session);
+    assert!(
+        tree.len() >= 3,
+        "launcher, node and claude at least: {}",
+        tree::breakdown(&tree)
+    );
+    tree.iter().map(|p| p.pid).collect()
+}
+
+fn assert_old_side_is_silent(rig: &Rig, before: &[u32]) {
+    assert_eq!(
+        rig.mock.requests().len(),
+        1,
+        "no further inference on the old session"
+    );
+    assert!(
+        before.iter().all(|pid| !tree::alive(*pid)),
+        "still alive: {:?}",
+        before
+            .iter()
+            .filter(|p| tree::alive(**p))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_a_session_with_a_held_call_confirms_the_whole_tree_and_answers_nothing() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    let call = rig.session.pending_calls().next().unwrap().to_owned();
+
+    let retired = rig.session.retire().await.unwrap();
+
+    for pid in &before {
+        assert!(
+            retired.members.iter().any(|m| m.pid == *pid),
+            "{pid} was in the tree before the kill and is a member"
+        );
+    }
+    assert!(retired.members.iter().all(|m| !tree::alive(m.pid)));
+    assert_old_side_is_silent(&rig, &before);
+    // The held call is neither answered nor failed, and nothing else can be sent.
+    assert!(matches!(
+        rig.session.reply_tool(&call, Vec::new(), false).await,
+        Err(BridgeError::Retired)
+    ));
+    assert!(matches!(
+        rig.session.send_turn("t2", "more").await,
+        Err(BridgeError::Retired)
+    ));
+    assert_eq!(rig.session.pending_calls().collect::<Vec<_>>(), [call]);
+    // Confirmed once; asking again confirms the same thing, and nothing is killed twice.
+    assert_eq!(rig.session.retire().await.unwrap(), retired);
+    assert_eq!(rig.session.retired(), Some(&retired));
+    rig.session.kill().await.unwrap();
+    assert_old_side_is_silent(&rig, &before);
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_after_an_mcp_timeout_has_no_further_inference() {
+    let mut rig = match rig_with(|config| config.mcp_timeout_ms = 1500).await {
+        Ok(rig) => rig,
+        Err((error, _)) => panic!("{error}"),
+    };
+    let before: Vec<u32> = descendants(&rig.session).iter().map(|p| p.pid).collect();
+    rig.session
+        .send_turn("t1", r#"[call-tool:read_file:{"path":"a.txt"}]"#)
+        .await
+        .unwrap();
+    until(&mut rig.session, |f| matches!(f, BridgeFrame::Fatal { .. })).await;
+    drain_to_eof(&mut rig.session).await;
+    // The bridge ended by itself: the leader may already be gone, and that confirms nothing.
+    rig.session.retire().await.unwrap();
+    assert_old_side_is_silent(&rig, &before);
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retirement_that_is_cancelled_closes_the_input_and_can_be_finished_later() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    // Dropped after its first poll: the input is closed and the tree was taken; whether the
+    // kill had been waited for is left open on purpose.
+    let _ = tokio::time::timeout(Duration::ZERO, rig.session.retire()).await;
+    assert!(matches!(
+        rig.session.send_turn("t2", "more").await,
+        Err(BridgeError::Retired)
+    ));
+    assert_eq!(rig.session.pending_calls().count(), 1);
+    let retired = rig.session.retire().await.unwrap();
+    for pid in &before {
+        assert!(retired.members.iter().any(|m| m.pid == *pid));
+    }
+    assert_old_side_is_silent(&rig, &before);
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_keeps_running_is_not_a_confirmation_and_can_be_looked_at_again() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    let root = rig.session.host_pid().unwrap();
+    let start = LinuxProc.stat(root).unwrap().unwrap().start;
+    let lingering = Lingering {
+        stuck: ProcId { pid: root, start },
+    };
+    let error = rig
+        .session
+        .retire_with(&lingering, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RetireError::StillRunning { running, .. } if running.iter().any(|p| p.pid == root)),
+        "{error}"
+    );
+    assert!(rig.session.retired().is_none());
+    // The old side is silent all the same: the group was killed and its input closed. A
+    // survivor of the tree may still run at this first look; that is what the error is for.
+    assert_eq!(rig.mock.requests().len(), 1);
+    assert!(matches!(
+        rig.session.send_turn("t2", "more").await,
+        Err(BridgeError::Retired)
+    ));
+    // The tree is looked at again from what was taken, and now it is gone.
+    rig.session.retire().await.unwrap();
+    assert!(rig.session.retired().is_some());
+    assert_old_side_is_silent(&rig, &before);
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_that_cannot_be_observed_is_unknown_for_good_yet_the_session_is_still_reaped() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    let error = rig
+        .session
+        .retire_with(&Blind, Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RetireError::Unobservable(_)), "{error}");
+    // Killed regardless: not knowing is no reason to leave it running. Nothing confirmed
+    // that, so the processes are waited for here, from outside.
+    assert_eq!(rig.mock.requests().len(), 1);
+    assert_all_gone(&before).await;
+    // Looking later, once /proc is readable again, cannot make up for the tree that was
+    // never taken: the leader is gone by now, and that alone confirms nothing.
+    let error = rig.session.retire().await.unwrap_err();
+    assert!(matches!(error, RetireError::Unobservable(_)), "{error}");
+    assert!(rig.session.retired().is_none());
+    // What the drop of a run's session does after a failed retirement still ends in the ledger.
+    rig.session.kill().await.unwrap();
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_from_the_host_first_is_still_confirmed_by_the_retirement() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    rig.session.kill_handle().kill().unwrap();
+    drain_to_eof(&mut rig.session).await;
+    rig.session.retire().await.unwrap();
+    assert_old_side_is_silent(&rig, &before);
     assert_ledger_clean(&rig.ledger).await;
 }
 

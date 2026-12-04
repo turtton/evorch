@@ -26,6 +26,7 @@ pub use protocol::{
     PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
 pub use session::{
-    BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
-    LoopbackUpstream, ReadyInfo, StartupTimings,
+    BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS, LinuxProc,
+    LoopbackUpstream, ProcId, ProcSource, ProcStat, RETIRE_DEADLINE, ReadyInfo, RetireError,
+    Retired, StartupTimings, TreeWatch,
 };
