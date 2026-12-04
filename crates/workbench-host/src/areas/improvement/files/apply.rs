@@ -1,17 +1,28 @@
-//! Writes a confirmed edit into one file without ever replacing bytes it did not read.
+//! Writes a confirmed edit into one file without replacing bytes it did not read.
 //!
-//! The file is reached from the directory descriptor of its allowed root, one path element
-//! at a time and never through a link, so a directory swapped for a link on the way cannot
-//! lead the write elsewhere. Every check and the write itself go through the descriptor of
-//! the file's own directory. The result is built beside the file, and the two names are
-//! exchanged in one step; the file that was there is then read once more, so an edit saved by
-//! someone else after the last check is put back rather than lost. Where names cannot be
-//! exchanged in one step nothing is written. Whatever the host cannot prove to be its own
-//! temporary result is kept under the temporary name, never removed.
+//! The file's directory is reached from `/`, one element at a time and never through a link
+//! (`sandbox::pinned`), so a link below the allowed root, or one that replaced the root or
+//! anything above it, is not followed. Every check and the write go through the descriptor of
+//! that directory. Just before the names are exchanged, and again right after, the directory is
+//! looked for by the same path and must be the one that is held: one that moved away in between
+//! has the exchange undone and the apply refused. The result is built beside the file and the
+//! two names are exchanged in one step; the file that was there is then read once more, so an
+//! edit saved by someone else after the last check is put back rather than lost. Where names
+//! cannot be exchanged in one step nothing is written.
+//!
+//! Known limit, accepted by the user (question-69c716fd6b2b392b857c7a740ca50918): the file that
+//! was replaced is not kept. A program that opened it before the exchange and saves into that
+//! same file after the host's last read of it writes to a file that no longer has a name; its
+//! content is lost, and the host cannot see it. POSIX gives no way to rule this out, and the
+//! alternative (leaving a hidden copy beside every edited file) was declined. The checks before
+//! and after the exchange only narrow the window.
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::path::{Component, Path};
+use std::path::Path;
+
+use sandbox::boundary::PathAccess;
+use sandbox::pinned::TargetSelection;
 
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, fsync, openat, renameat_with,
@@ -44,35 +55,45 @@ struct Seen {
     mode: u32,
 }
 
-/// Steps through the directories of `relative` from `anchor`, none of them a link, and
-/// returns the descriptor of the last one with the name of the file in it. `None` when
-/// anything on the way is not a plain directory or the path leaves the anchor.
-fn open_parent<'a>(anchor: &Path, relative: &'a Path) -> io::Result<Option<(OwnedFd, &'a str)>> {
-    let mut names = Vec::new();
-    for part in relative.components() {
-        match part {
-            Component::Normal(name) => match name.to_str() {
-                Some(name) => names.push(name),
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
-        }
-    }
-    let Some((file, directories)) = names.split_last() else {
+/// The directory of the file `relative` of `anchor` and the file's name in it, reached from `/`
+/// one element at a time and never through a link (the walk of `sandbox::pinned`), so neither
+/// a link below the anchor nor one that replaced the anchor or anything above it is followed.
+/// `None` when anything on the way is gone, is not a plain directory or is a link.
+fn open_parent(anchor: &Path, relative: &Path) -> io::Result<Option<(OwnedFd, String)>> {
+    let Some(selection) =
+        TargetSelection::select_within(anchor, PathAccess::ReadWrite, &anchor.join(relative))
+    else {
         return Ok(None);
     };
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut dir = rustix::fs::open(anchor, flags, Mode::empty()).map_err(io::Error::from)?;
-    for name in directories {
-        dir = match openat(&dir, *name, flags, Mode::empty()) {
-            Ok(next) => next,
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+    match selection.open_entry() {
+        Ok(entry) => {
+            let Some(name) = entry.name().to_str().map(str::to_owned) else {
                 return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
+            };
+            let parent = entry.parent().try_clone()?;
+            Ok(Some((parent, name)))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
-    Ok(Some((dir, file)))
+}
+
+/// Whether the directory held as `dir` is still the one `relative` of `anchor` leads to now.
+fn parent_is_in_place(dir: &OwnedFd, anchor: &Path, relative: &Path) -> io::Result<bool> {
+    let Some((current, _)) = open_parent(anchor, relative)? else {
+        return Ok(false);
+    };
+    let (held, now) = (fstat(dir)?, fstat(&current)?);
+    Ok((held.st_dev, held.st_ino) == (now.st_dev, now.st_ino))
 }
 
 /// The bytes of the regular file `name` of `dir`. `Ok(None)` when it is missing or is anything
@@ -113,7 +134,7 @@ pub(super) fn digest_of(anchor: &Path, relative: &Path) -> io::Result<Option<Str
     let Some((dir, name)) = open_parent(anchor, relative)? else {
         return Ok(None);
     };
-    Ok(read_regular(&dir, name)?.map(|seen| content_hash(&seen.bytes)))
+    Ok(read_regular(&dir, &name)?.map(|seen| content_hash(&seen.bytes)))
 }
 
 /// The text of the file `relative` of `anchor`, or `None` when it is not a readable UTF-8
@@ -122,7 +143,7 @@ pub(super) fn read_text(anchor: &Path, relative: &Path) -> io::Result<Option<Str
     let Some((dir, name)) = open_parent(anchor, relative)? else {
         return Ok(None);
     };
-    Ok(read_regular(&dir, name)?.and_then(|seen| String::from_utf8(seen.bytes).ok()))
+    Ok(read_regular(&dir, &name)?.and_then(|seen| String::from_utf8(seen.bytes).ok()))
 }
 
 /// The points of a write a test uses to act in the windows between its steps.
@@ -130,8 +151,10 @@ pub(super) fn read_text(anchor: &Path, relative: &Path) -> io::Result<Option<Str
 pub(super) struct Hooks<'a> {
     /// After the result is built, before the last look at the file.
     pub before_check: Option<Box<dyn FnOnce() + 'a>>,
-    /// After the last look, before the names are exchanged.
+    /// After the last look, before the directory is looked for again.
     pub after_check: Option<Box<dyn FnOnce() + 'a>>,
+    /// After the directory was found in place, before the names are exchanged.
+    pub before_exchange: Option<Box<dyn FnOnce() + 'a>>,
     /// After the names were exchanged, before the previous file is inspected.
     pub after_exchange: Option<Box<dyn FnOnce() + 'a>>,
 }
@@ -187,7 +210,7 @@ fn write_with(
             "the file is no longer where it was reviewed",
         ));
     };
-    let Some(first) = read_regular(&dir, name)? else {
+    let Some(first) = read_regular(&dir, &name)? else {
         return Ok(Written::Stale("the file is no longer a regular file"));
     };
     if content_hash(&first.bytes) != base_hash {
@@ -224,7 +247,7 @@ fn write_with(
             hook();
         }
         // Last look at the name: someone else may have written to it meanwhile.
-        match read_regular(&dir, name)? {
+        match read_regular(&dir, &name)? {
             Some(now)
                 if content_hash(&now.bytes) == base_hash
                     && (now.device, now.inode) == (first.device, first.inode) => {}
@@ -237,10 +260,19 @@ fn write_with(
         if let Some(hook) = hooks.after_check {
             hook();
         }
+        if !parent_is_in_place(&dir, anchor, relative)? {
+            return Ok(Written::Stale(
+                "the file's directory moved while it was being written",
+            ));
+        }
+        if let Some(hook) = hooks.before_exchange {
+            hook();
+        }
         switch(
             &dir,
             &temp,
-            name,
+            &name,
+            &|| parent_is_in_place(&dir, anchor, relative).unwrap_or(false),
             (base_hash, after_hash),
             exchange,
             &exchanged,
@@ -251,18 +283,27 @@ fn write_with(
         // Nothing was exchanged: the temporary name holds only the result we built.
         let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
     }
-    if matches!(outcome, Ok(Written::Done)) {
-        let _ = fsync(&dir);
+    if matches!(outcome, Ok(Written::Done))
+        && let Ok(directory) = openat(
+            &dir,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    {
+        let _ = fsync(&directory);
     }
     outcome
 }
 
 /// Exchanges the result with the file and inspects what was there. The temporary name is
 /// removed only when it is shown to hold the original or our own result.
+#[allow(clippy::too_many_arguments)]
 fn switch(
     dir: &OwnedFd,
     temp: &str,
     name: &str,
+    in_place: &dyn Fn() -> bool,
     (base_hash, after_hash): (&str, &str),
     exchange: Exchange<'_>,
     exchanged: &Cell<bool>,
@@ -278,11 +319,15 @@ fn switch(
     if let Some(hook) = after_exchange {
         hook();
     }
-    // The name now holds the result and the temporary name the file that was there.
+    // The name now holds the result and the temporary name the file that was there. The result
+    // counts only if the directory is still where it was reviewed: one that moved took the
+    // write with it, so it is put back.
+    let moved = !in_place();
     let previous = read_regular(dir, temp)?;
-    if previous
-        .as_ref()
-        .is_some_and(|previous| content_hash(&previous.bytes) == base_hash)
+    if !moved
+        && previous
+            .as_ref()
+            .is_some_and(|previous| content_hash(&previous.bytes) == base_hash)
     {
         unlinkat(dir, temp, AtFlags::empty())?;
         return Ok(Written::Done);
@@ -294,9 +339,11 @@ fn switch(
     match read_regular(dir, temp)? {
         Some(ours) if content_hash(&ours.bytes) == after_hash => {
             unlinkat(dir, temp, AtFlags::empty())?;
-            Ok(Written::Stale(
-                "the file changed while it was being written; the newer edit is kept",
-            ))
+            Ok(Written::Stale(if moved {
+                "the file's directory moved while it was being written"
+            } else {
+                "the file changed while it was being written; the newer edit is kept"
+            }))
         }
         _ => {
             // The name held another newer file, now under the temporary name: swap again so
@@ -486,6 +533,7 @@ mod tests {
                 std::fs::rename(&other, &path).unwrap();
             })),
             before_check: None,
+            before_exchange: None,
         });
         let Written::Kept(kept) = written else {
             panic!("{written:?}")
@@ -552,45 +600,151 @@ mod tests {
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
     }
 
+    /// A tree with the reviewed file under `root/skills/release`, and the same bytes under
+    /// `elsewhere`, so only the path decides which of them is written.
+    struct Tree {
+        dir: tempfile::TempDir,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("outer/root");
+            std::fs::create_dir_all(root.join("skills/release")).unwrap();
+            std::fs::create_dir_all(dir.path().join("elsewhere/root/skills/release")).unwrap();
+            for place in [&root, &dir.path().join("elsewhere/root")] {
+                std::fs::write(place.join("skills/release/SKILL.md"), "old rule\n").unwrap();
+            }
+            Self { dir }
+        }
+
+        fn root(&self) -> std::path::PathBuf {
+            self.dir.path().join("outer/root")
+        }
+
+        fn write(&self, hooks: Hooks<'_>) -> Written {
+            write_exact(
+                &self.root(),
+                Path::new("skills/release/SKILL.md"),
+                "t1",
+                &content_hash(b"old rule\n"),
+                &content_hash(b"new rule\n"),
+                &[edit("old rule", "new rule")],
+                hooks,
+            )
+            .unwrap()
+        }
+
+        fn bytes(&self, relative: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(relative)).unwrap()
+        }
+
+        fn files_in(&self, relative: &str) -> usize {
+            std::fs::read_dir(self.dir.path().join(relative))
+                .unwrap()
+                .count()
+        }
+    }
+
     #[test]
-    fn a_directory_replaced_while_writing_leaves_the_other_place_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let (inside, elsewhere) = (dir.path().join("root"), dir.path().join("elsewhere"));
-        std::fs::create_dir_all(inside.join("skills/release")).unwrap();
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::write(inside.join("skills/release/SKILL.md"), "old rule\n").unwrap();
-        std::fs::write(elsewhere.join("SKILL.md"), "old rule\n").unwrap();
-        let edits = vec![edit("old rule", "new rule")];
-        let (base, after) = (content_hash(b"old rule\n"), content_hash(b"new rule\n"));
-        let written = write_exact(
-            &inside,
-            Path::new("skills/release/SKILL.md"),
-            "t1",
-            &base,
-            &after,
-            &edits,
-            Hooks {
-                before_check: Some(Box::new(|| {
-                    // The directory is moved away and a link to another place takes its name.
-                    std::fs::rename(inside.join("skills/release"), dir.path().join("moved"))
-                        .unwrap();
-                    std::os::unix::fs::symlink(&elsewhere, inside.join("skills/release")).unwrap();
-                })),
-                ..Hooks::default()
-            },
+    fn a_directory_moved_out_of_the_root_before_the_check_is_not_written() {
+        let tree = Tree::new();
+        let written = tree.write(Hooks {
+            before_check: Some(Box::new(|| {
+                let skills = tree.root().join("skills");
+                std::fs::rename(skills.join("release"), tree.dir.path().join("moved")).unwrap();
+                std::os::unix::fs::symlink(
+                    tree.dir.path().join("elsewhere/root/skills/release"),
+                    skills.join("release"),
+                )
+                .unwrap();
+            })),
+            ..Hooks::default()
+        });
+        assert!(matches!(written, Written::Stale(_)), "{written:?}");
+        assert_eq!(tree.bytes("moved/SKILL.md"), "old rule\n");
+        assert_eq!(
+            tree.bytes("elsewhere/root/skills/release/SKILL.md"),
+            "old rule\n"
+        );
+        assert_eq!(tree.files_in("moved"), 1, "no temporary file is left in it");
+        assert_eq!(tree.files_in("elsewhere/root/skills/release"), 1);
+    }
+
+    #[test]
+    fn a_directory_moved_between_the_check_and_the_exchange_is_put_back_as_it_was() {
+        let tree = Tree::new();
+        let written = tree.write(Hooks {
+            before_exchange: Some(Box::new(|| {
+                std::fs::rename(
+                    tree.root().join("skills/release"),
+                    tree.dir.path().join("moved"),
+                )
+                .unwrap();
+            })),
+            ..Hooks::default()
+        });
+        assert!(matches!(written, Written::Stale(_)), "{written:?}");
+        assert_eq!(
+            tree.bytes("moved/SKILL.md"),
+            "old rule\n",
+            "what was briefly written there is exchanged back"
+        );
+        assert_eq!(tree.files_in("moved"), 1, "no temporary file is left in it");
+        assert_eq!(
+            tree.bytes("elsewhere/root/skills/release/SKILL.md"),
+            "old rule\n"
+        );
+    }
+
+    #[test]
+    fn a_link_put_in_place_of_a_directory_above_the_root_is_not_followed() {
+        let tree = Tree::new();
+        let written = tree.write(Hooks {
+            before_check: Some(Box::new(|| {
+                std::fs::rename(
+                    tree.dir.path().join("outer"),
+                    tree.dir.path().join("outer-moved"),
+                )
+                .unwrap();
+                std::os::unix::fs::symlink(
+                    tree.dir.path().join("elsewhere"),
+                    tree.dir.path().join("outer"),
+                )
+                .unwrap();
+            })),
+            ..Hooks::default()
+        });
+        assert!(matches!(written, Written::Stale(_)), "{written:?}");
+        assert_eq!(
+            tree.bytes("elsewhere/root/skills/release/SKILL.md"),
+            "old rule\n"
+        );
+        assert_eq!(tree.files_in("elsewhere/root/skills/release"), 1);
+        assert_eq!(
+            tree.bytes("outer-moved/root/skills/release/SKILL.md"),
+            "old rule\n"
+        );
+    }
+
+    #[test]
+    fn a_link_above_the_root_from_the_start_is_not_written_through() {
+        let tree = Tree::new();
+        std::fs::rename(
+            tree.dir.path().join("outer"),
+            tree.dir.path().join("outer-real"),
         )
         .unwrap();
-        assert_eq!(written, Written::Done);
+        std::os::unix::fs::symlink(
+            tree.dir.path().join("outer-real"),
+            tree.dir.path().join("outer"),
+        )
+        .unwrap();
+        let written = tree.write(Hooks::default());
+        assert!(matches!(written, Written::Stale(_)), "{written:?}");
         assert_eq!(
-            std::fs::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
-            "old rule\n",
-            "the file the link leads to is not written"
-        );
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("moved/SKILL.md")).unwrap(),
-            "new rule\n",
-            "the reviewed file itself, wherever its directory went"
+            tree.bytes("outer-real/root/skills/release/SKILL.md"),
+            "old rule\n"
         );
     }
 }
