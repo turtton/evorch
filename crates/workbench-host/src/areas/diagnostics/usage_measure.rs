@@ -18,7 +18,7 @@ use super::*;
 use rusqlite::{Connection, params};
 use std::{
     process::Command,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -179,17 +179,21 @@ struct Figures {
 /// The child: one measured read of the ledger at `path`, printed for the parent.
 fn measure_here(path: &std::path::Path) {
     let peak = std::sync::Arc::new(AtomicU64::new(0));
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let before = rss_kib();
     peak.store(before, Ordering::Relaxed);
     // A sampler is the only way to see the peak of a process that frees what it reduced;
     // it never decides a pass or fail.
     let sampler = {
-        let (peak, stop) = (peak.clone(), stop.clone());
+        let peak = peak.clone();
         std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            // The wait is the sampling period and ends the moment the reader says it is
+            // done, so the sampler never outlives the read by a sleep.
+            while stopped
+                .recv_timeout(Duration::from_millis(1))
+                .is_err_and(|error| error == std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
                 peak.fetch_max(rss_kib(), Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(1));
             }
         })
     };
@@ -198,7 +202,7 @@ fn measure_here(path: &std::path::Path) {
     let summary = read_summary(&database);
     let wall = at.elapsed();
     peak.fetch_max(rss_kib(), Ordering::Relaxed);
-    stop.store(true, Ordering::Relaxed);
+    drop(stop);
     sampler.join().unwrap();
     println!(
         "MEASURE wall_us={} rss_delta_kib={} requests={}",

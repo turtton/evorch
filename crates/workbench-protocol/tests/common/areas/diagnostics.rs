@@ -27,7 +27,8 @@ fn priced_totals() -> Value {
     value["ttft_sum_ms"] = json!(2400);
     value["ttft_count"] = json!(2);
     value["current"] = json!({"cost_micro_usd": 14000, "approx_cost_micro_usd": 3000,
-        "approx_requests": 1, "unpriced_tokens": 0, "partial_requests": 0});
+        "approx_requests": 1, "unpriced_tokens": 0, "partial_requests": 0,
+        "priced_requests": 3});
     value
 }
 

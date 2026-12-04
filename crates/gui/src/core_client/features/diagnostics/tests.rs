@@ -1089,6 +1089,7 @@ fn priced_day(day: &PricedDay) -> UsageTotals {
             cost_micro_usd: day.current_micro,
             approx_cost_micro_usd: if approx { day.current_micro } else { 0 },
             approx_requests: day.approx_requests,
+            priced_requests: day.requests,
             ..Default::default()
         }),
         ..Default::default()
@@ -1113,6 +1114,7 @@ fn share_of(totals: &UsageTotals, percent: u64) -> UsageTotals {
             cost_micro_usd: part(current.cost_micro_usd),
             approx_cost_micro_usd: part(current.approx_cost_micro_usd),
             approx_requests: part(current.approx_requests),
+            priced_requests: part(current.priced_requests),
             ..Default::default()
         }),
         ..Default::default()

@@ -71,6 +71,7 @@ impl<'a> CurrentPricer<'a> {
         match usage.request_cost(Some(schedule), speed) {
             Some(known) => {
                 cost.cost_micro_usd = micro_usd(known);
+                cost.priced_requests = 1;
                 cost.partial_requests = u64::from(misses_a_price(
                     &usage,
                     schedule.rates_for(usage.input, speed),
@@ -108,6 +109,7 @@ impl<'a> CurrentPricer<'a> {
                 cost.cost_micro_usd = micro_usd(known);
                 cost.approx_cost_micro_usd = cost.cost_micro_usd;
                 cost.approx_requests = row.request_count;
+                cost.priced_requests = row.request_count;
                 cost.partial_requests = u64::from(misses_a_price(&usage, base)) * row.request_count;
             }
             None => cost.unpriced_tokens = all_tokens(&usage),

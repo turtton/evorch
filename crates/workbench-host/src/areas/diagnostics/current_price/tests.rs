@@ -115,6 +115,7 @@ fn price(pricing: &UsagePricing, row: &UsageRequestRow) -> CurrentCost {
 fn cost(micro: u64) -> CurrentCost {
     CurrentCost {
         cost_micro_usd: micro,
+        priced_requests: 1,
         ..CurrentCost::default()
     }
 }
@@ -201,6 +202,7 @@ fn a_model_priced_in_part_adds_the_known_part_and_is_a_lower_bound() {
         price(&pricing(), &row),
         CurrentCost {
             cost_micro_usd: 1_000,
+            priced_requests: 1,
             partial_requests: 1,
             ..CurrentCost::default()
         }
@@ -258,6 +260,7 @@ fn a_rolled_up_day_is_priced_at_the_standard_base_prices_and_marked_approximate(
             cost_micro_usd: 16_400_000,
             approx_cost_micro_usd: 16_400_000,
             approx_requests: 40,
+            priced_requests: 40,
             ..CurrentCost::default()
         }
     );
@@ -288,6 +291,7 @@ fn a_rolled_up_day_priced_in_part_counts_all_its_requests_as_partial() {
             cost_micro_usd: 2_000_000,
             approx_cost_micro_usd: 2_000_000,
             approx_requests: 5,
+            priced_requests: 5,
             partial_requests: 5,
             ..CurrentCost::default()
         }
@@ -345,6 +349,7 @@ fn the_summary_adds_raw_and_rolled_up_requests_in_every_total() {
             cost_micro_usd: 124_000 + 400_002 + 16_400_000,
             approx_cost_micro_usd: 16_400_000,
             approx_requests: 40,
+            priced_requests: 42,
             unpriced_tokens: 1_500,
             partial_requests: 0,
         })

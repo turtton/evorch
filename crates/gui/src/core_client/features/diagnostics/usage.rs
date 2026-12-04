@@ -64,15 +64,20 @@ pub(super) fn cells(totals: &UsageTotals) -> UsageCells {
 pub(super) fn cells_on(totals: &UsageTotals, basis: CostBasis) -> UsageCells {
     #[allow(clippy::cast_precision_loss)]
     let cost = cost_micro(totals, basis) as f64 / 1_000_000.0;
-    let (lower_bound, approximate) = match (basis, &totals.current) {
-        (CostBasis::Current, Some(current)) => (
-            current.unpriced_tokens > 0
-                || current.partial_requests > 0
-                || totals.unreported_requests > 0,
-            current.approx_requests > 0,
-        ),
+    let (lower_bound, approximate, cost_unknown) = match (basis, &totals.current) {
+        (CostBasis::Current, Some(current)) => {
+            // Nothing priced but something missing: the cost is unknown, not zero. A
+            // reported-zero request is priced (at zero), so it keeps `$0.00`.
+            let missing = current.unpriced_tokens > 0 || totals.unreported_requests > 0;
+            (
+                missing || current.partial_requests > 0,
+                current.approx_requests > 0,
+                missing && current.priced_requests == 0,
+            )
+        }
         _ => (
             totals.unpriced_tokens > 0 || totals.unreported_requests > 0,
+            false,
             false,
         ),
     };
@@ -87,6 +92,7 @@ pub(super) fn cells_on(totals: &UsageTotals, basis: CostBasis) -> UsageCells {
         cost,
         lower_bound,
         approximate,
+        cost_unknown,
         ttft_ms: totals.ttft_sum_ms.checked_div(totals.ttft_count),
         ttft_count: totals.ttft_count,
     }
@@ -112,6 +118,7 @@ pub(super) fn add(into: &mut UsageTotals, other: &UsageTotals) {
         into.approx_requests += current.approx_requests;
         into.unpriced_tokens += current.unpriced_tokens;
         into.partial_requests += current.partial_requests;
+        into.priced_requests += current.priced_requests;
     }
 }
 
@@ -126,6 +133,7 @@ pub(super) fn subtract(from: &UsageTotals, part: &UsageTotals) -> UsageTotals {
             approx_requests: from.approx_requests.saturating_sub(part.approx_requests),
             unpriced_tokens: from.unpriced_tokens.saturating_sub(part.unpriced_tokens),
             partial_requests: from.partial_requests.saturating_sub(part.partial_requests),
+            priced_requests: from.priced_requests.saturating_sub(part.priced_requests),
         }
     };
     UsageTotals {
@@ -832,6 +840,7 @@ mod tests {
     fn now(micro_usd: u64) -> CurrentCost {
         CurrentCost {
             cost_micro_usd: micro_usd,
+            priced_requests: 1,
             ..Default::default()
         }
     }
@@ -893,6 +902,7 @@ mod tests {
                 cost_micro_usd: 120_000,
                 approx_cost_micro_usd: 120_000,
                 approx_requests: 30,
+                priced_requests: 30,
                 ..Default::default()
             },
         );
@@ -906,6 +916,7 @@ mod tests {
             CurrentCost {
                 cost_micro_usd: 20_000,
                 partial_requests: 1,
+                priced_requests: 1,
                 ..Default::default()
             },
         );
@@ -920,9 +931,35 @@ mod tests {
                 ..Default::default()
             },
         );
-        let unpriced = cells_on(&unpriced, CostBasis::Current);
-        assert_eq!(unpriced.cost_label(), "$0.00*");
-        assert!(unpriced.cost_hint().unwrap().contains("lower bound"));
+        // Nothing priced, something missing: unknown, never $0.00.
+        let unknown = cells_on(&unpriced, CostBasis::Current);
+        assert_eq!(unknown.cost_label(), "—");
+        assert!(unknown.cost_hint().unwrap().contains("unknown"));
+        // A reported-zero request is priced at zero: a true $0.00 without a mark.
+        let free = priced(0, now(0));
+        let free = cells_on(&free, CostBasis::Current);
+        assert_eq!(free.cost_label(), "$0.00");
+        assert_eq!(free.cost_hint(), None);
+        // Priced in part and missing the rest: the known part is a lower bound, also at $0.00.
+        let floor = priced(
+            0,
+            CurrentCost {
+                priced_requests: 1,
+                unpriced_tokens: 5,
+                ..Default::default()
+            },
+        );
+        let floor = cells_on(&floor, CostBasis::Current);
+        assert_eq!(floor.cost_label(), "$0.00*");
+        assert!(floor.cost_hint().unwrap().contains("lower bound"));
+        // The derived figures keep the marks, and an unknown cost has no blended price.
+        let partial = cells_on(&partial, CostBasis::Current);
+        let per_million = partial.cost_per_million().unwrap();
+        assert_eq!(
+            partial.marked_usd(per_million, |cost| format!("${cost:.2}")),
+            "$1000.00*"
+        );
+        assert_eq!(unknown.marked_usd(1.0, |cost| format!("${cost:.2}")), "—");
     }
 
     #[test]
@@ -933,6 +970,7 @@ mod tests {
                 cost_micro_usd: 10,
                 approx_cost_micro_usd: 10,
                 approx_requests: 7,
+                priced_requests: 7,
                 ..Default::default()
             },
         );

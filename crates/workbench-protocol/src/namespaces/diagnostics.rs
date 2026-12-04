@@ -225,6 +225,10 @@ pub struct CurrentCost {
     pub unpriced_tokens: u64,
     /// Requests whose price covers only some of their token kinds.
     pub partial_requests: u64,
+    /// Requests that have a known price for at least one of their token kinds (a rolled-up
+    /// day counts all its requests). Without one, `cost_micro_usd` is unknown rather than
+    /// zero; with one, `unpriced_tokens` / `partial_requests` make it a lower bound.
+    pub priced_requests: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

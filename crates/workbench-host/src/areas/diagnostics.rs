@@ -527,6 +527,7 @@ fn merge(into: &mut UsageTotals, from: &UsageTotals) {
         into.approx_requests += current.approx_requests;
         into.unpriced_tokens += current.unpriced_tokens;
         into.partial_requests += current.partial_requests;
+        into.priced_requests += current.priced_requests;
     }
 }
 

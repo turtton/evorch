@@ -446,6 +446,7 @@
                   "approx_requests": 1,
                   "cost_micro_usd": 14000,
                   "partial_requests": 0,
+                  "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
                 "failed": 1,
@@ -475,6 +476,7 @@
                   "approx_requests": 1,
                   "cost_micro_usd": 14000,
                   "partial_requests": 0,
+                  "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
                 "failed": 1,
@@ -501,6 +503,7 @@
               "approx_requests": 1,
               "cost_micro_usd": 14000,
               "partial_requests": 0,
+              "priced_requests": 3,
               "unpriced_tokens": 0
             },
             "failed": 1,

@@ -70,8 +70,13 @@ pub fn sequential(value: f64, max: f64) -> Color32 {
 /// A small line drawn under a stat tile; no axes, single series.
 pub fn sparkline(ui: &mut Ui, values: &[f64], color: Color32, size: Vec2) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let max = values.iter().copied().fold(0.0_f64, f64::max);
-    if values.len() < 2 || max <= 0.0 {
+    let max = values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(0.0_f64, f64::max);
+    let drawn = values.iter().filter(|value| value.is_finite()).count();
+    if drawn < 2 || max <= 0.0 {
         ui.painter().hline(
             rect.x_range(),
             rect.bottom() - 1.0,
@@ -83,6 +88,7 @@ pub fn sparkline(ui: &mut Ui, values: &[f64], color: Color32, size: Vec2) {
     let points: Vec<_> = values
         .iter()
         .enumerate()
+        .filter(|(_, value)| value.is_finite())
         .map(|(index, value)| {
             pos2(
                 rect.left() + step * index as f32,
@@ -417,6 +423,8 @@ pub struct UsageCells {
     pub lower_bound: bool,
     /// Part of the cost is an approximation (rolled-up days at current prices).
     pub approximate: bool,
+    /// No request of these cells has a known price: the cost is unknown, not zero.
+    pub cost_unknown: bool,
     /// Mean first-token time over the requests that observed one.
     pub ttft_ms: Option<u64>,
     /// How many requests `ttft_ms` is the mean of.
@@ -452,9 +460,23 @@ impl UsageCells {
     }
 
     /// USD with a `*` when the cost is a lower bound and a leading `~` when part of it is
-    /// an approximation.
+    /// an approximation; `—` when no price is known at all.
     pub fn cost_label(&self) -> String {
-        let label = crate::format::cost_label(self.cost, self.lower_bound);
+        self.marked_usd(self.cost, crate::format::usd)
+    }
+
+    /// `amount` (a figure derived from the cost) written as `format` says, with the marks
+    /// of the cost it comes from.
+    pub fn marked_usd(&self, amount: f64, format: impl Fn(f64) -> String) -> String {
+        if self.cost_unknown {
+            return "—".to_owned();
+        }
+        let label = format(amount);
+        let label = if self.lower_bound {
+            format!("{label}*")
+        } else {
+            label
+        };
         if self.approximate {
             format!("~{label}")
         } else {
@@ -465,6 +487,7 @@ impl UsageCells {
     /// Why the cost is not exact, if it is not.
     pub fn cost_hint(&self) -> Option<String> {
         let hints: Vec<&str> = [
+            self.cost_unknown.then_some(UNKNOWN_HINT),
             self.lower_bound.then_some(LOWER_BOUND_HINT),
             self.approximate.then_some(APPROXIMATE_HINT),
         ]
@@ -563,6 +586,9 @@ pub const COLUMNS: [(&str, SortColumn, &str); 8] = [
 
 pub const LOWER_BOUND_HINT: &str =
     "Some requests have no known price or reported no usage; the cost is a lower bound.";
+
+pub const UNKNOWN_HINT: &str =
+    "No price is known for these requests at today's prices; the cost is unknown, not zero.";
 
 pub const APPROXIMATE_HINT: &str = "Part of this cost is approximate: rolled-up days are priced at the standard base price per token kind.";
 
@@ -704,8 +730,14 @@ pub fn overview_tiles_over(
         (
             cost_title,
             total.cost_label(),
-            format!("${:.2} / day", total.cost / day_count),
-            daily(|cells| cells.cost),
+            total.marked_usd(total.cost / day_count, |cost| format!("${cost:.2} / day")),
+            daily(|cells| {
+                if cells.cost_unknown {
+                    f64::NAN
+                } else {
+                    cells.cost
+                }
+            }),
         ),
         (
             "Tokens",
@@ -735,11 +767,12 @@ pub fn overview_tiles_over(
         ),
         (
             "Per 1M tokens",
-            total
-                .cost_per_million()
-                .map_or_else(|| "—".into(), |cost| format!("${cost:.2}")),
+            total.cost_per_million().map_or_else(
+                || "—".into(),
+                |cost| total.marked_usd(cost, |cost| format!("${cost:.2}")),
+            ),
             "blended cost".into(),
-            daily(|cells| cells.cost_per_million().unwrap_or_default()),
+            daily(|cells| cells.cost_per_million().unwrap_or(f64::NAN)),
         ),
         (
             "Avg TTFT",
@@ -747,7 +780,7 @@ pub fn overview_tiles_over(
                 .ttft_ms
                 .map_or_else(|| "—".into(), |ttft| crate::format::latency(ttft as f64)),
             format!("{} reasoning", compact_tokens(total.reasoning)),
-            daily(|cells| cells.ttft_ms.unwrap_or_default() as f64),
+            daily(|cells| cells.ttft_ms.map_or(f64::NAN, |ttft| ttft as f64)),
         ),
     ];
     let ttft_hint = if total.ttft_count == 0 {
@@ -796,12 +829,13 @@ pub fn daily_cost_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[(LocalDa
         .map(|(day, (_, cells))| Bar::new(day as f64, cells.cost).width(0.7))
         .collect();
     let hover = BarHover::default();
+    let labels: Vec<String> = days.iter().map(|(_, cells)| cells.cost_label()).collect();
     let chart = hover.chart(BarChart::new("Cost", bars).color(SERIES[0]), move |bar| {
-        format!(
-            "{} · ${:.2}",
-            first.add_days(bar.argument as i64),
-            bar.value
-        )
+        let label = labels
+            .get(bar.argument as usize)
+            .cloned()
+            .unwrap_or_default();
+        format!("{} · {label}", first.add_days(bar.argument as i64))
     });
     let plot = day_plot(id, first, 170.0)
         .y_axis_formatter(|mark, _| format!("${:.2}", mark.value))
@@ -965,6 +999,7 @@ mod tests {
             cost,
             lower_bound,
             approximate: false,
+            cost_unknown: false,
             ttft_ms: None,
             ttft_count: 0,
         }
@@ -1118,11 +1153,11 @@ mod tests {
         assert_eq!(
             text,
             [
-                "Cost $1.50* $0.75 / day",
+                "Cost $1.50* $0.75 / day*",
                 "Tokens 430 in 400 · out 30",
                 "Requests 4 75.0% succeeded",
                 "Cache hit 25.0% 100 read",
-                "Per 1M tokens $3488.37 blended cost",
+                "Per 1M tokens $3488.37* blended cost",
                 "Avg TTFT — 7 reasoning",
             ]
         );
