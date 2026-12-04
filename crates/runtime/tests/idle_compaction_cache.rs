@@ -320,6 +320,7 @@ fn base_config(server_uri: &str) -> Config {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            max_concurrent_requests: None,
         },
     );
     config.routing.routes.insert(

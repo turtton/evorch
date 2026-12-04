@@ -481,6 +481,7 @@ pub async fn provider_run_with(
                 edit_tool: None,
                 show_quota: None,
                 backend: None,
+                max_concurrent_requests: None,
             },
         )]),
         routing: config::RoutingConfig {
