@@ -31,16 +31,33 @@ struct MetadataModel(&'static str);
 #[async_trait::async_trait]
 impl runtime::AgentModel for MetadataModel {
     fn selected_model(&self, role: runtime::Role, category: Option<&str>) -> String {
-        assert_eq!(category, Some("conversation"));
+        assert_eq!(
+            category,
+            (role == runtime::Role::Worker).then_some("conversation")
+        );
         format!("{}/{}", self.0, role.name())
     }
     fn selected_reasoning_effort(
         &self,
-        _: runtime::Role,
+        role: runtime::Role,
         category: Option<&str>,
     ) -> Option<String> {
-        assert_eq!(category, Some("conversation"));
+        assert_eq!(
+            category,
+            (role == runtime::Role::Worker).then_some("conversation")
+        );
         Some("custom".into())
+    }
+    fn selected_attributes_for_invocation(
+        &self,
+        invocation: &runtime::AgentInvocationContext,
+        role: runtime::Role,
+    ) -> config::ModelAttributes {
+        assert_eq!(
+            invocation.category.as_deref(),
+            (role == runtime::Role::Worker).then_some("conversation"),
+        );
+        config::ModelAttributes::default()
     }
     fn available_profiles(&self) -> Vec<runtime::compose::ProfileSummary> {
         vec![runtime::compose::ProfileSummary {
@@ -139,6 +156,84 @@ fn model_choices_come_from_the_applied_project_model_and_are_credential_free() {
     }
     assert!(runtime.list_agents().is_empty());
 }
+
+#[test]
+fn model_choices_resolve_automatic_routing_for_each_composer_role() {
+    use std::sync::Arc;
+    use workbench_protocol::namespaces::settings::{SettingsQuery, SettingsReply};
+
+    let config = config::Config::load_standalone_text(
+        r#"
+version = 3
+
+[providers.claude-personal]
+type = "anthropic"
+api_key_env = "TEST_ANTHROPIC_KEY"
+models = ["claude-opus-5-5", "claude-sonnet-4-6"]
+default_model = "claude-opus-5-5"
+
+[routing.routes]
+claude-opus = [{ profile = "claude-personal" }]
+claude-sonnet = [{ profile = "claude-personal", model = "claude-sonnet-4-6" }]
+
+[agents.orchestrator]
+models = [{ route = "claude-opus", reasoning_effort = "high" }]
+
+[agents.worker]
+models = [{ route = "claude-opus" }]
+
+[agents.worker.categories.conversation]
+models = [{ route = "claude-sonnet", reasoning_effort = "medium" }]
+"#,
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = runtime::compose::compose_routed_model(
+        &config,
+        routing::ComposeDeps {
+            credential_store: Arc::new(
+                sandbox::credential::FileCredentialStore::open(dir.path().join("credentials"))
+                    .unwrap(),
+            ),
+            event_bus: None,
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "TEST_ANTHROPIC_KEY",
+                "fixture-not-a-real-key",
+            )])),
+            catalog: model::ModelCatalog::new(),
+            factory: Default::default(),
+        },
+        Some(dir.path().join("catalog")),
+    )
+    .unwrap();
+    let runtime = common::runtime().with_project_models(Arc::new(move |_| Some(model.clone())));
+    let host = common::host_with_project(&rt, runtime, dir.path());
+
+    let reply = host
+        .handle_query(
+            &SessionId::new("metadata").unwrap(),
+            &Query::Settings(SettingsQuery::ModelChoices {
+                project: common::project(),
+            }),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap();
+    let QueryReply::Settings(SettingsReply::ModelChoices(catalog)) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(
+        catalog.orchestrator.model,
+        "claude-personal/claude-opus-5-5"
+    );
+    assert_eq!(
+        catalog.orchestrator.reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(catalog.worker.model, "claude-personal/claude-sonnet-4-6");
+    assert_eq!(catalog.worker.reasoning_effort.as_deref(), Some("medium"));
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_runtime(tokio::runtime::Runtime::new().unwrap())
