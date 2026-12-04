@@ -911,6 +911,84 @@ fn offer_models_with_efforts(default: &str) {
     });
 }
 
+// Given: the composer of thr-1 with reminders readable, at a normal and a narrow width
+// When: it is drawn
+// Then: the escalation shield, the role, the model and the reminders icon follow in that
+//       order on one row (wrapped in the same order when narrow), and one Reminders
+//       control exists
+#[test]
+fn the_selector_row_orders_shield_role_model_and_reminders() {
+    use workbench_protocol::{
+        conversation::{ConversationQuery, ConversationReply, ReminderPage, ThreadReminderSummary},
+        views::Page,
+    };
+    for width in [1440.0, 520.0] {
+        let mut screen = screen(egui::vec2(width, 900.0));
+        let actions = screen.settle();
+        let reads: Vec<_> =
+            actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace,
+                        tag,
+                        request:
+                            FeatureRequest::Query(Query::Conversation(
+                                ConversationQuery::ListReminders(_),
+                            )),
+                    }) => Some(tag),
+                    _ => None,
+                })
+                .collect();
+        let [tag] = reads.as_slice() else {
+            panic!("one reminders read for thr-1: {reads:?}");
+        };
+        screen.shared.lock().unwrap().features.reply(
+            FeatureId::Workspace,
+            *tag,
+            FeatureReply::Query(Ok(QueryReply::Conversation(ConversationReply::Reminders(
+                ReminderPage {
+                    summary: ThreadReminderSummary {
+                        can_schedule: true,
+                        ..Default::default()
+                    },
+                    reminders: Page {
+                        items: Vec::new(),
+                        next_cursor: None,
+                        snapshot_revision: Revision(1),
+                    },
+                },
+            )))),
+        );
+        screen.harness.run_steps(3);
+        let harness = &screen.harness;
+        let controls = [
+            harness.get_by_label("Escalation: unavailable").rect(),
+            harness.get_by_label("Role: Worker").rect(),
+            harness.get_by_label("fixture/default").rect(),
+            harness.get_by_label("Reminders").rect(),
+        ];
+        for pair in controls.windows(2) {
+            let (before, after) = (pair[0], pair[1]);
+            let same_row = after.center().y > before.min.y && after.center().y < before.max.y;
+            assert!(
+                (same_row && before.max.x <= after.min.x) || after.min.y >= before.max.y,
+                "width {width}: {before:?} then {after:?}"
+            );
+        }
+        for rect in controls {
+            assert!(rect.max.x <= width, "width {width}: {rect:?}");
+        }
+        if width > 1000.0 {
+            let [first, .., last] = controls;
+            assert!(
+                last.center().y > first.min.y && last.center().y < first.max.y,
+                "one row at a normal width: {controls:?}"
+            );
+        }
+    }
+}
+
 // Given: the composer of thr-1 at a normal width
 // When: it is drawn
 // Then: the role button and model button are one row in that order, the input
