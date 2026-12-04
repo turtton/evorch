@@ -265,26 +265,81 @@
           # BoringSSL's C++ runtime must remain resolvable outside the build shell.
           buildInputs = guiLibraries ++ [ pkgs.wayland-protocols ] ++ runtimeLibraries;
         };
+        # The vendor/ tree as the deps builds need it: the patched path
+        # dependencies without what cargo never reads to compile them, so a
+        # change to a README or a vendored lockfile does not rebuild the deps
+        # (the product build still sees the whole tree). These are path
+        # dependencies, not a `cargo vendor` directory, so there is no
+        # .cargo-checksum.json to keep. Only the vendor/ root files and the
+        # crate roots are trimmed, never src/ (an include_str! may read a
+        # document from there):
+        #  - vendor/*: files (README.md);
+        #  - vendor/<crate>/: *.md, LICENSE*, COPYING*, Cargo.toml.orig,
+        #    Cargo.lock (ignored for a path dependency), .cargo_vcs_info.json,
+        #    and the tests, benches, examples, docs and .github directories.
+        # Cargo.toml, src/ and anything else stay. This is only valid while the
+        # manifests declare no explicit [[test]], [[bench]], [[example]] or
+        # [[bin]] target and keep autotests, autobenches and autoexamples off,
+        # since cargo checks that declared target files exist (vendor/README.md).
+        vendorDepsSrc =
+          let
+            root = "${toString ./vendor}/";
+          in
+          pkgs.lib.cleanSourceWith {
+            name = "vendor";
+            src = ./vendor;
+            filter = path: type:
+              let
+                rel = pkgs.lib.removePrefix root (toString path);
+                depth = builtins.length (pkgs.lib.splitString "/" rel);
+                name = baseNameOf path;
+                upper = pkgs.lib.toUpper name;
+              in
+              if depth == 1 then
+                type == "directory"
+              else if depth == 2 then
+                if type == "directory" then
+                  !(builtins.elem name [ "tests" "benches" "examples" "docs" ".github" ])
+                else
+                  !(
+                    pkgs.lib.hasSuffix ".MD" upper
+                    || pkgs.lib.hasPrefix "LICENSE" upper
+                    || pkgs.lib.hasPrefix "COPYING" upper
+                    || builtins.elem name [ "Cargo.toml.orig" "Cargo.lock" ".cargo_vcs_info.json" ]
+                  )
+              else
+                true;
+          };
         # The deps build only feeds `cargo build` / `cargo test` derivations, so
         # the default `cargo check --all-targets` pass would only add minutes
         # and metadata-only artifacts to the cached (and attic-pushed) output.
         depsOnlyArgs = {
-          # crane discovers manifests recursively, including this independent
-          # benchmark workspace that does not contribute to the product deps.
+          # crane discovers manifests recursively, so every independent crate
+          # left in this source adds its (cleaned) Cargo.toml and stubs to the
+          # dummy source, and with them a deps rebuild whenever it changes.
+          # Left out, none of them contributes to the product deps:
+          #  - the independent benchmark workspace examples/benchmark/clamp;
+          #  - scripts/measure-renderer, an independent crate outside the
+          #    workspace with its own lockfile (a developer measurement tool);
+          #  - vendor/, which extraDummyScript below copies in, trimmed.
           src = pkgs.lib.cleanSourceWith {
             src = commonArgs.src;
             filter = path: _type:
               let
-                benchmark = "${toString ./.}/examples/benchmark/clamp";
+                excluded = map (dir: "${toString ./.}/${dir}") [
+                  "examples/benchmark/clamp"
+                  "scripts/measure-renderer"
+                  "vendor"
+                ];
               in
-              path != benchmark && !(pkgs.lib.hasPrefix "${benchmark}/" path);
+              !(pkgs.lib.any (dir: path == dir || pkgs.lib.hasPrefix "${dir}/" path) excluded);
           };
           # Registry crates (eframe) consume the public API of patched path
           # dependencies. Crane must not replace these vendor crates with empty
           # workspace stubs while compiling the registry dependencies.
           extraDummyScript = ''
             rm -rf "$out/vendor"
-            cp -r ${./vendor} "$out/vendor"
+            cp -r ${vendorDepsSrc} "$out/vendor"
           '';
           cargoCheckCommand = "true";
           # Trade a little cold-build CPU for smaller cached dependency downloads.
