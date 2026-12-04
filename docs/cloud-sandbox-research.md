@@ -510,3 +510,69 @@ pre-v1 の互換方針（内部ストレージは壊してよい）に従い、l
 - 利用実績: 自分の SQLite DB（コピー）を読み取り専用で集計した結果（lane 作成数・存続時間・実働/同時 lane・VM 時、2026-11-04〜12-03 JST）。
 - 共有ビルドプール: `~/.cargo/targets` 約 348 GiB（evorch-a24028d2 303 GiB、shared-deps 36 GiB、前任 worker の `du`）。
 - リポジトリ内: `docs/development.md`（cargo fork・プール・sccache・CEF）、`docs/single-core-integration.md`、`flake.nix`、`.agents/skills/sandbox-build/SKILL.md`、`intents/evorch/decisions/0031-remove-isolated-workspaces.md`、`0021-bwrap-linux-sandbox.md`、`0008-threat-model-phased-adoption.md`、`crates/sandbox/src/{exec,bwrap,credential,egress,inference,boundary,cpu_budget}.rs`、`crates/tools/src/{tool,executor,post_edit}.rs`、`crates/tools/src/tools/{shell,shell/guidance,edit,grep/search,git_diff}.rs`、`crates/runtime/src/{runtime,network,agent_loop,lanes,lane_close,meta/lanes}.rs`、`crates/storage/src/lanes.rs`、`crates/event-bus/src/lane.rs`、`crates/config/src/types/provider.rs`、`crates/routing/src/factory.rs`、`crates/workbench-client/src/transport.rs`、`crates/workbench-host/src/lane.rs`、`crates/core-launcher/src/lib.rs`、`crates/gui/src/core_client/local/context.rs`。
+
+---
+
+## 10. ユーザー回答後の絞り込み・PoC・最小設計（追記）
+
+### 10.1 Ready 向け要約
+
+- **候補は Fly.io Sprites の 1 つに絞る。** マネージドで自前運用を避けられ、実使用 CPU/RAM 課金と停止中 compute 無課金、永続 filesystem、egress allow-list の情報が今回の条件に最も近い。最大 8 CPU/16 GB・100 GB は仕様値で、実性能・初期 quota・通常 sleep 後のプロセス復旧は未検証。
+- **費用は仮定依存。** シナリオ A（900〜1,030 lane 時/月）で平均 0.6 CPU・1.5 GB 実使用なら compute 約 **$50〜58/月**、平均 2 CPU・4 GB なら **$148〜169/月**。100 GB 全量 hot 保存なら単純換算でさらに約 **$49.18/月**となるため、$100 以内は前者でも保存量次第、$200 以内は後者でも未確認費用次第。税・egress・ログ・追加保持費・試用後の請求は別途確認。固定スペックの料金ではない。
+- **PoC は予算上限 $50（税・未確認費用込みの実支出上限）**とし、登録前に提供者の課金上限・停止手段を確認する。$40 到達時警告、$50 到達時は強制停止・新規起動禁止。提供者側に確実な cap がなければ、手動監視だけで課金リスクを受容できるとのユーザー明示許可がない限り開始しない。計測は本書作成の許可に含まれず、別途ユーザー許可後に実施する。
+- **ユーザーが別途許可すること:** Fly.io アカウント登録、試用後に必要となる支払方法登録、Sprites 作成・実行、限定されたソース送付、発行する短命・最小権限 GitHub token（可能なら push 不可）の利用、egress 先の許可。試用条件・カード要件・課金 cap・同時実行 quota は申込前に最新情報を再確認する。
+- **残る論点:** Sprites の月額総額と 100 GB 内キャッシュ保持、CPU/RAM 実測、quota、sleep/wake と checkpoint の違い、e2e の停止保証、egress policy の強制性、ソース/ログ送信への同意 UI、プロセス再開可能性。サービス寿命リスクは PoC では許容するが、長期運用前に再評価する。
+
+### 10.2 候補選定と月額試算
+
+親判断の第一候補 Sprites を採用し、第二候補は置かない。Hetzner CAX31 は低価格だが、lane ごとの作成・削除、状態・cache 退避、Arm 互換確認、停止では課金が止まらない運用を要し、「最初から自前運用を避ける」「登録数を少なく」の優先に反する。Daytona は管理型で egress allow-list が魅力だが、価格・$200 credit/カード不要条件とも検索結果越しの情報が残り、追加登録の費用・試用条件を確定できないため今回は候補に加えない。
+
+Sprites の算式（公式原文・公式検索結果を含む添付調査値。今回確認分は 2026-12-04 UTC、前回メモ由来は同日取得。出典性質は §10.6 参照。現行価格は申込前に再確認）:
+
+| シナリオ A の平均実使用仮定 | CPU/RAM compute | 予算との比較（保存・通信等を除く） |
+|---|---:|---|
+| 0.6 CPU、1.5 GB RAM、900〜1,030 時 | (0.6×$0.0385 + 1.5×$0.021875)×時間 = **$50〜58** | $100 未満。ただし合計額は保持費等未算入 |
+| 2 CPU、4 GB RAM、900〜1,030 時 | (2×$0.0385 + 4×$0.021875)×時間 = **$148〜169** | $200 未満の範囲だが、保持費等で $200 を超える可能性 |
+| 8 CPU、16 GB RAM を常時実使用 | (8×$0.0385 + 16×$0.021875)×時間 = **$592〜678** | $100/$200 とも超過する上限例。割当可能サイズの料金ではない |
+
+storage は hot $0.000683/GB 時、cold $0.000027/GB 時との添付情報。30 日間 100 GB 全量を同一 tier に置く算術例は hot 約 $49.18、cold 約 $1.94。実際の tier 遷移、100 GB の実効容量、disk/backup/checkpoint の別料金、egress、税、ログは未確認で総額に含めない。シナリオ A は lane 時間の合算で、複数同時 lane の合計実使用量ではない。
+
+**登録・課金要件:** 添付調査は新規アカウントに $1・7 日試用、カード不要と記すが、これは公式検索結果越しの今回確認情報で、公式本文で再確認していない。試用終了後の支払方法、PAYG 初期同時 quota、予算上限機能の有無、停止 API の課金停止条件は未確認。登録・カード登録・実際の作成・起動はユーザーの別途許可前に行わない。
+
+**却下（今回の絞り込み）:** Hetzner CAX31 — 安価だが削除・退避運用と Arm 確認が必要。Daytona — 管理型だが今回の試用・価格条件は検索結果越しで、候補登録を増やす。Codespaces — 2-coreでも900〜1,030時間で$162〜185にstorage別、egress制限にも不適合懸念。E2B — Hobbyは1時間寿命/10同時/最大8 GiBで条件不足、Proは$150基本料。Blaxel — 16 GB例だけで compute 約$596〜682。Morph — 構成・停止・snapshot費用が未確認で推薦根拠不足。Lambda MicroVMs — 8/16常時は約$908〜1,039、32 GB disk・実行上限の前回メモ上の制約。以上は今回の選定から外したもので、非対応との断定ではない。
+
+### 10.3 PoC 計測計画（実行は別途許可後）
+
+1. **開始ゲート:** ユーザーが登録・支払方法・限定 token・送付対象・外部送信に明示同意する。最新価格、試用条件、実行 quota、停止 API、課金 cap、egress policy を確認し、$50 の実支出上限を provider 側または監視可能な手順で設定できる場合のみ実施。$40 警告、$50 到達または超過予測で即時停止し、新規起動を禁止する。越境時に続行か停止か選ぶ UI は将来設計項目だが、この PoC は $50 超過を認めない。
+2. 同一 commit・同一 Rust toolchain/lockfile・同等 resource 上でローカル基準値と cloud 値を記録。evorch 相当の workspace について **cold build、cache warm 後の build**、CPU/RAM 実使用、disk 使用量を測る。初回起動と cache あり再開、snapshot 送付（圧縮前後サイズ・転送時間）、sleep 後の起動/再開・プロセス消失と作業状態復旧、1 lane から段階的に同時数を増やしたときの遅延・失敗・合計費用を測る。
+3. egress は許可先（必要 provider/registry）の疎通を確認し、未許可 domain の拒否と迂回可否を安全な検証先で確かめる。公開インターネット全面遮断と等価だと仮定せず、実際の強制機構を記録する。稼働時間、CPU秒、RAM GB時、storage tier/GB時、egress、税・請求明細を独立記録し、概算式と請求を突合する。
+4. **中止手段:** 各試行前後に停止状態を確認し、失敗・予算閾値到達・不明な料金発生で停止 API を実行。停止が確認できない場合は provider 管理画面/API で削除し、請求ページと稼働 resource 一覧を確認する。停止・削除の確実性を事前に確認できない場合は PoC を開始しない。支払方法登録、アカウント作成、token 発行はユーザーが行う。必要認証は、専用の短命・最小権限 GitHub token（push 権限不要を優先）、provider API token はユーザーが明示許可した場合のみ。provider token をリポジトリや VM に保存しない。
+
+### 10.4 evorch 最小設計案
+
+原則として lane を実行環境の単位にする。agent loop・会話履歴・provider credential はローカル core に残し、lane の shell とファイル操作を同じ遠隔 workspace に向ける。shell のみ遠隔化する #1 はビルド専用案であり、ユーザーが求める lane 全体移動ではファイル系ツールと場所が食い違うため MVP として採用しない。独自 provider 抽象やリモート core は過剰なので後続に回す。
+
+| 段階 | 最小内容・根拠 |
+|---|---|
+| **MVP: lane 属性と環境 lifecycle** | 保存 lane record に `execution_target: local \| remote` と provider/environment ID を置く案。設定の置き場所は `crates/storage/src/lanes.rs:81–89` の `LaneRecord` が識別・再開に適し、`LaneBrief.workspace`（`crates/event-bus/src/lane.rs:203–232`）は宣言情報なので実行先を置かない。workspace 共通既定値は `crates/config/src/types/sandbox.rs:24–42` に置く余地がある。実際に local/cloud を lane ごとに選択する UI/設定は新設が必要。 |
+| **MVP: tool dispatch** | `Tool` trait `crates/tools/src/tool.rs:98`、`ToolExecutor` の cwd・workspace/file boundary `crates/tools/src/executor.rs:145–188,239–260` を境界に、既存ツール catalog/schema/order を変えず remote executor へ dispatch。shell だけの `SandboxFactory` (`crates/runtime/src/runtime.rs:360`, `crates/runtime/src/network.rs:70–95`) では全ファイル操作を移せない。agent loop はローカル (`crates/runtime/src/agent_loop.rs:839`) に維持し provider 認証を VM に置かない。 |
+| **MVP: snapshot / patch** | ローカルから片方向 snapshot。既定は選択 lane worktree の HEAD にある追跡ファイルのコミット済み内容のみ。未コミット変更、untracked、ignored は送らない。追跡ファイルの同期は明示 opt-in とし、片方向・対象一覧を先に表示。結果は patch として受け取り、ローカルで確認・適用し、取り込み時にローカル署名で再署名する。適用境界の既存候補は `crates/apply-patch/src/apply.rs:127`、`crates/tools/src/patch_fs.rs:250`、差分取得は `crates/tools/src/tools/git_diff.rs:107`。既存機能が遠隔転送・完全な binary 対応を意味するわけではない。 |
+| **MVP: close・費用・時間** | lane close の lead 経路 `crates/runtime/src/lane_close.rs:83–121` と host 経路 `:136–164` の双方で、状態保存後に stop を要求する lifecycle hook が必要。既存 close は run 停止・worktree 削除・detach をしない。hook 失敗は remote 停止待ち状態を記録し、再試行可能にする。close 後だけでなく provider 側 idle/最大連続稼働時間で停止する。月全体の費用 cap・$80 等の警告・上限時に続行/強制停止を選ぶ設計を置くが、強制停止には遠隔 stop API と失敗時の可視化が必要。run budget `crates/config/src/types/budget.rs:8–38` は tool/token/経過時間の上限であり、VM 金額 cap ではない。scheduled reminder は停止保証にならない (`crates/runtime/src/scheduled_reminders.rs:1–14,43–48`)。 |
+| **MVP: egress/同意** | 現行 sandbox の既定 deny/許可先方針に合わせ、remote 側にも実際に強制するネットワーク制御を設定。`NetworkPolicy` `crates/sandbox/src/network.rs:1–32` はホスト名 allow-list だが OS 強制ではない。別の `EgressPolicy` `crates/sandbox/src/egress.rs:1–7,34–64` は CONNECT relay であり、VM にそのまま適用できない。provider の policy 等を使って同等の許可先制限を実現し、機能有効化時にソース・ログが外部へ出る旨の同意・送信先表示を行う。 |
+| **後続** | オプションの追跡ファイル継続同期、同時数・自動 quota 管理、provider 抽象、複数 provider、UI で月 cap 超過時の「続行/強制停止」選択、リモート core/GUI。`Transport` は現状 `crates/workbench-client/src/transport.rs:38` で Unix 実装のみ。これらを MVP に先取りしない。 |
+
+**close の失敗経路:** lead/host の close 二経路は現行実装で別々であり、共通 close service に寄せたうえで hook を一度だけ発火させるのが望ましい。DB 保存と remote stop の原子的成功は期待できないため、close record に stop pending を残し、startup recovery `crates/runtime/src/lanes.rs:426` と明示 retry から再実行する。close 処理を stop 成功まで無限にブロックしない。Provider stop の冪等性、失敗時に課金が続く場合の警告は実装前に定義する。
+
+### 10.5 言語別キャッシュ preset
+
+348 GiB のローカル共有プールを遠隔 lane に複製する前提を撤回し、evorch 固有パスを含まない名前付き「言語別 cache preset」を定義する。preset は初回ビルド後に保持する対象、容量上限、再利用条件、破棄方針を宣言し、project/language 単位で使えるものとする。MVP は Rust のみ、後に Node（package cache）、Python（wheel/download cache）、Go（module cache）等を追加できる型・設定にする。
+
+Rust preset の初期候補は Cargo registry と git source cache、および選択的 `target` である。evorch では fork Cargo が `${CARGO_HOME:-~/.cargo}/targets/` と `shared-deps/` を使い、upstream shell は checkout ごとの `target/` と sccache を使う（`docs/development.md:10–11,26–27,41–45`）。したがって汎用 preset は環境変数・toolchain・lockfile を cache key に含め、fork 固有 `targets/` を標準にしない。容量を超えたら古い成果物を GC し、巨大な `target` 全体を同期しない。
+
+保持先候補は provider の永続 disk（Sprites 100 GB 内。性能・tier・実単価の確認が必要）と、後続の圧縮 object storage。MVP は永続 disk 上で cache サイズ/復旧時間を測定する。費用は上記 Sprites の仮定単価だけで算術表示し、Rust cache 実容量、圧縮率、転送回数、object storage 単価は未測定・未確認のため見積総額に加算しない。言語横断の共有 cache service は MVP に作らない。
+
+### 10.6 追記の出典・既存記載との整合
+
+この追記で再利用した Sprites/Hetzner/Daytona/E2B 等の候補値は、添付 web_researcher 報告に記された公式原文・公式検索結果・前回メモの区別を保持する。今回確認分の取得日は **2026-12-04（UTC）**。出典性質は「公式原文（2026-12-04 確認）」「公式検索結果越し（2026-12-04 確認）」「前回メモ（2026-12-04 取得）」と区別する。価格は現行価格の保証ではない。Sprites の egress allow-list・試用条件・料金は一部検索結果越し、Hetzner の価格も一部検索結果越し、Daytona 条件も検索結果越しである。コード根拠は添付 explorer 報告の file:line を再掲したもので、リポジトリ現行実装の機能を意味しない。
+
+本追記は §1 の旧結論「固定費 Hetzner」「Spot VM」「SaaS 複数案」および §7 の旧段階案を削除しない。これらは前回の調査・議論時点の案として残し、**ユーザー回答後の今回の判断は §10 を優先**する。旧 §5.3 の「未コミット差分を含める暫定推奨」と §6.2 の「選択式 branch/PR 等」は、今回回答の既定（コミット済み追跡ファイルのみ、patch でローカル適用）により上書きされる。今回の目的は lane 全体の cloud 化であり、ビルドだけを送る §6.3 #1 は PoC の主対象ではない。
