@@ -420,6 +420,7 @@ impl CommandHost {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_new_thread(
         &self,
         project: &ProjectId,

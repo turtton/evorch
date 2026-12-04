@@ -264,7 +264,20 @@ impl Service {
         let mut document = self.store.read(&lock).map_err(|e| e.to_string())?;
         document.prune_threads(&*deleted);
         let before = document.clone();
-        let snapshot = self.repair_membership(&mut document.sidebar)?;
+        // The lane gets its first record now only when there is a setting to copy. Without one
+        // the lane stays unlisted until a client lists it, as before, and starts under the global
+        // setting: nothing can give its creator a setting in between, because every command
+        // lists the pending lanes (with the creator's value of that moment) before it applies.
+        let creator_pinned = document
+            .sidebar
+            .threads
+            .iter()
+            .any(|t| t.id == origin && t.sandbox_review.is_some());
+        let snapshot = if creator_pinned {
+            self.repair_membership(&mut document.sidebar)?
+        } else {
+            None
+        };
         let wrote = document != before;
         if wrote {
             self.store
