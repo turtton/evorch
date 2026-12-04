@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 
 mod quota;
 pub use quota::*;
+mod system_stats;
+pub use system_stats::{ByteUsage, MAX_CPU_BASIS_POINTS, SystemStats};
 mod usage;
 pub use usage::{
     GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
@@ -61,6 +63,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "diagnostics_operation_changed",
     "usage_changed",
     "provider_quotas_changed",
+    "system_stats_changed",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -420,6 +423,10 @@ pub enum DiagnosticsEvent {
     UsageChanged { change: UsageChange },
     /// Snapshot changed, including removal: replace the list by querying again.
     ProviderQuotasChanged {},
+    /// The core machine's load: one whole reading that replaces the last one.
+    /// Only a subscription of scope `all_with_system_stats` receives it, and
+    /// the core measures only while such a subscription exists.
+    SystemStatsChanged { stats: SystemStats },
 }
 
 impl DiagnosticsEvent {
@@ -428,6 +435,7 @@ impl DiagnosticsEvent {
             Self::DiagnosticsOperationChanged { view } => view.validate(),
             Self::UsageChanged { change } => change.validate(),
             Self::ProviderQuotasChanged {} => Ok(()),
+            Self::SystemStatsChanged { stats } => stats.validate(),
         }
     }
 }

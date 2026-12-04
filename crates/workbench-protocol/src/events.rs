@@ -38,6 +38,11 @@ pub struct EventCursor {
 pub enum SubscriptionScope {
     /// Core status, projects and pending questions and approvals everywhere.
     All,
+    /// Everything `All` covers, plus the core machine's load
+    /// (`DiagnosticsEvent::SystemStatsChanged`). The core measures only while
+    /// such a subscription exists; a client with no use for the reading
+    /// subscribes with `All`.
+    AllWithSystemStats,
     /// Authorized management notices. Details are only available via queries.
     Management,
     Project {

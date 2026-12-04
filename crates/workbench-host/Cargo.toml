@@ -18,6 +18,8 @@ futures-util = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
+# The core machine's CPU and memory for the footer; the other components stay off.
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 image = { workspace = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 workbench-protocol = { path = "../workbench-protocol" }
 workspace-state = { path = "../workspace-state" }

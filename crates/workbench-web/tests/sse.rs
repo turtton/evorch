@@ -214,6 +214,25 @@ async fn scope_is_passed_to_the_backend() {
 }
 
 #[tokio::test]
+async fn only_an_explicit_scope_asks_for_the_system_stats() {
+    for (uri, wanted) in [
+        ("/api/v1/events", SubscriptionScope::All),
+        ("/api/v1/events?scope=all", SubscriptionScope::All),
+        (
+            "/api/v1/events?scope=all_with_system_stats",
+            SubscriptionScope::AllWithSystemStats,
+        ),
+    ] {
+        let backend = Arc::new(FakeBackend::new());
+        let (subscription, _events) = subscription(cursor(1, 0));
+        backend.script_subscription(Ok(subscription));
+        let response = open(&router(&backend), uri).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(backend.subscribes()[0].1.scope, wanted, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn subscribe_errors_use_the_error_mapping() {
     let backend = Arc::new(FakeBackend::new());
     backend.script_subscription(Err(WorkbenchError::new(

@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use workbench_protocol::namespaces::diagnostics::{DiagnosticsEvent, SystemStats};
 use workbench_protocol::namespaces::{
     ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationEvent, ConversationQuery,
     ConversationReply, ExecutionEvent, ExecutionQuery, ExecutionReply, LifecycleEvent,
@@ -200,6 +201,12 @@ impl State {
     }
     fn publish(&mut self, event: UiEvent, limits: SubscriptionLimits) {
         self.publish_losing(event, Vec::new(), limits);
+    }
+    fn wants_system_stats(&self) -> bool {
+        self.subscribers.iter().any(|s| {
+            s.scope == SubscriptionScope::AllWithSystemStats
+                && s.queue.upgrade().is_some_and(|queue| queue.is_open())
+        })
     }
     /// Publishes `event`, which took the subject away from the scopes in
     /// `lost`. Their subscribers and cuts must already be revoked (see
@@ -405,6 +412,9 @@ pub struct Projection {
     bodies: Bodies,
     body_cursor: Mutex<BodyCursor>,
     bodies_wake: Arc<tokio::sync::Notify>,
+    /// Woken when a subscription of scope `all_with_system_stats` starts, so the system
+    /// stats sampler looks at the subscription table again. A wake is never a count.
+    system_stats_wake: Arc<tokio::sync::Notify>,
     cut_taken: AtomicBool,
     limits: SubscriptionLimits,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -564,6 +574,7 @@ impl Projection {
             bodies: Bodies::default(),
             body_cursor: Mutex::default(),
             bodies_wake: bodies_wake.clone(),
+            system_stats_wake: Arc::new(tokio::sync::Notify::new()),
             cut_taken: AtomicBool::new(false),
             limits,
             model_refresh: Mutex::default(),
@@ -1566,7 +1577,11 @@ impl Projection {
                 self.limits,
             );
         } else {
+            let wants_stats = subscriber.scope == SubscriptionScope::AllWithSystemStats;
             state.subscribers.push(subscriber);
+            if wants_stats {
+                self.system_stats_wake.notify_one();
+            }
         }
         Ok(subscription)
     }
@@ -1808,6 +1823,42 @@ impl ProjectionSource {
         Ok(())
     }
 
+    /// The handle the system stats sampler waits on: it is woken when a
+    /// subscription of scope `all_with_system_stats` starts. A wake says
+    /// nothing about how many subscribers exist; ask [`Self::system_stats_wanted`].
+    pub(crate) fn system_stats_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.projection.upgrade()?.system_stats_wake))
+    }
+
+    /// Whether a subscription of scope `all_with_system_stats` is registered,
+    /// its queue is alive and it has not ended. The subscription table is the
+    /// only source: connections and the Web delivery flag never count.
+    pub(crate) fn system_stats_wanted(&self) -> bool {
+        self.projection
+            .upgrade()
+            .is_some_and(|projection| projection.state.lock().unwrap().wants_system_stats())
+    }
+
+    /// Publish one reading to the subscribers that asked for it, and report
+    /// whether anyone was left to receive it. The demand is judged under the
+    /// same lock as the publication, so a reading nobody can receive is
+    /// dropped instead of entering the replay buffer.
+    pub(crate) fn publish_system_stats(&self, stats: SystemStats) -> bool {
+        let event = UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { stats });
+        if event.validate().is_err() {
+            return false;
+        }
+        let Some(projection) = self.projection.upgrade() else {
+            return false;
+        };
+        let mut state = projection.state.lock().unwrap();
+        if !state.wants_system_stats() {
+            return false;
+        }
+        state.publish(event, projection.limits);
+        true
+    }
+
     /// Recollect models after a source has durably changed data represented by
     /// the projection. This uses the same serialized refresh path as runtime
     /// event notifications.
@@ -1868,6 +1919,12 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
     }
 }
 fn matches_scope(models: &Models, scope: &SubscriptionScope, event: &UiEvent) -> bool {
+    if matches!(
+        event,
+        UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { .. })
+    ) {
+        return matches!(scope, SubscriptionScope::AllWithSystemStats);
+    }
     if event.ends_subscription()
         || matches!(
             event,
@@ -1899,7 +1956,7 @@ fn matches_scope(models: &Models, scope: &SubscriptionScope, event: &UiEvent) ->
         .collect();
     match scope {
         SubscriptionScope::Management => false,
-        SubscriptionScope::All => true,
+        SubscriptionScope::All | SubscriptionScope::AllWithSystemStats => true,
         SubscriptionScope::Thread { thread } => threads.contains(&thread),
         SubscriptionScope::Project { project } => threads.into_iter().any(|t| {
             models
@@ -1961,7 +2018,7 @@ fn snapshot_items(models: &Models, scope: &SubscriptionScope) -> Vec<SnapshotIte
             .values()
             .filter(|p| match scope {
                 SubscriptionScope::Management => false,
-                SubscriptionScope::All => true,
+                SubscriptionScope::All | SubscriptionScope::AllWithSystemStats => true,
                 SubscriptionScope::Project { project } => &p.id == project,
                 SubscriptionScope::Thread { thread } => models
                     .threads

@@ -3936,3 +3936,6 @@ mod corrupt_rows;
 
 #[path = "projection/compaction_tests.rs"]
 mod compaction_live;
+
+#[path = "projection/system_stats_tests.rs"]
+mod system_stats;

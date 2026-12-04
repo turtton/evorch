@@ -3484,7 +3484,7 @@ fn reroute_scopes() -> Vec<SubscriptionScope> {
 /// per scope rather than derived from the host's own routing.
 fn sees(scope: &SubscriptionScope, lead: Option<&str>) -> bool {
     match scope {
-        SubscriptionScope::All => true,
+        SubscriptionScope::All | SubscriptionScope::AllWithSystemStats => true,
         SubscriptionScope::Management => false,
         SubscriptionScope::Thread { thread } => {
             thread.as_str() == REQUESTER || Some(thread.as_str()) == lead

@@ -46,14 +46,21 @@ pub(crate) struct EventsQuery {
     after: Option<String>,
 }
 
-/// `all`, `project:<id>` or `thread:<id>`.
+/// `all`, `all_with_system_stats`, `management`, `project:<id>` or `thread:<id>`.
 pub fn parse_scope(text: &str) -> Result<SubscriptionScope, WorkbenchError> {
-    let bad = || WorkbenchError::invalid_request("scope must be all, project:<id> or thread:<id>");
+    let bad = || {
+        WorkbenchError::invalid_request(
+            "scope must be all, all_with_system_stats, management, project:<id> or thread:<id>",
+        )
+    };
     if text == "management" {
         return Ok(SubscriptionScope::Management);
     }
     if text == "all" {
         return Ok(SubscriptionScope::All);
+    }
+    if text == "all_with_system_stats" {
+        return Ok(SubscriptionScope::AllWithSystemStats);
     }
     let (kind, id) = text.split_once(':').ok_or_else(bad)?;
     match kind {
@@ -471,6 +478,10 @@ mod tests {
     #[test]
     fn scopes_parse() {
         assert_eq!(parse_scope("all").unwrap(), SubscriptionScope::All);
+        assert_eq!(
+            parse_scope("all_with_system_stats").unwrap(),
+            SubscriptionScope::AllWithSystemStats
+        );
         assert!(matches!(
             parse_scope("thread:t1").unwrap(),
             SubscriptionScope::Thread { .. }

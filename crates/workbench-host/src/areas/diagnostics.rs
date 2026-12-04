@@ -46,6 +46,7 @@ use workbench_protocol::{
 mod live;
 pub mod quota;
 pub mod read_ops;
+pub mod system_stats;
 mod usage;
 mod usage_notice;
 
@@ -123,6 +124,7 @@ impl DiagnosticsArea {
         };
         storage.observe_state_changes(&state_observer);
         let announce = source.clone();
+        system_stats::spawn(&tasks, source.clone(), &database);
         let started = tasks.spawn("usage-notices", move |mut stop| async move {
             notices
                 .run(

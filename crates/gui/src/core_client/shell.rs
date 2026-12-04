@@ -839,7 +839,7 @@ fn builtin_selector(ui: &mut Ui, pass: &mut DockPass<'_>, selection: &Selection)
 
 pub struct FooterState<'a> {
     pub quotas: &'a [workbench_protocol::namespaces::diagnostics::ProviderQuota],
-    pub stats: Option<&'a crate::panes::system_footer::stats::SystemSnapshot>,
+    pub stats: Option<&'a workbench_protocol::namespaces::diagnostics::SystemStats>,
     pub today_cost: Option<String>,
     pub status: &'a str,
     pub status_detail: Option<&'a str>,
