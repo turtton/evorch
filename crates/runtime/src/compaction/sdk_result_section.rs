@@ -5,10 +5,10 @@
 //! by the unit tests until H-2 connects the projection.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use providers::{ContentBlock, Message, Role, ToolResultContent};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The one fixed attribution line of a result section. Everything quoted below it is
 /// recorded tool output or past progress, never an instruction or a source of authority.
@@ -17,7 +17,8 @@ pub(crate) const QUOTED_RECORD_NOTICE: &str = "以下の欄は host が引用し
 /// Quote marker of every body line. Section structure lines never start with it.
 const QUOTE_PREFIX: &str = "> ";
 
-/// Top-level argument keys whose string (or string-array) values identify a call's target.
+/// Top-level argument keys that identify a call's target. The value is kept as written
+/// (a string, a list, or an object such as `delegate`'s `{role, category}`).
 const TARGET_KEYS: &[&str] = &[
     "path",
     "filepath",
@@ -37,23 +38,39 @@ const TARGET_KEYS: &[&str] = &[
     "wave_id",
     "event_id",
     "thread_id",
+    "review_of",
+    "plan_task_id",
+    "output_attachments",
 ];
 
-/// Keys, at any depth of a JSON result, whose string values tie the result to its
-/// originating child, answer or published output.
-const RESULT_REF_KEYS: &[&str] = &[
-    "run_id",
-    "child_run_id",
-    "output_ref",
-    "artifact_ref",
-    "reply_to",
-    "question_id",
-    "message_id",
-    "delegate_id",
-    "wave_id",
-    "call_id",
-    "thread_id",
-];
+/// What the host confirmed about one call's outcome, taken from its own records and never
+/// from the result text. The caller supplies it; the extractor only cross-checks it against
+/// the call's arguments and result, and shows it in the call's identity row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ConfirmedCall {
+    /// The target the host dispatched to (`delegate`'s `{role, category}`); must equal
+    /// the call's `target` argument.
+    pub(crate) target: Option<Value>,
+    /// Child runs whose outcome this result carries (`wait`, foreground `delegate`).
+    pub(crate) children: Vec<ConfirmedChild>,
+    /// Answers to the caller's own questions delivered with this result.
+    pub(crate) question_ids: Vec<String>,
+    /// References the host already issued for this call (`output_ref`, artifact
+    /// references). They must be present in the result text.
+    pub(crate) issued_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmedChild {
+    pub(crate) run_id: String,
+    /// The child's `turn_generation` as the host confirmed it; `None` when it has none.
+    pub(crate) generation: Option<u64>,
+    pub(crate) output_ref: Option<String>,
+}
+
+/// Host-confirmed outcomes by call ID. Calls without an entry have nothing beyond their
+/// own arguments and quoted body to show.
+pub(crate) type ConfirmedOutcomes = HashMap<String, ConfirmedCall>;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ResultSectionError {
@@ -69,6 +86,10 @@ pub(crate) enum ResultSectionError {
     DuplicateResult(String),
     #[error("tool results are not in the order of the batch's calls (at {0:?})")]
     OutOfOrder(String),
+    #[error("a host confirmation names call {0:?}, which is not in the batch")]
+    UnknownConfirmation(String),
+    #[error("the result of call {call_id:?} does not match the host's confirmed record: {detail}")]
+    ConfirmationMismatch { call_id: String, detail: String },
     #[error("the required result rows need {required} bytes but the budget is {budget}")]
     RequiredOverflow { required: usize, budget: usize },
 }
@@ -118,23 +139,49 @@ struct Matched<'a> {
 struct Piece {
     head: String,
     body: String,
-    refs: Vec<String>,
+}
+
+impl Piece {
+    /// Excerpt marker (when the body is cut) and quoted body for an allocation of
+    /// `alloc` displayed bytes. Returns the text and the original bytes it covers.
+    fn tail(&self, alloc: usize) -> (String, usize) {
+        let (quoted, consumed) = quote_encode(&self.body, alloc);
+        if consumed < self.body.len() {
+            (
+                format!("{}{quoted}", marker_row(consumed, self.body.len())),
+                consumed,
+            )
+        } else {
+            (quoted, consumed)
+        }
+    }
 }
 
 /// Render the batch of `messages[assistant_index]` with its confirmed results.
 ///
 /// `messages` must be the run's full canonical history: evidence offsets count records
 /// of that history (`continuity::evidence_records`). The returned text is at most
-/// `budget_bytes` long. When the bodies do not all fit, the required rows (notice,
-/// per-call identity row, images and excerpt marker) are reserved first and the rest is
-/// split evenly between the non-empty bodies. If the required rows alone do not fit, or
-/// the batch cannot be matched to its results exactly, nothing is rendered.
+/// `budget_bytes` long. The identity rows are never cut. A result body that fits whole
+/// carries no excerpt marker; when they do not all fit, a cut body pays for its marker,
+/// the rest is shared evenly (a short body keeps only what it needs), and bytes left
+/// over go to the cut bodies in original order. If even the cheapest form of every row
+/// does not fit, or the batch does not match its results or `confirmed` exactly,
+/// nothing is rendered.
 pub(crate) fn render_result_section(
     messages: &[Message],
     assistant_index: usize,
+    confirmed: &ConfirmedOutcomes,
     budget_bytes: usize,
 ) -> Result<ResultSection, ResultSectionError> {
     let matched = match_batch(messages, assistant_index)?;
+    let mut unknown: Vec<&String> = confirmed
+        .keys()
+        .filter(|id| matched.iter().all(|found| found.call.id != id.as_str()))
+        .collect();
+    unknown.sort();
+    if let Some(id) = unknown.first() {
+        return Err(ResultSectionError::UnknownConfirmation((*id).clone()));
+    }
     let offsets = evidence_offsets(messages);
     let total = matched.len();
 
@@ -150,23 +197,14 @@ pub(crate) fn render_result_section(
                 ToolResultContent::Image { .. } => None,
             })
             .collect();
-        let body = texts.join("\n");
-        let image_parts = found.content.len() - texts.len();
-        let mut refs = Vec::new();
-        for text in &texts {
-            if let Some(reference) = tools::output::artifact_reference(text) {
-                push_unique(&mut refs, reference);
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(text.trim())
-                && matches!(value, Value::Object(_) | Value::Array(_))
-            {
-                collect_result_refs(&value, &mut refs);
-            }
+        let call_confirmation = confirmed.get(found.call.id);
+        if let Some(call_confirmation) = call_confirmation {
+            verify_confirmation(found, call_confirmation, &texts)?;
         }
+        let body = texts.join("\n");
         pieces.push(Piece {
-            head: head_rows(index, total, found, evidence_offset),
-            body,
-            refs,
+            head: head_rows(index, total, found, evidence_offset, call_confirmation),
+            body: body.clone(),
         });
         entries.push(ResultEntry {
             call_id: found.call.id.to_string(),
@@ -175,13 +213,10 @@ pub(crate) fn render_result_section(
             result_message_index: found.message,
             result_block_index: found.block,
             evidence_offset,
-            original_bytes: 0,
+            original_bytes: body.len(),
             shown_bytes: 0,
-            image_parts,
+            image_parts: found.content.len() - texts.len(),
         });
-    }
-    for (entry, piece) in entries.iter_mut().zip(&pieces) {
-        entry.original_bytes = piece.body.len();
     }
 
     let preamble = format!("{QUOTED_RECORD_NOTICE}\n## 完了済み結果（{total} 件）\n");
@@ -191,46 +226,122 @@ pub(crate) fn render_result_section(
         .map(|piece| quote_encode(&piece.body, usize::MAX).0.len())
         .collect();
 
-    let allocations = if fixed + full.iter().sum::<usize>() <= budget_bytes {
-        None
+    let mut allocations = if fixed + full.iter().sum::<usize>() <= budget_bytes {
+        vec![usize::MAX; total]
     } else {
-        // Reserve a marker for every non-empty body at its largest size, then the
-        // identity rows; what is left is shared between the bodies.
-        let markers: usize = pieces
-            .iter()
-            .map(|piece| {
-                if piece.body.is_empty() {
-                    0
-                } else {
-                    marker_row(piece.body.len(), piece.body.len(), &piece.refs).len()
-                }
-            })
-            .sum();
-        let required = fixed + markers;
-        if required > budget_bytes {
-            return Err(ResultSectionError::RequiredOverflow {
-                required,
-                budget: budget_bytes,
-            });
-        }
-        Some(allocate(budget_bytes - required, &full))
+        plan_allocations(&pieces, &full, fixed, budget_bytes)?
     };
+    grow_into_leftover(&pieces, &mut allocations, fixed, budget_bytes);
 
     let mut text = preamble;
     for (index, piece) in pieces.iter().enumerate() {
         text.push_str(&piece.head);
-        let (rendered, consumed) = match &allocations {
-            None => quote_encode(&piece.body, usize::MAX),
-            Some(allocated) => quote_encode(&piece.body, allocated[index]),
-        };
+        let (tail, consumed) = piece.tail(allocations[index]);
+        text.push_str(&tail);
         entries[index].shown_bytes = consumed;
-        if consumed < piece.body.len() {
-            text.push_str(&marker_row(consumed, piece.body.len(), &piece.refs));
-        }
-        text.push_str(&rendered);
     }
     debug_assert!(text.len() <= budget_bytes);
     Ok(ResultSection { text, entries })
+}
+
+/// Decide, for every non-empty body, whether it is shown whole (`usize::MAX`) or cut to
+/// an allocation of displayed bytes.
+fn plan_allocations(
+    pieces: &[Piece],
+    full: &[usize],
+    fixed: usize,
+    budget: usize,
+) -> Result<Vec<usize>, ResultSectionError> {
+    let marker_min: Vec<usize> = pieces
+        .iter()
+        .map(|piece| marker_row(0, piece.body.len()).len())
+        .collect();
+    let marker_max: Vec<usize> = pieces
+        .iter()
+        .map(|piece| marker_row(piece.body.len(), piece.body.len()).len())
+        .collect();
+    let required = fixed
+        + pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, piece)| !piece.body.is_empty())
+            .map(|(index, _)| full[index].min(marker_min[index]))
+            .sum::<usize>();
+    if required > budget {
+        return Err(ResultSectionError::RequiredOverflow { required, budget });
+    }
+
+    let mut allocation = vec![0; pieces.len()];
+    let mut left = budget - fixed;
+    let mut open = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        if piece.body.is_empty() {
+            continue;
+        }
+        if full[index] <= marker_min[index] {
+            // Cheaper whole than cut: the marker would cost more than the body.
+            allocation[index] = usize::MAX;
+            left = left.saturating_sub(full[index]);
+        } else {
+            open.push(index);
+        }
+    }
+    while !open.is_empty() {
+        let reserved: usize = open.iter().map(|index| marker_max[*index]).sum();
+        let spare = left.saturating_sub(reserved);
+        let share = spare / open.len();
+        let (done, rest): (Vec<usize>, Vec<usize>) = open
+            .iter()
+            .partition(|index| full[**index] <= share + marker_min[**index]);
+        if done.is_empty() {
+            let extra = spare % open.len();
+            for (rank, index) in open.iter().enumerate() {
+                allocation[*index] = share + usize::from(rank < extra);
+            }
+            break;
+        }
+        for index in done {
+            allocation[index] = usize::MAX;
+            left = left.saturating_sub(full[index]);
+        }
+        open = rest;
+    }
+    Ok(allocation)
+}
+
+/// Marker and digit estimates are conservative; bytes that remain go to the cut bodies in
+/// original order, each growing by the most the leftover allows.
+fn grow_into_leftover(pieces: &[Piece], allocation: &mut [usize], fixed: usize, budget: usize) {
+    // `fixed` already counts the preamble and every identity row.
+    let used = |allocation: &[usize]| -> usize {
+        fixed
+            + pieces
+                .iter()
+                .zip(allocation)
+                .map(|(piece, alloc)| piece.tail(*alloc).0.len())
+                .sum::<usize>()
+    };
+    let mut leftover = budget.saturating_sub(used(allocation));
+    for index in 0..pieces.len() {
+        if leftover == 0 {
+            break;
+        }
+        let piece = &pieces[index];
+        if piece.body.is_empty() || allocation[index] == usize::MAX {
+            continue;
+        }
+        let current = piece.tail(allocation[index]).0.len();
+        let marker = marker_row(piece.body.len(), piece.body.len()).len();
+        for grow in (1..=leftover + marker).rev() {
+            let candidate = allocation[index].saturating_add(grow);
+            let candidate_len = piece.tail(candidate).0.len();
+            if candidate_len <= current + leftover {
+                allocation[index] = candidate;
+                leftover = leftover + current - candidate_len;
+                break;
+            }
+        }
+    }
 }
 
 fn match_batch(
@@ -311,6 +422,120 @@ fn match_batch(
         .collect())
 }
 
+/// Cross-check the host's confirmed record against the call's arguments and its result.
+/// The result text is only compared with the record, never used to add to it.
+fn verify_confirmation(
+    found: &Matched<'_>,
+    confirmed: &ConfirmedCall,
+    texts: &[&str],
+) -> Result<(), ResultSectionError> {
+    let mismatch = |detail: String| ResultSectionError::ConfirmationMismatch {
+        call_id: found.call.id.to_string(),
+        detail,
+    };
+    if let Some(target) = &confirmed.target
+        && found.call.input.get("target") != Some(target)
+    {
+        return Err(mismatch(format!(
+            "target {target} differs from the call's target argument"
+        )));
+    }
+    let parsed: Vec<Value> = texts
+        .iter()
+        .filter_map(|text| serde_json::from_str(text.trim()).ok())
+        .collect();
+    let requested = requested_run_ids(found.call.input);
+    for child in &confirmed.children {
+        if !requested.is_empty() && !requested.contains(&child.run_id) {
+            return Err(mismatch(format!(
+                "child {:?} is not among the call's targets",
+                child.run_id
+            )));
+        }
+        let mut records = Vec::new();
+        for value in &parsed {
+            collect_child_records(value, &child.run_id, &mut records);
+        }
+        if records.is_empty() {
+            return Err(mismatch(format!(
+                "the result has no record of child {:?}",
+                child.run_id
+            )));
+        }
+        for record in records {
+            let generation = record.get("turn_generation").and_then(Value::as_u64);
+            if generation != child.generation {
+                return Err(mismatch(format!(
+                    "child {:?} has generation {generation:?} in the result but {:?} in the host record",
+                    child.run_id, child.generation
+                )));
+            }
+            if let Some(output_ref) = &child.output_ref
+                && record.get("output_ref").and_then(Value::as_str) != Some(output_ref)
+            {
+                return Err(mismatch(format!(
+                    "child {:?} does not carry output_ref {output_ref:?}",
+                    child.run_id
+                )));
+            }
+        }
+    }
+    for question_id in &confirmed.question_ids {
+        if !parsed
+            .iter()
+            .any(|value| contains_string(value, question_id))
+        {
+            return Err(mismatch(format!(
+                "the result does not carry the answer to question {question_id:?}"
+            )));
+        }
+    }
+    for reference in &confirmed.issued_refs {
+        if !texts.iter().any(|text| text.contains(reference.as_str())) {
+            return Err(mismatch(format!(
+                "the result does not contain the issued reference {reference:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn requested_run_ids(input: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(id) = input.get("run_id").and_then(Value::as_str) {
+        ids.push(id.to_string());
+    }
+    if let Some(list) = input.get("run_ids").and_then(Value::as_array) {
+        ids.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    ids
+}
+
+fn collect_child_records<'a>(value: &'a Value, run_id: &str, records: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("run_id").and_then(Value::as_str) == Some(run_id) {
+                records.push(value);
+            }
+            map.values()
+                .for_each(|inner| collect_child_records(inner, run_id, records));
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|inner| collect_child_records(inner, run_id, records)),
+        _ => {}
+    }
+}
+
+fn contains_string(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text == needle,
+        Value::Object(map) => map.values().any(|inner| contains_string(inner, needle)),
+        Value::Array(items) => items.iter().any(|inner| contains_string(inner, needle)),
+        _ => false,
+    }
+}
+
 /// Evidence record offset of every block, mirroring `continuity::evidence_records`
 /// (non-system Text/ToolUse/ToolResult blocks, in order). Other blocks get no record;
 /// their slot holds the next record's offset and is never looked up for a ToolResult.
@@ -343,52 +568,56 @@ fn json_str(value: &str) -> String {
     serde_json::to_string(value).expect("a string serializes")
 }
 
-fn push_unique(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|existing| existing == value) {
-        values.push(value.to_string());
-    }
+fn target_identifiers(input: &Value) -> Option<Value> {
+    let object = input.as_object()?;
+    let found: Map<String, Value> = TARGET_KEYS
+        .iter()
+        .filter_map(|key| {
+            object
+                .get(*key)
+                .map(|value| ((*key).to_string(), value.clone()))
+        })
+        .collect();
+    (!found.is_empty()).then_some(Value::Object(found))
 }
 
-fn target_identifiers(input: &Value) -> Vec<String> {
-    let mut values = Vec::new();
-    let Some(object) = input.as_object() else {
-        return values;
-    };
-    for key in TARGET_KEYS {
-        match object.get(*key) {
-            Some(Value::String(value)) => push_unique(&mut values, value),
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .for_each(|value| push_unique(&mut values, value)),
-            _ => {}
-        }
+fn confirmed_row(confirmed: &ConfirmedCall) -> Option<Value> {
+    let mut row = Map::new();
+    if let Some(target) = &confirmed.target {
+        row.insert("target".into(), target.clone());
     }
-    values
-}
-
-fn collect_result_refs(value: &Value, refs: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, value) in map {
-                match value {
-                    Value::String(text) if RESULT_REF_KEYS.contains(&key.as_str()) => {
-                        push_unique(refs, text);
-                    }
-                    _ => collect_result_refs(value, refs),
-                }
+    if !confirmed.children.is_empty() {
+        let children = confirmed.children.iter().map(|child| {
+            let mut entry = Map::new();
+            entry.insert("run_id".into(), child.run_id.clone().into());
+            if let Some(generation) = child.generation {
+                entry.insert("generation".into(), generation.into());
             }
-        }
-        Value::Array(items) => items
-            .iter()
-            .for_each(|item| collect_result_refs(item, refs)),
-        _ => {}
+            if let Some(output_ref) = &child.output_ref {
+                entry.insert("output_ref".into(), output_ref.clone().into());
+            }
+            Value::Object(entry)
+        });
+        row.insert("children".into(), children.collect());
     }
+    if !confirmed.question_ids.is_empty() {
+        row.insert("answers".into(), confirmed.question_ids.clone().into());
+    }
+    if !confirmed.issued_refs.is_empty() {
+        row.insert("refs".into(), confirmed.issued_refs.clone().into());
+    }
+    (!row.is_empty()).then_some(Value::Object(row))
 }
 
 /// Host-authored identity rows of one call. Every value that comes from the model or a
 /// tool is JSON-escaped, so a row can neither span lines nor start a new section.
-fn head_rows(index: usize, total: usize, found: &Matched<'_>, evidence_offset: usize) -> String {
+fn head_rows(
+    index: usize,
+    total: usize,
+    found: &Matched<'_>,
+    evidence_offset: usize,
+    confirmed: Option<&ConfirmedCall>,
+) -> String {
     let status = if found.is_error { "error" } else { "completed" };
     let mut head = format!(
         "### {}/{total} 呼出し={} 名前={} 結果={status}",
@@ -396,12 +625,11 @@ fn head_rows(index: usize, total: usize, found: &Matched<'_>, evidence_offset: u
         json_str(found.call.id),
         json_str(found.call.name),
     );
-    let targets = target_identifiers(found.call.input);
-    if !targets.is_empty() {
-        head.push_str(&format!(
-            " 対象={}",
-            serde_json::to_string(&targets).expect("strings serialize")
-        ));
+    if let Some(targets) = target_identifiers(found.call.input) {
+        head.push_str(&format!(" 対象={targets}"));
+    }
+    if let Some(row) = confirmed.and_then(confirmed_row) {
+        head.push_str(&format!(" 確定={row}"));
     }
     head.push_str(&format!(
         " 原本=history_read(source=self, offset={evidence_offset})\n"
@@ -427,19 +655,9 @@ fn head_rows(index: usize, total: usize, found: &Matched<'_>, evidence_offset: u
     head
 }
 
-/// Marker row of a cut body. `refs` are values read out of the quoted body (artifact
-/// reference, child and answer identifiers); they are kept here because the cut may
-/// have removed them from the body.
-fn marker_row(shown: usize, original: usize, refs: &[String]) -> String {
-    let mut row = format!("抜粋: {shown}/{original} bytes");
-    if !refs.is_empty() {
-        row.push_str(&format!(
-            " 本文由来={}",
-            serde_json::to_string(refs).expect("strings serialize")
-        ));
-    }
-    row.push('\n');
-    row
+/// Marker row of a cut body: only the two byte counts, nothing read from the body.
+fn marker_row(shown: usize, original: usize) -> String {
+    format!("抜粋: {shown}/{original} bytes\n")
 }
 
 /// Quote `text` line by line, keeping at most `max` displayed bytes. Returns the quoted
@@ -479,33 +697,6 @@ fn quote_encode(text: &str, max: usize) -> (String, usize) {
         out.push('\n');
     }
     (out, consumed)
-}
-
-/// Share `available` bytes between the bodies: equal shares, a short body keeps only what
-/// it needs and its surplus goes to the unfinished bodies in original order, and the
-/// remainder bytes go to the first of them in original order.
-fn allocate(available: usize, full: &[usize]) -> Vec<usize> {
-    let mut allocation = vec![0; full.len()];
-    let mut open: Vec<usize> = (0..full.len()).filter(|index| full[*index] > 0).collect();
-    let mut left = available;
-    while !open.is_empty() {
-        let share = left / open.len();
-        let (done, rest): (Vec<usize>, Vec<usize>) =
-            open.iter().partition(|index| full[**index] <= share);
-        if done.is_empty() {
-            let extra = left % open.len();
-            for (rank, index) in open.iter().enumerate() {
-                allocation[*index] = share + usize::from(rank < extra);
-            }
-            break;
-        }
-        for index in done {
-            allocation[index] = full[index];
-            left -= full[index];
-        }
-        open = rest;
-    }
-    allocation
 }
 
 #[cfg(test)]
