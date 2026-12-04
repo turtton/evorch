@@ -16,6 +16,8 @@ pub mod rest;
 #[cfg(test)]
 mod adapter_tests;
 #[cfg(test)]
+mod host_tests;
+#[cfg(test)]
 mod reply_tests;
 #[cfg(test)]
 mod transport_tests;

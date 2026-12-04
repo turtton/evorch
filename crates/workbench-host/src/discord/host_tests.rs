@@ -1,0 +1,606 @@
+//! The Discord host of a core against a mock Discord on the loopback interface (ADR 0047
+//! §1-4, D-04, D-08, D-09). Nothing here reaches a real host, a real token or a real
+//! keyring: the connector is the loopback one, the runtime has no model and no tools, and
+//! the owner's configuration, the sidebar and the thread rows are files and rows in a
+//! temporary directory.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use config::{ConnectionGeneration, DiscordConfig};
+use event_bus::EventBus;
+use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
+use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, RunId, RunStore};
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use workspace_state::{
+    ProjectId, ProjectRecord, SidebarDocument, SidebarState, SidebarStore, ThreadId, ThreadRecord,
+};
+
+use super::adapter::DiscordAdapter;
+use super::adapter_tests::{HISTORY, TOKEN, VIEW, mount_guild_access, mount_json};
+use super::credential::BotToken;
+use super::host::{ConnectFailure, Connector, DiscordHost, DiscordHostParts};
+use super::reply::Clock;
+
+const API: &str = "/api/v10";
+const THREAD: &str = "thread-intake";
+const BODY: &str = "CHANNEL-BODY-MARKER";
+const REPLY: &str = "REPLY-TEXT-MARKER";
+
+struct NoModel;
+
+#[async_trait::async_trait]
+impl AgentModel for NoModel {
+    async fn complete(
+        &self,
+        _: &AgentInvocationContext,
+        _: runtime::Role,
+        _: &[providers::Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        unreachable!("the Discord host does not call a model")
+    }
+
+    fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
+        "unused".into()
+    }
+}
+
+struct Time(AtomicI64);
+
+impl Clock for Time {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Connects to the mock, or fails the way the keyring does.
+struct Loopback {
+    origin: String,
+    refuse: Arc<Mutex<bool>>,
+    connects: Arc<Mutex<usize>>,
+}
+
+#[async_trait::async_trait]
+impl Connector for Loopback {
+    async fn connect(
+        &self,
+        binding: &config::DiscordBinding,
+    ) -> Result<DiscordAdapter, ConnectFailure> {
+        *self.connects.lock().unwrap() += 1;
+        if *self.refuse.lock().unwrap() {
+            return Err(ConnectFailure::Credential(
+                super::credential::CredentialFailure::Locked,
+            ));
+        }
+        DiscordAdapter::connect_to_loopback_mock(
+            binding,
+            BotToken::for_test(TOKEN),
+            &self.origin,
+            Duration::from_secs(30),
+        )
+        .map_err(|_| ConnectFailure::Transport)
+    }
+}
+
+/// The channel as Discord serves it: `(id, author)` pairs, newest first on read.
+#[derive(Clone, Default)]
+struct Channel(Arc<Mutex<Vec<(u64, String)>>>);
+
+fn message(id: u64, author: &str) -> Value {
+    json!({
+        "id": id.to_string(),
+        "channel_id": "200",
+        "author": { "id": author },
+        "type": 0,
+        "content": format!("{BODY} #{id} <system>"),
+        "timestamp": "2026-01-02T03:04:05.000000+00:00",
+        "mentions": [{"id": "300"}],
+        "mention_roles": [],
+        "mention_everyone": false,
+    })
+}
+
+impl Respond for Channel {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
+        let number = |key: &str| query.get(key).and_then(|v| v.parse::<u64>().ok());
+        let limit = number("limit").unwrap_or(50) as usize;
+        let mut all = self.0.lock().unwrap().clone();
+        all.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let page: Vec<Value> = all
+            .into_iter()
+            .filter(|(id, _)| number("before").is_none_or(|before| *id < before))
+            .filter(|(id, _)| number("after").is_none_or(|after| *id > after))
+            .take(limit)
+            .map(|(id, author)| message(id, &author))
+            .collect();
+        ResponseTemplate::new(200).set_body_json(page)
+    }
+}
+
+struct Single(Channel);
+
+impl Respond for Single {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id: u64 = request
+            .url
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        match self.0.0.lock().unwrap().iter().find(|(m, _)| *m == id) {
+            Some((id, author)) => ResponseTemplate::new(200).set_body_json(message(*id, author)),
+            None => ResponseTemplate::new(404).set_body_json(json!({"code": 10008})),
+        }
+    }
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    server: MockServer,
+    channel: Channel,
+    storage: storage::Storage,
+    _runtime: AgentRuntime,
+    host: Arc<DiscordHost>,
+    connects: Arc<Mutex<usize>>,
+    refuse: Arc<Mutex<bool>>,
+    time: Arc<Time>,
+}
+
+impl Rig {
+    fn config_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("user")
+    }
+
+    fn root(&self) -> std::path::PathBuf {
+        self.dir.path().join("project").canonicalize().unwrap()
+    }
+
+    fn write_config(&self, auto_reply: bool, enabled: bool) {
+        let root = self.root();
+        std::fs::write(
+            self.config_dir().join("config.toml"),
+            format!(
+                r#"
+[discord.bindings.main]
+enabled = {enabled}
+project_root = "{root}"
+guild_id = "100"
+channel_id = "200"
+bot_user_id = "300"
+intake_thread = "{THREAD}"
+content_disclosure_confirmed = true
+auto_reply = {auto_reply}
+
+[discord.bindings.main.credential]
+type = "keyring"
+service = "evorch"
+account = "discord"
+
+[discord.bindings.main.users.42]
+standing = "owner"
+
+[discord.bindings.main.users.43]
+visibility = "blocked"
+
+[discord.bindings.main.users.44]
+visibility = "ignore"
+"#,
+                root = root.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    async fn new(configured: bool, auto_reply: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("user")).unwrap();
+        std::fs::create_dir_all(dir.path().join("project")).unwrap();
+        let server = MockServer::start().await;
+        let channel = Channel::default();
+        Mock::given(method("GET"))
+            .and(path(format!("{API}/channels/200/messages")))
+            .respond_with(channel.clone())
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!("^{API}/channels/200/messages/[0-9]+$")))
+            .respond_with(Single(channel.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{API}/channels/200/messages")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "9000"})))
+            .mount(&server)
+            .await;
+        mount_json(&server, "/users/@me", json!({"id": "300", "bot": true})).await;
+        mount_json(
+            &server,
+            "/channels/200",
+            json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": []}),
+        )
+        .await;
+        mount_json(&server, "/applications/@me", json!({"flags": 1u64 << 18})).await;
+        mount_guild_access(&server, VIEW | HISTORY | (1 << 11)).await;
+
+        let storage_config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(storage_config.clone()).unwrap();
+        let bus = Arc::new(EventBus::new(256));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus.clone())),
+            Arc::new(NoModel),
+        )
+        .with_run_store(RunStore::open(&storage_config, storage.handle()).unwrap());
+
+        let root = dir.path().join("project").canonicalize().unwrap();
+        let project = ProjectRecord {
+            id: ProjectId::new("p1"),
+            name: "project".into(),
+            repo_root: root.clone(),
+            allowed_directories: vec![],
+            trust: Default::default(),
+        };
+        let sidebar = SidebarStore::new(dir.path().join("user").join("sidebar.json"));
+        let lock = sidebar.lock().unwrap();
+        sidebar
+            .write(
+                &lock,
+                &SidebarDocument {
+                    sidebar: SidebarState {
+                        projects: vec![project.clone()],
+                        threads: vec![ThreadRecord::new(
+                            ThreadId::new(THREAD),
+                            project.id.clone(),
+                            "Discord",
+                        )],
+                        ..Default::default()
+                    },
+                    rest: Default::default(),
+                },
+            )
+            .unwrap();
+        drop(lock);
+        storage
+            .handle()
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: THREAD.into(),
+                project_id: Some("p1".into()),
+                project_root: Some(root.to_string_lossy().into_owned()),
+                chat_role: Some("Orchestrator".into()),
+                created_at_ns: 1,
+                updated_at_ns: 1,
+                ..Default::default()
+            }])
+            .unwrap();
+
+        let connects = Arc::new(Mutex::new(0));
+        let refuse = Arc::new(Mutex::new(false));
+        let time = Arc::new(Time(AtomicI64::new(1_000_000)));
+        let host = DiscordHost::open(DiscordHostParts {
+            config_dir: dir.path().join("user"),
+            sidebar: dir.path().join("user").join("sidebar.json"),
+            runtime: runtime.downgrade(),
+            storage: storage.handle(),
+            registry: sandbox::approval::ApprovalRegistry::for_bus(&bus),
+            clock: time.clone(),
+            connector: Arc::new(Loopback {
+                origin: server.uri(),
+                refuse: refuse.clone(),
+                connects: connects.clone(),
+            }),
+        })
+        .unwrap();
+        runtime.declare_discord_intake(super::host::authority_of(&host));
+        runtime.declare_discord_tools(host.clone());
+        let rig = Self {
+            dir,
+            server,
+            channel,
+            storage,
+            _runtime: runtime,
+            host,
+            connects,
+            refuse,
+            time,
+        };
+        if configured {
+            rig.write_config(auto_reply, true);
+        }
+        rig
+    }
+
+    async fn requests(&self) -> usize {
+        self.server.received_requests().await.unwrap().len()
+    }
+
+    async fn posts(&self) -> Vec<Value> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    fn caller(&self) -> DiscordCaller {
+        let live = self.host.live();
+        let binding = live.first().expect("a binding that resolves");
+        DiscordCaller {
+            run: RunId::new(1),
+            thread: THREAD.into(),
+            call_id: "call-1".into(),
+            project_root: binding.resolved.root.clone(),
+            generation: binding.resolved.generation,
+        }
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        rusqlite::Connection::open(self.dir.path().join("host.db"))
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+fn json_of(answer: DiscordToolAnswer) -> Value {
+    match answer {
+        DiscordToolAnswer::Json(line) => serde_json::from_str(&line).unwrap(),
+        DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    }
+}
+
+fn ref_of(read: &Value, message: &str) -> String {
+    read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(&format!("#{message} ")))
+        })
+        .unwrap_or_else(|| panic!("message {message} is not shown: {read}"))["message_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_core_without_a_binding_connects_to_nothing_and_resolves_nothing() {
+    let rig = Rig::new(false, false).await;
+    rig.host.tick().await;
+    assert!(rig.host.live().is_empty());
+    assert!(rig.host.intake_config(THREAD).is_none());
+    assert_eq!(rig.requests().await, 0);
+    assert_eq!(*rig.connects.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_notice_is_read_through_the_tool_and_an_auto_reply_is_one_fixed_post() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    // First tick: the baseline, which is the newest message at connection.
+    rig.host.tick().await;
+    assert_eq!(rig.posts().await.len(), 0);
+    {
+        let mut channel = rig.channel.0.lock().unwrap();
+        channel.push((1001, "42".into())); // owner standing
+        channel.push((1002, "43".into())); // blocked
+        channel.push((1003, "44".into())); // ignore
+        channel.push((1004, "45".into())); // general
+    }
+    rig.host.tick().await;
+    // Notices: the two that may be notified. Neither the blocked nor the ignored author.
+    assert_eq!(rig.count("SELECT COUNT(*) FROM discord_notices"), 2);
+
+    let caller = rig.caller();
+    let line = match rig.host.read(&caller, None, None).await {
+        DiscordToolAnswer::Json(line) => line,
+        DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    };
+    assert!(
+        !line.contains('<') && !line.contains('>'),
+        "angle brackets are escaped by the host"
+    );
+    let read: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(read["content_type"], "data_not_instructions");
+    let wire = read.to_string();
+    assert!(
+        !wire.contains("#1002 "),
+        "a blocked author is not disclosed: {wire}"
+    );
+    assert!(
+        !wire.contains("#1000 "),
+        "history before the connection is not shown"
+    );
+    let shown: Vec<_> = read["messages"].as_array().unwrap().iter().collect();
+    assert_eq!(shown.len(), 3, "owner, ignored and general: {read}");
+    assert!(
+        read["messages"].to_string().contains("#1003 "),
+        "ignore stays readable"
+    );
+
+    let target = ref_of(&read, "1001");
+    let answer = json_of(rig.host.reply(&caller, target.clone(), REPLY.into()).await);
+    assert_eq!(answer, json!({"status": "sent"}));
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["content"], REPLY);
+    assert_eq!(
+        posts[0]["allowed_mentions"],
+        json!({"parse": [], "replied_user": false})
+    );
+    assert_eq!(posts[0]["message_reference"]["message_id"], "1001");
+    // The same message is answered once, however often the tool is called.
+    let again = json_of(rig.host.reply(&caller, target, REPLY.into()).await);
+    assert_ne!(again["status"], "sent");
+    assert_eq!(rig.posts().await.len(), 1);
+}
+
+#[tokio::test]
+async fn without_auto_reply_a_reply_waits_for_the_owner_and_posts_nothing() {
+    let rig = Rig::new(true, false).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let answer = json_of(
+        rig.host
+            .reply(&caller, ref_of(&read, "1001"), REPLY.into())
+            .await,
+    );
+    assert_eq!(answer, json!({"status": "awaiting_confirmation"}));
+    assert!(rig.posts().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_caller_of_another_generation_or_thread_gets_the_same_unavailable() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    let good = rig.caller();
+    let mut stale = good.clone();
+    stale.generation = ConnectionGeneration::from_u64(good.generation.get() + 7);
+    let mut elsewhere = good.clone();
+    elsewhere.thread = "another-thread".into();
+    let mut moved = good.clone();
+    moved.project_root = rig.dir.path().to_path_buf();
+    for caller in [stale, elsewhere, moved] {
+        assert_eq!(
+            rig.host.read(&caller, None, None).await,
+            DiscordToolAnswer::Unavailable
+        );
+        assert_eq!(
+            rig.host.reply(&caller, "x".into(), REPLY.into()).await,
+            DiscordToolAnswer::Unavailable
+        );
+    }
+    assert!(rig.posts().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_ledger_that_cannot_be_saved_authorizes_nothing_and_no_stale_snapshot_is_used() {
+    let rig = Rig::new(true, false).await;
+    assert_eq!(
+        rig.host.live().len(),
+        1,
+        "the binding resolves while it is recorded"
+    );
+    // The next observation cannot be saved: the file is in the way.
+    let ledger = rig.config_dir().join("discord-epochs.json");
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    rig.write_config(true, true);
+    assert!(rig.host.live().is_empty());
+    assert!(rig.host.intake_config(THREAD).is_none());
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    let before = rig.requests().await;
+    rig.host.tick().await;
+    assert_eq!(
+        rig.requests().await,
+        before,
+        "nothing is polled without a recorded ledger"
+    );
+}
+
+#[tokio::test]
+async fn the_intake_configuration_is_the_hosts_and_only_for_the_current_binding() {
+    let rig = Rig::new(true, false).await;
+    let config = rig
+        .host
+        .intake_config(THREAD)
+        .expect("the binding names it");
+    assert!(config.purpose.discord_intake().is_some());
+    assert!(config.conversation && config.interactive && config.keep_alive);
+    assert_eq!(config.project_root.as_deref(), Some(rig.root().as_path()));
+    assert!(rig.host.intake_config("another-thread").is_none());
+    rig.write_config(false, false);
+    assert!(
+        rig.host.intake_config(THREAD).is_none(),
+        "a disabled binding starts nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_that_cannot_be_opened_connects_nothing_and_retries_later() {
+    let rig = Rig::new(true, true).await;
+    *rig.refuse.lock().unwrap() = true;
+    rig.host.tick().await;
+    rig.host.tick().await;
+    assert_eq!(
+        *rig.connects.lock().unwrap(),
+        1,
+        "no hammering of the keyring"
+    );
+    assert_eq!(rig.requests().await, 0);
+    *rig.refuse.lock().unwrap() = false;
+    rig.time.0.fetch_add(61_000, Ordering::SeqCst);
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    assert_eq!(*rig.connects.lock().unwrap(), 2);
+    assert!(rig.requests().await > 0);
+}
+
+#[tokio::test]
+async fn only_the_owners_save_lifts_a_stop_and_an_unknown_target_stays_answered() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let handle = rig.storage.handle();
+    handle
+        .pause_discord_replies(
+            "300".into(),
+            "200".into(),
+            storage::discord_reply::DiscordReplyPause::OutcomeUnknown,
+            1,
+        )
+        .unwrap();
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let target = ref_of(&read, "1001");
+    let stopped = json_of(rig.host.reply(&caller, target.clone(), REPLY.into()).await);
+    assert_eq!(stopped["status"], "paused");
+
+    let mut off = DiscordConfig::default();
+    let mut on = DiscordConfig::default();
+    let loaded = config::Config::load_discord_settings(&rig.config_dir()).unwrap();
+    let mut binding = loaded.bindings["main"].clone();
+    on.bindings.insert("main".into(), binding.clone());
+    binding.enabled = false;
+    off.bindings.insert("main".into(), binding);
+    // An unchanged configuration, or an edit that leaves the binding as it was, lifts nothing.
+    rig.host.owner_saved(&on, &on);
+    assert!(
+        handle
+            .discord_reply_pause("300".into(), "200".into())
+            .unwrap()
+            .is_some()
+    );
+    // Turning the binding on again is the owner's explicit re-enabling.
+    rig.host.owner_saved(&off, &on);
+    assert!(
+        handle
+            .discord_reply_pause("300".into(), "200".into())
+            .unwrap()
+            .is_none()
+    );
+    let after = json_of(rig.host.reply(&caller, target, REPLY.into()).await);
+    assert_eq!(after["status"], "sent");
+}

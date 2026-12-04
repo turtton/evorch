@@ -34,6 +34,8 @@ use storage::StorageHandle;
 use storage::discord_notice::DiscordPageProgress;
 use storage::discord_reply::DiscordReplyPause;
 use tokio::sync::Notify;
+use workbench_protocol::envelope::{Provenance, Surface};
+use workbench_protocol::ids::ClientId;
 use workspace_state::SidebarStore;
 
 use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, VerifyError};
@@ -324,40 +326,49 @@ impl DiscordHost {
         (connection.generation == caller.generation).then_some((connection, live))
     }
 
-    /// The owner saved the configuration with a verified local connection: a binding that
-    /// was not enabled and now is has its stopped replies lifted. Disabling a binding and
-    /// enabling it again is how the owner re-enables a stopped one.
+    /// The owner saved the configuration with a live verified local connection. Replies
+    /// that were stopped are lifted for a binding that was not enabled and now is, and for
+    /// one whose `auto_reply` was off and now is on: that is the owner's explicit
+    /// re-enabling. No other path lifts a stop, and a message whose POST may have gone out
+    /// is never answered again.
     pub fn owner_saved(&self, before: &DiscordConfig, after: &DiscordConfig) {
-        let was: std::collections::BTreeSet<_> = before
+        let key = |b: &DiscordBinding| (b.bot_user_id.to_string(), b.channel_id.to_string());
+        let enabled: std::collections::BTreeSet<_> = before
             .bindings
             .values()
             .filter(|b| b.enabled)
-            .map(|b| (b.bot_user_id.to_string(), b.channel_id.to_string()))
+            .map(key)
             .collect();
+        let automatic: std::collections::BTreeSet<_> = before
+            .bindings
+            .values()
+            .filter(|b| b.enabled && b.auto_reply)
+            .map(key)
+            .collect();
+        let owner = Provenance::human(
+            Surface::Desktop,
+            ClientId::new("verified-local-settings-save").expect("a fixed client id"),
+        );
         for binding in after.bindings.values().filter(|b| b.enabled) {
-            let key = (
-                binding.bot_user_id.to_string(),
-                binding.channel_id.to_string(),
-            );
-            if was.contains(&key) {
+            let (bot, channel) = key(binding);
+            let turned_on = !enabled.contains(&(bot.clone(), channel.clone()))
+                || (binding.auto_reply && !automatic.contains(&(bot.clone(), channel.clone())));
+            if !turned_on {
                 continue;
             }
-            if self
-                .storage
-                .reenable_discord_replies(key.0.clone(), key.1.clone())
-                .is_err()
-            {
-                tracing::warn!("the owner's re-enabling of Discord replies could not be recorded");
-                continue;
-            }
-            if let Some(connection) = self
+            let connection = self
                 .connections
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .values()
                 .find(|c| c.channel == binding.channel_id)
-            {
-                connection.reply.clear_fault();
+                .cloned();
+            let lifted = match connection {
+                Some(connection) => connection.reply.reenable_auto_reply(&owner).is_ok(),
+                None => false,
+            };
+            if !lifted && self.storage.reenable_discord_replies(bot, channel).is_err() {
+                tracing::warn!("the owner's re-enabling of Discord replies could not be recorded");
             }
         }
         self.wake.notify_one();
@@ -850,12 +861,7 @@ pub fn install(
             return None;
         }
     };
-    let weak = Arc::downgrade(&host);
-    runtime.declare_discord_intake(crate::discord_binding::BindingAuthority::new(move || {
-        weak.upgrade()
-            .map(|host| host.resolved())
-            .unwrap_or_default()
-    }));
+    runtime.declare_discord_intake(authority_of(&host));
     runtime.declare_discord_tools(host.clone());
     Some(host)
 }
@@ -888,4 +894,17 @@ pub(crate) fn intake_config(dir: &std::path::Path, thread: &str) -> Option<runti
     hosts_of(dir)
         .into_iter()
         .find_map(|host| host.intake_config(thread))
+}
+
+/// The runtime's authority question, answered from a fresh resolution of the owner's
+/// bindings each time.
+pub(crate) fn authority_of(
+    host: &Arc<DiscordHost>,
+) -> Arc<dyn runtime::discord_intake::DiscordIntakeAuthority> {
+    let weak = Arc::downgrade(host);
+    crate::discord_binding::BindingAuthority::new(move || {
+        weak.upgrade()
+            .map(|host| host.resolved())
+            .unwrap_or_default()
+    })
 }

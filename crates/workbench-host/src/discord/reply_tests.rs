@@ -1282,8 +1282,14 @@ async fn a_result_the_ledger_cannot_record_stops_this_core_until_the_owner_re_en
     assert_eq!(rig.pause(), None);
     assert_eq!(rig.reply(901).await, ReplyStatus::Paused);
     assert_eq!(rig.posts().await.len(), 1);
-    // Nothing was recorded as stopped, so there is nothing for the ledger to lift.
-    assert!(!rig.service.reenable_auto_reply(&owner()).unwrap());
+    // The reservation the failed recording left open is settled as unknown by the owner's
+    // re-enabling, so the message that may have been answered stays answered.
+    assert!(rig.service.reenable_auto_reply(&owner()).unwrap());
+    assert_eq!(
+        rig.attempts().iter().map(|a| a.state).collect::<Vec<_>>(),
+        [DiscordReplyAttemptState::Unknown]
+    );
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
     assert_eq!(rig.reply(901).await, ReplyStatus::Sent);
     assert_eq!(rig.posts().await.len(), 2);
 }

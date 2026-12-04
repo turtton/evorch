@@ -284,6 +284,16 @@ impl ReplyService {
             return Err(ReplyError::NotTheOwner);
         }
         let current = self.inner.binding.current().ok_or(ReplyError::NoBinding)?;
+        // A recording failure left this core's own reservations open, and the sweep that
+        // settles reservations only looks at other cores. Whatever may have been posted
+        // while the ledger could not be written becomes unknown first, so its targets stay
+        // answered and the stop it implies is the one the owner then lifts.
+        if self.inner.faulted.load(Ordering::Acquire) {
+            self.inner.storage.settle_orphaned_discord_replies(
+                format!("{}:reenable", self.inner.core_epoch),
+                self.inner.clock.now_ms(),
+            )?;
+        }
         let reenabled = self.inner.storage.reenable_discord_replies(
             current.binding.bot_user_id.to_string(),
             current.binding.channel_id.to_string(),
@@ -306,11 +316,6 @@ impl ReplyService {
             self.inner.clock.now_ms(),
         )?;
         Ok(())
-    }
-
-    /// The owner re-enabled replies through a verified local save: this core may send again.
-    pub fn clear_fault(&self) {
-        self.inner.faulted.store(false, Ordering::Release);
     }
 
     /// Hears what became of each reply the owner approved.
