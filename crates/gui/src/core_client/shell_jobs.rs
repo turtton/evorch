@@ -133,10 +133,17 @@ fn status(job: &ShellJobView) -> (String, Tone) {
         ShellJobState::Interrupted => ("interrupted".into(), Tone::Stopped),
     }
 }
-fn tone_color(visuals: &egui::Visuals, tone: Tone) -> egui::Color32 {
+/// The colour of a status word: the palette's `RUNNING` and `SUCCESS`, the same ones a thread
+/// phase, a plan task and a lane use for those states; a failure and a stop keep the theme's
+/// error and warning foregrounds.
+fn tone_color(
+    palette: &crate::theme::tokens::Palette,
+    visuals: &egui::Visuals,
+    tone: Tone,
+) -> egui::Color32 {
     match tone {
-        Tone::Running => visuals.hyperlink_color,
-        Tone::Success => egui::Color32::from_rgb(80, 180, 100),
+        Tone::Running => palette.RUNNING,
+        Tone::Success => palette.SUCCESS,
         Tone::Failure => visuals.error_fg_color,
         Tone::Stopped => visuals.warn_fg_color,
     }
@@ -144,7 +151,10 @@ fn tone_color(visuals: &egui::Visuals, tone: Tone) -> egui::Color32 {
 /// How a job stands, as words and the colour the list gives them.
 pub(crate) fn status_text(visuals: &egui::Visuals, job: &ShellJobView) -> (String, egui::Color32) {
     let (text, tone) = status(job);
-    (text, tone_color(visuals, tone))
+    (
+        text,
+        tone_color(&crate::theme::tokens::palette(), visuals, tone),
+    )
 }
 /// One line of a job's command, its first non-empty line, marked when more follows.
 pub(crate) fn command_line(job: &ShellJobView) -> String {
@@ -179,7 +189,7 @@ impl Row {
     fn layout(
         ctx: &egui::Context,
         font: &egui::FontId,
-        visuals: &egui::Visuals,
+        status_color: &dyn Fn(Tone) -> egui::Color32,
         text_color: egui::Color32,
         job: &ShellJobView,
         duration: Option<Duration>,
@@ -193,7 +203,7 @@ impl Row {
             let job = egui::text::LayoutJob::simple_singleline(text, font.clone(), color);
             ctx.fonts_mut(|fonts| fonts.layout_job(job))
         };
-        let status = layout(status, tone_color(visuals, tone));
+        let status = layout(status, status_color(tone));
         let seen = layout(seen, text_color);
         let left = width - 2.0 * ROW_PAD - status.size().x - seen.size().x - 2.0 * ROW_GAP;
         let tail = (left > 0.0).then(|| {
@@ -228,7 +238,7 @@ impl Row {
     }
 }
 /// The fill behind a selected row. The theme's selection fill is the accent in Graphite and the
-/// warning colour in High Contrast, which the status colours there match. Row text is the
+/// warning colour in High Contrast, which a stopped job's colour there matches. Row text is the
 /// palette's `TEXT`: the muted default falls under 3:1 on it in Tokyo Night.
 fn selected_fill(palette: &crate::theme::tokens::Palette) -> egui::Color32 {
     palette.ACTIVE_ROW
@@ -413,7 +423,7 @@ impl ShellJobsPanel {
                     let row = Row::layout(
                         ui.ctx(),
                         &font,
-                        ui.visuals(),
+                        &|tone| tone_color(&palette, ui.visuals(), tone),
                         palette.TEXT,
                         job,
                         catalog.duration(key),
@@ -466,7 +476,8 @@ impl ShellJobsPanel {
         {
             let (status, tone) = status(job);
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(tone_color(ui.visuals(), tone), status);
+                let palette = crate::theme::tokens::palette();
+                ui.colored_label(tone_color(&palette, ui.visuals(), tone), status);
                 if job.state == ShellJobState::Failed
                     && let Some(code) = job.exit_code
                 {

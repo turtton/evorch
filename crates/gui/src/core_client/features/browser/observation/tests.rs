@@ -1654,5 +1654,67 @@ fn no_note_tells_the_person_to_refresh() {
     assert!(!NOTE_CAPACITY.to_lowercase().contains("refresh"));
 }
 
+// Given: a run with a normal, a failed and a blocked activity line, in Graphite and Tokyo Night
+// When: it is watched before its first frame and again once a light page frame is shown
+// Then: both frames are saved to `EVORCH_CORE_CLIENT_CAPTURE` with `-observation-waiting-<preset>`
+// and `-observation-page-<preset>` on the stem, when that variable is set.
+#[test]
+fn observation_capture() {
+    use crate::theme::style::{ThemePreset, install_preset};
+    let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+        return;
+    };
+    for (name, preset) in [
+        ("graphite", ThemePreset::Graphite),
+        ("tokyo-night", ThemePreset::TokyoNight),
+    ] {
+        let mut rig = Rig::new(&["run-1"]);
+        install_preset(&rig.harness.ctx, preset);
+        rig.core.activity = vec![
+            ObservationActivity::Action {
+                label: "open https://example.test/a".into(),
+                error: None,
+            },
+            ObservationActivity::Action {
+                label: "click Submit".into(),
+                error: Some("element not found".into()),
+            },
+            ObservationActivity::Blocked("https://tracker.example/pixel".into()),
+            ObservationActivity::Action {
+                label: "scroll down".into(),
+                error: None,
+            },
+        ];
+        rig.click("run-1");
+        let save = |rig: &mut Rig, scene: &str| {
+            let mut file = std::path::PathBuf::from(&path);
+            let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
+            file.set_file_name(format!("{stem}-{scene}-{name}.png"));
+            rig.harness.render().unwrap().save(file).unwrap();
+        };
+        save(&mut rig, "observation-waiting");
+
+        let (width, height) = (360_usize, 200_usize);
+        let rgba = (0..width * height)
+            .flat_map(|at| {
+                if at / width < 30 {
+                    [40, 90, 200, 255]
+                } else {
+                    [244, 244, 238, 255]
+                }
+            })
+            .collect();
+        let mut page = frame(&scope("run-1"), 1, 1);
+        page.start.width = u32::try_from(width).unwrap();
+        page.start.height = u32::try_from(height).unwrap();
+        page.start.stride = page.start.width * 4;
+        page.start.total_bytes = u64::from(page.start.stride) * u64::from(page.start.height);
+        page.rgba = rgba;
+        rig.publish(rig.live_tag(), page);
+        rig.pump();
+        save(&mut rig, "observation-page");
+    }
+}
+
 mod band;
 mod cross;

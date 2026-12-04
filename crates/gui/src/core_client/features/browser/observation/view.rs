@@ -206,7 +206,8 @@ impl ObservationFeature {
                 if current.live {
                     ui.label(muted("Waiting for the first frame of this page..."));
                 }
-                activity_lines(ui, recent);
+                // No picture, so no dark overlay: the lines sit on the pane's own background.
+                activity_lines(ui, recent, palette().TEXT);
             }
         }
     }
@@ -220,8 +221,10 @@ fn overlay(ui: &mut egui::Ui, image: egui::Rect, recent: &[ObservationActivity])
     );
     ui.painter()
         .rect_filled(area, 0.0, egui::Color32::from_black_alpha(170));
+    // The one fixed pair: the page picture is arbitrary, so the dark scrim and white text are
+    // chosen against each other and not against the theme.
     ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink(6.0)), |ui| {
-        activity_lines(ui, recent);
+        activity_lines(ui, recent, egui::Color32::WHITE);
     });
 }
 
@@ -240,14 +243,125 @@ pub(super) fn activity_text(entry: &ObservationActivity) -> (String, bool) {
     }
 }
 
-fn activity_lines(ui: &mut egui::Ui, recent: &[ObservationActivity]) {
+/// The activity lines in `normal`; a failed or blocked line is the theme's error colour.
+fn activity_lines(ui: &mut egui::Ui, recent: &[ObservationActivity], normal: egui::Color32) {
     for entry in recent {
         let (text, failed) = activity_text(entry);
         let color = if failed {
             ui.visuals().error_fg_color
         } else {
-            egui::Color32::WHITE
+            normal
         };
         ui.add(egui::Label::new(egui::RichText::new(text).color(color).monospace()).truncate());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{
+        style::{ThemePreset, install_preset, visuals_for},
+        tokens::install_palette,
+    };
+    use egui_kittest::Harness;
+
+    fn activity() -> Vec<ObservationActivity> {
+        vec![
+            ObservationActivity::Action {
+                label: "click ok".into(),
+                error: None,
+            },
+            ObservationActivity::Action {
+                label: "type name".into(),
+                error: Some("no such field".into()),
+            },
+            ObservationActivity::Blocked("https://blocked.example".into()),
+        ]
+    }
+
+    /// The colour each line was painted in, keyed by its text.
+    fn painted(harness: &Harness<'_>) -> Vec<(String, egui::Color32)> {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_string(),
+                    text.galley.job.sections[0].format.color,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn colour_of(painted: &[(String, egui::Color32)], line: &str) -> egui::Color32 {
+        painted
+            .iter()
+            .find(|(text, _)| text == line)
+            .unwrap_or_else(|| panic!("{line:?} was not painted: {painted:?}"))
+            .1
+    }
+
+    // Given: every preset and a picture-less pane with activity / When: it is drawn
+    // Then: a normal line is the preset's `TEXT`, which reads on its background, and a failed or
+    // blocked line is its error colour.
+    #[test]
+    fn without_a_picture_a_normal_line_is_the_theme_text_in_every_preset() {
+        for preset in [
+            ThemePreset::Graphite,
+            ThemePreset::HighContrast,
+            ThemePreset::TokyoNight,
+        ] {
+            let (palette, visuals) = (preset.palette(), visuals_for(preset));
+            install_palette(palette);
+            let lines = activity();
+            let mut harness = Harness::new_ui(move |ui| {
+                install_preset(ui.ctx(), preset);
+                activity_lines(ui, &lines, palette.TEXT);
+            });
+            harness.run();
+            let painted = painted(&harness);
+            assert_eq!(colour_of(&painted, "click ok"), palette.TEXT, "{preset:?}");
+            for failed in [
+                "type name failed: no such field",
+                "blocked https://blocked.example",
+            ] {
+                assert_eq!(colour_of(&painted, failed), visuals.error_fg_color);
+            }
+        }
+    }
+
+    // Given: a picture's overlay in every preset / When: it is drawn
+    // Then: the normal line stays white on the dark scrim whatever the theme, and failures keep
+    // the error colour.
+    #[test]
+    fn over_a_picture_a_normal_line_stays_white_in_every_preset() {
+        for preset in [
+            ThemePreset::Graphite,
+            ThemePreset::HighContrast,
+            ThemePreset::TokyoNight,
+        ] {
+            let visuals = visuals_for(preset);
+            install_palette(preset.palette());
+            let lines = activity();
+            let mut harness = Harness::new_ui(move |ui| {
+                install_preset(ui.ctx(), preset);
+                let image =
+                    egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0));
+                overlay(ui, image, &lines);
+            });
+            harness.run();
+            let painted = painted(&harness);
+            assert_eq!(
+                colour_of(&painted, "click ok"),
+                egui::Color32::WHITE,
+                "{preset:?}"
+            );
+            assert_eq!(
+                colour_of(&painted, "type name failed: no such field"),
+                visuals.error_fg_color
+            );
+        }
     }
 }

@@ -624,6 +624,15 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
         </div>
         <span class="tok">PR 状態（pull_request_widgets.rs glyph_style）: <b>SUCCESS</b> / <b>ERROR_FG</b> / <b>RUNNING</b> / <b>MERGED_FG</b> / <b>TEXT_MUTED</b>。色だけに頼らずアイコンと語を併記</span>
       </div>
+      <div class="specimen">
+        <div class="row-flex">
+          <span class="small" style="color:var(--RUNNING)">running</span>
+          <span class="small" style="color:var(--SUCCESS)">exit 0</span>
+          <span class="small" style="color:var(--ERROR_FG)">exit 1</span>
+          <span class="small" style="color:var(--WARNING_FG)">interrupted</span>
+        </div>
+        <span class="tok">シェルジョブ（shell_jobs.rs tone_color）: <b>RUNNING</b> / <b>SUCCESS</b> / <b>ERROR_FG</b> / <b>WARNING_FG</b>。plan の Interrupted も <b>WARNING_FG</b>。割当は §7.2</span>
+      </div>
     </div>
   </div>
 
@@ -763,7 +772,7 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
   </div>
 
   <div class="sec">
-    <h3>テーマ外の固定パレット <small>terminal/colors.rs ANSI・panes/usage_widgets.rs・shell_jobs.rs（テーマ切替で変わらない）</small></h3>
+    <h3>テーマ外の固定パレット <small>terminal/colors.rs ANSI・panes/usage_widgets.rs（テーマ切替で変わらない）</small></h3>
     <div class="grid">
       <div class="specimen">
         <div class="strip" aria-label="ANSI 0-15">
@@ -780,10 +789,6 @@ body:has(#w-dark:checked) .web .only-d { display: inline; }
           <i style="background:#104281"></i><i style="background:#1c5cab"></i><i style="background:#2a78d6"></i><i style="background:#5598e7"></i><i style="background:#86b6ef"></i><i style="background:#b7d3f6"></i>
         </div>
         <span class="tok">Usage SERIES 8 色 / SEQUENTIAL 6 段（凡例 swatch 10×10・角丸 2）</span>
-      </div>
-      <div class="specimen">
-        <div class="row-flex"><span class="dot" style="--c:#50b464"></span><span style="color:#50b464">Shell job success</span></div>
-        <span class="tok">shell_jobs.rs Tone::Success 固定 #50b464（共通 <b>SUCCESS</b> とは別値）</span>
       </div>
     </div>
   </div>
