@@ -147,6 +147,47 @@ fn only_an_approved_proposal_becomes_visible_and_none_touches_a_lesson() {
     }
 }
 
+/// A reviewer that rejects a change because its text records what was removed (a history note
+/// instead of the current guidance) leaves no trace a person could see or open, and does not
+/// hold the file back from the next review.
+#[test]
+fn a_proposal_rejected_for_history_wording_is_in_neither_the_list_nor_the_detail() {
+    let noted = || {
+        let mut edits = deletion();
+        edits[0].text = "Removed: the repeated formatter paragraph.\n\n".into();
+        operation(LessonOperationKind::FileEdit, draft(edits))
+    };
+    // The same change, approved, shows which id it would have had.
+    let approved = Fixture::new();
+    assert!(staged(&approved, vec![noted()]));
+    reviewed_and_published(&approved, vec![decision(MemoryStatus::Promoted)]);
+    let id = only_proposal(&approved).id;
+
+    let rejected = Fixture::new();
+    assert!(staged(&rejected, vec![noted()]));
+    reviewed_and_published(
+        &rejected,
+        vec![LearningReviewDecision {
+            status: MemoryStatus::Rejected,
+            rationale: "the text records what was removed instead of what holds now".into(),
+        }],
+    );
+    assert!(proposals(&rejected).is_empty(), "not in the list");
+    assert_eq!(
+        rejected.db().file_proposal("project", &id).unwrap(),
+        None,
+        "not in the detail"
+    );
+    assert!(
+        rejected
+            .db()
+            .file_target_holds("project")
+            .unwrap()
+            .is_empty(),
+        "and it holds no file back from a later review"
+    );
+}
+
 #[test]
 fn a_failed_job_publishes_no_proposal() {
     let f = Fixture::new();

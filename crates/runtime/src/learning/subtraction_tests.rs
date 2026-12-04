@@ -144,6 +144,63 @@ async fn done_and_goal_jobs_cannot_submit_retire_replace_or_merge() {
 }
 
 #[tokio::test]
+async fn done_and_goal_jobs_cannot_submit_file_edits_or_advisories() {
+    use super::files::ParagraphEdit;
+    let fixture = Fixture::new();
+    let (caller, config) = (RunId::new(61), extract_config());
+    // A Done or goal job freezes conversation evidence only: no lessons and no files.
+    seed(&fixture, caller, boundary_snapshot(&fixture, None));
+    fixture
+        .runtime
+        .inspect_learning_source(caller, &config, inspect(Some("run-2")))
+        .unwrap();
+    for (operation, edits) in [
+        (
+            LessonChange::FileEdit,
+            vec![ParagraphEdit {
+                start: 0,
+                end: 1,
+                text: String::new(),
+            }],
+        ),
+        (LessonChange::Advisory, Vec::new()),
+    ] {
+        let error = fixture
+            .runtime
+            .stack_lesson_candidate(
+                caller,
+                &config,
+                StackCandidateArgs {
+                    operation,
+                    evidence_refs: refs_with(&[]),
+                    target: Some("f0".into()),
+                    edits,
+                    reason: "the paragraph repeats another".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("only a boundary or manual learning job can change instruction files"),
+            "{operation:?}: {error}"
+        );
+    }
+    // Nothing was staged: the same job still adds a lesson.
+    fixture
+        .runtime
+        .stack_lesson_candidate(
+            caller,
+            &config,
+            StackCandidateArgs {
+                content: "Verify child outcomes".into(),
+                evidence_refs: refs_with(&[]),
+                scope: Some(LessonScope::Project),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+#[tokio::test]
 async fn a_change_must_cite_the_exact_unfavored_unconsumed_lessons_it_consumes() {
     let fixture = Fixture::new();
     let (caller, config) = (RunId::new(61), extract_config());

@@ -717,3 +717,112 @@ async fn a_saved_lane_closed_after_a_restart_is_filed_under_its_own_project_or_n
             .unwrap()
     );
 }
+
+/// The instruction files a lane's close offers for review come from the project's canonical
+/// root, found from the lane's own project, and never from the run's sandbox or worktree
+/// copy that the core mounts for its runs.
+#[tokio::test]
+async fn a_lane_close_offers_the_canonical_roots_files_and_never_a_worktree_copy() {
+    use runtime::learning_boundary::BoundaryOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("canonical-files.db"),
+        ..Default::default()
+    };
+    let project = tempfile::tempdir().unwrap();
+    let canonical = project.path().canonicalize().unwrap();
+    std::fs::write(
+        canonical.join("AGENTS.md"),
+        "Run the formatter.\n\nTag releases.\n",
+    )
+    .unwrap();
+    let worktree = tempfile::tempdir().unwrap();
+    std::fs::write(
+        worktree.path().join("AGENTS.md"),
+        "A worktree copy.\n\nNot the project's file.\n",
+    )
+    .unwrap();
+
+    let mut f = stored_runtime(&config, None);
+    let lead = f
+        .runtime
+        .delegate_chat(
+            "placed-lead",
+            Role::Orchestrator,
+            "coordinate".into(),
+            RunConfig {
+                project_root: Some(canonical.clone()),
+                ..lead_config(None)
+            },
+        )
+        .unwrap();
+    waiting(&mut f.events, lead).await;
+    let opened = command(&mut f, lead, "open:placed-lead").await;
+    assert_eq!(opened["created"], true, "{opened}");
+    let lane_root: RunId = opened["root_run_id"].as_str().unwrap().parse().unwrap();
+    waiting(&mut f.events, lane_root).await;
+    let lane = opened["lane_id"].as_str().unwrap().to_owned();
+    for run in [lane_root, lead] {
+        f.runtime.cancel(run).unwrap();
+    }
+    for run in [lane_root, lead] {
+        f.runtime.wait(run).await.unwrap();
+    }
+    drop(f);
+
+    let worktree_root = worktree.path().to_path_buf();
+    let g = stored_runtime_with(&config, None, |runtime, store| {
+        runtime
+            .with_sandbox_root(worktree_root)
+            .with_project_slugs(Arc::new(|root| {
+                format!("slug:{}", root.file_name().unwrap().to_string_lossy())
+            }))
+            .with_learning(runtime::memory_queue::LearningSettings {
+                writer: store.handle(),
+                storage: config.clone(),
+                project: "startup-project".into(),
+                quick: runtime::ModelPreference {
+                    profile: "quick".into(),
+                    model: None,
+                    reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                },
+            })
+            .with_self_improvement(runtime::self_improvement::ImprovementSettings {
+                writer: store.handle(),
+                project: "startup-project".into(),
+                policy: runtime::self_improvement::ImprovementPolicy {
+                    auto_on_boundaries: true,
+                    ..Default::default()
+                },
+            })
+    });
+    let mut results = g.runtime.subscribe_boundary_results();
+    human_closes(&g, &lane, true);
+    let closed = results.recv().await.unwrap();
+    let BoundaryOutcome::Admitted { task_id } = closed.outcome else {
+        panic!("the lane's close is learned from: {:?}", closed.outcome);
+    };
+    let evidence = g
+        .runtime
+        .learning_job_queue()
+        .unwrap()
+        .evidence(&task_id)
+        .unwrap()
+        .unwrap();
+    let snapshot: Value = serde_json::from_str(&evidence.evidence_json).unwrap();
+    let files = snapshot["files"]["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0]["target"]["key"], "AGENTS.md");
+    assert_eq!(
+        files[0]["target"]["path"],
+        canonical.join("AGENTS.md").to_string_lossy().as_ref()
+    );
+    assert_eq!(files[0]["content"], "Run the formatter.\n\nTag releases.\n");
+    assert!(
+        !evidence.evidence_json.contains("A worktree copy"),
+        "nothing of the mounted worktree reaches the job"
+    );
+    g.runtime.join_learning_tasks().await.unwrap();
+}
