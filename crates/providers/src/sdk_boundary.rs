@@ -433,6 +433,12 @@ impl ClaimedBoundary {
         self.boundary.facts()
     }
 
+    /// The finding recorded against the boundary, if any.
+    #[must_use]
+    pub fn diagnosis(&self) -> Option<BoundaryDiagnosis> {
+        self.boundary.diagnosis()
+    }
+
     /// Records `finding` against the boundary's restart and returns it. Only the first
     /// finding is kept: it is the one that refused the attempt.
     pub fn diagnose(&self, finding: Finding) -> BoundaryDiagnosis {

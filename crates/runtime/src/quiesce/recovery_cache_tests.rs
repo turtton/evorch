@@ -24,6 +24,8 @@ struct WaitModel {
     inputs: Mutex<BTreeMap<String, Vec<ProviderInput>>>,
     /// The continuation boundary each request of a run carried, in request order.
     boundaries: Mutex<BTreeMap<String, Vec<Option<Vec<BoundaryFactKind>>>>>,
+    /// Fails the root's next request after its first, once, as a refused attempt would.
+    fail_next: AtomicBool,
 }
 #[async_trait::async_trait]
 impl AgentModel for WaitModel {
@@ -97,6 +99,11 @@ impl AgentModel for WaitModel {
             && !self.requested_wait.swap(true, Ordering::SeqCst);
         if invocation.run_id == root.to_string() && !first {
             self.parent_resumed.notify_one();
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(RuntimeError::Model {
+                    reason: "injected failure".into(),
+                });
+            }
         }
         if child.is_some_and(|child| invocation.run_id == child.to_string()) {
             self.child_entered.notify_one();
@@ -188,6 +195,7 @@ enum ResumePath {
     RetainedQuestionSend,
     RetainedStop,
     RetainedShutdown,
+    FailedAttemptThenContinue,
 }
 
 const ARCHIVED: &str = "archived-wait-cache";
@@ -238,6 +246,7 @@ async fn assert_recovery_cache(path: ResumePath) {
         parent_resumed: Notify::new(),
         inputs: Mutex::default(),
         boundaries: Mutex::default(),
+        fail_next: AtomicBool::new(matches!(path, ResumePath::FailedAttemptThenContinue)),
     });
     let runtime = process(&config, &storage, model.clone());
     let mut events = runtime.shared.bus.subscribe();
@@ -293,6 +302,42 @@ async fn assert_recovery_cache(path: ResumePath) {
     }
     if child.is_some() {
         model.child_entered.notified().await;
+    }
+    // A run the handoff never captured: it ended before the restart and is continued after it.
+    let independent = matches!(
+        path,
+        ResumePath::Activate | ResumePath::FailedAttemptThenContinue
+    )
+    .then(|| {
+        let chat = RunConfig {
+            project_root: Some(project.clone()),
+            conversation: true,
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        };
+        let other = runtime
+            .delegate_chat(
+                "independent-chat",
+                Role::Worker,
+                "other work".into(),
+                chat.clone(),
+            )
+            .unwrap();
+        (other, chat)
+    });
+    if let Some((other, _)) = &independent {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(event.kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id, to: AgentRunPhase::Waiting, ..
+            }) if run_id == other.to_string())
+            {
+                break;
+            }
+        }
+        runtime.cancel(*other).unwrap();
+        let _ = runtime.wait(*other).await;
     }
     let mut changed = runtime.shared.quiesce.subscribe();
     runtime.request_quiesce();
@@ -560,6 +605,53 @@ async fn assert_recovery_cache(path: ResumePath) {
             let evidence = graph_evidence(&config);
             model.parent_resumed.notified().await;
             assert_eq!(graph_evidence(&config), evidence);
+            if let Some((other, chat)) = &independent {
+                let mut events = runtime.shared.bus.subscribe();
+                runtime
+                    .continue_goal(*other, "go on".into(), chat.clone())
+                    .unwrap();
+                // Neither the capture nor the activation named it: no restart is its fact.
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if matches!(event.kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                        run_id, to: AgentRunPhase::Waiting, ..
+                    }) if run_id == other.to_string())
+                    {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    model.boundaries.lock().unwrap()[&other.to_string()],
+                    [None, None],
+                    "a run on the same successor that no activation named"
+                );
+            }
+            if matches!(path, ResumePath::FailedAttemptThenContinue) {
+                // The first request after the restart was refused: the run ended in Error.
+                // Continue it in the same core.
+                let _ = runtime.wait(root).await;
+                runtime
+                    .continue_goal(root, "human Continue".into(), current.clone())
+                    .unwrap();
+                model.parent_resumed.notified().await;
+                let boundaries = model.boundaries.lock().unwrap()[&root.to_string()].clone();
+                assert_eq!(boundaries.len(), 3, "{boundaries:?}");
+                assert_eq!(
+                    boundaries[1],
+                    Some(vec![BoundaryFactKind::Planned, BoundaryFactKind::Seal])
+                );
+                let again = boundaries[2].clone().unwrap_or_default();
+                assert!(
+                    !again.contains(&BoundaryFactKind::Planned)
+                        && !again.contains(&BoundaryFactKind::Cold),
+                    "the restart was used up by the refused attempt: {again:?}"
+                );
+                runtime.cancel(root).unwrap();
+                let _ = runtime.wait(root).await;
+                drop(runtime);
+                storage.close();
+                return;
+            }
             assert!(runtime.list_agents().iter().any(|a| Some(a.run_id) == child
                 && matches!(
                     a.phase,
@@ -581,17 +673,17 @@ async fn assert_recovery_cache(path: ResumePath) {
     }
     assert_eq!(inputs[&root.to_string()].len(), 2);
     let boundaries = model.boundaries.lock().unwrap().clone();
-    // The restored run's first request carries what its restart established and nothing else.
-    // After a planned activation that is the planned restart and the seal of the wait. After
-    // the interrupted activation, a human Continue released the wait (no seal) and the process
-    // serving it adopted no handoff for the run, so its restart is a cold one. The request
-    // before the restart and every later one carry no boundary.
+    // The restored run's first request carries what its own activation established and nothing
+    // else. After a planned activation that is the planned restart and the seal of the wait.
+    // After the interrupted activation, a human Continue released the wait (no seal) and no
+    // activation named the run, so it carries no restart at all. The request before the
+    // restart and every later one carry no boundary.
     let expected = if human_after_c3 {
-        vec![BoundaryFactKind::Cold]
+        None
     } else {
-        vec![BoundaryFactKind::Planned, BoundaryFactKind::Seal]
+        Some(vec![BoundaryFactKind::Planned, BoundaryFactKind::Seal])
     };
-    assert_eq!(boundaries[&root.to_string()], [None, Some(expected)]);
+    assert_eq!(boundaries[&root.to_string()], [None, expected]);
     let after = &inputs[&root.to_string()][1];
     assert_eq!(after.profile, before.profile);
     assert_eq!(after.protocol, before.protocol);
@@ -841,4 +933,9 @@ async fn assert_retained_shutdown(
         Some(committed)
     );
     assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
+}
+
+#[tokio::test]
+async fn a_restart_boundary_is_not_declared_again_when_a_refused_run_is_continued() {
+    assert_recovery_cache(ResumePath::FailedAttemptThenContinue).await;
 }

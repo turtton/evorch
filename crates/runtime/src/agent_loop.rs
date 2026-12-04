@@ -632,20 +632,18 @@ pub(crate) async fn run_agent(
         .runtime()
         .and_then(|runtime| runtime.shared.quiesce.provider_input(state.task.run_id));
     state.provider_request_started = state.last_provider_input.is_some();
-    let mut consumed_tools = None;
     if let Some(runtime) = state.runtime() {
-        consumed_tools = runtime
+        let handoff = runtime
             .shared
             .handoff_tool_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&state.task.run_id)
-            .cloned();
+            .contains_key(&state.task.run_id);
         state.cache_observation = providers::cache_observation::AgentCacheObservation::restore(
             cache_snapshot.as_ref(),
             state.task.run_id.to_string(),
             runtime.shared.boot_id.clone(),
-            consumed_tools.is_some(),
+            handoff,
         );
     }
     if let Some(input) = &state.last_provider_input {
@@ -708,26 +706,7 @@ pub(crate) async fn run_agent(
     state.benchmark_checked = benchmark_replay;
     state.benchmark_replay = benchmark_replay;
     state.recovery_waits = recovery_waits;
-    let saved_marks = state.cache_observation.pending_marks();
-    let restart = crate::sdk_boundary::restart_fact(
-        state.cache_observation.restored_by_other_process(),
-        consumed_tools.as_ref(),
-        state.runtime().and_then(|runtime| runtime.restart_origin()),
-    );
-    state.sdk_boundary.declare_restored(
-        restart,
-        state
-            .recovery_waits
-            .iter()
-            .map(|wait| wait.tool_call_id.clone())
-            .collect(),
-        &saved_marks,
-        state
-            .context
-            .checkpoints()
-            .last()
-            .map(|checkpoint| checkpoint.id.clone()),
-    );
+    state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
     state.host_input_ledger =

@@ -5,40 +5,96 @@
 //! This only carries facts to the request they describe. No continuation path hangs on it:
 //! the SDK client still refuses everything it refused before.
 
+use std::collections::BTreeMap;
+
+use crate::RunId;
 use providers::{
     cache_observation::CacheMarks,
     sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary},
 };
 
-/// What a planned or cold restart consumed, recorded when the tool evidence was consumed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ConsumedToolEvidence {
-    /// `true` when the evidence came from a cold start, not from a planned handoff.
-    pub cold: bool,
-    pub fact: RestartFact,
-}
-
-/// How this process came to own a restored run, when it was a restart at all.
+/// How this process came to activate a run it restored by a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestartOrigin {
     Planned,
     Cold,
 }
 
-/// The restart fact of a run restored by a restart: planned when a handoff's tool evidence was
-/// consumed for it or this process adopted a planned handoff, cold otherwise (no handoff proof
-/// stands behind it). A run that was not restored by another process has none.
+/// The restarts this process activated runs by, until each run's first loop takes its own.
+/// An entry belongs to one activation (its incarnation) and is handed over once.
+#[derive(Debug, Default)]
+pub(crate) struct ActivatedRestarts {
+    runs: BTreeMap<RunId, (String, RestartOrigin)>,
+}
+
+impl ActivatedRestarts {
+    pub(crate) fn note(
+        &mut self,
+        runs: impl IntoIterator<Item = (RunId, String)>,
+        origin: RestartOrigin,
+    ) {
+        for (run, incarnation) in runs {
+            self.runs.insert(run, (incarnation, origin));
+        }
+    }
+
+    /// The origin noted for `run`'s activation `incarnation`. The entry is gone afterwards,
+    /// and an entry of another incarnation is dropped without being handed out.
+    pub(crate) fn take(&mut self, run: RunId, incarnation: &str) -> Option<RestartOrigin> {
+        let (noted, origin) = self.runs.remove(&run)?;
+        (noted == incarnation).then_some(origin)
+    }
+}
+
+/// The restart fact of a run activated by a restart: what the restart's consumed tool evidence
+/// recorded when it consumed any (a changed catalog), nothing else known otherwise.
 pub(crate) fn restart_fact(
-    restored_by_other_process: bool,
-    consumed: Option<&ConsumedToolEvidence>,
-    adopted: Option<RestartOrigin>,
+    origin: Option<RestartOrigin>,
+    consumed: Option<&RestartFact>,
 ) -> Option<BoundaryFact> {
-    match (consumed, adopted) {
-        (Some(consumed), _) if consumed.cold => Some(BoundaryFact::Cold(consumed.fact.clone())),
-        (Some(consumed), _) => Some(BoundaryFact::Planned(consumed.fact.clone())),
-        (None, _) if !restored_by_other_process => None,
-        (None, Some(RestartOrigin::Planned)) => Some(BoundaryFact::Planned(RestartFact::default())),
-        (None, _) => Some(BoundaryFact::Cold(RestartFact::default())),
+    let fact = consumed.cloned().unwrap_or_default();
+    Some(match origin? {
+        RestartOrigin::Planned => BoundaryFact::Planned(fact),
+        RestartOrigin::Cold => BoundaryFact::Cold(fact),
+    })
+}
+
+impl crate::agent_loop::LoopState {
+    /// Declares what a restored run carries into its first request: the restart that activated
+    /// it (once: a later loop of the run declares none), a seal on a tool wait, and the facts
+    /// its saved marks still hold.
+    pub(crate) fn declare_restored_sdk_boundary(&mut self) {
+        let run = self.task.run_id;
+        let (origin, consumed) = match self.runtime() {
+            Some(runtime) => (
+                runtime.take_activated_restart(run),
+                runtime
+                    .shared
+                    .handoff_tool_runs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&run)
+                    .cloned(),
+            ),
+            None => (None, None),
+        };
+        let marks = self.cache_observation.pending_marks();
+        let checkpoint = self
+            .context
+            .checkpoints()
+            .last()
+            .map(|checkpoint| checkpoint.id.clone());
+        let sealed = self
+            .recovery_waits
+            .iter()
+            .map(|wait| wait.tool_call_id.clone())
+            .collect();
+        self.sdk_boundary.declare_restored(
+            restart_fact(origin, consumed.as_ref()),
+            sealed,
+            &marks,
+            checkpoint,
+        );
     }
 }
 
@@ -246,66 +302,50 @@ mod tests {
         );
     }
 
-    // Given: a restored run
-    // When: the restart was planned, cold, or unproven, and a wait was sealed
-    // Then: each is a distinct fact; a run restored with nothing declares nothing
+    // Given: a run activated by a restart, with and without consumed tool evidence
+    // When: its restart is declared
+    // Then: the origin alone decides planned or cold, the evidence only fills in what changed,
+    // a run no activation named declares nothing, and an activation is handed over once and
+    // only to its own incarnation
     #[test]
-    fn a_restored_run_declares_planned_cold_and_seal() {
-        let planned = ConsumedToolEvidence {
-            cold: false,
-            fact: RestartFact {
-                new_build: Some("new".into()),
-                ..RestartFact::default()
-            },
-        };
-        let cold_evidence = ConsumedToolEvidence {
-            cold: true,
-            fact: RestartFact::default(),
-        };
-        let marks = CacheMarks::default();
-        let kinds = |consumed: Option<&ConsumedToolEvidence>,
-                     other_process,
-                     adopted,
-                     calls: Vec<String>| {
-            let mut pending = PendingBoundary::default();
-            pending.declare_restored(
-                restart_fact(other_process, consumed, adopted),
-                calls,
-                &marks,
-                None,
-            );
-            pending.kinds()
+    fn a_restart_fact_comes_from_the_runs_own_activation_and_only_once() {
+        let changed = RestartFact {
+            new_build: Some("new".into()),
+            ..RestartFact::default()
         };
         assert_eq!(
-            kinds(Some(&planned), true, None, vec![]),
-            [BoundaryFactKind::Planned]
+            restart_fact(Some(RestartOrigin::Planned), Some(&changed)),
+            Some(BoundaryFact::Planned(changed.clone()))
         );
         assert_eq!(
-            kinds(
-                Some(&cold_evidence),
-                true,
-                Some(RestartOrigin::Planned),
-                vec![]
-            ),
-            [BoundaryFactKind::Cold]
+            restart_fact(Some(RestartOrigin::Planned), None),
+            Some(BoundaryFact::Planned(RestartFact::default())),
+            "an unchanged catalog consumes no evidence and is still a planned restart"
         );
         assert_eq!(
-            kinds(None, true, Some(RestartOrigin::Planned), vec![]),
-            [BoundaryFactKind::Planned],
-            "an adopted handoff with an unchanged catalog is still a planned restart"
+            restart_fact(Some(RestartOrigin::Cold), Some(&changed)),
+            Some(BoundaryFact::Cold(changed))
         );
-        assert_eq!(
-            kinds(None, true, Some(RestartOrigin::Cold), vec![]),
-            [BoundaryFactKind::Cold]
-        );
-        assert_eq!(kinds(None, true, None, vec![]), [BoundaryFactKind::Cold]);
-        assert_eq!(
-            kinds(None, true, None, vec!["call-1".into()]),
-            [BoundaryFactKind::Cold, BoundaryFactKind::Seal]
-        );
-        assert!(
-            kinds(None, false, Some(RestartOrigin::Cold), vec![]).is_empty(),
-            "a run this process did not restore declares no restart"
-        );
+        assert_eq!(restart_fact(None, Some(&RestartFact::default())), None);
+
+        let (a, b) = (RunId::new(1), RunId::new(2));
+        let mut activated = ActivatedRestarts::default();
+        activated.note([(a, "inc-1".into())], RestartOrigin::Planned);
+        assert_eq!(activated.take(b, "inc-1"), None, "b was not activated");
+        assert_eq!(activated.take(a, "inc-1"), Some(RestartOrigin::Planned));
+        assert_eq!(activated.take(a, "inc-1"), None, "handed over once");
+        activated.note([(a, "inc-1".into())], RestartOrigin::Cold);
+        assert_eq!(activated.take(a, "inc-2"), None, "another incarnation");
+        assert_eq!(activated.take(a, "inc-1"), None, "and the entry is gone");
+    }
+
+    // Given: marks and a checkpoint of a restored run, and a wait it was sealed on
+    // When: they are declared without a restart
+    // Then: a seal is a fact of its own and no restart is invented
+    #[test]
+    fn a_seal_is_declared_without_a_restart() {
+        let mut pending = PendingBoundary::default();
+        pending.declare_restored(None, vec!["call-1".into()], &CacheMarks::default(), None);
+        assert_eq!(pending.kinds(), [BoundaryFactKind::Seal]);
     }
 }

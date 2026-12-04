@@ -477,6 +477,7 @@ impl AgentRuntime {
                     );
             }
         }
+        self.note_activated_restart(&intents);
         self.shared.quiesce.adopt(intents, true);
         let (gate, closed) = watch::channel(false);
         relations.publish(self, &mut endpoints);

@@ -311,9 +311,12 @@ pub(crate) struct Shared {
     /// another identity proves the run was restored by a different process.
     pub(crate) boot_id: String,
     /// Runs whose restart tool evidence (planned handoff or cold start) was consumed in this
-    /// process, with what that restart changed.
+    /// process, with what that restart changed. Cache observation only.
     pub(crate) handoff_tool_runs:
-        Mutex<std::collections::BTreeMap<RunId, crate::sdk_boundary::ConsumedToolEvidence>>,
+        Mutex<std::collections::BTreeMap<RunId, providers::sdk_boundary::RestartFact>>,
+    /// The restart each run was activated by in this process, until the run's first loop takes
+    /// it for the Claude Agent SDK boundary. Keyed to the activation's incarnation.
+    pub(crate) sdk_restarts: Mutex<crate::sdk_boundary::ActivatedRestarts>,
     #[cfg(feature = "recovery-test-support")]
     recovery_probe: OnceLock<recovery_activation::RecoveryActivationProbe>,
     #[cfg(feature = "recovery-test-support")]
@@ -984,6 +987,7 @@ impl AgentRuntime {
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
+                sdk_restarts: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -1452,6 +1456,7 @@ impl AgentRuntime {
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
+                sdk_restarts: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]

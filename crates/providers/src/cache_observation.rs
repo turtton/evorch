@@ -387,8 +387,6 @@ struct Inner {
     boot_id: String,
     last: Option<SentRecord>,
     unusable_restore: bool,
-    /// The saved observation of this run was written by another process.
-    restored_elsewhere: bool,
     pending: CacheMarks,
     /// The diagnosis of `last`, kept in memory so an identical re-send (a transport retry)
     /// repeats it instead of passing for a stable request.
@@ -428,7 +426,6 @@ impl AgentCacheObservation {
             boot_id: boot_id.into(),
             last: None,
             unusable_restore: false,
-            restored_elsewhere: false,
             pending: CacheMarks::default(),
             last_diagnosis: None,
         })
@@ -466,13 +463,11 @@ impl AgentCacheObservation {
                 ..CacheMarks::default()
             });
         }
-        let restored_elsewhere = !snapshot.boot_id.is_empty() && snapshot.boot_id != boot_id;
         Self::from_inner(Inner {
             owner_run,
             boot_id,
             last: snapshot.last.clone(),
             unusable_restore: false,
-            restored_elsewhere,
             pending,
             last_diagnosis: None,
         })
@@ -488,14 +483,6 @@ impl AgentCacheObservation {
             // An empty identity identifies nothing: it is no member at all.
             member: (!member.is_empty()).then_some(member),
         }
-    }
-
-    /// Whether this run's saved observation was written by another process, which proves
-    /// the run was restored by a restart (unlike `restart` evidence, it does not need an
-    /// earlier attempt with a comparable wire shape: an SDK request has none).
-    #[must_use]
-    pub fn restored_by_other_process(&self) -> bool {
-        self.lock().restored_elsewhere
     }
 
     /// The boundary evidence committed or restored and not yet claimed by an attempt.

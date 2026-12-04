@@ -21,16 +21,44 @@ impl PlannedToolSchemaBoundary {
     }
 }
 impl AgentRuntime {
-    /// How this process adopted the restart it is running after, if it adopted one: a planned
-    /// handoff's proof or a clean stop's cold seal.
-    pub(crate) fn restart_origin(&self) -> Option<crate::sdk_boundary::RestartOrigin> {
-        if self.shared.planned_adoption.get().is_some() {
-            Some(crate::sdk_boundary::RestartOrigin::Planned)
-        } else if self.shared.cold_adoption.get().is_some() {
-            Some(crate::sdk_boundary::RestartOrigin::Cold)
+    /// Records that `intents` were activated by the restart this process adopted (a planned
+    /// handoff's proof or a clean stop's cold seal). Only runs the adopted capture activated
+    /// are named; any other run restored in this process is not part of that restart.
+    pub(crate) fn note_activated_restart<'a>(
+        &self,
+        intents: impl IntoIterator<Item = &'a crate::quiesce::ResumeIntent>,
+    ) {
+        let origin = if self.shared.cold_adoption.get().is_some() {
+            crate::sdk_boundary::RestartOrigin::Cold
+        } else if self.shared.planned_adoption.get().is_some() {
+            crate::sdk_boundary::RestartOrigin::Planned
         } else {
-            None
-        }
+            return;
+        };
+        self.shared
+            .sdk_restarts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(
+                intents
+                    .into_iter()
+                    .map(|intent| (intent.run_id, intent.incarnation.clone())),
+                origin,
+            );
+    }
+
+    /// The restart `run`'s activation came from, handed over once: to the first loop of that
+    /// activation. A later loop of the same run (a Continue after a failed attempt) gets none.
+    pub(crate) fn take_activated_restart(
+        &self,
+        run: RunId,
+    ) -> Option<crate::sdk_boundary::RestartOrigin> {
+        let incarnation = self.run_incarnation(run).ok()?;
+        self.shared
+            .sdk_restarts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(run, &incarnation)
     }
 
     /// Mirror bounded file diagnostics through the existing writer when it is
@@ -824,14 +852,11 @@ impl AgentRuntime {
             return Ok(None);
         }
         let tx = self.read_adopted_recovery(false)?;
-        let consumed = crate::sdk_boundary::ConsumedToolEvidence {
-            cold: self.shared.cold_adoption.get().is_some(),
-            fact: providers::sdk_boundary::RestartFact {
-                old_build: Some(evidence.old_build.clone()),
-                new_build: Some(evidence.new_build.clone()),
-                old_catalog: Some(evidence.old_catalog_fingerprint.clone()),
-                new_catalog: Some(evidence.new_catalog_fingerprint.clone()),
-            },
+        let consumed = providers::sdk_boundary::RestartFact {
+            old_build: Some(evidence.old_build.clone()),
+            new_build: Some(evidence.new_build.clone()),
+            old_catalog: Some(evidence.old_catalog_fingerprint.clone()),
+            new_catalog: Some(evidence.new_catalog_fingerprint.clone()),
         };
         let mutation = match self.shared.cold_adoption.get() {
             Some(cold) => RestartMutation::ConsumeColdTools {
