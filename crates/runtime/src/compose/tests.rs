@@ -119,6 +119,7 @@ fn profile(default_model: &str, models: &[&str]) -> ProviderProfile {
         models: models.iter().map(ToString::to_string).collect(),
         default_model: default_model.to_string(),
         edit_tool: Default::default(),
+        backend: None,
     }
 }
 

@@ -84,6 +84,7 @@ CACHE_CONTRACT_FILTER='
       | (kind(lib) & test(quiesce::recovery_06b_tests::prepared_adoption::models))
       | binary(=recovery_disposal)
       | binary(=claude_cache_e2e)
+      | binary(=claude_agent_sdk_cache)
       | binary(=mcp_cache_e2e)
       | binary(=claude_compaction_cache)
       | binary(=idle_compaction_cache)

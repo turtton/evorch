@@ -412,6 +412,7 @@ impl Provider {
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
+            backend: None,
         }
     }
 }

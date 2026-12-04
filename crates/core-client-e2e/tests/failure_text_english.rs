@@ -100,6 +100,7 @@ fn routing_profile_errors_translate() {
         models: vec![],
         default_model: "m".into(),
         edit_tool: config::EditToolSelection::default(),
+        backend: None,
     };
     let failure = |profile: ProviderProfile| {
         build_provider_client(

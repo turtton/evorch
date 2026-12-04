@@ -480,6 +480,7 @@ pub async fn provider_run_with(
                 excluded_models: vec![],
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         routing: config::RoutingConfig {

@@ -287,6 +287,43 @@ fn build_cursor(
     Ok(Box::new(client.with_profile(&profile.name)))
 }
 
+fn build_agent_sdk(
+    profile: &ProviderProfile,
+    backend: &config::ProviderBackendConfig,
+    event_bus: Option<Arc<EventBus>>,
+) -> Result<Box<dyn ProviderClient>, RoutingError> {
+    if profile.provider_type != model::ProviderType::AnthropicSubscription {
+        return Err(RoutingError::InvalidProfile {
+            reason: "backend can only be set on an anthropic-subscription profile".into(),
+        });
+    }
+    let config::ProviderBackendConfig::AgentSdk { offline_mock } = backend else {
+        return Err(RoutingError::InvalidProfile {
+            reason: "only agent-sdk is built here; native has no backend selection".into(),
+        });
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let settings = providers::provider::claude_agent_sdk::SdkSettings {
+            profile: profile.name.clone(),
+            models: profile.models.clone(),
+            bundle_dir: offline_mock.bundle.clone(),
+            upstream_addr: offline_mock.address,
+            upstream_ca: offline_mock.ca_file.clone(),
+        };
+        Ok(Box::new(
+            providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (offline_mock, event_bus);
+        Err(RoutingError::InvalidProfile {
+            reason: "the agent-sdk backend needs Linux".into(),
+        })
+    }
+}
+
 fn build_claude(
     profile: &ProviderProfile,
     store: Arc<dyn CredentialStore>,
@@ -297,6 +334,9 @@ fn build_claude(
         return Err(RoutingError::InvalidProfile {
             reason: "Claude requires anthropic-messages".into(),
         });
+    }
+    if let Some(backend) = &profile.backend {
+        return build_agent_sdk(profile, backend, event_bus);
     }
     let base_url = v1_base_url(&profile.base_url, "https://api.anthropic.com/v1");
     let config = AnthropicConfig {

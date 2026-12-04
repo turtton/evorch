@@ -450,6 +450,30 @@
       },
       "additionalProperties": false
     },
+    "AgentSdkOfflineMock": {
+      "description": "Claude Agent SDK を offline の mock に向ける指定。",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "上流の代わりに接続する loopback の TLS mock (`127.0.0.1:PORT` など)。",
+          "type": "string"
+        },
+        "bundle": {
+          "description": "固定済みの bridge bundle (Nix store の出力ディレクトリ)。",
+          "type": "string"
+        },
+        "ca_file": {
+          "description": "mock の証明書を信頼させる CA の PEM。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bundle",
+        "address",
+        "ca_file"
+      ]
+    },
     "AgentsConfig": {
       "description": "ロール別のエージェントバインディング設定。",
       "type": "object",
@@ -1905,6 +1929,43 @@
         "above_input_tokens"
       ]
     },
+    "ProviderBackendConfig": {
+      "description": "プロファイルの推論 backend。",
+      "oneOf": [
+        {
+          "description": "従来の自前 OAuth Messages 通信。",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "native"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "常駐する Claude Agent SDK。offline の mock 指定が必須。",
+          "type": "object",
+          "properties": {
+            "offline_mock": {
+              "$ref": "#/$defs/AgentSdkOfflineMock"
+            },
+            "type": {
+              "type": "string",
+              "const": "agent-sdk"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "offline_mock"
+          ]
+        }
+      ]
+    },
     "ProviderProfileConfig": {
       "description": "プロバイダプロファイル 1 件分の設定。\n\n[`super::Config`] の `providers` マップのキーがプロファイル名になります。",
       "type": "object",
@@ -1918,6 +1979,17 @@
           "description": "通信に用いる API プロトコル。",
           "$ref": "#/$defs/ApiProtocolConfig",
           "default": "anthropic-messages"
+        },
+        "backend": {
+          "description": "推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は native。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderBackendConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "base_url": {
           "description": "API のベース URL。",

@@ -145,6 +145,18 @@ async fn until(
     }
 }
 
+/// Frames the bridge had already queued (a rate-limit report, say) come before the
+/// end of the pipe.
+async fn drain_to_eof(session: &mut BridgeSession) {
+    loop {
+        match session.next_frame().await {
+            Ok(_) => {}
+            Err(BridgeError::Eof { .. }) => return,
+            Err(error) => panic!("expected the pipe to end, got {error}"),
+        }
+    }
+}
+
 async fn run_turn(session: &mut BridgeSession, id: &str, text: &str) -> Vec<BridgeFrame> {
     session.send_turn(id, text).await.unwrap();
     until(session, |f| matches!(f, BridgeFrame::TurnResult { .. })).await
@@ -454,10 +466,7 @@ async fn an_mcp_timeout_kills_the_cli_before_any_followup_inference() {
     };
     assert_eq!(code, "mcp_tool_timeout", "{frames:#?}");
     // The bridge exits right after reporting.
-    assert!(matches!(
-        rig.session.next_frame().await,
-        Err(BridgeError::Eof { .. })
-    ));
+    drain_to_eof(&mut rig.session).await;
     assert_all_gone(&pids).await;
     assert_eq!(
         rig.mock.requests().len(),
@@ -489,10 +498,7 @@ async fn cancelling_from_the_host_leaves_no_descendant() {
     let pids: Vec<u32> = before.iter().map(|p| p.pid).collect();
     let handle = rig.session.kill_handle();
     handle.kill().unwrap();
-    assert!(matches!(
-        rig.session.next_frame().await,
-        Err(BridgeError::Eof { .. })
-    ));
+    drain_to_eof(&mut rig.session).await;
     rig.session.kill().await.unwrap();
     assert_all_gone(&pids).await;
     assert_eq!(rig.mock.requests().len(), 1);
@@ -859,4 +865,135 @@ async fn the_child_reaches_only_the_allowed_destination_and_sees_no_host_state()
         "{stats:?}"
     );
     assert_ledger_clean(&ledger).await;
+}
+
+/// A bundle whose bridge is an older build: it greets with protocol 1 and nothing more.
+/// The real bundle's Node, loader and read-only closure are reused; its entry point and
+/// "CLI" are stand-ins inside a directory of their own.
+fn old_bridge_bundle(dir: &Path) -> BridgeBundle {
+    use sha2::{Digest, Sha256};
+    let real = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect("the bundle");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(&real).join("bundle.json")).unwrap())
+            .unwrap();
+    let stub = dir.join("bridge.mjs");
+    std::fs::write(
+        &stub,
+        r#"
+const body = Buffer.from(JSON.stringify({
+  type: "hello", protocol: 1, bridge: "1", node: process.version,
+  sdk: process.env.STUB_SDK, claude_code: process.env.STUB_CLI,
+  isolation: { interfaces: ["lo"], direct: {} },
+}));
+const head = Buffer.alloc(4);
+head.writeUInt32BE(body.length);
+process.stdout.write(Buffer.concat([head, body]));
+process.stdin.on("data", () => process.exit(0));
+process.stdin.on("end", () => process.exit(0));
+"#
+        .replace("process.env.STUB_SDK", &manifest["sdk_version"].to_string())
+        .replace(
+            "process.env.STUB_CLI",
+            &manifest["claude_code_version"].to_string(),
+        ),
+    )
+    .unwrap();
+    let cli = dir.join("claude");
+    std::fs::write(&cli, "not the Claude Code executable").unwrap();
+    manifest["entry"] = json!(stub);
+    manifest["cli"] = json!(cli);
+    manifest["cli_sha256"] = json!(
+        Sha256::digest(std::fs::read(&cli).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    manifest["ro_paths"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(dir));
+    std::fs::write(dir.join("bundle.json"), manifest.to_string()).unwrap();
+    BridgeBundle::open(dir).expect("the stand-in bundle")
+}
+
+// Given: a bridge bundle built before the frame protocol changed (it says protocol 1)
+// When: the core starts a session with it
+// Then: the start is refused at the handshake with the rebuild instructions, before any
+// frame is sent; nothing reaches the upstream and no process outlives the attempt.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent() {
+    let stub_dir = private_dir();
+    let old = old_bridge_bundle(stub_dir.path());
+    let mock = Mock::start().await;
+    let dir = private_dir();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let ledger = SpawnLedger::new();
+    let config = BridgeConfig::offline(
+        old,
+        dir.path().join("session"),
+        "claude-sonnet-4-6".to_owned(),
+        "Offline test.".to_owned(),
+        catalog(),
+        ledger.clone(),
+        LoopbackUpstream::new(mock.addr, ca).unwrap(),
+    );
+    let Err(error) = BridgeSession::start(config).await else {
+        panic!("a bundle of another protocol must be refused");
+    };
+    let BridgeError::Startup(message) = &error else {
+        panic!("not a handshake refusal: {error}");
+    };
+    assert!(
+        message.contains("protocol 1")
+            && message.contains("nix build .#claude-agent-sdk-bridge")
+            && message.contains("offline_mock.bundle"),
+        "{message}"
+    );
+    assert!(
+        mock.requests().is_empty() && mock.other_paths().is_empty(),
+        "nothing reached the upstream"
+    );
+    assert_ledger_clean(&ledger).await;
+}
+
+// Given: every model the pinned Claude Code has an output-limit row for, a model it has
+// none for, and a limit far above all of them (sent straight to the bridge, past the
+// host's own check)
+// When: one turn runs
+// Then: the request carries `output_upper(model)`: the CLI lowers a larger limit to
+// exactly the value the host's table says. This is the re-measurement to repeat, and
+// `limits.rs` to update, whenever the Claude Code pin moves.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assumes() {
+    use providers::provider::claude_agent_sdk::{
+        ASSUMED_OUTPUT_UPPER, OUTPUT_UPPER_ROWS, output_upper,
+    };
+    let mut ids: Vec<&str> = OUTPUT_UPPER_ROWS.iter().map(|(id, _)| *id).collect();
+    ids.extend([
+        "claude-sonnet-4-6",
+        "claude-opus-4-1",
+        "claude-opus-4-20250514",
+        "claude-unknown-9",
+    ]);
+    for id in ids {
+        let rig = rig_with(|config| {
+            config.model = id.to_owned();
+            config.max_output_tokens = Some(1_000_000);
+        })
+        .await
+        .unwrap_or_else(|(error, _)| panic!("{id}: {error}"));
+        let mut rig = rig;
+        run_turn(&mut rig.session, "t1", "hello").await;
+        let requests = rig.mock.requests();
+        assert_eq!(requests.len(), 1, "{id}");
+        assert_eq!(
+            requests[0].body["max_tokens"],
+            output_upper(id),
+            "{id}: the CLI's upper limit (rows differ from {ASSUMED_OUTPUT_UPPER}, the rest do not)"
+        );
+        rig.session.shutdown().await.unwrap();
+    }
 }

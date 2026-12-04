@@ -19,6 +19,8 @@ pub struct ProviderProfile {
     pub default_model: String,
     /// 設定で明示された編集ツールの上書き。解決は [`ProviderProfile::edit_tool_for`] を使う。
     pub edit_tool: config::EditToolSelection,
+    /// `agent-sdk` の明示指定 (`anthropic-subscription` だけ)。`None` は native (明示の `native` を含む)。
+    pub backend: Option<config::ProviderBackendConfig>,
 }
 
 impl ProviderProfile {
@@ -130,6 +132,10 @@ impl TryFrom<(&str, &config::ProviderProfileConfig)> for ProviderProfile {
             models,
             default_model: config.default_model.clone(),
             edit_tool: config.edit_tool_selection(),
+            backend: config
+                .backend
+                .clone()
+                .filter(config::ProviderBackendConfig::is_agent_sdk),
         })
     }
 }
@@ -155,6 +161,7 @@ mod tests {
             default_model: "model-b".to_string(),
             edit_tool: None,
             show_quota: None,
+            backend: None,
         }
     }
 
