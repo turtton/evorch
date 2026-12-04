@@ -620,7 +620,7 @@ auto = true
 
 When several enabled models match, the GUI asks which one to add; a skipped
 choice is not asked again in the session. Only a pool defined in the file
-being saved is changed. When the pool comes from another layer (`config.d`,
+being saved is changed. When the pool comes from another layer (a file named by `include`,
 `EVORCH_*`, the command line), the GUI reports that the model was not added
 and leaves the file alone. Routing settings mark these candidates `auto`, and
 they can be moved or removed like any other.
@@ -770,15 +770,15 @@ Undefined routes retain their existing warning policy rather than making all
 saves equivalent to strict loading.
 
 A save target must be a path actually read by the supplied load options. A
-missing main file can be created; a new, undiscovered drop-in or a target masked
+missing main file can be created; a new, undiscovered included file or a target masked
 by a current-format `file_overrides` value is rejected explicitly. No neighboring
 configuration directories are inferred from the save path. Non-GUI consumers
 can explicitly choose `StandaloneSaveContext`, which treats the file as the only
-user layer plus built-in defaults and reads no home, drop-in, env or CLI layers.
+user layer plus built-in defaults and reads no home, included-file, env or CLI layers.
 The evaluator's preview/apply uses its actual user configuration layers,
-including drop-ins. Preview text, effective override diagnostics and commit all
+including the files the main file's `include` list names. Preview text, effective override diagnostics and commit all
 come from the same `ValidatedSave`. After user approval it revalidates the exact
-approved bytes against the current layers, so a kind change in a drop-in while
+approved bytes against the current layers, so a kind change in an included file while
 waiting cannot bypass the save checks.
 
 Codex model intent is separate from layer context: `ExplicitModels` requires an

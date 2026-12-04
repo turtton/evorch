@@ -78,7 +78,7 @@ cpu_limit = 6
 プロジェクトの `.agents/evorch/config.toml` に同じキーを書くと、そのプロジェクト内で
 さらに上限を絞れる。実効値は `min(project, 全体)`。例えば全体 6、A が 2、B が 8
 なら、A の shell の合計は 2、A・B・その他すべての shell の合計は 6。
-両層とも `config.d/*.toml` は辞書順で後勝ち。全体の不正値は設定エラー、
+ユーザ層は `config.toml` のあとに、ルートの `include` 配列が明示したファイルを配列順（glob は辞書順）で読み、後勝ち。`config.d/` は `include` に書かない限り読まれず、project 層は `.agents/evorch/config.toml` だけを読む（`config.d/` も `include` も読まない）。全体の不正値は設定エラー、
 project の最終指定が不正なら警告して全体値を使う。他の `[sandbox]` 設定を
 project から変えることはできない。環境変数や CLI では上書きできない。
 

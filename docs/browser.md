@@ -32,7 +32,7 @@ use them; `sandbox.web_tools_enabled` is their global switch, as for the other
 Web tools.
 
 `[tools.browser]` in the user configuration (`~/.config/evorch/config.toml`
-or its `config.d/`) adjusts them. Project files, environment variables and CLI
+or a file its root `include` list names) adjusts them. Project files, environment variables and CLI
 overrides cannot set it, because it names a program to run and widens what
 agents can do.
 

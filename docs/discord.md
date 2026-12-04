@@ -139,8 +139,10 @@ Where the file lives (the same directory also holds `sidebar.json`):
 
 - `$XDG_CONFIG_HOME/evorch/config.toml`, otherwise `~/.config/evorch/config.toml`.
 - `evorch-core --config-dir DIR` uses `DIR/config.toml` instead.
-- `config.d/*.toml` next to it is read too, in file-name order, and a later file
-  overrides an earlier one. Keep the whole binding in **one** file.
+- Files named by the root `include` list of that `config.toml` are read too, in
+  list order (a glob in file-name order), and a later file overrides an earlier
+  one. A `config.d` directory is not read unless the list names it, for example
+  `include = ["config.d/*.toml"]`. Keep the whole binding in **one** file.
 
 Only the **user** layer counts. A project's `.agents/evorch/config.toml`,
 `EVORCH_*` environment variables, CLI overrides and agent tool arguments cannot
@@ -372,7 +374,7 @@ the settings from the GUI** (Config file → **Save file**) and, comparing the *
 configuration before and after the save, the binding for that bot and channel
 went from not enabled to enabled, or `auto_reply` went from `false` to `true`.
 
-- If the effective configuration does not change (for example a drop-in still
+- If the effective configuration does not change (for example an included file still
   overrides your edit), or it could not be read, nothing is lifted.
 - A hand edit of the file outside the GUI is picked up as configuration but does
   **not** lift a stop.

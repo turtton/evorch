@@ -6,19 +6,53 @@
 ## ソース層と優先順位（低い方から上書きされる）
 
 1. **組み込み既定値**（`Config::default()`。全セクション省略可）
-2. **ユーザ層**: `$XDG_CONFIG_HOME/evorch/config.toml`（未設定時は `~/.config/evorch/config.toml`）+ 同ディレクトリの `config.d/*.toml` drop-in
-3. **プロジェクト層**: `<project_dir>/.agents/evorch/config.toml` + `<project_dir>/.agents/evorch/config.d/*.toml` drop-in（`LoadOptions.project_dir` で有効化）
+2. **ユーザ層**: `$XDG_CONFIG_HOME/evorch/config.toml`（未設定時は `~/.config/evorch/config.toml`）と、そのルートの `include` 配列が明示したファイル（配列順。[Include](#include-ユーザ層の追加ファイル) 参照）。`config.d/` は**自動では読まない**
+3. **プロジェクト層**: `<project_dir>/.agents/evorch/config.toml` のみ（`LoadOptions.project_dir` で有効化）。`config.d/` も `include` も読まない
 4. **環境変数層**（`crates/config/src/env.rs` 経由）
 5. **CLI 上書き**（最優先。`LoadOptions.cli_overrides`）
 
-プロジェクト層は新レイアウト `<project_dir>/.agents/evorch/config.toml` + `<project_dir>/.agents/evorch/config.d/*.toml` のみを読み込む。旧パス（プロジェクト直下の `evorch.toml` と `config.d/`）は読み込まれない。
+プロジェクト層は `<project_dir>/.agents/evorch/config.toml` のみを読み込む。旧パス（プロジェクト直下の `evorch.toml` と `config.d/`）や `.agents/evorch/config.d/` は読み込まれない。プロジェクト層が受け付けるのは `version`・`role_profile` と `sandbox.cpu_limit`（共通設定には混ぜず、別に読む）だけで、ほかのキー（`include` を含む）は警告して無視する。`.agents/evorch/config.d/` に `*.toml` が残っているときは、`role_profile` と `sandbox.cpu_limit` を project の `config.toml` へ移すよう警告ログに出す（project に `include` は足せない）。
 
-drop-in (`config.d/*.toml`) は辞書順に deep merge（後勝ち）（`merge.rs` の `deep_merge`）。同名キーは後に読んだ層が上書きし、テーブルは再帰的に統合される。
+ファイル同士は順に deep merge（後勝ち）（`merge.rs` の `deep_merge`）。同名キーは後に読んだ層が上書きし、テーブルは再帰的に統合され、配列とスカラーは置き換わる。
+
+### Include（ユーザ層の追加ファイル）
+
+ユーザの `config.toml` の**ルート**（最初の `[table]` 見出しより前）に小文字の `include` 配列を書くと、そこに挙げたファイルがユーザ層として、本体のあとに配列順で読まれる。`include` は loader への指示で、実効 `Config` にも tool schema にも入らない。
+
+```toml
+include = ["config.d/*.toml", "~/dotfiles/evorch/work.toml"]
+```
+
+- **順序**: 既定値 → ユーザ本体 → `include` の各要素（配列順。glob は一致したファイル名の昇順）→ プロジェクト本体 → 環境変数 → CLI。後勝ち。各ファイルは従来どおりファイルごとに version migration を通す。
+- **重複**: 同じ実体（symlink を解決した後）は**最初に現れた位置で一度だけ**読む。`A, B, A` で A が末尾で勝ち直すことはない。
+- **欠落**: 直接指定したファイルが存在しなければ警告して続行する。glob が 0 件でもエラーではない。型違い（文字列でない）・空の要素・通常ファイルでない直接指定・権限エラー・不正な TOML・未来の `version` はエラー。
+- **循環・入れ子の禁止**: 本体自身を指す指定はエラー。Include されたファイルに `include` キーがあれば（空配列でも）エラー。したがって入れ子にも相互参照にもならない。
+- **相対パス**: 本体のあるディレクトリが基準（カレントディレクトリではない）。絶対パスと先頭の `~/`（`HOME`）だけを展開する。`~user`・環境変数・シェル構文は展開しない。
+- **glob**: 最後のファイル名の部分だけが `*`（任意の長さ、0 文字を含む）と `?`（1 文字）を使える。どちらも先頭のドットにも一致する。ディレクトリ部の wildcard、`**`、`[...]`、`{...}`、末尾 `/` はエラー。1 つのディレクトリの通常ファイル（とそれを指す symlink）だけが対象で、再帰しない。
+- **指定できる場所**: ユーザ本体だけ。プロジェクトの `include` は警告して無視し、パスは開かない。環境変数や CLI からファイルは追加できない。
+- **信頼**: Include したファイルはユーザ本体と同じ権限の設定（実行する program、restart targets など）を供給できる。エージェントが書き込める場所（登録済みの project や許可ディレクトリの中）や、他人が書き換えられる場所は指定しない。信頼できる場所だけを指定する。
+- **診断**: Include 先のファイルの内容は、エラーにも警告にも載せない。Include を 1 つでも読んだ構成の失敗は、どのファイルかを特定できないため、キーの path（provider 名や route 名などの利用者の名前は `<name>`）と種類（`unknown route`・`unknown field` など）だけを示す。構文エラーはファイル名と行・列だけ。
+- **保存**: GUI と型付き保存が書くのはユーザ本体だけ。Include 先は書き換えない。編集対象のキーが Include 先にも定義されている provider プロファイルや名前付き role profile は、保存・改名・削除を拒否し、定義元のファイル名を示す。`include` 自体の変更は、ローカルで検証された操作でなければ候補のパスを開く前に拒否する。
+
+**移行**: これまで `config.d/*.toml` を自動で読んでいた場合は、`config.toml` のルートに次の 1 行を足す（すべて明示済みでなければ、未指定のファイルがあるあいだ案内が出続ける）。
+
+```toml
+include = ["config.d/*.toml"]
+```
+
+すでに `include` がある場合は、2 つ目の `include` 行を作らず（TOML の重複キーになる）、既存の配列に `"config.d/*.toml"` を足す。`config.d` の中身が自動で読まれることも、自動で移行されることもない。本体の `agents` が旧 `config.d` にだけ定義した route などを参照している場合、更新後は core が起動時の厳格な読み込みで止まる（エラー文に上の案内が付く）。
+
+この案内は次の 3 か所に出る。
+
+- 起動・読み込み時の警告ログ: `Add include = ["config.d/*.toml"] at the top of config.toml, before any [table] to read the N file(s) in config.d that are no longer read automatically`（`include` がすでにあるときは `Add "config.d/*.toml" to the existing include list in config.toml (do not add a second include line) to read the N file(s) ...`）。
+- Config file 画面の警告: 上と同じ手順に続けて `to read the N file(s) in config.d that are not read (a.toml, b.toml, c.toml and M more).`。直接指定したファイルが無いときは `Included file not found, so it is skipped: <path>`。最大 4 件・各 400 バイトまでで、保存を妨げる `problem` とは別に表示する。
+- 読み込みが失敗したとき: 失敗の理由のあとに括弧で同じ案内を付ける（core の起動時の `load_strict` が止まっても、GUI を開かずに対処できる）。
 
 ## ルート構造 (`Config`)
 
 ```toml
 version = 2          # スキーマバージョン（現在 2。ADR 0014。大きい/欠落は migration 経由）
+include = []         # ユーザ本体だけ。読むファイルの一覧（上の「Include」参照）。実効設定には入らない
 
 [providers.<profile-name>]   # マップキーがプロファイル名
 [routing]
