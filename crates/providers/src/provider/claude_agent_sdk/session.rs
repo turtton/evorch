@@ -29,6 +29,10 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
 };
 
+mod tree;
+
+pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
+
 use super::{
     bundle::{BridgeBundle, BundleError},
     protocol::{
@@ -70,6 +74,8 @@ pub enum BridgeError {
     UnknownCall(String),
     #[error("timed out waiting for the bridge")]
     Timeout,
+    #[error("the session was retired: its input is closed and nothing more is sent or answered")]
+    Retired,
 }
 
 /// The one upstream the launcher may reach before authentication and the
@@ -194,9 +200,14 @@ pub struct StartupTimings {
     pub launch_to_ready: Duration,
 }
 
+/// A safety valve for the tree to disappear after the kill, not a success condition: it is
+/// polled because the tree's members are not children of the host.
+pub const RETIRE_DEADLINE: Duration = Duration::from_secs(30);
+
 pub struct BridgeSession {
     child: OwnedChild,
-    stdin: ChildStdin,
+    /// `None` once the session is retired: nothing can be written to the old session again.
+    stdin: Option<ChildStdin>,
     reader: FrameReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: tokio::task::JoinHandle<()>,
@@ -205,6 +216,17 @@ pub struct BridgeSession {
     identity: BridgeIdentity,
     ready: ReadyInfo,
     timings: StartupTimings,
+    /// The bridge process as it was when it started (PID and start time), or why that could
+    /// not be observed. It names the tree that [`retire`](Self::retire) takes.
+    root: Result<ProcId, String>,
+    /// The tree taken before the first kill, kept across retries and cancelled attempts.
+    watch: Option<TreeWatch>,
+    /// The tree could not be taken before the kill; no later look can make up for that.
+    tree_unknown: Option<String>,
+    /// The guard confirmed the group stopped (leader waited for). Not the end of the tree.
+    stopped: bool,
+    /// The tree is confirmed gone.
+    retired: Option<Retired>,
 }
 
 impl BridgeSession {
@@ -323,9 +345,13 @@ impl BridgeSession {
             }
         });
 
+        let root = child
+            .id()
+            .ok_or_else(|| "the bridge has no pid".to_owned())
+            .and_then(|pid| TreeWatch::identify(&LinuxProc, pid));
         let mut session = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             reader: FrameReader::new(stdout),
             stderr_tail,
             stderr_task,
@@ -352,9 +378,17 @@ impl BridgeSession {
                 start_to_ready: Duration::ZERO,
                 launch_to_ready: Duration::ZERO,
             },
+            root,
+            watch: None,
+            tree_unknown: None,
+            stopped: false,
+            retired: None,
         };
         match session.handshake(&config, launch_started).await {
-            Ok(()) => Ok(session),
+            Ok(()) => {
+                session.pin_tree();
+                Ok(session)
+            }
             Err(error) => {
                 let _ = session.child.kill_and_wait().await;
                 Err(error)
@@ -472,11 +506,9 @@ impl BridgeSession {
     }
 
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
-        self.stdin
-            .write_all(bytes)
-            .await
-            .map_err(ProtocolError::Io)?;
-        self.stdin.flush().await.map_err(ProtocolError::Io)?;
+        let stdin = self.stdin.as_mut().ok_or(BridgeError::Retired)?;
+        stdin.write_all(bytes).await.map_err(ProtocolError::Io)?;
+        stdin.flush().await.map_err(ProtocolError::Io)?;
         Ok(())
     }
 
@@ -500,6 +532,16 @@ impl BridgeSession {
             self.pending.insert(call_id.clone());
         }
         Ok(frame)
+    }
+
+    /// Takes the tree while the bridge runs, right after it is ready: its processes and the
+    /// init of its PID namespace, which is what [`retire`](Self::retire) relies on to know
+    /// the tree's end. A failed look is left to the retirement, which tries again while the
+    /// bridge still runs, and otherwise reports the tree as unknown.
+    fn pin_tree(&mut self) {
+        if let Ok(root) = &self.root {
+            self.watch = TreeWatch::capture(&LinuxProc, *root).ok();
+        }
     }
 
     /// Starts one turn on the resident session with a text input.
@@ -569,6 +611,11 @@ impl BridgeSession {
         content: Vec<ToolContent>,
         is_error: bool,
     ) -> Result<(), BridgeError> {
+        // A retired session answers nothing, and the call stays pending: neither a success
+        // nor a synthetic error reaches the old session.
+        if self.stdin.is_none() {
+            return Err(BridgeError::Retired);
+        }
         // Before the call is taken off the pending list: a result the bridge cannot
         // carry is an error of this step, not an answered call.
         let frames = tool_result_frames(call_id, &content, is_error)?;
@@ -622,7 +669,82 @@ impl BridgeSession {
     /// # Errors
     /// The guard could not confirm the reap.
     pub async fn kill(&mut self) -> std::io::Result<()> {
-        self.child.kill_and_wait().await.map(drop)
+        if self.stopped {
+            return Ok(());
+        }
+        self.child.kill_and_wait().await.map(drop)?;
+        self.stopped = true;
+        Ok(())
+    }
+
+    /// The tree of the old session, once [`retire`](Self::retire) confirmed it gone.
+    pub const fn retired(&self) -> Option<&Retired> {
+        self.retired.as_ref()
+    }
+
+    /// Kill-first retirement of the session (ADR 0048 b2, S1-K). Its input is closed first, so
+    /// that nothing more can reach it; the process tree is taken before anything is
+    /// signalled; the guard's process group is killed; and the tree is looked at again until
+    /// no member of it runs. A pending MCP call is neither answered nor failed.
+    ///
+    /// Only `Ok` is a confirmation. The leader's wait, the ledger's reap count and a search
+    /// by name are each insufficient alone, and an unobservable tree or a deadline with
+    /// members still running is an error: the old session is then possibly alive, and no new
+    /// session may be started on the strength of it. Safe to call again, also after the
+    /// future was dropped part-way: what was captured is kept and extended.
+    ///
+    /// # Errors
+    /// See [`RetireError`].
+    pub async fn retire(&mut self) -> Result<Retired, RetireError> {
+        self.retire_with(&LinuxProc, RETIRE_DEADLINE).await
+    }
+
+    /// [`retire`](Self::retire) with the process table and the deadline given.
+    ///
+    /// # Errors
+    /// See [`RetireError`].
+    pub async fn retire_with(
+        &mut self,
+        source: &dyn ProcSource,
+        deadline: Duration,
+    ) -> Result<Retired, RetireError> {
+        if let Some(done) = &self.retired {
+            return Ok(done.clone());
+        }
+        // The tree is taken (or extended) first: closing the input already makes the bridge
+        // start to stop its children, and a tree taken after that would miss what it had
+        // already ended. A tree taken once the bridge is gone cannot be traced back to it.
+        if self.tree_unknown.is_none() {
+            let step = match (&mut self.watch, &self.root) {
+                (Some(watch), _) => watch.observe(source).map(drop),
+                (None, Ok(root)) => TreeWatch::capture(source, *root).map(|watch| {
+                    self.watch = Some(watch);
+                }),
+                (None, Err(error)) => Err(error.clone()),
+            };
+            if let Err(error) = step {
+                self.tree_unknown = Some(error);
+            }
+        }
+        self.stdin = None;
+        // Killed whether or not the tree could be observed: not knowing is no reason to
+        // leave the session running.
+        if !self.stopped {
+            self.child
+                .kill_and_wait()
+                .await
+                .map_err(RetireError::Kill)?;
+            self.stopped = true;
+        }
+        if let Some(error) = &self.tree_unknown {
+            return Err(RetireError::Unobservable(error.clone()));
+        }
+        let Some(watch) = self.watch.as_mut() else {
+            return Err(RetireError::Unobservable("no tree was taken".to_owned()));
+        };
+        let retired = watch.wait_gone(source, deadline).await?;
+        self.retired = Some(retired.clone());
+        Ok(retired)
     }
 
     /// Asks the bridge to stop, then makes sure nothing is left.
