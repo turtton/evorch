@@ -46,6 +46,7 @@ pub struct ProcStat {
     pub state: char,
     pub ppid: u32,
     pub pgid: u32,
+    pub sid: u32,
     pub start: u64,
 }
 
@@ -141,6 +142,7 @@ fn parse_stat(pid: u32, stat: &str) -> Result<ProcStat, String> {
         state: field(0)?.chars().next().ok_or_else(bad)?,
         ppid: field(1)?.parse().map_err(|_| bad())?,
         pgid: field(2)?.parse().map_err(|_| bad())?,
+        sid: field(3)?.parse().map_err(|_| bad())?,
         start: field(19)?.parse().map_err(|_| bad())?,
     })
 }
@@ -186,22 +188,39 @@ pub struct TreeWatch {
     root: ProcId,
     /// The root's process group still had a process at the last look. While it does, a
     /// process in that group is a member even if it was re-parented (a group ID is not
-    /// reused while the group has a process); once the group has been seen empty, the
-    /// root's PID may belong to anyone, so it stops counting.
+    /// reused while the group has a process); once the group has been seen empty, or the
+    /// root's PID was seen on another process, the number may belong to anyone, so it stops
+    /// counting. Likewise for the session the root leads: a process that left the group
+    /// but not the session, and lost its parent, is still found.
     group_live: bool,
+    session_live: bool,
     members: BTreeSet<ProcId>,
 }
 
 impl TreeWatch {
     /// Takes the tree rooted at `root`: the root, everything below it by parent links, and
-    /// the rest of its process group.
+    /// the rest of its process group and session.
+    ///
+    /// The root must run: a tree taken after the root is gone cannot be traced back to the
+    /// bridge (what it left behind has lost its parent), and an empty look at it would prove
+    /// nothing.
     ///
     /// # Errors
-    /// The process table cannot be fully observed.
+    /// The process table cannot be fully observed, or `root` does not run.
     pub fn capture(source: &dyn ProcSource, root: ProcId) -> Result<Self, String> {
+        match source.stat(root.pid)? {
+            Some(stat) if stat.start == root.start && !stat.is_gone() => {}
+            _ => {
+                return Err(format!(
+                    "the bridge ({root}) was not running when its process tree was taken, \
+                     so what it left behind cannot be traced back to it"
+                ));
+            }
+        }
         let mut watch = Self {
             root,
             group_live: true,
+            session_live: true,
             members: BTreeSet::from([root]),
         };
         watch.observe(source)?;
@@ -245,6 +264,14 @@ impl TreeWatch {
                 .get(&id.pid)
                 .is_some_and(|stat| stat.start == id.start && !stat.is_gone())
         };
+        // The root's PID on another process: the group and session numbers are anyone's now.
+        if table
+            .get(&root.pid)
+            .is_some_and(|stat| stat.start != root.start)
+        {
+            self.group_live = false;
+            self.session_live = false;
+        }
         loop {
             let running: BTreeSet<u32> = self
                 .members
@@ -266,7 +293,10 @@ impl TreeWatch {
                 let grouped = self.group_live
                     && stat.pgid == root.pid
                     && (pid != root.pid || stat.start == root.start);
-                if child || grouped {
+                let sessioned = self.session_live
+                    && stat.sid == root.pid
+                    && (pid != root.pid || stat.start == root.start);
+                if child || grouped || sessioned {
                     joined.push(id);
                 }
             }
@@ -275,9 +305,13 @@ impl TreeWatch {
             }
             self.members.extend(joined);
         }
-        self.group_live &= table.iter().any(|(&pid, stat)| {
-            stat.pgid == root.pid && (pid != root.pid || stat.start == root.start)
-        });
+        let anchored = |of: fn(&ProcStat) -> u32| {
+            table.iter().any(|(&pid, stat)| {
+                of(stat) == root.pid && (pid != root.pid || stat.start == root.start)
+            })
+        };
+        self.group_live &= anchored(|stat| stat.pgid);
+        self.session_live &= anchored(|stat| stat.sid);
         Ok(self.members.iter().filter(|id| runs(id)).copied().collect())
     }
 
@@ -372,12 +406,24 @@ mod tests {
     }
 
     fn entry(state: char, pid: u32, ppid: u32, pgid: u32, start: u64) -> (u32, Entry) {
+        session_entry(state, pid, ppid, pgid, pgid, start)
+    }
+
+    fn session_entry(
+        state: char,
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        sid: u32,
+        start: u64,
+    ) -> (u32, Entry) {
         (
             pid,
             Entry::Proc(ProcStat {
                 state,
                 ppid,
                 pgid,
+                sid,
                 start,
             }),
         )
@@ -420,6 +466,7 @@ mod tests {
                 state: 'S',
                 ppid: 7,
                 pgid: 9,
+                sid: 9,
                 start: 12345
             }
         );
@@ -498,6 +545,46 @@ mod tests {
         let retired = watch.wait_gone(&script, LONG).await.unwrap();
         assert!(retired.running_at_first_look.is_empty());
         assert_eq!(retired.members, vec![id(ROOT, 10), id(101, 11)]);
+    }
+
+    #[test]
+    fn a_tree_taken_after_the_root_ended_cannot_be_traced_back_and_is_refused() {
+        // The leader is gone and a descendant lives on in another group and session, its
+        // parent lost: an empty set of members here would say nothing about it.
+        let script = Script::new(vec![vec![run(1, 0, 1, 1), run(101, 1, 101, 11)]]);
+        assert!(TreeWatch::capture(&script, id(ROOT, 10)).is_err());
+        // The root's PID on another process is not the root either.
+        let script = Script::new(vec![vec![run(ROOT, 1, ROOT, 77_777)]]);
+        assert!(TreeWatch::capture(&script, id(ROOT, 10)).is_err());
+        let script = Script::new(vec![vec![zombie(ROOT, 1, ROOT, 10)]]);
+        assert!(TreeWatch::capture(&script, id(ROOT, 10)).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_descendant_that_left_the_group_and_lost_its_parent_is_found_by_its_session() {
+        let script = Script::new(vec![
+            vec![run(ROOT, 1, ROOT, 10)],
+            // Born after the capture, moved to a group of its own (the session stayed), and
+            // its parent is gone already: only the session still says whose it is.
+            vec![session_entry('S', 140, 1, 140, ROOT, 50)],
+            vec![run(1, 0, 1, 1)],
+        ]);
+        let mut watch = TreeWatch::capture(&script, id(ROOT, 10)).unwrap();
+        assert_eq!(watch.observe(&script).unwrap(), vec![id(140, 50)]);
+        let retired = watch.wait_gone(&script, LONG).await.unwrap();
+        assert_eq!(retired.members, vec![id(ROOT, 10), id(140, 50)]);
+    }
+
+    #[test]
+    fn seeing_the_roots_pid_on_another_process_stops_following_its_group_and_session() {
+        let script = Script::new(vec![
+            vec![run(ROOT, 1, ROOT, 10)],
+            // Reused at once, with a companion of the new group, the old group never seen empty.
+            vec![run(ROOT, 1, ROOT, 77_777), run(130, ROOT, ROOT, 77_778)],
+        ]);
+        let mut watch = TreeWatch::capture(&script, id(ROOT, 10)).unwrap();
+        assert!(watch.observe(&script).unwrap().is_empty());
+        assert_eq!(watch.members(), vec![id(ROOT, 10)]);
     }
 
     #[test]
@@ -654,9 +741,10 @@ mod tests {
         }
 
         fn end_leader(&mut self) {
-            let mut leader = self.leader.take().unwrap();
+            let leader = self.leader.as_mut().unwrap();
             leader.kill().unwrap();
             leader.wait().unwrap();
+            self.leader = None;
         }
     }
 
@@ -668,6 +756,41 @@ mod tests {
                 let _ = leader.wait();
             }
         }
+    }
+
+    /// A fixture that fails (an assertion, an unwind) while its anonymous descendant lives:
+    /// its drop must leave nothing behind, seen from outside by the same PID and start time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fixture_that_fails_while_its_descendant_lives_leaves_nothing_behind() {
+        let (fixture, descendant) = Fixture::start();
+        let leader = TreeWatch::identify(&LinuxProc, fixture.leader_pid()).unwrap();
+        let mut watch = TreeWatch::capture(&LinuxProc, leader).unwrap();
+        let sleeper = watch
+            .members()
+            .into_iter()
+            .find(|m| m.pid == descendant)
+            .expect("the descendant is a member");
+        let running = watch.observe(&LinuxProc).unwrap();
+        assert!(
+            running.contains(&sleeper) && running.contains(&leader),
+            "both live before the failure: {running:?}"
+        );
+
+        let failed = std::thread::spawn(move || {
+            let _owned = fixture;
+            panic!("forced failure with the descendant alive");
+        })
+        .join();
+        assert!(failed.is_err(), "the fixture's owner did fail");
+
+        // Nothing signals a process that is not a child, so the table is looked at until
+        // the descendant, which reads EOF once the drop closed the pipe, is gone.
+        let retired = watch
+            .wait_gone(&LinuxProc, Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert!(retired.members.contains(&sleeper));
+        assert!(watch.observe(&LinuxProc).unwrap().is_empty());
     }
 
     #[test]

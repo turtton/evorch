@@ -520,6 +520,38 @@ impl ProcSource for Blind {
     }
 }
 
+/// The real table, except that after the first listing the bridge's PID is on another
+/// process (a different start time): a reused PID.
+struct ReusedRoot {
+    root: ProcId,
+    listings: std::sync::Mutex<usize>,
+}
+
+impl ProcSource for ReusedRoot {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        let mut listings = self.listings.lock().unwrap();
+        *listings += 1;
+        let mut pids = LinuxProc.pids()?;
+        if *listings >= 2 && !pids.contains(&self.root.pid) {
+            pids.push(self.root.pid);
+        }
+        Ok(pids)
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        if pid == self.root.pid && *self.listings.lock().unwrap() >= 2 {
+            return Ok(Some(ProcStat {
+                state: 'S',
+                ppid: 1,
+                pgid: pid,
+                sid: pid,
+                start: self.root.start + 1,
+            }));
+        }
+        LinuxProc.stat(pid)
+    }
+}
+
 /// The real table, except that one process is reported as still running whatever it does.
 struct Lingering {
     stuck: ProcId,
@@ -540,6 +572,7 @@ impl ProcSource for Lingering {
                 state: 'S',
                 ppid: 1,
                 pgid: pid,
+                sid: pid,
                 start: self.stuck.start,
             }));
         }
@@ -692,6 +725,63 @@ async fn a_process_that_keeps_running_is_not_a_confirmation_and_can_be_looked_at
     assert!(rig.session.retired().is_some());
     assert_old_side_is_silent(&rig, &before);
     assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_pid_is_not_a_survivor_and_the_old_side_stays_silent() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    let root = rig.session.host_pid().unwrap();
+    let start = LinuxProc.stat(root).unwrap().unwrap().start;
+    let source = ReusedRoot {
+        root: ProcId { pid: root, start },
+        listings: std::sync::Mutex::new(0),
+    };
+    let retired = rig
+        .session
+        .retire_with(&source, Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(retired.members.contains(&ProcId { pid: root, start }));
+    assert_old_side_is_silent(&rig, &before);
+    assert_ledger_clean(&rig.ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_fails_during_a_retirement_leaves_no_survivor_and_no_further_inference() {
+    let mut rig = rig().await;
+    let before = hold_a_call(&mut rig).await;
+    let root = rig.session.host_pid().unwrap();
+    let start = LinuxProc.stat(root).unwrap().unwrap().start;
+    let Rig {
+        mock,
+        session,
+        ledger,
+        _dir,
+    } = rig;
+    // The tree is alive (checked by `hold_a_call`), and the retirement's own verdict is
+    // "a member still runs"; the owner then fails with the session and its tree unconfirmed.
+    let owner = tokio::spawn(async move {
+        let mut session = session;
+        let lingering = Lingering {
+            stuck: ProcId { pid: root, start },
+        };
+        let error = session
+            .retire_with(&lingering, Duration::ZERO)
+            .await
+            .unwrap_err();
+        panic!("forced failure of the owner: {error}");
+    });
+    assert!(owner.await.unwrap_err().is_panic());
+    assert_all_gone(&before).await;
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "no further inference on the old side"
+    );
+    assert_ledger_clean(&ledger).await;
 }
 
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]

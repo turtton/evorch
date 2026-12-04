@@ -385,7 +385,10 @@ impl BridgeSession {
             retired: None,
         };
         match session.handshake(&config, launch_started).await {
-            Ok(()) => Ok(session),
+            Ok(()) => {
+                session.refresh_watch();
+                Ok(session)
+            }
             Err(error) => {
                 let _ = session.child.kill_and_wait().await;
                 Err(error)
@@ -527,8 +530,21 @@ impl BridgeSession {
         let frame = self.read_frame().await?;
         if let BridgeFrame::ToolCall { call_id, .. } = &frame {
             self.pending.insert(call_id.clone());
+            self.refresh_watch();
         }
         Ok(frame)
+    }
+
+    /// Takes the tree while the bridge runs, or extends what was taken: the tree that
+    /// [`retire`](Self::retire) has to account for can only be traced back to the bridge
+    /// from a look taken while it lived. A failed look keeps what was there; the look at
+    /// retirement decides.
+    fn refresh_watch(&mut self) {
+        match (&mut self.watch, &self.root) {
+            (Some(watch), _) => drop(watch.observe(&LinuxProc)),
+            (None, Ok(root)) => self.watch = TreeWatch::capture(&LinuxProc, *root).ok(),
+            (None, Err(_)) => {}
+        }
     }
 
     /// Starts one turn on the resident session with a text input.
@@ -698,16 +714,19 @@ impl BridgeSession {
         if let Some(done) = &self.retired {
             return Ok(done.clone());
         }
-        // The tree is taken first: closing the input already makes the bridge start to stop
-        // its children, and a tree taken after that would miss what it had already ended.
-        if self.watch.is_none() && self.tree_unknown.is_none() {
-            let captured = match &self.root {
-                Ok(root) => TreeWatch::capture(source, *root),
-                Err(error) => Err(error.clone()),
+        // The tree is taken (or extended) first: closing the input already makes the bridge
+        // start to stop its children, and a tree taken after that would miss what it had
+        // already ended. A tree taken once the bridge is gone cannot be traced back to it.
+        if self.tree_unknown.is_none() {
+            let step = match (&mut self.watch, &self.root) {
+                (Some(watch), _) => watch.observe(source).map(drop),
+                (None, Ok(root)) => TreeWatch::capture(source, *root).map(|watch| {
+                    self.watch = Some(watch);
+                }),
+                (None, Err(error)) => Err(error.clone()),
             };
-            match captured {
-                Ok(watch) => self.watch = Some(watch),
-                Err(error) => self.tree_unknown = Some(error),
+            if let Err(error) = step {
+                self.tree_unknown = Some(error);
             }
         }
         self.stdin = None;
