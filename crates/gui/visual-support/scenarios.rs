@@ -71,7 +71,7 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "Add project",
             "Collapse threads of evorch",
             "Message",
-            "Reminders · 0",
+            "Reminders",
             "ログイン後のリダイレクトを修正",
             "work/gpt-5",
             "Codex · work · 64% 5h · 15% 7d",
