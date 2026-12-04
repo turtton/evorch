@@ -41,6 +41,9 @@ pub(crate) struct InstructionReview {
     database: PathBuf,
     slug: SlugOf,
     enabled: bool,
+    /// Runs right after the first look at the file, before anything else is decided.
+    #[cfg(test)]
+    after_first_look: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl InstructionReview {
@@ -57,6 +60,8 @@ impl InstructionReview {
             database,
             slug,
             enabled,
+            #[cfg(test)]
+            after_first_look: None,
         }
     }
 
@@ -236,6 +241,7 @@ impl InstructionReview {
         let slug = (self.slug)(root);
         let id = decide.proposal.as_str().to_owned();
         let operation = decide.operation_id.as_str().to_owned();
+        let mut changed_since_review = false;
         if let Some(proposal) = self
             .open()?
             .file_proposal(&slug, &id)
@@ -244,6 +250,11 @@ impl InstructionReview {
             && proposal.state == FileProposalState::Pending
         {
             let current = self.current_text(root, &proposal);
+            #[cfg(test)]
+            if let Some(hook) = &self.after_first_look {
+                hook();
+            }
+            changed_since_review = current.is_none();
             let (hunks, truncated) = diff(&proposal, current.as_deref());
             if truncated {
                 return Err(error(
@@ -253,8 +264,8 @@ impl InstructionReview {
             }
             // While the file is still the one the proposal was made from, what is confirmed is what
             // it shows now with its place: a change shown otherwise, or whose place cannot be shown,
-            // is read again first. A file that is no longer that one is not read again: the apply
-            // below finds it so and records the proposal as stale.
+            // is read again first. A file that is no longer that one is not read again and is not
+            // written: the proposal is recorded as stale below, whatever the file holds by then.
             let shown = preview_digest(&proposal, &hunks, truncated);
             if current.is_some() && (shown.is_none() || shown != decide.preview_digest) {
                 return Err(error(
@@ -279,6 +290,18 @@ impl InstructionReview {
             Written::Changed(proposal) => *proposal,
             other => return decision(other, None),
         };
+        if changed_since_review {
+            // The file or the place of it was not the one reviewed when it was first looked at.
+            // It is not looked at again for a write: bytes restored in the meantime were never
+            // shown in their place, so the person has to see the change again.
+            return self.finish(
+                slug,
+                id,
+                operation,
+                ApplyResult::Stale,
+                Some("the file is no longer the one this change was made from".into()),
+            );
+        }
         let (result, message) = match self.write(root, &proposal, &operation) {
             Ok(done) => done,
             // The write may have left a change in a directory that moved away. The receipt stays
@@ -288,13 +311,24 @@ impl InstructionReview {
                 return Err(error(ErrorCode::Internal, &unresolved));
             }
         };
+        self.finish(slug, id, operation, result, message)
+    }
+
+    fn finish(
+        &self,
+        project: String,
+        id: String,
+        operation_id: String,
+        result: ApplyResult,
+        message: Option<String>,
+    ) -> Result<FileDecision, WorkbenchError> {
         let finished = self
             .storage
             .write_file_proposal(
                 Write::FinishApply {
-                    project: slug,
+                    project,
                     id,
-                    operation_id: operation,
+                    operation_id,
                     result,
                 },
                 SystemTime::now(),

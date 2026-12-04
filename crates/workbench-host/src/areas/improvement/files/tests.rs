@@ -681,3 +681,21 @@ async fn an_apply_cut_off_after_the_directory_moved_is_never_accounted_as_applie
     assert_eq!(world.state(&id), ProposalState::Stale);
     assert!(!world.path().exists());
 }
+
+#[tokio::test]
+async fn a_file_put_back_after_the_first_look_is_not_written_without_its_preview() {
+    let mut world = World::new();
+    let id = world.pending("fp-1");
+    let seen = world.decide(&id, "op-1", DIGEST);
+    std::fs::write(world.path(), "Someone rewrote this.\n").unwrap();
+    // Right after the first look, the file is put back to the bytes the change was made from:
+    // had the write looked again it would find them and no preview of the place was checked.
+    let path = world.path();
+    world.review.after_first_look = Some(Arc::new(move || {
+        std::fs::write(&path, BEFORE).unwrap();
+    }));
+    let decided = world.review.confirm(&world.root, &seen).unwrap();
+    assert_eq!(decided.state, ProposalState::Stale);
+    assert_eq!(world.state(&id), ProposalState::Stale);
+    assert_eq!(world.text(), BEFORE, "nothing was written");
+}

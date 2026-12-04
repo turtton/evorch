@@ -219,46 +219,56 @@ fn byte_ranges(file: &SnapshotFile, edits: &[ParagraphEdit]) -> Result<Vec<FileE
     Ok(ranges)
 }
 
-/// Whether `text` still tells a reader something to do: a line that is not a heading, a comment,
-/// a rule or a fence marker and has a letter or digit. A paragraph whose last line is only `=` or `-`
-/// under text is a Setext heading and does not count.
+/// Whether `text` still tells a reader something to do: Markdown content that is not a heading
+/// (of either form), a comment, a rule or a fence marker and has a letter or digit. The blocks
+/// are read as Markdown reads them, so a line over `=====` and a `# Notes` line are two headings
+/// whatever lies between them.
 fn has_guidance(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let has_text = |text: &str| text.chars().any(char::is_alphanumeric);
+    let mut heading = 0usize;
+    let mut html: Option<String> = None;
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => heading += 1,
+            Event::End(TagEnd::Heading(_)) => heading = heading.saturating_sub(1),
+            Event::Start(Tag::HtmlBlock) => html = Some(String::new()),
+            Event::End(TagEnd::HtmlBlock) => {
+                if html
+                    .take()
+                    .is_some_and(|block| has_text(&without_markup(&block)))
+                {
+                    return true;
+                }
+            }
+            Event::Html(block) => {
+                if let Some(collected) = &mut html {
+                    collected.push_str(&block);
+                }
+            }
+            Event::Text(content) | Event::Code(content) if heading == 0 && has_text(&content) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `html` without its comments and tags.
+fn without_markup(html: &str) -> String {
     let mut kept = String::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("<!--") {
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
         kept.push_str(&rest[..open]);
-        rest = rest[open..]
-            .find("-->")
-            .map_or("", |close| &rest[open + close + 3..]);
+        let tail = &rest[open..];
+        let close = if tail.starts_with("<!--") { "-->" } else { ">" };
+        rest = tail
+            .find(close)
+            .map_or("", |end| &tail[end + close.len()..]);
     }
     kept.push_str(rest);
-    let marks = |line: &str, mark: char| line.chars().all(|c| c == mark || c == ' ');
-    kept.split("\n\n").any(|block| {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        // Text over a line of only `=` or `-` is a heading, whatever its length.
-        if lines.len() >= 2
-            && lines
-                .last()
-                .is_some_and(|last| marks(last, '=') || marks(last, '-'))
-        {
-            return false;
-        }
-        lines.iter().any(|line| {
-            !(line.starts_with('#')
-                || line.starts_with("```")
-                || line.starts_with("~~~")
-                || (line.len() >= 3
-                    && (marks(line, '-')
-                        || marks(line, '*')
-                        || marks(line, '_')
-                        || marks(line, '='))))
-                && line.chars().any(char::is_alphanumeric)
-        })
-    })
+    kept
 }
 
 /// Turns the edits of a `file_edit` candidate into the draft a proposal stores.

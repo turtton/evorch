@@ -16,6 +16,13 @@
 //! content is lost, and the host cannot see it. POSIX gives no way to rule this out, and the
 //! alternative (leaving a hidden copy beside every edited file) was declined. The checks before
 //! and after the exchange only narrow the window.
+//!
+//! Second known limit, accepted by the user in the same way (question-5a0e66ba0310a9d770b60e4daeca8609):
+//! the directory can still move out of the allowed root between the last look at it and the
+//! exchange. If the host also stops right after the exchange, the result stays in the moved
+//! directory, outside the root, and a restart cannot tell it from an edit that never began.
+//! Where the host keeps running, the exchange is undone, or reported as unresolved when that
+//! cannot be shown.
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
