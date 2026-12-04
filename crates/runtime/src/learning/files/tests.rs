@@ -154,6 +154,29 @@ fn an_edit_that_cannot_be_applied_cleanly_is_refused_before_a_reviewer_sees_it()
     );
 }
 
+#[test]
+fn an_edit_that_leaves_no_guidance_is_refused_and_points_to_an_advisory() {
+    let doc = agents(DOC);
+    let all = doc.paragraphs().len();
+    for (edits, what) in [
+        (vec![edit(0, all, "")], "every paragraph deleted"),
+        (vec![edit(0, all, "  \n\n")], "only whitespace left"),
+        (vec![edit(0, all, "---")], "only punctuation left"),
+    ] {
+        let error = validate_edit(&doc, &edits, Vec::new()).err().unwrap();
+        assert!(error.contains("advisory"), "{what}: {error}");
+    }
+    // A skill with one paragraph keeps its frontmatter and still cannot lose its guidance.
+    let text = "---\nname: a\ndescription: b\n---\nOnly.\n";
+    let skill = file(text, FileKind::Skill, text.len() - "Only.\n".len());
+    let error = validate_edit(&skill, &[edit(0, 1, "")], Vec::new())
+        .err()
+        .unwrap();
+    assert!(error.contains("advisory"), "{error}");
+    // Deleting all but one paragraph is an ordinary edit.
+    assert!(validate_edit(&doc, &[edit(0, all - 1, "")], Vec::new()).is_ok());
+}
+
 fn args(
     operation: LessonChange,
     target: &str,

@@ -233,6 +233,11 @@ pub(crate) fn validate_edit(
     if file.target.kind == FileKind::Skill && !after.starts_with(&file.content[..file.body_start]) {
         return Err("a skill's frontmatter cannot change".into());
     }
+    if !after[file.body_start..].chars().any(char::is_alphanumeric) {
+        return Err(
+            "the edits would leave no guidance in the file; removing a whole file is not an edit, so submit an advisory naming why the whole file looks unneeded".into(),
+        );
+    }
     Ok(ValidatedFile {
         draft: FileProposalDraft {
             target: file.target.clone(),
