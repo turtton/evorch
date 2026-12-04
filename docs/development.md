@@ -57,10 +57,12 @@ The Nix jobs of `.github/workflows/ci.yml` read and write the attic server throu
 
 | Event | Reads | Writes |
 |---|---|---|
-| push to `main` | `home` | `home` (unchanged) |
+| push to `main` | `home` + PR cache (best effort) | `home` (unchanged; never the PR cache) |
 | same-repository PR, `ATTIC_PR_TOKEN` set and the PR cache (`home-pr`, or `ATTIC_PR_CACHE`) usable | `home`, PR cache | PR cache (CLI and CEF dependencies only) |
-| same-repository PR, `ATTIC_PR_TOKEN` unset or `home-pr` unusable | `home` (with `ATTIC_TOKEN`) | nothing |
+| same-repository PR, `ATTIC_PR_TOKEN` unset or the PR cache unusable | `home` (+ PR cache, best effort, with `ATTIC_TOKEN`) | nothing |
 | fork PR (no secrets) | `home` (without a token) | nothing |
+
+The PR cache read is best effort everywhere: if the cache does not exist or the token cannot pull from it, the job prints a `::warning::` and keeps using `home` alone. Only a failure to use `home` fails the job. `main` reads the PR cache so that the first `main` build after a dependency change can substitute what the PR already built; it still pushes to `home` only.
 
 Server-side setup (maintainer, once; the workflow does none of it):
 
@@ -76,4 +78,4 @@ attic cache configure home-pr --retention-period "14 days"
 atticadm make-token --sub github-ci-pr --validity "1y" --pull "home,home-pr" --push "home-pr"
 ```
 
-Then add the token as the repository secret `ATTIC_PR_TOKEN`. The cache name defaults to `home-pr`; to use another name, set the repository variable `ATTIC_PR_CACHE` (and create the cache, and scope the token, under that name). A name equal to the main cache is refused. The existing `ATTIC_TOKEN` stays as the main-cache token and is used by `main` runs. Without `ATTIC_PR_TOKEN`, pull requests only read `home`.
+Then add the token as the repository secret `ATTIC_PR_TOKEN`. The cache name defaults to `home-pr`; to use another name, set the repository variable `ATTIC_PR_CACHE` (and create the cache, and scope the token, under that name). A name equal to the main cache is refused. The existing `ATTIC_TOKEN` stays as the main-cache token and is used by `main` runs; for `main` to read the PR cache it needs pull permission on it (or make the PR cache public-read). It needs no push permission on the PR cache. Without `ATTIC_PR_TOKEN`, pull requests push nothing and read `home` (plus the PR cache if `ATTIC_TOKEN` can pull from it).
