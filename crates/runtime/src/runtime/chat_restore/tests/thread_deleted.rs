@@ -1,5 +1,6 @@
 use super::*;
 use crate::RunRestoreFailure;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::thread_retention::tombstones_for_tests as tombstones;
 
 fn assert_deleted<T: std::fmt::Debug>(result: Result<T, RuntimeError>) {
@@ -135,22 +136,15 @@ async fn state_restores_goals_and_answers_cannot_revive_a_deleted_thread() {
     let goal = runtime
         .create_thread_goal("kept-thread", kept, "objective".into(), vec!["done".into()])
         .unwrap();
-    let question = event_bus::UserQuestion {
-        responder: None,
-        routing_revision: 0,
-        management_revision: None,
-        id: "question-of-gone".into(),
-        run_id: gone.to_string(),
-        root_run_id: gone.to_string(),
-        root_name: "gone".into(),
-        recipient_run_ids: vec![],
-        title: "?".into(),
-        options: vec![],
-        blocking: false,
-        answer: None,
-        answer_origin: None,
-        cancelled: false,
-    };
+    let question = event_bus::UserQuestion::new_single(
+        "ofgone",
+        &gone.to_string(),
+        &gone.to_string(),
+        "gone",
+        "?",
+        vec![],
+        false,
+    );
     fixture
         .storage
         .handle()
@@ -187,12 +181,12 @@ async fn state_restores_goals_and_answers_cannot_revive_a_deleted_thread() {
     // Answers and compaction of the deleted run.
     assert!(
         runtime
-            .answer_user_question("question-of-gone", "yes")
+            .answer_user_question("question-ofgone-0", "yes")
             .is_err()
     );
     assert!(
         runtime
-            .user_question("question-of-gone")
+            .user_question("question-ofgone-0")
             .unwrap()
             .unwrap()
             .answer

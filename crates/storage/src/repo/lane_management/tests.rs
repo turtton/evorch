@@ -84,22 +84,15 @@ impl Fixture {
         .unwrap()
     }
     fn question(&self) -> UserQuestion {
-        let q = UserQuestion {
-            id: "q".into(),
-            run_id: "run".into(),
-            root_run_id: "run".into(),
-            root_name: "chat:Orchestrator:thread".into(),
-            recipient_run_ids: vec![],
-            title: "choose".into(),
-            options: vec![],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            cancelled: false,
-        };
+        let q = UserQuestion::new_single(
+            "q",
+            "run",
+            "run",
+            "chat:Orchestrator:thread",
+            "choose",
+            vec![],
+            true,
+        );
         crate::repo::lane_delivery::create_questions(
             self.c(),
             "lane",
@@ -113,7 +106,7 @@ impl Fixture {
             2,
         )
         .unwrap();
-        crate::repo::user_questions::get(self.c(), "q")
+        crate::repo::user_questions::get(self.c(), "question-q-0")
             .unwrap()
             .unwrap()
     }
@@ -542,7 +535,7 @@ fn a_lane_moved_to_another_lead_and_detached_there_is_found_again_from_that_lead
     assert!(found("target").is_empty());
 }
 #[test]
-fn policy_routing_preserves_requester_and_does_not_steal_user_questions() {
+fn policy_routing_preserves_requester_and_keeps_pending_lead_questions_until_detach() {
     let f = Fixture::new(LanePolicy::Attached);
     let before = f.question();
     f.apply(
@@ -552,15 +545,22 @@ fn policy_routing_preserves_requester_and_does_not_steal_user_questions() {
             policy: ManagedLanePolicy::Summary,
         },
     );
-    let q = crate::repo::user_questions::get(f.c(), "q")
+    let q = crate::repo::user_questions::get(f.c(), "question-q-0")
         .unwrap()
         .unwrap();
     assert_eq!(q.id, before.id);
     assert_eq!(q.run_id, before.run_id);
     assert_eq!(q.root_run_id, before.root_run_id);
-    assert_eq!(q.title, before.title);
-    assert_eq!(q.routing_revision, before.routing_revision + 1);
-    assert_eq!(q.responder, Some(QuestionResponder::User));
+    assert_eq!(q.group_title, before.group_title);
+    // Summary is lead-managed like Attached: the pending question stays the lead's.
+    assert_eq!(q.routing_revision, before.routing_revision);
+    assert_eq!(
+        q.responder,
+        Some(QuestionResponder::Lead {
+            thread_id: "lead".into()
+        })
+    );
+    assert_eq!(q.management_revision, Some(2));
     f.apply(
         "attached",
         2,
@@ -568,20 +568,25 @@ fn policy_routing_preserves_requester_and_does_not_steal_user_questions() {
             policy: ManagedLanePolicy::Attached,
         },
     );
-    let q = crate::repo::user_questions::get(f.c(), "q")
+    let q = crate::repo::user_questions::get(f.c(), "question-q-0")
         .unwrap()
         .unwrap();
-    assert_eq!(q.responder, Some(QuestionResponder::User));
-    assert_eq!(q.routing_revision, 2);
+    assert_eq!(
+        q.responder,
+        Some(QuestionResponder::Lead {
+            thread_id: "lead".into()
+        })
+    );
+    assert_eq!(q.routing_revision, before.routing_revision);
     assert_eq!(q.management_revision, Some(3));
     f.apply("detach", 3, LaneManagementAction::Detach);
-    assert_eq!(
-        crate::repo::user_questions::get(f.c(), "q")
-            .unwrap()
-            .unwrap()
-            .run_id,
-        before.run_id
-    );
+    let detached = crate::repo::user_questions::get(f.c(), "question-q-0")
+        .unwrap()
+        .unwrap();
+    assert_eq!(detached.run_id, before.run_id);
+    // Only leaving lead management hands the question to the user.
+    assert_eq!(detached.responder, Some(QuestionResponder::User));
+    assert_eq!(detached.routing_revision, before.routing_revision + 1);
 }
 #[test]
 fn policy_restamps_important_notices_detach_keeps_only_accepted_answer() {
@@ -610,7 +615,7 @@ fn policy_restamps_important_notices_detach_keeps_only_accepted_answer() {
     f.notice(LaneNotificationKind::Milestone, "lead");
     let answer = f.notice(
         LaneNotificationKind::Answer {
-            question_id: "q".into(),
+            question_id: "question-q-0".into(),
             routing_revision: 2,
         },
         "thread",
@@ -629,10 +634,13 @@ fn policy_restamps_important_notices_detach_keeps_only_accepted_answer() {
         },
     );
     let lead = crate::repo::lane_delivery::inbox(f.c(), "lead", "").unwrap();
-    assert_eq!(lead.len(), 4);
+    // The four important notices and the still-pending question notice; the milestone
+    // is Attached-only.
+    assert_eq!(lead.len(), 5);
+    assert!(lead.iter().all(|n| n.management_revision == 2));
     assert!(
-        lead.iter()
-            .all(|n| n.management_revision == 2 && ids.contains(&n.notification_id))
+        ids.iter()
+            .all(|id| lead.iter().any(|n| &n.notification_id == id))
     );
     let lane = crate::repo::lane_delivery::inbox(f.c(), "thread", "").unwrap();
     assert_eq!(lane.len(), 2);

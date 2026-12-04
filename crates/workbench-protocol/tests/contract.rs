@@ -355,13 +355,38 @@ fn command_collections_and_strings_are_bounded() {
         .validate()
         .unwrap();
 
-    let blank = Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-        thread: thread(),
+    let group = |answers: Vec<QuestionGroupAnswer>| {
+        Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+            AnswerUserQuestionGroup {
+                thread: thread(),
+                group_id: QuestionGroupId::new("qgroup").unwrap(),
+                answers,
+            },
+        ))
+    };
+    let one = |answer: &str| QuestionGroupAnswer {
         question_id: QuestionId::new("q").unwrap(),
-        answer: String::new(),
         question_revision: Revision(1),
-    }));
-    assert!(blank.validate().is_err());
+        answer: answer.into(),
+    };
+    assert!(group(vec![one("")]).validate().is_err());
+    assert!(group(vec![]).validate().is_err());
+    assert!(
+        group(vec![one("a"); MAX_QUESTION_GROUP_SIZE + 1])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        group(vec![one(&"a".repeat(MAX_QUESTION_ANSWER_BYTES + 1))])
+            .validate()
+            .is_err()
+    );
+    group(vec![
+        one(&"a".repeat(MAX_QUESTION_ANSWER_BYTES));
+        MAX_QUESTION_GROUP_SIZE
+    ])
+    .validate()
+    .unwrap();
 }
 
 #[test]
@@ -402,12 +427,20 @@ fn the_largest_valid_command_fits_the_default_frame() {
         }),
     };
     goal.validate().unwrap();
-    let answer = Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-        thread: thread(),
-        question_id: QuestionId::new("q").unwrap(),
-        answer: worst,
-        question_revision: Revision(1),
-    }));
+    let answer = Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+        AnswerUserQuestionGroup {
+            thread: thread(),
+            group_id: QuestionGroupId::new("g".repeat(MAX_ID_BYTES)).unwrap(),
+            answers: vec![
+                QuestionGroupAnswer {
+                    question_id: QuestionId::new("q".repeat(MAX_ID_BYTES)).unwrap(),
+                    question_revision: Revision(1),
+                    answer: "\"".repeat(MAX_QUESTION_ANSWER_BYTES),
+                };
+                MAX_QUESTION_GROUP_SIZE
+            ],
+        },
+    ));
     answer.validate().unwrap();
 
     for command in [
@@ -812,7 +845,7 @@ fn received_pages_chunks_and_text_over_their_bounds_fail_validation() {
 #[test]
 fn agent_authored_question_text_may_contain_control_characters() {
     let mut q = question(QuestionTarget::User);
-    q.title = "line one\nline two\u{1b}[0m".into();
+    q.group.title = "line one\nline two\u{1b}[0m".into();
     q.options = vec!["a\tb".into()];
     q.validate().unwrap();
 }
@@ -930,7 +963,7 @@ fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path()
     };
     let titled = |title: String| {
         let mut q = question(QuestionTarget::User);
-        q.title = title;
+        q.group.title = title;
         q
     };
     let word = "終端";

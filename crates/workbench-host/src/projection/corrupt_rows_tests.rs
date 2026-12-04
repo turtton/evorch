@@ -321,32 +321,25 @@ async fn a_damaged_question_is_left_out_beside_a_readable_one() {
     // Given: two questions of one run; the stored payload of one is a BLOB.
     let world = World::new();
     let mut diagnostics = world.bus.subscribe();
-    for id in ["question-ok", "question-damaged"] {
+    for nonce in ["ok", "damaged"] {
         world
             .store
             .handle()
-            .create_user_question(&event_bus::UserQuestion {
-                id: id.into(),
-                run_id: "run-a1".into(),
-                root_run_id: "run-a1".into(),
-                root_name: "chat:Worker:thread-a".into(),
-                recipient_run_ids: Vec::new(),
-                title: "which?".into(),
-                options: vec!["A".into()],
-                blocking: true,
-                answer: None,
-                answer_origin: None,
-                cancelled: false,
-                responder: None,
-                routing_revision: 0,
-                management_revision: None,
-            })
+            .create_user_question(&event_bus::UserQuestion::new_single(
+                nonce,
+                "run-a1",
+                "run-a1",
+                "chat:Worker:thread-a",
+                "which?",
+                vec!["A".into()],
+                true,
+            ))
             .unwrap();
     }
     world
         .sql()
         .execute(
-            "UPDATE user_questions SET payload = ?1 WHERE id = 'question-damaged'",
+            "UPDATE user_questions SET payload = ?1 WHERE id = 'question-damaged-0'",
             [blob()],
         )
         .unwrap();
@@ -356,11 +349,18 @@ async fn a_damaged_question_is_left_out_beside_a_readable_one() {
 
     // Then
     world.models(|models| {
-        assert!(models.questions.contains_key("question-ok"));
-        assert!(!models.questions.contains_key("question-damaged"));
+        assert!(models.questions.contains_key("question-ok-0"));
+        assert!(!models.questions.contains_key("question-damaged-0"));
     });
     let told = skip_diagnostics(&mut diagnostics, &world.bus, "marker-1").await;
-    assert_eq!(told, [skipped("question", 1, Some("thread-a"))]);
+    // A row that cannot be read at all is also a pending question nobody can answer.
+    assert_eq!(
+        told,
+        [
+            skipped("question", 1, Some("thread-a")),
+            skipped("legacy_question_pending", 1, Some("thread-a"))
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

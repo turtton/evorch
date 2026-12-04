@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 
 mod apply_patch_description;
 mod ask_user_schema;
+
+/// See [`ask_user_schema::put_back_predecessor_wire`].
+pub(super) fn question_tools_put_back(wire: Wire, tools: &mut Value) -> Value {
+    ask_user_schema::put_back_predecessor_wire(wire, tools)
+}
+
 mod category_schema;
 mod child_completion;
 mod code_symbols;
@@ -58,6 +64,9 @@ enum SchemaCase {
     QuestionListing,
     AskUser,
     AskUserUnchanged,
+    /// The catalog of a lane root, which has `lane_forward_question` and not the lead's lane tools.
+    AskUserLaneRoot,
+    AskUserLaneRootUnchanged,
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
@@ -353,7 +362,15 @@ async fn recover_case(
     let review_of = matches!(schema_case, SchemaCase::ReviewOf);
     let plan_review_verdict = matches!(schema_case, SchemaCase::PlanReviewVerdict);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
-    let ask_user = matches!(schema_case, SchemaCase::AskUser);
+    let ask_user = matches!(
+        schema_case,
+        SchemaCase::AskUser | SchemaCase::AskUserLaneRoot
+    );
+    let lane_scope = matches!(
+        schema_case,
+        SchemaCase::AskUserLaneRoot | SchemaCase::AskUserLaneRootUnchanged
+    )
+    .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
@@ -379,7 +396,7 @@ async fn recover_case(
         || lane_open_link;
     let reminder_due = matches!(schema_case, SchemaCase::PlanReminderDue);
     // Both plan scenarios need a conversation root with its trusted thread binding.
-    let plan_conversation = plan_schema || plan_description;
+    let plan_conversation = plan_schema || plan_description || lane_scope.is_some();
     let schema_change = child_completion
         || codex_nullable
         || shell_poll
@@ -411,6 +428,7 @@ async fn recover_case(
                 | SchemaCase::PlanReviewVerdictUnchanged
                 | SchemaCase::ChildCompletionUnchanged
                 | SchemaCase::AskUserUnchanged
+                | SchemaCase::AskUserLaneRootUnchanged
                 | SchemaCase::CodeSymbolsUnchanged
         );
     let mut script = if tools_case {
@@ -594,6 +612,7 @@ async fn recover_case(
                 conversation: plan_conversation,
                 interactive: true,
                 keep_alive: true,
+                lane_scope,
                 ..RunConfig::default()
             },
         )
@@ -638,7 +657,7 @@ async fn recover_case(
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwned,
             goal_id: None,
-            lane: None,
+            lane: lane_scope,
             descriptor: None,
         },
     )]);
@@ -1029,6 +1048,7 @@ async fn recover_case(
                 conversation: plan_conversation,
                 interactive: true,
                 keep_alive: true,
+                lane_scope,
                 ..Default::default()
             },
         )]),

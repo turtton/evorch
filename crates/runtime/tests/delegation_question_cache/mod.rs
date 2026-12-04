@@ -90,7 +90,7 @@ async fn question_tool_idle_and_terminal_wakes_preserve_wire_prefix_through_answ
                 call(
                     "answer-child-question",
                     "answer_subagent_question",
-                    json!({"question_id":question.id,"answer":"Use the bounded scope"}),
+                    json!({"group_id":question.group_id,"answers":[{"question_id":question.id,"answer":"Use the bounded scope"}]}),
                 ),
                 text_response("question handled"),
             ]);

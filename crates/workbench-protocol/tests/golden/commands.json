@@ -347,15 +347,25 @@
     },
     "type": "lanes"
   },
-  "questions/answer_user_question": {
+  "questions/answer_user_question_group": {
     "payload": {
       "payload": {
-        "answer": "yes",
-        "question_id": "q-1",
-        "question_revision": "4",
+        "answers": [
+          {
+            "answer": "yes",
+            "question_id": "q-1",
+            "question_revision": "4"
+          },
+          {
+            "answer": "no",
+            "question_id": "q-2",
+            "question_revision": "4"
+          }
+        ],
+        "group_id": "qgroup-1",
         "thread": "thr-1"
       },
-      "type": "answer_user_question"
+      "type": "answer_user_question_group"
     },
     "type": "questions"
   }

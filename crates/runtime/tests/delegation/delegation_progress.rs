@@ -2,6 +2,7 @@
 //! polling loops over the same children are still detected as NoProgress.
 
 use crate::support;
+use crate::support::SingleQuestion as _;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -496,7 +497,7 @@ async fn a_reported_question_does_not_end_the_next_wait() {
                 Ok(tool_response(
                     "ask",
                     "ask_user",
-                    json!({"questions":[{"title": "Which scope?", "blocking": true}]}),
+                    json!({"title":"Which scope?","questions":[{"heading":"Which scope?","body":"Which scope?", "blocking": true}]}),
                 )),
                 Ok(text_response("answered", FinishReason::Stop)),
             ],

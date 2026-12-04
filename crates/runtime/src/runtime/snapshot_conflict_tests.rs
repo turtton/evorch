@@ -1,6 +1,7 @@
 //! A save that lost its compare-and-swap must refuse the whole operation: no
 //! run is registered, nothing is announced, and the newer snapshot stays.
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::restore::revision::conflict_support::{drain, replace_snapshot};
 use event_bus::{AgentMessageKind, EventKind, LifecycleEvent};
 

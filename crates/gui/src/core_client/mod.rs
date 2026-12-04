@@ -30,6 +30,7 @@ mod local_preview;
 mod local_preview;
 pub mod notifications;
 pub mod persistence;
+mod questions;
 pub mod run_tabs;
 pub mod shell;
 mod shell_jobs;

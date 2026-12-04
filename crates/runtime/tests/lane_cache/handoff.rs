@@ -1,5 +1,6 @@
 //! Handoff is a new run, not a history replacement on either existing root.
 use super::*;
+use crate::support::SingleQuestion as _;
 
 #[tokio::test]
 async fn handoff_and_inherited_answer_preserve_source_target_and_unrelated_lead_prefixes() {
@@ -32,7 +33,7 @@ async fn handoff_and_inherited_answer_preserve_source_target_and_unrelated_lead_
         call(
             "inherited-question",
             "ask_user",
-            json!({"questions":[{"title":"handoff decision","blocking":false}]}),
+            json!({"title":"handoff decision","questions":[{"heading":"handoff decision","body":"handoff decision","blocking":false}]}),
         ),
         text_response("source idle"),
     ]);
@@ -227,7 +228,7 @@ async fn failed_target_admission_recovers_its_seed_once_then_reuses_its_own_wire
             call(
                 "recover-question",
                 "ask_user",
-                json!({"questions":[{"title":"retain this ID","blocking":false}]}),
+                json!({"title":"retain this ID","questions":[{"heading":"retain this ID","body":"retain this ID","blocking":false}]}),
             ),
             call(
                 "recover-handoff",

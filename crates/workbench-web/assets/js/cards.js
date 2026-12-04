@@ -55,24 +55,29 @@ function threadLink(ctx, threadId) {
 }
 
 /**
+ * One card for one `ask_user` call: every question of the group, one input each, and one
+ * button that sends all the answers in a single command. The inputs keep their text across
+ * updates, so a resync of the same group never replaces what is being typed.
+ *
  * @param {object} ctx `{api, store, toast, threadTitle, refreshQuestions}`
- * @param {object} question a QuestionView
+ * @param {object[]} group the QuestionViews of one group, in slot order
  * @param {{showThread?: boolean}} options
  */
-export function questionCard(ctx, question, { showThread = false } = {}) {
-  let q = question;
+export function questionGroupCard(ctx, group, { showThread = false } = {}) {
+  let qs = group;
   let busy = false;
   let unknownRequest = null;
+  let renderedKey = null;
+  /** The text typed for each question, by question ID. */
+  const drafts = new Map();
+  const inputs = new Map();
 
   const head = h("div", { class: "card-head" });
   const title = h("p", { class: "card-title selectable" });
-  const options = h("div", { class: "options", attrs: { role: "group", "aria-label": "選択肢" } });
-  const input = h("textarea", {
-    class: "answer-input",
-    rows: 2,
-    attrs: { "aria-label": "自由入力で回答", placeholder: "自由入力で回答" },
-  });
+  const lead = h("p", { class: "card-hint selectable" });
+  const items = h("div", { class: "question-items" });
   const send = h("button", { type: "button", class: "button primary", text: "回答を送信", disabled: true });
+  const summary = h("span", { class: "card-hint" });
   const status = h("p", { class: "card-status", attrs: { role: "status", "aria-live": "polite" } });
   const recheck = h("button", { type: "button", class: "button", text: "届いたか確認して再送", hidden: true });
 
@@ -81,30 +86,37 @@ export function questionCard(ctx, question, { showThread = false } = {}) {
     { class: "card question", attrs: { "aria-label": "エージェントからの質問" } },
     head,
     title,
-    options,
-    h("div", { class: "answer-row" }, input, send),
+    lead,
+    items,
+    h("div", { class: "answer-row" }, send, summary),
     status,
     recheck,
   );
 
+  const closed = () => qs.some((q) => q.answer || q.cancelled);
+  const valid = (text) => text.trim() !== "" && new TextEncoder().encode(text).length <= 4096;
+  const filled = () => qs.filter((q) => valid(drafts.get(q.id) ?? "")).length;
+
   const setBusy = (value) => {
     busy = value;
-    const closed = Boolean(q.answer) || Boolean(q.cancelled);
-    for (const button of options.querySelectorAll("button")) button.disabled = value || closed;
-    input.disabled = value || closed;
-    send.disabled = value || closed || input.value.trim() === "";
+    for (const control of items.querySelectorAll("button, textarea")) control.disabled = value || closed();
+    send.disabled = value || closed() || filled() < qs.length;
+    summary.textContent = `${filled()}/${qs.length} 件入力済み`;
   };
 
-  async function answer(text, { confirmFirst = false } = {}) {
-    if (busy) return;
+  async function submit({ confirmFirst = false } = {}) {
+    if (busy || filled() < qs.length) return;
     setBusy(true);
     recheck.hidden = true;
     status.textContent = "送信中…";
-    const body = command("answer_user_question", {
-      thread: q.requester.thread,
-      question_id: q.id,
-      answer: text,
-      question_revision: q.revision,
+    const body = command("answer_user_question_group", {
+      thread: qs[0].requester.thread,
+      group_id: qs[0].group.id,
+      answers: qs.map((q) => ({
+        question_id: q.id,
+        question_revision: q.revision,
+        answer: drafts.get(q.id),
+      })),
     });
     const result = await ctx.api.sendCommand(body, {
       requestId: confirmFirst ? unknownRequest.requestId : undefined,
@@ -112,15 +124,16 @@ export function questionCard(ctx, question, { showThread = false } = {}) {
     });
     if (result.ok) {
       unknownRequest = null;
-      input.value = "";
+      drafts.clear();
+      for (const input of inputs.values()) input.value = "";
       status.textContent = "回答しました。";
       ctx.toast("回答を送信しました");
-      ctx.refreshQuestions(q.requester.thread);
+      ctx.refreshQuestions(qs[0].requester.thread);
       return;
     }
     setBusy(false);
     if (result.unknown) {
-      unknownRequest = { requestId: result.requestId, text };
+      unknownRequest = { requestId: result.requestId };
       status.textContent = "回答が届いたか確認できませんでした。";
       recheck.hidden = false;
       return;
@@ -128,106 +141,112 @@ export function questionCard(ctx, question, { showThread = false } = {}) {
     unknownRequest = null;
     if (result.error.code === "stale_revision") {
       status.textContent = "質問が更新されました。内容を確認してから回答し直してください。";
-      ctx.refreshQuestions(q.requester.thread);
+      ctx.refreshQuestions(qs[0].requester.thread);
     } else if (result.error.code === "already_resolved") {
       status.textContent = "この質問は既に回答されています。";
-      ctx.refreshQuestions(q.requester.thread);
+      ctx.refreshQuestions(qs[0].requester.thread);
     } else {
       status.textContent = describeError(result.error);
     }
   }
 
-  input.addEventListener("input", () => setBusy(busy));
-  submitShortcut(input, () => {
-    if (!send.disabled) answer(input.value);
-  });
-  send.addEventListener("click", () => answer(input.value));
+  send.addEventListener("click", () => submit());
   recheck.addEventListener("click", () => {
-    if (unknownRequest) answer(unknownRequest.text, { confirmFirst: true });
+    if (unknownRequest) submit({ confirmFirst: true });
   });
 
-  function render() {
-    const chips = [h("span", { class: "chip", text: "質問" })];
-    if (q.blocking) chips.push(h("span", { class: "chip warn", text: "実行を停止中" }));
-    replaceChildren(head, chips, showThread ? threadLink(ctx, q.requester.thread) : null);
-    title.textContent = q.title;
-    replaceChildren(
-      options,
+  function questionItem(q, slot) {
+    const input = h("textarea", {
+      class: "answer-input",
+      rows: 2,
+      attrs: { "aria-label": `${q.heading} への回答`, placeholder: "自由入力で回答" },
+    });
+    input.value = drafts.get(q.id) ?? "";
+    input.addEventListener("input", () => {
+      drafts.set(q.id, input.value);
+      setBusy(busy);
+    });
+    // Enter on a question that has one after it moves on; Shift+Enter, Enter in the last
+    // question and the Enter that confirms an IME conversion are left to the textarea.
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey || event.metaKey || slot + 1 >= qs.length) return;
+      event.preventDefault();
+      inputs.get(qs[slot + 1].id)?.focus();
+    });
+    submitShortcut(input, () => submit());
+    inputs.set(q.id, input);
+    const options = h(
+      "div",
+      { class: "options", attrs: { role: "group", "aria-label": "選択肢" } },
       q.options.map((option) =>
         h("button", {
           type: "button",
           class: "button option",
           text: option,
-          attrs: { "aria-label": `「${option}」と回答` },
-          on: { click: () => answer(option) },
+          attrs: { "aria-label": `「${option}」を入力` },
+          on: {
+            click: () => {
+              drafts.set(q.id, option);
+              input.value = option;
+              setBusy(busy);
+            },
+          },
         }),
       ),
     );
     options.hidden = q.options.length === 0;
-    if (q.answer) {
-      const by = q.answer.answered_by ? `（${label(SURFACE, q.answer.answered_by.surface)}）` : "";
-      status.textContent = `回答済み${by}: ${q.answer.text}`;
-    } else if (q.cancelled) {
+    return h(
+      "section",
+      { class: "question-item" },
+      h("h3", { class: "question-heading", text: `${slot + 1}/${qs.length} ${q.heading}` }),
+      h("p", { class: "selectable", text: q.body }),
+      q.blocking ? h("span", { class: "chip warn", text: "実行を停止中" }) : null,
+      options,
+      input,
+    );
+  }
+
+  function render() {
+    const first = qs[0];
+    const chips = [h("span", { class: "chip", text: "質問" })];
+    if (qs.some((q) => q.blocking)) chips.push(h("span", { class: "chip warn", text: "実行を停止中" }));
+    if (first.routed_by_lead) chips.push(h("span", { class: "chip info", text: "Lead 経由" }));
+    replaceChildren(head, chips, showThread ? threadLink(ctx, first.requester.thread) : null);
+    title.textContent = first.group.title;
+    lead.textContent = first.lead_note ? `Lead からのメモ: ${first.lead_note}` : "";
+    lead.hidden = !first.lead_note;
+    inputs.clear();
+    replaceChildren(items, qs.map(questionItem));
+    if (qs.every((q) => q.answer)) {
+      const by = qs[0].answer.answered_by ? `（${label(SURFACE, qs[0].answer.answered_by.surface)}）` : "";
+      status.textContent = `回答済み${by}: ${qs.map((q) => q.answer.text).join(" / ")}`;
+    } else if (qs.some((q) => q.cancelled)) {
       status.textContent = "取消済み（回答なしで閉じられました）";
     }
     setBusy(busy);
   }
 
-  // Re-render only on a real change, so live updates elsewhere do not
-  // replace an option button that has keyboard focus.
+  // Re-render only on a real change, so live updates elsewhere do not replace an input
+  // that has keyboard focus or an IME composition.
+  const keyOf = (list) =>
+    list
+      .map((q) => [q.id, q.revision, q.routing_revision, Boolean(q.answer), Boolean(q.cancelled), q.routed_by_lead, q.lead_note].join("|"))
+      .join(";");
   el.refresh = (next) => {
-    const same =
-      next.revision === q.revision &&
-      next.management_revision === q.management_revision &&
-      next.routing_revision === q.routing_revision &&
-      Boolean(next.answer) === Boolean(q.answer) &&
-      Boolean(next.cancelled) === Boolean(q.cancelled);
-    q = next;
-    if (!same) render();
+    const same = keyOf(next) === renderedKey;
+    qs = next;
+    if (!same) {
+      renderedKey = keyOf(next);
+      render();
+    }
   };
+  renderedKey = keyOf(qs);
   render();
   return el;
 }
 
-/**
- * A lane question routed to its lead (ADR 0044). The lead answers it or
- * passes it to the user, as in the desktop GUI, so it is shown read-only and
- * never counted as waiting for the user. If the lead passes it on, it comes
- * back as an ordinary question card.
- */
-export function leadRoutedCard(ctx, question) {
-  let q = question;
-  const head = h("div", { class: "card-head" });
-  const title = h("p", { class: "card-title selectable" });
-  const options = h("ul", { class: "lead-options" });
-  const el = h(
-    "article",
-    { class: "card lead-routed", attrs: { "aria-label": "Lead が対応中の質問" } },
-    head,
-    title,
-    options,
-    h("p", { class: "card-hint", text: "Lead が回答するか、ユーザーへの回答に切り替えるまで待っています。" }),
-  );
-  function render() {
-    replaceChildren(
-      head,
-      h("span", { class: "chip info", text: "Lead が対応中" }),
-      q.blocking ? h("span", { class: "chip warn", text: "実行を停止中" }) : null,
-      threadLink(ctx, q.requester.thread),
-    );
-    title.textContent = q.title;
-    replaceChildren(options, q.options.map((option) => h("li", { text: option })));
-    options.hidden = q.options.length === 0;
-  }
-  el.refresh = (next) => {
-    q = next;
-    render();
-  };
-  render();
-  return el;
-}
-
-function folds(text) {
+ function folds(text) {
   return text.length > FOLD_CHARS || text.split("\n").length > FOLD_LINES;
 }
 

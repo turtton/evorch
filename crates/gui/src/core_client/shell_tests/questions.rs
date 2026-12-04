@@ -1,21 +1,25 @@
 //! The questions an agent asks the person: the oldest one directly above the composer, its
 //! full text reachable at a narrow width, and the rest after it in the order they were asked.
+use crate::core_client::cache::QuestionContext;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use workbench_protocol::ids::PageCursor;
-use workbench_protocol::namespaces::QuestionsCommand::AnswerUserQuestion;
+use workbench_protocol::ids::{PageCursor, QuestionGroupId};
+use workbench_protocol::namespaces::QuestionsCommand::AnswerUserQuestionGroup;
 use workbench_protocol::{commands::Command, events::SnapshotItem};
 
 use super::*;
 
+/// A group of one question whose body is `title`.
 fn question(id: &str, title: &str, options: &[&str], sequence: u64) -> QuestionView {
     view(json!({
         "id": id,
         "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
         "target": {"type": "user"},
         "management_revision": "1", "routing_revision": "7", "blocking": true,
-        "title": title,
+        "group": {"id": format!("qgroup-{id}"), "title": format!("About {id}"), "index": 0, "size": 1},
+        "heading": "Question",
+        "body": title,
         "options": options,
         "revision": "7",
         "sequence": sequence.to_string(),
@@ -94,14 +98,18 @@ impl Screen {
             .into_iter()
             .filter_map(|action| match action {
                 Action::Command {
-                    command: Command::Questions(AnswerUserQuestion(answer)),
+                    command: Command::Questions(AnswerUserQuestionGroup(group)),
                     ..
-                } => Some((
+                } => Some(group.answers),
+                _ => None,
+            })
+            .flatten()
+            .map(|answer| {
+                (
                     answer.question_id.to_string(),
                     answer.answer,
                     answer.question_revision,
-                )),
-                _ => None,
+                )
             })
             .collect()
     }
@@ -335,7 +343,7 @@ fn answering_the_oldest_brings_up_the_next_without_sharing_drafts() {
 fn the_rest_can_be_answered_before_the_oldest() {
     let older = question("q-z", "Asked first", &[], 1);
     let newer = question("q-a", "Asked second", &[], 2);
-    let mut screen = screen_asking(egui::vec2(1440.0, 900.0), vec![older, newer.clone()]);
+    let mut screen = screen_asking(egui::vec2(1440.0, 1500.0), vec![older, newer.clone()]);
     screen.harness.run_steps(3);
     screen
         .harness
@@ -481,4 +489,410 @@ fn the_next_long_question_starts_at_its_title_after_the_previous_was_read_to_the
         header >= top - 2.0 && title >= header && title < composer,
         "the next question does not start at its title: header {header} (was {top}), title {title}"
     );
+}
+
+// ---- Groups of several questions: one card, one command -------------------------------
+
+const TRIO: [(&str, &str, &str, &[&str]); 3] = [
+    (
+        "Target",
+        "Which environment should this release go to?",
+        "Which environment should this release go to?",
+        &["Staging", "Production"],
+    ),
+    (
+        "Rollout",
+        "How should the rollout proceed?",
+        "How should the rollout proceed?",
+        &[],
+    ),
+    (
+        "Notice",
+        "Where should the announcement go?",
+        "Where should the announcement go?",
+        &[],
+    ),
+];
+
+/// One `ask_user` call of three questions, as the core sends them to the person.
+fn trio(sequence: u64) -> Vec<QuestionView> {
+    TRIO.iter()
+        .enumerate()
+        .map(|(slot, (heading, body, _, options))| {
+            view(json!({
+                "id": format!("question-trio-{slot}"),
+                "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
+                "target": {"type": "user"},
+                "management_revision": "1", "routing_revision": "7", "blocking": slot != 2,
+                "group": {"id": "qgroup-trio", "title": "Plan the release: the target environment, how to roll out, and where to announce it", "index": slot, "size": 3},
+                "heading": heading,
+                "body": body,
+                "options": options,
+                "revision": "7",
+                "sequence": (sequence + slot as u64).to_string(),
+                "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
+                "lead_note": "The lead checked this: ask the user for the target first.",
+                "routed_by_lead": true,
+            }))
+        })
+        .collect()
+}
+
+/// The reports of the lane around the trio, as the core's context query returns them.
+fn trio_context() -> QuestionContext {
+    use workbench_protocol::views::{
+        QuestionContextPlacement, QuestionContextReport, QuestionGroupContextView,
+    };
+    let report = |seq: u64, placement, explicit, summary: &str| QuestionContextReport {
+        lane_thread: ThreadId::new("thr-1").unwrap(),
+        seq: workbench_protocol::wire::Sequence(seq),
+        placement,
+        explicit,
+        summary: summary.to_owned(),
+        created_at: workbench_protocol::wire::UnixMillis(1_700_000_000_000 + seq),
+    };
+    QuestionContext::Loaded(Box::new(QuestionGroupContextView {
+        group: QuestionGroupId::new("qgroup-trio").unwrap(),
+        reports: vec![
+            report(
+                3,
+                QuestionContextPlacement::Before,
+                false,
+                "Migration is staged; waiting on a release target.",
+            ),
+            report(
+                4,
+                QuestionContextPlacement::After,
+                true,
+                "Blocked on the three questions above before the rollout.",
+            ),
+        ],
+    }))
+}
+
+fn screen_with_trio(size: egui::Vec2) -> Screen {
+    let mut screen = screen_asking(size, trio(1));
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        // Context is read for a group that came from a lane.
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        shared
+            .cache
+            .question_contexts
+            .insert("qgroup-trio".into(), trio_context());
+    }
+    screen.harness.run_steps(4);
+    screen
+}
+
+impl Screen {
+    /// Puts `slot`'s heading tab in front (the tabs are named `n/3 Heading`).
+    fn open_slot(&mut self, slot: usize) {
+        let label = format!("{}/3 {}", slot + 1, TRIO[slot].0);
+        self.harness.get_by_label_contains(&label).click();
+        self.harness.run_steps(3);
+    }
+
+    fn answer_slot(&mut self, slot: usize, text: &str) {
+        self.open_slot(slot);
+        let input = self.harness.query_all_by_role(Role::MultilineTextInput);
+        let mut inputs: Vec<_> = input.collect();
+        inputs.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+        let target = inputs
+            .into_iter()
+            .rfind(|node| node.rect().max.y <= self.composer_top());
+        let target = target.expect("the answer input is above the composer");
+        target.focus();
+        self.harness.run_steps(2);
+        let target = self
+            .harness
+            .query_all_by_role(Role::MultilineTextInput)
+            .find(|node| node.accesskit_node().is_focused())
+            .expect("the answer input has the focus");
+        target.type_text(text);
+        self.harness.run_steps(3);
+    }
+
+    fn send_disabled(&self) -> bool {
+        self.harness
+            .get_by_label("Send answers")
+            .accesskit_node()
+            .is_disabled()
+    }
+}
+
+// Given: one group of three questions, the first answered
+// When: the Send button is looked at, then the other two are answered
+// Then: Send is refused until every question has an answer, and the one press sends one
+//       command carrying all three answers with the revision each was read at
+#[test]
+fn a_group_is_sent_once_with_every_answer_and_only_when_complete() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.harness.get_by_label_contains("0/3 typed");
+    screen.answer_slot(0, "Production");
+    assert!(screen.send_disabled(), "one of three answers is not enough");
+    screen.harness.get_by_label_contains("1/3 answers ready");
+    screen.answer_slot(1, "Canary first");
+    assert!(screen.send_disabled());
+    assert!(
+        screen.answers_sent().is_empty(),
+        "nothing leaves before Send"
+    );
+    screen.answer_slot(2, "#release");
+    assert!(!screen.send_disabled());
+    screen.harness.get_by_label("Send answers").click();
+    screen.harness.run_steps(2);
+    let actions = screen.settle();
+    let commands: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Command {
+                command: Command::Questions(AnswerUserQuestionGroup(group)),
+                ..
+            } => Some(group),
+            _ => None,
+        })
+        .collect();
+    let [group] = commands[..] else {
+        panic!("exactly one command expected, got {}", commands.len());
+    };
+    assert_eq!(group.group_id.as_str(), "qgroup-trio");
+    let sent: Vec<_> = group
+        .answers
+        .iter()
+        .map(|a| {
+            (
+                a.question_id.to_string(),
+                a.answer.as_str(),
+                a.question_revision,
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("question-trio-0".to_owned(), "Production", Revision(7)),
+            ("question-trio-1".to_owned(), "Canary first", Revision(7)),
+            ("question-trio-2".to_owned(), "#release", Revision(7)),
+        ]
+    );
+    // Sent once: the button stays refused while the core has not answered.
+    assert!(screen.send_disabled());
+}
+
+// Given: a group with the second answer typed
+// When: the same revision arrives again, and the detail button opens the Questions tab
+// Then: the typed answer is still there, in the conversation's card and in the tab's
+#[test]
+fn drafts_survive_a_resync_and_are_the_same_in_the_questions_tab() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.answer_slot(1, "Canary first");
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.questions.clear();
+        for question in trio(1) {
+            shared.cache.snapshot(SnapshotItem::Question(question));
+        }
+    }
+    screen.harness.run_steps(3);
+    screen.open_slot(1);
+    assert!(
+        screen
+            .harness
+            .query_all_by_role(Role::MultilineTextInput)
+            .any(|node| node.value().as_deref() == Some("Canary first")),
+        "the draft was lost by the resync"
+    );
+
+    screen.harness.get_by_label("Question details").click();
+    screen.harness.run_steps(4);
+    let dock = &screen.harness.state().dock;
+    let path = dock
+        .find_tab(&CoreTab::Questions)
+        .expect("the Questions tab was opened");
+    let leaf = dock.leaf(path.node_path()).unwrap();
+    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Questions);
+    // The tab's card is the same group: its second question holds the typed answer too.
+    let holding = screen
+        .harness
+        .query_all_by_role(Role::MultilineTextInput)
+        .filter(|node| node.value().as_deref() == Some("Canary first"))
+        .count();
+    assert!(holding >= 1, "the Questions tab does not show the draft");
+    // The conversation's card and the tab's list row and card all say so.
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("1/3 typed")
+            .count()
+            >= 2
+    );
+}
+
+// Given: the first question of a group of three in front, with an answer typed
+// When: Enter is pressed in the input
+// Then: the next question comes forward and nothing is sent
+#[test]
+fn enter_goes_to_the_next_question_and_never_sends() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.answer_slot(0, "Production");
+    screen.harness.key_press(egui::Key::Enter);
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(TRIO[1].1);
+    assert!(
+        screen.harness.query_by_label(TRIO[0].1).is_none(),
+        "the first question is still in front"
+    );
+    assert!(screen.answers_sent().is_empty());
+}
+
+// Given: a group of three with its lane's reports, the lead's note and a typed first answer
+// When: the conversation's card is drawn, then the detail button opens the Questions tab
+//       after the other answers were typed
+// Then: both are captured (1/3 typed with Send refused; 3/3 typed with Send allowed)
+#[test]
+fn capture_question_group_workflow() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1200.0));
+    screen.answer_slot(0, "Production");
+    assert!(screen.send_disabled());
+    screen.harness.get_by_label_contains("1/3 answers ready");
+    screen.capture("group-conversation");
+
+    screen.answer_slot(1, "Canary first");
+    screen.answer_slot(2, "#release");
+    screen.open_slot(0);
+    screen.harness.get_by_label("Question details").click();
+    screen.harness.run_steps(5);
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("3/3 typed")
+            .count()
+            >= 2
+    );
+    screen.capture("group-questions");
+}
+
+// Given: a group of three with the lead's note and the lane's reports, opened in the Questions
+//        tab while it waited, and then answered by the person
+// When: the tab shows the sent group
+// Then: it is the same card, read-only: the note, the reports, the heading tabs and each
+//       question with the answer that was sent, and nothing to send
+#[test]
+fn a_sent_group_keeps_the_note_the_reports_and_the_heading_tabs() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.harness.get_by_label("Question details").click();
+    screen.harness.run_steps(4);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        for (slot, answer) in ["Production", "Canary first", "#release"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("question-trio-{slot}");
+            shared.cache.questions.get_mut(&id).unwrap().answer =
+                Some(view(json!({"text": answer})));
+        }
+    }
+    screen.harness.run_steps(4);
+
+    screen.harness.get_by_label_contains("Answered question");
+    screen.harness.get_by_label_contains("Note from the lead");
+    screen
+        .harness
+        .get_by_label_contains("Migration is staged; waiting on a release target.");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("3/3 sent")
+            .count()
+            >= 2
+    );
+    screen.harness.get_by_label_contains("3/3 Notice ✓");
+    screen
+        .harness
+        .get_by_label_contains("Answer sent: Production");
+    assert!(screen.harness.query_by_label("Send answers").is_none());
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_role(Role::MultilineTextInput)
+            .filter(|node| node.rect().max.y <= screen.composer_top())
+            .count(),
+        0,
+        "a sent group has no answer input"
+    );
+
+    screen.open_slot(1);
+    screen
+        .harness
+        .get_by_label_contains("Answer sent: Canary first");
+}
+
+// Given: two unanswered questions of an earlier version in this conversation, and one in another
+// When: the conversation is drawn, and then the Questions tab
+// Then: the conversation says how many cannot be answered and that the agent has to ask again
+#[test]
+fn old_pending_questions_are_told_to_the_conversation_they_belong_to() {
+    use crate::core_client::cache::LegacyQuestions;
+    use workbench_protocol::views::LegacyPendingQuestionsEntry;
+    let mut screen = screen_asking(egui::vec2(1440.0, 900.0), Vec::new());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.legacy_questions = Some(LegacyQuestions::Loaded(vec![
+            LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new("thr-1").unwrap()),
+                lane: false,
+                count: 2,
+            },
+            LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new("thr-other").unwrap()),
+                lane: true,
+                count: 1,
+            },
+        ]));
+    }
+    screen.harness.run_steps(4);
+
+    screen
+        .harness
+        .get_by_label_contains("2 unanswered question(s) from before the update");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("1 unanswered question(s) from before the update")
+            .is_none(),
+        "another conversation's questions are not told here"
+    );
+}
+
+// Given: 70 conversations with old pending questions, the open one listed last
+// When: the conversation is drawn
+// Then: its own count is told, whatever place it has in the listing
+#[test]
+fn old_pending_questions_of_the_last_listed_conversation_are_told() {
+    use crate::core_client::cache::LegacyQuestions;
+    use workbench_protocol::views::LegacyPendingQuestionsEntry;
+    let mut screen = screen_asking(egui::vec2(1440.0, 900.0), Vec::new());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let mut entries: Vec<_> = (2..=70)
+            .map(|n| LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new(format!("thr-other-{n}")).unwrap()),
+                lane: false,
+                count: 1,
+            })
+            .collect();
+        entries.push(LegacyPendingQuestionsEntry {
+            thread: Some(ThreadId::new("thr-1").unwrap()),
+            lane: false,
+            count: 3,
+        });
+        shared.cache.legacy_questions = Some(LegacyQuestions::Loaded(entries));
+    }
+    screen.harness.run_steps(4);
+
+    screen
+        .harness
+        .get_by_label_contains("3 unanswered question(s) from before the update");
 }

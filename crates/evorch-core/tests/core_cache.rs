@@ -430,7 +430,7 @@ context_window_tokens = 1000000
             "ask",
             "ask_user",
             [
-                serde_json::json!({"questions":[{"title":"Which format?", "blocking":false}]})
+                serde_json::json!({"title":"Which format?","questions":[{"heading":"Format","body":"Which format?", "blocking":false}]})
                     .to_string(),
             ],
         ),
@@ -462,14 +462,17 @@ context_window_tokens = 1000000
         .json(&RequestEnvelope {
             request_id: RequestId::new("web-answer").unwrap(),
             session_id: SessionId::new("web-test").unwrap(),
-            body: RequestBody::Command(Command::Questions(QuestionsCommand::AnswerUserQuestion(
-                AnswerUserQuestion {
+            body: RequestBody::Command(Command::Questions(
+                QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
                     thread: ThreadId::new("thread").unwrap(),
-                    question_id: question.id.clone(),
-                    question_revision: question.revision,
-                    answer: "JSON".into(),
-                },
-            ))),
+                    group_id: question.group.id.clone(),
+                    answers: vec![QuestionGroupAnswer {
+                        question_id: question.id.clone(),
+                        question_revision: question.revision,
+                        answer: "JSON".into(),
+                    }],
+                }),
+            )),
         })
         .send()
         .await

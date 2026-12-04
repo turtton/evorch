@@ -153,7 +153,9 @@ pub use repo::event::deferred::{
 pub use repo::event::state_history::{RunStateHistory, StateTransition};
 pub use repo::event::{EventPage, StoredEvent, StoredFormat};
 pub use repo::run_messages::saved_children::{ChildSnapshotIdentity, ChildSnapshotMetadata};
-pub use repo::user_questions::AnswerMode;
+pub use repo::user_questions::{
+    GroupAnswerItem, GroupAnswered, LegacyPendingQuestions, LegacyQuestionCounts,
+};
 pub use review::{AssistantReferenceRow, EvidenceAttachment, LineageEdge, ReviewEvidenceRow};
 pub use run::{RunContextReceipt, RunContextRecord, RunLedgerEntry};
 pub use writer::{

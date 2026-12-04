@@ -77,7 +77,30 @@ pub struct Cache {
     pub live_compactions: LiveCompactions,
     pub(super) composing: Composing,
     pub approval_inputs: BTreeMap<String, String>,
+    /// The lane reports read for each question group, by group ID. A slow answer lands under
+    /// its own group, never under the group selected when it arrives.
+    pub question_contexts: BTreeMap<String, QuestionContext>,
+    /// Where unanswered questions of an earlier version are stuck (read once per projection).
+    pub legacy_questions: Option<LegacyQuestions>,
+    /// How many lane changes this projection has delivered: a lane report may have arrived,
+    /// so the context of a visible question group is read again.
+    pub lane_changes: u64,
     cursor: Option<CursorTracker>,
+}
+
+/// What the read of a question group's context found. A group without reports is `Loaded`
+/// with none; only a read that failed is `Failed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionContext {
+    Loaded(Box<workbench_protocol::views::QuestionGroupContextView>),
+    Failed(String),
+}
+
+/// What the read of the unreadable pending questions of the old format found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyQuestions {
+    Loaded(Vec<workbench_protocol::views::LegacyPendingQuestionsEntry>),
+    Failed(String),
 }
 
 /// How the read of a thread's input receipts ended.
@@ -323,6 +346,7 @@ impl Cache {
             UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
                 self.questions.insert(question.id.to_string(), question);
             }
+            UiEvent::Lanes(_) => self.lane_changes += 1,
             UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) => {
                 self.approval_inputs.remove(approval.id.as_str());
                 self.approvals.insert(approval.id.to_string(), approval);

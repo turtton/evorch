@@ -369,11 +369,6 @@ pub(super) fn run_writer_with_index(
                 let result = crate::repo::user_questions::bind(&state.conn, &source, &target, &ids);
                 let _ = reply.send(result);
             }
-            Ok(Command::AnswerUserQuestion(id, answer, origin, mode, reply)) => {
-                let result =
-                    crate::repo::user_questions::answer(&state.conn, &id, &answer, &origin, mode);
-                let _ = reply.send(result);
-            }
             Ok(Command::AppendRunLedger(run_id, body, reply)) => {
                 let result = crate::repo::run_ledger::append(&state.conn, &run_id, &body);
                 let _ = reply.send(result);
@@ -515,13 +510,19 @@ pub(super) fn run_writer_with_index(
                 let result = crate::repo::eval_sample::delete(&state.conn, &thread_id);
                 let _ = reply.send(result);
             }
-            Ok(Command::AnswerUserQuestionWithEvidence(id, answer, origin, rows, mode, reply)) => {
+            Ok(Command::AnswerUserQuestionGroup(group_id, answers, origin, rows, reply)) => {
                 let result = review_transaction(&state, |conn| {
-                    // Plan A: the answer's checked UPDATE is the first-answer-wins
-                    // fence. Evidence shares this transaction; recipient-specific
-                    // UPDATEs are unnecessary (runtime reflection uses synced/resync).
-                    crate::repo::user_questions::answer(conn, &id, &answer, &origin, mode)?;
-                    crate::repo::review_evidence::insert(conn, &rows)
+                    // The checked UPDATEs are the first-answer-wins fence. Evidence shares
+                    // this transaction and is written only when this call stored the
+                    // answers; recipient reflection is repaired by the runtime's
+                    // synced/resync protocol.
+                    let answered = crate::repo::user_questions::answer_group(
+                        conn, &group_id, &answers, &origin,
+                    )?;
+                    if matches!(answered, crate::GroupAnswered::Saved(_)) {
+                        crate::repo::review_evidence::insert(conn, &rows)?;
+                    }
+                    Ok(answered)
                 });
                 let _ = reply.send(result);
             }

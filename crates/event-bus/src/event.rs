@@ -1155,7 +1155,22 @@ pub struct UserQuestion {
     /// Requester provenance above is immutable; these IDs are not UI ownership permits.
     #[serde(default)]
     pub recipient_run_ids: Vec<String>,
-    pub title: String,
+    /// The `ask_user` call this question was created by. Every question of one call
+    /// shares it; it is the unit a person answers, forwards and routes. A record that
+    /// lacks it was written before groups existed and does not decode.
+    pub group_id: String,
+    /// What the whole group is for, written by the agent once per `ask_user` call.
+    pub group_title: String,
+    /// Zero-based position within the group, and the group's size. Together they let a
+    /// reader prove a group is complete instead of guessing it from timestamps.
+    pub group_index: u32,
+    pub group_size: u32,
+    /// Creation time of the group (Unix nanoseconds); identical for every member.
+    pub created_at_ns: i64,
+    /// Short label of this question.
+    pub heading: String,
+    /// The full question, readable without the other questions of its group.
+    pub body: String,
     pub options: Vec<String>,
     pub blocking: bool,
     pub answer: Option<String>,
@@ -1176,6 +1191,77 @@ pub struct UserQuestion {
     pub routing_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_revision: Option<u64>,
+}
+
+/// One question of an `ask_user` call as the agent wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionPrompt {
+    pub heading: String,
+    pub body: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default = "question_blocking_default")]
+    pub blocking: bool,
+}
+
+fn question_blocking_default() -> bool {
+    true
+}
+
+/// Complete groups of a question listing, and the questions left over because their
+/// group cannot be shown whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionGroups {
+    /// Each group's members in slot order; groups in the order their first member
+    /// appeared in the input.
+    pub complete: Vec<Vec<UserQuestion>>,
+    /// IDs of members whose group is missing a member, has a duplicate slot or
+    /// disagrees about its own identity. They are never shown as a smaller group.
+    pub incomplete: Vec<String>,
+}
+
+impl QuestionGroups {
+    /// Groups `questions` by [`UserQuestion::group_id`] and keeps only the groups that
+    /// are provably whole: `group_size` members holding slots `0..group_size` once each,
+    /// with one title, requester and creation time.
+    pub fn assemble(questions: impl IntoIterator<Item = UserQuestion>) -> Self {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_group: std::collections::HashMap<String, Vec<UserQuestion>> =
+            std::collections::HashMap::new();
+        for question in questions {
+            if !by_group.contains_key(&question.group_id) {
+                order.push(question.group_id.clone());
+            }
+            by_group
+                .entry(question.group_id.clone())
+                .or_default()
+                .push(question);
+        }
+        let mut groups = Self::default();
+        for group_id in order {
+            let mut members = by_group.remove(&group_id).unwrap_or_default();
+            members.sort_by_key(|question| question.group_index);
+            let size = members.first().map_or(0, |question| question.group_size);
+            let whole = size > 0
+                && members.len() == size as usize
+                && members.iter().enumerate().all(|(slot, question)| {
+                    question.group_index as usize == slot
+                        && question.group_size == size
+                        && question.group_title == members[0].group_title
+                        && question.run_id == members[0].run_id
+                        && question.created_at_ns == members[0].created_at_ns
+                });
+            if whole {
+                groups.complete.push(members);
+            } else {
+                groups
+                    .incomplete
+                    .extend(members.into_iter().map(|question| question.id));
+            }
+        }
+        groups
+    }
 }
 
 /// Where a question stands. `Cancelled` is terminal like `Answered`, but nobody
@@ -1279,9 +1365,106 @@ impl UserQuestion {
             Some(AnswerOrigin::Host { .. }) | None => format!("user-answer id={}", self.id),
         };
         Some(format!(
-            "[{tag}]\nQuestion: {}\nAnswer: {answer}",
-            self.title
+            "[{tag}]\nQuestions: {}\nQuestion {}/{} ({}): {}\nAnswer: {answer}",
+            self.group_title,
+            self.group_index + 1,
+            self.group_size,
+            self.heading,
+            self.body
         ))
+    }
+
+    /// The group ID created for one `ask_user` call from its random nonce.
+    pub fn group_id_for(nonce: &str) -> String {
+        format!("qgroup-{nonce}")
+    }
+
+    /// The question ID of slot `index` in the group made from `nonce`. Every ID of a
+    /// group shares the prefix [`Self::group_id_prefix`] returns, so storage resolves a
+    /// group's members by primary key range and proves them with the stored group ID.
+    pub fn id_for(nonce: &str, index: u32) -> String {
+        format!("question-{nonce}-{index}")
+    }
+
+    /// The ID prefix every member of `group_id` carries, or `None` for an ID that no
+    /// group was ever created with.
+    pub fn group_id_prefix(group_id: &str) -> Option<String> {
+        let nonce = group_id.strip_prefix("qgroup-")?;
+        (!nonce.is_empty() && nonce.len() <= 64 && nonce.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .then(|| format!("question-{nonce}-"))
+    }
+
+    /// Builds the questions of one `ask_user` call, in order, all pending.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_group(
+        nonce: &str,
+        run_id: &str,
+        root_run_id: &str,
+        root_name: &str,
+        group_title: &str,
+        created_at_ns: i64,
+        prompts: Vec<QuestionPrompt>,
+    ) -> Vec<UserQuestion> {
+        let group_size = prompts.len() as u32;
+        prompts
+            .into_iter()
+            .enumerate()
+            .map(|(index, prompt)| UserQuestion {
+                responder: None,
+                routing_revision: 0,
+                management_revision: None,
+                id: Self::id_for(nonce, index as u32),
+                run_id: run_id.into(),
+                root_run_id: root_run_id.into(),
+                root_name: root_name.into(),
+                recipient_run_ids: Vec::new(),
+                group_id: Self::group_id_for(nonce),
+                group_title: group_title.into(),
+                group_index: index as u32,
+                group_size,
+                created_at_ns,
+                heading: prompt.heading,
+                body: prompt.body,
+                options: prompt.options,
+                blocking: prompt.blocking,
+                answer: None,
+                answer_origin: None,
+                cancelled: false,
+            })
+            .collect()
+    }
+
+    /// A one-question group, for the callers and fixtures that ask a single thing.
+    pub fn new_single(
+        nonce: &str,
+        run_id: &str,
+        root_run_id: &str,
+        root_name: &str,
+        text: &str,
+        options: Vec<String>,
+        blocking: bool,
+    ) -> UserQuestion {
+        Self::new_group(
+            nonce,
+            run_id,
+            root_run_id,
+            root_name,
+            text,
+            0,
+            vec![QuestionPrompt {
+                heading: text.into(),
+                body: text.into(),
+                options,
+                blocking,
+            }],
+        )
+        .remove(0)
+    }
+
+    /// The question as one line of context for a reader that sees only this question:
+    /// review evidence, notifications and reports.
+    pub fn prompt_text(&self) -> String {
+        format!("{}: {}", self.heading, self.body)
     }
 
     /// Legacy child questions stay private unless explicitly routed to the user.
@@ -1321,6 +1504,9 @@ pub struct ApprovalCorrelation {
 /// ツール実行に関するイベント。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
+// `UserQuestionUpdated` carries a whole question (group title, heading and body) by value,
+// as the wire and the stored record do; boxing it would only move the copy.
+#[allow(clippy::large_enum_variant)]
 pub enum ToolEvent {
     /// A durable user question changed. Answers always allow free text.
     UserQuestionUpdated { question: UserQuestion },
@@ -2142,7 +2328,13 @@ mod tests {
             root_run_id: "run-root".into(),
             root_name: "orchestrator".into(),
             recipient_run_ids: Vec::new(),
-            title: "Which API?".into(),
+            group_id: "qgroup-g".into(),
+            group_title: "API choice".into(),
+            group_index: 0,
+            group_size: 1,
+            created_at_ns: 0,
+            heading: "API".into(),
+            body: "Which API?".into(),
             options: Vec::new(),
             blocking: true,
             answer: Some("Use A".into()),
@@ -2165,31 +2357,93 @@ mod tests {
         .unwrap();
         assert_eq!(
             host,
-            "[user-answer id=question-1]\nQuestion: Which API?\nAnswer: Use A"
+            "[user-answer id=question-1]\nQuestions: API choice\nQuestion 1/1 (API): Which API?\nAnswer: Use A"
         );
         assert_eq!(
             parent,
-            "[parent-answer id=question-1 from=run-parent]\nQuestion: Which API?\nAnswer: Use A"
+            "[parent-answer id=question-1 from=run-parent]\nQuestions: API choice\nQuestion 1/1 (API): Which API?\nAnswer: Use A"
         );
     }
 
     #[test]
-    fn answers_stored_before_origin_existed_keep_the_legacy_message_form() {
-        // Saved histories hold `[user-answer ...]`; matching them avoids re-injection on restore.
-        let legacy: UserQuestion = serde_json::from_value(serde_json::json!({
-            "id":"question-1", "run_id":"run-child", "root_run_id":"run-root",
-            "root_name":"orchestrator", "title":"Which API?", "options":[],
-            "blocking":true, "answer":"Use A"
-        }))
-        .unwrap();
-        assert_eq!(legacy.answer_origin, None);
+    fn answers_without_a_recorded_origin_use_the_user_message_form() {
+        let unknown = answered_question(None);
+        assert_eq!(unknown.answer_origin, None);
         assert_eq!(
-            legacy.answer_message(),
+            unknown.answer_message(),
             answered_question(Some(AnswerOrigin::Host {
                 channel: Default::default()
             }))
             .answer_message()
         );
+    }
+
+    #[test]
+    fn a_record_written_before_groups_does_not_decode() {
+        let before_groups = serde_json::json!({
+            "id":"question-1", "run_id":"run-child", "root_run_id":"run-root",
+            "root_name":"orchestrator", "title":"Which API?", "options":[],
+            "blocking":true, "answer":"Use A"
+        });
+        assert!(serde_json::from_value::<UserQuestion>(before_groups).is_err());
+    }
+
+    fn prompt(heading: &str) -> QuestionPrompt {
+        QuestionPrompt {
+            heading: heading.into(),
+            body: format!("{heading}?"),
+            options: Vec::new(),
+            blocking: true,
+        }
+    }
+
+    #[test]
+    fn new_group_numbers_slots_and_shares_group_identity() {
+        let questions = UserQuestion::new_group(
+            "abc123",
+            "run-1",
+            "run-1",
+            "chat:Worker:t",
+            "Plan the release",
+            7,
+            vec![prompt("env"), prompt("notice")],
+        );
+        assert_eq!(
+            questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+            ["question-abc123-0", "question-abc123-1"]
+        );
+        assert!(questions.iter().all(|q| q.group_id == "qgroup-abc123"
+            && q.group_size == 2
+            && q.created_at_ns == 7
+            && q.group_title == "Plan the release"));
+        assert_eq!(
+            UserQuestion::group_id_prefix(&questions[0].group_id).as_deref(),
+            Some("question-abc123-")
+        );
+        assert_eq!(UserQuestion::group_id_prefix("question-abc123-"), None);
+        assert_eq!(UserQuestion::group_id_prefix("qgroup-a%"), None);
+    }
+
+    #[test]
+    fn only_whole_groups_are_assembled_and_the_rest_is_reported() {
+        let whole =
+            UserQuestion::new_group("aaa", "r", "r", "n", "A", 1, vec![prompt("1"), prompt("2")]);
+        let mut torn =
+            UserQuestion::new_group("bbb", "r", "r", "n", "B", 2, vec![prompt("1"), prompt("2")]);
+        let missing = torn.remove(1);
+        let single = UserQuestion::new_single("ccc", "r", "r", "n", "C", vec![], true);
+        let groups = QuestionGroups::assemble([
+            whole[1].clone(),
+            torn[0].clone(),
+            whole[0].clone(),
+            single.clone(),
+        ]);
+        assert_eq!(groups.complete.len(), 2);
+        assert_eq!(groups.complete[0][0].id, whole[0].id);
+        assert_eq!(groups.complete[0][1].id, whole[1].id);
+        assert_eq!(groups.complete[1][0].id, single.id);
+        assert_eq!(groups.incomplete, vec![torn[0].id.clone()]);
+        assert_ne!(missing.id, torn[0].id);
     }
 
     #[test]

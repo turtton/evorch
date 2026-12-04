@@ -79,8 +79,21 @@ impl Recorded {
             .runtime
             .request_user_question(first, "Which file?".into(), vec![], true)
             .unwrap();
+        let group_id = self
+            .runtime
+            .user_question(&question.id)
+            .unwrap()
+            .unwrap()
+            .group_id;
         self.runtime
-            .answer_user_question(&question.id, "lib.rs")
+            .answer_user_question_group_from_host(
+                &group_id,
+                &[storage::GroupAnswerItem {
+                    question_id: question.id.clone(),
+                    answer: "lib.rs".into(),
+                    expected_routing_revision: None,
+                }],
+            )
             .unwrap();
         self.turn(&mut events, first).await;
         self.runtime
@@ -159,7 +172,11 @@ async fn recorded_thread_yields_its_start_role_and_user_turns_in_order() {
         turns,
         [
             (UserTurnKind::InitialPrompt, "fix the bug", None),
-            (UserTurnKind::Answer, "lib.rs", Some("Which file?")),
+            (
+                UserTurnKind::Answer,
+                "lib.rs",
+                Some("Which file?: Which file?")
+            ),
             (UserTurnKind::Message, "also add a test", None),
             (UserTurnKind::Message, "thanks, ship it", None),
         ]

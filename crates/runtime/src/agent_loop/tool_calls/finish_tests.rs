@@ -1,4 +1,5 @@
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::{RunInterrupt, RunStore};
 use providers::{ContentBlock, Message, Role as MessageRole};
 use serde_json::json;

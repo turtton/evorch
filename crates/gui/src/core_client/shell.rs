@@ -36,6 +36,8 @@ pub enum CoreTab {
     Projects,
     Conversation,
     Notifications,
+    /// The question groups waiting for the person, opened from a conversation's card.
+    Questions,
     /// The selected thread's plan, opened from the composer band.
     Plan,
     Feature(FeatureId),
@@ -405,6 +407,7 @@ impl Viewer<'_, '_> {
             CoreTab::Projects => (icons::FOLDER_SIMPLE, "Projects"),
             CoreTab::Conversation => (icons::CHAT_CIRCLE_TEXT, "Conversation"),
             CoreTab::Notifications => (icons::BELL, "Notifications"),
+            CoreTab::Questions => (icons::QUESTION, "Questions"),
             CoreTab::Plan => (icons::LIST_CHECKS, "Plan"),
             CoreTab::Diff => (icons::GIT_DIFF, "Diff"),
             CoreTab::Terminal => (icons::TERMINAL_WINDOW, "Terminal"),
@@ -437,11 +440,25 @@ impl Viewer<'_, '_> {
         }
     }
 
+    fn questions(&mut self, ui: &mut Ui) {
+        super::questions::pane::show(
+            ui,
+            &mut self.conversation.questions,
+            self.io.cache,
+            self.io.connected,
+            self.effects,
+        );
+    }
+
     fn notifications(&mut self, ui: &mut Ui) {
         let focused = ui.input(|input| input.viewport().focused == Some(true));
-        let Some((project, thread)) = notifications::show(ui, self.notifications, focused) else {
+        let Some((project, thread, group)) = notifications::show(ui, self.notifications, focused)
+        else {
             return;
         };
+        if let Some(group) = group {
+            self.conversation.questions.select(&group);
+        }
         let project = project.or_else(|| {
             self.pass
                 .view()
@@ -605,6 +622,7 @@ impl TabViewer for Viewer<'_, '_> {
         match *tab {
             CoreTab::Projects => self.projects(ui),
             CoreTab::Notifications => self.notifications(ui),
+            CoreTab::Questions => self.questions(ui),
             CoreTab::Conversation => {
                 let workspace = self.pass.workspace();
                 let thread = self.selection.thread.as_ref();

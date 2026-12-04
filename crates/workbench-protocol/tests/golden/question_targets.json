@@ -4,6 +4,14 @@
       "text": "yes"
     },
     "blocking": true,
+    "body": "Proceed?",
+    "group": {
+      "id": "qgroup-1",
+      "index": 0,
+      "size": 2,
+      "title": "Release plan"
+    },
+    "heading": "Proceed",
     "id": "q-1",
     "management_revision": "2",
     "options": [
@@ -25,8 +33,7 @@
     "sequence": "1",
     "target": {
       "type": "user"
-    },
-    "title": "Proceed?"
+    }
   },
   "lead": {
     "answer": {
@@ -38,6 +45,14 @@
       "text": "yes"
     },
     "blocking": true,
+    "body": "Proceed?",
+    "group": {
+      "id": "qgroup-1",
+      "index": 0,
+      "size": 2,
+      "title": "Release plan"
+    },
+    "heading": "Proceed",
     "id": "q-1",
     "management_revision": "2",
     "options": [
@@ -63,8 +78,7 @@
         "lead_thread": "thr-1"
       },
       "type": "lead"
-    },
-    "title": "Proceed?"
+    }
   },
   "user": {
     "answer": {
@@ -76,6 +90,14 @@
       "text": "yes"
     },
     "blocking": true,
+    "body": "Proceed?",
+    "group": {
+      "id": "qgroup-1",
+      "index": 0,
+      "size": 2,
+      "title": "Release plan"
+    },
+    "heading": "Proceed",
     "id": "q-1",
     "management_revision": "2",
     "options": [
@@ -97,7 +119,6 @@
     "sequence": "1",
     "target": {
       "type": "user"
-    },
-    "title": "Proceed?"
+    }
   }
 }

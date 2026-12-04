@@ -1,4 +1,5 @@
 use super::*;
+use crate::escalation_review::support::{AnswerOutcome, SingleQuestion as _};
 use crate::{Role, RunConfig, RunStore};
 use std::sync::Arc;
 
@@ -155,7 +156,10 @@ async fn offline_answer_is_durable_and_idempotent() {
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].text, "yes");
     assert_eq!(answers[0].target_run_id, question.run_id);
-    assert_eq!(answers[0].in_reply_to.as_ref().unwrap().title, "Continue?");
+    assert_eq!(
+        answers[0].in_reply_to.as_ref().unwrap().title,
+        question.prompt_text()
+    );
 }
 
 #[tokio::test]
@@ -319,15 +323,15 @@ async fn unresolved_lineage_rejects_answers() {
     let question = live
         .request_user_question(root, "Continue?".into(), vec![], false)
         .unwrap();
-    let legacy = UserQuestion {
-        responder: None,
-        routing_revision: 0,
-        management_revision: None,
-        id: "legacy-question".into(),
-        run_id: "run-999".into(),
-        root_run_id: "run-999".into(),
-        ..question.clone()
-    };
+    let legacy = UserQuestion::new_single(
+        "legacyq",
+        "run-999",
+        "run-999",
+        &question.root_name,
+        "Continue?",
+        vec![],
+        false,
+    );
     storage.handle().create_user_question(&legacy).unwrap();
     assert!(live.answer_user_question(&legacy.id, "yes").is_err());
     assert!(
@@ -371,7 +375,24 @@ async fn failed_post_commit_reflection_is_unsynced_and_retry_repairs_it() {
         .join()
         .is_err()
     );
-    assert!(runtime.answer_user_question(&question.id, "yes").is_err());
+    // The answer is saved; only its delivery to the review failed, and the outcome says so.
+    let outcome = runtime
+        .answer_user_question_group_from_host(
+            &question.group_id,
+            &[storage::GroupAnswerItem {
+                question_id: question.id.clone(),
+                answer: "yes".into(),
+                expected_routing_revision: None,
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::GroupAnswerOutcome::Recorded {
+            delivery_error: Some(_),
+            ..
+        }
+    ));
     assert_eq!(
         runtime
             .user_question(&question.id)
@@ -408,7 +429,17 @@ async fn failed_post_commit_reflection_is_unsynced_and_retry_repairs_it() {
             },
         ])
         .unwrap();
-    assert!(runtime.answer_user_question(&question.id, "yes").is_err());
+    let outcome = runtime
+        .answer_user_question_group_from_host(
+            &question.group_id,
+            &[storage::GroupAnswerItem {
+                question_id: question.id.clone(),
+                answer: "yes".into(),
+                expected_routing_revision: None,
+            }],
+        )
+        .unwrap();
+    assert!(outcome.delivery_error().is_some());
     assert!(!review.stamp().synced);
     runtime.cancel(run).unwrap();
 }

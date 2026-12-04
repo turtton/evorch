@@ -50,7 +50,7 @@ const COMMAND_NAMESPACE = {
   set_agent_web_tools_enabled: "execution",
   start_invocation: "execution",
   end_invocation: "execution",
-  answer_user_question: "questions",
+  answer_user_question_group: "questions",
   decide_tool_approval: "approvals",
   manage_lane: "lanes",
   close_lane: "lanes",

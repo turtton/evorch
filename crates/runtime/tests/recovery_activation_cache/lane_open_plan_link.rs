@@ -64,9 +64,15 @@ pub(super) fn assert_transition(
     );
     assert_eq!(wire_description(&after["tools"], LANE_OPEN), is.description);
     // The only text added is the one sentence, appended.
+    // Words the question-group change later put into the same sentence about question routing
+    // (proven against its own predecessor by `ask_user_schema`).
+    let was_description = was.description.replace(
+        "Attached root questions go",
+        "Attached and summary lane root questions go",
+    );
     assert_eq!(
         is.description,
-        format!("{} {SENTENCE}", was.description),
+        format!("{was_description} {SENTENCE}"),
         "lane_open description"
     );
     assert!(was.input_schema["properties"].get("plan_task_id").is_none());

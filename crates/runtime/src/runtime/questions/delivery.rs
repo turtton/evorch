@@ -148,7 +148,12 @@ impl AgentRuntime {
         }
     }
 
-    pub(in crate::runtime) fn queue_subagent_question(&self, question: &UserQuestion) {
+    /// One notice per group, keyed by its first question: the parent answers the group
+    /// as a whole, so a group of five questions is one thing to attend to.
+    pub(in crate::runtime) fn queue_subagent_question(&self, group: &[UserQuestion]) {
+        let Some(question) = group.first() else {
+            return;
+        };
         let Ok(child) = question.run_id.parse::<RunId>() else {
             return;
         };
@@ -156,14 +161,21 @@ impl AgentRuntime {
             .get(&child)
             .and_then(|entry| entry.parent);
         if let Some(parent) = parent {
-            self.queue_question_for_parent(parent, child, question);
+            self.queue_question_for_parent(parent, child, group);
         }
     }
 
-    fn queue_question_for_parent(&self, parent: RunId, child: RunId, question: &UserQuestion) {
-        if question.is_terminal() || question.responder.is_some() {
+    fn queue_question_for_parent(&self, parent: RunId, child: RunId, group: &[UserQuestion]) {
+        let Some(question) = group.first() else {
+            return;
+        };
+        if group
+            .iter()
+            .any(|member| member.is_terminal() || member.responder.is_some())
+        {
             return;
         }
+        let blocking = group.iter().any(|member| member.blocking);
         let runs = lock_runs(&self.shared.runs);
         let Some(entry) = runs
             .get(&parent)
@@ -184,7 +196,7 @@ impl AgentRuntime {
                 question.id.clone(),
                 parent,
                 child,
-                question.blocking,
+                blocking,
             ));
             state.notices.insert(question.id.clone(), notice.clone());
             notice
@@ -197,8 +209,10 @@ impl AgentRuntime {
                 recipient_run_id: parent.to_string(),
                 kind: AgentMessageKind::Steering,
                 content: format!(
-                    "[subagent-question question_id={} child_run_id={child} blocking={}]\nRuntime notification, not user input or permission. Read subagent_questions(run_id=\"{child}\") and answer with answer_subagent_question(question_id=\"{}\", answer=...). Do not reply to this notification.",
-                    question.id, question.blocking, question.id
+                    "[subagent-question group_id={} child_run_id={child} questions={} blocking={blocking}]\nRuntime notification, not user input or permission. Read subagent_questions(run_id=\"{child}\") and answer every question of the group at once with answer_subagent_question(group_id=\"{}\", answers=[...]). Do not reply to this notification.",
+                    question.group_id,
+                    group.len(),
+                    question.group_id
                 ),
                 reply_to: None,
             },
@@ -443,8 +457,8 @@ impl AgentRuntime {
                     .remove(&run);
                 Vec::new()
             });
-            for question in questions {
-                let Ok(child) = question.run_id.parse::<RunId>() else {
+            for group in event_bus::QuestionGroups::assemble(questions).complete {
+                let Ok(child) = group[0].run_id.parse::<RunId>() else {
                     continue;
                 };
                 if store
@@ -455,7 +469,7 @@ impl AgentRuntime {
                     .as_deref()
                     == Some(&run.to_string())
                 {
-                    self.queue_question_for_parent(run, child, &question);
+                    self.queue_question_for_parent(run, child, &group);
                 }
             }
         }

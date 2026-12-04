@@ -1,14 +1,15 @@
 //! Questions namespace adapter: answers to questions agents asked.
-use workbench_protocol::commands::{AnswerUserQuestion, CommandReply};
+use workbench_protocol::commands::{AnswerUserQuestionGroup, CommandReply};
 use workbench_protocol::envelope::Provenance;
 use workbench_protocol::errors::WorkbenchError;
 use workbench_protocol::namespaces::QuestionsCommand;
 
-use crate::commands::{HostCommand, RejectKind};
+use crate::commands::{GroupAnswerInput, HostCommand};
 use crate::ingress::{CommandHost, reject_error};
 
 impl CommandHost {
-    /// Pending answers must quote the current routing revision. An
+    /// Pending answers must quote the current routing revision of every question; the
+    /// storage writer compares them in the transaction that saves the answers. An
     /// already-saved identical answer remains an idempotent repeat.
     pub(in crate::ingress) fn questions_command(
         &mut self,
@@ -16,26 +17,24 @@ impl CommandHost {
         provenance: &Provenance,
         _restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
-        let QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
+        let QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
             thread,
-            question_id,
-            answer,
-            question_revision,
+            group_id,
+            answers,
         }) = command;
-        if let Ok(Some(question)) = self.service.runtime().user_question(question_id.as_str())
-            && question.is_pending()
-            && question.routing_revision != question_revision.get()
-        {
-            return Err(reject_error(
-                RejectKind::Conflict,
-                "question routing changed; refresh before answering",
-            ));
-        }
+        let _ = reject_error;
         self.run_host_command(
-            HostCommand::AnswerUserQuestion {
+            HostCommand::AnswerUserQuestionGroup {
                 thread_id: thread.as_str().to_owned(),
-                question_id: question_id.as_str().to_owned(),
-                answer,
+                group_id: group_id.as_str().to_owned(),
+                answers: answers
+                    .into_iter()
+                    .map(|answer| GroupAnswerInput {
+                        question_id: answer.question_id.as_str().to_owned(),
+                        answer: answer.answer,
+                        expected_routing_revision: Some(answer.question_revision.get()),
+                    })
+                    .collect(),
             },
             provenance,
         )
@@ -43,7 +42,8 @@ impl CommandHost {
 }
 
 impl CommandHost {
-    /// Question listings are read from the projection.
+    /// Question listings are read from the projection; the context of a group is read
+    /// from the authorized group's lane.
     pub(in crate::ingress) fn questions_query(
         &self,
         query: &workbench_protocol::queries::Query,

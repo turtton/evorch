@@ -203,7 +203,7 @@ async fn wait_before_answer_does_not_block_child() {
                     (
                         "answer",
                         "answer_subagent_question",
-                        json!({"question_id": question.id, "answer": "Use A"}),
+                        json!({"group_id": question.group_id, "answers": [{"question_id": question.id, "answer": "Use A"}]}),
                     ),
                 ])),
                 Ok(tool_response("finish", "finish", json!({"result": "done"}))),

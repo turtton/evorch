@@ -25,14 +25,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use workbench_client::{ClientError, WorkbenchClient};
 use workbench_protocol::{
-    commands::{AnswerUserQuestion, ApprovalDecision, Command, CommandResult, DecideToolApproval},
+    commands::{
+        AnswerUserQuestionGroup, ApprovalDecision, Command, CommandResult, DecideToolApproval,
+        QuestionGroupAnswer,
+    },
     errors::ErrorCode,
     events::SubscriptionScope,
     handshake::{Capability, LocalSurface},
     ids::{InvocationId, ThreadId},
     namespaces::{
         ApprovalsCommand, ApprovalsQuery, ApprovalsReply, ExecutionCommand, ExecutionQuery,
-        ExecutionReply, QuestionsCommand, QuestionsQuery, QuestionsReply,
+        ExecutionReply, LegacyPendingQuery, QuestionsCommand, QuestionsQuery, QuestionsReply,
         execution::{
             ExecutionResult,
             invocation::{
@@ -41,7 +44,7 @@ use workbench_protocol::{
             },
         },
     },
-    queries::{GetApprovalInput, PendingQuery, Query, QueryReply},
+    queries::{GetApprovalInput, PageRequest, PendingQuery, Query, QueryReply},
     views::{ApprovalState, ApprovalView, QuestionTarget, QuestionView},
     wire::ByteOffset,
 };
@@ -326,7 +329,13 @@ fn decision_of(approvable: bool, line: Option<&str>) -> Decision {
 #[async_trait]
 impl Prompter for Terminal {
     async fn answer(&self, question: &QuestionView) -> Option<String> {
-        eprintln!("{}", question.title);
+        eprintln!(
+            "[{}/{}] {}: {}",
+            question.group.index + 1,
+            question.group.size,
+            question.heading,
+            question.body
+        );
         for (n, option) in question.options.iter().enumerate() {
             eprintln!("  {}) {option}", n + 1);
         }
@@ -383,25 +392,41 @@ async fn view_of(
     .await
 }
 
-/// Questions and approvals of `thread` that wait for an answer, and that the
-/// run `owned` (or its subtree) raised.
+/// Question groups and approvals of `thread` that wait for an answer, and that the
+/// run `owned` (or its subtree) raised. A group is read from every page and is
+/// listed only when all its questions are there and still pending, so a person is
+/// never asked about part of one `ask_user` call.
 async fn pending(
     client: &WorkbenchClient,
     thread: &ThreadId,
     owned: &workbench_protocol::ids::RunId,
-) -> Result<(Vec<QuestionView>, Vec<ApprovalView>), ClientError> {
+) -> Result<(Vec<Vec<QuestionView>>, Vec<ApprovalView>), ClientError> {
     let query = PendingQuery {
         thread: Some(thread.clone()),
         pending_only: true,
         page: Default::default(),
     };
-    let QueryReply::Questions(QuestionsReply::Questions(questions)) = client
-        .query(Query::Questions(QuestionsQuery::ListQuestions(
-            query.clone(),
-        )))
-        .await?
-    else {
-        return Ok((vec![], vec![]));
+    let mut listed = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut page_query = query.clone();
+        page_query.page.cursor = cursor.take();
+        let QueryReply::Questions(QuestionsReply::Questions(page)) = client
+            .query(Query::Questions(QuestionsQuery::ListQuestions(page_query)))
+            .await?
+        else {
+            return Ok((vec![], vec![]));
+        };
+        listed.extend(page.items);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let questions = whole_groups(listed, owned);
+    let query = PendingQuery {
+        page: Default::default(),
+        ..query
     };
     let QueryReply::Approvals(ApprovalsReply::Approvals(approvals)) = client
         .query(Query::Approvals(ApprovalsQuery::ListApprovals(query)))
@@ -409,22 +434,119 @@ async fn pending(
     else {
         return Ok((vec![], vec![]));
     };
-    let questions = questions
-        .items
-        .into_iter()
-        .filter(|q| {
-            q.blocking
-                && q.is_pending()
-                && q.target == QuestionTarget::User
-                && &q.requester.root_run == owned
-        })
-        .collect();
     let approvals = approvals
         .items
         .into_iter()
         .filter(|a| a.state == ApprovalState::Pending)
         .collect();
     Ok((questions, approvals))
+}
+
+/// How many unanswered questions that an earlier version stored in `thread` can no longer be read
+/// or answered. They are not in the pending list, so the person is told once that the agent has
+/// to ask again.
+async fn legacy_pending_in(
+    client: &WorkbenchClient,
+    thread: &ThreadId,
+) -> Result<u32, ClientError> {
+    count_legacy_pending(thread, |query| async move {
+        let reply = client
+            .query(Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(
+                query,
+            )))
+            .await?;
+        Ok(match reply {
+            QueryReply::Questions(QuestionsReply::LegacyPending(page)) => Some(page),
+            _ => None,
+        })
+    })
+    .await
+}
+
+/// Reads the pages of the listing for `thread` alone, so the count never depends on how many other
+/// conversations have such questions. A reply of another kind ends the read with what it has.
+async fn count_legacy_pending<F, Fut>(thread: &ThreadId, mut fetch: F) -> Result<u32, ClientError>
+where
+    F: FnMut(LegacyPendingQuery) -> Fut,
+    Fut: Future<
+        Output = Result<
+            Option<
+                workbench_protocol::views::Page<
+                    workbench_protocol::views::LegacyPendingQuestionsEntry,
+                >,
+            >,
+            ClientError,
+        >,
+    >,
+{
+    let mut count = 0u32;
+    let mut cursor = None;
+    loop {
+        let query = LegacyPendingQuery {
+            thread: Some(thread.clone()),
+            page: PageRequest {
+                cursor: cursor.take(),
+                ..Default::default()
+            },
+        };
+        let Some(page) = fetch(query).await? else {
+            return Ok(count);
+        };
+        count = page
+            .items
+            .iter()
+            .filter(|entry| entry.thread.as_ref() == Some(thread))
+            .map(|entry| entry.count)
+            .fold(count, u32::saturating_add);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(count),
+        }
+    }
+}
+
+/// The line that tells the person about `count` such questions of `thread`.
+fn legacy_warning(thread: &ThreadId, count: u32) -> String {
+    format!(
+        "{count} unanswered question(s) of {} from before the update can no longer be shown or answered; ask the agent to ask again.",
+        thread.as_str()
+    )
+}
+
+/// The groups of `listed` that `owned` raised, that wait on the person and have every
+/// question pending, in the order they were asked. A group that holds a blocking
+/// question is waited for; one of only non-blocking questions never holds the run.
+fn whole_groups(
+    listed: Vec<QuestionView>,
+    owned: &workbench_protocol::ids::RunId,
+) -> Vec<Vec<QuestionView>> {
+    let mut groups: Vec<Vec<QuestionView>> = Vec::new();
+    for question in listed {
+        if !(question.is_pending()
+            && question.target == QuestionTarget::User
+            && &question.requester.root_run == owned)
+        {
+            continue;
+        }
+        match groups
+            .iter_mut()
+            .find(|group| group[0].group.id == question.group.id)
+        {
+            Some(group) => group.push(question),
+            None => groups.push(vec![question]),
+        }
+    }
+    groups.retain_mut(|group| {
+        group.sort_by_key(|question| question.group.index);
+        group.len() == group[0].group.size as usize
+            && group
+                .iter()
+                .enumerate()
+                .all(|(slot, question)| question.group.index as usize == slot)
+            && group.iter().any(|question| question.blocking)
+    });
+    groups.sort_by_key(|group| group[0].sequence);
+    groups
 }
 
 fn refused(error: &ClientError) -> bool {
@@ -478,14 +600,23 @@ async fn complete_input(
 
 /// One thing that waits for the person.
 enum Waiting {
-    Question(QuestionView),
+    /// Every question of one `ask_user` call.
+    Questions(Vec<QuestionView>),
     Approval(ApprovalView),
 }
 
 impl Waiting {
     fn key(&self) -> String {
         match self {
-            Self::Question(q) => format!("q:{}:{:?}", q.id, q.revision),
+            Self::Questions(group) => format!(
+                "g:{}:{}",
+                group[0].group.id,
+                group
+                    .iter()
+                    .map(|q| format!("{}@{:?}", q.id, q.revision))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
             Self::Approval(a) => format!("a:{}:{:?}", a.id, a.revision),
         }
     }
@@ -538,9 +669,15 @@ impl<'a> Asking<'a> {
         run: &workbench_protocol::ids::RunId,
     ) -> Result<Option<Outcome>, ClientError> {
         let (questions, approvals) = pending(self.client, &view.thread, run).await?;
+        if self.first_time(format!("legacy:{}", view.thread.as_str())) {
+            let count = legacy_pending_in(self.client, &view.thread).await?;
+            if count > 0 {
+                eprintln!("{}", legacy_warning(&view.thread, count));
+            }
+        }
         let waiting: Vec<Waiting> = questions
             .into_iter()
-            .map(Waiting::Question)
+            .map(Waiting::Questions)
             .chain(approvals.into_iter().map(Waiting::Approval))
             .collect();
         self.live
@@ -550,7 +687,13 @@ impl<'a> Asking<'a> {
         }
         if self.no_wait {
             let what = match &waiting[0] {
-                Waiting::Question(q) => format!("question: {}", q.title),
+                Waiting::Questions(group) => {
+                    format!(
+                        "question: {} ({} questions)",
+                        group[0].group.title,
+                        group.len()
+                    )
+                }
                 Waiting::Approval(a) => format!("approval of {}", a.tool_name),
             };
             return Ok(Some(Outcome::NeedsInput(what)));
@@ -588,28 +731,39 @@ impl<'a> Asking<'a> {
 
     async fn prompt(&self, item: &Waiting) -> Result<Option<Outcome>, ClientError> {
         match item {
-            Waiting::Question(question) => self.ask_question(question).await,
+            Waiting::Questions(group) => self.ask_group(group).await,
             Waiting::Approval(approval) => self.ask_approval(approval).await,
         }
     }
 
-    async fn ask_question(&self, question: &QuestionView) -> Result<Option<Outcome>, ClientError> {
-        let Some(answer) = self.prompter.answer(question).await else {
-            return Ok(Some(Outcome::NeedsInput(format!(
-                "question: {} (no answer could be read)",
-                question.title
-            ))));
-        };
+    /// Asks every question of the group, then sends all the answers in one command. A
+    /// prompt that ends early, or a group that is answered or rerouted elsewhere meanwhile
+    /// (this future is then dropped), sends nothing.
+    async fn ask_group(&self, group: &[QuestionView]) -> Result<Option<Outcome>, ClientError> {
+        eprintln!("{}", group[0].group.title);
+        let mut answers = Vec::with_capacity(group.len());
+        for question in group {
+            let Some(answer) = self.prompter.answer(question).await else {
+                return Ok(Some(Outcome::NeedsInput(format!(
+                    "question: {} (no answer could be read)",
+                    group[0].group.title
+                ))));
+            };
+            answers.push(QuestionGroupAnswer {
+                question_id: question.id.clone(),
+                question_revision: question.revision,
+                answer,
+            });
+        }
         let sent = self
             .client
-            .command(Command::Questions(QuestionsCommand::AnswerUserQuestion(
-                AnswerUserQuestion {
-                    thread: question.requester.thread.clone(),
-                    question_id: question.id.clone(),
-                    answer,
-                    question_revision: question.revision,
-                },
-            )))
+            .command(Command::Questions(
+                QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
+                    thread: group[0].requester.thread.clone(),
+                    group_id: group[0].group.id.clone(),
+                    answers,
+                }),
+            ))
             .await;
         self.sent("answer", sent)
     }
@@ -1045,6 +1199,65 @@ mod tests {
             failed.render().1.as_deref(),
             Some("the run failed: bad\\ngateway\\u{1b}[2J\\u{9b}1m\\r\\ttab é")
         );
+    }
+
+    // Given: 70 conversations with old pending questions, served ten to a page
+    // When: the 70th and a 66th are counted by their thread
+    // Then: each count is found, and every request names its thread
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_past_sixty_four_is_counted_by_its_thread() {
+        use workbench_protocol::{
+            ids::PageCursor,
+            views::{LegacyPendingQuestionsEntry, Page},
+            wire::Revision,
+        };
+        let all: Vec<_> = (1..=70)
+            .map(|n| LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new(format!("thread-{n}")).unwrap()),
+                lane: false,
+                count: n as u32,
+            })
+            .collect();
+        for (name, expected) in [("thread-70", 70), ("thread-66", 66), ("thread-71", 0)] {
+            let wanted = ThreadId::new(name).unwrap();
+            let mut requests = 0;
+            let counted = count_legacy_pending(&wanted, |query| {
+                requests += 1;
+                assert_eq!(query.thread.as_ref(), Some(&wanted), "the thread is named");
+                let selected: Vec<_> = all
+                    .iter()
+                    .filter(|entry| entry.thread == query.thread)
+                    .cloned()
+                    .collect();
+                let start = query
+                    .page
+                    .cursor
+                    .map_or(0, |c| c.as_str().parse::<usize>().unwrap());
+                let end = (start + 1).min(selected.len());
+                let page = Page {
+                    items: selected[start..end].to_vec(),
+                    next_cursor: (end < selected.len())
+                        .then(|| PageCursor::new(end.to_string()).unwrap()),
+                    snapshot_revision: Revision(1),
+                };
+                async move { Ok(Some(page)) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(counted, expected, "{name}");
+            assert_eq!(requests, 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_warning_names_the_conversation_and_the_count() {
+        let thread = ThreadId::new("thr-old").unwrap();
+        let line = legacy_warning(&thread, 3);
+        assert!(
+            line.contains("3 unanswered") && line.contains("thr-old"),
+            "{line}"
+        );
+        assert!(line.contains("ask the agent to ask again"));
     }
 
     #[test]

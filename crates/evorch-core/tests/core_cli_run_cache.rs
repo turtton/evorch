@@ -28,7 +28,9 @@ use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
 use workbench_host::areas::{Areas, execution::ExecutionArea};
 use workbench_host::{CommandHost, commands::CommandService, projects::StaticProjects};
-use workbench_protocol::commands::{AnswerUserQuestion, Command, CommandResult};
+use workbench_protocol::commands::{
+    AnswerUserQuestionGroup, Command, CommandResult, QuestionGroupAnswer,
+};
 use workbench_protocol::handshake::{BuildInfo, LocalSurface};
 use workbench_protocol::ids::{ClientId, InvocationId, ProjectId};
 use workbench_protocol::namespaces::execution::invocation::{
@@ -54,7 +56,7 @@ async fn a_cli_invocation_keeps_the_sent_prefix_across_its_question_and_answer()
                 "call-ask",
                 "ask_user",
                 [
-                    r#"{"questions":[{"title":"Which format?","options":["JSON","YAML"],"blocking":true}]}"#,
+                    r#"{"title":"Which format?","questions":[{"heading":"Format","body":"Which format?","options":["JSON","YAML"],"blocking":true}]}"#,
                 ],
             ),
             // The turn ends with the blocking question open, so the run waits
@@ -251,16 +253,19 @@ context_window_tokens = 1000000
         .into_iter()
         .next()
         .expect("the waiting run has its question open");
-    assert_eq!(question.title, "Which format?");
+    assert_eq!(question.group.title, "Which format?");
     client
-        .command(Command::Questions(QuestionsCommand::AnswerUserQuestion(
-            AnswerUserQuestion {
+        .command(Command::Questions(
+            QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
                 thread: thread.clone(),
-                question_id: question.id.clone(),
-                answer: "YAML".into(),
-                question_revision: question.revision,
-            },
-        )))
+                group_id: question.group.id.clone(),
+                answers: vec![QuestionGroupAnswer {
+                    question_id: question.id.clone(),
+                    question_revision: question.revision,
+                    answer: "YAML".into(),
+                }],
+            }),
+        ))
         .await
         .unwrap();
 

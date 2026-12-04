@@ -31,7 +31,7 @@ fn asking_runtime(
         Ok(tool_response(
             "ask",
             "ask_user",
-            json!({"questions":[{"title": "Which one?", "blocking": blocking}]}),
+            json!({"title":"Which one?","questions":[{"heading":"Which one?","body":"Which one?", "blocking": blocking}]}),
         )),
         Ok(text_response("Which one?", FinishReason::Stop)),
     ]));
@@ -56,7 +56,7 @@ async fn a_run_blocked_on_a_question_is_found_although_every_event_was_dropped()
         panic!("expected a blocked run, got {waited:?}");
     };
     assert_eq!(questions.len(), 1);
-    assert_eq!(questions[0].title, "Which one?");
+    assert_eq!(questions[0].group_title, "Which one?");
     assert_eq!(
         runtime.inspect_agent(run).unwrap().phase,
         AgentRunPhase::Waiting

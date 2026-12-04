@@ -87,6 +87,35 @@ impl Database {
     ) -> Result<Vec<(u64, event_bus::UserQuestion)>, StorageError> {
         crate::repo::user_questions::for_run_ordered(&self.conn, run_id)
     }
+    /// The questions of one `ask_user` call in slot order; `None` when no question
+    /// carries the group ID. A group that is not provably whole is an error.
+    pub fn user_question_group(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<Vec<event_bus::UserQuestion>>, StorageError> {
+        crate::repo::user_questions::group_members(&self.conn, group_id)
+    }
+    /// The canonical route of a lane question: who answers it, and whether the lead handed it
+    /// to the user with a note. `None` for a question that is not a lane question.
+    pub fn lane_question_routing(
+        &self,
+        question_id: &str,
+    ) -> Result<Option<event_bus::lane::QuestionRouting>, StorageError> {
+        crate::repo::lane_delivery::routing(&self.conn, question_id)
+    }
+    /// Counts of the run's questions stored before groups, told apart by their SQL state.
+    pub fn legacy_question_counts_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<crate::LegacyQuestionCounts, StorageError> {
+        crate::repo::user_questions::legacy_counts_for_run(&self.conn, run_id)
+    }
+    /// Unanswered questions stored before groups, by conversation and lane.
+    pub fn legacy_pending_questions(
+        &self,
+    ) -> Result<Vec<crate::LegacyPendingQuestions>, StorageError> {
+        crate::repo::user_questions::legacy_pending(&self.conn)
+    }
     pub fn user_question_recipients(&self, id: &str) -> Result<Vec<String>, StorageError> {
         crate::repo::user_questions::recipients(&self.conn, id)
     }

@@ -306,11 +306,15 @@ impl RunStore {
             .map_err(|e| StorageError::Io(e.to_string()))?
             .user_question(id)
     }
+    /// Pending questions whose group is provably whole; a group that lost a member is
+    /// never shown as a smaller one.
     pub(crate) fn pending_questions(&self) -> Result<Vec<event_bus::UserQuestion>, StorageError> {
-        self.database
+        let pending = self
+            .database
             .lock()
             .map_err(|e| StorageError::Io(e.to_string()))?
-            .pending_user_questions()
+            .pending_user_questions()?;
+        Ok(whole_groups_only(pending))
     }
 
     pub(crate) fn user_questions(
@@ -321,6 +325,17 @@ impl RunStore {
             .lock()
             .map_err(|e| StorageError::Io(e.to_string()))?
             .user_questions_for_run(&run.to_string())
+            .map(whole_groups_only)
+    }
+
+    pub(crate) fn user_question_group(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<Vec<event_bus::UserQuestion>>, StorageError> {
+        self.database
+            .lock()
+            .map_err(|_| StorageError::Io("run store database lock poisoned".into()))?
+            .user_question_group(group_id)
     }
 
     pub(crate) fn user_question_recipients(&self, id: &str) -> Result<Vec<String>, StorageError> {
@@ -1066,4 +1081,24 @@ impl RunStore {
             .map(|message| message.raw_index)
             .collect())
     }
+}
+
+/// Keeps the questions of groups that are provably whole, in their original order. A
+/// group missing a member (a row that no longer reads) is dropped as a unit, so no
+/// consumer sees part of a group as a complete one.
+pub(crate) fn whole_groups_only(
+    questions: Vec<event_bus::UserQuestion>,
+) -> Vec<event_bus::UserQuestion> {
+    let order: std::collections::HashMap<String, usize> = questions
+        .iter()
+        .enumerate()
+        .map(|(position, question)| (question.id.clone(), position))
+        .collect();
+    let mut whole: Vec<event_bus::UserQuestion> = event_bus::QuestionGroups::assemble(questions)
+        .complete
+        .into_iter()
+        .flatten()
+        .collect();
+    whole.sort_by_key(|question| order[&question.id]);
+    whole
 }

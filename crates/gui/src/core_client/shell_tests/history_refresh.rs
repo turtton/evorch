@@ -807,7 +807,7 @@ fn held_rows_cannot_request_bodies_but_the_new_question_can_be_answered() {
     assert_eq!(body_reads(&screen.settle()), 1);
     replace_with_snapshot(&screen, |cache| {
         let question = cache.questions.get_mut("q-1").unwrap();
-        question.title = "New question for the user".into();
+        question.body = "New question for the user".into();
         question.routing_revision = Revision(9);
         cache.approvals.clear();
     });
@@ -824,9 +824,11 @@ fn held_rows_cannot_request_bodies_but_the_new_question_can_be_answered() {
     assert!(screen.settle().iter().any(|action| matches!(
         action,
         Action::Command {
-            command: Command::Questions(QuestionsCommand::AnswerUserQuestion(answer)),
+            command: Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(answer)),
             ..
-        } if answer.question_revision == Revision(9) && answer.answer == "/home"
+        } if answer.answers.len() == 1
+            && answer.answers[0].question_revision == Revision(9)
+            && answer.answers[0].answer == "/home"
     )));
 
     page(&screen, "thr-1", vec![unloaded], false, None);

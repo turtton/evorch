@@ -230,25 +230,18 @@ fn a_ledger_child_whose_run_id_is_a_blob_does_not_hide_the_others() {
     assert_eq!(runs.skipped, 1);
 }
 
-fn ask(conn: &Connection, id: &str, run: &str) {
+fn ask(conn: &Connection, nonce: &str, run: &str) {
     crate::repo::user_questions::create_batch(
         conn,
-        &[UserQuestion {
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            id: id.into(),
-            run_id: run.into(),
-            root_run_id: run.into(),
-            root_name: "chat:Worker:t".into(),
-            recipient_run_ids: Vec::new(),
-            title: format!("question {id}"),
-            options: vec!["A".into()],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            cancelled: false,
-        }],
+        &[UserQuestion::new_single(
+            nonce,
+            run,
+            run,
+            "chat:Worker:t",
+            &format!("question {nonce}"),
+            vec!["A".into()],
+            true,
+        )],
     )
     .unwrap();
 }
@@ -267,13 +260,21 @@ fn lane(conn: &Connection, lane_id: &str, thread_id: &str) {
 fn set_payload(conn: &Connection, id: &str, payload: &dyn rusqlite::ToSql) {
     conn.execute(
         "UPDATE user_questions SET payload = ?2 WHERE id = ?1",
-        params![id, payload],
+        params![format!("question-{id}-0"), payload],
     )
     .unwrap();
 }
 
 fn question_ids(rows: Vec<(u64, UserQuestion)>) -> Vec<String> {
-    rows.into_iter().map(|(_, question)| question.id).collect()
+    rows.into_iter()
+        .map(|(_, question)| {
+            question
+                .id
+                .trim_start_matches("question-")
+                .trim_end_matches("-0")
+                .to_string()
+        })
+        .collect()
 }
 
 #[test]
@@ -288,7 +289,9 @@ fn a_damaged_question_is_left_out_and_the_order_of_the_others_is_kept() {
     set_payload(conn, "q4", &blob());
 
     // When / Then
-    assert!(database.user_questions_with_order_for_run("run").is_err());
+    // The plain reader never fails a run's restore over a damaged row either.
+    let plain = database.user_questions_with_order_for_run("run").unwrap();
+    assert_eq!(question_ids(plain), ["q1", "q3", "q5"]);
     let questions = database
         .user_questions_with_order_for_run_lenient("run")
         .unwrap();
@@ -307,7 +310,7 @@ fn a_question_with_a_damaged_route_is_left_out() {
     conn.execute(
         "INSERT INTO lane_question_routes (question_id, lane_id, requester_run_id, \
          requester_root_run_id, requester_thread_id, management_revision, routing_revision, payload) \
-         VALUES ('q1', 'lane', 'run', 'run', 't', 1, 1, 'not json')",
+         VALUES ('question-q1-0', 'lane', 'run', 'run', 't', 1, 1, 'not json')",
         [],
     )
     .unwrap();

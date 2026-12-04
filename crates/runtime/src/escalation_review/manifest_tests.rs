@@ -2,6 +2,7 @@
 //! hash, matches what the model received, and never changes the review.
 
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::rules::{ProjectTrust, RulesSettings, RulesSource};
 use crate::skill::SkillScope;
 use event_bus::event::diagnostic_codes;

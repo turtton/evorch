@@ -31,13 +31,16 @@ pub(crate) fn render_escalation_prompt(
     for question in questions.iter().filter(|question| question.is_pending()) {
         let _ = writeln!(
             prompt,
-            "- ID: {} | requester: {} | root: {} ({}) | blocking: {}\n  Question: {}\n  Options: {:?}",
+            "- ID: {} | requester: {} | root: {} ({}) | blocking: {}\n  Group {} ({}/{}) | Question: {}\n  Options: {:?}",
             question.id,
             question.run_id,
             question.root_run_id,
             question.root_name,
             question.blocking,
-            question.title,
+            question.group_id,
+            question.group_index + 1,
+            question.group_size,
+            question.prompt_text(),
             question.options
         );
     }
@@ -89,7 +92,13 @@ mod tests {
             root_run_id: "run-7".into(),
             root_name: "chat:Worker:source".into(),
             recipient_run_ids: vec!["run-9".into()],
-            title: "追加の制約は？".into(),
+            group_id: "qgroup-test".into(),
+            group_title: "追加の制約は？".into(),
+            group_index: 0,
+            group_size: 1,
+            created_at_ns: 0,
+            heading: "追加の制約は？".into(),
+            body: "追加の制約は？".into(),
             options: vec!["選択肢 A".into()],
             blocking: true,
             answer: None,

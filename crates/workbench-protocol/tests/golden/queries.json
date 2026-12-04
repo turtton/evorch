@@ -170,6 +170,29 @@
     },
     "type": "projection"
   },
+  "questions/get_legacy_pending_questions": {
+    "payload": {
+      "payload": {
+        "page": {
+          "cursor": "cur-1",
+          "limit": 25
+        },
+        "thread": "thr-1"
+      },
+      "type": "get_legacy_pending_questions"
+    },
+    "type": "questions"
+  },
+  "questions/get_question_group_context": {
+    "payload": {
+      "payload": {
+        "group_id": "qgroup-1",
+        "thread": "thr-1"
+      },
+      "type": "get_question_group_context"
+    },
+    "type": "questions"
+  },
   "questions/list_questions": {
     "payload": {
       "payload": {

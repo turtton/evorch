@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::theme::tokens::ThreadRunPhase;
 use egui::{Color32, Ui};
-use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::ids::{ProjectId, QuestionGroupId, ThreadId};
 use workbench_protocol::views::{ApprovalState, QuestionTarget, RunPhase};
 use workbench_protocol::wire::InstanceEpoch;
 
@@ -49,6 +49,8 @@ pub struct Notification {
     pub summary: String,
     pub thread: ThreadId,
     pub project: Option<ProjectId>,
+    /// The question group a Question notification is for: opening it shows that group.
+    pub group: Option<QuestionGroupId>,
     pub unread: bool,
 }
 
@@ -56,6 +58,7 @@ pub struct Notification {
 pub struct NotificationLog {
     items: VecDeque<Notification>,
     next_id: u64,
+    /// The question groups already notified (one notification for each `ask_user` call).
     questions: BTreeSet<String>,
     approvals: BTreeSet<String>,
     phases: BTreeMap<String, RunPhase>,
@@ -90,15 +93,23 @@ impl NotificationLog {
         for question in cache.questions.values() {
             if question.is_pending()
                 && question.target == QuestionTarget::User
-                && self.questions.insert(question.id.to_string())
+                && self.questions.insert(question.group.id.to_string())
             {
                 let thread = question.requester.thread.clone();
+                let size = question.group.size;
                 self.push(
                     NotificationKind::Question,
-                    format!("Question: {}", question.title),
+                    if size > 1 {
+                        format!("Question: {} ({size} questions)", question.group.title)
+                    } else {
+                        format!("Question: {}", question.group.title)
+                    },
                     project_of(&thread),
                     thread,
                 );
+                if let Some(item) = self.items.back_mut() {
+                    item.group = Some(question.group.id.clone());
+                }
             }
         }
         for approval in cache.approvals.values() {
@@ -156,6 +167,7 @@ impl NotificationLog {
             summary,
             thread,
             project,
+            group: None,
             unread: true,
         });
         if self.items.len() > MAX_NOTIFICATIONS {
@@ -178,7 +190,7 @@ pub fn show(
     ui: &mut Ui,
     log: &mut NotificationLog,
     focused: bool,
-) -> Option<(Option<ProjectId>, ThreadId)> {
+) -> Option<(Option<ProjectId>, ThreadId, Option<QuestionGroupId>)> {
     let mut opened = None;
     let mut seen = Vec::new();
     egui::ScrollArea::vertical()
@@ -211,7 +223,11 @@ pub fn show(
                     })
                     .inner;
                 if clicks.summary {
-                    opened = Some((item.project.clone(), item.thread.clone()));
+                    opened = Some((
+                        item.project.clone(),
+                        item.thread.clone(),
+                        item.group.clone(),
+                    ));
                 }
                 if item.unread && ui.is_rect_visible(clicks.rect) {
                     seen.push(item.id);
@@ -268,7 +284,8 @@ mod tests {
             "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
             "target": {"type": "user"},
             "management_revision": "1", "routing_revision": "1", "blocking": true,
-            "title": "Which redirect?", "options": [], "revision": "1",
+            "group": {"id": "qgroup-1", "title": "Which redirect?", "index": 0, "size": 1},
+            "heading": "Redirect", "body": "Which redirect?", "options": [], "revision": "1",
             "sequence": "1",
             "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
         }));
@@ -438,6 +455,8 @@ mod tests {
         assert_eq!(focused.get_all_by_label("Read").count(), 2);
     }
 
+    type Opened = Option<(Option<ProjectId>, ThreadId, Option<QuestionGroupId>)>;
+
     // Given: a notification about thr-1
     // When: its summary is clicked
     // Then: the thread and its project are returned to open
@@ -448,7 +467,7 @@ mod tests {
         pending(&mut state);
         log.observe(&state);
         let mut harness = Harness::new_ui_state(
-            |ui, (log, opened): &mut (NotificationLog, Option<(Option<ProjectId>, ThreadId)>)| {
+            |ui, (log, opened): &mut (NotificationLog, Opened)| {
                 if let Some(target) = show(ui, log, true) {
                     *opened = Some(target);
                 }
@@ -458,7 +477,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Approval requested: shell").click();
         harness.run();
-        let (project, thread) = harness.state().1.clone().expect("a click opens a thread");
+        let (project, thread, _group) = harness.state().1.clone().expect("a click opens a thread");
         assert_eq!(project.as_ref().map(ProjectId::as_str), Some("proj-1"));
         assert_eq!(thread.as_str(), "thr-1");
     }

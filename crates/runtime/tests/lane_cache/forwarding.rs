@@ -1,5 +1,6 @@
 //! PR 2E: child question → answer → nudge → Ready → verify → close through the HTTP cache.
 use super::*;
+use crate::support::SingleQuestion as _;
 use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget};
 use std::sync::atomic::{AtomicBool, Ordering};
 struct Host {
@@ -167,7 +168,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
         call(
             "child-ask",
             "ask_user",
-            json!({"questions":[{"title":"scope decision?","blocking":false}]}),
+            json!({"title":"scope decision?","questions":[{"heading":"scope decision?","body":"scope decision?","blocking":false}]}),
         ),
         text_response("independent work observed").with_gate(initial_gate.clone()),
         text_response("independent work observed").with_gate(initial_gate.clone()),
@@ -199,6 +200,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
         .unwrap()
         .to_owned();
     let before = h.runtime.user_question(&id).unwrap().unwrap();
+    let group_id = before.group_id.clone();
     input(
         &mut h,
         lane,
@@ -207,7 +209,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
             call(
                 "forward",
                 "lane_forward_question",
-                json!({"question_id":id}),
+                json!({"group_id":group_id}),
             ),
             text_response("forwarded"),
         ],
@@ -216,7 +218,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
     .await;
     let forwarded = result(&h, "forward");
     assert!(attention(&config).iter().any(|i| matches!(&i.kind, event_bus::lane::LaneAttentionKind::QuestionPending { question_id, .. } if question_id == &id)));
-    assert_eq!(forwarded["question_id"], id);
+    assert_eq!(forwarded["questions"][0]["question_id"], id);
     let q = h.runtime.user_question(&id).unwrap().unwrap();
     assert_eq!(q.run_id, before.run_id);
     assert_eq!(q.root_run_id, before.root_run_id);
@@ -253,7 +255,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
         .unwrap();
     events.extend(through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await);
     host.held.store(true, Ordering::SeqCst);
-    input(&mut h, lead, "answer child question", vec![call("forward-answer", "lane_answer", json!({"question_id":id,"management_revision":q.management_revision.unwrap(),"routing_revision":q.routing_revision,"operation_id":"answer-op","action":{"kind":"answer","text":"lead decision"}})), text_response("answered child")], &mut events).await;
+    input(&mut h, lead, "answer child question", vec![call("forward-answer", "lane_answer", json!({"group_id":q.group_id,"management_revision":q.management_revision.unwrap(),"routing_revision":q.routing_revision,"operation_id":"answer-op","action":{"kind":"answer","answers":[{"question_id":id,"text":"lead decision"}]}})), text_response("answered child")], &mut events).await;
     // Both recipients can request concurrently. Gate BOTH identical user_answers
     // responses so their following text responses cannot overtake the second call.
     let (gate, arrived) = mock_openai::ResponseGate::new();

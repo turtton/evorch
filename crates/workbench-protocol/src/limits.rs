@@ -17,6 +17,18 @@ pub const MAX_TITLE_BYTES: usize = 1024;
 /// Longest question title, in bytes. This is what the core stores for a question, so a
 /// stored title reaches a client whole instead of being cut at [`MAX_TITLE_BYTES`].
 pub const MAX_QUESTION_TITLE_BYTES: usize = 2048;
+/// Longest question heading, in bytes.
+pub const MAX_QUESTION_HEADING_BYTES: usize = 128;
+/// Longest question body, in bytes.
+pub const MAX_QUESTION_BODY_BYTES: usize = 2048;
+/// Longest answer to one question, in bytes.
+pub const MAX_QUESTION_ANSWER_BYTES: usize = 4096;
+/// Most questions one `ask_user` call creates.
+pub const MAX_QUESTION_GROUP_SIZE: usize = 5;
+/// Longest note a lead leaves when it routes a group to the user, in bytes.
+pub const MAX_LEAD_NOTE_BYTES: usize = 2048;
+/// Most reports one question group context lists.
+pub const MAX_QUESTION_CONTEXT_REPORTS: usize = 12;
 /// Longest chat message or answer, in bytes.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Longest goal objective, in bytes.

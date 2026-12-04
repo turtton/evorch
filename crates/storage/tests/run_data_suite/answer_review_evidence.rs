@@ -1,24 +1,18 @@
 //! Atomic host answers through the additive writer command.
+use crate::single_question::{AnswerMode, SingleQuestion as _};
 use event_bus::{AnswerOrigin, UserQuestion};
-use storage::{AnswerMode, Database, ReviewEvidenceRow, Storage, StorageConfig, StorageError};
+use storage::{Database, ReviewEvidenceRow, Storage, StorageConfig, StorageError};
 
 fn question() -> UserQuestion {
-    UserQuestion {
-        responder: None,
-        routing_revision: 0,
-        management_revision: None,
-        id: "question-atomic".into(),
-        run_id: "run-1".into(),
-        root_run_id: "run-1".into(),
-        root_name: "root".into(),
-        recipient_run_ids: vec![],
-        title: "Continue?".into(),
-        options: vec![],
-        blocking: true,
-        answer: None,
-        answer_origin: None,
-        cancelled: false,
-    }
+    UserQuestion::new_single(
+        "atomic",
+        "run-1",
+        "run-1",
+        "root",
+        "Continue?",
+        vec![],
+        true,
+    )
 }
 
 fn evidence() -> ReviewEvidenceRow {
@@ -29,7 +23,7 @@ fn evidence() -> ReviewEvidenceRow {
         kind: "user_answer".into(),
         text: "yes".into(),
         in_reply_to_question_id: Some(question().id),
-        in_reply_to_title: Some(question().title),
+        in_reply_to_title: Some(question().prompt_text()),
         reference_kind: None,
         reference_context: None,
         attachments: Vec::new(),

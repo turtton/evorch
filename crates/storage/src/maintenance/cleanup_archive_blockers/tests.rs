@@ -67,22 +67,23 @@ impl F {
     }
 
     fn question(&self, id: &str, run: &str, root: &str) {
-        let question = event_bus::UserQuestion {
-            id: id.into(),
-            run_id: run.into(),
-            root_run_id: root.into(),
-            root_name: "chat".into(),
-            recipient_run_ids: vec![],
-            title: format!("title of {id}"),
-            options: vec![],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            cancelled: false,
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-        };
+        let nonce: String = id
+            .strip_prefix("question-")
+            .and_then(|rest| rest.strip_suffix("-0"))
+            .unwrap_or(id)
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        let mut question = event_bus::UserQuestion::new_single(
+            &nonce,
+            run,
+            root,
+            "chat",
+            &format!("title of {id}"),
+            vec![],
+            true,
+        );
+        question.id = id.into();
         self.sql(
             "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload) VALUES(?1,?2,?3,'chat',?4)",
             params![id, run, root, serde_json::to_string(&question).unwrap()],
@@ -225,14 +226,20 @@ impl F {
 
     fn standard() -> Self {
         let f = Self::new();
-        f.question("q1", "run-a", "run-a");
-        f.question("q2", "run-b", "run-b");
+        f.question("question-q1-0", "run-a", "run-a");
+        f.question("question-q2-0", "run-b", "run-b");
         f.lane("lane-open", "lane-thread", "lead-thread", "attached");
         f.lane("lane-summary", "summary-thread", "lead-thread", "summary");
         f.lane("lane-detached", "detached-thread", "x", "detached");
         f.lane("lane-closed", "closed-thread", "lead-thread", "attached");
         f.close_lane_row("lane-closed");
-        f.question_notification("n1", "lane-open", "q1", "lane-thread", "lead-thread");
+        f.question_notification(
+            "n1",
+            "lane-open",
+            "question-q1-0",
+            "lane-thread",
+            "lead-thread",
+        );
         f
     }
 }
@@ -259,7 +266,7 @@ fn preview_lists_every_target_and_reason_and_changes_nothing() {
             .iter()
             .map(|q| q.id.as_str())
             .collect::<Vec<_>>(),
-        ["q1", "q2"]
+        ["question-q1-0", "question-q2-0"]
     );
     assert_eq!(plan.manifest.questions[0].pending_notification_ids, ["n1"]);
     assert_eq!(
@@ -344,7 +351,7 @@ fn apply_cancels_obsoletes_discards_once_and_a_rerun_changes_nothing() {
         (2, 1, 2)
     );
     let conn = f.conn();
-    for id in ["q1", "q2"] {
+    for id in ["question-q1-0", "question-q2-0"] {
         let (answered, cancelled, payload): (i64, i64, String) = conn
             .query_row(
                 "SELECT answered,cancelled,payload FROM user_questions WHERE id=?1",
@@ -445,26 +452,35 @@ fn a_cancelled_question_cannot_be_answered_or_come_back() {
     let plan = f.preview();
     apply_archive_blocker_cleanup(&f.options(&f.save(&plan), &f.backup_path())).unwrap();
     let conn = f.conn();
-    let again = crate::repo::user_questions::answer(
+    let again = crate::repo::user_questions::answer_group(
         &conn,
-        "q1",
-        "yes",
+        "qgroup-q1",
+        &[crate::GroupAnswerItem {
+            question_id: "question-q1-0".into(),
+            answer: "yes".into(),
+            expected_routing_revision: None,
+        }],
         &event_bus::AnswerOrigin::Host {
             channel: Default::default(),
         },
-        crate::AnswerMode::Idempotent,
     );
     assert!(
         matches!(again, Err(StorageError::QuestionCancelled)),
         "{again:?}"
     );
     assert!(
-        conn.execute("UPDATE user_questions SET cancelled=0 WHERE id='q1'", [])
-            .is_err()
+        conn.execute(
+            "UPDATE user_questions SET cancelled=0 WHERE id='question-q1-0'",
+            []
+        )
+        .is_err()
     );
     assert!(
-        conn.execute("UPDATE user_questions SET answered=1 WHERE id='q1'", [])
-            .is_err()
+        conn.execute(
+            "UPDATE user_questions SET answered=1 WHERE id='question-q1-0'",
+            []
+        )
+        .is_err()
     );
     assert!(
         crate::repo::user_questions::pending(&conn)
@@ -693,7 +709,11 @@ fn a_failure_after_commit_keeps_one_receipt_and_the_rerun_confirms_it() {
     assert!(error.to_string().contains("injected"));
     let after = f.state();
     assert_eq!(after.iter().filter(|row| row.len() == 64).count(), 1);
-    assert!(after.iter().any(|row| row.starts_with("q1|0|1|")));
+    assert!(
+        after
+            .iter()
+            .any(|row| row.starts_with("question-q1-0|0|1|"))
+    );
     let again = apply_archive_blocker_cleanup(&f.options(&path, &backup)).unwrap();
     assert_eq!(again.status, "already_applied");
     assert_eq!(f.state(), after);
@@ -899,9 +919,9 @@ fn lanes_are_excluded_or_unprocessable_for_stated_reasons() {
 #[test]
 fn a_pending_notification_that_cannot_be_obsoleted_blocks_the_plan() {
     let f = F::new();
-    f.question("q1", "run-a", "run-a");
+    f.question("question-q1-0", "run-a", "run-a");
     f.lane("lane-open", "lane-thread", "lead", "attached");
-    f.question_notification("n1", "lane-open", "q1", "lane-thread", "lead");
+    f.question_notification("n1", "lane-open", "question-q1-0", "lane-thread", "lead");
     f.tombstone_thread("lead");
     let plan = f.preview();
     assert!(!plan.apply_allowed);

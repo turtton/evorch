@@ -131,6 +131,16 @@ pub fn offline_question(
     dir: &Path,
     storage: &storage::Storage,
 ) -> event_bus::UserQuestion {
+    offline_group(rt, dir, storage, 1).remove(0)
+}
+
+/// Like [`offline_question`], for one group of `size` blocking questions.
+pub fn offline_group(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    storage: &storage::Storage,
+    size: usize,
+) -> Vec<event_bus::UserQuestion> {
     let config = storage::StorageConfig {
         db_path: dir.join("host.db"),
         ..Default::default()
@@ -152,12 +162,34 @@ pub fn offline_question(
             )
             .unwrap();
         model.reached.notified().await;
-        let question = requester
-            .request_user_question(run, "Which format?".into(), vec!["JSON".into()], true)
-            .unwrap();
+        let questions = if size == 1 {
+            vec![
+                requester
+                    .request_user_question(run, "Which format?".into(), vec!["JSON".into()], true)
+                    .unwrap(),
+            ]
+        } else {
+            let prompts = (0..size)
+                .map(|index| event_bus::QuestionPrompt {
+                    heading: format!("Topic {index}"),
+                    body: format!("Which choice {index}?"),
+                    options: Vec::new(),
+                    blocking: true,
+                })
+                .collect();
+            match requester
+                .request_user_questions(run, "Decide together".into(), prompts)
+                .unwrap()
+            {
+                storage::lane_delivery::LaneQuestionCreated::Created(questions) => questions,
+                storage::lane_delivery::LaneQuestionCreated::CapacityBlocked(_) => {
+                    panic!("a fresh store has capacity")
+                }
+            }
+        };
         requester.cancel(run).unwrap();
         requester.wait(run).await.unwrap();
-        question
+        questions
     })
 }
 
@@ -227,4 +259,87 @@ pub fn differing_messages(
             }),
         ),
     ]
+}
+
+/// The protocol command that answers every question of `group`, one answer text each.
+pub fn answer_whole_group_command(
+    thread: &str,
+    group: &[event_bus::UserQuestion],
+    texts: &[&str],
+) -> workbench_protocol::commands::Command {
+    use workbench_protocol::commands::{AnswerUserQuestionGroup, Command, QuestionGroupAnswer};
+    use workbench_protocol::ids::{QuestionGroupId, QuestionId};
+    use workbench_protocol::namespaces::QuestionsCommand;
+    use workbench_protocol::wire::Revision;
+    Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+        AnswerUserQuestionGroup {
+            thread: ThreadId::new(thread).unwrap(),
+            group_id: QuestionGroupId::new(group[0].group_id.clone()).unwrap(),
+            answers: group
+                .iter()
+                .zip(texts)
+                .map(|(question, text)| QuestionGroupAnswer {
+                    question_id: QuestionId::new(question.id.clone()).unwrap(),
+                    question_revision: Revision(0),
+                    answer: (*text).into(),
+                })
+                .collect(),
+        },
+    ))
+}
+
+/// The protocol command that answers the whole group of a question asked on its own.
+pub fn answer_group_command(
+    thread: &str,
+    question: &event_bus::UserQuestion,
+    text: &str,
+) -> workbench_protocol::commands::Command {
+    use workbench_protocol::commands::{AnswerUserQuestionGroup, Command, QuestionGroupAnswer};
+    use workbench_protocol::ids::{QuestionGroupId, QuestionId};
+    use workbench_protocol::namespaces::QuestionsCommand;
+    use workbench_protocol::wire::Revision;
+    Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+        AnswerUserQuestionGroup {
+            thread: ThreadId::new(thread).unwrap(),
+            group_id: QuestionGroupId::new(question.group_id.clone()).unwrap(),
+            answers: vec![QuestionGroupAnswer {
+                question_id: QuestionId::new(question.id.clone()).unwrap(),
+                question_revision: Revision(0),
+                answer: text.into(),
+            }],
+        },
+    ))
+}
+
+/// The same answer as a host command.
+pub fn answer_host_command(
+    thread: &str,
+    question: &event_bus::UserQuestion,
+    text: &str,
+) -> workbench_host::commands::HostCommand {
+    workbench_host::commands::HostCommand::AnswerUserQuestionGroup {
+        thread_id: thread.into(),
+        group_id: question.group_id.clone(),
+        answers: vec![workbench_host::commands::GroupAnswerInput {
+            question_id: question.id.clone(),
+            answer: text.into(),
+            expected_routing_revision: None,
+        }],
+    }
+}
+
+/// Answers a question asked on its own straight on the runtime, as the host.
+pub fn answer_directly(
+    runtime: &AgentRuntime,
+    question: &event_bus::UserQuestion,
+    text: &str,
+) -> Result<runtime::GroupAnswerOutcome, runtime::AnswerQuestionError> {
+    runtime.answer_user_question_group_from_host(
+        &question.group_id,
+        &[storage::GroupAnswerItem {
+            question_id: question.id.clone(),
+            answer: text.into(),
+            expected_routing_revision: None,
+        }],
+    )
 }

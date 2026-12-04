@@ -4,10 +4,10 @@ use super::StorageHandle;
 use crate::repo::lane_control as ledger;
 use crate::{StorageError, lane_control::*};
 impl StorageHandle {
-    pub fn forward_lane_question(
+    pub fn forward_lane_question_group(
         &self,
-        request: ForwardLaneQuestion,
-    ) -> Result<QuestionRouting, StorageError> {
+        request: ForwardLaneGroup,
+    ) -> Result<Vec<QuestionRouting>, StorageError> {
         self.lane_job(true, move |c| ledger::forward(c, request))
     }
     pub fn lane_progress_anchor(

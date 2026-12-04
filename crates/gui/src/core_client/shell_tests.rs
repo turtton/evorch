@@ -361,7 +361,9 @@ fn populated() -> Shared {
         "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
         "target": {"type": "user"},
         "management_revision": "1", "routing_revision": "1", "blocking": true,
-        "title": "Should an invalid `next` fall back to /home or to /?",
+        "group": {"id": "qgroup-1", "title": "Login redirect", "index": 0, "size": 1},
+        "heading": "Fallback",
+        "body": "Should an invalid `next` fall back to /home or to /?",
         "options": ["/home", "/"],
         "revision": "2",
         "sequence": "1",
@@ -839,7 +841,7 @@ fn notifications_tab_lists_the_pending_question_and_approval() {
     // The read features keep the legacy panels' titles.
     harness.get_by_label("Memory tab");
     harness.get_by_label("Self-improvement drafts tab");
-    harness.get_by_label("Question: Should an invalid `next` fall back to /home or to /?");
+    harness.get_by_label("Question: Login redirect");
     assert_eq!(
         harness
             .get_all_by_label("Approval requested: shell")
@@ -3704,16 +3706,18 @@ mod usage_cost;
 // Given: the lane thr-4 asked its lead thr-1 a question the lead has not passed on
 // When: the lead thread thr-1 is shown
 // Then: the lane's question is not offered as a question for the person; the lead
-//       thread shows the embedded workbench's count of lane questions instead
+//       thread shows no card for it, and nothing about it
 #[test]
-fn a_lane_question_routed_to_its_lead_is_not_offered_to_the_person() {
+fn a_lane_question_waiting_on_its_lead_is_not_offered_to_the_person() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let lane_question: QuestionView = view(json!({
         "id": "q-lane",
         "requester": {"run": "run-4", "thread": "thr-4", "root_run": "run-4"},
         "target": {"type": "lead", "payload": {"lead_thread": "thr-1", "lead_run": "run-1"}},
         "management_revision": "1", "routing_revision": "1", "blocking": true,
-        "title": "Which redirect test matrix should the lane cover?",
+        "group": {"id": "qgroup-lane", "title": "Test matrix", "index": 0, "size": 1},
+        "heading": "Matrix",
+        "body": "Which redirect test matrix should the lane cover?",
         "options": [],
         "revision": "2",
         "sequence": "1",
@@ -3734,5 +3738,4 @@ fn a_lane_question_routed_to_its_lead_is_not_offered_to_the_person() {
             .query_by_label_contains("Which redirect test matrix")
             .is_none()
     );
-    harness.get_by_label_contains("1 lane question(s) wait for your answer here");
 }

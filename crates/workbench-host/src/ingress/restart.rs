@@ -66,7 +66,7 @@ impl CommandHost {
     ) -> Result<HostCommandPermit, HostEvent> {
         let access = match command {
             HostCommand::SendChat(chat) => self.chat_access(&chat.thread_id),
-            HostCommand::AnswerUserQuestion { .. }
+            HostCommand::AnswerUserQuestionGroup { .. }
             | HostCommand::DecideToolApproval { .. }
             | HostCommand::DeliverFollowUpsNextTurn { .. } => CommandAccess::ExistingInput,
             HostCommand::StopChat { .. } | HostCommand::StopRun { .. } => CommandAccess::Stop,
@@ -132,11 +132,12 @@ pub(super) fn command_access(
 mod tests {
     use super::*;
     use workbench_protocol::commands::{
-        AnswerUserQuestion, ApprovalDecision, ComposerRole, DecideToolApproval, SendChat, StopRun,
-        ThreadTarget, WithdrawFollowUp,
+        AnswerUserQuestionGroup, ApprovalDecision, ComposerRole, DecideToolApproval,
+        QuestionGroupAnswer, SendChat, StopRun, ThreadTarget, WithdrawFollowUp,
     };
     use workbench_protocol::ids::{
-        ApprovalId, OperationId, ProjectId, QuestionId, RunId, SubmissionId, ThreadId,
+        ApprovalId, OperationId, ProjectId, QuestionGroupId, QuestionId, RunId, SubmissionId,
+        ThreadId,
     };
     use workbench_protocol::namespaces::execution::{AskBtw, CancelBtw};
     use workbench_protocol::namespaces::{ApprovalsCommand, QuestionsCommand};
@@ -211,12 +212,17 @@ mod tests {
         // Answering a question and deciding an approval feed work that already exists.
         assert_eq!(
             name(command_access(
-                &Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-                    thread: ThreadId::new("t").unwrap(),
-                    question_id: QuestionId::new("q").unwrap(),
-                    answer: "yes".into(),
-                    question_revision: Revision(1),
-                })),
+                &Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+                    AnswerUserQuestionGroup {
+                        thread: ThreadId::new("t").unwrap(),
+                        group_id: QuestionGroupId::new("qgroup-g").unwrap(),
+                        answers: vec![QuestionGroupAnswer {
+                            question_id: QuestionId::new("question-g-0").unwrap(),
+                            question_revision: Revision(1),
+                            answer: "yes".into(),
+                        }],
+                    }
+                )),
                 not_chat
             )),
             "existing"

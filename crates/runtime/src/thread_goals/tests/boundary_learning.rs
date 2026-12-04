@@ -1,6 +1,7 @@
 //! Learning at a conversation boundary: the idle debounce on an injected clock, the diff
 //! between passes, what is skipped before any message is read, and how it meets a goal.
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::idle_compaction::ManualIdleClock;
 use crate::learning_boundary::{
     BoundaryCancel, BoundaryOutcome, BoundaryRequest, BoundaryResult, BoundarySkip,

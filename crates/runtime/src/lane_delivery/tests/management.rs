@@ -1,6 +1,6 @@
 use super::*;
 use crate::lane_management::*;
-use crate::runtime::questions::routing::LaneAnswerRequest;
+use crate::runtime::questions::single_tests::{SingleLaneAnswer, SingleLaneQuestion};
 use event_bus::lane::QuestionResponder;
 
 fn request(
@@ -170,8 +170,7 @@ async fn restart_busy_rejects_lane_producers_before_any_ledger_write_and_allows_
 }
 
 #[tokio::test]
-async fn policy_roundtrip_preserves_execution_progress_and_routes_existing_questions_only_to_user()
-{
+async fn policy_roundtrip_preserves_execution_progress_and_keeps_pending_lead_questions() {
     let mut f = Fixture::new();
     let (lead, host) = f.lead().await;
     *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
@@ -190,17 +189,15 @@ async fn policy_roundtrip_preserves_execution_progress_and_routes_existing_quest
     let outcome = policy(&f, &lane, 1, ManagedLanePolicy::Summary);
     assert_eq!(outcome.operation.lane.management_revision, 2);
     assert!(!outcome.refresh_pending);
-    let rerouted = f.runtime.user_question(&q.id).unwrap().unwrap();
-    assert_eq!(rerouted.run_id, q.run_id);
-    assert_eq!(rerouted.responder, Some(QuestionResponder::User));
-    assert_eq!(rerouted.routing_revision, q.routing_revision + 1);
-    assert!(
-        matches!(f.runtime.wait_or_blocked_on_user(lane.root_run_id).await.unwrap(), crate::RunWait::BlockedOnUser(qs) if qs[0].id == q.id)
-    );
+    // Summary is lead-managed like Attached: the pending question stays the lead's.
+    let kept = f.runtime.user_question(&q.id).unwrap().unwrap();
+    assert_eq!(kept.run_id, q.run_id);
+    assert_eq!(kept.responder, q.responder);
+    assert_eq!(kept.routing_revision, q.routing_revision);
     policy(&f, &lane, 2, ManagedLanePolicy::Attached);
     assert_eq!(
         f.runtime.user_question(&q.id).unwrap().unwrap().responder,
-        Some(QuestionResponder::User)
+        q.responder
     );
     let next = f
         .runtime
@@ -713,7 +710,7 @@ async fn answer_detach_orders_reject_late_lead_but_deliver_previously_accepted_a
             .runtime
             .request_user_question(lane.root_run_id, "decision".into(), vec![], false)
             .unwrap();
-        let r = LaneAnswerRequest {
+        let r = SingleLaneAnswer {
             question_id: q.id.clone(),
             management_revision: 1,
             routing_revision: q.routing_revision,
@@ -967,7 +964,7 @@ async fn old_lead_root_cannot_answer_even_if_delivery_binding_is_absent() {
         f.runtime
             .resolve_lane_question(
                 lead,
-                LaneAnswerRequest {
+                SingleLaneAnswer {
                     question_id: q.id.clone(),
                     management_revision: 1,
                     routing_revision: q.routing_revision,
@@ -998,10 +995,10 @@ async fn post_commit_question_refresh_failure_returns_success_and_repair_hint() 
         .runtime
         .request_user_question(lead, "unrelated".into(), vec![], false)
         .unwrap();
-    f.sql(&format!(
-        "UPDATE user_questions SET payload='invalid' WHERE id='{}'",
-        q.id
-    ));
+    // A storage failure (not a damaged row, which is skipped) while re-reading the
+    // pending questions after the commit.
+    let _ = &q;
+    f.sql("DROP TABLE user_question_links");
     let outcome = detach(&f, &lane, 1);
     assert!(outcome.refresh_pending);
     assert!(outcome.operation.changed);
@@ -1043,7 +1040,7 @@ async fn accepted_answer_receipt_orders() {
             .runtime
             .resolve_lane_question(
                 lead,
-                LaneAnswerRequest {
+                SingleLaneAnswer {
                     question_id: q.id.clone(),
                     management_revision: 1,
                     routing_revision: q.routing_revision,

@@ -74,7 +74,7 @@ pub fn recorded(
             {
                 Entry::Question {
                     id: question.id.clone(),
-                    title: question.title.clone(),
+                    title: question.prompt_text(),
                     options: question.options.clone(),
                 }
             }

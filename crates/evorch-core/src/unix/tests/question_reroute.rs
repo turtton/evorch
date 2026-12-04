@@ -1,12 +1,10 @@
-//! A lane question rerouted from its lead to the user, seen from the socket:
-//! only the lead's stream ends, and the cursor it ends on cannot bring the old
-//! question back.
+//! A lane question rerouted from its lead to the user, seen from the socket: while the lead
+//! decides, no stream shows it, and routing it to the user reaches the user's streams without
+//! ending anyone's.
 use super::*;
 use workbench_protocol::{
-    events::{
-        EventCursor, EventEnvelope, ResyncReason, SnapshotItem, SubscriptionStarted, UiEvent,
-    },
-    namespaces::{ProjectionEvent, QuestionsEvent},
+    events::{EventCursor, EventEnvelope, SnapshotItem, SubscriptionStarted, UiEvent},
+    namespaces::QuestionsEvent,
     views::QuestionTarget,
 };
 
@@ -79,22 +77,15 @@ fn seed(dir: &Path) {
     handle
         .create_lane_question(
             "lane".into(),
-            event_bus::UserQuestion {
-                id: "q-lane".into(),
-                run_id: "run-2".into(),
-                root_run_id: "run-2".into(),
-                root_name: "lane".into(),
-                recipient_run_ids: vec![],
-                title: "decide?".into(),
-                options: vec![],
-                blocking: true,
-                answer: None,
-                answer_origin: None,
-                responder: None,
-                routing_revision: 0,
-                management_revision: None,
-                cancelled: false,
-            },
+            event_bus::UserQuestion::new_single(
+                "lane",
+                "run-2",
+                "run-2",
+                "lane",
+                "decide?",
+                vec![],
+                true,
+            ),
             QuestionRequester {
                 run_id: "run-2".into(),
                 root_run_id: "run-2".into(),
@@ -110,7 +101,7 @@ fn route_to_user(dir: &Path) {
     let db = rusqlite::Connection::open(dir.join("evorch-events.db")).unwrap();
     let payload: String = db
         .query_row(
-            "SELECT payload FROM lane_question_routes WHERE question_id='q-lane'",
+            "SELECT payload FROM lane_question_routes WHERE question_id='question-lane-0'",
             [],
             |row| row.get(0),
         )
@@ -118,7 +109,7 @@ fn route_to_user(dir: &Path) {
     let mut route: serde_json::Value = serde_json::from_str(&payload).unwrap();
     route["responder"] = serde_json::json!({"kind": "user"});
     db.execute(
-        "UPDATE lane_question_routes SET payload=?1, responder_thread_id=NULL WHERE question_id='q-lane'",
+        "UPDATE lane_question_routes SET payload=?1, responder_thread_id=NULL WHERE question_id='question-lane-0'",
         [route.to_string()],
     )
     .unwrap();
@@ -173,8 +164,7 @@ fn thread(name: &str) -> SubscriptionScope {
 }
 
 #[tokio::test]
-async fn a_question_rerouted_away_from_its_lead_ends_only_the_lead_stream_and_its_cursor_cannot_resume()
- {
+async fn a_question_routed_to_the_user_appears_without_ending_the_leads_stream() {
     let mut f = Fixture::seeded(seed).await;
     let epoch = f.backend.projection.instance_epoch();
     let mut lead = f.connect("lead").await;
@@ -182,33 +172,20 @@ async fn a_question_rerouted_away_from_its_lead_ends_only_the_lead_stream_and_it
     let started = lead.peer.subscribe_to("lead-1", thread(LEAD), None).await;
     assert_eq!(
         lead_of(&started),
-        [Some(LEAD.to_owned())],
-        "the lead sees the question routed to it"
+        Vec::<Option<String>>::new(),
+        "a question the lead has to decide is shown to no one"
     );
     let all = everyone
         .peer
         .subscribe_to("all-1", SubscriptionScope::All, None)
         .await;
-    assert_eq!(started.high_water.core_epoch, epoch);
+    assert_eq!(lead_of(&all), Vec::<Option<String>>::new());
 
     route_to_user(f.dir.path());
     f.backend.projection.refresh().unwrap();
     assert_eq!(f.backend.projection.instance_epoch(), epoch, "no new epoch");
 
-    // On the wire the lead's stream ends with CursorTooOld at the same epoch
-    // and a later sequence than anything it was told before.
-    let terminal = lead.peer.event().await;
-    assert_eq!(terminal.subscription_id, started.subscription_id);
-    assert_eq!(
-        terminal.event,
-        UiEvent::Projection(ProjectionEvent::ResyncRequired {
-            reason: ResyncReason::CursorTooOld
-        })
-    );
-    assert_eq!(terminal.cursor.core_epoch, started.high_water.core_epoch);
-    assert!(terminal.cursor.sequence > started.high_water.sequence);
-
-    // Everyone else is told of the question's new target and is not ended.
+    // Everyone is told of the question once it is the user's, and nobody is ended.
     loop {
         let event = everyone.peer.event().await;
         assert_eq!(event.subscription_id, all.subscription_id);
@@ -221,29 +198,13 @@ async fn a_question_rerouted_away_from_its_lead_ends_only_the_lead_stream_and_it
             _ => {}
         }
     }
-
-    // Resuming from the terminal's cursor gives a snapshot without the old
-    // question, then the same terminal again, which the client resubscribes on.
-    let resumed = lead
-        .peer
-        .subscribe_to("lead-2", thread(LEAD), Some(terminal.cursor))
-        .await;
-    assert!(resumed.snapshot_id.is_some(), "no replay from that cursor");
-    assert_eq!(lead_of(&resumed), Vec::<Option<String>>::new());
-    let again = lead.peer.event().await;
-    assert_eq!(again.subscription_id, resumed.subscription_id);
-    assert_eq!(
-        again.event,
-        UiEvent::Projection(ProjectionEvent::ResyncRequired {
-            reason: ResyncReason::CursorTooOld
-        })
-    );
-    assert_eq!(again.cursor.core_epoch, epoch);
-    assert!(again.cursor.sequence > terminal.cursor.sequence);
-
-    // A new subscription from scratch sees no question at all.
-    let fresh = lead.peer.subscribe_to("lead-3", thread(LEAD), None).await;
+    let fresh = lead.peer.subscribe_to("lead-2", thread(LEAD), None).await;
     assert_eq!(lead_of(&fresh), Vec::<Option<String>>::new());
+    let requester = lead
+        .peer
+        .subscribe_to("requester-1", thread(REQUESTER), None)
+        .await;
+    assert_eq!(lead_of(&requester), [None]);
     for conn in [lead, everyone] {
         drop(conn.peer);
         conn.stop.send(true).unwrap();

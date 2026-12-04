@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::SingleQuestion as _;
 use config::{ChainEntryConfig, types::provider::ModelEntryConfig};
 use runtime::{AgentModel, RoutePinRecord, compose::compose_routed_model};
 
@@ -56,7 +57,7 @@ async fn answering_a_completed_final_reviewer_preserves_its_model_and_wire_prefi
                 0,
                 "question",
                 "ask_user",
-                [json!({"questions":[{"title":"Which scope?","blocking":false}]}).to_string()],
+                [json!({"title":"Which scope?","questions":[{"heading":"Which scope?","body":"Which scope?","blocking":false}]}).to_string()],
             ),
             ScriptedResponse::text_stream(
                 "verdict",

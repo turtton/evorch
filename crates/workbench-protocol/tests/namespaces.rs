@@ -148,7 +148,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("execution/set_agent_web_tools_enabled", Commands),
         ("execution/start_invocation", Commands),
         ("execution/end_invocation", Commands),
-        ("questions/answer_user_question", Questions),
+        ("questions/answer_user_question_group", Questions),
         ("approvals/decide_tool_approval", Approvals),
         ("lanes/manage_lane", Commands),
         ("lanes/close_lane", Commands),
@@ -165,6 +165,8 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("execution/list_runs", Queries),
         ("execution/read_shell_output", Queries),
         ("questions/list_questions", Questions),
+        ("questions/get_question_group_context", Questions),
+        ("questions/get_legacy_pending_questions", Questions),
         ("approvals/list_approvals", Approvals),
         ("approvals/get_approval_input", Approvals),
         ("lanes/get_lane_management", Queries),
@@ -456,9 +458,10 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 21 added the scope `all_with_system_stats`, which a version 20 core cannot parse, so a
 // version 21 client refuses to talk to it at the handshake instead of at its first subscribe.
 // Version 22 added the run wait kind `provider_capacity`, which a version 21 client cannot decode.
+// Version 23 replaced the question answer command, which a version 22 core cannot parse.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(22));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(23));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -482,6 +485,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(19),
         ProtocolVersion(20),
         ProtocolVersion(21),
+        ProtocolVersion(22),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

@@ -11,8 +11,8 @@ use workbench_host::CommandHost;
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationEvent,
     ConversationQuery, ConversationReply, ExecutionQuery, ExecutionReply, LifecycleQuery,
-    LifecycleReply, ProjectionEvent, ProjectionQuery, ProjectionReply, QuestionsCommand,
-    QuestionsEvent, QuestionsQuery, QuestionsReply, WorkspaceQuery, WorkspaceReply,
+    LifecycleReply, ProjectionEvent, ProjectionQuery, ProjectionReply, QuestionsEvent,
+    QuestionsQuery, QuestionsReply, WorkspaceQuery, WorkspaceReply,
 };
 use workbench_protocol::{
     commands::*, errors::ErrorCode, events::*, ids::*, queries::*, views::*, wire::*,
@@ -811,12 +811,7 @@ fn protocol_answer_emits_changed_and_its_receipt_is_hidden_after_requester_delet
     host.handle_request(
         &session,
         &request,
-        Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-            thread: ThreadId::new("thread-1").unwrap(),
-            question_id: QuestionId::new(&question.id).unwrap(),
-            answer: "JSON".into(),
-            question_revision: Revision(0),
-        })),
+        common::answer_group_command("thread-1", &question, "JSON"),
         common::web(),
     )
     .unwrap();
@@ -908,25 +903,21 @@ fn committed_history_pages_keep_their_high_water_while_new_messages_arrive() {
 #[test]
 fn legacy_questions_discard_stale_routing_payload_and_preserve_unknown_answer_origin() {
     let f = Fixture::new();
-    let q = UserQuestion {
-        id: "q-1".into(),
-        run_id: "run-1".into(),
-        root_run_id: "run-1".into(),
-        root_name: "chat:Worker:thread-1".into(),
-        recipient_run_ids: vec![],
-        title: "format?".into(),
-        options: vec!["json".into()],
-        blocking: true,
-        answer: None,
-        answer_origin: None,
-        responder: Some(event_bus::lane::QuestionResponder::User),
-        routing_revision: 7,
-        management_revision: Some(3),
-        cancelled: false,
-    };
+    let mut q = UserQuestion::new_single(
+        "q1",
+        "run-1",
+        "run-1",
+        "chat:Worker:thread-1",
+        "format?",
+        vec!["json".into()],
+        true,
+    );
+    q.responder = Some(event_bus::lane::QuestionResponder::User);
+    q.routing_revision = 7;
+    q.management_revision = Some(3);
     f.store.handle().create_user_question(&q).unwrap();
     let mut sub = f.subscribe();
-    f.runtime.answer_user_question("q-1", "json").unwrap();
+    common::answer_directly(&f.runtime, &q, "json").unwrap();
     let answered = f.rt.block_on(async {
         loop {
             let e = sub.recv().await.unwrap();
@@ -947,6 +938,116 @@ fn legacy_questions_discard_stale_routing_payload_and_preserve_unknown_answer_or
         panic!()
     };
     assert!(pending.items.is_empty());
+}
+
+#[test]
+fn a_client_connecting_after_the_update_reads_where_old_pending_questions_are_stuck() {
+    let f = Fixture::new();
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    // Rows an earlier version wrote: no group in the payload. Two wait, two are history.
+    for (id, answered, cancelled) in [
+        ("question-old-a", 0, 0),
+        ("question-old-b", 0, 0),
+        ("question-old-answered", 1, 0),
+        ("question-old-cancelled", 0, 1),
+    ] {
+        let payload = serde_json::json!({
+            "id": id, "run_id": "run-1", "root_run_id": "run-1",
+            "root_name": "chat:Worker:thread-1", "recipient_run_ids": [],
+            "title": "old", "options": [], "blocking": true, "answer": null,
+            "answer_origin": null, "cancelled": cancelled == 1,
+        });
+        db.execute(
+            "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload,answered,cancelled) VALUES (?1,'run-1','run-1','chat:Worker:thread-1',?2,?3,?4)",
+            rusqlite::params![id, payload.to_string(), answered, cancelled],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let first = legacy_page(&f, None, None, 25);
+
+    // Only the two pending ones are told, with their conversation and count.
+    assert!(first.next_cursor.is_none());
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].thread.as_ref().unwrap().as_str(), "thread-1");
+    assert_eq!(first.items[0].count, 2);
+    assert!(!first.items[0].lane);
+}
+
+fn legacy_page(
+    f: &Fixture,
+    thread: Option<&str>,
+    cursor: Option<workbench_protocol::ids::PageCursor>,
+    limit: u32,
+) -> workbench_protocol::views::Page<workbench_protocol::views::LegacyPendingQuestionsEntry> {
+    let QueryReply::Questions(QuestionsReply::LegacyPending(page)) =
+        f.query(Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(
+            workbench_protocol::namespaces::LegacyPendingQuery {
+                thread: thread.map(|id| ThreadId::new(id).unwrap()),
+                page: PageRequest { cursor, limit },
+            },
+        )))
+    else {
+        panic!()
+    };
+    page
+}
+
+// Given: 70 conversations that each hold one unreadable pending question, and a page of 10
+// When: the last conversation is read by its thread, and every page of the whole listing is read
+// Then: the last conversation is found with no bound in the way, and the pages hold all 70 once
+#[test]
+fn old_pending_questions_of_the_seventieth_conversation_are_found_by_thread_and_by_paging() {
+    let f = Fixture::new();
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    for n in 1..=70 {
+        let id = format!("question-old-{n}");
+        let root = format!("chat:Worker:thread-{n}");
+        let payload = serde_json::json!({
+            "id": id, "run_id": "run-1", "root_run_id": "run-1",
+            "root_name": root, "recipient_run_ids": [],
+            "title": "old", "options": [], "blocking": true, "answer": null,
+            "answer_origin": null, "cancelled": false,
+        });
+        db.execute(
+            "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload,answered,cancelled) VALUES (?1,'run-1','run-1',?2,?3,0,0)",
+            rusqlite::params![id, root, payload.to_string()],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let last = legacy_page(&f, Some("thread-70"), None, 10);
+    assert!(last.next_cursor.is_none());
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].thread.as_ref().unwrap().as_str(), "thread-70");
+    assert_eq!(last.items[0].count, 1);
+    assert!(
+        legacy_page(&f, Some("thread-71"), None, 10)
+            .items
+            .is_empty()
+    );
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = legacy_page(&f, None, cursor, 10);
+        assert!(page.items.len() <= 10);
+        pages += 1;
+        for entry in page.items {
+            let thread = entry.thread.unwrap().as_str().to_owned();
+            assert!(seen.insert(thread.clone()), "{thread} listed twice");
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 7);
+    assert_eq!(seen.len(), 70);
+    assert!(seen.contains("thread-70"));
 }
 
 #[test]
@@ -1093,22 +1194,15 @@ fn lane_questions_use_durable_requester_and_user_or_lead_routing() {
                 at_ns: 1,
             })
             .unwrap();
-        let q = UserQuestion {
-            id: format!("q-lane-{i}"),
-            run_id: run.clone(),
-            root_run_id: run.clone(),
-            root_name: "lane".into(),
-            recipient_run_ids: vec![],
-            title: "decide?".into(),
-            options: vec![],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            cancelled: false,
-        };
+        let q = UserQuestion::new_single(
+            &format!("qlane{i}"),
+            &run,
+            &run,
+            "lane",
+            "decide?",
+            vec![],
+            true,
+        );
         f.store
             .handle()
             .create_lane_question(
@@ -1129,7 +1223,9 @@ fn lane_questions_use_durable_requester_and_user_or_lead_routing() {
     else {
         panic!()
     };
-    assert_eq!(page.items.len(), 2);
+    // The lead-addressed question is the lead's to decide: no human list shows it before a
+    // `route_to_user`. Only the detached lane's question, the user's own, is listed.
+    assert_eq!(page.items.len(), 1);
     for q in &page.items {
         assert_eq!(q.routing_revision, Revision(1));
         assert_eq!(q.management_revision, Revision(1));
@@ -1138,11 +1234,8 @@ fn lane_questions_use_durable_requester_and_user_or_lead_routing() {
             workbench_protocol::envelope::Provenance::agent(q.requester.run.clone())
         );
     }
-    assert!(
-        matches!(&page.items[0].target, QuestionTarget::Lead { lead_thread, lead_run } if lead_thread.as_str() == "lead" && lead_run.as_str() == "lead-root")
-    );
-    assert_eq!(page.items[0].requester.thread.as_str(), "lane-thread-1");
-    assert_eq!(page.items[1].target, QuestionTarget::User);
+    assert_eq!(page.items[0].requester.thread.as_str(), "lane-thread-2");
+    assert_eq!(page.items[0].target, QuestionTarget::User);
     let lead = f
         .host
         .projection()
@@ -1159,7 +1252,7 @@ fn lane_questions_use_durable_requester_and_user_or_lead_routing() {
             .unwrap()
             .items
             .iter()
-            .any(|i| matches!(i, SnapshotItem::Question(q) if q.id.as_str() == "q-lane-1"))
+            .all(|i| !matches!(i, SnapshotItem::Question(q) if q.id.as_str() == UserQuestion::id_for("qlane1", 0)))
     );
 }
 
@@ -2950,22 +3043,16 @@ fn snapshot_query_reads_every_frozen_item_after_connection_closure() {
     for i in 2..=48 {
         f.thread(&format!("thread-{i}"), &format!("run-{i}"), "next");
     }
-    let q = UserQuestion {
-        id: "snapshot-question".into(),
-        run_id: "run-1".into(),
-        root_run_id: "run-1".into(),
-        root_name: "chat:Worker:thread-1".into(),
-        recipient_run_ids: vec![],
-        title: "format?".into(),
-        options: vec![],
-        blocking: true,
-        answer: None,
-        answer_origin: None,
-        responder: Some(event_bus::lane::QuestionResponder::User),
-        routing_revision: 0,
-        management_revision: None,
-        cancelled: false,
-    };
+    let mut q = UserQuestion::new_single(
+        "snapshotquestion",
+        "run-1",
+        "run-1",
+        "chat:Worker:thread-1",
+        "format?",
+        vec![],
+        true,
+    );
+    q.responder = Some(event_bus::lane::QuestionResponder::User);
     f.store.handle().create_user_question(&q).unwrap();
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
     let _approval = registry
@@ -3267,23 +3354,24 @@ fn a_query_needs_a_consistent_provenance_and_the_session_name_does_not_stand_in_
     ));
 }
 
-fn plain_question(id: &str, run: &str, title: &str) -> UserQuestion {
-    UserQuestion {
-        id: id.into(),
-        run_id: run.into(),
-        root_run_id: run.into(),
-        root_name: "chat:Worker".into(),
-        recipient_run_ids: vec![],
-        title: title.into(),
-        options: vec![],
-        blocking: true,
-        answer: None,
-        answer_origin: None,
-        responder: Some(event_bus::lane::QuestionResponder::User),
-        routing_revision: 0,
-        management_revision: None,
-        cancelled: false,
-    }
+fn plain_question(nonce: &str, run: &str, body: &str) -> UserQuestion {
+    let mut q = UserQuestion::new_group(
+        nonce,
+        run,
+        run,
+        "chat:Worker",
+        "plain",
+        0,
+        vec![event_bus::QuestionPrompt {
+            heading: "plain".into(),
+            body: body.into(),
+            options: vec![],
+            blocking: true,
+        }],
+    )
+    .remove(0);
+    q.responder = Some(event_bus::lane::QuestionResponder::User);
+    q
 }
 
 // Given: questions the core stored with a title past 1,024 bytes up to its 2,048-byte
@@ -3308,10 +3396,10 @@ fn long_question_titles_and_creation_order_reach_the_client_whole() {
     let ascii = format!("{}END", "x".repeat(2045));
     assert_eq!(ascii.len(), 2048);
     let created = [
-        ("q-z", "run-1", over_old_cut.as_str()),
-        ("q-y", "run-1", at_maximum.as_str()),
-        ("q-m", "run-2", ascii.as_str()),
-        ("q-a", "run-1", "short"),
+        ("qz", "run-1", over_old_cut.as_str()),
+        ("qy", "run-1", at_maximum.as_str()),
+        ("qm", "run-2", ascii.as_str()),
+        ("qa", "run-1", "short"),
     ];
     for (id, run, title) in created {
         f.store
@@ -3342,10 +3430,16 @@ fn long_question_titles_and_creation_order_reach_the_client_whole() {
         let mut by_creation: Vec<_> = views.iter().collect();
         by_creation.sort_by_key(|q| q.sequence);
         let ids: Vec<_> = by_creation.iter().map(|q| q.id.as_str()).collect();
-        assert_eq!(ids, ["q-z", "q-y", "q-m", "q-a"]);
+        assert_eq!(
+            ids,
+            ["qz", "qy", "qm", "qa"].map(|nonce| UserQuestion::id_for(nonce, 0))
+        );
         for (id, _, title) in created {
-            let view = views.iter().find(|q| q.id.as_str() == id).unwrap();
-            assert_eq!(view.title, title, "{id}");
+            let view = views
+                .iter()
+                .find(|q| q.id.as_str() == UserQuestion::id_for(id, 0))
+                .unwrap();
+            assert_eq!(view.body, title, "{id}");
             view.validate().unwrap();
         }
     }
@@ -3422,22 +3516,15 @@ impl Reroute {
             .handle()
             .create_lane_question(
                 "lane".into(),
-                UserQuestion {
-                    id: "q-lane".into(),
-                    run_id: "lane-thread-root".into(),
-                    root_run_id: "lane-thread-root".into(),
-                    root_name: "lane".into(),
-                    recipient_run_ids: vec![],
-                    title: "decide?".into(),
-                    options: vec![],
-                    blocking: true,
-                    answer: None,
-                    answer_origin: None,
-                    responder: None,
-                    routing_revision: 0,
-                    management_revision: None,
-                    cancelled: false,
-                },
+                UserQuestion::new_single(
+                    "qlane",
+                    "lane-thread-root",
+                    "lane-thread-root",
+                    "lane",
+                    "decide?",
+                    vec![],
+                    true,
+                ),
                 QuestionRequester {
                     run_id: "lane-thread-root".into(),
                     root_run_id: "lane-thread-root".into(),
@@ -3457,7 +3544,7 @@ impl Reroute {
         let db = rusqlite::Connection::open(self.f.dir.path().join("host.db")).unwrap();
         let payload: String = db
             .query_row(
-                "SELECT payload FROM lane_question_routes WHERE question_id='q-lane'",
+                "SELECT payload FROM lane_question_routes WHERE question_id='question-qlane-0'",
                 [],
                 |row| row.get(0),
             )
@@ -3468,7 +3555,7 @@ impl Reroute {
             None => serde_json::json!({"kind": "user"}),
         };
         db.execute(
-            "UPDATE lane_question_routes SET payload=?1, responder_thread_id=?2 WHERE question_id='q-lane'",
+            "UPDATE lane_question_routes SET payload=?1, responder_thread_id=?2 WHERE question_id='question-qlane-0'",
             rusqlite::params![route.to_string(), to],
         )
         .unwrap();
@@ -3578,6 +3665,11 @@ fn reroute_scopes() -> Vec<SubscriptionScope> {
 /// Whether `scope` sees the question while it is routed to `lead`: written out
 /// per scope rather than derived from the host's own routing.
 fn sees(scope: &SubscriptionScope, lead: Option<&str>) -> bool {
+    // A question the lead still has to decide is not shown to anyone: it becomes visible
+    // only once it is routed to the user.
+    if lead.is_some() {
+        return false;
+    }
     match scope {
         SubscriptionScope::All | SubscriptionScope::AllWithSystemStats => true,
         SubscriptionScope::Management => false,
@@ -3758,8 +3850,6 @@ fn rerouting_a_question_ends_only_the_scopes_that_stop_seeing_it() {
     for (from, to) in [
         (Some("lead-p2"), None),
         (Some("lead-p1"), None),
-        (None, Some("lead-p2")),
-        (None, Some("lead-p1")),
         (Some("lead-p1"), Some("lead-p2")),
         (Some("lead-p2"), Some("lead-p1")),
     ] {
@@ -3781,14 +3871,10 @@ struct Followed {
 #[test]
 fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_once() {
     log_capture::install();
-    let route = [
-        Some("lead-p2"),
-        None,
-        Some("lead-p1"),
-        Some("lead-p2"),
-        None,
-    ];
-    let r = Reroute::new(None);
+    // A question never goes back to a lead once it is the user's, so the run is lead to lead
+    // (nobody sees it) and then to the user (the one visible change).
+    let route = [Some("lead-p2"), Some("lead-p1"), None];
+    let r = Reroute::new(Some("lead-p1"));
     let p = r.f.host.projection().clone();
     let epoch = p.instance_epoch();
     let scopes = [SubscriptionScope::All, reroute_scopes()[4].clone()];
@@ -3818,7 +3904,7 @@ fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_onc
     // Each loss is logged as a scope revocation that leaves the epoch alone, and
     // none as an epoch change.
     let revoked = log_capture::scope_revocations(epoch.get());
-    assert_eq!(revoked.len(), 2, "{revoked:?}");
+    assert!(revoked.is_empty(), "{revoked:?}");
     assert!(
         revoked
             .iter()
@@ -3827,13 +3913,14 @@ fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_onc
     assert!(log_capture::epoch_changes(epoch.get()).is_empty());
     assert_eq!(
         (all.resubscribes, all.snapshots, all.questions),
-        (0, 0, route.len()),
-        "one QuestionChanged per reroute for the same question, and no resubscription"
+        (0, 0, 1),
+        "one QuestionChanged, when the user first sees the question, and no resubscription"
     );
-    // lead-p2 is the target twice and loses the question twice. Each loss ends
-    // its stream once and costs one resubscription with one snapshot; the
-    // arrival queued before a loss is dropped with the rest of the queue.
-    assert_eq!((lead.resubscribes, lead.snapshots), (2, 2));
+    // A lead's conversation never sees the question, so nothing reaches it or ends its stream.
+    assert_eq!(
+        (lead.resubscribes, lead.snapshots, lead.questions),
+        (0, 0, 0)
+    );
 }
 
 #[test]

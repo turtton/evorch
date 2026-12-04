@@ -155,6 +155,15 @@ pub struct LaneQuestionPage {
     pub questions: Vec<event_bus::UserQuestion>,
     pub next_cursor: Option<LaneQuestionCursor>,
     pub has_more: bool,
+    /// Lanes with unanswered questions stored before groups, which nobody can read or
+    /// answer: the lane has to ask again. Only the first page lists them.
+    pub unreadable_pending: Vec<UnreadableLaneQuestions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableLaneQuestions {
+    pub lane_id: String,
+    pub count: u32,
 }
 
 /// Opaque page continuation; management changes make it stale.
@@ -166,9 +175,38 @@ pub struct LaneQuestionCursor {
     pub after_question_id: String,
 }
 
-/// Returned projection must be published as UserQuestionUpdated after commit.
+/// The lead's decision on one whole question group. The returned projections must be
+/// published as UserQuestionUpdated after commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaneQuestionMutation {
+pub struct LaneGroupMutation {
+    pub lane_id: String,
+    pub group_id: String,
+    pub lead_thread_id: String,
+    pub expected_management_revision: u64,
+    pub expected_routing_revision: u64,
+    pub operation_id: String,
+    pub action: LaneGroupAction,
+    pub at_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneGroupAction {
+    /// One answer per member, as (question ID, text).
+    Answer {
+        answers: Vec<(String, String)>,
+        origin: event_bus::AnswerOrigin,
+    },
+    RouteToUser {
+        note: Option<String>,
+    },
+}
+
+/// Longest lead note saved with a route to the user.
+pub const MAX_LEAD_NOTE_BYTES: usize = 2048;
+
+/// One member of a [`LaneGroupMutation`]; the member-level step of a single commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaneQuestionMutation {
     pub lane_id: String,
     pub question_id: String,
     pub lead_thread_id: String,
@@ -181,7 +219,10 @@ pub struct LaneQuestionMutation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LaneQuestionAction {
-    RouteToUser,
+    RouteToUser {
+        #[serde(default)]
+        note: Option<String>,
+    },
     Answer {
         text: String,
         origin: event_bus::AnswerOrigin,

@@ -33,7 +33,7 @@ fn lane_snapshot() -> SnapshotWrite {
     s
 }
 #[test]
-fn policy_routes_only_new_questions_to_lead_and_rejects_delayed_lead_answers() {
+fn managed_policies_keep_the_lead_in_charge_and_detach_falls_back_to_the_user() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
     let LaneQuestionCreated::Created(original) = f.create(1, 0, LaneDeliveryBinding::Bound) else {
@@ -46,7 +46,18 @@ fn policy_routes_only_new_questions_to_lead_and_rejects_delayed_lead_answers() {
             policy: ManagedLanePolicy::Summary,
         },
     );
-    let mut late = mutation(
+    // Attached and Summary are both lead-addressed: the policy change keeps the lead in
+    // charge of the pending question and does not move it.
+    let kept = f.db().user_question(&original.id).unwrap().unwrap();
+    assert_eq!(
+        kept.responder,
+        Some(QuestionResponder::Lead {
+            thread_id: "lead".into()
+        })
+    );
+    assert_eq!(kept.routing_revision, original.routing_revision);
+    // A lead that still holds the revision of the policy before the change is stale.
+    let late = mutation(
         0,
         LaneQuestionAction::Answer {
             text: "too late".into(),
@@ -56,8 +67,6 @@ fn policy_routes_only_new_questions_to_lead_and_rejects_delayed_lead_answers() {
             },
         },
     );
-    late.expected_management_revision = 2;
-    late.expected_routing_revision = 2;
     assert!(f.h().mutate_lane_question(late).is_err());
     manage(
         &f,
@@ -67,7 +76,12 @@ fn policy_routes_only_new_questions_to_lead_and_rejects_delayed_lead_answers() {
         },
     );
     let old = f.db().user_question(&original.id).unwrap().unwrap();
-    assert_eq!(old.responder, Some(QuestionResponder::User));
+    assert_eq!(
+        old.responder,
+        Some(QuestionResponder::Lead {
+            thread_id: "lead".into()
+        })
+    );
     assert_eq!(old.run_id, original.run_id);
     assert_eq!(old.root_run_id, original.root_run_id);
     let LaneQuestionCreated::Created(new) = f.create(1, 1, LaneDeliveryBinding::Bound) else {
@@ -85,6 +99,9 @@ fn policy_routes_only_new_questions_to_lead_and_rejects_delayed_lead_answers() {
     assert_eq!(detached.responder, Some(QuestionResponder::User));
     assert_eq!(detached.routing_revision, new.routing_revision + 1);
     assert_eq!(detached.run_id, new.run_id);
+    let old_detached = f.db().user_question(&original.id).unwrap().unwrap();
+    assert_eq!(old_detached.responder, Some(QuestionResponder::User));
+    assert_eq!(old_detached.routing_revision, original.routing_revision + 1);
     f.h()
         .answer_user_question(
             &new.id,

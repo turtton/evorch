@@ -1,5 +1,6 @@
+use crate::single_question::{AnswerMode, SingleQuestion as _};
 use event_bus::{AnswerOrigin, UserQuestion};
-use storage::{AnswerMode, Database, Storage, StorageConfig, StorageError};
+use storage::{Database, Storage, StorageConfig, StorageError};
 
 fn fixture() -> (tempfile::TempDir, Storage, Database, StorageConfig) {
     let dir = tempfile::tempdir().unwrap();
@@ -13,22 +14,15 @@ fn fixture() -> (tempfile::TempDir, Storage, Database, StorageConfig) {
 }
 
 fn question(id: u64) -> UserQuestion {
-    UserQuestion {
-        responder: None,
-        routing_revision: 0,
-        management_revision: None,
-        id: format!("question-{id}"),
-        run_id: format!("run-{id}"),
-        root_run_id: format!("run-{id}"),
-        root_name: "chat:Worker:thread".into(),
-        recipient_run_ids: Vec::new(),
-        title: "Choose scope".into(),
-        options: vec!["A".into(), "B".into()],
-        blocking: true,
-        answer: None,
-        answer_origin: None,
-        cancelled: false,
-    }
+    UserQuestion::new_single(
+        &id.to_string(),
+        &format!("run-{id}"),
+        &format!("run-{id}"),
+        "chat:Worker:thread",
+        "Choose scope",
+        vec!["A".into(), "B".into()],
+        true,
+    )
 }
 
 #[test]
@@ -58,7 +52,7 @@ fn first_only_answers_report_any_earlier_answer_and_store_nothing() {
     ));
     assert!(matches!(
         storage.handle().answer_user_question_with_mode(
-            "unknown",
+            "question-unknown-0",
             "x",
             &AnswerOrigin::Host { channel: Default::default() },
             AnswerMode::FirstOnly,
@@ -164,7 +158,7 @@ fn answered_questions_free_requester_slots_beyond_the_cumulative_total() {
     for id in 0..100 {
         storage
             .handle()
-            .answer_user_question(&format!("question-{id}"), "A", &host)
+            .answer_user_question(&format!("question-{id}-0"), "A", &host)
             .unwrap();
         ask(32 + id).unwrap();
         assert_eq!(database.pending_user_questions().unwrap().len(), 32);
@@ -193,7 +187,7 @@ fn history_past_the_unanswered_capacity_stays_readable_and_inheritable() {
     }
     storage
         .handle()
-        .answer_user_question("question-0", "A", &host)
+        .answer_user_question("question-0-0", "A", &host)
         .unwrap();
     ask(32).unwrap();
     // 33 questions in the run's history, 32 of them unanswered.
@@ -205,16 +199,16 @@ fn history_past_the_unanswered_capacity_stays_readable_and_inheritable() {
     for id in 1..100 {
         storage
             .handle()
-            .answer_user_question(&format!("question-{id}"), "A", &host)
+            .answer_user_question(&format!("question-{id}-0"), "A", &host)
             .unwrap();
         ask(32 + id).unwrap();
     }
     let history = database.user_questions_for_run("run-1").unwrap();
     assert_eq!(history.len(), 132);
     assert_eq!(history.iter().filter(|q| q.answer.is_none()).count(), 32);
-    assert_eq!(history[0].id, "question-0");
+    assert_eq!(history[0].id, "question-0-0");
     assert_eq!(history[0].answer.as_deref(), Some("A"));
-    assert_eq!(history[131].id, "question-131");
+    assert_eq!(history[131].id, "question-131-0");
 
     // A continuation inherits the whole history, answered or not.
     let ids = history.iter().map(|q| q.id.clone()).collect::<Vec<_>>();
@@ -236,7 +230,7 @@ fn history_past_the_unanswered_capacity_stays_readable_and_inheritable() {
     ));
     storage
         .handle()
-        .answer_user_question("question-131", "A", &host)
+        .answer_user_question("question-131-0", "A", &host)
         .unwrap();
     storage.handle().create_user_question(&own).unwrap();
     assert_eq!(
@@ -262,9 +256,9 @@ fn per_run_metadata_and_utf8_byte_limits_are_enforced() {
         ))
     ));
     let mut q = question(99);
-    q.title = "界".repeat(683);
+    q.group_title = "界".repeat(683);
     assert!(storage.handle().create_user_question(&q).is_err());
-    q.title = "scope".into();
+    q.group_title = "scope".into();
     q.root_name = "x".repeat(1025);
     assert!(storage.handle().create_user_question(&q).is_err());
     assert_eq!(database.pending_user_questions().unwrap().len(), 32);
@@ -275,10 +269,10 @@ fn secret_rejection_leaves_no_question_or_answer_mutation() {
     let (_dir, storage, database, _config) = fixture();
     let secret = "sk-test-evorch-9f8e7d6c5b4a3f2e1d";
     let mut q = question(1);
-    q.title = secret.into();
+    q.group_title = secret.into();
     assert!(storage.handle().create_user_question(&q).is_err());
     assert!(database.user_question(&q.id).unwrap().is_none());
-    q.title = "scope".into();
+    q.group_title = "scope".into();
     storage.handle().create_user_question(&q).unwrap();
     assert!(
         storage
@@ -483,17 +477,18 @@ fn answer_origin_is_stored_with_the_first_answer_and_survives_reopen() {
         .handle()
         .answer_user_question(&question.id, "yes", &parent)
         .unwrap();
-    // A later identical answer from another source must not rewrite who answered first.
-    storage
-        .handle()
-        .answer_user_question(
+    // A later identical answer from another source is refused and must not rewrite who
+    // answered first.
+    assert!(matches!(
+        storage.handle().answer_user_question(
             &question.id,
             "yes",
             &AnswerOrigin::Host {
                 channel: Default::default(),
             },
-        )
-        .unwrap();
+        ),
+        Err(StorageError::QuestionAlreadyAnswered)
+    ));
     drop(storage);
     let stored = Database::open(&config)
         .unwrap()

@@ -264,6 +264,14 @@
             "text": "yes"
           },
           "blocking": true,
+          "body": "Proceed?",
+          "group": {
+            "id": "qgroup-1",
+            "index": 0,
+            "size": 2,
+            "title": "Release plan"
+          },
+          "heading": "Proceed",
           "id": "q-1",
           "management_revision": "2",
           "options": [
@@ -289,8 +297,7 @@
               "lead_thread": "thr-lead"
             },
             "type": "lead"
-          },
-          "title": "Proceed?"
+          }
         }
       },
       "type": "question_changed"
