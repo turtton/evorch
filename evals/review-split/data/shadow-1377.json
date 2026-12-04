@@ -1,0 +1,43 @@
+{
+  "pr": 1377,
+  "runs": {"A": "run-01m90fr4pevk4b1f7g52env123", "B": "run-01m90fr692y54mmfm8cfqjz45n"},
+  "verdict": {"A": "fail", "B": "fail"},
+  "findings": [
+    {"id": "S1377-A1", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/runtime/src/learning_boundary.rs:370; memory_lifecycle.rs:598,640", "summary": "close 対象 root がメモリにないと保存済み thread の所属を確認せず core 起動時の LearningSettings.project を使う（別 project の lesson 越境）"},
+    {"id": "S1377-A2", "reviewer": "A", "severity": "must", "tag": "compat_protocol", "location": "crates/workbench-protocol/src/namespaces/execution.rs:289; handshake.rs:45", "summary": "ThreadExecution に learning を追加するが旧 GUI は未知フィールドを拒否し protocol v17 のまま"},
+    {"id": "S1377-A3", "reviewer": "A", "severity": "must", "tag": "concurrency", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:254", "summary": "B2 検証: 子の状態を直接書き換えるのみで質問待ち抑止・TurnCompleted 発動・再活動の再計時を検証していない"},
+    {"id": "S1377-A4", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:177", "summary": "B3 検証: quota 試験が daily_limit=0 の直接 Close で、枠切れ後の実 idle の本文復元0件・route なし・先行 job が未検証"},
+    {"id": "S1377-A5", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:305; storage/src/learning_jobs/tests.rs:480,531; runtime/tests/lane_close_collects.rs:551", "summary": "B4/B5 検証: related root なし Goal→idle のみ。Goal→close・Boundary→Done・idle↔close・pause/restart 競合が未検証"},
+    {"id": "S1377-A6", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/runtime/tests/cache_preservation_e2e.rs:5047", "summary": "B6 検証: 新 Boundary 試験が候補なしで終わり、Promote・harness 候補の帰属・全モードの送信ゼロを検証していない"},
+    {"id": "S1377-A7", "reviewer": "A", "severity": "must", "tag": "compat_protocol", "location": "crates/workbench-host/tests/execution_learning.rs:142; gui/src/core_client/features/execution/tests.rs:2584", "summary": "B7 検証: host は storage 直接更新、GUI は合成 invalidation で、実 publish→再取得→再接続がつながっていない"},
+    {"id": "S1377-A8", "reviewer": "A", "severity": "must", "tag": "cache_contract", "location": "crates/runtime/tests/cache_preservation_e2e.rs:5033", "summary": "B8/cache gate 検証: 空抽出で終わり昇格後の元 run・新規 task を検証していない（元 run の ToolResult fixture もない）"},
+    {"id": "S1377-A9", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/runtime/src/agent_loop/idle_learning.rs:77,169", "summary": "fired 後は子孫の状態を調べず、先行 job 待ちの idle 要求を取り消さない／期限処理が fingerprint を見ない"},
+    {"id": "S1377-A10", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/runtime/src/learning_boundary.rs:473; storage/src/learning_jobs.rs:243", "summary": "baseline・admission の確定点で実行世代・取消・close 同一性を検査しない"},
+    {"id": "S1377-A11", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/storage/src/learning_progress.rs:509,159", "summary": "後継 root のコピー範囲を証明できず、ordinal 移動判定が [A,B,C]→[A,C] 等で既観測を新規扱いにする"},
+    {"id": "S1377-A12", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/runtime/src/memory_lifecycle.rs:349", "summary": "Pending 再取得経路で復元した Boundary が source 単位スロットに書き込み Goal/Done の待機先を上書きし得る"},
+    {"id": "S1377-A13", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/workbench-host/src/areas/execution.rs:714", "summary": "watch 通知が合流すると終端した job が open にも ended にも現れず Agents の表示が古いまま"},
+    {"id": "S1377-B1", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:254-302 (+132-140,168-170)", "summary": "B2 検証: 子孫テストが busy 分類のみで質問待ち・TurnCompleted・再活動の再計時を証明しない。時計を進めた直後にキューを見る"},
+    {"id": "S1377-B2", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:176-251", "summary": "B3 検証: 枠切れ後の実 idle で本文復元0件がなく、daily_limit=0 の合成 Close で planner 呼出回数を測るのみ"},
+    {"id": "S1377-B3", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:305-335; storage/src/learning_jobs/tests.rs:479-528", "summary": "B4 検証: related root なし Goal→idle のみで要求 ID 照合なし。Goal→close・idle→Goal・Boundary→Done・Done→Boundary 等が未検証"},
+    {"id": "S1377-B4", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:114-171", "summary": "B6 検証: 候補を出さない fixture で Promote・harness 候補の帰属・confirm/auto/disabled の gh・ledger 増分0を証明しない"},
+    {"id": "S1377-B5", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/workbench-host/tests/execution_learning.rs:81-88,142-203; gui/.../execution/tests.rs:2583-2622", "summary": "B7 検証: DB 状態を手で進めた host query と GUI の合成注入で、実 host publish→再 query→表示がつながっていない"},
+    {"id": "S1377-B6", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/storage/src/learning_progress.rs:159-180,532-559", "summary": "位置移動判定が末尾 hash の一意一致のみで [A,B]→[A,X,B] / [A,B,C]→[A,C] を誤判定"},
+    {"id": "S1377-B7", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/runtime/src/learning_boundary.rs:455-512; storage/src/learning.rs:80-86", "summary": "Done→Boundary で Boundary が Done claim を確認せず終端判定がない"},
+    {"id": "S1377-B8", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/runtime/tests/lane_close_collects.rs:503-560", "summary": "実 close 試験が要求までで、有効な admission は合成 Close の別試験"},
+    {"id": "S1377-B9", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/runtime/src/thread_goals/tests/boundary_learning.rs:153-171", "summary": "B1 検証: 旧 ref だけで候補を提出する負例がない"},
+    {"id": "S1377-B10", "reviewer": "B", "severity": "optional", "tag": "performance", "location": "crates/storage/src/learning_progress.rs:83-139,236-267,527-574", "summary": "進捗 metadata がページ化されず、追記でも全 hash 読み・全行削除再挿入"},
+    {"id": "S1377-B11", "reviewer": "B", "severity": "optional", "tag": "ui", "location": "crates/gui/src/core_client/features/execution.rs:1264-1271", "summary": "Agents の表示行に source run の生 ID も出る"}
+  ],
+  "out_of_scope": {
+    "A": [],
+    "B": [
+      "crates/storage/src/learning_progress.rs:498-553 復元・永続化: rowid で最新進捗を選ぶだけ  [= S1377-A11]",
+      "crates/runtime/src/learning_boundary.rs:370-375 project 境界: live registry に root がなければ core の既定 project が学習先  [= M1377-1 / S1377-A1]",
+      "crates/runtime/src/agent_loop/idle_learning.rs:77-95,146-185 並行性: fired で子孫の再活動を無視  [= S1377-A9]",
+      "crates/runtime/src/learning_boundary.rs:468-512 並行性: baseline・admission に入力・実行世代・close identity の検査がない  [= M1377-o1 / S1377-A10]",
+      "crates/storage/src/learning_jobs/tests.rs:530-592 B5: 実 idle↔close・pause/再開/restart を制御した検証がない  [= M1377-B5 / S1377-A5]",
+      "crates/workbench-host/src/areas/execution.rs:714-745 並行性: watch 合流で invalidation を失う  [= S1377-A13]",
+      "crates/runtime/tests/cache_preservation_e2e.rs:5033-5159 B8/cache: 昇格後の元 run と新規 task への注入が未検証  [= M1377-B8 / S1377-A8]"
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "pr": 1376,
+  "runs": {"A": "run-01m90fqytsdk7b7fn9m178fxfx", "B": "run-01m90fr25a5xdbg7bct20q4d7d"},
+  "verdict": {"A": "fail", "B": "fail"},
+  "findings": [
+    {"id": "S1376-A1", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:89-111", "summary": "dummy 認証だが標準コンストラクタが公式宛先への実コネクタを有効にする（ADR 0048 Decision 4 / K9）"},
+    {"id": "S1376-A2", "reviewer": "A", "severity": "must", "tag": "compat_protocol", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:378-395", "summary": "起動時 MCP 照合がなく、空 mcp_servers や未接続 evorch でも Ready で起動成功"},
+    {"id": "S1376-A3", "reviewer": "A", "severity": "must", "tag": "concurrency", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:82-110", "summary": "ledger: None が既定で probe・本体が core の spawn ledger を通らない（K8: guard と ledger の両方）"},
+    {"id": "S1376-A4", "reviewer": "A", "severity": "must", "tag": "compat_protocol", "location": "crates/providers/src/provider/claude_agent_sdk/protocol.rs:12-14; session.rs:453-467; tools/src/image.rs:9-11,134-139", "summary": "4 MiB の frame 上限が既存 read の画像結果（最大 5 MiB base64）を運べず、encode 前に pending ID を消すため応答し直せない"},
+    {"id": "S1376-A5", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:627-640", "summary": "製品 launcher の負例が bwrap 欠落のみで中継 (relay) 欠落時の起動失敗・迂回ゼロを検証していない（1A-ii④）"},
+    {"id": "S1376-A6", "reviewer": "A", "severity": "must", "tag": "cache_contract", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:226-270", "summary": "2 ターン試験が既送の role・内容・MCP schema/順序や同一論理 session を独立に検証していない（入力由来 cache なし）"},
+    {"id": "S1376-A7", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/providers/src/provider/claude_agent_sdk/bundle.rs:57-99", "summary": "launcher が任意ディレクトリの manifest を受け入れ、自己申告のハッシュ・ro_paths を信頼"},
+    {"id": "S1376-A8", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/sandbox/src/egress.rs:75-131", "summary": "global-only 判定が不完全（198.18.0.0/15 等が通る）"},
+    {"id": "S1376-A9", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "sidecars/claude-agent-sdk/bridge.mjs:254-268,365-371", "summary": "timeout 確定後に host 結果が届くと hostAnswered が先に立ち timeout hook に応答する"},
+    {"id": "S1376-A10", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/providers/src/provider/claude_agent_sdk/protocol.rs:197-225", "summary": "FrameReader::read が中断されると部分フレームを失い再読で protocol error"},
+    {"id": "S1376-A11", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:174-185", "summary": "副本領域と固定名 relay socket が同じ work_dir で、強制終了後 stale socket に bind 失敗"},
+    {"id": "S1376-A12", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/sandbox/src/egress.rs:170-185,213-217,250-261", "summary": "relay の Drop が accept タスクだけを止め、開始済みトンネルが残り得る"},
+    {"id": "S1376-A13", "reviewer": "A", "severity": "optional", "tag": "compat_protocol", "location": "sidecars/claude-agent-sdk/frames.mjs:39-46", "summary": "Node 側が不正 UTF-8 を置換して受理する（Rust 側と非対称）"},
+    {"id": "S1376-B1", "reviewer": "B", "severity": "must", "tag": "correctness", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:381; sidecars/claude-agent-sdk/bridge.mjs:338", "summary": "起動時に実効 MCP catalog を照合せず、空・未接続・tool 欠落でも Ready で起動成功"},
+    {"id": "S1376-B2", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:629", "summary": "製品 launcher の負例が bwrap 欠落のみで中継 socket 欠落時の起動拒否を検証していない"},
+    {"id": "S1376-B3", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:304", "summary": "逐次 batch を 1 回の Completed(ToolUse) にまとめる要件を最初の Completed のみ検査し、wire の結果列の重複・順序違いを見逃す"},
+    {"id": "S1376-B4", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:231", "summary": "同一 PID/session の 2 ターン試験が session ID を観測・比較せず、履歴も件数のみ"},
+    {"id": "S1376-B5", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:404", "summary": "フレーム送信に期限がなく、子が stdin を読まないと shutdown が強制回収に進めない"},
+    {"id": "S1376-B6", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:459", "summary": "reply_tool が encode 前に pending から ID を除去し、サイズ超過時に UnknownCall になる"},
+    {"id": "S1376-B7", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/sandbox/src/egress.rs:406", "summary": "relay 単体テストが TCP 分割位置に依存し、無応答でも拒否試験が成功し得る"},
+    {"id": "S1376-B8", "reviewer": "B", "severity": "optional", "tag": "ci_process", "location": ".github/workflows/ci.yml:945,983; flake.nix:855", "summary": "Worker 報告が既存 Nix job を SDK bundle ビルドの根拠にしている（実際は default と evorch-core のみ）"}
+  ],
+  "out_of_scope": {
+    "A": ["transcript 副本回収・epoch 照合した復元は PR 1B の確認事項", "per-step usage・quota 通知・runtime の approval/予算との接続が bridge 単体で未検証"],
+    "B": [
+      "session.rs:106 既定 connector が実ネットワークを向く  [= M1376-1 / S1376-A1]",
+      "session.rs:109 launcher 既定が ledger: None（K8 の SpawnLedger 登録が必須でない）  [= M1376-2 / S1376-A3]",
+      "bundle.rs:36 BridgeBundle が Deserialize で open() の検査を通さず構築できる  [= M1376-o3 / S1376-A7]",
+      "protocol.rs:197 read() の cancel で部分フレームを失う  [= S1376-A10]"
+    ]
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "_comment": "本番 R1（Reviewer M）の指摘を、R1 判定本文から手で正規化したもの。shadow 試行用。severity は must / optional。location は判定本文の file:line 表記のまま（crates/ からの相対を含む）。",
+  "prs": {
+    "1336": {"head": "f88b2d48c26e93cdc049aa529d1dd3e72c699948", "reviewer_run_id": "run-01m8x3zbstxxahf1rscars0cjs", "judgment_ref": "run-01m8x3zbstxxahf1rscars0cjs#67", "verdict": "approve", "findings": [
+      {"id": "M1336-o1", "severity": "optional", "category": "correctness", "location": "improvement/submission.rs (Tracked.reports: BTreeMap<ProjectId,_>)", "summary": "GUI の報告状態が候補単位でなく project 単位。別候補の欄に前候補の状態が出る"},
+      {"id": "M1336-o2", "severity": "optional", "category": "correctness", "location": "render.rs excerpt()", "summary": "保存時に切られた抜粋元は多くの場合抜粋が付かない（安全側）"},
+      {"id": "M1336-o3", "severity": "optional", "category": "correctness", "location": "gh.rs auth()", "summary": "gh auth status に --active が無く、別アカウントの無効 token で AuthFailed"},
+      {"id": "M1336-o4a", "severity": "optional", "category": "persistence_recovery", "location": "issue_submission_drafts (store)", "summary": "draft 行の上限・掃除がない"},
+      {"id": "M1336-o4b", "severity": "optional", "category": "other", "location": "store.rs guard_issue_submission", "summary": "doc コメントの付け先がずれている"},
+      {"id": "M1336-o5", "severity": "optional", "category": "test_gap", "location": "tests (fake runner only)", "summary": "実際の OwnedRunner を通す試験がない"}
+    ]},
+    "1364": {"head": "9899099dfeb465875fd9b3a2d75d71877047d7fb", "reviewer_run_id": "run-01m8xvm70b99x2jkhqc3a3eqkq", "judgment_ref": "run-01m8xvm70b99x2jkhqc3a3eqkq#74", "verdict": "approve", "findings": [
+      {"id": "M1364-o1", "severity": "optional", "category": "test_gap", "location": "workbench-host/src/issue_submission/service/tests.rs:805-821; storage/src/issue_submissions/tests.rs:346-350,388-403", "summary": "confirm の事前読取り後・writer claim 前に置換された場合を直接テストしていない"}
+    ]},
+    "1368": {"head": "b282be36c1978fdaf750af19649bf1b808e9f203", "reviewer_run_id": "run-01m8xzj20tbf0hsnpt2yxp6wfz", "judgment_ref": "run-01m8xzj20tbf0hsnpt2yxp6wfz#207", "verdict": "fail", "findings": [
+      {"id": "M1368-1", "severity": "must", "category": "authz_boundary", "location": "crates/config/src/load.rs:389-401", "summary": "平文 credential を拒否する型エラー診断が入力値を設定クライアントへ返す"},
+      {"id": "M1368-2", "severity": "must", "category": "authz_boundary", "location": "crates/runtime/src/discord_intake.rs:71-88,128-160; crates/workbench-host/src/discord_binding.rs:144-154", "summary": "受付の開始・復元で対象 thread が binding の宛先と一致することを確認しない（thread None を通す）"},
+      {"id": "M1368-3", "severity": "must", "category": "spec_gap", "location": "crates/workbench-host/src/discord_binding.rs:63-90", "summary": "通常の作業履歴がある Orchestrator thread も専用受付として解決される"},
+      {"id": "M1368-4", "severity": "must", "category": "correctness", "location": "crates/config/src/types/discord.rs:327-373; crates/config/src/discord_contract.rs:160-175,241-246", "summary": "設定を A→B→A に戻すと失効したはずの ref・確定返信が再び有効になる（世代が内容 digest だけ）"},
+      {"id": "M1368-o1", "severity": "optional", "category": "authz_boundary", "location": "crates/config/src/discord_contract.rs:113-175", "summary": "ScopedRef は scope を比較するが host が発行したことを検証しない"},
+      {"id": "M1368-o2", "severity": "optional", "category": "authz_boundary", "location": "crates/config/src/types/discord.rs:214-254; crates/workbench-host/src/discord_binding.rs:39-61,107-124", "summary": "project 一意性チェック（字句比較）と宛先解決（canonical root）でパス同一性が異なる"}
+    ]},
+    "1376": {"head": "1bb2a747b0a0e3de7eb245cecea802766ab5baea", "reviewer_run_id": "run-01m8y9wpyjbkqrj4j1jb3dw4yf", "judgment_ref": "run-01m8y9wpyjbkqrj4j1jb3dw4yf#95", "verdict": "fail", "findings": [
+      {"id": "M1376-1", "severity": "must", "category": "authz_boundary", "location": "crates/providers/src/provider/claude_agent_sdk/session.rs:98-110,180-184,214-225", "summary": "dummy 認証の launcher が既定で実サービスへ接続できる（BridgeConfig::new が公式宛先・実 connector を選ぶ）"},
+      {"id": "M1376-2", "severity": "must", "category": "authz_boundary", "location": "session.rs:78,109,188-205,240-248", "summary": "spawn ledger が Option で既定 None のまま起動できる（K8 は guard と ledger を要求）"},
+      {"id": "M1376-3", "severity": "must", "category": "correctness", "location": "sidecars/claude-agent-sdk/bridge.mjs:333-347; session.rs:378-397", "summary": "実効 MCP catalog が空・未接続・不一致でも Ready を受理する"},
+      {"id": "M1376-4", "severity": "must", "category": "test_gap", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:631-648,724-742", "summary": "中継を利用できないときの launcher 否定試験がない"},
+      {"id": "M1376-o1", "severity": "optional", "category": "concurrency", "location": "bridge.mjs:255-269,364-371", "summary": "timeout と遅い host 応答の競合（hostAnswered）"},
+      {"id": "M1376-o2", "severity": "optional", "category": "concurrency", "location": "session.rs:403-433,521-532; protocol.rs:206-231", "summary": "起動後の pipe 待ちに上限がない"},
+      {"id": "M1376-o3", "severity": "optional", "category": "authz_boundary", "location": "bundle.rs:39-120", "summary": "Nix 外 manifest まで pin 済みとは言えない"},
+      {"id": "M1376-o4", "severity": "optional", "category": "other", "location": "sidecars/claude-agent-sdk/GATE.md:114-120", "summary": "再現手順に process guard の前提が書かれていない"}
+    ]},
+    "1377": {"head": "2e39060b6dbbae5e41cb838ed2f03ed9086f16f4", "reviewer_run_id": "run-01m8y9kfjz0240ec1d7whev4fg", "judgment_ref": "run-01m8y9kfjz0240ec1d7whev4fg#124", "verdict": "fail", "findings": [
+      {"id": "M1377-1", "severity": "must", "category": "authz_boundary", "location": "runtime/src/learning_boundary.rs:327-376; workbench-host/src/bootstrap/learning.rs:55-62", "summary": "再起動後、保存済み lane の学習結果が core 起動時の別 project に帰属し得る"},
+      {"id": "M1377-B1", "severity": "must", "category": "test_gap", "location": "runtime/src/thread_goals/tests/boundary_learning.rs:124-173", "summary": "差分 evidence: 旧参照だけの候補が受理・昇格されないことを試していない"},
+      {"id": "M1377-B2", "severity": "must", "category": "test_gap", "location": "boundary_learning.rs:255-302", "summary": "idle と子孫: 質問待ち・子の再活動を実際の注入時計で検証していない"},
+      {"id": "M1377-B3", "severity": "must", "category": "test_gap", "location": "boundary_learning.rs:177-252", "summary": "復元前 skip: 枠切れ後の実 idle・route なし・先行 job の経路が未検証"},
+      {"id": "M1377-B4", "severity": "must", "category": "test_gap", "location": "boundary_learning.rs:306-338; storage/src/learning_jobs/tests.rs:480-528", "summary": "claim: related roots あり/なし・Goal/idle/close/Done の組合せを実 evidence で検証していない"},
+      {"id": "M1377-B5", "severity": "must", "category": "test_gap", "location": "storage/src/learning_jobs/tests.rs:531-604", "summary": "競合・再起動: idle↔close や pause/再開/restart をまたぐ Boundary の競合を検証していない"},
+      {"id": "M1377-B6", "severity": "must", "category": "test_gap", "location": "boundary_learning.rs:114-173", "summary": "Promote・外部送信なし: Boundary での承認・帰属と全投稿モードの送信ゼロを検証していない"},
+      {"id": "M1377-B7", "severity": "must", "category": "test_gap", "location": "workbench-host/tests/execution_learning.rs:80-87,143-203; gui/src/core_client/features/execution/tests.rs:2584-2621", "summary": "Agents 通知: 実 host の commit 後通知→再 query→GUI 表示をつないだ試験がない"},
+      {"id": "M1377-B8", "severity": "must", "category": "test_gap", "location": "runtime/tests/cache_preservation_e2e.rs:5033-5159", "summary": "cache gate: 昇格後の元 run の prefix 維持を検証していない"},
+      {"id": "M1377-o1", "severity": "optional", "category": "concurrency", "location": "runtime/src/learning_boundary.rs:473-514; storage/src/learning_jobs.rs:241-254", "summary": "最終 admission に取消・適格性（root 世代・close identity）の照合がない"},
+      {"id": "M1377-o2", "severity": "optional", "category": "persistence_recovery", "location": "storage/src/learning.rs:80-86; runtime/src/learning_boundary.rs:455-485", "summary": "Done→Boundary に明示的な終端判定がなく再収録し得る"},
+      {"id": "M1377-o3", "severity": "optional", "category": "spec_gap", "location": "workbench-host/src/areas/execution.rs:65-85,708-750", "summary": "Agents に別の常駐 task を追加している（常駐サービスを増やさない方針と不一致）"}
+    ]},
+    "1400": {"head": "d88683fdc14d60322dbbb12a07e4c604b9d3bc3e", "reviewer_run_id": "run-01m8zm5tysxcv23pmh7wd8bcjw", "judgment_ref": "run-01m8zm5tysxcv23pmh7wd8bcjw#81", "verdict": "fail", "findings": [
+      {"id": "M1400-1", "severity": "must", "category": "correctness", "location": "crates/providers/src/provider/claude_agent_sdk/store.rs:211-258,341-373; convert.rs:56-85; client.rs:475-494", "summary": "SDK 副本を distinct assistant ID の件数と最後の ID だけで照合し、本文欠損・壊れた副本でも resume できる"},
+      {"id": "M1400-2", "severity": "must", "category": "test_gap", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:75-133; store.rs:185-196", "summary": "verified handoff と非 handoff restart の cache 検査（独立 wire-prefix、call/result 対応、affinity）がない"},
+      {"id": "M1400-o1", "severity": "optional", "category": "persistence_recovery", "location": "crates/runtime/src/thread_retention/guard.rs:24-28,73-82", "summary": "TombstoneGuard 生成のたびに tombstone 全件の回収を同期実行（起動時回収の分離・試験なし）"}
+    ]},
+    "1402": {"head": "152549067d601bbdc10eda67c76f430653d2bcdd", "reviewer_run_id": "run-01m8zqheetqf1y3stz8v1n5f6e", "judgment_ref": "run-01m8zqheetqf1y3stz8v1n5f6e#91", "verdict": "fail", "findings": [
+      {"id": "M1402-1", "severity": "must", "category": "authz_boundary", "location": "crates/storage/src/repo/reminders/mod.rs:416-450", "summary": "系列の取消が series_id だけで対象を選び直し、実際に更新する行の project・作成者を再検査しない"},
+      {"id": "M1402-o1", "severity": "optional", "category": "correctness", "location": "crates/storage/src/repo/reminders/mod.rs:60-85; repo/reminders/delivery.rs:5-20,108-126", "summary": "実在する別系列への誤参照が正常な後続配送を止め得る"},
+      {"id": "M1402-o2", "severity": "optional", "category": "test_gap", "location": "crates/storage/tests/scheduled_reminders.rs:743-770", "summary": "R2 storage テストが時計巻戻しの下限を通っていない"},
+      {"id": "M1402-o3", "severity": "optional", "category": "test_gap", "location": "crates/runtime/tests/harness_notice_delivery_cache.rs:789-824", "summary": "R5a は配送ターン内の再利用までで次の通常ターンが未検証"},
+      {"id": "M1402-o4", "severity": "optional", "category": "spec_gap", "location": "crates/workbench-host/src/queries/reminders.rs:98-124", "summary": "不正行の一覧表示が storage の行単位マークまで"}
+    ]},
+    "1410": {"head": "6f7573826c055d24591076fe7d96819ca8bea3df", "reviewer_run_id": "run-01m905d8zmcxmyfwaf8mhtwv9g", "judgment_ref": "run-01m905d8zmcxmyfwaf8mhtwv9g#175", "verdict": "fail", "findings": [
+      {"id": "M1410-1", "severity": "must", "category": "authz_boundary", "location": "crates/runtime/src/agent_loop/tool_calls/ledger_events.rs:13-26; workbench-host/src/projection/activity.rs:168-214; storage/src/history/rows.rs:147-163", "summary": "未転送の質問本文・選択肢が Conversation のツール履歴（ask_user 引数）に出る"},
+      {"id": "M1410-2", "severity": "must", "category": "correctness", "location": "workbench-host/src/commands/question.rs:128-144; runtime/src/runtime/questions.rs:860-868; agent_loop/questions.rs:65-88", "summary": "停止済み会話に複数問を回答すると再開時のモデル入力に回答が二重に入る"},
+      {"id": "M1410-3", "severity": "must", "category": "spec_gap", "location": "workbench-host/src/queries/models.rs:319-320; queries/skips.rs:106-124; projection.rs:929-936", "summary": "旧 pending の再質問案内が GUI/CLI 利用者に届かない（内部 DiagnosticEvent のみ）"},
+      {"id": "M1410-4", "severity": "must", "category": "correctness", "location": "crates/storage/src/repo/lane_delivery.rs:907-920", "summary": "旧 Summary lane の未回答質問が旧 responder_thread_id 条件で lead 向け診断から漏れる"},
+      {"id": "M1410-5", "severity": "must", "category": "spec_gap", "location": "crates/gui/src/core_client/questions/pane.rs:72-83,144-165", "summary": "送信済みの組を開くと lead メモ・報告文脈・見出しタブが消える"},
+      {"id": "M1410-6", "severity": "must", "category": "test_gap", "location": "crates/runtime/tests/recovery_activation_cache/ask_user_schema.rs:27-55; codex_nullable_record.rs:211-219,314-327; codex_nullable_optionals.rs:141-151,181-193", "summary": "既存キャッシュ試験の期待値に検査対象の実測値をコピーし、独立照合が外れる"},
+      {"id": "M1410-o1", "severity": "optional", "category": "correctness", "location": "crates/runtime/src/runtime/questions.rs:698-739", "summary": "commit 後の再読込・route 読取失敗で保存済み件数を返さず通常の回答失敗になる"},
+      {"id": "M1410-o2", "severity": "optional", "category": "spec_gap", "location": "crates/storage/src/repo/lane_delivery.rs:638-675", "summary": "lead 一覧が行単位スキップで組の完全性を確認せず、has_more が立たない場合がある"},
+      {"id": "M1410-o3", "severity": "optional", "category": "spec_gap", "location": "ADR 0047（添付案）", "summary": "「質問は明示転送まで人向けに表示しない」を lead 宛てに限定し、§8 §7 に summary を反映すべき"}
+    ]}
+  }
+}

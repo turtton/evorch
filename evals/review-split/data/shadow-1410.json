@@ -1,0 +1,40 @@
+{
+  "pr": 1410,
+  "runs": {"A": "run-01m90frbx0s897za96q4kah88d", "B": "run-01m90frcasbb1n6fvwmvks42mb"},
+  "verdict": {"A": "fail", "B": "fail"},
+  "findings": [
+    {"id": "S1410-A1", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/runtime/src/agent_loop/tool_calls/ledger_events.rs:12-26; workbench-host/src/projection/activity.rs:169-215; storage/src/history/rows.rs:211-235", "summary": "未転送の質問が ask_user の入力全体として ToolStarted・ライブ購読・履歴に出て、lead の判断前に本文・選択肢を読める"},
+    {"id": "S1410-A2", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/workbench-host/src/commands/question.rs:128-144; runtime/src/runtime/questions.rs:839-868", "summary": "オフライン再開で複数問の回答が連結ブロックとなり重複判定を外れ、二重にモデルへ届く"},
+    {"id": "S1410-A3", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/workbench-host/src/queries/models.rs:316-321; queries/skips.rs:116-124; projection.rs:928-936", "summary": "旧 pending の「再質問が必要」が内部診断の emit のみでユーザーに届かない"},
+    {"id": "S1410-A4", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/storage/src/repo/lane_delivery.rs:907-923", "summary": "診断 SQL が旧行の responder_thread_id も現 lead と一致を要求し、旧 Summary（User 宛て）の pending が lead 診断から漏れる"},
+    {"id": "S1410-A5", "reviewer": "A", "severity": "must", "tag": "cache_contract", "location": "crates/runtime/tests/recovery_activation_cache/ask_user_schema.rs:40-77; codex_nullable_record.rs:212-217", "summary": "take_rewritten_wire が検査対象の wire から期待値へコピーし、catalog の独立 oracle が弱い"},
+    {"id": "S1410-A6", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/workbench-host/src/areas/lanes.rs:504-514", "summary": "LaneDetail が未転送質問にも Answer/RouteToUser を返す（人向け投影では件数だけにすべき）"},
+    {"id": "S1410-A7", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/runtime/src/runtime/questions/routing.rs:162-173; delivery.rs:48-73", "summary": "wait キャッシュがメンバーごとにロック・通知し、並行 wait が半分更新された組を観測し得る"},
+    {"id": "S1410-A8", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/runtime/src/runtime/questions.rs:728-740; workbench-host/src/ingress.rs:1607-1626", "summary": "commit 後の再読取失敗で保存済み結果でなく通常 Err が返り、wire 変換が保存結果を捨てる"},
+    {"id": "S1410-A9", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/storage/src/repo/lane_management/effects.rs:13-21; lane_delivery.rs:638-680", "summary": "group_id だけ読める破損行が新形式として通り lane 管理変更を止める／破損行を LIMIT 21 の後で飛ばしページが終わり得る"},
+    {"id": "S1410-A10", "reviewer": "A", "severity": "optional", "tag": "compat_protocol", "location": "intents/evorch/decisions/0044-lane-threads.md:227", "summary": "ADR 改訂案の表が attached のままで、非表示規則を lead 宛てに限定すべき"},
+    {"id": "S1410-B1", "reviewer": "B", "severity": "must", "tag": "spec_gap", "location": "crates/workbench-host/src/queries/skips.rs:106-124; gui/src/core_client/questions/pane.rs:28-35; evorch/src/cli/run.rs:399-426", "summary": "旧形式の未回答質問が内部イベントになるだけで Questions・通知・CLI に再質問案内が出ない"},
+    {"id": "S1410-B2", "reviewer": "B", "severity": "must", "tag": "ui", "location": "crates/gui/src/core_client/shell.rs:453-474; questions/card.rs:331-345", "summary": "質問通知のクリックで group_id を記録するが実際は Conversation を開き、最古の組を表示する（計画 §5 のクリック先と不一致）"},
+    {"id": "S1410-B3", "reviewer": "B", "severity": "must", "tag": "spec_gap", "location": "crates/storage/src/repo/lanes.rs:1421-1465", "summary": "question_refs の一致検索も質問元 lane に限定し、別 lane から明示参照した報告が返らない"},
+    {"id": "S1410-B4", "reviewer": "B", "severity": "must", "tag": "ui", "location": "crates/gui/src/core_client/questions/pane.rs:69-80,144-164", "summary": "送信済みの組だけ別描画に切り替わり、見出しタブ・lead メモ・報告文脈を失う"},
+    {"id": "S1410-B5", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/gui/src/core_client/questions/card.rs:208-236", "summary": "送信前に sent を立てて確定拒否を受けても解除せず、訂正・再送できない"},
+    {"id": "S1410-B6", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/eval/src/driver.rs:664-684", "summary": "最初の問だけ Answer を確認し、後続問では Reply/Finish の text も回答として扱う"},
+    {"id": "S1410-B7", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/workbench-host/src/ingress.rs:1605-1626; runtime/src/runtime/questions.rs:728-739", "summary": "保存済みイベントの後に再開拒否があると wire がコマンド全体を Err にし、保存済みかが文言にしか残らない"},
+    {"id": "S1410-B8", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/storage/src/repo/lane_delivery.rs:645-674", "summary": "lane_questions の 16 KiB 判定に先頭ページの unreadable_pending が含まれない"},
+    {"id": "S1410-B9", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/core-client-e2e/tests/branching.rs:652-660,717-733", "summary": "再同期箇所が同じキャッシュへの上書きで投影の置換を通らず、別ウィンドウの values().all() は空でも通る"},
+    {"id": "S1410-B10", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/core-client-e2e/tests/run_cli.rs:94-108,461-475,776-823", "summary": "CLI fixture が単問のみでページ跨ぎ・blocking 混在・二問目での EOF を検証しない"},
+    {"id": "S1410-B11", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/storage/tests/question_groups.rs:91-126", "summary": "末尾入力不正は書込前に検出されるため rollback を証明しない"},
+    {"id": "S1410-B12", "reviewer": "B", "severity": "optional", "tag": "docs", "location": "intents/evorch/decisions/0044-lane-threads.md:184-192,225-235", "summary": "改訂案の §8 表が Attached のままで非表示規則を lead 宛てに限定すべき"}
+  ],
+  "out_of_scope": {
+    "A": [
+      "crates/gui/src/panes/lane_widgets.rs:268-269 Summary のカードが旧ポリシー（質問はユーザーに届き lead を wake しない）を案内",
+      "crates/storage/src/repo/lanes.rs:1455-1461 文脈 query が question_refs 一致の報告も同一 lane に限定  [= S1410-B3]"
+    ],
+    "B": [
+      "crates/runtime/tests/recovery_activation_cache/ask_user_schema.rs:41-58 実測 wire の tool を期待値へコピー  [= M1410-6 / S1410-A5]",
+      "crates/runtime/src/runtime/questions/delivery.rs:48-73 wait cache 更新と通知が問単位  [= S1410-A7]",
+      "crates/storage/src/repo/lane_delivery.rs:638-673 新形式の一行が decode 不能でも飛ばして残りを返す  [= M1410-o2 / S1410-A9]"
+    ]
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "pr": 1400,
+  "runs": {"A": "run-01m90fr82ha9n4g39pad0xdhc3", "B": "run-01m90fr9x6k2y75zg10htpwh4g"},
+  "verdict": {"A": "fail", "B": "fail"},
+  "findings": [
+    {"id": "S1400-A1", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/providers/src/provider/claude_agent_sdk/store.rs:237-257,341-372; convert.rs:56-84", "summary": "副本照合が assistant ID の件数と最後の ID のみで、確定済み会話内容がなくても復元照合を通過。host 側 fingerprint も本文・tool 引数・結果を含まない"},
+    {"id": "S1400-A2", "reviewer": "A", "severity": "must", "tag": "cache_contract", "location": "crates/providers/src/provider/claude_agent_sdk/store.rs:185-195", "summary": "check_owner の catalog 完全一致が無条件で、catalog が変わる更新後の restart（tools-only 境界・非 handoff restart）を拒否する（AGENTS.md の規定に反する）"},
+    {"id": "S1400-A3", "reviewer": "A", "severity": "must", "tag": "cache_contract", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:80-128", "summary": "resume 試験が suspend_all 後の同一 runtime で両 restart を通らず、instructions・順序付き catalog・call/result・affinity の独立 prefix 検査がない"},
+    {"id": "S1400-A4", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/providers/src/provider/claude_agent_sdk/hub.rs:237-256,298-335,372-386", "summary": "回収が実行世代でなく run ID に結び付き、同じ ID の新実行と旧回収が競合し得る"},
+    {"id": "S1400-A5", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/providers/src/provider/claude_agent_sdk/hub.rs:360-386; store.rs:149-156", "summary": "所有者不一致による復元拒否が削除側では保護されず、終端 relay が共有副本を無条件削除"},
+    {"id": "S1400-A6", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/runtime/src/thread_retention/guard.rs:25-28", "summary": "起動時の再回収が tombstone のある run に限られる（終端後・非同期削除前の core 終了で副本が残る）"},
+    {"id": "S1400-A7", "reviewer": "A", "severity": "optional", "tag": "compat_protocol", "location": "crates/providers/src/provider/claude_agent_sdk/client.rs:383,722-730", "summary": "実 SDK session ID の確認が最初の Turn 送信後（Ready に session ID がない）"},
+    {"id": "S1400-B1", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:81-128", "summary": "suspend_all() が同じ runtime で holder を 0 に書き換えるだけで、製品の verified handoff・non-handoff restart のどちらも通らない"},
+    {"id": "S1400-B2", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:103-128", "summary": "resume 検証が文字列包含・件数・session ID・mock cache 値に限られ、instructions・順序付き catalog・call/result・論理 affinity を独立に照合しない"},
+    {"id": "S1400-B3", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:279-291", "summary": "古い binding の試験が fingerprint に任意文字列を書いており、真正な旧 binding を受理する変更でも通り得る"},
+    {"id": "S1400-B4", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:310-346", "summary": "未確定 call の試験が復元経路での再 dispatch 0 件・隣の run の継続を検証していない"},
+    {"id": "S1400-B5", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/runtime/tests/claude_agent_sdk_restore.rs:324-334", "summary": "resolve(Approve) の後にエラーイベントを購読するため到着順に依存して失敗し得る"},
+    {"id": "S1400-B6", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/workbench-host/src/bootstrap/online_retention_tests.rs:333-343", "summary": "削除済み tombstone を読み込む起動時回収経路を通らない"},
+    {"id": "S1400-B7", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/providers/tests/claude_agent_sdk_bridge.rs:884", "summary": "previous_protocol の負例が protocol 1 固定で protocol 2 の誤受理を検出できない"},
+    {"id": "S1400-B8", "reviewer": "B", "severity": "optional", "tag": "ui", "location": "crates/providers/src/provider/claude_agent_sdk/store.rs:205-216", "summary": "未回答 call ID を全部並べてから Recovery を付けるため 500 文字切り詰めで回復手段が落ちる"},
+    {"id": "S1400-B9", "reviewer": "B", "severity": "optional", "tag": "scope_design", "location": "crates/runtime/src/thread_retention/guard.rs:27-30", "summary": "TombstoneGuard::new が照合用でなく SDK 状態変更と同期ファイル削除を行う"},
+    {"id": "S1400-B10", "reviewer": "B", "severity": "optional", "tag": "performance", "location": "crates/providers/src/provider/claude_agent_sdk/store.rs:339-369", "summary": "resume 時に副本を同期で全読み込みし assistant ID の既出判定が線形探索"}
+  ],
+  "out_of_scope": {
+    "A": [],
+    "B": [
+      "store.rs:339-369; convert.rs:60-86 SDK 側が assistant ID の件数と最後の ID しか照合しない・host fingerprint に本文を含まない  [= M1400-1 / S1400-A1]",
+      "store.rs:151-161 所有権判定が PID の生存と一致に依存し、PID 再利用・同一 PID の別 epoch を区別しない",
+      "hub.rs:238-261 終端時の非同期回収が incarnation で分離されていない  [= S1400-A4]",
+      "store.rs:184-197 catalog 差の一律拒否が両 restart の tools-only 境界・non-handoff の「拒否しない」規定を実装していない  [= S1400-A2]"
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "pr": 1368,
+  "runs": {"A": "run-01m90fqx1pmat1j2znw6dtg0ey", "B": "run-01m90fqycfw84h6vreqe19s2v0"},
+  "verdict": {"A": "fail", "B": "fail"},
+  "findings": [
+    {"id": "S1368-A1", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/config/src/load.rs:391-398", "summary": "型を間違えて貼った token（credential に文字列）が ConfigError・設定 snapshot に出る"},
+    {"id": "S1368-A2", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/runtime/src/discord_intake.rs:74-91,128-155; workbench-host/src/discord_binding.rs:144-152", "summary": "起動・復元の認可で thread: None が一致扱いになり、復元時も現在の binding との照合がない"},
+    {"id": "S1368-A3", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/workbench-host/src/discord_binding.rs:78-95", "summary": "作業履歴のある通常 Orchestrator thread を専用受付として解決できる（run_ids / root_run_id 未確認）"},
+    {"id": "S1368-A4", "reviewer": "A", "severity": "must", "tag": "persistence_recovery", "location": "crates/config/src/types/discord.rs:327-366; discord_contract.rs:155-168,243-248", "summary": "設定を A→B→A に戻すと失効した世代・方針版が復活（内容 digest が識別子）"},
+    {"id": "S1368-A5", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/workbench-host/src/discord_binding.rs:107-122", "summary": "同じ canonical root に解決される複数 binding を拒否しない"},
+    {"id": "S1368-A6", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/runtime/src/discord_intake.rs:104-123", "summary": "tool 呼出判定が Stop や実行世代を確認しない（PR5 配線後）"},
+    {"id": "S1368-A7", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/config/src/discord_contract.rs:122-168", "summary": "ScopedRef は scope を照合するが host 発行済みであることを証明しない"},
+    {"id": "S1368-A8", "reviewer": "A", "severity": "optional", "tag": "compat_protocol", "location": "docs/config/evorch-config-v3.schema.json:1224-1227", "summary": "schema が snowflake の字句制約を表していない"},
+    {"id": "S1368-A9", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/runtime/src/agent_loop/mcp_setup.rs:30-41,101-125", "summary": "二名テストが実効 catalog の隔離を証明しない（範囲外・PR5 で配線）"},
+    {"id": "S1368-A10", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/runtime/src/agent_loop.rs:1068-1070,1125-1132", "summary": "実ループでは受付にも通常の repo 指示が組み立てられる（範囲外・PR5 で配線）"},
+    {"id": "S1368-B1", "reviewer": "B", "severity": "must", "tag": "correctness", "location": "crates/workbench-host/src/areas/settings/store.rs:298 (guard_restart_targets; :173,:502,:885)", "summary": "保存前の guard_restart_targets が主設定だけを読み直すため、Discord 必須項目が drop-in にあるマージ済み有効設定でも保存が拒否される"},
+    {"id": "S1368-B2", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/workbench-host/src/discord_binding.rs:107", "summary": "resolve_all が canonical root の衝突を突き合わせない（D-12）"},
+    {"id": "S1368-B3", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/config/src/discord_contract.rs:67", "summary": "current_visibility が投稿種別を受け取らず、通知から除外した投稿が読取り・返信候補に出得る"},
+    {"id": "S1368-B4", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/runtime/src/discord_intake.rs:275", "summary": "通常 run の catalog 不変テストが固定期待値と比較していない"},
+    {"id": "S1368-B5", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/workbench-host/src/areas/settings/store.rs:1359", "summary": "認可済み保存の往復（マスクなし）を load_discord_settings で確認していない"},
+    {"id": "S1368-B6", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/config/src/discord_contract.rs:428", "summary": "確定返信 digest テストが世代・方針版の束縛を検査しない"}
+  ],
+  "out_of_scope": {
+    "A": ["crates/runtime/src/runtime/chat_restore.rs:466-468 live 継続拒否でも Setup 用の案内が返る"],
+    "B": [
+      "crates/config/src/load.rs:396 型エラーに TOML エラー全文（credential 値が出る余地）  [= M1368-1 / S1368-A1]",
+      "crates/runtime/src/discord_intake.rs:83 認可照会が thread: None、host 側も None では照合省略  [= M1368-2 / S1368-A2]",
+      "crates/workbench-host/src/discord_binding.rs:78 専用 thread 判定が形状のみ  [= M1368-3 / S1368-A3]",
+      "crates/config/src/types/discord.rs:329 世代・方針版が内容 digest で A→B→A 復活  [= M1368-4 / S1368-A4]",
+      "crates/runtime/src/agent_loop/mcp_setup.rs:30 MCP 後付け経路が受付用途を除外していない  [= S1368-A9]",
+      "crates/config/src/discord_contract.rs:133 ScopedRef が host 発行を確認しない  [= M1368-o1 / S1368-A7]"
+    ]
+  }
+}

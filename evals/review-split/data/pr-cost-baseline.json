@@ -1,0 +1,53 @@
+{
+ "_comment": "8 PR の Worker 費用・本番 final review 費用の合計・本番 R1（M）費用。再起動で失われた過去の集計（cost-work-v2/judgments-v2.json, workers_v2.py）の出力を、report.md §4 の作成時の標準出力（元の run-01m908ep6w8sw4hvjj5r2ta3q0 の記録）から転記したもの。Worker の割り当ては run 名による推定。m_r1_cost_usd_rounded は scripts/cost_shadow.py が DB から再計算した本番 R1 費用との照合用。#1410 は Worker 費用なし（run 名で割り当てられず）。 r1_last_request_index は R1 判定を出した request の 0 起点の添字（usage_requests を at_ns 順に並べたとき）。累積費用が過去の集計の R1 費用と一致する位置で、1336/1368/1376/1377/1402 は直後に 2500 秒以上の待機、1400 は直後に小さい request 1 件を挟んで 1375 秒の待機、1364/1410 は run 末尾。",
+ "prs": {
+  "1336": {
+   "worker_cost_usd": 13.000705,
+   "final_review_cost_usd": 1.35,
+   "m_r1_cost_usd_rounded": 0.81,
+   "r1_last_request_index": 33
+  },
+  "1364": {
+   "worker_cost_usd": 3.275883,
+   "final_review_cost_usd": 0.46,
+   "m_r1_cost_usd_rounded": 0.46,
+   "r1_last_request_index": 36
+  },
+  "1368": {
+   "worker_cost_usd": 9.12113,
+   "final_review_cost_usd": 3.05,
+   "m_r1_cost_usd_rounded": 1.54,
+   "r1_last_request_index": 100
+  },
+  "1376": {
+   "worker_cost_usd": 7.521874,
+   "final_review_cost_usd": 0.87,
+   "m_r1_cost_usd_rounded": 0.63,
+   "r1_last_request_index": 44
+  },
+  "1377": {
+   "worker_cost_usd": 21.196304,
+   "final_review_cost_usd": 2.62,
+   "m_r1_cost_usd_rounded": 0.83,
+   "r1_last_request_index": 61
+  },
+  "1400": {
+   "worker_cost_usd": 15.403448,
+   "final_review_cost_usd": 3.1,
+   "m_r1_cost_usd_rounded": 0.79,
+   "r1_last_request_index": 40
+  },
+  "1402": {
+   "worker_cost_usd": 6.982764,
+   "final_review_cost_usd": 0.84,
+   "m_r1_cost_usd_rounded": 0.53,
+   "r1_last_request_index": 44
+  },
+  "1410": {
+   "worker_cost_usd": null,
+   "final_review_cost_usd": 1.5,
+   "m_r1_cost_usd_rounded": 1.5,
+   "r1_last_request_index": 85
+  }
+ }
+}

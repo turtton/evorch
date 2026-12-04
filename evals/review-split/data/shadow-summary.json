@@ -1,0 +1,535 @@
+{
+  "must_findings": {
+    "M": 26,
+    "A": 31,
+    "B": 19
+  },
+  "optional_findings": {
+    "M": 24,
+    "A": 39,
+    "B": 49
+  },
+  "out_of_scope_entries": {
+    "A": 8,
+    "B": 29
+  },
+  "configs": {
+    "M": {
+      "must_clusters": 26,
+      "added": 0,
+      "added_ids": [],
+      "added_validity": {},
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [],
+      "added_prs": {},
+      "lost": 0,
+      "lost_ids": [],
+      "lost_validity": {}
+    },
+    "M+A": {
+      "must_clusters": 33,
+      "added": 7,
+      "added_ids": [
+        "1336-c1",
+        "1336-c2",
+        "1364-c1",
+        "1364-c2",
+        "1376-c5",
+        "1376-c6",
+        "1377-c2"
+      ],
+      "added_validity": {
+        "likely": 6,
+        "confirmed": 1
+      },
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [],
+      "added_prs": {
+        "1336": 2,
+        "1364": 2,
+        "1376": 2,
+        "1377": 1
+      },
+      "lost": 0,
+      "lost_ids": [],
+      "lost_validity": {}
+    },
+    "M+B": {
+      "must_clusters": 34,
+      "added": 8,
+      "added_ids": [
+        "1336-c3",
+        "1336-c4",
+        "1336-c5",
+        "1368-c5",
+        "1376-c6",
+        "1376-c7",
+        "1410-c7",
+        "1410-c8"
+      ],
+      "added_validity": {
+        "confirmed": 3,
+        "likely": 3,
+        "unknown": 2
+      },
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [
+        "1336-c3"
+      ],
+      "added_prs": {
+        "1336": 3,
+        "1368": 1,
+        "1376": 2,
+        "1410": 2
+      },
+      "lost": 0,
+      "lost_ids": [],
+      "lost_validity": {}
+    },
+    "M+A+B": {
+      "must_clusters": 40,
+      "added": 14,
+      "added_ids": [
+        "1336-c1",
+        "1336-c2",
+        "1336-c3",
+        "1336-c4",
+        "1336-c5",
+        "1364-c1",
+        "1364-c2",
+        "1368-c5",
+        "1376-c5",
+        "1376-c6",
+        "1376-c7",
+        "1377-c2",
+        "1410-c7",
+        "1410-c8"
+      ],
+      "added_validity": {
+        "likely": 8,
+        "confirmed": 4,
+        "unknown": 2
+      },
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [
+        "1336-c3"
+      ],
+      "added_prs": {
+        "1336": 5,
+        "1364": 2,
+        "1368": 1,
+        "1376": 3,
+        "1377": 1,
+        "1410": 2
+      },
+      "lost": 0,
+      "lost_ids": [],
+      "lost_validity": {}
+    },
+    "A+B": {
+      "must_clusters": 39,
+      "added": 14,
+      "added_ids": [
+        "1336-c1",
+        "1336-c2",
+        "1336-c3",
+        "1336-c4",
+        "1336-c5",
+        "1364-c1",
+        "1364-c2",
+        "1368-c5",
+        "1376-c5",
+        "1376-c6",
+        "1376-c7",
+        "1377-c2",
+        "1410-c7",
+        "1410-c8"
+      ],
+      "added_validity": {
+        "likely": 8,
+        "confirmed": 4,
+        "unknown": 2
+      },
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [
+        "1336-c3"
+      ],
+      "added_prs": {
+        "1336": 5,
+        "1364": 2,
+        "1368": 1,
+        "1376": 3,
+        "1377": 1,
+        "1410": 2
+      },
+      "lost": 1,
+      "lost_ids": [
+        "1377-c3"
+      ],
+      "lost_validity": {
+        "1377-c3": "confirmed"
+      }
+    },
+    "A": {
+      "must_clusters": 31,
+      "added": 7,
+      "added_ids": [
+        "1336-c1",
+        "1336-c2",
+        "1364-c1",
+        "1364-c2",
+        "1376-c5",
+        "1376-c6",
+        "1377-c2"
+      ],
+      "added_validity": {
+        "likely": 6,
+        "confirmed": 1
+      },
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [],
+      "added_prs": {
+        "1336": 2,
+        "1364": 2,
+        "1376": 2,
+        "1377": 1
+      },
+      "lost": 2,
+      "lost_ids": [
+        "1377-c3",
+        "1410-c5"
+      ],
+      "lost_validity": {
+        "1377-c3": "confirmed",
+        "1410-c5": null
+      }
+    },
+    "B": {
+      "must_clusters": 18,
+      "added": 8,
+      "added_ids": [
+        "1336-c3",
+        "1336-c4",
+        "1336-c5",
+        "1368-c5",
+        "1376-c6",
+        "1376-c7",
+        "1410-c7",
+        "1410-c8"
+      ],
+      "added_validity": {
+        "confirmed": 3,
+        "likely": 3,
+        "unknown": 2
+      },
+      "added_unjudged": [],
+      "added_that_M_raised_as_optional": [
+        "1336-c3"
+      ],
+      "added_prs": {
+        "1336": 3,
+        "1368": 1,
+        "1376": 2,
+        "1410": 2
+      },
+      "lost": 16,
+      "lost_ids": [
+        "1368-c1",
+        "1368-c2",
+        "1368-c3",
+        "1368-c4",
+        "1376-c1",
+        "1376-c2",
+        "1377-c1",
+        "1377-c3",
+        "1377-c7",
+        "1377-c10",
+        "1400-c1",
+        "1402-c1",
+        "1410-c1",
+        "1410-c2",
+        "1410-c4",
+        "1410-c6"
+      ],
+      "lost_validity": {
+        "1368-c1": null,
+        "1368-c2": null,
+        "1368-c3": null,
+        "1368-c4": null,
+        "1376-c1": null,
+        "1376-c2": null,
+        "1377-c1": null,
+        "1377-c3": "confirmed",
+        "1377-c7": null,
+        "1377-c10": null,
+        "1400-c1": null,
+        "1402-c1": null,
+        "1410-c1": null,
+        "1410-c2": null,
+        "1410-c4": null,
+        "1410-c6": null
+      }
+    }
+  },
+  "per_pr": {
+    "1336": {
+      "M_must": 0,
+      "A_must": 2,
+      "B_must": 3,
+      "A_and_B_both_must": 0,
+      "A_only": 2,
+      "B_only": 3,
+      "A_must_findings": 2,
+      "B_must_findings": 3,
+      "oos_A": 1,
+      "oos_B": 1,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 0,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "fail"
+      }
+    },
+    "1364": {
+      "M_must": 0,
+      "A_must": 2,
+      "B_must": 0,
+      "A_and_B_both_must": 0,
+      "A_only": 2,
+      "B_only": 0,
+      "A_must_findings": 2,
+      "B_must_findings": 0,
+      "oos_A": 1,
+      "oos_B": 1,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 0,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "pass"
+      }
+    },
+    "1368": {
+      "M_must": 4,
+      "A_must": 4,
+      "B_must": 1,
+      "A_and_B_both_must": 0,
+      "A_only": 4,
+      "B_only": 1,
+      "A_must_findings": 4,
+      "B_must_findings": 1,
+      "oos_A": 1,
+      "oos_B": 6,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 4,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "fail"
+      }
+    },
+    "1376": {
+      "M_must": 4,
+      "A_must": 6,
+      "B_must": 4,
+      "A_and_B_both_must": 3,
+      "A_only": 3,
+      "B_only": 1,
+      "A_must_findings": 6,
+      "B_must_findings": 4,
+      "oos_A": 2,
+      "oos_B": 4,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 2,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "fail"
+      }
+    },
+    "1377": {
+      "M_must": 9,
+      "A_must": 9,
+      "B_must": 5,
+      "A_and_B_both_must": 5,
+      "A_only": 4,
+      "B_only": 0,
+      "A_must_findings": 8,
+      "B_must_findings": 5,
+      "oos_A": 0,
+      "oos_B": 7,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 3,
+      "M_must_missed_as_must_by_A_and_B": 1,
+      "verdict": {
+        "A": "fail",
+        "B": "fail"
+      }
+    },
+    "1400": {
+      "M_must": 2,
+      "A_must": 2,
+      "B_must": 1,
+      "A_and_B_both_must": 1,
+      "A_only": 1,
+      "B_only": 0,
+      "A_must_findings": 3,
+      "B_must_findings": 2,
+      "oos_A": 0,
+      "oos_B": 4,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 2,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "fail"
+      }
+    },
+    "1402": {
+      "M_must": 1,
+      "A_must": 1,
+      "B_must": 0,
+      "A_and_B_both_must": 0,
+      "A_only": 1,
+      "B_only": 0,
+      "A_must_findings": 1,
+      "B_must_findings": 0,
+      "oos_A": 1,
+      "oos_B": 3,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 1,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "pass"
+      }
+    },
+    "1410": {
+      "M_must": 6,
+      "A_must": 5,
+      "B_must": 4,
+      "A_and_B_both_must": 1,
+      "A_only": 4,
+      "B_only": 3,
+      "A_must_findings": 5,
+      "B_must_findings": 4,
+      "oos_A": 2,
+      "oos_B": 3,
+      "M_must_in_oos_A": 0,
+      "M_must_in_oos_B": 1,
+      "M_must_missed_as_must_by_A_and_B": 0,
+      "verdict": {
+        "A": "fail",
+        "B": "fail"
+      }
+    }
+  },
+  "cross_tag": {
+    "A_must_with_B_tag": [],
+    "B_must_with_A_tag": []
+  },
+  "both_must_clusters": [
+    {
+      "id": "1376-c3",
+      "A_tags": [
+        "compat_protocol"
+      ],
+      "B_tags": [
+        "correctness"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1376-c4",
+      "A_tags": [
+        "authz_boundary"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1376-c6",
+      "A_tags": [
+        "cache_contract"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1377-c4",
+      "A_tags": [
+        "concurrency"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1377-c5",
+      "A_tags": [
+        "persistence_recovery"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1377-c6",
+      "A_tags": [
+        "persistence_recovery"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1377-c8",
+      "A_tags": [
+        "authz_boundary"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1377-c9",
+      "A_tags": [
+        "compat_protocol"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1400-c2",
+      "A_tags": [
+        "cache_contract"
+      ],
+      "B_tags": [
+        "test_gap"
+      ],
+      "tag_groups_differ": true
+    },
+    {
+      "id": "1410-c3",
+      "A_tags": [
+        "persistence_recovery"
+      ],
+      "B_tags": [
+        "spec_gap"
+      ],
+      "tag_groups_differ": true
+    }
+  ],
+  "m_must_clusters": 26
+}

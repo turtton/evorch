@@ -1,0 +1,26 @@
+{
+  "pr": 1336,
+  "runs": {"A": "run-01m90fmdsq8qegjar9569vpq81", "B": "run-01m90fmscm2shtabt0ycr3tcxg"},
+  "verdict": {"A": "fail", "B": "fail"},
+  "findings": [
+    {"id": "S1336-A1", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/workbench-host/src/issue_submission/render.rs:178-198", "summary": "伏せ字処理が抜粋元の途中に残った切断印を見逃し、切れた credential 断片が confirm 本文に残り得る（panic_capture の4KiB切断＋後続追記）"},
+    {"id": "S1336-A2", "reviewer": "A", "severity": "must", "tag": "compat_protocol", "location": "crates/workbench-protocol/src/handshake.rs:38-44; namespaces/improvement.rs:285-291,398-411; areas/improvement.rs:312-314", "summary": "protocol v15 のまま旧クライアントが拒否する ImprovementDetail.issue_reporting / IssueSubmissionChanged を送る"},
+    {"id": "S1336-A3", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/workbench-host/src/issue_submission/service.rs:571-604", "summary": "claim ACK 後に設定を再検証せず gh auth status に進む"},
+    {"id": "S1336-A4", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/workbench-host/src/issue_submission/gh.rs:120-147", "summary": "spawn 待ちで取消・期限切れ（未起動と証明できる）でも Unconfirmed→unknown になる"},
+    {"id": "S1336-A5", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/storage/src/writer/state.rs:690-699", "summary": "Sent receipt の確定が synchronous=NORMAL（claim は FULL）"},
+    {"id": "S1336-A6", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/gui/src/core_client/features/improvement.rs:93-103", "summary": "draft_ref が GUI メモリのみで GUI 再起動後に照会できない"},
+    {"id": "S1336-A7", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/storage/src/issue_submissions.rs:286-311", "summary": "再発動のたびに別スナップショットを挿入、保持ポリシーは全行 Keep（未送信案の上限・保持期間なし）"},
+    {"id": "S1336-A8", "reviewer": "A", "severity": "optional", "tag": "authz_boundary", "location": "crates/storage/src/writer.rs:1411-1430; crates/workbench-host/src/ingress.rs:653,809; writer/admission/entries.rs:120-193; tests/auto_archive_entries.rs:38-40,59-61", "summary": "新 writer 入口3件・ingress 入口2件が archive admission インベントリ未登録（公開名一致テストが失敗）"},
+    {"id": "S1336-B1", "reviewer": "B", "severity": "must", "tag": "ui", "location": "crates/gui/src/core_client/features/improvement/submission.rs:153,189-198", "summary": "投稿案の追跡が project 単位で候補 ID を保持せず、別候補 B の詳細の下に A の Review ボタンが出る"},
+    {"id": "S1336-B2", "reviewer": "B", "severity": "must", "tag": "test_gap", "location": "crates/evorch-core/tests/lane_continuation/close_archive.rs:182-211; storage/src/migrations/v96.sql:3,15", "summary": "既存 lane 回復テストが DB を v89 に巻き戻す際 v96 の 2 テーブルを残し、再起動時 CREATE TABLE が衝突して決定的に失敗"},
+    {"id": "S1336-B3", "reviewer": "B", "severity": "must", "tag": "ci_process", "location": "crates/storage/src/writer/admission/entries.rs:140-147; crates/workbench-host/tests/auto_archive_entries.rs:38-45,59-61", "summary": "追加した writer 3 入口・ingress 2 入口が admission インベントリ未登録で既存の一致テストが決定的に失敗"},
+    {"id": "S1336-B4", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/workbench-host/src/issue_submission/render/tests.rs:44-95; service/tests.rs:167-181", "summary": "SI-2 fixture が実 collector の保存形（run-error:* 等）を通していない"},
+    {"id": "S1336-B5", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/workbench-host/src/issue_submission/gh.rs:280-301", "summary": "SI-4 仮想時間テストが認証と作成の同一期限・回収・not_sent/unknown の分離を証明しない"},
+    {"id": "S1336-B6", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/workbench-host/src/issue_submission/service.rs:446-454,537-561; storage/src/issue_submissions.rs:55-58,315-321", "summary": "共通送信サービス・台帳が CandidateBinding 前提で次の producer 追加に共有部分の変更が要る"},
+    {"id": "S1336-B7", "reviewer": "B", "severity": "optional", "tag": "ui", "location": "crates/workbench-host/src/issue_submission/service.rs:418-425; gui/.../submission.rs:94-101", "summary": "設定が disabled に変わると digest 比較前に Disabled を返し、古い報告ボタンが残る"}
+  ],
+  "out_of_scope": {
+    "A": ["service.rs:446-454,537-551 共用サービスが改善候補に結合（次の producer 追加時の変更範囲）"],
+    "B": ["storage/src/issue_submissions.rs:295-312 永続化: 案の件数上限・掃除なし"]
+  }
+}

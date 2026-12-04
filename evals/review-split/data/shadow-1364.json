@@ -1,0 +1,21 @@
+{
+  "pr": 1364,
+  "runs": {"A": "run-01m90fqttgtsv4n6gdax4e2568", "B": "run-01m90fqvqb0hpscqss22m75q7k"},
+  "verdict": {"A": "fail", "B": "pass"},
+  "findings": [
+    {"id": "S1364-A1", "reviewer": "A", "severity": "must", "tag": "compat_protocol", "location": "crates/workbench-protocol/src/namespaces/improvement/submission.rs:91-98; handshake.rs:45", "summary": "既存 status 応答に resolution を載せるが旧 SubmissionView は deny_unknown_fields で protocol v17 のまま。旧クライアントが接続を閉じる"},
+    {"id": "S1364-A2", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/workbench-host/src/issue_submission/service.rs:245-248; storage/src/writer.rs:1777-1788; storage/src/issue_submissions/resolve.rs:155-169,193-227", "summary": "最後の live 確認が writer キュー前で、待ち中に接続が失効しても writer が fence・監査を更新する（K6）"},
+    {"id": "S1364-A3", "reviewer": "A", "severity": "optional", "tag": "concurrency", "location": "crates/gui/src/core_client/features/improvement/submission.rs:63-70", "summary": "別 draft_ref から同 attempt を解決しても元 ref を表示中の GUI が再照会しない"},
+    {"id": "S1364-A4", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/workbench-host/src/issue_submission/service/tests.rs:918-932", "summary": "再起動後 replay 検証が Unknown と Sent の両方を許す"},
+    {"id": "S1364-B1", "reviewer": "B", "severity": "optional", "tag": "ui", "location": "crates/gui/src/core_client/features/improvement/submission.rs:215", "summary": "Review GitHub report がキャッシュ済み本文を status 再確認なしで開く（期限切れでも送信可能に見える）"},
+    {"id": "S1364-B2", "reviewer": "B", "severity": "optional", "tag": "ui", "location": "crates/gui/src/core_client/features/improvement/submission.rs:63", "summary": "別 ref から同 attempt を解決すると元 ref の NeedsAttention が再照会されない"},
+    {"id": "S1364-B3", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/storage/src/issue_submissions/tests.rs:376", "summary": "55-1 の境界値を実装の定数から計算しているため定数を変えても通る"},
+    {"id": "S1364-B4", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/workbench-host/src/issue_submission/service/tests.rs:889", "summary": "再起動後 replay が送信防止記録付き ref のみ、unknown/Sent どちらでも通る"},
+    {"id": "S1364-B5", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/gui/src/core_client/features/improvement/tests.rs:730", "summary": "56-3 の GUI テストが再接続の代わりに outcome_unknown 応答を注入するだけ"},
+    {"id": "S1364-B6", "reviewer": "B", "severity": "optional", "tag": "docs", "location": "crates/gui/src/core_client/features/improvement/submission.rs:1", "summary": "モジュール冒頭の説明に resolve（永続状態を書く操作）が含まれていない"}
+  ],
+  "out_of_scope": {
+    "A": ["gui/.../submission.rs:125-133,262-265 URL 入力ミスでダイアログと入力が消える（UI）"],
+    "B": ["service.rs:245 接続生存確認が writer 取り出し時点で再確認されない（権限・並行性）"]
+  }
+}

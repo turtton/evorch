@@ -1,0 +1,28 @@
+{
+  "pr": 1402,
+  "runs": {"A": "run-01m90fravd49f7bh83wvwh65xa", "B": "run-01m90frbp3c8v9r42fqh767k01"},
+  "verdict": {"A": "fail", "B": "pass"},
+  "findings": [
+    {"id": "S1402-A1", "reviewer": "A", "severity": "must", "tag": "authz_boundary", "location": "crates/storage/src/repo/reminders/mod.rs:418-450", "summary": "系列取消が登録行の project・作成者のみ検査し、series_id で選び直した派生行は thread しか検査しない（別 project / Human 行を更新できる）"},
+    {"id": "S1402-A2", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/reminder-schedule/src/schedule.rs:154-164,232-261", "summary": "保存済み規則の decode が Count(31) を拒否せず、配送時 allows が 30 回で黙って打ち切る"},
+    {"id": "S1402-A3", "reviewer": "A", "severity": "optional", "tag": "persistence_recovery", "location": "crates/storage/src/repo/reminders/delivery.rs:26-41,58-68,188-197", "summary": "claim のサイズ予約と validate が基礎列で足りるのに get 経由で規則を復号する"},
+    {"id": "S1402-A4", "reviewer": "A", "severity": "optional", "tag": "compat_protocol", "location": "crates/workbench-host/src/queries/reminders.rs:109-132", "summary": "host 一覧が ReminderSeries::Invalid の行単位印を使わず、失敗確定前は通常行として表示"},
+    {"id": "S1402-A5", "reviewer": "A", "severity": "optional", "tag": "cache_contract", "location": "crates/runtime/tests/harness_notice_delivery_cache.rs:747-823", "summary": "R5a が Waiting 後の通常追加入力で prefix 比較をしていない"},
+    {"id": "S1402-B1", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/reminder-schedule/src/pattern.rs:228", "summary": "cron の SUN-7 は毎日、7-SUN は日曜だけになる（混在表記）"},
+    {"id": "S1402-B2", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/reminder-schedule/src/schedule.rs:201,232", "summary": "count の最終回でも使わない次回を計算し、境界で Overflow 拒否になる"},
+    {"id": "S1402-B3", "reviewer": "B", "severity": "optional", "tag": "correctness", "location": "crates/storage/src/repo/reminders/mod.rs:62-81", "summary": "系列照合が派生行 ID と予定番号の対応・初回行の受領済みを確認しない（別系列を指す壊れた行）"},
+    {"id": "S1402-B4", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/storage/tests/scheduled_reminders.rs:795-801", "summary": "次回 INSERT 失敗の R2 テストが snapshot 入力の巻き戻りを直接確認しない"},
+    {"id": "S1402-B5", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/storage/tests/lane_delivery/close.rs:1568,1622", "summary": "受領と close の両順序を実際の accept_reminder と close でつなぐテストがない"},
+    {"id": "S1402-B6", "reviewer": "B", "severity": "optional", "tag": "test_gap", "location": "crates/storage/tests/scheduled_reminders.rs:999-1019", "summary": "R3 参照不整合 fixture がテスト自身で fail_reminder を呼び、runtime の自動失敗確定を検証していない"},
+    {"id": "S1402-B7", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/storage/src/repo/reminders/delivery.rs:26-41,54-69", "summary": "claim のサイズ予約・ACK が基礎列でなく get 経由で規則を復号する"},
+    {"id": "S1402-B8", "reviewer": "B", "severity": "optional", "tag": "spec_gap", "location": "crates/workbench-host/src/queries/reminders.rs:96-114", "summary": "公開一覧が受領前の Invalid を通常行と区別しない"}
+  ],
+  "out_of_scope": {
+    "A": ["crates/reminder-schedule/src/schedule.rs:201,232 count 最終回後も次回を計算し UTC ns 上限で登録・集約を拒否  [= S1402-B2]"],
+    "B": [
+      "crates/storage/src/repo/reminders/mod.rs:414-438 権限境界: 取消の権限確認が初回行のみで、選び直した対象行で project・作成者を再確認しない  [= M1402-1 / S1402-A1]",
+      "crates/storage/tests/scheduled_reminders.rs:1087 永続化・復元: 更新前 pending 単発の runtime 再開まで未検証",
+      "crates/runtime/tests/harness_notice_delivery_cache.rs:789-824 cache 契約: 配送後の独立した通常ターンを送っていない  [= M1402-o3 / S1402-A5]"
+    ]
+  }
+}
