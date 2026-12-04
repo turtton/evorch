@@ -701,7 +701,7 @@ fn a_choice_on_a_new_conversation_waits_for_its_first_message() {
 // Given: a new conversation of a project nothing has asked the default of yet
 // When: the screen is drawn before the core answered, and a message is sent
 // Then: the shield says it is unavailable (not that it follows the global setting), nothing is
-//       sent, and the message keeps waiting with a notice until the default is known
+//       sent, the message waits with a notice, and goes out by itself, once, when the default is known
 #[test]
 fn an_unread_default_is_not_shown_as_following_the_global_setting() {
     let mut screen = review_window(egui::vec2(1440.0, 900.0), None);
@@ -717,8 +717,10 @@ fn an_unread_default_is_not_shown_as_following_the_global_setting() {
     screen.type_in_composer("hello");
     screen.press(Key::Enter);
     screen.harness.run_steps(3);
+    let asked: Vec<Action> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();
     assert!(
-        std::iter::from_fn(|| screen.actions.try_recv().ok())
+        asked
+            .iter()
             .all(|action| !matches!(action, Action::Command { .. })),
         "the message waits for the default"
     );
@@ -726,4 +728,35 @@ fn an_unread_default_is_not_shown_as_following_the_global_setting() {
         .harness
         .get_by_label_contains("Reading the project's sandbox review default");
     assert_eq!(screen.draft_of(&screen.new_thread_of("proj-2")), "hello");
+
+    // The default arrives: the message the person asked for goes out by itself, once.
+    for action in asked {
+        if let Action::Feature(FeatureAction {
+            feature: FeatureId::Workspace,
+            tag,
+            request: FeatureRequest::Query(query),
+        }) = action
+        {
+            // What the fixture answers is answered; the model catalog is not under test.
+            let reply = match query {
+                Query::Workspace(query) => {
+                    FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))))
+                }
+                _ => FeatureReply::Query(Err(FeatureError::new("not under test"))),
+            };
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .reply(FeatureId::Workspace, tag, reply);
+        }
+    }
+    let sent = commands_of(screen.settle());
+    assert_eq!(
+        creation_of(&sent),
+        Some(NewThreadReview::Inherit {
+            expected_default: None
+        })
+    );
 }

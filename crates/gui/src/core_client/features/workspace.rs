@@ -92,7 +92,7 @@ enum Inflight {
     Projects(Attempt),
     Detail(String, u8),
     /// The review setting the next new thread of a project starts with.
-    NewDefaults(String),
+    NewDefaults(String, u8),
     Skills(String, u64),
     Command {
         thread: String,
@@ -461,18 +461,22 @@ impl WorkspaceFeature {
     }
 
     fn ask_new_defaults(&mut self, project: &str) {
+        self.ask_new_defaults_again(project, 0);
+    }
+
+    fn ask_new_defaults_again(&mut self, project: &str, retries: u8) {
         if self.absent_defaults.contains(project)
             || self
                 .inflight
                 .values()
-                .any(|f| matches!(f, Inflight::NewDefaults(p) if p == project))
+                .any(|f| matches!(f, Inflight::NewDefaults(p, _) if p == project))
         {
             return;
         }
         let Ok(id) = ProjectId::new(project) else {
             return;
         };
-        let tag = self.tag(Inflight::NewDefaults(project.to_owned()));
+        let tag = self.tag(Inflight::NewDefaults(project.to_owned(), retries));
         self.outbox.push(Outgoing::Query(
             tag,
             Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(
@@ -995,7 +999,7 @@ impl WorkspaceFeature {
                 }
             }
             (
-                Inflight::NewDefaults(project),
+                Inflight::NewDefaults(project, _),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::NewThreadDefaults(
                     defaults,
                 )))),
@@ -1071,6 +1075,9 @@ impl WorkspaceFeature {
             Inflight::Access(project, retries) if *retries < MAX_BUSY_RETRIES => {
                 self.ask_access(project, retries + 1);
             }
+            Inflight::NewDefaults(project, retries) if *retries < MAX_BUSY_RETRIES => {
+                self.ask_new_defaults_again(project, retries + 1);
+            }
             Inflight::Detail(thread, retries) if *retries < MAX_BUSY_RETRIES => {
                 self.ask_detail_again(thread, usize::MAX, retries + 1);
             }
@@ -1098,7 +1105,7 @@ impl WorkspaceFeature {
                 return;
             }
         }
-        if let Inflight::NewDefaults(project) = what {
+        if let Inflight::NewDefaults(project, _) = what {
             self.absent_defaults.insert(project.clone());
         }
         if let Inflight::Access(project, _) = what
@@ -3498,6 +3505,42 @@ mod tests {
             panic!("a reset was expected");
         };
         assert_eq!((set.expected_revision, set.value), (Revision(7), None));
+    }
+
+    // Given: the default of the next new thread asked for while the sidebar is being saved
+    // When: the core answers Busy, again, and then with the default
+    // Then: the read is asked again by itself and the default is known, not given up on
+    #[test]
+    fn a_busy_read_of_the_next_thread_default_is_asked_again() {
+        use workbench_protocol::namespaces::workspace::NewThreadDefaults;
+        let mut feature = WorkspaceFeature::default();
+        feature.ask_new_defaults("p");
+        for _ in 0..2 {
+            let outbox = feature.take_outbox();
+            let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))] =
+                outbox.as_slice()
+            else {
+                panic!("one read was expected: {outbox:?}");
+            };
+            feature.on_reply(*tag, FeatureReply::Query(Err(busy())));
+            assert_eq!(feature.new_thread_default("p"), None);
+        }
+        let outbox = feature.take_outbox();
+        let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))] =
+            outbox.as_slice()
+        else {
+            panic!("a third read was expected: {outbox:?}");
+        };
+        feature.on_reply(
+            *tag,
+            FeatureReply::Query(Ok(QueryReply::Workspace(
+                WorkspaceReply::NewThreadDefaults(NewThreadDefaults {
+                    project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                    sandbox_review: None,
+                }),
+            ))),
+        );
+        assert_eq!(feature.new_thread_default("p"), Some(None));
     }
 
     // Given: the default of the next new thread read for a project

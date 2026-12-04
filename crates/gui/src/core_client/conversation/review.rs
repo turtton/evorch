@@ -111,7 +111,7 @@ pub(super) fn creation(pane: &ConversationPane, thread: &ThreadId) -> Option<New
 }
 
 pub(super) const WAITING_FOR_DEFAULT: &str =
-    "Reading the project's sandbox review default. Send again in a moment.";
+    "Reading the project's sandbox review default. The message is sent as soon as it is known.";
 
 fn label(value: SandboxEscalationFeature) -> String {
     let name = review_mode_name(value.mode);

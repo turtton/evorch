@@ -422,6 +422,27 @@ pub(super) fn composer(
         ui.ctx().request_discard("composer input rows changed");
         ui.ctx().request_repaint();
     }
+    // A message sent before the project's default was known goes out once it is, as the person
+    // asked; leaving the screen or a thread that exists now drops the wish.
+    if pane
+        .review_send_waiting
+        .as_ref()
+        .is_some_and(|waiting| waiting != thread)
+        || io.cache.threads.contains_key(thread.as_str())
+    {
+        pane.review_send_waiting = None;
+    }
+    if pane.review_send_waiting.is_some() && super::review::creation(pane, thread).is_some() {
+        pane.review_send_waiting = None;
+        submit(
+            pane,
+            io,
+            project,
+            thread,
+            activity.role(pane.composer_role),
+            effects,
+        );
+    }
     // The panel below the transcript is sized from the last pass, so a list of
     // completions or files that appears or goes is laid out again at once instead of
     // spilling under the panels beneath it for a frame.
@@ -698,6 +719,7 @@ fn submit(
             if let Command::Conversation(ConversationCommand::CreateGoal(goal)) = &mut *command {
                 let Some(review) = super::review::creation(pane, thread) else {
                     pane.notice(thread, super::review::WAITING_FOR_DEFAULT.into());
+                    pane.review_send_waiting = Some(thread.clone());
                     return;
                 };
                 goal.thread_review = Some(review);
@@ -790,6 +812,7 @@ fn submit(
     } else {
         let Some(review) = super::review::creation(pane, thread) else {
             pane.notice(thread, super::review::WAITING_FOR_DEFAULT.into());
+            pane.review_send_waiting = Some(thread.clone());
             return;
         };
         Some(review)

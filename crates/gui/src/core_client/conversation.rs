@@ -89,6 +89,8 @@ pub struct ConversationPane {
     draft_reviews: BTreeMap<String, review::DraftReview>,
     /// The conversation whose sandbox review dialog is open.
     review_dialog: Option<ThreadId>,
+    /// The new conversation whose first message waits for the project's sandbox review default.
+    review_send_waiting: Option<ThreadId>,
     answers: BTreeMap<String, String>,
     /// The questions beyond the oldest are listed above the composer too.
     questions_expanded: bool,
@@ -136,6 +138,7 @@ impl Default for ConversationPane {
             review: Default::default(),
             draft_reviews: Default::default(),
             review_dialog: None,
+            review_send_waiting: None,
             answers: BTreeMap::new(),
             questions_expanded: false,
             attachment_io: AttachmentIo::default(),
