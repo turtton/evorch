@@ -19,6 +19,7 @@ const STREAM: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{
 
 fn request(run_id: Option<&str>) -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "gateway-model".into(),

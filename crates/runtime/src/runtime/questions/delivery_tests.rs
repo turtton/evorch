@@ -1,4 +1,5 @@
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::{RunConfig, RunStore};
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use tokio::sync::Notify;
@@ -164,7 +165,7 @@ async fn saved_question_notifies_running_parent_once_without_reply_authority() {
         1,
         "saving a normal delegated question must notify its direct parent"
     );
-    assert!(messages[0].content.contains(&question.id));
+    assert!(messages[0].content.contains(&question.group_id));
     assert_eq!(messages[0].kind, AgentMessageKind::Steering);
     assert!(messages[0].content.contains("answer_subagent_question"));
     assert!(
@@ -178,7 +179,8 @@ async fn saved_question_notifies_running_parent_once_without_reply_authority() {
             )
             .is_err()
     );
-    f.runtime.queue_subagent_question(&question);
+    f.runtime
+        .queue_subagent_question(std::slice::from_ref(&question));
     assert!(f.runtime.take_inbox(root).unwrap().is_empty());
     assert!(f.runtime.question_reported(&question.id));
     assert!(
@@ -336,7 +338,7 @@ async fn full_mailbox_keeps_question_until_capacity_returns() {
             .take_inbox(root)
             .unwrap()
             .iter()
-            .any(|m| m.content.contains(&q.id))
+            .any(|m| m.content.contains(&q.group_id))
     );
     assert_eq!(f.runtime.held_message_count(), 0);
     f.runtime.cancel_subtree(root).unwrap();
@@ -549,13 +551,13 @@ async fn saved_answer_consumes_notice_even_when_stopped_child_refuses_continuati
         })
     );
     assert!(f.runtime.question_reported(&q.id));
-    f.runtime.queue_subagent_question(&q);
+    f.runtime.queue_subagent_question(std::slice::from_ref(&q));
     assert!(
         f.runtime
             .take_inbox(root)
             .unwrap()
             .iter()
-            .all(|m| !m.content.contains(&q.id))
+            .all(|m| !m.content.contains(&q.group_id))
     );
     assert_eq!(f.runtime.auto_wake_total(), 0);
     f.runtime.cancel_subtree(root).unwrap();

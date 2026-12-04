@@ -36,6 +36,7 @@ impl AgentModel for HttpModel {
             .send_streaming(
                 &ProviderAuth::new("test"),
                 &ChatRequest {
+                    sdk_boundary: None,
                     tool_choice: None,
                     responses_replay: None,
                     model: "test".into(),

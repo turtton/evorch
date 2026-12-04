@@ -206,6 +206,24 @@ pub struct LaneUpdate {
     pub changed: bool,
 }
 
+/// A report that helps answer a question group, and where it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionContextRow {
+    pub report: LaneReport,
+    /// Reported after the questions were asked.
+    pub after: bool,
+    /// Names one of the group's questions in its `question_refs`.
+    pub explicit: bool,
+}
+
+/// The lane reports around a question group: the latest before it, the first after and
+/// those that name one of its questions, by report sequence, each once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionGroupReports {
+    pub lane_thread_id: String,
+    pub reports: Vec<QuestionContextRow>,
+}
+
 /// The result of [`StorageHandle::append_lane_report`](crate::StorageHandle::append_lane_report).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneReportAppended {
@@ -371,6 +389,17 @@ impl crate::Database {
         limit: usize,
     ) -> Result<Vec<LaneReport>, crate::StorageError> {
         crate::repo::lanes::reports(&self.conn, lane_id, after_seq, limit)
+    }
+
+    /// The reports around a question group of a lane, bounded (see [`QuestionGroupReports`]).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access or row decoding fails.
+    pub fn question_group_reports(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<QuestionGroupReports>, crate::StorageError> {
+        crate::repo::lanes::group_context(&self.conn, group_id)
     }
 
     /// Recoverable creation intents whose root never started, in lane ID order

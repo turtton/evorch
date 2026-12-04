@@ -9,9 +9,7 @@ use crate::theme::tokens::ThreadRunPhase;
 use egui::{RichText, Ui};
 use workbench_protocol::namespaces::diagnostics::ThreadUsage;
 use workbench_protocol::namespaces::execution::{GoalPhase, GoalView};
-use workbench_protocol::namespaces::{
-    ApprovalsCommand, ConversationCommand, ExecutionCommand, QuestionsCommand,
-};
+use workbench_protocol::namespaces::{ApprovalsCommand, ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*, views::*};
 
 use super::branches::{BranchView, Branching};
@@ -29,6 +27,7 @@ use super::features::pull_requests::{PullRequestBar, PullRequestChips};
 use super::features::workspace::{ProjectSkills, RunState, run_state_of};
 use super::features::{FeatureId, Navigation, Selection};
 use super::find::{Change, Target};
+use super::questions;
 use super::run_tabs::RunTab;
 use super::shell::{CoreTab, Effect};
 use super::transcript::{self, Scope, TranscriptView};
@@ -62,8 +61,6 @@ mod slash;
 pub use queue::Reattach;
 pub(super) use queue::{selected as queue_selected, settle as settle_queue, start as start_queue};
 
-const MAX_ANSWER_BYTES: usize = 4096;
-
 /// The skills of the project the composer is drawn for, as the workspace feature holds them.
 #[derive(Debug, Default)]
 struct SkillsKnown {
@@ -91,9 +88,9 @@ pub struct ConversationPane {
     review_dialog: Option<ThreadId>,
     /// The new conversation whose first message waits for the project's sandbox review default.
     review_send_waiting: Option<ThreadId>,
-    answers: BTreeMap<String, String>,
-    /// The questions beyond the oldest are listed above the composer too.
-    questions_expanded: bool,
+    /// The question groups shown here and in the Questions tab: drafts, the question in
+    /// front of each group and what was sent.
+    pub(super) questions: super::questions::QuestionsState,
     pub(super) attachment_io: AttachmentIo,
     pub(super) attachment_imports: BTreeMap<String, (ProjectId, ThreadId)>,
     composer_role: ComposerRole,
@@ -139,8 +136,7 @@ impl Default for ConversationPane {
             draft_reviews: Default::default(),
             review_dialog: None,
             review_send_waiting: None,
-            answers: BTreeMap::new(),
-            questions_expanded: false,
+            questions: Default::default(),
             attachment_io: AttachmentIo::default(),
             attachment_imports: BTreeMap::new(),
             composer_role: ComposerRole::Worker,
@@ -245,6 +241,7 @@ impl ConversationPane {
     pub(super) fn follow_projection(&mut self, projection: u64) {
         if self.projection != projection {
             self.projection = projection;
+            self.questions.follow_projection(projection);
             self.requested_bodies.clear();
             self.approval_reads.clear();
         }
@@ -428,16 +425,36 @@ pub fn show(
                         },
                     );
                 });
-            let questions = open_questions(io.cache, &thread);
+            let questions = questions::open_groups(io.cache, &thread);
             // Read here: inside its panel the height is the panel's own, from the last frame.
-            let room = (ui.available_height() * 0.5).min(conversation_height * QUESTION_DOCK_MAX);
+            let room =
+                (ui.available_height() * 0.5).min(conversation_height * questions::card::DOCK_MAX);
+            if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
+                egui::Panel::bottom(composer_id.with("legacy-questions"))
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(flush(SP_1 as i8, 0))
+                    .show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
+            }
             if !questions.is_empty() {
                 egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
                     .frame(flush(0, 0))
                     .show(ui, |ui| {
-                        question_dock(ui, pane, &thread, &questions, room, effects);
+                        let view = questions::card::CardView {
+                            cache: io.cache,
+                            connected: io.connected,
+                            details: true,
+                        };
+                        questions::card::dock(
+                            ui,
+                            &mut pane.questions,
+                            &view,
+                            &questions,
+                            room,
+                            effects,
+                        );
                     });
             }
             egui::Panel::bottom(composer_id.with("progress"))
@@ -944,15 +961,14 @@ fn thread_transcript(
     (chips, branch): (Option<&PullRequestChips<'_>>, Option<BranchView<'_>>),
     effects: &mut Vec<Effect>,
 ) {
-    let waiting_on_question = !open_questions(io.cache, thread).is_empty();
+    let waiting_on_question = !questions::open_groups(io.cache, thread).is_empty();
     let approvals = pending_approvals(io.cache, thread);
-    let routed = lead_routed_count(io.cache, thread);
     let notices = pane
         .notices
         .get(thread.as_str())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let waiting = waiting_on_question || !approvals.is_empty() || routed > 0 || !notices.is_empty();
+    let waiting = waiting_on_question || !approvals.is_empty() || !notices.is_empty();
     // While older pages exist, the thread may have messages that are not read yet.
     let older = io
         .cache
@@ -999,9 +1015,6 @@ fn thread_transcript(
             }
         },
         |ui, effects| {
-            if routed > 0 {
-                ui.add(egui::Label::new(muted(lead_routed_notice(routed))).wrap());
-            }
             for approval in approvals {
                 approval_card(
                     ui,
@@ -1026,166 +1039,12 @@ fn thread_transcript(
     }
 }
 
-/// The open questions the person answers here. A lane's question routed to its lead is the
-/// lead's to answer or pass on (as in the embedded workbench), so it is not offered to the
-/// person in either thread until the lead passes it to them.
-///
-/// Oldest first: by the core's creation order, then by ID, so the order is the same after
-/// a reconnect and does not depend on how the IDs sort or when each reached this window.
-fn open_questions<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a QuestionView> {
-    let mut questions: Vec<_> = cache
-        .questions
-        .values()
-        .filter(|q| {
-            q.is_pending() && q.target == QuestionTarget::User && &q.requester.thread == thread
-        })
-        .collect();
-    questions.sort_by(|a, b| (a.sequence, &a.id).cmp(&(b.sequence, &b.id)));
-    questions
-}
-
-/// The share of the conversation's height the questions above the composer may take; a
-/// longer question scrolls inside it, so the composer is never pushed out of the window.
-const QUESTION_DOCK_MAX: f32 = 0.4;
-
-/// The oldest open question and a count of the rest, directly above the composer. Answering
-/// the oldest brings up the next. The rest can be listed to answer them first.
-fn question_dock(
-    ui: &mut Ui,
-    pane: &mut ConversationPane,
-    thread: &ThreadId,
-    questions: &[&QuestionView],
-    max_height: f32,
-    effects: &mut Vec<Effect>,
-) {
-    let Some(oldest) = questions.first() else {
-        return;
-    };
-    // The panel around this is as tall as the last frame's card, which the scroll area would
-    // otherwise take as its limit and never grow past; room for the scroll area and the
-    // button under it.
-    let spacing = ui.spacing();
-    ui.set_max_height(max_height + spacing.interact_size.y + spacing.item_spacing.y);
-    let rest = questions.len() - 1;
-    let shown = if pane.questions_expanded {
-        questions
-    } else {
-        std::slice::from_ref(oldest)
-    };
-    // Collapsed, the area is the oldest question's: its scroll offset must not carry over
-    // to the next question once this one is answered, which starts at its own title.
-    let scroll_key = if pane.questions_expanded {
-        (thread.as_str(), None)
-    } else {
-        (thread.as_str(), Some(oldest.id.as_str()))
-    };
-    egui::ScrollArea::vertical()
-        .id_salt(("question-dock", scroll_key))
-        .max_height(max_height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for question in shown {
-                question_card(ui, &mut pane.answers, thread, question, effects);
-            }
-        });
-    if rest > 0 {
-        let label = if pane.questions_expanded {
-            "Show the oldest question only".to_owned()
-        } else {
-            format!("{rest} more question(s) waiting")
-        };
-        if ui.add(ghost(label)).clicked() {
-            pane.questions_expanded = !pane.questions_expanded;
-        }
-    }
-}
-
-fn lead_routed_count(cache: &Cache, thread: &ThreadId) -> usize {
-    cache
-        .questions
-        .values()
-        .filter(|q| {
-            q.is_pending()
-                && matches!(&q.target, QuestionTarget::Lead { lead_thread, .. } if lead_thread == thread)
-        })
-        .count()
-}
-
-fn lead_routed_notice(count: usize) -> String {
-    format!(
-        "{count} lane question(s) wait for your answer here. Read them with lane_questions; they are not in your question list."
-    )
-}
-
 fn pending_approvals<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a ApprovalView> {
     cache
         .approvals
         .values()
         .filter(|a| &a.thread == thread && a.state == ApprovalState::Pending)
         .collect()
-}
-
-fn question_card(
-    ui: &mut Ui,
-    answers: &mut BTreeMap<String, String>,
-    thread: &ThreadId,
-    question: &QuestionView,
-    effects: &mut Vec<Effect>,
-) {
-    ui.push_id(("question", question.id.as_str()), |ui| {
-        request_card(ui, "Question for you", R_LG, |ui| {
-            ui.add(egui::Label::new(RichText::new(&question.title).strong()).wrap());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if question.blocking {
-                        "Work that depends on this answer is waiting"
-                    } else {
-                        "Optional answer"
-                    })
-                    .small()
-                    .color(palette().TEXT_MUTED),
-                )
-                .wrap(),
-            );
-            let draft = answers.entry(question.id.to_string()).or_default();
-            for option in &question.options {
-                if ui
-                    .add(egui::Button::selectable(draft == option, option).wrap())
-                    .clicked()
-                {
-                    *draft = option.clone();
-                }
-            }
-            ui.add(
-                egui::TextEdit::multiline(draft)
-                    .id_salt("answer-input")
-                    .hint_text("Type an answer (free text or pick an option)")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(2),
-            );
-            if ui
-                .add_enabled(
-                    !draft.trim().is_empty() && draft.len() <= MAX_ANSWER_BYTES,
-                    egui::Button::new("Send answer"),
-                )
-                .on_disabled_hover_text(if draft.len() > MAX_ANSWER_BYTES {
-                    "The answer is longer than 4096 bytes"
-                } else {
-                    "Type or pick an answer first"
-                })
-                .clicked()
-            {
-                effects.push(Effect::send(command(Command::Questions(
-                    QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-                        thread: thread.clone(),
-                        question_id: question.id.clone(),
-                        answer: draft.clone(),
-                        question_revision: question.routing_revision,
-                    }),
-                ))));
-            }
-        });
-    });
 }
 
 fn approval_card(
@@ -1797,7 +1656,8 @@ mod tests {
             "requester": {"run": run, "thread": thread, "root_run": format!("run-{thread}")},
             "target": target,
             "management_revision": "1", "routing_revision": "1", "blocking": true,
-            "title": id, "options": [], "revision": "1",
+            "group": {"id": format!("qgroup-{id}"), "title": id, "index": 0, "size": 1},
+            "heading": id, "body": id, "options": [], "revision": "1",
             "sequence": "1",
             "raised_by": {"actor": "agent", "agent_run_id": run, "surface": "none"},
         });
@@ -2090,30 +1950,29 @@ mod tests {
         }
     }
 
-    // Given: a lane's question routed to its lead, a lane question for the person,
-    //        and an answered lead-routed question
-    // Then: only the question for the person is offered, on the lane's thread; the
-    //       lead thread counts the open lead-routed one
+    // Given: a lane question the person can answer, and an answered one
+    // Then: only the open question for the person is offered, on the lane's thread
     #[test]
     fn only_questions_for_the_person_are_offered() {
-        let lead = serde_json::json!({"type": "lead", "payload": {"lead_thread": "lead", "lead_run": "run-lead"}});
         let mut cache = Cache::default();
         for question in [
-            question("routed", "lane", lead.clone(), false),
-            question("answered", "lane", lead, true),
+            question(
+                "answered",
+                "lane",
+                serde_json::json!({"type": "user"}),
+                true,
+            ),
             question("mine", "lane", serde_json::json!({"type": "user"}), false),
         ] {
             cache.questions.insert(question.id.to_string(), question);
         }
         let lane = ThreadId::new("lane").unwrap();
-        let lead_thread = ThreadId::new("lead").unwrap();
-        let offered: Vec<_> = open_questions(&cache, &lane)
+        let other = ThreadId::new("other").unwrap();
+        let offered: Vec<_> = questions::open_groups(&cache, &lane)
             .iter()
-            .map(|q| q.id.to_string())
+            .flat_map(|g| g.members.iter().map(|q| q.id.to_string()))
             .collect();
         assert_eq!(offered, ["mine"]);
-        assert!(open_questions(&cache, &lead_thread).is_empty());
-        assert_eq!(lead_routed_count(&cache, &lead_thread), 1);
-        assert_eq!(lead_routed_count(&cache, &lane), 0);
+        assert!(questions::open_groups(&cache, &other).is_empty());
     }
 }

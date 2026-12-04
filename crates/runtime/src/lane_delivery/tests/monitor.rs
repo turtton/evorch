@@ -1396,22 +1396,15 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
             f.finish(lane.root_run_id).await;
             let host = owned(&f, &lane);
             let root = lane.root_run_id.to_string();
-            let q = event_bus::UserQuestion {
-                id: "recover-lane-question".into(),
-                run_id: root.clone(),
-                root_run_id: root.clone(),
-                root_name: format!("chat:Orchestrator:{}", lane.thread_id),
-                recipient_run_ids: vec![],
-                title: "Recovery scope".into(),
-                options: vec![],
-                blocking: false,
-                answer: None,
-                answer_origin: None,
-                responder: None,
-                routing_revision: 0,
-                management_revision: None,
-                cancelled: false,
-            };
+            let q = event_bus::UserQuestion::new_single(
+                "recoverlanequestion",
+                &root,
+                &root,
+                &format!("chat:Orchestrator:{}", lane.thread_id),
+                "Recovery scope",
+                vec![],
+                false,
+            );
             let created = f
                 .storage
                 .handle()
@@ -1432,15 +1425,15 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
             };
             f.storage
                 .handle()
-                .mutate_lane_question(storage::lane_delivery::LaneQuestionMutation {
+                .mutate_lane_question_group(storage::lane_delivery::LaneGroupMutation {
                     lane_id: lane.lane_id.clone(),
-                    question_id: q.id.clone(),
+                    group_id: q.group_id.clone(),
                     lead_thread_id: "delivery-lead".into(),
                     expected_management_revision: 1,
                     expected_routing_revision: q.routing_revision,
                     operation_id: "recover-answer".into(),
-                    action: storage::lane_delivery::LaneQuestionAction::Answer {
-                        text: "continue".into(),
+                    action: storage::lane_delivery::LaneGroupAction::Answer {
+                        answers: vec![(q.id.clone(), "continue".into())],
                         origin: event_bus::AnswerOrigin::LaneLead {
                             run_id: lead.to_string(),
                             thread_id: "delivery-lead".into(),

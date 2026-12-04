@@ -10,25 +10,33 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Raised whenever a frame changes: 2 = chunked tool results, `queue_input`, `input_consumed`,
-/// `max_output_tokens` and `effort` in `start`; 3 = `session_id` and `resume` in `start`. A
-/// bundle built for another version is refused before anything is sent (no compatibility
-/// layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// `max_output_tokens` and `effort` in `start`; 3 = `session_id` and `resume` in `start`;
+/// 4 = user input as an ordered block stream (`input_begin`, `input_chunk`, `input_end`) in
+/// place of the text-only `turn` and `queue_input` frames. A bundle built for another version
+/// is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
 pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+/// The JSON-escaped size one chunk may reach. Control characters escape to six bytes, so
+/// a chunk within [`MAX_CHUNK_BYTES`] could still outgrow a frame; the chunker cuts on
+/// whichever limit comes first. Well below [`MAX_FRAME_BYTES`], which leaves the envelope.
+const MAX_CHUNK_ESCAPED_BYTES: usize = 3 * 1024 * 1024;
 /// Keep in sync with `MAX_RESULT_BYTES` in `result-stream.mjs`: the text and image
-/// data of one tool result. The host's own tools stay far below it (an image is at
-/// most 5,242,880 bytes as base64); a result above it is refused, never trimmed.
+/// data of one block stream (a tool result or a user input). The host's own tools stay
+/// far below it (an image is at most 5,242,880 bytes as base64); a stream above it is
+/// refused, never trimmed.
 pub const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 /// Keep in sync with `MAX_RESULT_BLOCKS` in `result-stream.mjs`.
 pub const MAX_RESULT_BLOCKS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("a tool result of {bytes} bytes in {blocks} blocks exceeds the bridge limits")]
-    ResultTooLarge { bytes: usize, blocks: usize },
+    #[error("a block stream of {bytes} bytes in {blocks} blocks exceeds the bridge limits")]
+    StreamTooLarge { bytes: usize, blocks: usize },
+    #[error("invalid block stream: {0}")]
+    InvalidStream(String),
     #[error("bridge frame length {0} is outside 1..={MAX_FRAME_BYTES}")]
     BadLength(u32),
     #[error("bridge pipe ended inside a frame")]
@@ -39,7 +47,9 @@ pub enum ProtocolError {
     Io(#[from] std::io::Error),
 }
 
-/// One tool-result content block in the MCP shape the bridge hands back to the SDK.
+/// One content block: text or a base64 image. A tool result carries these in the MCP
+/// shape the bridge hands back to the SDK; a user input carries them, in order, into the
+/// SDK's user message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolContent {
@@ -53,7 +63,7 @@ pub enum ToolContent {
     },
 }
 
-/// The declared shape of one block of a streamed tool result.
+/// The declared shape of one block of a block stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlockHead {
     #[serde(rename = "type")]
@@ -103,20 +113,40 @@ pub struct StartFrame {
     pub relay_socket: String,
 }
 
+/// What an input stream is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// The user-side input that starts a turn.
+    Turn,
+    /// User-side input for the turn that is already running (it is waiting for tool
+    /// results). The bridge queues it with the SDK's `next` priority, so the Claude Code
+    /// process attaches it to its next inference, after the results.
+    Queue,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostFrame {
     Start(Box<StartFrame>),
-    Turn {
-        turn_id: String,
-        text: String,
+    /// A user input is a bounded stream of ordered text and image blocks (`input_begin`,
+    /// chunks, `input_end`), because one input can be larger than one frame. See
+    /// [`input_frames`]. Nothing reaches the SDK before the end.
+    InputBegin {
+        input: InputKind,
+        id: String,
+        blocks: Vec<BlockHead>,
     },
-    /// User-side text for the turn that is already running (it is waiting for tool
-    /// results). The bridge queues it with the SDK's `next` priority, so the Claude
-    /// Code process attaches it to its next inference, after the results.
-    QueueInput {
-        input_id: String,
-        text: String,
+    InputChunk {
+        id: String,
+        block: usize,
+        /// Bytes of this block that precede `data`: a chunk that is missing, repeated or
+        /// out of order does not start where the bridge expects it.
+        offset: usize,
+        data: String,
+    },
+    InputEnd {
+        id: String,
     },
     /// A host tool result is a bounded stream (`tool_result_begin`, chunks, `tool_result_end`),
     /// because one result can be larger than one frame. See [`tool_result_frames`].
@@ -128,6 +158,8 @@ pub enum HostFrame {
     ToolResultChunk {
         call_id: String,
         block: usize,
+        /// Bytes of this block that precede `data`.
+        offset: usize,
         data: String,
     },
     ToolResultEnd {
@@ -187,12 +219,12 @@ pub enum BridgeFrame {
         content: Vec<Value>,
         usage: Value,
     },
-    /// The SDK took the text of a [`HostFrame::QueueInput`] into an inference: the
+    /// The SDK took a queued [`InputKind::Queue`] input into an inference: the
     /// Claude Code process echoed it when it folded it into its next request.
     InputConsumed {
         input_id: String,
     },
-    /// An MCP call the SDK is now blocked on until [`HostFrame::ToolResult`].
+    /// An MCP call the SDK is now blocked on until its tool result stream ends.
     ToolCall {
         turn_id: Option<String>,
         call_id: String,
@@ -250,63 +282,309 @@ fn data(part: &ToolContent) -> &str {
     }
 }
 
+/// The bytes `c` takes inside a JSON string, as `serde_json` writes it.
+const fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Where the next chunk of `rest` ends: on a character boundary, within both
+/// [`MAX_CHUNK_BYTES`] of data and [`MAX_CHUNK_ESCAPED_BYTES`] once escaped.
+fn chunk_end(rest: &str) -> usize {
+    let (mut raw, mut escaped) = (0, 0);
+    for (at, c) in rest.char_indices() {
+        let (r, e) = (c.len_utf8(), escaped_len(c));
+        if raw + r > MAX_CHUNK_BYTES || escaped + e > MAX_CHUNK_ESCAPED_BYTES {
+            return at;
+        }
+        raw += r;
+        escaped += e;
+    }
+    rest.len()
+}
+
+/// One chunk of a block: where it starts in the block, and its data.
+struct Piece {
+    block: usize,
+    offset: usize,
+    data: String,
+}
+
+/// The declared heads and the ordered chunks of `content`. Content, order, MIME types
+/// are kept exactly; nothing is shortened.
+fn split_blocks(content: &[ToolContent]) -> Result<(Vec<BlockHead>, Vec<Piece>), ProtocolError> {
+    let bytes: usize = content.iter().map(|part| data(part).len()).sum();
+    if content.len() > MAX_RESULT_BLOCKS || bytes > MAX_RESULT_BYTES {
+        return Err(ProtocolError::StreamTooLarge {
+            bytes,
+            blocks: content.len(),
+        });
+    }
+    if content.is_empty() {
+        return Err(ProtocolError::InvalidStream("it has no block".to_owned()));
+    }
+    let mut heads = Vec::with_capacity(content.len());
+    let mut chunks = Vec::new();
+    for (block, part) in content.iter().enumerate() {
+        if let ToolContent::Image { data, mime_type } = part
+            && (data.is_empty() || mime_type.is_empty())
+        {
+            return Err(ProtocolError::InvalidStream(format!(
+                "image block {block} needs data and a MIME type"
+            )));
+        }
+        heads.push(BlockHead {
+            kind: match part {
+                ToolContent::Text { .. } => "text",
+                ToolContent::Image { .. } => "image",
+            },
+            mime_type: match part {
+                ToolContent::Text { .. } => None,
+                ToolContent::Image { mime_type, .. } => Some(mime_type.clone()),
+            },
+            length: data(part).len(),
+        });
+        let mut rest = data(part);
+        let mut offset = 0;
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at(chunk_end(rest));
+            chunks.push(Piece {
+                block,
+                offset,
+                data: head.to_owned(),
+            });
+            offset += head.len();
+            rest = tail;
+        }
+    }
+    Ok((heads, chunks))
+}
+
 /// The frames that carry one host tool result: its declared blocks, then the data of
 /// each block in chunks of at most [`MAX_CHUNK_BYTES`] (text is cut on character
 /// boundaries), then the end. Content, order, MIME types and `is_error` are kept
 /// exactly; nothing is shortened.
 ///
 /// # Errors
-/// The result is above [`MAX_RESULT_BYTES`] or [`MAX_RESULT_BLOCKS`].
+/// The result is empty, above [`MAX_RESULT_BYTES`] or [`MAX_RESULT_BLOCKS`], or has an
+/// image without data or MIME type.
 pub fn tool_result_frames(
     call_id: &str,
     content: &[ToolContent],
     is_error: bool,
 ) -> Result<Vec<HostFrame>, ProtocolError> {
-    let bytes: usize = content.iter().map(|part| data(part).len()).sum();
-    if content.is_empty() || content.len() > MAX_RESULT_BLOCKS || bytes > MAX_RESULT_BYTES {
-        return Err(ProtocolError::ResultTooLarge {
-            bytes,
-            blocks: content.len(),
-        });
-    }
+    let (blocks, chunks) = split_blocks(content)?;
     let mut frames = vec![HostFrame::ToolResultBegin {
         call_id: call_id.to_owned(),
         is_error,
-        blocks: content
-            .iter()
-            .map(|part| BlockHead {
-                kind: match part {
-                    ToolContent::Text { .. } => "text",
-                    ToolContent::Image { .. } => "image",
-                },
-                mime_type: match part {
-                    ToolContent::Text { .. } => None,
-                    ToolContent::Image { mime_type, .. } => Some(mime_type.clone()),
-                },
-                length: data(part).len(),
-            })
-            .collect(),
+        blocks,
     }];
-    for (block, part) in content.iter().enumerate() {
-        let mut rest = data(part);
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(MAX_CHUNK_BYTES);
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let (head, tail) = rest.split_at(cut);
-            frames.push(HostFrame::ToolResultChunk {
-                call_id: call_id.to_owned(),
-                block,
-                data: head.to_owned(),
-            });
-            rest = tail;
-        }
-    }
+    frames.extend(chunks.into_iter().map(|piece| HostFrame::ToolResultChunk {
+        call_id: call_id.to_owned(),
+        block: piece.block,
+        offset: piece.offset,
+        data: piece.data,
+    }));
     frames.push(HostFrame::ToolResultEnd {
         call_id: call_id.to_owned(),
     });
     Ok(frames)
+}
+
+/// The frames that carry one user input: its declared blocks, then the data of each
+/// block in chunks (text is cut on character boundaries), then the end. Order, content
+/// and MIME types are kept exactly; nothing is shortened.
+///
+/// # Errors
+/// The input is empty, above [`MAX_RESULT_BYTES`] or [`MAX_RESULT_BLOCKS`], has an image
+/// without data or MIME type, or is a queued input with no text and no image.
+pub fn input_frames(
+    kind: InputKind,
+    id: &str,
+    content: &[ToolContent],
+) -> Result<Vec<HostFrame>, ProtocolError> {
+    if id.is_empty() {
+        return Err(ProtocolError::InvalidStream("it has no id".to_owned()));
+    }
+    let (blocks, chunks) = split_blocks(content)?;
+    let mut frames = vec![HostFrame::InputBegin {
+        input: kind,
+        id: id.to_owned(),
+        blocks,
+    }];
+    frames.extend(chunks.into_iter().map(|piece| HostFrame::InputChunk {
+        id: id.to_owned(),
+        block: piece.block,
+        offset: piece.offset,
+        data: piece.data,
+    }));
+    frames.push(HostFrame::InputEnd { id: id.to_owned() });
+    validate_stream(&frames)?;
+    Ok(frames)
+}
+
+enum Part<'a> {
+    Begin(&'a [BlockHead]),
+    Chunk(usize, usize, &'a str),
+    End,
+}
+
+/// The stream a block-stream frame belongs to: which kind, its id and its part.
+fn stream_part(frame: &HostFrame) -> Option<(u8, &str, Part<'_>)> {
+    Some(match frame {
+        HostFrame::ToolResultBegin {
+            call_id, blocks, ..
+        } => (0, call_id, Part::Begin(blocks)),
+        HostFrame::ToolResultChunk {
+            call_id,
+            block,
+            offset,
+            data,
+        } => (0, call_id, Part::Chunk(*block, *offset, data)),
+        HostFrame::ToolResultEnd { call_id } => (0, call_id, Part::End),
+        HostFrame::InputBegin { id, blocks, .. } => (1, id, Part::Begin(blocks)),
+        HostFrame::InputChunk {
+            id,
+            block,
+            offset,
+            data,
+        } => (1, id, Part::Chunk(*block, *offset, data)),
+        HostFrame::InputEnd { id } => (1, id, Part::End),
+        _ => return None,
+    })
+}
+
+/// Checks that `frames` are exactly one complete block stream, the way the bridge will
+/// receive it: a begin that declares 1..=[`MAX_RESULT_BLOCKS`] blocks and at most
+/// [`MAX_RESULT_BYTES`], the chunks of each block in order and meeting the declared
+/// length exactly, then one end and nothing after it. A missing or repeated chunk, a
+/// chunk of another block or stream, a stream that stops before its end and a begin
+/// that is not first are refused here, so nothing of a broken stream is ever written.
+///
+/// # Errors
+/// [`ProtocolError::InvalidStream`] naming the first fault, or
+/// [`ProtocolError::StreamTooLarge`].
+pub fn validate_stream(frames: &[HostFrame]) -> Result<(), ProtocolError> {
+    let bad = |reason: String| Err(ProtocolError::InvalidStream(reason));
+    let mut frames = frames.iter().map(|frame| (frame, stream_part(frame)));
+    let Some((first, Some((kind, id, Part::Begin(heads))))) = frames.next() else {
+        return bad("it does not start with a begin frame".to_owned());
+    };
+    if id.is_empty() {
+        return bad("it has no id".to_owned());
+    }
+    let total: usize = heads.iter().map(|head| head.length).sum();
+    if heads.len() > MAX_RESULT_BLOCKS || total > MAX_RESULT_BYTES {
+        return Err(ProtocolError::StreamTooLarge {
+            bytes: total,
+            blocks: heads.len(),
+        });
+    }
+    if heads.is_empty() {
+        return bad("it declares no block".to_owned());
+    }
+    for (index, head) in heads.iter().enumerate() {
+        match head.kind {
+            "text" => {}
+            "image"
+                if head.length > 0 && head.mime_type.as_ref().is_some_and(|m| !m.is_empty()) => {}
+            other => {
+                return bad(format!(
+                    "block {index} ({other}) is not a text or a valid image"
+                ));
+            }
+        }
+    }
+    if let HostFrame::InputBegin {
+        input: InputKind::Queue,
+        ..
+    } = first
+        && heads
+            .iter()
+            .all(|head| head.kind == "text" && head.length == 0)
+    {
+        return bad("a queued input has no text and no image".to_owned());
+    }
+    let mut received = vec![0usize; heads.len()];
+    let mut ended = false;
+    for (_, part) in frames {
+        if ended {
+            return bad("a frame follows the end".to_owned());
+        }
+        let Some((frame_kind, frame_id, part)) = part else {
+            return bad("a frame that is not part of the stream".to_owned());
+        };
+        if frame_kind != kind || frame_id != id {
+            return bad(format!("a frame of stream {frame_id} inside stream {id}"));
+        }
+        match part {
+            Part::Begin(_) => return bad("the begin frame is repeated".to_owned()),
+            Part::Chunk(block, offset, data) => {
+                let current = received
+                    .iter()
+                    .zip(heads)
+                    .position(|(got, head)| *got < head.length);
+                if current != Some(block) {
+                    return bad(format!(
+                        "a chunk for block {block}, expected {}",
+                        current.map_or_else(|| "none".to_owned(), |c| c.to_string())
+                    ));
+                }
+                if offset != received[block] {
+                    return bad(format!(
+                        "a chunk of block {block} starts at byte {offset}, expected {}",
+                        received[block]
+                    ));
+                }
+                if data.is_empty() || data.len() > MAX_CHUNK_BYTES {
+                    return bad(format!(
+                        "a chunk of {} bytes is outside 1..={MAX_CHUNK_BYTES}",
+                        data.len()
+                    ));
+                }
+                received[block] += data.len();
+                if received[block] > heads[block].length {
+                    return bad(format!(
+                        "block {block} is longer than its declared {} bytes",
+                        heads[block].length
+                    ));
+                }
+            }
+            Part::End => {
+                if let Some(short) = received
+                    .iter()
+                    .zip(heads)
+                    .position(|(got, head)| *got < head.length)
+                {
+                    return bad(format!("it ends before block {short} is complete"));
+                }
+                ended = true;
+            }
+        }
+    }
+    if ended {
+        Ok(())
+    } else {
+        bad("it stops before its end frame".to_owned())
+    }
+}
+
+/// Validates `frames` as one block stream and encodes all of them. Either every frame
+/// fits and the whole stream is returned, or nothing is.
+///
+/// # Errors
+/// The stream is not a complete, in-order block stream within the limits, or a frame
+/// does not fit [`MAX_FRAME_BYTES`].
+pub fn encode_stream(frames: &[HostFrame]) -> Result<Vec<u8>, ProtocolError> {
+    validate_stream(frames)?;
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend(encode(frame)?);
+    }
+    Ok(bytes)
 }
 
 pub fn encode(frame: &HostFrame) -> Result<Vec<u8>, ProtocolError> {
@@ -470,7 +748,7 @@ mod tests {
         let value: Value = serde_json::from_slice(&encode(&frames[1]).unwrap()[4..]).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"type":"tool_result_chunk","call_id":"toolu_1","block":0,"data":"no"})
+            serde_json::json!({"type":"tool_result_chunk","call_id":"toolu_1","block":0,"offset":0,"data":"no"})
         );
         let bytes = encode(&frames[2]).unwrap();
         let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
@@ -539,8 +817,334 @@ mod tests {
         };
         assert!(matches!(
             tool_result_frames("c", &[big], false),
-            Err(ProtocolError::ResultTooLarge { .. })
+            Err(ProtocolError::StreamTooLarge { .. })
         ));
         assert!(tool_result_frames("c", &[], false).is_err());
+    }
+
+    // ---- user input as a block stream -------------------------------------------------
+
+    fn json(frame: &HostFrame) -> Value {
+        serde_json::from_slice(&encode(frame).unwrap()[4..]).unwrap()
+    }
+
+    /// Concatenates the chunks of every block of an input stream, checking that each
+    /// frame fits [`MAX_FRAME_BYTES`] and each chunk [`MAX_CHUNK_BYTES`].
+    fn reassemble(frames: &[HostFrame], blocks: usize) -> Vec<String> {
+        let mut out = vec![String::new(); blocks];
+        for frame in frames {
+            let bytes = encode(frame).expect("every frame fits MAX_FRAME_BYTES");
+            assert!(bytes.len() - 4 <= MAX_FRAME_BYTES);
+            if let HostFrame::InputChunk { block, data, .. } = frame {
+                assert!(data.len() <= MAX_CHUNK_BYTES);
+                out[*block].push_str(data);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_input_is_declared_then_streamed_in_the_node_side_shape() {
+        let content = [
+            ToolContent::Text {
+                text: "見て".into(),
+            },
+            ToolContent::Image {
+                data: "QUJD".into(),
+                mime_type: "image/png".into(),
+            },
+        ];
+        let frames = input_frames(InputKind::Queue, "q1", &content).unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            json(&frames[0]),
+            serde_json::json!({"type":"input_begin","input":"queue","id":"q1","blocks":[
+                {"type":"text","length":6},
+                {"type":"image","mimeType":"image/png","length":4},
+            ]})
+        );
+        assert_eq!(
+            json(&frames[1]),
+            serde_json::json!({"type":"input_chunk","id":"q1","block":0,"offset":0,"data":"見て"})
+        );
+        assert_eq!(
+            json(&frames[2]),
+            serde_json::json!({"type":"input_chunk","id":"q1","block":1,"offset":0,"data":"QUJD"})
+        );
+        assert_eq!(
+            json(&frames[3]),
+            serde_json::json!({"type":"input_end","id":"q1"})
+        );
+        let turn = input_frames(InputKind::Turn, "t1", &content[..1]).unwrap();
+        assert_eq!(json(&turn[0])["input"], "turn");
+    }
+
+    /// An input of 5,242,880 base64 bytes and 5 MB of text is above one frame (4 MiB).
+    #[test]
+    fn an_image_and_text_above_one_frame_cross_it_in_order_and_unchanged() {
+        let picture: String = ('A'..='Z').cycle().take(5_242_880).collect();
+        let text = format!("é{}", "😀日本語".repeat(500_000));
+        assert!(text.len() > MAX_FRAME_BYTES && picture.len() > MAX_FRAME_BYTES);
+        let content = [
+            ToolContent::Text {
+                text: "先頭".into(),
+            },
+            ToolContent::Image {
+                data: picture.clone(),
+                mime_type: "image/jpeg".into(),
+            },
+            ToolContent::Text { text: text.clone() },
+        ];
+        let frames = input_frames(InputKind::Turn, "t9", &content).unwrap();
+        let [first, image, long] = &reassemble(&frames, 3)[..] else {
+            panic!("three blocks")
+        };
+        assert_eq!(first, "先頭");
+        assert_eq!(image, &picture);
+        assert_eq!(
+            long, &text,
+            "UTF-8 is cut on character boundaries and kept whole"
+        );
+        let HostFrame::InputBegin { blocks, .. } = &frames[0] else {
+            panic!("begins first")
+        };
+        assert_eq!(blocks[1].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(blocks[2].length, text.len());
+        let order: Vec<usize> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                HostFrame::InputChunk { block, .. } => Some(*block),
+                _ => None,
+            })
+            .collect();
+        assert!(order.is_sorted(), "blocks are streamed in their order");
+        assert!(matches!(frames.last(), Some(HostFrame::InputEnd { .. })));
+        encode_stream(&frames).expect("a whole stream encodes");
+    }
+
+    /// A character that straddles the chunk limit moves whole into the next chunk.
+    #[test]
+    fn a_character_on_the_chunk_boundary_is_never_split() {
+        let text = format!("a{}", "😀".repeat(MAX_CHUNK_BYTES / 4 + 8));
+        let frames = input_frames(
+            InputKind::Turn,
+            "t1",
+            &[ToolContent::Text { text: text.clone() }],
+        )
+        .unwrap();
+        let chunks: Vec<&String> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                HostFrame::InputChunk { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert!(chunks.len() >= 2);
+        assert_eq!(
+            chunks[0].len(),
+            MAX_CHUNK_BYTES - 3,
+            "the straddling emoji moved on"
+        );
+        assert_eq!(chunks.iter().map(|c| c.as_str()).collect::<String>(), text);
+    }
+
+    /// Control characters escape to six bytes each: the chunk limit must hold for the
+    /// encoded frame, not only for the data.
+    #[test]
+    fn escaped_text_still_fits_every_frame() {
+        let text = "\u{1}\u{2}\"é".repeat(600_000);
+        let frames = input_frames(
+            InputKind::Queue,
+            "q1",
+            &[ToolContent::Text { text: text.clone() }],
+        )
+        .unwrap();
+        assert_eq!(reassemble(&frames, 1)[0], text);
+        encode_stream(&frames).expect("no frame outgrows MAX_FRAME_BYTES");
+    }
+
+    fn valid_stream() -> Vec<HostFrame> {
+        let content = [
+            ToolContent::Text {
+                text: "a".repeat(MAX_CHUNK_BYTES + 10),
+            },
+            ToolContent::Image {
+                data: "B".repeat(MAX_CHUNK_BYTES * 2),
+                mime_type: "image/png".into(),
+            },
+        ];
+        let frames = input_frames(InputKind::Turn, "t1", &content).unwrap();
+        assert_eq!(frames.len(), 1 + 2 + 2 + 1);
+        frames
+    }
+
+    fn assert_refused_before_any_byte(frames: &[HostFrame], why: &str) {
+        let error = encode_stream(frames).expect_err(why);
+        assert!(
+            matches!(error, ProtocolError::InvalidStream(_)),
+            "{why}: {error}"
+        );
+    }
+
+    #[test]
+    fn a_broken_stream_is_refused_before_a_byte_is_encoded_for_sending() {
+        let frames = valid_stream();
+        encode_stream(&frames).expect("the control stream is fine");
+
+        let mut missing = frames.clone();
+        missing.remove(2);
+        assert_refused_before_any_byte(&missing, "a chunk is missing");
+
+        let mut duplicated = frames.clone();
+        duplicated.insert(3, frames[2].clone());
+        assert_refused_before_any_byte(&duplicated, "a chunk is repeated");
+
+        let mut reordered = frames.clone();
+        reordered.swap(1, 2);
+        assert_refused_before_any_byte(&reordered, "chunks of a block are swapped");
+        let mut across = frames.clone();
+        across.swap(2, 3);
+        assert_refused_before_any_byte(&across, "blocks are interleaved out of order");
+
+        let mut gap = frames.clone();
+        gap.remove(3);
+        assert_refused_before_any_byte(&gap, "the first chunk of a block is missing");
+        let mut again = frames.clone();
+        again.insert(4, frames[3].clone());
+        assert_refused_before_any_byte(&again, "a chunk is repeated inside a block");
+        let mut turned = frames.clone();
+        turned.swap(3, 4);
+        assert_refused_before_any_byte(&turned, "two chunks of one block are swapped");
+
+        let mut no_end = frames.clone();
+        no_end.pop();
+        assert_refused_before_any_byte(&no_end, "the stream stops before its end (EOF)");
+        let mut cut_short = frames.clone();
+        cut_short.truncate(3);
+        assert_refused_before_any_byte(&cut_short, "the stream stops inside a block (EOF)");
+        assert_refused_before_any_byte(&frames[..1], "only a begin");
+        assert_refused_before_any_byte(&[], "nothing at all");
+
+        let mut early_end = frames.clone();
+        early_end.remove(5);
+        early_end.insert(3, HostFrame::InputEnd { id: "t1".into() });
+        assert_refused_before_any_byte(&early_end, "an end before the data is whole");
+
+        let mut after_end = frames.clone();
+        after_end.push(frames[1].clone());
+        assert_refused_before_any_byte(&after_end, "a chunk after the end");
+
+        let mut begin_twice = frames.clone();
+        begin_twice.insert(1, frames[0].clone());
+        assert_refused_before_any_byte(&begin_twice, "a second begin");
+
+        let mut headless = frames.clone();
+        headless.remove(0);
+        assert_refused_before_any_byte(&headless, "no begin");
+
+        let mut stranger = frames.clone();
+        stranger[2] = HostFrame::InputChunk {
+            id: "other".into(),
+            block: 0,
+            offset: 0,
+            data: "a".repeat(MAX_CHUNK_BYTES),
+        };
+        assert_refused_before_any_byte(&stranger, "a chunk of another stream");
+
+        let mut other_kind = frames.clone();
+        other_kind[2] = HostFrame::ToolResultChunk {
+            call_id: "t1".into(),
+            block: 0,
+            offset: 0,
+            data: "a".repeat(MAX_CHUNK_BYTES),
+        };
+        assert_refused_before_any_byte(&other_kind, "a tool-result chunk in an input stream");
+
+        let mut long = frames.clone();
+        long[1] = HostFrame::InputChunk {
+            id: "t1".into(),
+            block: 0,
+            offset: 0,
+            data: "a".repeat(MAX_CHUNK_BYTES),
+        };
+        long[2] = HostFrame::InputChunk {
+            id: "t1".into(),
+            block: 0,
+            offset: MAX_CHUNK_BYTES,
+            data: "a".repeat(11),
+        };
+        assert_refused_before_any_byte(&long, "a block longer than it declared");
+
+        let mut empty = frames;
+        empty[1] = HostFrame::InputChunk {
+            id: "t1".into(),
+            block: 0,
+            offset: 0,
+            data: String::new(),
+        };
+        assert_refused_before_any_byte(&empty, "a chunk without data");
+    }
+
+    #[test]
+    fn an_input_over_the_limits_or_without_content_is_refused_not_trimmed() {
+        let text = |n: usize| ToolContent::Text {
+            text: "x".repeat(n),
+        };
+        assert!(matches!(
+            input_frames(InputKind::Turn, "t", &[text(MAX_RESULT_BYTES + 1)]),
+            Err(ProtocolError::StreamTooLarge { .. })
+        ));
+        let many: Vec<ToolContent> = (0..=MAX_RESULT_BLOCKS).map(|_| text(1)).collect();
+        assert!(matches!(
+            input_frames(InputKind::Turn, "t", &many),
+            Err(ProtocolError::StreamTooLarge { .. })
+        ));
+        let at_the_limit = [text(MAX_RESULT_BYTES)];
+        assert!(input_frames(InputKind::Turn, "t", &at_the_limit).is_ok());
+        for refused in [
+            input_frames(InputKind::Turn, "t", &[]),
+            input_frames(InputKind::Turn, "", &[text(1)]),
+            input_frames(InputKind::Queue, "q", &[text(0)]),
+            input_frames(
+                InputKind::Turn,
+                "t",
+                &[ToolContent::Image {
+                    data: String::new(),
+                    mime_type: "image/png".into(),
+                }],
+            ),
+            input_frames(
+                InputKind::Turn,
+                "t",
+                &[ToolContent::Image {
+                    data: "QQ==".into(),
+                    mime_type: String::new(),
+                }],
+            ),
+        ] {
+            assert!(
+                matches!(refused, Err(ProtocolError::InvalidStream(_))),
+                "{refused:?}"
+            );
+        }
+        assert!(
+            input_frames(InputKind::Turn, "t", &[text(0)]).is_ok(),
+            "an empty turn text is still a turn"
+        );
+    }
+
+    #[test]
+    fn a_tool_result_stream_is_checked_the_same_way() {
+        let content = [ToolContent::Text {
+            text: "z".repeat(MAX_CHUNK_BYTES + 1),
+        }];
+        let frames = tool_result_frames("c", &content, false).unwrap();
+        encode_stream(&frames).expect("whole");
+        let mut missing = frames.clone();
+        missing.remove(1);
+        assert_refused_before_any_byte(&missing, "a result chunk is missing");
+        let mut no_end = frames;
+        no_end.pop();
+        assert_refused_before_any_byte(&no_end, "a result stream stops early");
     }
 }

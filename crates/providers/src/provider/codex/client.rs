@@ -57,6 +57,7 @@ pub fn run_derived_id(run_id: &str) -> String {
 /// A request that only names the model, for scopes of capabilities without a chat request.
 fn scope_probe(model: &str) -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: model.to_owned(),

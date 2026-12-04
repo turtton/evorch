@@ -19,7 +19,8 @@ use workbench_protocol::namespaces::{
     ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationEvent, ConversationQuery,
     ConversationReply, ExecutionEvent, ExecutionQuery, ExecutionReply, LifecycleEvent,
     LifecycleQuery, LifecycleReply, ProjectionEvent, ProjectionQuery, ProjectionReply,
-    QuestionsEvent, QuestionsQuery, QuestionsReply, WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
+    QuestionGroupContextQuery, QuestionsEvent, QuestionsQuery, QuestionsReply, WorkspaceEvent,
+    WorkspaceQuery, WorkspaceReply,
 };
 use workbench_protocol::{
     envelope::Provenance,
@@ -27,6 +28,7 @@ use workbench_protocol::{
     events::*,
     handshake::CoreStatus,
     ids::*,
+    limits::{MAX_QUESTION_CONTEXT_REPORTS, MAX_TITLE_BYTES},
     queries::{PageRequest, Query, QueryReply, ReadSnapshot, SnapshotPage},
     views::*,
     wire::*,
@@ -617,6 +619,8 @@ impl Projection {
             let mut observed = Vec::new();
             let mut approvals_closed = false;
             loop {
+                // The event carries whole questions by value, like the bus does.
+                #[allow(clippy::large_enum_variant)]
                 enum Change {
                     Event(Result<event_bus::Event, RecvError>),
                     Approval(Result<ApprovalSnapshot, tokio::sync::broadcast::error::RecvError>),
@@ -1205,6 +1209,7 @@ impl Projection {
             Query::Conversation(ConversationQuery::GetInputReceipts(q)) => q.page.cursor = None,
             Query::Questions(QuestionsQuery::ListQuestions(q))
             | Query::Approvals(ApprovalsQuery::ListApprovals(q)) => q.page.cursor = None,
+            Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(q)) => q.page.cursor = None,
             _ => {}
         }
         self.pager.page(
@@ -1326,7 +1331,15 @@ impl Projection {
         query: &Query,
         q: &QuestionsQuery,
     ) -> Result<QuestionsReply, WorkbenchError> {
-        let QuestionsQuery::ListQuestions(q) = q;
+        let q = match q {
+            QuestionsQuery::ListQuestions(q) => q,
+            QuestionsQuery::GetQuestionGroupContext(context) => {
+                return self.question_group_context(context);
+            }
+            QuestionsQuery::GetLegacyPendingQuestions(legacy) => {
+                return self.legacy_pending_questions(query, legacy);
+            }
+        };
         self.with_models(|m| {
             Ok(QuestionsReply::Questions(
                 self.page_of(
@@ -1343,6 +1356,98 @@ impl Projection {
                 )?,
             ))
         })
+    }
+
+    /// Where unanswered questions of the old format are stuck, one page at a time. Read from the
+    /// stored rows on every call, so a client that connects after the update sees them too.
+    /// A conversation is selected before the page is cut, so the bound is never what hides it.
+    fn legacy_pending_questions(
+        &self,
+        query: &Query,
+        legacy: &workbench_protocol::namespaces::LegacyPendingQuery,
+    ) -> Result<QuestionsReply, WorkbenchError> {
+        let stuck = self
+            .runtime
+            .with_storage_reader(|db| db.legacy_pending_questions())
+            .map_err(queries::storage_error)?
+            .unwrap_or_default();
+        let entries = stuck
+            .into_iter()
+            .map(
+                |row| workbench_protocol::views::LegacyPendingQuestionsEntry {
+                    thread: row.thread_id.and_then(|id| ThreadId::new(id).ok()),
+                    lane: row.lane_id.is_some(),
+                    count: row.count,
+                },
+            )
+            .filter(|entry| {
+                legacy
+                    .thread
+                    .as_ref()
+                    .is_none_or(|wanted| entry.thread.as_ref() == Some(wanted))
+            })
+            .collect::<Vec<_>>();
+        Ok(QuestionsReply::LegacyPending(self.page_of(
+            query,
+            entries,
+            &legacy.page,
+        )?))
+    }
+
+    /// The lane reports around one question group. Only a group the user can see is
+    /// readable: one that waits on a lead, or belongs to another conversation, is unknown here.
+    fn question_group_context(
+        &self,
+        context: &QuestionGroupContextQuery,
+    ) -> Result<QuestionsReply, WorkbenchError> {
+        let visible = self.with_models(|m| {
+            Ok(m.questions.values().any(|view| {
+                view.group.id == context.group_id
+                    && view.requester.thread == context.thread
+                    && view.target == QuestionTarget::User
+            }))
+        })?;
+        if !visible {
+            return Err(queries::error(
+                ErrorCode::NotFound,
+                "unknown question group",
+            ));
+        }
+        let reports = self
+            .runtime
+            .with_storage_reader(|db| db.question_group_reports(context.group_id.as_str()))
+            .map_err(queries::storage_error)?
+            .flatten();
+        let reports = reports
+            .map(|found| {
+                let lane_thread = ThreadId::new(&found.lane_thread_id).ok();
+                found
+                    .reports
+                    .into_iter()
+                    .filter_map(|row| {
+                        Some(QuestionContextReport {
+                            lane_thread: lane_thread.clone()?,
+                            seq: Sequence(row.report.report_seq),
+                            placement: if row.after {
+                                QuestionContextPlacement::After
+                            } else {
+                                QuestionContextPlacement::Before
+                            },
+                            explicit: row.explicit,
+                            summary: queries::protected_text(&row.report.summary, MAX_TITLE_BYTES),
+                            created_at: UnixMillis(
+                                (row.report.created_at_ns.max(0) / 1_000_000) as u64,
+                            ),
+                        })
+                    })
+                    .take(MAX_QUESTION_CONTEXT_REPORTS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(QuestionsReply::GroupContext(QuestionGroupContextView {
+            group: context.group_id.clone(),
+            reports,
+        }))
     }
 
     /// The approval input is read by the host, which owns the registry check.

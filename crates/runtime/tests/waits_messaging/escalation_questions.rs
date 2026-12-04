@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::SingleQuestion as _;
 
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::FinishReason;
@@ -15,7 +16,7 @@ fn ask() -> providers::ChatResponse {
     tool_response(
         "ask",
         "ask_user",
-        serde_json::json!({"questions":[{"title":"Required scope"}]}),
+        serde_json::json!({"title":"Required scope","questions":[{"heading":"Required scope","body":"Required scope"}]}),
     )
 }
 fn escalate() -> providers::ChatResponse {

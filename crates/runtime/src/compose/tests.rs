@@ -31,6 +31,7 @@ mod output_limit_refresh;
 mod output_limits;
 mod preference;
 mod responses_replay;
+mod sdk_boundary;
 mod speed;
 mod structured;
 mod switch;
@@ -225,6 +226,7 @@ async fn complete(model: &RoutedModel, run_id: &str) -> Result<ChatResponse, Run
     model
         .complete(
             &AgentInvocationContext {
+                sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
                 btw: None,

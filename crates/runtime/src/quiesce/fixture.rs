@@ -76,6 +76,7 @@ impl AgentModel for GateModel {
             affinity_key: invocation.run_id.clone(),
             replay: None,
             request: ChatRequest {
+                sdk_boundary: None,
                 model: "test".into(),
                 messages: messages.to_vec(),
                 tools: tools.to_vec(),

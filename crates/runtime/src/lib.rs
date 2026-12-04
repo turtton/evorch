@@ -92,6 +92,7 @@ mod sandbox_settings;
 mod scheduled_reminders;
 pub mod scope;
 pub mod scratch;
+mod sdk_boundary;
 pub mod self_improvement;
 pub mod setup;
 pub mod skill;
@@ -150,9 +151,9 @@ pub use run::{
 };
 pub use run_store::{RunStore, RunStoreOpenError};
 pub use runtime::{
-    AgentRuntime, AnswerOutcome, AnswerQuestionError, ChatResumeObservation,
-    ColdComponentRejection, ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority,
-    FollowUpStatus, FollowUpWithdrawalError, HostSkill, PausedRecoveryComponent,
+    AgentRuntime, AnswerQuestionError, ChatResumeObservation, ColdComponentRejection,
+    ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority, FollowUpStatus,
+    FollowUpWithdrawalError, GroupAnswerOutcome, HostSkill, PausedRecoveryComponent,
     ProjectModelResolver, ProjectSlugResolver, RecoveryClaimHandle, RecoveryCleanupHandle,
     RecoveryCleanupState, RecoveryModels, RunWait, SandboxFactory, WeakAgentRuntime,
     WorkspaceMounts, production_executor, production_executor_with_config,

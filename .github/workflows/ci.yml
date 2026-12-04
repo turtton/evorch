@@ -876,6 +876,7 @@ jobs:
           set -o pipefail
           scripts/tests/test_nix_build_scope.sh
           scripts/tests/test_nix_build_verdict.sh
+          scripts/tests/test_setup_attic.sh
           scripts/nix-build-scope.sh | tee -a "$GITHUB_OUTPUT"
       # Pull requests without Nix-affecting changes run this instead of the
       # package build. The toolchain comes from the rust-toolchain action (the
@@ -925,11 +926,13 @@ jobs:
           tags: tag:nix
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
       - name: Setup attic client
-        run: |
-          nix run --inputs-from . nixpkgs#attic-client -- login --set-default home https://attic.taile2777.ts.net "$ATTIC_TOKEN"
-          nix run --inputs-from . nixpkgs#attic-client -- use home
+        run: scripts/setup-attic.sh
         env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          ATTIC_TOKEN: ${{ github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || '' }}
+          ATTIC_PR_TOKEN: ${{ github.event_name == 'pull_request' && secrets.ATTIC_PR_TOKEN || '' }}
+          ATTIC_PR_CACHE: ${{ vars.ATTIC_PR_CACHE }}
       - name: Build patched attic client
         run: |
           # Build on PRs too so changes to the upload timeout patch are checked.
@@ -937,7 +940,7 @@ jobs:
       - name: Build CLI dependencies
         run: nix build -L .#evorch-deps --out-link ./result-deps
       - name: Cache PR CLI dependencies in attic
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && env.ATTIC_PUSH_CACHE != ''
         run: |
           # Cache completed deps before later builds can fail or be cancelled.
           if ! ATTIC_PUSH_ATTEMPTS=1 ATTIC_PUSH_TIMEOUT=290s scripts/push-attic.sh ./result-deps; then
@@ -946,7 +949,7 @@ jobs:
       - name: Build CEF dependencies
         run: nix build -L .#evorch-gui-cef-deps --out-link ./result-cef-deps
       - name: Cache PR CEF dependencies in attic
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && env.ATTIC_PUSH_CACHE != ''
         run: |
           if ! ATTIC_PUSH_ATTEMPTS=1 ATTIC_PUSH_TIMEOUT=290s scripts/push-attic.sh ./result-cef-deps; then
             echo "::warning::PR CEF dependency upload failed or timed out; continuing the build"
@@ -988,11 +991,13 @@ jobs:
           tags: tag:nix
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
       - name: Setup attic client
-        run: |
-          nix run --inputs-from . nixpkgs#attic-client -- login --set-default home https://attic.taile2777.ts.net "$ATTIC_TOKEN"
-          nix run --inputs-from . nixpkgs#attic-client -- use home
+        run: scripts/setup-attic.sh
         env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          ATTIC_TOKEN: ${{ github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || '' }}
+          ATTIC_PR_TOKEN: ${{ github.event_name == 'pull_request' && secrets.ATTIC_PR_TOKEN || '' }}
+          ATTIC_PR_CACHE: ${{ vars.ATTIC_PR_CACHE }}
       - name: Build and smoke-test the evorch-core package in the Nix sandbox
         run: nix build -L .#evorch-core --out-link ./result-core
       # Only main uploads; scripts/push-attic.sh runs the client at

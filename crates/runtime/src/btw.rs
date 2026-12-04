@@ -380,6 +380,7 @@ impl BtwPublisher {
         let mut request = request.clone();
         request.output_schema = None;
         request.tool_choice = None;
+        request.sdk_boundary = None;
         let mut state = self.slot.lock();
         state.generation += 1;
         let generation = state.generation;

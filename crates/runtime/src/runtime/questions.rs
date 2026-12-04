@@ -2,23 +2,11 @@
 use crate::{AgentRuntime, RunId};
 use event_bus::{AgentRunPhase, AnswerOrigin, Event, ToolEvent, UserQuestion};
 use storage::{
-    AnswerMode, StorageError,
+    StorageError,
     lane_delivery::{LaneQuestionCreated, QuestionCapacityBlocked},
 };
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct QuestionPrompt {
-    pub title: String,
-    #[serde(default)]
-    pub options: Vec<String>,
-    #[serde(default = "blocking_default")]
-    pub blocking: bool,
-}
-
-fn blocking_default() -> bool {
-    true
-}
+pub(crate) use event_bus::QuestionPrompt;
 
 #[cfg(test)]
 #[path = "questions_tests.rs"]
@@ -31,6 +19,8 @@ mod forwarding;
 #[path = "questions/lane_tests.rs"]
 mod lane_tests;
 pub(crate) mod routing;
+#[cfg(test)]
+pub(crate) mod single_tests;
 
 /// How [`AgentRuntime::wait_or_blocked_on_user`] ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,22 +31,62 @@ pub enum RunWait {
     BlockedOnUser(Vec<UserQuestion>),
 }
 
-/// How an answer submitted with [`AgentRuntime::answer_user_question_if_pending`] ended.
+/// How a group answer submitted with [`AgentRuntime::answer_user_question_group_from_host`]
+/// ended. In both cases the answers are stored; `delivery_error` reports only that a live
+/// recipient could not be updated afterwards, which never asks the submitter to answer again.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnswerOutcome {
-    /// This call stored the answer.
-    Recorded(Box<UserQuestion>),
-    /// The question had been answered before this call, by anyone and with any text,
-    /// and nothing was stored.
-    AlreadyAnswered,
+pub enum GroupAnswerOutcome {
+    /// This call stored every answer.
+    Recorded {
+        questions: Vec<UserQuestion>,
+        delivery_error: Option<String>,
+    },
+    /// Every question already held exactly these answers from the same answerer; nothing
+    /// was stored.
+    Repeated {
+        questions: Vec<UserQuestion>,
+        delivery_error: Option<String>,
+    },
+}
+
+impl GroupAnswerOutcome {
+    pub fn into_questions(self) -> Vec<UserQuestion> {
+        match self {
+            Self::Recorded { questions, .. } | Self::Repeated { questions, .. } => questions,
+        }
+    }
+    pub fn questions(&self) -> &[UserQuestion] {
+        match self {
+            Self::Recorded { questions, .. } | Self::Repeated { questions, .. } => questions,
+        }
+    }
+    pub fn delivery_error(&self) -> Option<&str> {
+        match self {
+            Self::Recorded { delivery_error, .. } | Self::Repeated { delivery_error, .. } => {
+                delivery_error.as_deref()
+            }
+        }
+    }
 }
 
 /// An answer failure, preserving ownership errors for host refusal classification.
+/// Nothing was stored for any of them.
 #[derive(Debug, thiserror::Error)]
 pub enum AnswerQuestionError {
-    /// The question was cancelled by offline maintenance: terminal, never answered.
+    /// The group was cancelled by offline maintenance: terminal, never answered.
     #[error("question cancelled: it was closed without an answer and can no longer be answered")]
     Cancelled,
+    #[error("unknown question group")]
+    Unknown,
+    /// Answered before, differently or by another answerer.
+    #[error("question group was already answered")]
+    AlreadyAnswered,
+    /// The routing changed since the submitter looked; the group has to be read again.
+    #[error("{0}")]
+    Stale(#[source] StorageError),
+    /// Storage refused or failed; nothing was stored.
+    #[error(transparent)]
+    Storage(StorageError),
     #[error("{0}")]
     Failed(String),
 }
@@ -126,6 +156,8 @@ impl AgentRuntime {
         }
     }
 
+    /// Creates a group of one question. For callers that ask a single thing: the
+    /// question text is also the group's title.
     pub fn request_user_question(
         &self,
         run: RunId,
@@ -171,11 +203,17 @@ impl AgentRuntime {
         blocking: bool,
         binding: event_bus::lane::LaneDeliveryBinding,
     ) -> Result<LaneQuestionCreated, String> {
+        let mut heading_end = title.len().min(128);
+        while !title.is_char_boundary(heading_end) {
+            heading_end -= 1;
+        }
         Ok(
             match self.request_questions_with_binding(
                 run,
+                title.clone(),
                 vec![QuestionPrompt {
-                    title,
+                    heading: title[..heading_end].to_owned(),
+                    body: title,
                     options,
                     blocking,
                 }],
@@ -191,15 +229,18 @@ impl AgentRuntime {
         )
     }
 
-    /// Model-facing creation: all questions share a requester and a durable commit.
-    pub(crate) fn request_user_questions(
+    /// Model-facing creation: one `ask_user` call is one group with one requester and
+    /// one durable commit.
+    pub fn request_user_questions(
         &self,
         run: RunId,
+        group_title: String,
         prompts: Vec<QuestionPrompt>,
     ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
         let _retention_admission = self.retention_run_admission(run);
         self.request_questions_with_binding(
             run,
+            group_title,
             prompts,
             routing::LaneQuestionBindingSource::lane_question_binding(self),
         )
@@ -208,6 +249,7 @@ impl AgentRuntime {
     fn request_questions_with_binding(
         &self,
         run: RunId,
+        group_title: String,
         prompts: Vec<QuestionPrompt>,
         binding: event_bus::lane::LaneDeliveryBinding,
     ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
@@ -227,42 +269,24 @@ impl AgentRuntime {
                 }
             }
         };
-        let questions = prompts
-            .into_iter()
-            .map(
-                |QuestionPrompt {
-                     title,
-                     options,
-                     blocking,
-                 }| {
-                    let mut random = [0_u8; 16];
-                    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
-                    let id = format!(
-                        "question-{}",
-                        random
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>()
-                    );
-                    Ok(UserQuestion {
-                        responder: None,
-                        routing_revision: 0,
-                        management_revision: None,
-                        id,
-                        run_id: run.to_string(),
-                        root_run_id: root.to_string(),
-                        root_name: name.clone(),
-                        recipient_run_ids: Vec::new(),
-                        title,
-                        options,
-                        blocking,
-                        answer: None,
-                        answer_origin: None,
-                        cancelled: false,
-                    })
-                },
+        let at_ns = crate::run_store::review_time_ns();
+        let questions = {
+            let mut random = [0_u8; 16];
+            getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+            let nonce = random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            UserQuestion::new_group(
+                &nonce,
+                &run.to_string(),
+                &root.to_string(),
+                &name,
+                &group_title,
+                at_ns,
+                prompts,
             )
-            .collect::<Result<Vec<_>, String>>()?;
+        };
         self.validate_run_mutation(run).map_err(|e| e.to_string())?;
         let lane = {
             let entry = self.entry(run).map_err(|e| e.to_string())?;
@@ -285,7 +309,6 @@ impl AgentRuntime {
                 None
             }
         };
-        let at_ns = crate::run_store::review_time_ns();
         let questions = if let Some(lane) = lane {
             let lane_thread = lane.thread_id.clone();
             let requester = event_bus::lane::QuestionRequester {
@@ -329,8 +352,8 @@ impl AgentRuntime {
         for question in &questions {
             self.cache_wait_question(question);
         }
+        self.queue_subagent_question(&questions);
         for question in &questions {
-            self.queue_subagent_question(question);
             self.shared
                 .bus
                 .emit(Event::new(ToolEvent::UserQuestionUpdated {
@@ -371,29 +394,34 @@ impl AgentRuntime {
         )
     }
 
-    /// Answer a direct child's question without granting any tool permission.
-    /// The host-facing answer API remains the only way to answer root questions.
-    /// If the child is finalizing, wait for cleanup before continuing its history.
-    pub async fn answer_subagent_question(
+    /// Answer every question of a direct child's group without granting any tool
+    /// permission. The host-facing answer API remains the only way to answer root
+    /// questions. If the child is finalizing, wait for cleanup before continuing its
+    /// history. The child continues once for the whole group, not once per question.
+    pub async fn answer_subagent_question_group(
         &self,
         caller: RunId,
-        id: &str,
-        answer: &str,
-    ) -> Result<UserQuestion, String> {
+        group_id: &str,
+        answers: &[(String, String)],
+    ) -> Result<Vec<UserQuestion>, String> {
         let _retention_admission = self.retention_run_admission(caller);
-        let (child, question) = self.persist_subagent_answer(caller, id, answer)?;
-        self.resume_answered_child(caller, child, &question)
+        let (child, outcome) = self.persist_subagent_answer(caller, group_id, answers)?;
+        let questions = outcome.into_questions();
+        // A repeated answer still drives the continuation: it is how a saved answer
+        // whose continuation failed is recovered, and a child that already holds the
+        // answers in its history is left alone.
+        self.resume_answered_child(caller, child, &questions[0])
             .await
             .map_err(|error| error.to_string())?;
-        Ok(question)
+        Ok(questions)
     }
 
     fn persist_subagent_answer(
         &self,
         caller: RunId,
-        id: &str,
-        answer: &str,
-    ) -> Result<(RunId, UserQuestion), String> {
+        group_id: &str,
+        answers: &[(String, String)],
+    ) -> Result<(RunId, GroupAnswerOutcome), String> {
         let store = self
             .shared
             .run_store
@@ -405,21 +433,33 @@ impl AgentRuntime {
             .restore_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let question = self.user_question(id)?.ok_or("unknown question")?;
-        self.deny_deleted_run(&question.run_id)
+        let group = self
+            .user_question_group(group_id)?
+            .ok_or("unknown question group")?;
+        self.deny_deleted_run(&group[0].run_id)
             .map_err(|deleted| deleted.to_string())?;
-        let child = crate::meta::parse_run_id(&question.run_id)?;
+        let child = crate::meta::parse_run_id(&group[0].run_id)?;
         self.validate_question_parent(caller, child)?;
         self.validate_run_mutation(caller)
             .map_err(|e| e.to_string())?;
-        let question = self.answer_question(
-            id,
-            answer,
-            AnswerOrigin::ParentAgent {
-                answered_by_run_id: caller.to_string(),
-            },
-        )?;
-        Ok((child, question))
+        let items = answers
+            .iter()
+            .map(|(question_id, answer)| storage::GroupAnswerItem {
+                question_id: question_id.clone(),
+                answer: answer.clone(),
+                expected_routing_revision: None,
+            })
+            .collect::<Vec<_>>();
+        let outcome = self
+            .answer_group_with_origin(
+                group_id,
+                &items,
+                AnswerOrigin::ParentAgent {
+                    answered_by_run_id: caller.to_string(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok((child, outcome))
     }
 
     fn validate_question_parent(&self, caller: RunId, child: RunId) -> Result<(), String> {
@@ -457,94 +497,61 @@ impl AgentRuntime {
             .map_err(|e| e.to_string())
     }
 
-    /// Host-facing answer API. A live run must still have current mutation authority.
-    /// Offline answers are persisted for explicit conversation resumption, never replaying tools.
-    pub fn answer_user_question(&self, id: &str, answer: &str) -> Result<UserQuestion, String> {
-        let _retention_admission = self.retention_admission();
-        self.answer_question(
-            id,
-            answer,
-            AnswerOrigin::Host {
-                channel: Default::default(),
-            },
-        )
+    /// The questions of one `ask_user` call in slot order; `None` for an unknown group.
+    pub fn user_question_group(&self, group_id: &str) -> Result<Option<Vec<UserQuestion>>, String> {
+        self.shared
+            .run_store
+            .get()
+            .ok_or("question storage is not configured")?
+            .user_question_group(group_id)
+            .map_err(|e| e.to_string())
     }
 
-    /// Host-facing answer API for a caller that must not answer a question twice. Unlike
-    /// [`Self::answer_user_question`], an earlier answer is reported as
-    /// [`AnswerOutcome::AlreadyAnswered`] even when it has the same text, so the caller
-    /// knows it did not give the answer the run receives. The decision is made by the
-    /// storage write itself, not by a check before it, so an answer that lands at the
-    /// same time cannot be mistaken for this one. Every other failure stays an `Err`.
+    /// Host-facing answer API: every question of a group in one call, or none. A live run
+    /// must still have current mutation authority. Offline answers are persisted for
+    /// explicit conversation resumption, never replaying tools.
+    ///
+    /// The result separates what was saved from what could be delivered: once the
+    /// answers are committed, a failed reflection to a live recipient is reported in
+    /// the outcome and never as a failed answer.
     ///
     /// # Errors
-    /// Unknown question, missing storage, a stale or unavailable mutation authority,
-    /// and persistence failures.
-    pub fn answer_user_question_if_pending(
+    /// Unknown group, a set of answers that is not exactly the group, a stale routing
+    /// revision, a cancelled or differently answered group, missing storage and
+    /// persistence failures. Nothing is stored for any of them.
+    pub fn answer_user_question_group_from_host(
         &self,
-        id: &str,
-        answer: &str,
-    ) -> Result<AnswerOutcome, String> {
+        group_id: &str,
+        answers: &[storage::GroupAnswerItem],
+    ) -> Result<GroupAnswerOutcome, AnswerQuestionError> {
         let _retention_admission = self.retention_admission();
-        self.answer_user_question_if_pending_from_host(id, answer)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Like [`Self::answer_user_question_if_pending`], also fencing the submitting
-    /// host when the requester is offline. Caller and recipients share a single
-    /// generation snapshot per ownership registry; callers must not hold a
-    /// separate registry read guard around this operation.
-    ///
-    /// Ownership failures remain typed so the host can distinguish a refused
-    /// authority check from a question or persistence failure.
-    pub fn answer_user_question_if_pending_from_host(
-        &self,
-        id: &str,
-        answer: &str,
-    ) -> Result<AnswerOutcome, AnswerQuestionError> {
-        let _retention_admission = self.retention_admission();
-        self.answer_question_with_mode(
-            id,
-            answer,
+        self.answer_group_with_origin(
+            group_id,
+            answers,
             AnswerOrigin::Host {
                 channel: Default::default(),
             },
-            AnswerMode::FirstOnly,
         )
     }
 
-    fn answer_question(
+    fn answer_group_with_origin(
         &self,
-        id: &str,
-        answer: &str,
+        group_id: &str,
+        items: &[storage::GroupAnswerItem],
         origin: AnswerOrigin,
-    ) -> Result<UserQuestion, String> {
-        match self
-            .answer_question_with_mode(id, answer, origin, AnswerMode::Idempotent)
-            .map_err(|error| error.to_string())?
-        {
-            AnswerOutcome::Recorded(question) => Ok(*question),
-            AnswerOutcome::AlreadyAnswered => Err("question already answered".into()),
-        }
-    }
-
-    fn answer_question_with_mode(
-        &self,
-        id: &str,
-        answer: &str,
-        origin: AnswerOrigin,
-        mode: AnswerMode,
-    ) -> Result<AnswerOutcome, AnswerQuestionError> {
+    ) -> Result<GroupAnswerOutcome, AnswerQuestionError> {
         // Only a host answer is the user's word and becomes review evidence; a
         // parent agent's answer never does, whatever it relays.
         let trusted_user = origin
             == AnswerOrigin::Host {
                 channel: Default::default(),
             };
-        let question = self.user_question(id)?.ok_or("unknown question")?;
-        if question.cancelled {
+        let members = self
+            .user_question_group(group_id)?
+            .ok_or(AnswerQuestionError::Unknown)?;
+        if members.iter().any(|question| question.cancelled) {
             // Before any evidence, routing or idempotent-retry handling: a cancelled
-            // question is not an answered one, whatever was sent earlier.
+            // group is not an answered one, whatever was sent earlier.
             return Err(AnswerQuestionError::Cancelled);
         }
         let store = self
@@ -552,12 +559,19 @@ impl AgentRuntime {
             .run_store
             .get()
             .ok_or("question storage is not configured")?;
-        let recipients = self.handoff_answer_recipients(
-            &question,
-            store
-                .user_question_recipients(id)
-                .map_err(|e| e.to_string())?,
-        )?;
+        let mut recipients: Vec<String> = Vec::new();
+        for member in &members {
+            for recipient in self.handoff_answer_recipients(
+                member,
+                store
+                    .user_question_recipients(&member.id)
+                    .map_err(|e| e.to_string())?,
+            )? {
+                if !recipients.contains(&recipient) {
+                    recipients.push(recipient);
+                }
+            }
+        }
         // Serialize host evidence writes and resync with the same map fence as chat.
         let reviews = self
             .shared
@@ -590,63 +604,82 @@ impl AgentRuntime {
                 .map_err(|error| error.to_string())
         };
         // Re-read under the fence: a concurrent identical host answer must not be
-        // reflected twice. Plan A fences conflicting answers through the writer's
-        // checked UPDATE of the answer (not recipient-specific UPDATEs), atomically
-        // with evidence. The synced/resync protocol below repairs live recipients
-        // after a failed post-commit reflection; an unsynced context cannot approve.
-        let question = store
-            .user_question(id)
+        // reflected twice. The writer's checked UPDATEs fence conflicting answers,
+        // atomically with the evidence. The synced/resync protocol below repairs live
+        // recipients after a failed post-commit reflection; an unsynced context cannot
+        // approve.
+        let members = store
+            .user_question_group(group_id)
             .map_err(|error| error.to_string())?
-            .ok_or("question disappeared")?;
-        // Even an identical retry must not bypass the canonical responder check
-        // after a different responder answered. No evidence is written here.
-        if question.answer.is_some()
-            && store
-                .handle
-                .lane_question_routing(id.into())
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {
-            let checked = store
-                .handle
-                .answer_user_question_with_mode(id, answer, &origin, mode);
-            if matches!(checked, Err(StorageError::QuestionAlreadyAnswered)) {
-                return Ok(AnswerOutcome::AlreadyAnswered);
-            }
-            if matches!(checked, Err(StorageError::QuestionCancelled)) {
-                return Err(AnswerQuestionError::Cancelled);
-            }
-            checked.map_err(|e| e.to_string())?;
-        }
-        if mode == AnswerMode::FirstOnly && question.answer.is_some() {
-            return Ok(AnswerOutcome::AlreadyAnswered);
-        }
-        if question.answer.as_deref() == Some(answer) {
+            .ok_or("question group disappeared")?;
+        let answered = members
+            .iter()
+            .filter(|question| question.answer.is_some())
+            .count();
+        let repeated = |this: &Self, questions: Vec<UserQuestion>| {
+            let mut delivery_error = None;
             let mut repaired = false;
             for (_, review) in &targets {
                 if !review.stamp().synced {
-                    resync(review)?;
-                    repaired = true;
+                    match resync(review) {
+                        Ok(()) => repaired = true,
+                        Err(error) => delivery_error = Some(error),
+                    }
                 }
             }
-            // A failed post-commit reflection may not have published the answer.
-            self.cache_wait_question(&question);
+            // A failed post-commit reflection may not have published the answers.
+            for question in &questions {
+                this.cache_wait_question(question);
+            }
             if repaired {
-                self.shared
-                    .bus
-                    .emit(Event::new(ToolEvent::UserQuestionUpdated {
-                        question: question.clone(),
-                    }));
-                self.shared
+                for question in &questions {
+                    this.shared
+                        .bus
+                        .emit(Event::new(ToolEvent::UserQuestionUpdated {
+                            question: question.clone(),
+                        }));
+                }
+                this.shared
                     .question_version
                     .send_modify(|version| *version = version.wrapping_add(1));
             }
-            return Ok(AnswerOutcome::Recorded(Box::new(question)));
+            GroupAnswerOutcome::Repeated {
+                questions,
+                delivery_error,
+            }
+        };
+        let map_storage = |error: StorageError| match error {
+            StorageError::QuestionAlreadyAnswered => AnswerQuestionError::AlreadyAnswered,
+            StorageError::QuestionCancelled => AnswerQuestionError::Cancelled,
+            StorageError::StaleRevision { .. } => AnswerQuestionError::Stale(error),
+            other => AnswerQuestionError::Storage(other),
+        };
+        if answered == members.len() {
+            // Even an identical retry must not bypass the canonical responder check
+            // after a different responder answered. No evidence is written here.
+            return match store
+                .handle
+                .answer_user_question_group(group_id, items, &origin, &[])
+                .map_err(map_storage)?
+            {
+                storage::GroupAnswered::Repeated(questions) => Ok(repeated(self, questions)),
+                storage::GroupAnswered::Saved(_) => {
+                    Err("a fully answered group stored an answer".into())
+                }
+            };
         }
+        let by_id = items
+            .iter()
+            .map(|item| (item.question_id.as_str(), item.answer.as_str()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut evidence = Vec::new();
         if trusted_user {
-            let evidence = recipients
-                .iter()
-                .map(|recipient| {
+            for question in &members {
+                let Some(answer) = by_id.get(question.id.as_str()) else {
+                    // Storage names the exact mismatch; nothing is written for it.
+                    continue;
+                };
+                for recipient in &recipients {
                     use sha2::{Digest, Sha256};
                     let registered = reviews.contains_key(&crate::meta::parse_run_id(recipient)?);
                     let root = answer_evidence_root(store, recipient, registered)?;
@@ -660,56 +693,70 @@ impl AgentRuntime {
                         ))
                     );
                     row.in_reply_to_question_id = Some(question.id.clone());
-                    row.in_reply_to_title = Some(question.title.clone());
-                    Ok(row)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let stored = store
-                .handle
-                .answer_user_question_with_evidence_and_mode(id, answer, &origin, &evidence, mode);
-            if matches!(stored, Err(StorageError::QuestionAlreadyAnswered)) {
-                return Ok(AnswerOutcome::AlreadyAnswered);
+                    row.in_reply_to_title = Some(question.prompt_text());
+                    evidence.push(row);
+                }
             }
-            stored.map_err(|error| error.to_string())?;
-        } else {
-            let stored = store
-                .handle
-                .answer_user_question_with_mode(id, answer, &origin, mode);
-            if matches!(stored, Err(StorageError::QuestionAlreadyAnswered)) {
-                return Ok(AnswerOutcome::AlreadyAnswered);
-            }
-            stored.map_err(|error| error.to_string())?;
         }
-        self.observe_questions([id.to_owned()]);
-        let mut reflection_error = None;
+        let saved = match store
+            .handle
+            .answer_user_question_group(group_id, items, &origin, &evidence)
+            .map_err(map_storage)?
+        {
+            storage::GroupAnswered::Saved(questions) => questions,
+            storage::GroupAnswered::Repeated(questions) => {
+                return Ok(repeated(self, questions));
+            }
+        };
+        self.observe_questions(saved.iter().map(|question| question.id.clone()));
+        let mut delivery_error = None;
         for (recipient, review) in &targets {
             if review.user_requests.is_poisoned() {
                 review.mark_unsynced();
-                reflection_error = Some("review context lock is poisoned".to_string());
+                delivery_error = Some("review context lock is poisoned".to_string());
             } else if !review.stamp().synced {
                 if let Err(error) = resync(review) {
                     review.mark_unsynced();
-                    reflection_error = Some(error);
+                    delivery_error = Some(error);
                 }
             } else {
-                review.add_user_answer(recipient, &question, answer);
+                for question in &saved {
+                    if let Some(answer) = by_id.get(question.id.as_str()) {
+                        review.add_user_answer(recipient, question, answer);
+                    }
+                }
             }
         }
         drop(reviews);
-        if let Some(error) = reflection_error {
-            return Err(error.into());
+        // The answers are committed. A read after that which fails is not a failed answer:
+        // the members the writer returned are what was stored, and the failure is reported
+        // as the delivery's, so nobody is asked to type the answers again.
+        let questions = match store.user_question_group(group_id) {
+            Ok(Some(questions)) => questions,
+            Ok(None) => {
+                delivery_error.get_or_insert("the answered group could not be read back".into());
+                saved.clone()
+            }
+            Err(error) => {
+                delivery_error.get_or_insert(error.to_string());
+                saved.clone()
+            }
+        };
+        for question in &questions {
+            self.cache_wait_question(question);
         }
-        let question = store
-            .user_question(id)
-            .map_err(|e| e.to_string())?
-            .ok_or("answered question disappeared")?;
-        self.cache_wait_question(&question);
-        if trusted_user
-            && let Some(route) = store
-                .handle
-                .lane_question_routing(id.into())
-                .map_err(|e| e.to_string())?
-        {
+        let route = if trusted_user {
+            match store.handle.lane_question_routing(questions[0].id.clone()) {
+                Ok(route) => route,
+                Err(error) => {
+                    delivery_error.get_or_insert(error.to_string());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(route) = route {
             routing::LaneQuestionBindingSource::schedule_lane_question_delivery(
                 self,
                 &route.requester.thread_id,
@@ -728,15 +775,20 @@ impl AgentRuntime {
                 routing::LaneQuestionBindingSource::schedule_lane_question_delivery(self, &lead);
             }
         }
-        self.shared
-            .bus
-            .emit(Event::new(ToolEvent::UserQuestionUpdated {
-                question: question.clone(),
-            }));
+        for question in &questions {
+            self.shared
+                .bus
+                .emit(Event::new(ToolEvent::UserQuestionUpdated {
+                    question: question.clone(),
+                }));
+        }
         self.shared
             .question_version
             .send_modify(|version| *version = version.wrapping_add(1));
-        Ok(AnswerOutcome::Recorded(Box::new(question)))
+        Ok(GroupAnswerOutcome::Recorded {
+            questions,
+            delivery_error,
+        })
     }
 
     /// True if the original requester or an explicitly linked continuation is live.
@@ -800,13 +852,19 @@ impl AgentRuntime {
             source,
             store.user_questions(source).map_err(|e| e.to_string())?,
         )?;
-        let ids = questions
+        // Pending and cancelled questions are carried as they are; an answer already in
+        // the history is not handed on again. A group is inherited whole or not at all,
+        // so the target never holds part of one.
+        let carried_groups = questions
             .iter()
             .filter(|question| {
-                // Pending and cancelled questions are carried as they are; an answer
-                // already in the history is not handed on again.
                 question.answer.is_none() || !Self::answer_is_in_history(messages, question)
             })
+            .map(|question| question.group_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let ids = questions
+            .iter()
+            .filter(|question| carried_groups.contains(question.group_id.as_str()))
             .map(|question| question.id.clone())
             .collect::<Vec<_>>();
         if ids.is_empty() {

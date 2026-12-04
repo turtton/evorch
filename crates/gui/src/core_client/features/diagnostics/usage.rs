@@ -15,8 +15,8 @@ use workbench_protocol::namespaces::diagnostics::{CurrentCost, UsageSummary, Usa
 use crate::model::local_day::LocalDay;
 use crate::panes::usage_widgets::{
     self, ShareRow, SortColumn, TILE_WIDTH, TableRow, Tile, UsageCells, activity_grid,
-    breakdown_table, daily_cost_chart, daily_token_chart, entity_color, other_color,
-    overview_tiles_over, section, tiles,
+    breakdown_table, daily_cost_chart, daily_request_health_chart, daily_token_chart, entity_color,
+    other_color, overview_tiles_over, section, tiles,
 };
 use crate::theme::text::muted;
 
@@ -442,7 +442,11 @@ fn fill_days(
 }
 
 pub(super) fn render_overview(ui: &mut Ui, data: &UsageData, distribution: &mut Group) {
-    tiles(ui, TILE_WIDTH, data.overview_tiles());
+    tiles(
+        ui,
+        card_width(ui.available_width(), ui.spacing().item_spacing.x),
+        data.overview_tiles(),
+    );
     price_note(ui, data);
     if data.summary.days_omitted > 0 {
         ui.label(muted(format!(
@@ -453,10 +457,16 @@ pub(super) fn render_overview(ui: &mut Ui, data: &UsageData, distribution: &mut 
     if let Some(first) = data.first {
         section(
             ui,
-            "Daily tokens",
+            "Token activity",
             "Input split by cache use, plus output; one bar per day",
         );
         daily_token_chart(ui, "core-usage-daily-tokens", first, &data.days);
+        section(
+            ui,
+            "Request health",
+            "Requests per day, the failed ones in red; a day without requests is marked as no data",
+        );
+        daily_request_health_chart(ui, "core-usage-request-health", first, &data.days);
         section(ui, "Daily cost", "Estimated cost per day in USD");
         daily_cost_chart(ui, "core-usage-daily-cost", first, &data.days);
         section(
@@ -539,6 +549,19 @@ pub(super) fn render_breakdown(ui: &mut Ui, data: &UsageData, controls: Breakdow
     }
 }
 
+/// The inner width of one of the four cards that share `available` in one row, two rows of
+/// two or a column of one when the pane is too narrow for four.
+fn card_width(available: f32, spacing: f32) -> f32 {
+    /// The padding and margin the frame of a card adds around its content (`tiles`).
+    const FRAME: f32 = 20.0;
+    let columns =
+        (((available + spacing) / (TILE_WIDTH + FRAME + spacing)).floor() as usize).clamp(1, 4);
+    let columns = if columns == 3 { 2 } else { columns };
+    let share = (available - spacing * (columns - 1) as f32) / columns as f32;
+    // A pixel short of the share, so that float rounding never drops the last column.
+    (share - FRAME - 1.0).max(TILE_WIDTH)
+}
+
 fn price_note(ui: &mut Ui, data: &UsageData) {
     if let Some(note) = data.price_note() {
         ui.label(muted(note));
@@ -602,6 +625,9 @@ mod tests {
             days_omitted: 0,
             models,
             models_omitted: 0,
+            facets: Default::default(),
+            rolled_up_requests_excluded: 0,
+            older_requests_excluded: 0,
         }
     }
 
@@ -650,7 +676,7 @@ mod tests {
         cut.days_omitted = 4;
         let data = recorded(cut);
         assert_eq!(data.days.len(), 2);
-        assert_eq!(data.overview_tiles()[0].detail, "$1.00 / day");
+        assert_eq!(data.overview_tiles()[2].detail, "$1.00 / day");
     }
 
     #[test]

@@ -32,6 +32,7 @@ const CODEX_MODEL: &str = "gpt-codex-contract";
 
 fn request(model: &str) -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: model.to_string(),

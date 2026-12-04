@@ -287,7 +287,8 @@ fn overview(
                     .map(|question| json!({
                         "id": question.id,
                         "run_id": question.run_id,
-                        "title": clip_chars(&scope.redact(&question.title), 200),
+                        "group_id": question.group_id,
+                        "title": clip_chars(&scope.redact(&question.prompt_text()), 200),
                         "status": question.status().as_str(),
                         "answer": question.answer.as_deref().map(|answer| clip_chars(&scope.redact(answer), 200)),
                         "answer_origin": question.answer_origin,

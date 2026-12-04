@@ -127,7 +127,7 @@ fn schemas_and_actual_argument_parsers_agree_on_required_fields() {
     );
     contract::<meta::questions::AskArgs>(
         "ask_user",
-        json!({"questions":[{"title":"Choose implementation scope", "options":["A","B"], "blocking":false}]}),
+        json!({"title":"Plan the release","questions":[{"heading":"Scope","body":"Which implementation scope should I take?","options":["A","B"],"blocking":false}]}),
     );
     contract::<meta::questions::SubagentQuestionsArgs>(
         "subagent_questions",
@@ -135,21 +135,21 @@ fn schemas_and_actual_argument_parsers_agree_on_required_fields() {
     );
     contract::<meta::questions::AnswerSubagentQuestionArgs>(
         "answer_subagent_question",
-        json!({"question_id":"question-1","answer":"Use A"}),
+        json!({"group_id":"qgroup-g","answers":[{"question_id":"question-g-0","answer":"Use A"}]}),
     );
     contract::<meta::lanes::QuestionsArgs>("lane_questions", json!({"cursor":"opaque"}));
     contract::<meta::lanes::AnswerArgs>(
         "lane_answer",
         json!({
-            "question_id":"question-1", "management_revision":1, "routing_revision":1,
-            "operation_id":"answer-1", "action":{"kind":"answer","text":"Use A"}
+            "group_id":"qgroup-g", "management_revision":1, "routing_revision":1,
+            "operation_id":"answer-1", "action":{"kind":"answer","answers":[{"question_id":"question-g-0","text":"Use A"}]}
         }),
     );
     contract::<meta::lanes::AnswerArgs>(
         "lane_answer",
         json!({
-            "question_id":"question-1", "management_revision":1, "routing_revision":1,
-            "operation_id":"route-1", "action":{"kind":"route_to_user"}
+            "group_id":"qgroup-g", "management_revision":1, "routing_revision":1,
+            "operation_id":"route-1", "action":{"kind":"route_to_user","note":"Needs your call"}
         }),
     );
     contract::<meta::lane_management::PolicyArgs>(

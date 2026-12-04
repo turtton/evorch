@@ -333,23 +333,31 @@ impl Fixture {
             .report;
         self.runtime.record_lane_report_progress(&report).unwrap()
     }
+    fn question_nonce(lane: &crate::lanes::LaneOpened, n: u32) -> String {
+        format!("{}{n}", lane.lane_id)
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect()
+    }
+    /// The ID of the question [`Self::question`] makes for `lane` and `n`.
+    fn question_id(lane: &crate::lanes::LaneOpened, n: u32) -> String {
+        event_bus::UserQuestion::id_for(&Self::question_nonce(lane, n), 0)
+    }
+    /// The group of the question [`Self::question`] makes for `lane` and `n`.
+    fn question_group(lane: &crate::lanes::LaneOpened, n: u32) -> String {
+        event_bus::UserQuestion::group_id_for(&Self::question_nonce(lane, n))
+    }
     fn question(&self, lane: &crate::lanes::LaneOpened, n: u32) {
-        let q = event_bus::UserQuestion {
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            id: format!("question-{}-{n}", lane.lane_id),
-            run_id: lane.root_run_id.to_string(),
-            root_run_id: lane.root_run_id.to_string(),
-            root_name: "lane".into(),
-            recipient_run_ids: vec![],
-            title: "scope?".into(),
-            options: vec![],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            cancelled: false,
-        };
+        let nonce = Self::question_nonce(lane, n);
+        let q = event_bus::UserQuestion::new_single(
+            &nonce,
+            &lane.root_run_id.to_string(),
+            &lane.root_run_id.to_string(),
+            "lane",
+            "scope?",
+            vec![],
+            true,
+        );
         self.storage
             .handle()
             .create_lane_question(

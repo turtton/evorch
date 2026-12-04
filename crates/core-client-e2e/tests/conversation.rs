@@ -563,14 +563,17 @@ async fn desktop_and_web_share_images_order_questions_approvals_and_runs_outlive
         &http,
         &root,
         "answer",
-        RequestBody::Command(Command::Questions(QuestionsCommand::AnswerUserQuestion(
-            AnswerUserQuestion {
+        RequestBody::Command(Command::Questions(
+            QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
                 thread: ThreadId::new("t").unwrap(),
-                question_id: q.id.clone(),
-                answer: "JSON".into(),
-                question_revision: q.routing_revision,
-            },
-        ))),
+                group_id: q.group.id.clone(),
+                answers: vec![QuestionGroupAnswer {
+                    question_id: q.id.clone(),
+                    question_revision: q.routing_revision,
+                    answer: "JSON".into(),
+                }],
+            }),
+        )),
     )
     .await;
     assert_eq!(

@@ -23,7 +23,6 @@ pub(crate) enum SkipKind {
     Receipt,
     Submission,
     Preview,
-    LeadThread,
     RunThread,
 }
 
@@ -40,7 +39,6 @@ impl SkipKind {
             Self::Receipt => "receipt",
             Self::Submission => "submission",
             Self::Preview => "preview",
-            Self::LeadThread => "lead_thread",
             Self::RunThread => "run_thread",
         }
     }
@@ -63,6 +61,9 @@ struct Tally {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ReadSkips {
     kinds: BTreeMap<SkipKind, Tally>,
+    /// Unanswered questions stored before question groups, by conversation. Nobody can answer
+    /// them any more: the agent has to ask again. Told once per conversation, on its own.
+    legacy_pending: BTreeMap<String, u32>,
 }
 
 impl ReadSkips {
@@ -86,10 +87,41 @@ impl ReadSkips {
         }
     }
 
+    /// Counts `count` unanswered questions of the old format that belong to `thread`.
+    pub(crate) fn add_legacy_pending(&mut self, thread: Option<&str>, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let key = thread
+            .filter(|id| ThreadId::new(*id).is_ok())
+            .unwrap_or_default()
+            .to_owned();
+        let total = self.legacy_pending.entry(key).or_default();
+        *total = total.saturating_add(count);
+    }
+
     /// The diagnostics this refresh owes: one for each kind that `previous`, the last
     /// refresh that read the whole database, did not have, or that has grown or moved to
     /// another thread since. A kind that only shrank was announced already.
     pub(crate) fn announcements_after(&self, previous: &Self) -> Vec<DiagnosticEvent> {
+        let legacy = self
+            .legacy_pending
+            .iter()
+            .filter(|(thread, now)| {
+                previous
+                    .legacy_pending
+                    .get(*thread)
+                    .is_none_or(|before| *now > before)
+            })
+            .map(|(thread, now)| DiagnosticEvent {
+                source: "workbench_projection".into(),
+                severity: DiagnosticSeverity::Warning,
+                code: event_bus::event::diagnostic_codes::WORKBENCH_MODEL_ROW_SKIPPED.into(),
+                detail: format!("kind=legacy_question_pending count={now}"),
+                run_id: None,
+                thread_id: (!thread.is_empty()).then(|| thread.clone()),
+                call_id: None,
+            });
         self.kinds
             .iter()
             .filter(|(kind, now)| match previous.kinds.get(kind) {
@@ -108,6 +140,7 @@ impl ReadSkips {
                 },
                 call_id: None,
             })
+            .chain(legacy)
             .collect()
     }
 }

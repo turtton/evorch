@@ -854,9 +854,13 @@ pub enum LaneDeliveryBinding {
 impl LaneDeliveryBinding {
     pub fn responder(self, policy: LanePolicy, lead: Option<&str>) -> QuestionResponder {
         match (self, policy, lead) {
-            (Self::Bound, LanePolicy::Attached, Some(thread_id)) => QuestionResponder::Lead {
-                thread_id: thread_id.into(),
-            },
+            // Summary changes how often the lead hears of progress, not who answers
+            // a lane root's question (ADR 0044 §7/§8 as revised).
+            (Self::Bound, LanePolicy::Attached | LanePolicy::Summary, Some(thread_id)) => {
+                QuestionResponder::Lead {
+                    thread_id: thread_id.into(),
+                }
+            }
             _ => QuestionResponder::User,
         }
     }
@@ -870,6 +874,13 @@ pub struct QuestionRouting {
     pub responder: QuestionResponder,
     pub management_revision: u64,
     pub routing_revision: u64,
+    /// The lead explicitly handed the question to the user (`route_to_user`), as
+    /// opposed to the user being the responder from the start or by fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub routed_by_lead: bool,
+    /// The lead's note for the user, saved with the same write as the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_note: Option<String>,
 }
 
 /// A verifiable immutable artifact identifier, not a report sequence or mutable path.

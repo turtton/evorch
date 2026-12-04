@@ -19,6 +19,7 @@ use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
 use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
+use providers::sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary};
 use providers::{
     ChatRequest, Message, ObservationContext, ProviderAuth, ProviderClient, StreamEvent,
 };
@@ -342,4 +343,127 @@ async fn anthropic_effort_change_is_an_explicit_boundary_with_reuse_after_it() {
         "an effort change must not be mistaken for a reusable prefix"
     );
     assert_append_only(CacheProtocol::Anthropic, &bodies[2], &bodies[3]).unwrap();
+}
+
+/// Sends the conversation plain, then again with an offered continuation boundary on every
+/// request, through the real client, and returns both sets of captured request bodies.
+async fn plain_and_with_boundary(
+    server: &MockServer,
+    client: &dyn ProviderClient,
+    model: &str,
+    endpoint: &str,
+    fixture_provider: &str,
+    fixture_name: &str,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    Mock::given(method("POST"))
+        .and(path(endpoint))
+        .respond_with(support::sse_response(&support::fixture(
+            fixture_provider,
+            fixture_name,
+        )))
+        .expect(8)
+        .mount(server)
+        .await;
+    for with_boundary in [false, true] {
+        for mut request in conversation(model) {
+            if with_boundary {
+                let run = request.observation.as_ref().unwrap().run_id.clone();
+                let boundary = SdkBoundary::new(
+                    "boundary-1",
+                    &run,
+                    vec![
+                        BoundaryFact::Planned(RestartFact::default()),
+                        BoundaryFact::Compaction {
+                            checkpoint: "checkpoint-1".into(),
+                        },
+                    ],
+                )
+                .unwrap();
+                request.sdk_boundary = Some(boundary.offer(&run, "member", true).unwrap());
+            }
+            let events = client
+                .stream(&ProviderAuth::new("local-contract-key"), &request)
+                .await
+                .expect("the real provider client must reach the local server")
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("the fixture must complete successfully");
+            assert!(matches!(events.last(), Some(StreamEvent::Completed { .. })));
+        }
+    }
+    let bodies: Vec<Vec<u8>> = codex_support::response_requests(server)
+        .await
+        .into_iter()
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(bodies.len(), 8);
+    let with_boundary = bodies[4..].to_vec();
+    (bodies[..4].to_vec(), with_boundary)
+}
+
+// Given: requests that carry a continuation boundary of the Claude Agent SDK backend
+// When: every non-SDK provider sends the same conversation with and without it
+// Then: the captured HTTP bodies are byte-identical, so the boundary is not part of any
+// wire prefix
+#[tokio::test]
+async fn a_continuation_boundary_never_reaches_a_non_sdk_wire() {
+    let server = MockServer::start().await;
+    let client = OpenAiClient::new(OpenAiConfig {
+        base_url: server.uri(),
+        timeout: TIMEOUT,
+        event_bus: None,
+    })
+    .unwrap();
+    let (plain, bounded) = plain_and_with_boundary(
+        &server,
+        &client,
+        "gpt-6-astra",
+        "/responses",
+        "openai",
+        "responses_text.sse",
+    )
+    .await;
+    assert_eq!(plain, bounded, "openai responses");
+
+    let server = MockServer::start().await;
+    let client = OpenAiCompatibleClient::new(server.uri(), "contract", TIMEOUT, None).unwrap();
+    let (plain, bounded) = plain_and_with_boundary(
+        &server,
+        &client,
+        "compatible-contract",
+        "/chat/completions",
+        "openai",
+        "stream_text.sse",
+    )
+    .await;
+    assert_eq!(plain, bounded, "openai-compatible");
+
+    let server = MockServer::start().await;
+    codex_support::mount_empty_catalog(&server).await;
+    let client = codex_support::client(&server, codex_contract_support::seeded_store());
+    let (plain, bounded) = plain_and_with_boundary(
+        &server,
+        &client,
+        "gpt-6-astra",
+        "/backend-api/codex/responses",
+        "codex",
+        "responses_success.sse",
+    )
+    .await;
+    assert_eq!(plain, bounded, "codex");
+
+    let server = MockServer::start().await;
+    let client = anthropic_client(&server);
+    let (plain, bounded) = plain_and_with_boundary(
+        &server,
+        &client,
+        "claude-sonnet-4-5",
+        "/messages",
+        "anthropic",
+        "stream_text.sse",
+    )
+    .await;
+    assert_eq!(plain, bounded, "anthropic");
 }

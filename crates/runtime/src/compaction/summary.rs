@@ -212,6 +212,7 @@ impl ModelSummarizer {
         });
         let request_tokens = super::estimator::estimate_tokens(&messages);
         let invocation = AgentInvocationContext {
+            sdk_boundary: None,
             model_system_destination: None,
             btw: None,
             attempts: None,

@@ -23,8 +23,11 @@ use super::protocol::PROTOCOL_VERSION;
 pub(super) const BINDING_FORMAT: u32 = 1;
 const BINDING_FILE: &str = "binding.json";
 
-/// Who wrote the session: a resume under any other version could change what the
-/// SDK reads back, so it is refused.
+/// Who wrote the session: a resume under any other SDK, Claude Code or Node version could
+/// change what the SDK reads back, so it is refused. `protocol` is the frame format
+/// between the core and its bridge: it says nothing about the transcript copy, so a
+/// record written under another protocol still resumes (the bridge that is started is
+/// held to the current one at its handshake), and the next save records the current one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Versions {
     pub protocol: u32,
@@ -34,6 +37,25 @@ pub(super) struct Versions {
 }
 
 impl Versions {
+    /// The versions that decide what a transcript copy holds, without the frame protocol.
+    fn same_transcript_writer(&self, other: &Self) -> bool {
+        (&self.sdk, &self.claude_code, &self.node) == (&other.sdk, &other.claude_code, &other.node)
+    }
+
+    /// The parts of the transcript writer that differ from `now`: the ones that refuse a
+    /// resume. The frame protocol is not one of them.
+    pub(super) fn differs_from(&self, now: &Self) -> Vec<crate::sdk_boundary::VersionField> {
+        use crate::sdk_boundary::VersionField as Field;
+        [
+            (Field::Sdk, self.sdk != now.sdk),
+            (Field::ClaudeCode, self.claude_code != now.claude_code),
+            (Field::Node, self.node != now.node),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect()
+    }
+
     pub(super) fn of(bundle: &super::bundle::BridgeBundle) -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
@@ -96,6 +118,8 @@ pub(super) struct Binding {
 pub(super) struct Refusal {
     pub reason: String,
     pub recovery: &'static str,
+    /// What the refusal found, when it is one a boundary reports against its restart.
+    pub finding: Option<crate::sdk_boundary::Finding>,
 }
 
 impl std::fmt::Display for Refusal {
@@ -113,6 +137,18 @@ fn refuse(reason: impl Into<String>, recovery: &'static str) -> Refusal {
     Refusal {
         reason: reason.into(),
         recovery,
+        finding: None,
+    }
+}
+
+fn refuse_found(
+    finding: crate::sdk_boundary::Finding,
+    reason: impl Into<String>,
+    recovery: &'static str,
+) -> Refusal {
+    Refusal {
+        finding: Some(finding),
+        ..refuse(reason, recovery)
     }
 }
 
@@ -181,8 +217,11 @@ impl Binding {
                 RECOVER_VERSION,
             ));
         }
-        if self.versions != *now.versions {
-            return Err(refuse(
+        if !self.versions.same_transcript_writer(now.versions) {
+            return Err(refuse_found(
+                crate::sdk_boundary::Finding::VersionDifference(
+                    self.versions.differs_from(now.versions),
+                ),
                 format!(
                     "The session of {run} was written by {:?}, this build runs {:?}.",
                     self.versions, now.versions
@@ -261,7 +300,8 @@ impl Binding {
         };
         let found = match transcript {
             Transcript::Missing => {
-                return Err(refuse(
+                return Err(refuse_found(
+                    crate::sdk_boundary::Finding::CopyMissing,
                     format!("The SDK transcript copy of {run} is missing."),
                     RECOVER_NEW_RUN,
                 ));
@@ -314,7 +354,8 @@ pub(super) fn stale_record(run_id: &str, detail: &str) -> Refusal {
 
 /// The refusal for a run that has history but no record at all.
 pub(super) fn missing_record(run_id: &str) -> Refusal {
-    refuse(
+    refuse_found(
+        crate::sdk_boundary::Finding::CopyMissing,
         format!(
             "The SDK session copy and record of {run_id} are missing, but the run has history."
         ),
@@ -616,9 +657,101 @@ mod tests {
             ..versions()
         };
         assert!(reason(b.check_owner(&now(&newer, &alive))).contains("written by"));
+        for other in [
+            Versions {
+                sdk: "9".into(),
+                ..versions()
+            },
+            Versions {
+                node: "9".into(),
+                ..versions()
+            },
+            // A different protocol does not excuse a different writer.
+            Versions {
+                protocol: PROTOCOL_VERSION - 1,
+                claude_code: "9".into(),
+                ..versions()
+            },
+        ] {
+            assert!(reason(b.check_owner(&now(&other, &alive))).contains("written by"));
+        }
         let mut other = now(&v, &alive);
         other.model = "n";
         assert!(reason(b.check_owner(&other)).contains("differ"));
+    }
+
+    // Given: records refused for a missing copy, for each part of the version record, for an
+    // unreadable copy, and for another account
+    // When: the refusals are read
+    // Then: only the missing copy and the version differences carry a finding, naming exactly
+    // the parts that differ; an unreadable copy is not a missing one
+    #[test]
+    fn only_a_missing_copy_and_a_version_difference_carry_a_finding() {
+        use crate::sdk_boundary::{Finding, VersionField};
+        let alive = |_: u32| false;
+        let b = binding();
+        let found = |result: Result<(), Refusal>| result.unwrap_err().finding;
+        for (other, fields) in [
+            (
+                Versions {
+                    protocol: versions().protocol + 1,
+                    sdk: "9".into(),
+                    node: "9".into(),
+                    ..versions()
+                },
+                vec![VersionField::Sdk, VersionField::Node],
+            ),
+            (
+                Versions {
+                    claude_code: "9".into(),
+                    ..versions()
+                },
+                vec![VersionField::ClaudeCode],
+            ),
+        ] {
+            assert_eq!(
+                found(b.check_owner(&now(&other, &alive))),
+                Some(Finding::VersionDifference(fields))
+            );
+        }
+        let protocol_only = Versions {
+            protocol: versions().protocol + 1,
+            ..versions()
+        };
+        assert!(
+            b.check_owner(&now(&protocol_only, &alive)).is_ok(),
+            "a record of another frame protocol still resumes, with no finding"
+        );
+        assert_eq!(
+            found(b.check_transcript(&Transcript::Missing)),
+            Some(Finding::CopyMissing)
+        );
+        assert_eq!(missing_record("run-1").finding, Some(Finding::CopyMissing));
+        assert_eq!(
+            found(b.check_transcript(&Transcript::Unreadable("EACCES".into()))),
+            None
+        );
+        let v = versions();
+        let mut other = now(&v, &alive);
+        other.account = "acct-b";
+        assert_eq!(found(b.check_owner(&other)), None);
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_frame_protocol_still_resumes() {
+        let alive = |_: u32| false;
+        let mut b = binding();
+        b.versions.protocol = PROTOCOL_VERSION - 1;
+        let v = versions();
+        assert_eq!(b.check_owner(&now(&v, &alive)), Ok(()));
+        assert_eq!(b.check_host(&shapes(4)), Ok(()));
+        assert_eq!(
+            b.check_transcript(&Transcript::Found(b.sdk.clone().unwrap())),
+            Ok(())
+        );
+        // Every other check still holds for such a record.
+        b.pending = vec!["toolu_1".into()];
+        assert!(reason(b.check_owner(&now(&v, &alive))).contains("unanswered"));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use workbench_host::CommandHost;
 use workbench_host::commands::CommandService;
 use workbench_host::projects::StaticProjects;
 use workbench_protocol::commands::{
-    AnswerUserQuestion, Command, CommandResult, ComposerRole, SendChat,
+    AnswerUserQuestionGroup, Command, CommandResult, ComposerRole, QuestionGroupAnswer, SendChat,
 };
 use workbench_protocol::handshake::BuildInfo;
 use workbench_protocol::ids::{ClientId, InvocationId, ProjectId, SubmissionId, ThreadId};
@@ -100,8 +100,9 @@ impl AgentModel for Model {
                 ContentBlock::ToolUse {
                     id: "ask-1".into(),
                     name: "ask_user".into(),
-                    input: serde_json::json!({"questions":[{
-                        "title": "Which format?",
+                    input: serde_json::json!({"title": "Which format?", "questions":[{
+                        "heading": "Format",
+                        "body": "Which format?",
                         "options": ["JSON", "YAML"],
                         "blocking": true
                     }]}),
@@ -141,7 +142,7 @@ struct Typed {
 #[async_trait]
 impl Prompter for Typed {
     async fn answer(&self, question: &QuestionView) -> Option<String> {
-        self.answers.lock().unwrap().push(question.title.clone());
+        self.answers.lock().unwrap().push(question.body.clone());
         Some("YAML".into())
     }
     async fn approve(&self, _: &ApprovalView, _: Option<&str>) -> Decision {
@@ -803,14 +804,17 @@ async fn a_question_answered_on_a_screen_ends_the_wait_for_the_terminal() {
     };
     let question = page.items.first().expect("the run asked");
     screen
-        .command(Command::Questions(QuestionsCommand::AnswerUserQuestion(
-            AnswerUserQuestion {
+        .command(Command::Questions(
+            QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
                 thread: question.requester.thread.clone(),
-                question_id: question.id.clone(),
-                answer: "YAML".into(),
-                question_revision: question.revision,
-            },
-        )))
+                group_id: question.group.id.clone(),
+                answers: vec![QuestionGroupAnswer {
+                    question_id: question.id.clone(),
+                    question_revision: question.revision,
+                    answer: "YAML".into(),
+                }],
+            }),
+        ))
         .await
         .unwrap();
 

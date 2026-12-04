@@ -9,7 +9,8 @@ pub(super) fn questions(
     old: &LaneRecord,
     new: &LaneRecord,
 ) -> Result<(), StorageError> {
-    let mut s=c.prepare("SELECT r.payload,q.payload FROM lane_question_routes r JOIN user_questions q ON q.id=r.question_id WHERE r.lane_id=?1 AND q.answered=0 AND q.cancelled=0 AND r.requester_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_root_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
+    use crate::repo::user_questions::NEW_FORMAT_Q;
+    let mut s=c.prepare(&format!("SELECT r.payload,q.payload FROM lane_question_routes r JOIN user_questions q ON q.id=r.question_id WHERE r.lane_id=?1 AND q.answered=0 AND q.cancelled=0 AND {NEW_FORMAT_Q} AND r.requester_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_root_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"))?;
     let rows = s
         .query_map([&old.lane_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -18,9 +19,10 @@ pub(super) fn questions(
     for (route, q) in rows {
         let mut route: QuestionRouting = parse(&route)?;
         let mut q: UserQuestion = parse(&q)?;
-        if matches!(route.responder, QuestionResponder::Lead { .. })
-            && new.policy != LanePolicy::Attached
-        {
+        // A lead manages the lane under Attached and Summary: a pending lead question
+        // stays the lead's through a switch between them, and only a lane that
+        // leaves lead management falls back to the user.
+        if matches!(route.responder, QuestionResponder::Lead { .. }) && !new.policy.is_managed() {
             route.responder = QuestionResponder::User;
             route.routing_revision = route
                 .routing_revision
@@ -68,6 +70,9 @@ pub(super) fn notifications(
                 to_lane
             }
             LaneNotificationKind::Nudge { .. } => set_policy && to_lane,
+            LaneNotificationKind::Question { .. } => {
+                set_policy && Some(&n.destination_thread_id) == new.lead_thread_id.as_ref()
+            }
             LaneNotificationKind::Ready { .. }
             | LaneNotificationKind::Failed { .. }
             | LaneNotificationKind::Closed { .. }

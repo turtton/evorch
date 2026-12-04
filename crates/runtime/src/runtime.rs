@@ -66,7 +66,7 @@ use saved_children::RunRegistry;
 mod saved_compaction;
 mod wait_sources;
 pub use project::{ProjectModelResolver, ProjectSlugResolver};
-pub use questions::{AnswerOutcome, AnswerQuestionError, RunWait};
+pub use questions::{AnswerQuestionError, GroupAnswerOutcome, RunWait};
 #[cfg(test)]
 mod handoff_tests;
 mod restore_delivery;
@@ -308,8 +308,13 @@ pub(crate) struct Shared {
     /// Identity of this runtime instance (one process). A saved cache observation written under
     /// another identity proves the run was restored by a different process.
     pub(crate) boot_id: String,
-    /// Runs whose planned-handoff tool evidence was consumed in this process.
-    pub(crate) handoff_tool_runs: Mutex<std::collections::BTreeSet<RunId>>,
+    /// Runs whose restart tool evidence (planned handoff or cold start) was consumed in this
+    /// process, with what that restart changed. Cache observation only.
+    pub(crate) handoff_tool_runs:
+        Mutex<std::collections::BTreeMap<RunId, providers::sdk_boundary::RestartFact>>,
+    /// The restart each run was activated by in this process, until the run's first loop takes
+    /// it for the Claude Agent SDK boundary. Keyed to the activation's incarnation.
+    pub(crate) sdk_restarts: Mutex<crate::sdk_boundary::ActivatedRestarts>,
     #[cfg(feature = "recovery-test-support")]
     recovery_probe: OnceLock<recovery_activation::RecoveryActivationProbe>,
     #[cfg(feature = "recovery-test-support")]
@@ -986,6 +991,7 @@ impl AgentRuntime {
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
+                sdk_restarts: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -1456,6 +1462,7 @@ impl AgentRuntime {
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
+                sdk_restarts: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -2519,7 +2526,7 @@ impl AgentRuntime {
                     .clone()
                     .unwrap_or_else(|| runtime.shared.model_for(&task.config));
                 if model.requires_admission() {
-                    let invocation = crate::AgentInvocationContext {
+                    let invocation = crate::AgentInvocationContext { sdk_boundary: None,
                         model_system_destination: None,
                         btw: None,
                         attempts: None,
@@ -4850,6 +4857,7 @@ fn augment_initial_prompt(
 #[cfg(test)]
 mod review_provenance_tests {
     use super::*;
+    use crate::escalation_review::support::SingleQuestion as _;
 
     struct HangingModel;
 
@@ -5312,7 +5320,7 @@ mod review_provenance_tests {
         assert_eq!(answers[0].target_run_id, root.to_string());
         let context = answers[0].in_reply_to.as_ref().expect("question context");
         assert_eq!(context.id, question.id);
-        assert_eq!(context.title, question.title);
+        assert_eq!(context.title, question.prompt_text());
         assert!(
             !requests
                 .iter()

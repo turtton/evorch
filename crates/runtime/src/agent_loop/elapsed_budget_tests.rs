@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::budget_tracker::{BudgetContext, BudgetDecision};
+use crate::escalation_review::support::SingleQuestion as _;
 use event_bus::{AgentMessage, AgentMessageKind, EventKind, OrchestratorEvent};
 use futures_util::poll;
 use serde_json::json;

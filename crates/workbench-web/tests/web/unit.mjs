@@ -162,11 +162,11 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 23);
-  assert(protocolMismatch({ protocol_version: 23 }) === null);
-  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]) {
+  assert(PROTOCOL_VERSION === 24);
+  assert(protocolMismatch({ protocol_version: 24 }) === null);
+  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25]) {
     const message = protocolMismatch({ protocol_version: version });
-    assert(message !== null && message.includes("v23") && message.includes(`v${version}`));
+    assert(message !== null && message.includes("v24") && message.includes(`v${version}`));
   }
 });
 
@@ -188,7 +188,9 @@ const question = (id, threadId, revision, answer) => ({
   management_revision: "1",
   routing_revision: "1",
   blocking: true,
-  title: "?",
+  group: { id: `g-${id}`, title: "?", index: 0, size: 1 },
+  heading: "?",
+  body: "?",
   options: [],
   revision,
   raised_by: { actor: "agent", surface: "none", agent_run_id: "r" },
@@ -315,21 +317,22 @@ test("attention counts follow questions and approvals", () => {
   eq(store.totalAttention().questions, 0, "an older page does not bring it back");
 });
 
-test("lead-routed questions are the lead's, not the user's", () => {
+test("a group is offered only whole, in slot order, and answered or not as a unit", () => {
   const store = createStore();
-  const routed = {
-    ...question("q2", "lane", "1"),
-    target: { type: "lead", payload: { lead_thread: "lead", lead_run: "r" } },
-  };
-  store.applyEvent({ type: "question_changed", payload: { question: routed } });
-  eq(store.totalAttention().questions, 0);
-  eq(store.threadAttention("lane").questions, 0);
-  eq(store.leadRoutedQuestions("lead").map((q) => q.id), ["q2"]);
-  eq(store.leadRoutedQuestions("other"), []);
-  // The lead passes it to the user: the same question comes back user-targeted.
-  store.applyEvent({ type: "question_changed", payload: { question: { ...routed, target: { type: "user" } } } });
-  eq(store.threadAttention("lane").questions, 1);
-  eq(store.leadRoutedQuestions(), []);
+  const member = (id, index, size) => ({
+    ...question(id, "lane", "1"),
+    group: { id: "g1", title: "Release", index, size },
+  });
+  store.applyEvent({ type: "question_changed", payload: { question: member("q-b", 1, 2) } });
+  eq(store.pendingGroups("lane"), [], "half a group is not offered");
+  store.applyEvent({ type: "question_changed", payload: { question: member("q-a", 0, 2) } });
+  eq(
+    store.pendingGroups("lane").map((group) => group.map((q) => q.id)),
+    [["q-a", "q-b"]],
+  );
+  eq(store.threadAttention("lane").questions, 2);
+  store.applyEvent({ type: "question_changed", payload: { question: { ...member("q-a", 0, 2), answer: { text: "x" } } } });
+  eq(store.pendingGroups("lane"), [], "a group with an answered member is no longer pending");
 });
 
 test("the composer role comes from the root run, never from a guess", () => {

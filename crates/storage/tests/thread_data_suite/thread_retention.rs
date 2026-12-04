@@ -241,7 +241,7 @@ impl Fixture {
         c.execute(
             "INSERT INTO user_questions(id, run_id, root_run_id, root_name, payload) \
              VALUES (?1, ?2, ?2, 'root', ?3)",
-            params![format!("q-{id}"), id, serde_json::json!({"id": format!("q-{id}"), "run_id": id, "root_run_id": id, "root_name": "root", "recipient_run_ids": [], "title": "t", "options": [], "blocking": false, "answer": null}).to_string()],
+            params![format!("q-{id}"), id, serde_json::json!({"id": format!("q-{id}"), "run_id": id, "root_run_id": id, "root_name": "root", "recipient_run_ids": [], "group_id": "qgroup-t", "group_title": "t", "group_index": 0, "group_size": 1, "created_at_ns": 0, "heading": "t", "body": "t", "options": [], "blocking": false, "answer": null}).to_string()],
         )
         .unwrap();
         c.execute(
@@ -2278,7 +2278,7 @@ fn rows_of_a_live_owner_whose_root_was_deleted_are_hidden_by_every_reader() {
     let f = Fixture::new();
     build_family(&f);
     let payload = serde_json::json!({"id": "q-cross", "run_id": "rx", "root_run_id": "rp",
-        "root_name": "root", "recipient_run_ids": [], "title": "t", "options": [],
+        "root_name": "root", "recipient_run_ids": [], "group_id": "qgroup-t", "group_title": "t", "group_index": 0, "group_size": 1, "created_at_ns": 0, "heading": "t", "body": "t", "options": [],
         "blocking": false, "answer": null})
     .to_string();
     f.conn

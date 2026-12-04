@@ -23,7 +23,7 @@ use runtime::{
 };
 use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError, WrappedCommand};
 use serde_json::json;
-use support::{ScriptedModel, init_git_repo, text_response, tool_response};
+use support::{ScriptedModel, SingleQuestion as _, init_git_repo, text_response, tool_response};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tools::ToolExecutor;
 
@@ -364,7 +364,7 @@ async fn an_unanswered_question_keeps_the_scratch_until_the_answered_turn_ends()
             tool_response(
                 "ask",
                 "ask_user",
-                json!({"questions":[{"title": "Which?", "blocking": false}]}),
+                json!({"title":"Which?","questions":[{"heading":"Which?","body":"Which?", "blocking": false}]}),
             ),
             done("asked"),
             done("answered"),

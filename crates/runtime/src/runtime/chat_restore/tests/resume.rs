@@ -1,4 +1,5 @@
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
 
 struct RecordingModel {
@@ -371,7 +372,7 @@ async fn pending_escalation_resume_preserves_seed_and_later_human_evidence() {
             {"target_run_id": target.to_string(), "text": "real followup",
                 "reference_context": {"text": "done", "source_run_id": target.to_string(), "turn_end": 2}},
             {"target_run_id": target.to_string(), "text": "yes, publish",
-                "in_reply_to": {"id": question.id, "title": question.title}}
+                "in_reply_to": {"id": question.id, "title": question.prompt_text()}}
         ])
     );
     runtime.stop(target, StopScope::SelfOnly).unwrap();

@@ -114,35 +114,9 @@ fn table() -> BTreeMap<&'static str, Guard> {
             Guarded { via: &[] },
         ),
         (
-            "runtime/questions.rs::answer_subagent_question",
+            "runtime/questions.rs::answer_subagent_question_group",
             Guarded {
                 via: &["persist_subagent_answer"],
-            },
-        ),
-        (
-            "runtime/questions.rs::answer_user_question",
-            Guarded {
-                via: &[
-                    "answer_question",
-                    "answer_question_with_mode",
-                    "handoff_answer_recipients",
-                ],
-            },
-        ),
-        (
-            "runtime/questions.rs::answer_user_question_if_pending",
-            Guarded {
-                via: &[
-                    "answer_user_question_if_pending_from_host",
-                    "answer_question_with_mode",
-                    "handoff_answer_recipients",
-                ],
-            },
-        ),
-        (
-            "runtime/questions.rs::answer_user_question_if_pending_from_host",
-            Guarded {
-                via: &["answer_question_with_mode", "handoff_answer_recipients"],
             },
         ),
         ("runtime.rs::send_agent_message", Guarded { via: &[] }),
@@ -400,16 +374,7 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
         ("thread_goals.rs::restore_thread_goal", "G5"),
         ("thread_goals.rs::set_goal_checks_paused", "G5"),
         ("thread_goals.rs::set_goal_review", "G5"),
-        ("runtime/questions.rs::answer_subagent_question", "G6"),
-        ("runtime/questions.rs::answer_user_question", "G6"),
-        (
-            "runtime/questions.rs::answer_user_question_if_pending",
-            "G6",
-        ),
-        (
-            "runtime/questions.rs::answer_user_question_if_pending_from_host",
-            "G6",
-        ),
+        ("runtime/questions.rs::answer_subagent_question_group", "G6"),
         ("runtime/questions.rs::inherit_user_questions", "G6"),
         ("runtime/questions.rs::request_user_question", "G6"),
         ("runtime/questions.rs::request_user_question_outcome", "G6"),

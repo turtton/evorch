@@ -1,5 +1,6 @@
 //! Handoff provenance and recipient questions are not family membership edges.
 use super::*;
+use crate::single_question::SingleQuestion as _;
 #[test]
 fn handoff_origin_and_usage_parent_do_not_join_independent_families() {
     for archived_source in [true, false] {
@@ -48,22 +49,15 @@ fn source_reclaim_keeps_live_recipient_question_and_answer_then_last_recipient_c
         f.managed_lane("handoff", "target", None);
         let storage = Storage::open(config(&f.path)).unwrap();
         let h = storage.handle();
-        let q = event_bus::UserQuestion {
-            id: "inherited".into(),
-            run_id: "source-run".into(),
-            root_run_id: "source-run".into(),
-            root_name: "chat:Worker:source".into(),
-            recipient_run_ids: vec![],
-            title: "choose scope".into(),
-            options: vec![],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            cancelled: false,
-        };
+        let q = event_bus::UserQuestion::new_single(
+            "inherited",
+            "source-run",
+            "source-run",
+            "chat:Worker:source",
+            "choose scope",
+            vec![],
+            true,
+        );
         h.create_user_question(&q).unwrap();
         h.bind_user_questions("source-run", "target-run", std::slice::from_ref(&q.id))
             .unwrap();
@@ -89,7 +83,7 @@ fn source_reclaim_keeps_live_recipient_question_and_answer_then_last_recipient_c
             0
         );
         assert_eq!(
-            f.count("SELECT COUNT(*) FROM user_questions WHERE id='inherited'"),
+            f.count("SELECT COUNT(*) FROM user_questions WHERE id='question-inherited-0'"),
             1
         );
         assert_eq!(

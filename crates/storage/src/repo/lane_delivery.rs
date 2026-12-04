@@ -204,7 +204,7 @@ pub(crate) fn notify_lead_of_user_answer(
         .as_deref()
         .map(parse::<(String, u64, u64, LaneQuestionAction)>)
         .transpose()?
-        .is_some_and(|(.., action)| matches!(action, LaneQuestionAction::RouteToUser));
+        .is_some_and(|(.., action)| matches!(action, LaneQuestionAction::RouteToUser { .. }));
     if !routed_to_user {
         return Ok(None);
     }
@@ -285,6 +285,7 @@ pub(crate) fn create_questions(
     if questions.is_empty() || requester.thread_id != current.thread_id {
         return Err(conflict("requester_mismatch"));
     }
+    user_questions::validate_group(&questions)?;
     let mut ids = std::collections::HashSet::with_capacity(questions.len());
     let mut payloads = Vec::with_capacity(questions.len());
     for question in &mut questions {
@@ -300,7 +301,10 @@ pub(crate) fn create_questions(
                 routing(&tx, &question.id)?.ok_or_else(|| conflict("question_id_reused"))?;
             if route.lane_id != lane_id
                 || route.requester != requester
-                || old.title != question.title
+                || old.group_id != question.group_id
+                || old.group_title != question.group_title
+                || old.heading != question.heading
+                || old.body != question.body
                 || old.options != question.options
                 || old.blocking != question.blocking
             {
@@ -375,6 +379,8 @@ fn insert_question_route(
         responder: responder.clone(),
         management_revision: current.management_revision,
         routing_revision: 1,
+        routed_by_lead: false,
+        lead_note: None,
     };
     conn.execute("INSERT INTO lane_question_routes(question_id,lane_id,requester_run_id,requester_root_run_id,requester_thread_id,responder_thread_id,management_revision,routing_revision,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![route.question_id,lane_id,route.requester.run_id,route.requester.root_run_id,route.requester.thread_id,responder_thread(&route.responder)?,route.management_revision,route.routing_revision,json(&route)?])?;
     project(question, &route);
@@ -412,13 +418,87 @@ fn insert_question_route(
     Ok(())
 }
 
-pub(crate) fn mutate_question(
+/// The lead's group decision: answer every member or hand the whole group to the user.
+///
+/// One `BEGIN IMMEDIATE` covers every member, so any member that is stale, answered,
+/// cancelled, missing or not answerable by this lead leaves all of them untouched.
+/// Each member keeps its own receipt (operation ID and normalized action); a retry of
+/// the same operation returns the stored members, and the same ID with other content is
+/// refused.
+pub(crate) fn mutate_group(
     conn: &Connection,
+    request: LaneGroupMutation,
+) -> Result<Vec<UserQuestion>, StorageError> {
+    id(&request.operation_id)?;
+    let actions = match &request.action {
+        LaneGroupAction::RouteToUser { note } => {
+            if let Some(note) = note {
+                if note.trim().is_empty() || note.len() > MAX_LEAD_NOTE_BYTES {
+                    return Err(StorageError::Serialization(
+                        "lead note must be 1..2048 bytes".into(),
+                    ));
+                }
+                crate::entity::SecretGuard::from_env().check_text(
+                    "user_question",
+                    "lead_note",
+                    note,
+                )?;
+            }
+            None
+        }
+        LaneGroupAction::Answer { answers, origin } => Some((answers, origin)),
+    };
+    let tx = transaction(conn)?;
+    let members = crate::repo::user_questions::group_members(&tx, &request.group_id)?
+        .ok_or_else(|| conflict("unknown_group"))?;
+    let mut texts = std::collections::HashMap::new();
+    if let Some((answers, _)) = actions {
+        for (question_id, text) in answers {
+            if texts.insert(question_id.as_str(), text).is_some() {
+                return Err(conflict("duplicate_answer"));
+            }
+        }
+        if texts.len() != members.len()
+            || members.iter().any(|m| !texts.contains_key(m.id.as_str()))
+        {
+            return Err(conflict("answers_do_not_match_group"));
+        }
+    }
+    let mut mutated = Vec::with_capacity(members.len());
+    for member in members {
+        let action = match (&request.action, texts.get(member.id.as_str())) {
+            (LaneGroupAction::RouteToUser { note }, _) => {
+                LaneQuestionAction::RouteToUser { note: note.clone() }
+            }
+            (LaneGroupAction::Answer { origin, .. }, Some(text)) => LaneQuestionAction::Answer {
+                text: (*text).clone(),
+                origin: origin.clone(),
+            },
+            _ => return Err(conflict("answers_do_not_match_group")),
+        };
+        mutated.push(mutate_member(
+            &tx,
+            LaneQuestionMutation {
+                lane_id: request.lane_id.clone(),
+                question_id: member.id,
+                lead_thread_id: request.lead_thread_id.clone(),
+                expected_management_revision: request.expected_management_revision,
+                expected_routing_revision: request.expected_routing_revision,
+                operation_id: request.operation_id.clone(),
+                action,
+                at_ns: request.at_ns,
+            },
+        )?);
+    }
+    tx.commit()?;
+    Ok(mutated)
+}
+
+fn mutate_member(
+    tx: &Connection,
     request: LaneQuestionMutation,
 ) -> Result<UserQuestion, StorageError> {
-    id(&request.operation_id)?;
-    let tx = transaction(conn)?;
-    let current = lane(&tx, &request.lane_id)?;
+    let current = lane(tx, &request.lane_id)?;
     management(
         current.management_revision,
         request.expected_management_revision,
@@ -427,7 +507,7 @@ pub(crate) fn mutate_question(
         return Err(conflict("not_current_lead"));
     }
     let mut route =
-        routing(&tx, &request.question_id)?.ok_or_else(|| conflict("missing_routing"))?;
+        routing(tx, &request.question_id)?.ok_or_else(|| conflict("missing_routing"))?;
     if route.lane_id != request.lane_id {
         return Err(conflict("wrong_lane"));
     }
@@ -443,7 +523,7 @@ pub(crate) fn mutate_question(
         [&request.question_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut question = crate::repo::user_questions::get(&tx, &request.question_id)?
+    let mut question = crate::repo::user_questions::get(tx, &request.question_id)?
         .ok_or_else(|| conflict("unknown_question"))?;
     if question.cancelled {
         return Err(StorageError::QuestionCancelled);
@@ -481,7 +561,11 @@ pub(crate) fn mutate_question(
         .checked_add(1)
         .ok_or(StorageError::OutOfRange("routing revision"))?;
     match &request.action {
-        LaneQuestionAction::RouteToUser => route.responder = QuestionResponder::User,
+        LaneQuestionAction::RouteToUser { note } => {
+            route.responder = QuestionResponder::User;
+            route.routed_by_lead = true;
+            route.lead_note = note.clone();
+        }
         LaneQuestionAction::Answer { text, origin } => {
             match origin {
                 AnswerOrigin::LaneLead { run_id, thread_id }
@@ -491,17 +575,9 @@ pub(crate) fn mutate_question(
                 }
                 _ => return Err(conflict("invalid_lane_answer_origin")),
             }
-            crate::repo::user_questions::answer(
-                &tx,
-                &question.id,
-                text,
-                origin,
-                crate::repo::user_questions::AnswerMode::FirstOnly,
-            )?;
-            question = crate::repo::user_questions::get(&tx, &question.id)?
-                .ok_or_else(|| conflict("unknown_question"))?;
+            crate::repo::user_questions::answer_member(tx, &mut question, text, origin)?;
             enqueue(
-                &tx,
+                tx,
                 LaneNotification {
                     notification_id: String::new(),
                     lane_id: request.lane_id.clone(),
@@ -520,8 +596,7 @@ pub(crate) fn mutate_question(
     }
     project(&mut question, &route);
     tx.execute("UPDATE lane_question_routes SET responder_thread_id=?2,routing_revision=?3,payload=?4,operation_id=?5,operation_json=?6 WHERE question_id=?1 AND routing_revision=?7", params![route.question_id,responder_thread(&route.responder)?,route.routing_revision,json(&route)?,request.operation_id,operation,request.expected_routing_revision])?;
-    save_projection(&tx, &question)?;
-    tx.commit()?;
+    save_projection(tx, &question)?;
     Ok(question)
 }
 
@@ -558,7 +633,9 @@ pub(crate) fn questions(
             after_question_id: String::new(),
         },
     };
-    let mut statement=conn.prepare("SELECT r.question_id FROM lane_question_routes r JOIN lanes l ON l.lane_id=r.lane_id JOIN user_questions q ON q.id=r.question_id WHERE r.responder_thread_id=?1 AND l.lead_thread_id=?1 AND r.management_revision=l.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND q.answered=0 AND q.cancelled=0 AND r.question_id>?2 AND r.rowid<=?3 ORDER BY r.question_id LIMIT 21")?;
+    use crate::repo::user_questions::NEW_FORMAT_Q;
+    let first_page = cursor.after_question_id.is_empty();
+    let mut statement=conn.prepare(&format!("SELECT r.question_id FROM lane_question_routes r JOIN lanes l ON l.lane_id=r.lane_id JOIN user_questions q ON q.id=r.question_id WHERE r.responder_thread_id=?1 AND l.lead_thread_id=?1 AND r.management_revision=l.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND q.answered=0 AND q.cancelled=0 AND r.question_id>?2 AND r.rowid<=?3 AND {NEW_FORMAT_Q} ORDER BY r.question_id LIMIT 21"))?;
     let ids = statement
         .query_map(
             params![lead, cursor.after_question_id, cursor.snapshot_max_rowid],
@@ -569,11 +646,41 @@ pub(crate) fn questions(
         questions: Vec::new(),
         next_cursor: None,
         has_more: false,
+        unreadable_pending: if first_page {
+            unreadable_pending(conn, lead)?
+        } else {
+            Vec::new()
+        },
     };
+    let scanned_all = ids.len() > LANE_DELIVERY_PAGE_MAX;
+    let mut last_scanned: Option<String> = None;
+    let mut whole_groups: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for question_id in ids {
         let Some(mut question) = crate::repo::user_questions::get(conn, &question_id)? else {
+            last_scanned = Some(question_id);
             continue;
         };
+        // A question is listed only while its whole group can be read: a lead never
+        // decides part of one `ask_user` call, and a damaged member hides the group, not
+        // its neighbours. A storage failure is not damage and propagates.
+        let whole = match whole_groups.get(&question.group_id) {
+            Some(whole) => *whole,
+            None => {
+                let whole =
+                    match crate::repo::user_questions::group_members(conn, &question.group_id) {
+                        Ok(members) => members.is_some(),
+                        Err(error) if error.is_data_decode_error() => false,
+                        Err(error) => return Err(error),
+                    };
+                whole_groups.insert(question.group_id.clone(), whole);
+                whole
+            }
+        };
+        if !whole {
+            last_scanned = Some(question_id);
+            continue;
+        }
         // Continuation links are not lead-inbox routing. Their growth across
         // restores must not change this bounded, responder-only projection.
         question.recipient_run_ids.clear();
@@ -588,11 +695,17 @@ pub(crate) fn questions(
             page.has_more = true;
             break;
         }
+        last_scanned = Some(question_id);
         page.questions.push(question);
     }
+    // Rows that were skipped are scanned too: more may follow them even when this page holds
+    // fewer than a page of questions, and the next page starts after the last row looked at.
+    if scanned_all {
+        page.has_more = true;
+    }
     if page.has_more {
-        page.next_cursor = page.questions.last().map(|q| LaneQuestionCursor {
-            after_question_id: q.id.clone(),
+        page.next_cursor = last_scanned.map(|after_question_id| LaneQuestionCursor {
+            after_question_id,
             ..cursor
         });
     }
@@ -817,4 +930,25 @@ pub(crate) fn accept_input(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Pending questions of the lead's lanes that were stored before groups and can no
+/// longer be read or answered, per lane. Terminal ones are not reported: nothing
+/// waits on them.
+fn unreadable_pending(
+    conn: &Connection,
+    lead: &str,
+) -> Result<Vec<UnreadableLaneQuestions>, StorageError> {
+    use crate::repo::user_questions::NEW_FORMAT_Q;
+    let mut statement = conn.prepare(&format!(
+        "SELECT r.lane_id, count(*) FROM lane_question_routes r JOIN lanes l ON l.lane_id=r.lane_id JOIN user_questions q ON q.id=r.question_id WHERE l.lead_thread_id=?1 AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND q.answered=0 AND q.cancelled=0 AND NOT ({NEW_FORMAT_Q}) GROUP BY r.lane_id ORDER BY r.lane_id"
+    ))?;
+    Ok(statement
+        .query_map([lead], |r| {
+            Ok(UnreadableLaneQuestions {
+                lane_id: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
 }

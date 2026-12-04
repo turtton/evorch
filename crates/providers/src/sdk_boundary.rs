@@ -1,0 +1,644 @@
+//! The non-wire description of one continuation boundary of a Claude Agent SDK request
+//! (ADR 0048, the b2 plan's "boundary type").
+//!
+//! The runtime knows *why* a run's next SDK request is special: the run was restored by a
+//! planned handoff or by a cold start, it was sealed on a tool wait, its history was just
+//! compacted, or it moved to another role-chain member. It declares those facts once, as one
+//! [`SdkBoundary`], and attaches the declaration to the single request they describe. The
+//! type carries facts only. It authorises no continuation path, never reaches a wire request
+//! (the request field is `serde(skip)` and no wire builder reads it) and no provider but the
+//! SDK backend looks at it.
+//!
+//! A declaration is valid for one attempt of one run toward one member:
+//!
+//! * [`SdkBoundary::offer`] is the runtime's side. The first attempt a request is built for
+//!   leaves the `Declared` phase for good, whatever its member or backend; only an attempt
+//!   toward the declared member (when it names one) on the SDK backend gets a handle.
+//! * [`SdkBoundary::claim`] is the SDK client's side. It accepts only an offered handle,
+//!   for the declared run and the member the request is routed to, and only once.
+//!
+//! So a request for another member, a retry or fallback after a failed attempt, and every
+//! later ordinary request find the boundary spent and carry nothing.
+//!
+//! Diagnoses of a missing transcript copy or a version difference are recorded against the
+//! boundary ([`ClaimedBoundary::diagnose`]), so they name the restart they belong to.
+
+use std::{
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+/// What a restart changed, as far as the runtime could establish it. A field the runtime
+/// does not know is `None`; nothing here is inferred.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartFact {
+    /// The build that stopped the run.
+    pub old_build: Option<String>,
+    /// The build that restored it.
+    pub new_build: Option<String>,
+    /// Fingerprint of the tool catalog the run last sent.
+    pub old_catalog: Option<String>,
+    /// Fingerprint of the tool catalog the restored run sends.
+    pub new_catalog: Option<String>,
+}
+
+/// One fact behind a boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryFact {
+    /// A planned core handoff consumed its tool evidence for this run.
+    Planned(RestartFact),
+    /// The run was restored by a cold start: no handoff proof stands behind it.
+    Cold(RestartFact),
+    /// The run stopped sealed on a tool wait; these are the calls of that wait.
+    Seal { calls: Vec<String> },
+    /// A host compaction committed this checkpoint.
+    Compaction { checkpoint: String },
+    /// The run moved to this role-chain member (an opaque routing identity).
+    Member { to: String },
+}
+
+/// The kind of a [`BoundaryFact`], for reports and for "at most one of each".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BoundaryFactKind {
+    Planned,
+    Cold,
+    Seal,
+    Compaction,
+    Member,
+}
+
+impl BoundaryFactKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Cold => "cold",
+            Self::Seal => "seal",
+            Self::Compaction => "compaction",
+            Self::Member => "member",
+        }
+    }
+}
+
+impl BoundaryFact {
+    #[must_use]
+    pub const fn kind(&self) -> BoundaryFactKind {
+        match self {
+            Self::Planned(_) => BoundaryFactKind::Planned,
+            Self::Cold(_) => BoundaryFactKind::Cold,
+            Self::Seal { .. } => BoundaryFactKind::Seal,
+            Self::Compaction { .. } => BoundaryFactKind::Compaction,
+            Self::Member { .. } => BoundaryFactKind::Member,
+        }
+    }
+}
+
+/// Which part of the saved version record differs from the build now serving the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VersionField {
+    Sdk,
+    ClaudeCode,
+    Node,
+}
+
+impl VersionField {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sdk => "sdk",
+            Self::ClaudeCode => "claude_code",
+            Self::Node => "node",
+        }
+    }
+}
+
+/// What a refused resume found, in the terms of the boundary's restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    /// The record or the transcript copy it vouches for does not exist (a read that merely
+    /// failed is not this).
+    CopyMissing,
+    /// The saved record was written by another version.
+    VersionDifference(Vec<VersionField>),
+}
+
+/// A finding tied to the boundary (and so the restart) it was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundaryDiagnosis {
+    pub boundary_id: String,
+    pub run_id: String,
+    pub facts: Vec<BoundaryFactKind>,
+    pub finding: Finding,
+}
+
+impl fmt::Display for BoundaryDiagnosis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let facts = self
+            .facts
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        write!(
+            f,
+            "boundary {} of {} ({facts}): ",
+            self.boundary_id, self.run_id
+        )?;
+        match &self.finding {
+            Finding::CopyMissing => f.write_str("the session copy is missing"),
+            Finding::VersionDifference(fields) => write!(
+                f,
+                "the saved session was written by another version ({})",
+                fields
+                    .iter()
+                    .map(|field| field.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+/// Why a declaration cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryError {
+    EmptyId,
+    EmptyRun,
+    NoFacts,
+    /// Two facts of one kind, or a planned and a cold restart together.
+    Conflict(BoundaryFactKind, BoundaryFactKind),
+    /// A member fact with no identity names no member.
+    EmptyMember,
+}
+
+impl fmt::Display for BoundaryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyId => f.write_str("a boundary needs an identity"),
+            Self::EmptyRun => f.write_str("a boundary needs the run it belongs to"),
+            Self::NoFacts => f.write_str("a boundary needs at least one fact"),
+            Self::Conflict(a, b) => {
+                write!(
+                    f,
+                    "boundary facts {} and {} cannot stand together",
+                    a.as_str(),
+                    b.as_str()
+                )
+            }
+            Self::EmptyMember => f.write_str("a member fact needs a member identity"),
+        }
+    }
+}
+
+impl std::error::Error for BoundaryError {}
+
+/// Why a boundary is not valid for the request that carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryRefusal {
+    /// The boundary was declared for another run.
+    OtherRun,
+    /// The request is routed to another member, or to none that can be proven.
+    OtherMember,
+    /// The boundary never went through [`SdkBoundary::offer`].
+    NotOffered,
+    /// An attempt already used it (or it was offered to an attempt it does not describe).
+    Spent,
+}
+
+impl fmt::Display for BoundaryRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OtherRun => "the continuation boundary belongs to another run",
+            Self::OtherMember => {
+                "the continuation boundary belongs to another member than the one this request is routed to"
+            }
+            Self::NotOffered => "the continuation boundary was not offered to this attempt",
+            Self::Spent => "the continuation boundary was already used by an earlier attempt",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    /// Declared, no attempt has been built for it.
+    Declared,
+    /// Offered to one attempt, toward this member.
+    Offered { member: String },
+    /// Accepted by the SDK client.
+    Claimed,
+    /// Used up: by a claim, or by an attempt it does not describe.
+    Spent,
+}
+
+#[derive(Debug)]
+struct Inner {
+    id: String,
+    run_id: String,
+    facts: Vec<BoundaryFact>,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    phase: Phase,
+    diagnosis: Option<BoundaryDiagnosis>,
+}
+
+/// The declaration of one boundary. Cloning shares the same state.
+#[derive(Debug, Clone)]
+pub struct SdkBoundary {
+    inner: Arc<Inner>,
+}
+
+/// A side channel, not part of what a request says: handles never make requests differ (a
+/// live request and one restored from storage, which carries none, are the same request).
+impl PartialEq for SdkBoundary {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SdkBoundary {}
+
+impl SdkBoundary {
+    /// Declares a boundary of `run_id`. Facts are kept in the order given.
+    ///
+    /// # Errors
+    ///
+    /// A [`BoundaryError`] when the declaration is empty or contradicts itself.
+    pub fn new(
+        id: impl Into<String>,
+        run_id: impl Into<String>,
+        facts: Vec<BoundaryFact>,
+    ) -> Result<Self, BoundaryError> {
+        let id = id.into();
+        let run_id = run_id.into();
+        if id.is_empty() {
+            return Err(BoundaryError::EmptyId);
+        }
+        if run_id.is_empty() {
+            return Err(BoundaryError::EmptyRun);
+        }
+        if facts.is_empty() {
+            return Err(BoundaryError::NoFacts);
+        }
+        for (index, fact) in facts.iter().enumerate() {
+            if matches!(fact, BoundaryFact::Member { to } if to.is_empty()) {
+                return Err(BoundaryError::EmptyMember);
+            }
+            for earlier in &facts[..index] {
+                let (a, b) = (earlier.kind(), fact.kind());
+                let restarts = [BoundaryFactKind::Planned, BoundaryFactKind::Cold];
+                if a == b || (restarts.contains(&a) && restarts.contains(&b)) {
+                    return Err(BoundaryError::Conflict(a, b));
+                }
+            }
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                id,
+                run_id,
+                facts,
+                state: Mutex::new(State {
+                    phase: Phase::Declared,
+                    diagnosis: None,
+                }),
+            }),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.inner.run_id
+    }
+
+    #[must_use]
+    pub fn facts(&self) -> &[BoundaryFact] {
+        &self.inner.facts
+    }
+
+    #[must_use]
+    pub fn kinds(&self) -> Vec<BoundaryFactKind> {
+        self.inner.facts.iter().map(BoundaryFact::kind).collect()
+    }
+
+    /// The member the boundary is declared for, when a member fact names one. Without it the
+    /// boundary describes the first attempt, whichever member that goes to.
+    #[must_use]
+    pub fn member(&self) -> Option<&str> {
+        self.inner.facts.iter().find_map(|fact| match fact {
+            BoundaryFact::Member { to } => Some(to.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Whether any attempt was built for the boundary (offered, claimed or spent). The
+    /// runtime drops a declaration once this holds; before it, the declaration still
+    /// waits for the request it describes.
+    #[must_use]
+    pub fn attempted(&self) -> bool {
+        self.state().phase != Phase::Declared
+    }
+
+    /// The finding recorded against this boundary, if the SDK client made one.
+    #[must_use]
+    pub fn diagnosis(&self) -> Option<BoundaryDiagnosis> {
+        self.state().diagnosis.clone()
+    }
+
+    /// The runtime's side: the attempt a request is now being built for. The first call
+    /// ends the `Declared` phase whatever follows, so a later attempt (a fallback to another
+    /// member, a retry after a failure) and every later request get `None`. The attempt
+    /// itself gets a handle only when it is toward the declared member (if one is named) of
+    /// the declared run on the SDK backend.
+    #[must_use]
+    pub fn offer(&self, run_id: &str, member: &str, sdk_backend: bool) -> Option<Self> {
+        let mut state = self.state();
+        if state.phase != Phase::Declared {
+            return None;
+        }
+        let describes = sdk_backend
+            && !member.is_empty()
+            && run_id == self.inner.run_id
+            && self.member().is_none_or(|declared| declared == member);
+        state.phase = if describes {
+            Phase::Offered {
+                member: member.to_owned(),
+            }
+        } else {
+            Phase::Spent
+        };
+        describes.then(|| self.clone())
+    }
+
+    /// The SDK client's side: accepts the handle of the request for `run_id` routed to
+    /// `member`, once. Whatever the outcome, the boundary cannot be claimed again.
+    ///
+    /// # Errors
+    ///
+    /// The [`BoundaryRefusal`] that makes the boundary invalid for this request.
+    pub fn claim(
+        &self,
+        run_id: &str,
+        member: Option<&str>,
+    ) -> Result<ClaimedBoundary, BoundaryRefusal> {
+        let mut state = self.state();
+        let offered = match std::mem::replace(&mut state.phase, Phase::Spent) {
+            Phase::Offered { member } => member,
+            Phase::Declared => {
+                state.phase = Phase::Declared;
+                return Err(BoundaryRefusal::NotOffered);
+            }
+            Phase::Claimed | Phase::Spent => return Err(BoundaryRefusal::Spent),
+        };
+        if run_id != self.inner.run_id {
+            return Err(BoundaryRefusal::OtherRun);
+        }
+        if member != Some(offered.as_str()) {
+            return Err(BoundaryRefusal::OtherMember);
+        }
+        state.phase = Phase::Claimed;
+        Ok(ClaimedBoundary {
+            boundary: self.clone(),
+        })
+    }
+}
+
+/// A boundary the SDK client accepted for the attempt it is serving.
+#[derive(Debug, Clone)]
+pub struct ClaimedBoundary {
+    boundary: SdkBoundary,
+}
+
+impl ClaimedBoundary {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        self.boundary.id()
+    }
+
+    #[must_use]
+    pub fn facts(&self) -> &[BoundaryFact] {
+        self.boundary.facts()
+    }
+
+    /// The finding recorded against the boundary, if any.
+    #[must_use]
+    pub fn diagnosis(&self) -> Option<BoundaryDiagnosis> {
+        self.boundary.diagnosis()
+    }
+
+    /// Records `finding` against the boundary's restart and returns it. Only the first
+    /// finding is kept: it is the one that refused the attempt.
+    pub fn diagnose(&self, finding: Finding) -> BoundaryDiagnosis {
+        let diagnosis = BoundaryDiagnosis {
+            boundary_id: self.boundary.inner.id.clone(),
+            run_id: self.boundary.inner.run_id.clone(),
+            facts: self.boundary.kinds(),
+            finding,
+        };
+        self.boundary
+            .state()
+            .diagnosis
+            .get_or_insert_with(|| diagnosis.clone())
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact_cold() -> BoundaryFact {
+        BoundaryFact::Cold(RestartFact::default())
+    }
+
+    fn member(to: &str) -> BoundaryFact {
+        BoundaryFact::Member { to: to.into() }
+    }
+
+    fn boundary(facts: Vec<BoundaryFact>) -> SdkBoundary {
+        SdkBoundary::new("b-1", "run-1", facts).unwrap()
+    }
+
+    // Given: declarations that are empty or contradict themselves
+    // When: they are built
+    // Then: each is refused with the reason, and sound ones keep the facts in order
+    #[test]
+    fn a_declaration_is_sound_or_refused() {
+        assert_eq!(
+            SdkBoundary::new("", "run-1", vec![fact_cold()]).unwrap_err(),
+            BoundaryError::EmptyId
+        );
+        assert_eq!(
+            SdkBoundary::new("b", "", vec![fact_cold()]).unwrap_err(),
+            BoundaryError::EmptyRun
+        );
+        assert_eq!(
+            SdkBoundary::new("b", "r", vec![]).unwrap_err(),
+            BoundaryError::NoFacts
+        );
+        assert_eq!(
+            SdkBoundary::new("b", "r", vec![member("")]).unwrap_err(),
+            BoundaryError::EmptyMember
+        );
+        assert_eq!(
+            SdkBoundary::new(
+                "b",
+                "r",
+                vec![BoundaryFact::Planned(RestartFact::default()), fact_cold()]
+            )
+            .unwrap_err(),
+            BoundaryError::Conflict(BoundaryFactKind::Planned, BoundaryFactKind::Cold)
+        );
+        assert_eq!(
+            SdkBoundary::new("b", "r", vec![member("a"), member("b")]).unwrap_err(),
+            BoundaryError::Conflict(BoundaryFactKind::Member, BoundaryFactKind::Member)
+        );
+        let sound = boundary(vec![
+            fact_cold(),
+            BoundaryFact::Seal {
+                calls: vec!["call-1".into()],
+            },
+            BoundaryFact::Compaction {
+                checkpoint: "cp-1".into(),
+            },
+            member("m"),
+        ]);
+        assert_eq!(
+            sound.kinds(),
+            [
+                BoundaryFactKind::Cold,
+                BoundaryFactKind::Seal,
+                BoundaryFactKind::Compaction,
+                BoundaryFactKind::Member
+            ]
+        );
+        assert_eq!(sound.member(), Some("m"));
+        assert_eq!(boundary(vec![fact_cold()]).member(), None);
+    }
+
+    // Given: a boundary offered to the first SDK attempt of its run
+    // When: the SDK client claims it, then another attempt tries
+    // Then: the first claim works and everything after it finds the boundary spent
+    #[test]
+    fn a_boundary_serves_one_attempt() {
+        let b = boundary(vec![fact_cold()]);
+        assert!(!b.attempted());
+        let offered = b.offer("run-1", "m", true).expect("the first SDK attempt");
+        assert!(b.attempted());
+        assert!(b.offer("run-1", "m", true).is_none(), "no second offer");
+        let claimed = offered.claim("run-1", Some("m")).unwrap();
+        assert_eq!(claimed.id(), "b-1");
+        assert_eq!(
+            offered.claim("run-1", Some("m")).unwrap_err(),
+            BoundaryRefusal::Spent
+        );
+    }
+
+    // Given: a boundary declared for member A
+    // When: the first attempt goes to member B (a fallback, or a switch that moved on)
+    // Then: B gets nothing and the boundary is spent, so a later attempt toward A gets nothing
+    #[test]
+    fn another_member_neither_receives_nor_keeps_it() {
+        let b = boundary(vec![member("a")]);
+        assert!(b.offer("run-1", "b", true).is_none());
+        assert!(b.attempted());
+        assert!(b.offer("run-1", "a", true).is_none());
+    }
+
+    // Given: a boundary that names no member
+    // When: the first attempt is on a non-SDK backend and a fallback is on the SDK
+    // Then: the failed first attempt spent it; the fallback carries nothing
+    #[test]
+    fn a_failed_first_attempt_spends_it_even_off_the_sdk_backend() {
+        let b = boundary(vec![fact_cold()]);
+        assert!(b.offer("run-1", "native", false).is_none());
+        assert!(b.offer("run-1", "sdk", true).is_none());
+    }
+
+    // Given: an unproven member, an empty identity, or another run
+    // When: it is offered
+    // Then: nothing is handed out
+    #[test]
+    fn an_offer_needs_the_run_and_a_member() {
+        assert!(
+            boundary(vec![fact_cold()])
+                .offer("run-1", "", true)
+                .is_none()
+        );
+        assert!(
+            boundary(vec![fact_cold()])
+                .offer("run-2", "m", true)
+                .is_none()
+        );
+    }
+
+    // Given: a boundary that was never offered, or offered toward one member
+    // When: the SDK client claims it for another run or member, or with no member
+    // Then: it is refused with the matching reason
+    #[test]
+    fn a_claim_checks_what_was_offered() {
+        let b = boundary(vec![fact_cold()]);
+        assert_eq!(
+            b.claim("run-1", Some("m")).unwrap_err(),
+            BoundaryRefusal::NotOffered
+        );
+        assert!(
+            !b.attempted(),
+            "a refused claim of an unoffered boundary changes nothing"
+        );
+        for (run, member, expected) in [
+            ("run-2", Some("m"), BoundaryRefusal::OtherRun),
+            ("run-1", Some("n"), BoundaryRefusal::OtherMember),
+            ("run-1", None, BoundaryRefusal::OtherMember),
+        ] {
+            let b = boundary(vec![fact_cold()]);
+            let offered = b.offer("run-1", "m", true).unwrap();
+            assert_eq!(offered.claim(run, member).unwrap_err(), expected);
+            assert_eq!(
+                offered.claim("run-1", Some("m")).unwrap_err(),
+                BoundaryRefusal::Spent,
+                "a refused claim spends it"
+            );
+        }
+    }
+
+    // Given: a claimed boundary
+    // When: two findings are made
+    // Then: the first is kept, tied to the boundary id, its run and its facts
+    #[test]
+    fn a_finding_is_tied_to_its_restart() {
+        let b = boundary(vec![fact_cold(), BoundaryFact::Seal { calls: vec![] }]);
+        let claimed = b
+            .offer("run-1", "m", true)
+            .unwrap()
+            .claim("run-1", Some("m"))
+            .unwrap();
+        assert_eq!(b.diagnosis(), None);
+        let first = claimed.diagnose(Finding::CopyMissing);
+        claimed.diagnose(Finding::VersionDifference(vec![VersionField::Node]));
+        assert_eq!(b.diagnosis(), Some(first.clone()));
+        assert_eq!(first.boundary_id, "b-1");
+        assert_eq!(first.run_id, "run-1");
+        assert_eq!(
+            first.facts,
+            [BoundaryFactKind::Cold, BoundaryFactKind::Seal]
+        );
+        assert_eq!(
+            first.to_string(),
+            "boundary b-1 of run-1 (cold+seal): the session copy is missing"
+        );
+    }
+}

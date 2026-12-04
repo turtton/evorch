@@ -2,6 +2,7 @@
 //! the agent loop's own flush after the tool result.
 
 use crate::support;
+use crate::support::SingleQuestion as _;
 
 use std::sync::Arc;
 
@@ -101,7 +102,7 @@ async fn own_event_wait_scenario(answer_before_wait_starts: bool) {
                 Ok(tool_response(
                     "question",
                     "ask_user",
-                    json!({"questions":[{"title": "Which implementation?", "blocking": false}]}),
+                    json!({"title":"Which implementation?","questions":[{"heading":"Which implementation?","body":"Which implementation?", "blocking": false}]}),
                 )),
                 Ok(tool_response("first-wait", "wait", json!({}))),
                 Ok(tool_response(
@@ -216,7 +217,7 @@ async fn wait_returns_when_its_own_question_is_answered() {
                 Ok(tool_response(
                     "question",
                     "ask_user",
-                    json!({"questions":[{"title": "Which implementation?", "blocking": false}]}),
+                    json!({"title":"Which implementation?","questions":[{"heading":"Which implementation?","body":"Which implementation?", "blocking": false}]}),
                 )),
                 Ok(tool_response("observe", "wait", json!({"run_id": "run-2"}))),
                 Ok(tool_response(

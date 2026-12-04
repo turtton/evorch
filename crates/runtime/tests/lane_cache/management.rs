@@ -72,7 +72,7 @@ async fn same_run_policy_roundtrip_detach_and_reattach_preserve_brief_question_a
             call(
                 "old-question",
                 "ask_user",
-                json!({"questions":[{"title":"immutable management question","blocking":false}]}),
+                json!({"title":"immutable management question","questions":[{"heading":"immutable management question","body":"immutable management question","blocking":false}]}),
             ),
             text_response("asked"),
         ],
@@ -121,7 +121,7 @@ async fn same_run_policy_roundtrip_detach_and_reattach_preserve_brief_question_a
         .await;
     }
     let routed = h.runtime.user_question(&qid).unwrap().unwrap();
-    assert_eq!(routed.responder, Some(QuestionResponder::User));
+    assert_eq!(routed.responder, original.responder);
     assert_eq!((routed.id, routed.run_id), (original.id, original.run_id));
     input(&mut h, lead, "detach using the public tool", vec![
         call("tool-detach", "lane_detach", json!({"operation_id":"tool-detach", "lane_id":record.lane_id, "expected_management_revision":3})),

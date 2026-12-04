@@ -2,6 +2,7 @@
 //! append-only provider turn: the next request keeps the sent prefix and the
 //! answer or input is appended once after the tool result.
 use super::*;
+use crate::support::SingleQuestion as _;
 use event_bus::ToolEvent;
 
 fn call(id: &str, name: &str, input: Value) -> ScriptedResponse {
@@ -31,7 +32,7 @@ fn question_id(harness: &Harness, run: RunId, title: &str) -> String {
         .user_answers(run)
         .unwrap()
         .into_iter()
-        .find(|question| question.title == title)
+        .find(|question| question.group_title == title)
         .unwrap_or_else(|| panic!("missing question {title}"))
         .id
 }
@@ -263,13 +264,13 @@ async fn answer_and_host_input_wakeups_of_waits_preserve_the_wire_prefix() {
             call(
                 "ask-1",
                 "ask_user",
-                json!({"questions":[{"title":"Which scope?","blocking":false}]}),
+                json!({"title":"Which scope?","questions":[{"heading":"Which scope?","body":"Which scope?","blocking":false}]}),
             ),
             call("reply-wait", "wait", json!({})),
             call(
                 "ask-2",
                 "ask_user",
-                json!({"questions":[{"title":"Which risk?","blocking":false}]}),
+                json!({"title":"Which risk?","questions":[{"heading":"Which risk?","body":"Which risk?","blocking":false}]}),
             ),
             call("child-wait", "wait", json!({"run_ids":[child.to_string()]})),
             call("reply-wait-again", "wait", json!({})),

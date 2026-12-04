@@ -76,8 +76,9 @@ fn stored_columns(conn: &Connection, id: i64) -> (String, Option<String>, Option
 fn every_variant() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
     let question = json!({
         "id": "q1", "run_id": "run-child", "root_run_id": "run-root", "root_name": "root",
-        "recipient_run_ids": ["run-root"], "title": "t", "options": [], "blocking": true,
-        "answer": null
+        "recipient_run_ids": ["run-root"], "group_id": "qgroup-q1", "group_title": "t",
+        "group_index": 0, "group_size": 1, "created_at_ns": 0, "heading": "t", "body": "t",
+        "options": [], "blocking": true, "answer": null
     });
     let request = |extra: Value| {
         let mut base = json!({

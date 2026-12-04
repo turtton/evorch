@@ -1,41 +1,38 @@
-//! Answering a question an agent asked.
+//! Answering a group of questions an agent asked.
 
-use runtime::{AnswerOutcome, Role};
+use runtime::{AnswerQuestionError, GroupAnswerOutcome, Role};
 
-use super::{ChatInput, CommandService, ComposerRole, HostCommand, HostEvent, RejectKind};
+use super::{
+    ChatInput, CommandService, ComposerRole, GroupAnswerInput, HostCommand, HostEvent, RejectKind,
+};
 
 impl CommandService {
-    pub(super) fn answer_user_question(
+    /// Answers every question of one `ask_user` call or none. The saved result and the
+    /// delivery result are reported apart: once the answers are committed, a failure to
+    /// reach the agent never asks the user to answer again.
+    pub(super) fn answer_user_question_group(
         &mut self,
         thread_id: String,
-        question_id: String,
-        answer: String,
+        group_id: String,
+        answers: Vec<GroupAnswerInput>,
     ) -> Vec<HostEvent> {
-        let question = match self.runtime.user_question(&question_id) {
-            Ok(Some(q)) => q,
-            Ok(None) => {
-                return vec![HostEvent::CommandRejected {
-                    kind: RejectKind::NotFound,
-                    reason: "Unknown question".into(),
-                }];
-            }
-            Err(reason) => {
-                return vec![HostEvent::CommandRejected {
-                    kind: RejectKind::Failed,
-                    reason,
-                }];
-            }
+        let reject =
+            |kind: RejectKind, reason: String| vec![HostEvent::CommandRejected { kind, reason }];
+        let members = match self.runtime.user_question_group(&group_id) {
+            Ok(Some(members)) => members,
+            Ok(None) => return reject(RejectKind::NotFound, "Unknown question group".into()),
+            Err(reason) => return reject(RejectKind::Failed, reason),
         };
-        if question.cancelled {
-            return vec![HostEvent::CommandRejected {
-                kind: RejectKind::Conflict,
-                reason: "Question was cancelled without an answer and can no longer be answered"
-                    .into(),
-            }];
+        if members.iter().any(|question| question.cancelled) {
+            return reject(
+                RejectKind::Conflict,
+                "Questions were cancelled without an answer and can no longer be answered".into(),
+            );
         }
+        let first = &members[0];
         let chat_role = [Role::Worker, Role::Orchestrator]
             .into_iter()
-            .find(|role| question.root_name == format!("chat:{}:{thread_id}", role.name()));
+            .find(|role| first.root_name == format!("chat:{}:{thread_id}", role.name()));
         let bound_runs = self
             .bindings
             .goal_runs
@@ -47,64 +44,102 @@ impl CommandService {
         // Consumer routing is not execution ownership. The shared helper
         // matches UI projection; the caller and live recipients are fenced
         // separately before any durable answer is written.
-        if !question.belongs_to_thread(&thread_id, &bound_runs) {
-            return vec![HostEvent::CommandRejected { kind: RejectKind::Conflict, reason: "Question belongs to a different or inactive conversation; resume its goal first".into() }];
+        if !members
+            .iter()
+            .all(|question| question.belongs_to_thread(&thread_id, &bound_runs))
+        {
+            return reject(
+                RejectKind::Conflict,
+                "Question belongs to a different or inactive conversation; resume its goal first"
+                    .into(),
+            );
         }
+        let items: Vec<storage::GroupAnswerItem> = answers
+            .into_iter()
+            .map(|answer| storage::GroupAnswerItem {
+                question_id: answer.question_id,
+                answer: answer.answer,
+                expected_routing_revision: answer.expected_routing_revision,
+            })
+            .collect();
         // The storage write decides who answered first, so two answers that arrive
         // together cannot both believe they saved it.
-        let question = match self
+        let (questions, delivery_error, newly_saved) = match self
             .runtime
-            .answer_user_question_if_pending_from_host(&question_id, &answer)
+            .answer_user_question_group_from_host(&group_id, &items)
         {
-            Ok(AnswerOutcome::Recorded(question)) => *question,
-            Ok(AnswerOutcome::AlreadyAnswered) => {
-                let same = matches!(
-                    self.runtime.user_question(&question_id),
-                    Ok(Some(stored)) if stored.answer.as_deref() == Some(answer.as_str())
-                );
-                return repeated_answer(question_id, same);
-            }
+            Ok(GroupAnswerOutcome::Recorded {
+                questions,
+                delivery_error,
+            }) => (questions, delivery_error, true),
+            Ok(GroupAnswerOutcome::Repeated {
+                questions,
+                delivery_error,
+            }) => (questions, delivery_error, false),
             Err(error) => {
-                return vec![HostEvent::CommandRejected {
-                    kind: match &error {
-                        runtime::AnswerQuestionError::Cancelled => RejectKind::Conflict,
-                        runtime::AnswerQuestionError::Failed(_) => RejectKind::Failed,
+                return reject(
+                    match &error {
+                        AnswerQuestionError::Unknown => RejectKind::NotFound,
+                        AnswerQuestionError::Cancelled | AnswerQuestionError::Stale(_) => {
+                            RejectKind::Conflict
+                        }
+                        AnswerQuestionError::AlreadyAnswered => RejectKind::AlreadyResolved,
+                        AnswerQuestionError::Storage(_) | AnswerQuestionError::Failed(_) => {
+                            RejectKind::Failed
+                        }
                     },
-                    reason: error.to_string(),
-                }];
+                    error.to_string(),
+                );
             }
         };
-        let saved = HostEvent::UserAnswerSaved {
-            question_id: question_id.clone(),
-            newly_saved: true,
+        let saved: Vec<HostEvent> = questions
+            .iter()
+            .map(|question| HostEvent::UserAnswerSaved {
+                question_id: question.id.clone(),
+                newly_saved,
+            })
+            .collect();
+        let failed = |mut events: Vec<HostEvent>, reason: String| {
+            events.push(HostEvent::CommandRejected {
+                kind: RejectKind::Failed,
+                reason,
+            });
+            events
         };
-        let active = match self.runtime.has_active_question_recipient(&question_id) {
+        if let Some(error) = delivery_error {
+            return failed(
+                saved,
+                format!("Answers saved, but they could not be delivered: {error}"),
+            );
+        }
+        if !newly_saved {
+            return saved;
+        }
+        let active = match self.runtime.has_active_question_recipient(&first.id) {
             Ok(active) => active,
             Err(reason) => {
-                return vec![
+                return failed(
                     saved,
-                    HostEvent::CommandRejected {
-                        kind: RejectKind::Failed,
-                        reason: format!(
-                            "Answer saved, but its recipient could not be confirmed: {reason}"
-                        ),
-                    },
-                ];
+                    format!("Answers saved, but their recipient could not be confirmed: {reason}"),
+                );
             }
         };
         if active {
-            return vec![saved];
+            return saved;
         }
-        let Some(text) = question.answer_message() else {
-            return vec![
+        // The resumed conversation reads every stored answer from the questions it
+        // inherits and injects each one once, in creation order, unless its text is already
+        // in the history. The chat input carries the first answer, exactly as a single
+        // question's resume does, so that answer is not injected a second time and the
+        // others follow it; one joined text would match none of them and repeat them all.
+        let Some(text) = questions
+            .first()
+            .and_then(event_bus::UserQuestion::answer_message)
+        else {
+            return failed(
                 saved,
-                HostEvent::CommandRejected {
-                    kind: RejectKind::Failed,
-                    reason:
-                        "Answer saved, but the stored question has no answer text to resume with"
-                            .into(),
-                },
-            ];
+                "Answers saved, but the stored questions have no answer text to resume with".into(),
+            );
         };
         let mut events = self.submit_authorized(HostCommand::SendChat(ChatInput {
             submission_id: String::new(),
@@ -122,11 +157,11 @@ impl CommandService {
             skills: Vec::new(),
             thread_review: None,
         }));
-        events.insert(0, saved);
+        events.splice(0..0, saved);
         for event in &mut events {
             if let HostEvent::ChatRejected { reason, .. } = event {
                 *reason = format!(
-                    "Answer saved, but the conversation could not resume: {reason}. Fix the cause and resume it."
+                    "Answers saved, but the conversation could not resume: {reason}. Fix the cause and resume it."
                 );
             }
         }
@@ -134,25 +169,11 @@ impl CommandService {
     }
 }
 
-/// The answer was stored before this command: the same text again is a repeat
-/// that saves nothing, another text is refused.
-fn repeated_answer(question_id: String, same: bool) -> Vec<HostEvent> {
-    if same {
-        vec![HostEvent::UserAnswerSaved {
-            question_id,
-            newly_saved: false,
-        }]
-    } else {
-        vec![HostEvent::CommandRejected {
-            kind: RejectKind::AlreadyResolved,
-            reason: "Question was already answered".into(),
-        }]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use event_bus::QuestionPrompt;
 
     use super::*;
 
@@ -175,8 +196,17 @@ mod tests {
         }
     }
 
+    fn prompt(heading: &str) -> QuestionPrompt {
+        QuestionPrompt {
+            heading: heading.into(),
+            body: format!("{heading}?"),
+            options: vec![],
+            blocking: true,
+        }
+    }
+
     #[tokio::test]
-    async fn wrong_thread_cannot_answer_and_first_durable_answer_wins() {
+    async fn wrong_thread_cannot_answer_and_first_durable_group_answer_wins() {
         let dir = tempfile::tempdir().unwrap();
         let config = storage::StorageConfig {
             db_path: dir.path().join("answers.db"),
@@ -193,61 +223,111 @@ mod tests {
         let run = runtime
             .delegate_chat("thread-1", Role::Worker, "Task".into(), Default::default())
             .unwrap();
-        let question = runtime
-            .request_user_question(run, "Continue?".into(), vec![], false)
-            .unwrap();
+        let storage::lane_delivery::LaneQuestionCreated::Created(questions) = runtime
+            .request_user_questions(run, "Plan".into(), vec![prompt("One"), prompt("Two")])
+            .unwrap()
+        else {
+            panic!("capacity");
+        };
+        let group_id = questions[0].group_id.clone();
         let mut service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current());
-        let answer = |thread: &str, text: &str| HostCommand::AnswerUserQuestion {
+        let answer = |thread: &str, texts: &[&str]| HostCommand::AnswerUserQuestionGroup {
             thread_id: thread.into(),
-            question_id: question.id.clone(),
-            answer: text.into(),
+            group_id: group_id.clone(),
+            answers: questions
+                .iter()
+                .zip(texts)
+                .map(|(question, text)| GroupAnswerInput {
+                    question_id: question.id.clone(),
+                    answer: (*text).into(),
+                    expected_routing_revision: None,
+                })
+                .collect(),
         };
         assert!(matches!(
             service
-                .submit_authorized(answer("other-thread", "yes"))
+                .submit_authorized(answer("other-thread", &["a", "b"]))
                 .as_slice(),
             [HostEvent::CommandRejected {
                 kind: RejectKind::Conflict,
                 ..
             }]
         ));
-        assert_eq!(
-            runtime.user_question(&question.id).unwrap().unwrap().answer,
-            None
+        assert!(
+            runtime
+                .user_question_group(&group_id)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(|question| question.answer.is_none())
+        );
+        // Not every member: nothing is saved.
+        let mut partial = answer("thread-1", &["a", "b"]);
+        let HostCommand::AnswerUserQuestionGroup { answers, .. } = &mut partial else {
+            unreachable!()
+        };
+        answers.pop();
+        assert!(matches!(
+            service.submit_authorized(partial).as_slice(),
+            [HostEvent::CommandRejected { .. }]
+        ));
+        assert!(
+            runtime
+                .user_question_group(&group_id)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(|question| question.answer.is_none())
+        );
+        let saved = service.submit_authorized(answer("thread-1", &["a", "b"]));
+        assert!(
+            matches!(
+                saved.as_slice(),
+                [
+                    HostEvent::UserAnswerSaved {
+                        newly_saved: true,
+                        ..
+                    },
+                    HostEvent::UserAnswerSaved {
+                        newly_saved: true,
+                        ..
+                    },
+                    ..
+                ]
+            ),
+            "{saved:?}"
         );
         assert!(matches!(
-            service.submit_authorized(answer("thread-1", "yes")).first(),
-            Some(HostEvent::UserAnswerSaved {
-                newly_saved: true,
-                ..
-            })
-        ));
-        assert!(matches!(
             service
-                .submit_authorized(answer("thread-1", "yes"))
+                .submit_authorized(answer("thread-1", &["a", "b"]))
                 .as_slice(),
-            [HostEvent::UserAnswerSaved {
-                newly_saved: false,
-                ..
-            }]
+            [
+                HostEvent::UserAnswerSaved {
+                    newly_saved: false,
+                    ..
+                },
+                HostEvent::UserAnswerSaved {
+                    newly_saved: false,
+                    ..
+                }
+            ]
         ));
         assert!(matches!(
             service
-                .submit_authorized(answer("thread-1", "no"))
+                .submit_authorized(answer("thread-1", &["a", "different"]))
                 .as_slice(),
             [HostEvent::CommandRejected {
                 kind: RejectKind::AlreadyResolved,
                 ..
             }]
         ));
+        let stored = runtime.user_question_group(&group_id).unwrap().unwrap();
         assert_eq!(
-            runtime
-                .user_question(&question.id)
-                .unwrap()
-                .unwrap()
-                .answer
-                .as_deref(),
-            Some("yes")
+            stored
+                .iter()
+                .map(|question| question.answer.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("a"), Some("b")]
         );
         runtime.cancel(run).unwrap();
         runtime.wait(run).await.unwrap();

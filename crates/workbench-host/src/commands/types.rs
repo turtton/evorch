@@ -73,13 +73,21 @@ pub struct GoalInput {
     pub constraints: Vec<String>,
 }
 
+/// One answer of a group, with the routing revision the user saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAnswerInput {
+    pub question_id: String,
+    pub answer: String,
+    pub expected_routing_revision: Option<u64>,
+}
+
 /// Every state-changing request the command services execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
-    AnswerUserQuestion {
+    AnswerUserQuestionGroup {
         thread_id: String,
-        question_id: String,
-        answer: String,
+        group_id: String,
+        answers: Vec<GroupAnswerInput>,
     },
     SendChat(ChatInput),
     ContinueChat(ContinueInput),
@@ -137,7 +145,7 @@ impl HostCommand {
             | Self::StopRun { thread_id, .. }
             | Self::DeliverFollowUpsNextTurn { thread_id }
             | Self::ResumeLaneDeliveries { thread_id }
-            | Self::AnswerUserQuestion { thread_id, .. } => Some(thread_id),
+            | Self::AnswerUserQuestionGroup { thread_id, .. } => Some(thread_id),
             Self::DecideToolApproval { .. } | Self::SetWebToolsEnabled { .. } => None,
         }
     }

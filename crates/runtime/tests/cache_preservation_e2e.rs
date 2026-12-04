@@ -59,6 +59,7 @@ mod usage_missing_cache;
 mod wait_wakeup_cache;
 #[path = "web_tools_cache/mod.rs"]
 mod web_tools_cache;
+use crate::support::SingleQuestion as _;
 use std::sync::Arc;
 
 use config::{Config, LoadOptions};
@@ -1386,7 +1387,7 @@ async fn inherited_question_answer_preserves_each_runs_wire_prefix_after_escalat
             call(
                 "ask",
                 "ask_user",
-                json!({"questions":[{"title":"Required scope"}]}),
+                json!({"title":"Required scope","questions":[{"heading":"Required scope","body":"Required scope"}]}),
             ),
             call(
                 "handoff",
@@ -1495,7 +1496,7 @@ async fn answering_a_completed_child_preserves_its_wire_prefix() {
                 0,
                 "child-question",
                 "ask_user",
-                [json!({"questions":[{"title":"Which scope?", "blocking":false}]}).to_string()],
+                [json!({"title":"Which scope?","questions":[{"heading":"Which scope?","body":"Which scope?", "blocking":false}]}).to_string()],
             ),
             text_response("Completed the independent investigation"),
             read_response(0),
@@ -6023,9 +6024,18 @@ async fn subtraction_scenario(wire: Wire) {
     assert!(requests[13].to_string().contains(MERGED));
     // A normal run's tool catalog and System are what they were before the lesson changes
     // existed: the digests were taken from the build before this change.
-    let (tools, system) = normal_run_wire_digests(wire).await;
+    let (mut tools, system) = normal_run_wire_tools_and_system(wire).await;
+    // The question-group change rewrote four tools of this catalog after those digests were
+    // taken. They are held to their fixed definition, and with them put back to what the
+    // build before had, the catalog is the one the baseline digested.
+    let sent = tools.clone();
+    let pinned = recovery_activation_cache::question_tools_put_back(wire, &mut tools);
     assert_eq!(
-        (tools.as_str(), system.as_str()),
+        sent, pinned,
+        "the rewritten tools are not their fixed definition"
+    );
+    assert_eq!(
+        (digest(&tools).as_str(), system.as_str()),
         normal_run_baseline(wire),
         "a normal run's tool catalog or System changed"
     );
@@ -6084,9 +6094,9 @@ fn digest(value: &Value) -> String {
         .collect()
 }
 
-/// `(tools, System)` digests of the first request of a plain conversation, with no lesson work
-/// configured at all.
-async fn normal_run_wire_digests(wire: Wire) -> (String, String) {
+/// The tools as sent and the System digest of the first request of a plain conversation, with
+/// no lesson work configured at all.
+async fn normal_run_wire_tools_and_system(wire: Wire) -> (Value, String) {
     let mut harness = harness_with_wire(
         wire,
         vec![text_response("Plain answer")],
@@ -6126,11 +6136,11 @@ async fn normal_run_wire_digests(wire: Wire) -> (String, String) {
         .stop(root, runtime::StopScope::SelfOnly)
         .unwrap();
     harness.runtime.wait(root).await.unwrap();
-    (digest(&request["tools"]), digest(&system_view(&request)))
+    (request["tools"].clone(), digest(&system_view(&request)))
 }
 
-/// Digests taken on main at 42c2a888, before the lesson changes: the same `normal_run_wire_digests`
-/// probe printed these values there.
+/// Digests taken on main at 42c2a888, before the lesson changes: the same probe printed these values there
+/// (the tools digest is of the catalog as it was then; see its use).
 fn normal_run_baseline(wire: Wire) -> (&'static str, &'static str) {
     match wire {
         Wire::ChatCompletions => (

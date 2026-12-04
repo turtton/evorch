@@ -112,6 +112,7 @@ async fn valid_access_with_expired_id_allows_chat_and_quota_without_refresh() {
     )
     .unwrap();
     let request = ChatRequest {
+        sdk_boundary: None,
         model: "gpt-5.1-codex".into(),
         messages: vec![],
         tools: vec![],

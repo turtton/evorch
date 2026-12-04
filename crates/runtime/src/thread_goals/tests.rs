@@ -154,7 +154,7 @@ impl AgentModel for Model {
             }
             Step::Ask => Some((
                 "ask_user",
-                json!({"questions":[{"title":"Which option?","blocking":true}]}),
+                json!({"title":"Which option?","questions":[{"heading":"Which option?","body":"Which option?","blocking":true}]}),
             )),
             Step::Stop => None,
         };

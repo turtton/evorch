@@ -3,13 +3,24 @@ import { test } from "node:test";
 import { FrameDecoder, MAX_FRAME_BYTES, ProtocolError, encodeFrame } from "../frames.mjs";
 
 test("a frame round-trips, also when split at every byte", () => {
-  const frame = { type: "turn", turn_id: "t1", text: "こんにちは" };
+  const frame = { type: "input_begin", input: "turn", id: "t1", blocks: [{ type: "text", length: 15 }] };
   const bytes = encodeFrame(frame);
   const decoder = new FrameDecoder();
   const out = [];
   for (const byte of bytes) out.push(...decoder.push(Buffer.from([byte])));
   assert.deepEqual(out, [frame]);
   assert.equal(decoder.pending, 0);
+});
+
+test("a frame of exactly MAX_FRAME_BYTES is carried and one byte more is refused", () => {
+  const frameOf = (size) => {
+    const empty = Buffer.byteLength(JSON.stringify({ type: "x", data: "" }));
+    return { type: "x", data: "a".repeat(size - empty) };
+  };
+  const exact = encodeFrame(frameOf(MAX_FRAME_BYTES));
+  assert.equal(exact.length, 4 + MAX_FRAME_BYTES);
+  assert.equal(new FrameDecoder().push(exact).length, 1);
+  assert.throws(() => encodeFrame(frameOf(MAX_FRAME_BYTES + 1)), ProtocolError);
 });
 
 test("two frames in one chunk are both returned", () => {

@@ -430,7 +430,7 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "change_auto_fix_destination"
             | "request_manual_notice",
         ) => Some(false),
-        ("questions", "answer_user_question") => Some(false),
+        ("questions", "answer_user_question_group") => Some(false),
         (
             "settings",
             "refresh_settings"

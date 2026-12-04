@@ -6,17 +6,16 @@ mod common;
 
 use std::path::Path;
 use workbench_protocol::namespaces::{
-    ConversationCommand, ExecutionCommand, ProjectionQuery, ProjectionReply, QuestionsCommand,
+    ConversationCommand, ExecutionCommand, ProjectionQuery, ProjectionReply,
 };
 
 use common::{host_with_project, runtime_on_store, runtime_with_store, send, web};
 use rusqlite::Connection;
 use workbench_host::commands::{ChatInput, ComposerRole, HostCommand, HostEvent, RejectKind};
 use workbench_host::provenance::local_desktop;
-use workbench_protocol::commands::{AnswerUserQuestion, Command, CommandDisposition, CommandReply};
+use workbench_protocol::commands::{Command, CommandDisposition, CommandReply};
 use workbench_protocol::errors::ErrorCode;
-use workbench_protocol::ids::{QuestionId, ThreadId};
-use workbench_protocol::wire::Revision;
+use workbench_protocol::ids::ThreadId;
 
 fn database(dir: &Path) -> Connection {
     Connection::open(dir.join("host.db")).unwrap()
@@ -173,12 +172,7 @@ fn a_deleted_questions_answer_provenance_is_gone() {
     let question = common::offline_question(&rt, dir.path(), &storage);
     let mut host = host_with_project(&rt, runtime, dir.path());
     host.handle_command(
-        Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-            thread: ThreadId::new("thread-1").unwrap(),
-            question_id: QuestionId::new(question.id.clone()).unwrap(),
-            answer: "JSON".into(),
-            question_revision: Revision(0),
-        })),
+        common::answer_group_command("thread-1", &question, "JSON"),
         web(),
     )
     .unwrap();

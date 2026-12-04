@@ -993,6 +993,11 @@ impl AgentRuntime {
                 )?;
             }
             if let Some(recovery) = &recovery_continue {
+                // Only a retained wait woken by this restart's capture is an activation of it;
+                // an operator's Continue of a run the restart already activated is not.
+                if recovery.fence.archived_waiting.is_some() {
+                    self.note_activated_restart([&recovery.intent]);
+                }
                 self.shared.quiesce.adopt([recovery.intent.clone()], true);
             }
             restored.snapshot_revision.commit(snapshot_revision);

@@ -6,6 +6,8 @@ mod data;
 mod detail_dispatch_tests;
 mod history;
 pub(in crate::core_client) mod html_artifact;
+#[cfg(test)]
+mod legacy_questions_tests;
 mod queue;
 #[cfg(test)]
 mod resync_tests;
@@ -59,6 +61,8 @@ pub enum Action {
     History(ThreadId, Option<(RunId, RunGeneration)>, bool),
     Body(BodyId),
     ApprovalInput(workbench_protocol::views::ApprovalView),
+    /// The lane reports around a question group the person is shown (read-only).
+    QuestionContext(ThreadId, workbench_protocol::ids::QuestionGroupId),
     Upload {
         project: ProjectId,
         thread: ThreadId,
@@ -174,6 +178,57 @@ const SNAPSHOT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// subscribe, which other clients read too); the rest are most of the round trips of a
 /// large projection, and a page of this size is still far below the frame limit.
 const SNAPSHOT_PAGE_LIMIT: u32 = workbench_protocol::limits::MAX_PAGE_SIZE;
+
+/// Where unanswered questions of an earlier version are stuck, as the core reports them: every
+/// page, read to the end, so no conversation is left out by a bound. A page that cannot be read
+/// makes the whole read `Failed` instead of a list that looks complete and is not.
+async fn read_legacy_questions(client: &WorkbenchClient) -> super::cache::LegacyQuestions {
+    use workbench_protocol::namespaces::{LegacyPendingQuery, QuestionsQuery, QuestionsReply};
+    collect_legacy_questions(|cursor| async move {
+        let query = QuestionsQuery::GetLegacyPendingQuestions(LegacyPendingQuery {
+            thread: None,
+            page: workbench_protocol::queries::PageRequest {
+                cursor,
+                limit: SNAPSHOT_PAGE_LIMIT,
+            },
+        });
+        match client.query(Query::Questions(query)).await {
+            Ok(QueryReply::Questions(QuestionsReply::LegacyPending(page))) => Ok(page),
+            other => Err(failure_reason(&other)),
+        }
+    })
+    .await
+}
+
+/// Follows the pages `fetch` returns until the last, keeping every entry. One page that fails
+/// fails the read.
+async fn collect_legacy_questions<F, Fut>(mut fetch: F) -> super::cache::LegacyQuestions
+where
+    F: FnMut(Option<workbench_protocol::ids::PageCursor>) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                workbench_protocol::views::Page<
+                    workbench_protocol::views::LegacyPendingQuestionsEntry,
+                >,
+                String,
+            >,
+        >,
+{
+    let mut entries = Vec::new();
+    let mut cursor = None;
+    loop {
+        match fetch(cursor.take()).await {
+            Ok(page) => {
+                entries.extend(page.items);
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => return super::cache::LegacyQuestions::Loaded(entries),
+                }
+            }
+            Err(reason) => return super::cache::LegacyQuestions::Failed(reason),
+        }
+    }
+}
 
 /// The projection at the snapshot cut.
 pub async fn snapshot(
@@ -561,10 +616,15 @@ pub async fn serve(
                 Ok(Opened {
                     stream,
                     capabilities,
-                    cache,
+                    mut cache,
                     delivered,
                     ..
                 }) => {
+                    // Once per projection, read with the projection and before it is shown: a client
+                    // that connects after the update learns where unanswered questions of an earlier
+                    // version are stuck. A request made after the session is open could meet the
+                    // core's goodbye on the wire and close the connection under it.
+                    cache.legacy_questions = Some(read_legacy_questions(&client).await);
                     let late = install(
                         &shared,
                         &ctx,
@@ -807,6 +867,14 @@ pub async fn serve(
                                         other => { update(&shared, &ctx, |s| s.status = format!("Could not read the approval input: {}", failure_reason(&other))); break; }
                                     }
                                 }
+                            }
+                            Action::QuestionContext(thread, group) => {
+                                let query = workbench_protocol::namespaces::QuestionsQuery::GetQuestionGroupContext(workbench_protocol::namespaces::QuestionGroupContextQuery { thread, group_id: group.clone() });
+                                let found = match client.query(Query::Questions(query)).await {
+                                    Ok(QueryReply::Questions(workbench_protocol::namespaces::QuestionsReply::GroupContext(context))) if context.group == group => super::cache::QuestionContext::Loaded(Box::new(context)),
+                                    other => super::cache::QuestionContext::Failed(failure_reason(&other)),
+                                };
+                                update(&shared, &ctx, |s| { s.cache.question_contexts.insert(group.to_string(), found); });
                             }
                             Action::Upload { project, thread, file } => {
                                 update(&shared, &ctx, |s| {

@@ -3,25 +3,18 @@ use crate::Database;
 
 const LEGACY_FOR_RUN_SQL: &str = "SELECT q.payload FROM user_questions q WHERE ?1 NOT IN (SELECT run_id FROM run_tombstones) AND ((q.run_id=?1 AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)) OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=q.id AND l.run_id != q.run_id AND l.run_id=?1)) ORDER BY q.rowid";
 
-fn ask(conn: &Connection, id: &str, run: &str, root: &str) {
+fn ask(conn: &Connection, nonce: &str, run: &str, root: &str) {
     create_batch(
         conn,
-        &[UserQuestion {
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            id: id.into(),
-            run_id: run.into(),
-            root_run_id: root.into(),
-            root_name: "chat:Worker:thread".into(),
-            recipient_run_ids: Vec::new(),
-            title: format!("question {id}"),
-            options: vec!["A".into()],
-            blocking: true,
-            answer: None,
-            answer_origin: None,
-            cancelled: false,
-        }],
+        &[UserQuestion::new_single(
+            nonce,
+            run,
+            root,
+            "chat:Worker:thread",
+            &format!("question {nonce}"),
+            vec!["A".into()],
+            true,
+        )],
     )
     .unwrap();
 }
@@ -29,7 +22,7 @@ fn ask(conn: &Connection, id: &str, run: &str, root: &str) {
 fn link(conn: &Connection, question: &str, run: &str) {
     conn.execute(
         "INSERT INTO user_question_links(question_id, run_id) VALUES (?1, ?2)",
-        [question, run],
+        [format!("question-{question}-0"), run.to_string()],
     )
     .unwrap();
 }
@@ -42,28 +35,35 @@ fn tombstone(conn: &Connection, run: &str) {
     .unwrap();
 }
 
+fn short(id: &str) -> String {
+    id.strip_prefix("question-")
+        .and_then(|rest| rest.strip_suffix("-0"))
+        .unwrap_or(id)
+        .to_string()
+}
+
 fn ids(questions: Vec<UserQuestion>) -> Vec<String> {
-    questions.into_iter().map(|q| q.id).collect()
+    questions.into_iter().map(|q| short(&q.id)).collect()
 }
 
 #[test]
 fn for_run_returns_the_legacy_rows_in_the_legacy_order() {
     let database = Database::open_in_memory().unwrap();
     let conn = &database.conn;
-    ask(conn, "linked-early", "run-b", "run-b");
+    ask(conn, "linkedearly", "run-b", "run-b");
     ask(conn, "owned", "run-a", "run-a");
-    ask(conn, "self-linked", "run-a", "run-a");
-    ask(conn, "dead-root", "run-a", "root-gone");
-    ask(conn, "dead-owner", "owner-gone", "owner-gone");
-    ask(conn, "doomed-owned", "run-gone", "run-gone");
-    ask(conn, "linked-late", "run-b", "run-b");
+    ask(conn, "selflinked", "run-a", "run-a");
+    ask(conn, "deadroot", "run-a", "root-gone");
+    ask(conn, "deadowner", "owner-gone", "owner-gone");
+    ask(conn, "doomedowned", "run-gone", "run-gone");
+    ask(conn, "linkedlate", "run-b", "run-b");
     ask(conn, "unrelated", "run-b", "run-b");
-    link(conn, "linked-late", "run-a");
-    link(conn, "linked-early", "run-a");
-    link(conn, "self-linked", "run-a");
-    link(conn, "dead-root", "run-c");
-    link(conn, "dead-owner", "run-a");
-    link(conn, "linked-early", "run-gone");
+    link(conn, "linkedlate", "run-a");
+    link(conn, "linkedearly", "run-a");
+    link(conn, "selflinked", "run-a");
+    link(conn, "deadroot", "run-c");
+    link(conn, "deadowner", "run-a");
+    link(conn, "linkedearly", "run-gone");
     link(conn, "owned", "run-c");
     for run in ["root-gone", "owner-gone", "run-gone"] {
         tombstone(conn, run);
@@ -73,15 +73,15 @@ fn for_run_returns_the_legacy_rows_in_the_legacy_order() {
         (
             "run-a",
             &[
-                "linked-early",
+                "linkedearly",
                 "owned",
-                "self-linked",
-                "dead-owner",
-                "linked-late",
+                "selflinked",
+                "deadowner",
+                "linkedlate",
             ][..],
         ),
-        ("run-b", &["linked-early", "linked-late", "unrelated"][..]),
-        ("run-c", &["owned", "dead-root"][..]),
+        ("run-b", &["linkedearly", "linkedlate", "unrelated"][..]),
+        ("run-c", &["owned", "deadroot"][..]),
         ("run-gone", &[][..]),
         ("root-gone", &[][..]),
         ("owner-gone", &[][..]),
@@ -123,14 +123,14 @@ fn for_run_searches_both_run_indexes_instead_of_scanning_questions() {
 fn for_run_ordered_numbers_questions_in_the_order_they_were_stored_across_runs() {
     let database = Database::open_in_memory().unwrap();
     let conn = &database.conn;
-    ask(conn, "z-first", "run-a", "run-a");
-    ask(conn, "m-second", "run-b", "run-b");
-    ask(conn, "a-third", "run-a", "run-a");
-    link(conn, "m-second", "run-a");
+    ask(conn, "zfirst", "run-a", "run-a");
+    ask(conn, "msecond", "run-b", "run-b");
+    ask(conn, "athird", "run-a", "run-a");
+    link(conn, "msecond", "run-a");
 
     let ordered = for_run_ordered(conn, "run-a").unwrap();
-    let ids: Vec<_> = ordered.iter().map(|(_, q)| q.id.as_str()).collect();
-    assert_eq!(ids, ["z-first", "m-second", "a-third"]);
+    let ids: Vec<_> = ordered.iter().map(|(_, q)| short(&q.id)).collect();
+    assert_eq!(ids, ["zfirst", "msecond", "athird"]);
     let orders: Vec<_> = ordered.iter().map(|(order, _)| *order).collect();
     assert!(
         orders.windows(2).all(|pair| pair[0] < pair[1]),

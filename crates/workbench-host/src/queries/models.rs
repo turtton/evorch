@@ -8,7 +8,10 @@ use workbench_protocol::{
     envelope::{Actor, Provenance, Surface},
     handshake::{ActivityCounts, CoreState, CoreStatus},
     ids::*,
-    limits::MAX_QUESTION_TITLE_BYTES,
+    limits::{
+        MAX_LEAD_NOTE_BYTES, MAX_QUESTION_BODY_BYTES, MAX_QUESTION_HEADING_BYTES,
+        MAX_QUESTION_TITLE_BYTES,
+    },
     views::*,
     wire::*,
 };
@@ -312,6 +315,12 @@ pub(crate) fn collect(
                 }
             }
         }
+        // Questions of the old format cannot be read, so nobody can answer the pending ones:
+        // they are reported per conversation, and the answered or cancelled ones are only
+        // history that is no longer readable, which needs no one to act.
+        for legacy in db.legacy_pending_questions()? {
+            skips.add_legacy_pending(legacy.thread_id.as_deref(), legacy.count);
+        }
         // Include live runs even before their first context snapshot.
         for agent in &live {
             let id = agent.run_id.to_string();
@@ -440,32 +449,18 @@ fn question_view(
     {
         return Ok(None);
     }
-    // A lead or requester that cannot be read is left out with its question, never
-    // replaced by the user or by the thread the question was listed under.
-    let target = match &q.responder {
-        Some(event_bus::lane::QuestionResponder::Lead { thread_id }) => {
-            let Lookup::Found(lead) = lookup(
-                db.thread(thread_id),
-                skips,
-                SkipKind::LeadThread,
-                Some(thread),
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(lead_run) = lead.root_run_id.and_then(|id| RunId::new(id).ok()) else {
-                return Ok(None);
-            };
-            QuestionTarget::Lead {
-                lead_thread: match ThreadId::new(thread_id) {
-                    Ok(id) => id,
-                    Err(_) => return Ok(None),
-                },
-                lead_run,
-            }
-        }
-        _ if q.is_user_visible() => QuestionTarget::User,
-        _ => return Ok(None),
+    // A question that waits on a lane lead is not shown to a person: its text and the way
+    // to answer it appear only once the lead routes it to the user. A requester that
+    // cannot be read is left out with its question, never replaced by the user or by the
+    // thread the question was listed under.
+    let target = if q.is_user_visible() {
+        QuestionTarget::User
+    } else {
+        return Ok(None);
+    };
+    let routing = match q.responder {
+        Some(_) => db.lane_question_routing(&q.id)?,
+        None => None,
     };
     let requester_thread = match lookup(
         db.thread_of_run(&q.run_id),
@@ -477,8 +472,9 @@ fn question_view(
         Lookup::Absent => thread.to_owned(),
         Lookup::Unreadable => return Ok(None),
     };
-    let (Ok(id), Ok(run), Ok(root_run), Ok(thread)) = (
+    let (Ok(id), Ok(group_id), Ok(run), Ok(root_run), Ok(thread)) = (
         QuestionId::new(&q.id),
+        QuestionGroupId::new(&q.group_id),
         RunId::new(&q.run_id),
         RunId::new(&q.root_run_id),
         ThreadId::new(requester_thread),
@@ -513,7 +509,19 @@ fn question_view(
         blocking: q.blocking,
         // Masked: the CLI `--no-wait` prints the title as a diagnostic, and an
         // option is sent back as the answer, so neither is a display-only text.
-        title: protected_text(&q.title, MAX_QUESTION_TITLE_BYTES),
+        group: QuestionGroupInfo {
+            id: group_id,
+            title: protected_text(&q.group_title, MAX_QUESTION_TITLE_BYTES),
+            index: q.group_index,
+            size: q.group_size,
+        },
+        heading: protected_text(&q.heading, MAX_QUESTION_HEADING_BYTES),
+        body: protected_text(&q.body, MAX_QUESTION_BODY_BYTES),
+        routed_by_lead: routing.as_ref().is_some_and(|route| route.routed_by_lead),
+        lead_note: routing
+            .as_ref()
+            .and_then(|route| route.lead_note.as_deref())
+            .map(|note| protected_text(note, MAX_LEAD_NOTE_BYTES)),
         options: q
             .options
             .iter()

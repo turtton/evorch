@@ -111,6 +111,7 @@ impl runtime::AgentModel for WaitModel {
                 affinity_key: invocation.run_id.clone(),
                 replay: None,
                 request: providers::ChatRequest {
+                    sdk_boundary: None,
                     model: "startup-wait-model".into(),
                     messages: messages.to_vec(),
                     tools: tools.to_vec(),
@@ -722,7 +723,14 @@ async fn startup_subprocess_worker() {
             assert_eq!(saved.run_id, run.to_string());
             assert!(saved.answer.is_none());
             host.runtime
-                .answer_user_question(&question, "Use the captured scope")
+                .answer_user_question_group_from_host(
+                    &saved.group_id,
+                    &[storage::GroupAnswerItem {
+                        question_id: question,
+                        answer: "Use the captured scope".into(),
+                        expected_routing_revision: None,
+                    }],
+                )
                 .unwrap();
         }
         if mode != "restore_question" {

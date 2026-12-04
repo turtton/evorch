@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The cache to push to comes from scripts/setup-attic.sh (ATTIC_PUSH_CACHE): the
+# main cache on main, the short-retention PR cache on pull requests. There is no
+# default, so a missing value never falls back to the main cache.
+cache="${ATTIC_PUSH_CACHE:?ATTIC_PUSH_CACHE is not set (scripts/setup-attic.sh decides it)}"
 attic="$PWD/result-attic/bin/attic"
 attempts="${ATTIC_PUSH_ATTEMPTS:-4}"
 attempt_timeout="${ATTIC_PUSH_TIMEOUT:-20m}"
@@ -15,8 +19,8 @@ for result in "$@"; do
     # Positional parameters expand in the pipeline's shell.
     # shellcheck disable=SC2016
     if timeout --kill-after=10s "$attempt_timeout" bash -o pipefail -c '
-      nix path-info --recursive "$1" | "$2" push --stdin --jobs 1 home
-    ' bash "$result" "$attic"; then
+      nix path-info --recursive "$1" | "$2" push --stdin --jobs 1 "$3"
+    ' bash "$result" "$attic" "$cache"; then
       break
     fi
     if [ "$attempt" -eq "$attempts" ]; then

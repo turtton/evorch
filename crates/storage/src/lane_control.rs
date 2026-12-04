@@ -2,9 +2,9 @@
 //! storage compares snapshots and commits receipts with the mutation.
 pub use event_bus::lane::*;
 #[derive(Debug, Clone)]
-pub struct ForwardLaneQuestion {
+pub struct ForwardLaneGroup {
     pub caller_root: String,
-    pub question_id: String,
+    pub group_id: String,
     pub expected_lane_generation: u64,
     pub expected_management_revision: u64,
     pub operation_id: String,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 
 pub(super) struct AdmissionModel {
     pub(super) admission: bool,

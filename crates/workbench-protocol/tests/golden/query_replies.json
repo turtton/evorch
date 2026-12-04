@@ -321,6 +321,42 @@
     },
     "type": "projection"
   },
+  "questions/group_context": {
+    "payload": {
+      "payload": {
+        "group": "qgroup-1",
+        "reports": [
+          {
+            "created_at": "1700000000000",
+            "explicit": true,
+            "lane_thread": "thr-1",
+            "placement": "before",
+            "seq": "3",
+            "summary": "Two environments exist"
+          }
+        ]
+      },
+      "type": "group_context"
+    },
+    "type": "questions"
+  },
+  "questions/legacy_pending": {
+    "payload": {
+      "payload": {
+        "items": [
+          {
+            "count": 2,
+            "lane": true,
+            "thread": "thr-1"
+          }
+        ],
+        "next_cursor": "cur-2",
+        "snapshot_revision": "100"
+      },
+      "type": "legacy_pending"
+    },
+    "type": "questions"
+  },
   "questions/questions": {
     "payload": {
       "payload": {
@@ -335,6 +371,14 @@
               "text": "yes"
             },
             "blocking": true,
+            "body": "Proceed?",
+            "group": {
+              "id": "qgroup-1",
+              "index": 0,
+              "size": 2,
+              "title": "Release plan"
+            },
+            "heading": "Proceed",
             "id": "q-1",
             "management_revision": "2",
             "options": [
@@ -356,8 +400,7 @@
             "sequence": "1",
             "target": {
               "type": "user"
-            },
-            "title": "Proceed?"
+            }
           }
         ],
         "next_cursor": "cur-2",

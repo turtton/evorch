@@ -5,7 +5,7 @@
 // Views update in place (see dom.reconcile) so typed text, focus and text
 // selections survive live updates.
 
-import { approvalCard, confirmButton, leadRoutedCard, questionCard, submitShortcut } from "./cards.js";
+import { approvalCard, confirmButton, questionGroupCard, submitShortcut } from "./cards.js";
 import { h, reconcile, replaceChildren } from "./dom.js";
 import {
   absoluteTime,
@@ -276,14 +276,6 @@ export function inboxView(ctx) {
     attrs: { role: "status" },
     text: "コアの一覧が多いため一部のみ表示しています。残りを読み込み中です。",
   });
-  const lead = h("div", { class: "cards", attrs: { "aria-label": "Lead が対応中の質問" } });
-  const leadCount = h("span", { class: "count" });
-  const leadSection = h(
-    "details",
-    { class: "lead-section" },
-    h("summary", {}, "Lead が対応中の質問 ", leadCount),
-    lead,
-  );
   const el = h(
     "section",
     { class: "screen" },
@@ -296,18 +288,14 @@ export function inboxView(ctx) {
     approvals,
     aEmpty,
     aPaging.el,
-    leadSection,
   );
   function render() {
-    renderAttention(ctx, questions, approvals, null, lead);
+    renderAttention(ctx, questions, approvals, null);
     const total = ctx.store.totalAttention();
     qCount.textContent = `(${total.questions})`;
     aCount.textContent = `(${total.approvals})`;
     qEmpty.hidden = total.questions > 0;
     aEmpty.hidden = total.approvals > 0;
-    const routed = ctx.store.leadRoutedQuestions().length;
-    leadCount.textContent = `(${routed})`;
-    leadSection.hidden = routed === 0;
     partial.hidden = !ctx.store.state.partial;
   }
   render();
@@ -318,20 +306,22 @@ export function inboxView(ctx) {
 
 /**
  * Pending questions first by blocking, then approvals; `threadId` filters.
- * `leadBox` receives the read-only questions routed to a lead: all of them in
- * the inbox, those this thread leads in a thread view.
  */
-function renderAttention(ctx, questionBox, approvalBox, threadId, leadBox) {
+function renderAttention(ctx, questionBox, approvalBox, threadId) {
   const showThread = !threadId;
-  const questions = ctx.store
-    .pendingQuestions(threadId)
-    .sort((a, b) => Number(b.blocking) - Number(a.blocking) || a.id.localeCompare(b.id));
+  const groups = ctx.store
+    .pendingGroups(threadId)
+    .sort(
+      (a, b) =>
+        Number(b.some((q) => q.blocking)) - Number(a.some((q) => q.blocking)) ||
+        a[0].group.id.localeCompare(b[0].group.id),
+    );
   reconcile(
     questionBox,
-    questions,
-    (q) => q.id,
-    (q) => questionCard(ctx, q, { showThread }),
-    (el, q) => el.refresh(q),
+    groups,
+    (group) => group[0].group.id,
+    (group) => questionGroupCard(ctx, group, { showThread }),
+    (el, group) => el.refresh(group),
   );
   const approvals = ctx.store.pendingApprovals(threadId).sort((a, b) => a.id.localeCompare(b.id));
   reconcile(
@@ -341,15 +331,6 @@ function renderAttention(ctx, questionBox, approvalBox, threadId, leadBox) {
     (a) => approvalCard(ctx, a, { showThread }),
     (el, a) => el.refresh(a),
   );
-  if (leadBox) {
-    reconcile(
-      leadBox,
-      ctx.store.leadRoutedQuestions(threadId).sort((a, b) => a.id.localeCompare(b.id)),
-      (q) => q.id,
-      (q) => leadRoutedCard(ctx, q),
-      (el, q) => el.refresh(q),
-    );
-  }
 }
 
 // ---- thread ---------------------------------------------------------------
@@ -432,7 +413,6 @@ export function threadView(ctx, threadId) {
   });
   const historyStatus = h("p", { class: "history-status", attrs: { role: "status" } });
   const reload = h("button", { type: "button", class: "button small", text: "履歴を読み込み直す", hidden: true });
-  const leadBox = h("div", { class: "cards", attrs: { "aria-label": "Lead が対応中の質問" } });
   const list = h("div", { class: "messages", attrs: { role: "log", "aria-label": "メッセージ" } });
   const sending = h("div", { class: "outbox", attrs: { "aria-label": "送信中のメッセージ" } });
 
@@ -487,7 +467,6 @@ export function threadView(ctx, threadId) {
     runsBox,
     questionBox,
     approvalBox,
-    leadBox,
     older,
     historyStatus,
     reload,
@@ -634,7 +613,7 @@ export function threadView(ctx, threadId) {
       }
     }
     send.disabled = roleSelect.value === "";
-    renderAttention(ctx, questionBox, approvalBox, threadId, leadBox);
+    renderAttention(ctx, questionBox, approvalBox, threadId);
   }
 
   async function stopChat() {

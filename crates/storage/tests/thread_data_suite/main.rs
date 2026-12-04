@@ -3,6 +3,9 @@
 //! One integration-test binary for the former per-file targets below; each
 //! test is now named `<old_file>::<test>`.
 
+#[path = "../support/single_question.rs"]
+mod single_question;
+
 mod diagnostic;
 mod diagnostic_cleanup;
 mod durable_work_list;

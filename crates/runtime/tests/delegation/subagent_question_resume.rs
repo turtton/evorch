@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::SingleQuestion as _;
 
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::FinishReason;
@@ -55,7 +56,7 @@ async fn fixture_with_role(
                 Ok(tool_response(
                     "question",
                     "ask_user",
-                    serde_json::json!({"questions":[{"title":"Which implementation?","blocking":blocking}]}),
+                    serde_json::json!({"title":"Which implementation?","questions":[{"heading":"Which implementation?","body":"Which implementation?","blocking":blocking}]}),
                 )),
                 Ok(text_response(
                     "Independent work completed",
@@ -395,7 +396,7 @@ async fn investigator_children_ask_the_parent_and_continue_with_its_answer() {
         for blocking in [true, false] {
             let fixture = fixture_with_role(blocking, true, None, role).await;
             let question = waiting_question_or_done(&fixture).await;
-            assert_eq!(question.title, "Which implementation?");
+            assert_eq!(question.group_title, "Which implementation?");
             assert_eq!(question.blocking, blocking);
             let before = fixture.model.observed().await;
             fixture

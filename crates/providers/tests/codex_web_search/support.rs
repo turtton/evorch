@@ -69,6 +69,7 @@ pub fn request() -> HostedWebSearchRequest {
 
 pub fn chat_request() -> ChatRequest {
     ChatRequest {
+        sdk_boundary: None,
         tool_choice: None,
         responses_replay: None,
         model: "selected-codex-model".into(),

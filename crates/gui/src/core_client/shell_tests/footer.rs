@@ -58,6 +58,9 @@ fn today(operation: OperationView, cost_micro_usd: u64) -> FeatureReply {
                 days_omitted: 0,
                 models: vec![],
                 models_omitted: 0,
+                facets: Default::default(),
+                rolled_up_requests_excluded: 0,
+                older_requests_excluded: 0,
             }),
         }),
     ))))
@@ -144,6 +147,9 @@ fn last_week(operation: OperationView) -> FeatureReply {
                 days_omitted: 0,
                 models,
                 models_omitted: 0,
+                facets: Default::default(),
+                rolled_up_requests_excluded: 0,
+                older_requests_excluded: 0,
             }),
         }),
     ))))
@@ -249,7 +255,7 @@ fn the_usage_button_shows_the_cost_of_today_and_opens_the_usage_tab() {
     for label in [
         "2026-11-19 to 2026-11-25",
         "$2.25",
-        "Daily tokens",
+        "Token activity",
         "claude-opus",
     ] {
         screen.harness.get_by_label(label);

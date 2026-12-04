@@ -34,8 +34,8 @@ use crate::lane::{BindingTable, ThreadBinding, memory_boundary};
 
 pub use goal::render_entry_prompt;
 pub use types::{
-    ChatInput, ComposerRole, ContinueInput, GoalInput, HostCommand, HostEvent, NoticeOutcome,
-    PacketReference, ReferenceKind, RejectKind,
+    ChatInput, ComposerRole, ContinueInput, GoalInput, GroupAnswerInput, HostCommand, HostEvent,
+    NoticeOutcome, PacketReference, ReferenceKind, RejectKind,
 };
 
 /// The sidebar's fallback for a wire send that may have to start a root.
@@ -530,11 +530,11 @@ impl CommandService {
             return vec![HostEvent::notice(thread, reason)];
         }
         match command {
-            HostCommand::AnswerUserQuestion {
+            HostCommand::AnswerUserQuestionGroup {
                 thread_id,
-                question_id,
-                answer,
-            } => self.answer_user_question(thread_id, question_id, answer),
+                group_id,
+                answers,
+            } => self.answer_user_question_group(thread_id, group_id, answers),
             HostCommand::SetWebToolsEnabled { enabled } => {
                 self.runtime.set_web_tools_enabled(enabled);
                 Vec::new()

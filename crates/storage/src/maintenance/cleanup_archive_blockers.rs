@@ -49,6 +49,10 @@ pub struct CleanupPreviewOptions {
 pub struct QuestionTarget {
     pub id: String,
     pub title: String,
+    /// The `ask_user` call the question belongs to; `None` for a question stored before
+    /// groups, which has no group.
+    pub group_id: Option<String>,
+    pub group_size: u32,
     pub requester_run_id: String,
     pub root_run_id: String,
     pub recipient_run_ids: Vec<String>,
@@ -484,7 +488,9 @@ fn enumerate_questions(
     let stored: Vec<_> = rows.collect::<Result<_, _>>()?;
     let mut bindings: BTreeMap<String, RunBindingEvidence> = BTreeMap::new();
     for (id, run_id, root_run_id, payload) in stored {
-        let question: event_bus::UserQuestion = match serde_json::from_str(&payload) {
+        // Read the facts off the JSON itself: a question stored before groups cannot be
+        // decoded as a `UserQuestion`, but it is still a pending row that can be cancelled.
+        let question: serde_json::Value = match serde_json::from_str(&payload) {
             Ok(question) => question,
             Err(error) => {
                 manifest.unprocessable.push(unprocessable(
@@ -495,10 +501,10 @@ fn enumerate_questions(
                 continue;
             }
         };
-        if question.id != id
-            || question.answer.is_some()
-            || question.answer_origin.is_some()
-            || question.cancelled
+        if question["id"].as_str() != Some(id.as_str())
+            || !question["answer"].is_null()
+            || !question["answer_origin"].is_null()
+            || question["cancelled"].as_bool().unwrap_or(false)
         {
             manifest.unprocessable.push(unprocessable(
                 "question",
@@ -615,19 +621,70 @@ fn enumerate_questions(
         }
         manifest.questions.push(QuestionTarget {
             id,
-            title: question.title.clone(),
+            title: question["heading"]
+                .as_str()
+                .or_else(|| question["title"].as_str())
+                .unwrap_or("(unreadable question)")
+                .to_owned(),
+            group_id: question["group_id"].as_str().map(str::to_owned),
+            group_size: question["group_size"].as_u64().unwrap_or(1) as u32,
             requester_run_id: run_id,
             root_run_id,
             recipient_run_ids: links,
-            blocking: question.blocking,
+            blocking: question["blocking"].as_bool().unwrap_or(true),
             responder,
             routing_revision,
             payload_sha256: hex(&Sha256::digest(payload.as_bytes())),
             pending_notification_ids: pending_ids,
         });
     }
+    keep_whole_groups(manifest);
     manifest.run_bindings.extend(bindings.into_values());
     Ok(())
+}
+
+/// A group is cancelled whole or not at all: when some member cannot be part of the
+/// plan, none of its members are, so the plan never leaves a group half cancelled.
+fn keep_whole_groups(manifest: &mut Manifest) {
+    let mut present: BTreeMap<String, u32> = BTreeMap::new();
+    for target in &manifest.questions {
+        if let Some(group) = &target.group_id {
+            *present.entry(group.clone()).or_default() += 1;
+        }
+    }
+    let torn: BTreeSet<String> = manifest
+        .questions
+        .iter()
+        .filter_map(|target| {
+            let group = target.group_id.as_ref()?;
+            (present[group] != target.group_size).then(|| group.clone())
+        })
+        .collect();
+    if torn.is_empty() {
+        return;
+    }
+    let mut dropped_notifications = BTreeSet::new();
+    let mut kept = Vec::new();
+    for target in std::mem::take(&mut manifest.questions) {
+        if target
+            .group_id
+            .as_ref()
+            .is_some_and(|group| torn.contains(group))
+        {
+            dropped_notifications.extend(target.pending_notification_ids.iter().cloned());
+            manifest.unprocessable.push(unprocessable(
+                "question",
+                &target.id,
+                "a question of the same group cannot be cancelled by this plan, so none of the group is",
+            ));
+        } else {
+            kept.push(target);
+        }
+    }
+    manifest.questions = kept;
+    manifest
+        .notifications
+        .retain(|notice| !dropped_notifications.contains(&notice.notification_id));
 }
 
 fn enumerate_lanes(conn: &Connection, manifest: &mut Manifest) -> Result<(), StorageError> {

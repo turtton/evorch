@@ -12,11 +12,6 @@
 const ACTIVE_PHASES = new Set(["pending", "running", "waiting_for_user", "waiting_for_approval"]);
 const KINDS = ["projects", "threads", "runs", "questions", "approvals", "receipts"];
 
-/** Questions a lane routed to its lead: the lead answers them, not the user. */
-export function isLeadRouted(question) {
-  return question.target?.type === "lead";
-}
-
 /**
  * The composer role a thread's messages go to, from its root run:
  * `"orchestrator"` or `"worker"` when known, `"choose"` when the thread has no
@@ -237,22 +232,28 @@ export function createStore() {
 
     // ---- selectors ------------------------------------------------------
 
-    /** Questions waiting for the user (lead-routed ones are the lead's). */
+    /** Questions waiting for the user. A question that waits on a lead is never sent here. */
     pendingQuestions(threadId) {
       return [...state.questions.values()].filter(
-        (q) => !q.answer && !q.cancelled && !isLeadRouted(q) && (!threadId || q.requester.thread === threadId),
+        (q) => !q.answer && !q.cancelled && (!threadId || q.requester.thread === threadId),
       );
     },
 
-    /** Unanswered questions routed to the lead `leadThreadId` (all leads if absent). */
-    leadRoutedQuestions(leadThreadId) {
-      return [...state.questions.values()].filter(
-        (q) =>
-          !q.answer &&
-          !q.cancelled &&
-          isLeadRouted(q) &&
-          (!leadThreadId || q.target.payload?.lead_thread === leadThreadId),
-      );
+    /**
+     * The groups of pending questions, each in slot order. A group is listed only when every
+     * one of its questions has arrived and is pending, so a person is never offered part of one
+     * `ask_user` call.
+     */
+    pendingGroups(threadId) {
+      const byGroup = new Map();
+      for (const q of this.pendingQuestions(threadId)) {
+        const list = byGroup.get(q.group.id) ?? [];
+        list.push(q);
+        byGroup.set(q.group.id, list);
+      }
+      return [...byGroup.values()]
+        .map((list) => list.sort((a, b) => a.group.index - b.group.index))
+        .filter((list) => list.length === list[0].group.size && list.every((q, slot) => q.group.index === slot));
     },
 
     pendingApprovals(threadId) {

@@ -10,8 +10,8 @@ use workbench_protocol::namespaces::{
 
 use common::{cli, host_with_project, runtime, runtime_on_store, runtime_with_store, send, web};
 use workbench_protocol::commands::{
-    AnswerUserQuestion, ApprovalDecision, Command, CommandDisposition, DecideToolApproval,
-    Delegation, SetAgentWebToolsEnabled, StopRun, SubmitGoal, ThreadTarget,
+    ApprovalDecision, Command, CommandDisposition, DecideToolApproval, Delegation,
+    SetAgentWebToolsEnabled, StopRun, SubmitGoal, ThreadTarget,
 };
 use workbench_protocol::envelope::{Actor, Provenance, Surface};
 use workbench_protocol::errors::ErrorCode;
@@ -358,12 +358,18 @@ fn an_unknown_question_is_not_found() {
 
     let error = host
         .handle_command(
-            Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-                thread: thread("thread-1"),
-                question_id: QuestionId::new("missing").unwrap(),
-                answer: "yes".into(),
-                question_revision: Revision(0),
-            })),
+            Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+                workbench_protocol::commands::AnswerUserQuestionGroup {
+                    thread: thread("thread-1"),
+                    group_id: workbench_protocol::ids::QuestionGroupId::new("qgroup-missing")
+                        .unwrap(),
+                    answers: vec![workbench_protocol::commands::QuestionGroupAnswer {
+                        question_id: QuestionId::new("question-missing-0").unwrap(),
+                        question_revision: Revision(0),
+                        answer: "yes".into(),
+                    }],
+                },
+            )),
             web(),
         )
         .unwrap_err();
@@ -473,14 +479,7 @@ fn an_answered_question_accepts_the_same_answer_again_and_refuses_another() {
         }])
         .unwrap();
     let mut host = host_with_project(&rt, runtime.clone(), dir.path());
-    let answer = |text: &str| {
-        Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-            thread: thread("thread-1"),
-            question_id: QuestionId::new(question.id.clone()).unwrap(),
-            answer: text.into(),
-            question_revision: Revision(0),
-        }))
-    };
+    let answer = |text: &str| common::answer_group_command("thread-1", &question, text);
 
     let saved = host.handle_command(answer("JSON"), web()).unwrap();
     let repeated = host.handle_command(answer("JSON"), cli()).unwrap();

@@ -32,6 +32,7 @@ async fn tools_follow_declaration_when_preferred_model_support_is_unknown_or_uns
         model
             .complete(
                 &AgentInvocationContext {
+                    sdk_boundary: None,
                     model_system_destination: None,
                     review_basis: None,
                     btw: None,
@@ -71,6 +72,7 @@ async fn automatic_tool_flow_proceeds_when_model_support_is_unknown() {
     let result = model
         .complete(
             &AgentInvocationContext {
+                sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
                 btw: None,
@@ -129,6 +131,7 @@ async fn tool_specs_are_unchanged_when_canonical_support_is_supported() {
     model
         .complete(
             &AgentInvocationContext {
+                sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
                 btw: None,

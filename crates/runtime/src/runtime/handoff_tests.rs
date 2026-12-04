@@ -1,5 +1,6 @@
 //! Crash at the responsibility boundary, with actual runtime and SQLite state.
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use storage::handoffs::HandoffState;
 use tokio::sync::Notify;
 
@@ -419,7 +420,7 @@ impl crate::AgentModel for RepeatedHandoffModel {
                     providers::ContentBlock::ToolUse {
                         id: format!("question-{call}"),
                         name: "ask_user".into(),
-                        input: serde_json::json!({"questions":[{"title":format!("decision-{call}"),"blocking":false}]}),
+                        input: serde_json::json!({"title":format!("decision-{call}"),"questions":[{"heading":format!("decision-{call}"),"body":format!("decision-{call}"),"blocking":false}]}),
                     },
                     providers::FinishReason::ToolUse,
                 )
@@ -567,7 +568,7 @@ async fn explicit_source_followup_gets_a_new_operation_without_taking_old_goal_o
         runtime
             .answer_user_question_if_pending(&first_question, "duplicate")
             .unwrap(),
-        crate::AnswerOutcome::AlreadyAnswered
+        crate::escalation_review::support::AnswerOutcome::AlreadyAnswered
     ));
     assert!(runtime.user_answers(source).unwrap().is_empty());
     assert_eq!(

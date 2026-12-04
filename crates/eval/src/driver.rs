@@ -11,7 +11,7 @@ use event_bus::{
     AgentRunPhase, DiagnosticSeverity, Event, EventBus, EventKind, LifecycleEvent, MessageEvent,
     ProviderEvent, RequestPurpose, ToolEvent, event::diagnostic_codes,
 };
-use runtime::{AgentRuntime, AnswerOutcome, RunConfig, StopScope};
+use runtime::{AgentRuntime, AnswerQuestionError, GroupAnswerOutcome, RunConfig, StopScope};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
@@ -182,13 +182,16 @@ impl Observed {
                 {
                     self.conversation.push(Entry::Question {
                         id: question.id.clone(),
-                        title: question.title.clone(),
+                        title: question.prompt_text(),
                         options: question.options.clone(),
                     });
                     self.pending.push(PendingQuestion {
                         id: question.id.clone(),
-                        title: question.title.clone(),
+                        title: question.prompt_text(),
+                        group_title: question.group_title.clone(),
                         options: question.options.clone(),
+                        group_id: question.group_id.clone(),
+                        group_size: question.group_size,
                     });
                 }
             }
@@ -350,7 +353,20 @@ fn lock(state: &Mutex<Observed>) -> std::sync::MutexGuard<'_, Observed> {
 /// the driver's last check and its answer.
 trait Desk: Sync {
     fn is_answered(&self, id: &str) -> bool;
-    fn answer(&self, id: &str, text: &str) -> Result<AnswerOutcome, String>;
+    /// Answers every question of one group at once, or none.
+    fn answer_group(
+        &self,
+        group_id: &str,
+        answers: &[(String, String)],
+    ) -> Result<GroupOutcome, String>;
+}
+
+/// What an answer to a group did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupOutcome {
+    Recorded,
+    /// Answered by someone else after the last check.
+    AlreadyAnswered,
 }
 
 impl Desk for AgentRuntime {
@@ -361,8 +377,27 @@ impl Desk for AgentRuntime {
             .is_some_and(|question| question.is_terminal())
     }
 
-    fn answer(&self, id: &str, text: &str) -> Result<AnswerOutcome, String> {
-        self.answer_user_question_if_pending(id, text)
+    fn answer_group(
+        &self,
+        group_id: &str,
+        answers: &[(String, String)],
+    ) -> Result<GroupOutcome, String> {
+        let items: Vec<storage::GroupAnswerItem> = answers
+            .iter()
+            .map(|(id, text)| storage::GroupAnswerItem {
+                question_id: id.clone(),
+                answer: text.clone(),
+                expected_routing_revision: None,
+            })
+            .collect();
+        match self.answer_user_question_group_from_host(group_id, &items) {
+            Ok(GroupAnswerOutcome::Recorded { .. }) => Ok(GroupOutcome::Recorded),
+            Ok(GroupAnswerOutcome::Repeated { .. })
+            | Err(AnswerQuestionError::AlreadyAnswered | AnswerQuestionError::Cancelled) => {
+                Ok(GroupOutcome::AlreadyAnswered)
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 
@@ -487,6 +522,18 @@ fn reconcile_answered(state: &Mutex<Observed>, is_answered: impl Fn(&str) -> boo
     }
 }
 
+/// The first group whose questions are all pending, in the order they were asked.
+fn first_complete_group(pending: &[PendingQuestion]) -> Option<Vec<PendingQuestion>> {
+    pending.iter().find_map(|first| {
+        let members: Vec<PendingQuestion> = pending
+            .iter()
+            .filter(|question| question.group_id == first.group_id)
+            .cloned()
+            .collect();
+        (members.len() >= first.group_size as usize).then_some(members)
+    })
+}
+
 async fn converse(
     replay: &Replay<'_>,
     desk: &dyn Desk,
@@ -554,19 +601,17 @@ async fn converse(
                 }
                 _ => {}
             }
-            let unseen = state
-                .pending
-                .iter()
-                .any(|question| !shown.contains(&question.id));
+            // Only a whole group is put to the user: its questions are answered together.
+            let group = first_complete_group(&state.pending);
+            let unseen = group
+                .as_deref()
+                .is_some_and(|group| group.iter().any(|question| !shown.contains(&question.id)));
             if state.turns_completed <= handled_turns && !unseen {
                 (None, None)
             } else {
                 handled_turns = state.turns_completed;
-                shown.extend(state.pending.iter().map(|question| question.id.clone()));
-                (
-                    Some(state.conversation.clone()),
-                    state.pending.first().cloned(),
-                )
+                shown.extend(group.iter().flatten().map(|question| question.id.clone()));
+                (Some(state.conversation.clone()), group)
             }
         };
         let Some(conversation) = conversation else {
@@ -580,7 +625,7 @@ async fn converse(
             continue;
         };
         let decision = tokio::select! {
-            decision = replay.simulator.decide(&replay.thread.turns, &conversation, pending.as_ref()) => decision,
+            decision = replay.simulator.decide(&replay.thread.turns, &conversation, pending.as_ref().and_then(|group| group.first())) => decision,
             () = tokio::time::sleep_until(deadline) => return elapsed(),
             () = cancelled(replay.cancel.as_ref()) => return stopped_by_request(),
         };
@@ -590,9 +635,13 @@ async fn converse(
         };
         // The decision took a while; a question answered meanwhile must not be
         // answered again, and the decision about it is dropped.
-        if let (Action::Answer, Some(question)) = (decision.action, &pending) {
+        if let (Action::Answer, Some(group)) = (decision.action, &pending) {
             reconcile_answered(&observer.state, is_answered);
-            if lock(&observer.state).answered.contains(&question.id) {
+            let answered = lock(&observer.state);
+            if group
+                .iter()
+                .any(|question| answered.answered.contains(&question.id))
+            {
                 continue;
             }
         }
@@ -612,18 +661,44 @@ async fn converse(
             );
         }
         let sent = match (decision.action, pending) {
-            (Action::Answer, Some(question)) => {
-                match desk.answer(&question.id, &decision.text) {
-                    Ok(AnswerOutcome::Recorded(_)) => Ok(Entry::Answer {
-                        question_id: question.id,
-                        title: question.title,
-                        text: decision.text,
-                    }),
+            (Action::Answer, Some(group)) => {
+                // The first decision answers the first question; the others are decided
+                // one by one, and the group is written once with every answer.
+                let mut texts = vec![decision.text.clone()];
+                for question in group.iter().skip(1) {
+                    let next = tokio::select! {
+                        next = replay.simulator.decide(&replay.thread.turns, &conversation, Some(question)) => next,
+                        () = tokio::time::sleep_until(deadline) => return elapsed(),
+                        () = cancelled(replay.cancel.as_ref()) => return stopped_by_request(),
+                    };
+                    match next {
+                        Ok(next) => texts.push(next.text),
+                        Err(error) => return (Status::Failed, error.to_string()),
+                    }
+                }
+                let answers: Vec<(String, String)> = group
+                    .iter()
+                    .zip(&texts)
+                    .map(|(question, text)| (question.id.clone(), text.clone()))
+                    .collect();
+                match desk.answer_group(&group[0].group_id, &answers) {
+                    Ok(GroupOutcome::Recorded) => Ok(group
+                        .iter()
+                        .zip(texts)
+                        .map(|(question, text)| Entry::Answer {
+                            question_id: question.id.clone(),
+                            title: question.title.clone(),
+                            text,
+                        })
+                        .collect::<Vec<_>>()),
                     // Answered by someone else after the last check: the decision was
-                    // made for a question that no longer waits. It is dropped, not
+                    // made for a group that no longer waits. It is dropped, not
                     // counted as a user turn nor recorded as the user's answer.
-                    Ok(AnswerOutcome::AlreadyAnswered) => {
-                        lock(&observer.state).mark_answered(&question.id);
+                    Ok(GroupOutcome::AlreadyAnswered) => {
+                        let mut state = lock(&observer.state);
+                        for question in &group {
+                            state.mark_answered(&question.id);
+                        }
                         continue;
                     }
                     Err(error) => Err(error),
@@ -632,19 +707,23 @@ async fn converse(
             _ => replay
                 .runtime
                 .continue_goal(root, decision.text.clone(), replay.chat.clone())
-                .map(|_| Entry::User {
-                    text: decision.text,
+                .map(|_| {
+                    vec![Entry::User {
+                        text: decision.text,
+                    }]
                 })
                 .map_err(|error| error.to_string()),
         };
         match sent {
-            Ok(entry) => {
+            Ok(entries) => {
                 *user_turns += 1;
                 let mut state = lock(&observer.state);
-                if let Entry::Answer { question_id, .. } = &entry {
-                    state.mark_answered(question_id);
+                for entry in entries {
+                    if let Entry::Answer { question_id, .. } = &entry {
+                        state.mark_answered(question_id);
+                    }
+                    state.conversation.push(entry);
                 }
-                state.conversation.push(entry);
             }
             Err(error) => {
                 return (

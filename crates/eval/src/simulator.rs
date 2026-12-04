@@ -38,8 +38,15 @@ pub struct Decision {
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingQuestion {
     pub id: String,
+    /// The question as the user reads it: heading and body.
     pub title: String,
+    /// Why the whole `ask_user` call was made.
+    pub group_title: String,
     pub options: Vec<String>,
+    #[serde(skip)]
+    pub group_id: String,
+    #[serde(skip)]
+    pub group_size: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +102,7 @@ impl UserSimulator {
             },
         ];
         let invocation = AgentInvocationContext {
+            sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,
             btw: None,

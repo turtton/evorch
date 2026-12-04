@@ -385,9 +385,11 @@ fn verify(tx: &Connection, manifest: &Manifest) -> Result<(), StorageError> {
             [&question.id],
             |row| row.get(0),
         )?;
-        let stored: event_bus::UserQuestion = serde_json::from_str(&payload)
+        let stored: serde_json::Value = serde_json::from_str(&payload)
             .map_err(|e| invalid(format!("cancelled question unreadable: {e}")))?;
-        if stored.status() != event_bus::QuestionStatus::Cancelled || stored.answer_origin.is_some()
+        if stored["cancelled"].as_bool() != Some(true)
+            || !stored["answer"].is_null()
+            || !stored["answer_origin"].is_null()
         {
             return Err(invalid(format!(
                 "question {} is not cleanly cancelled",
