@@ -461,7 +461,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 23 replaced the question answer command, which a version 22 core cannot parse.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(23));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(24));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -486,6 +486,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(20),
         ProtocolVersion(21),
         ProtocolVersion(22),
+        ProtocolVersion(23),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

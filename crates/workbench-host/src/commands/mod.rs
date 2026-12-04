@@ -593,6 +593,7 @@ impl CommandService {
                         // The resume_only path never submits this placeholder as input.
                         text: String::new(),
                         skills: Vec::new(),
+                        thread_review: None,
                     },
                     true,
                 );

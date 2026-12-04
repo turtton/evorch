@@ -51,6 +51,7 @@ fn local_chat(root: &Path, text: &str) -> ChatInput {
         skills: Vec::new(),
         model_preference: runtime::ModelPreferenceUpdate::Keep,
         fork_seed: None,
+        thread_review: None,
     }
 }
 

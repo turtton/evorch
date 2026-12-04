@@ -146,6 +146,7 @@ async fn saved_command_reports_completion_or_failure_and_never_starts_an_agent_t
                     model_preference: runtime::ModelPreferenceUpdate::Keep,
                     fork_seed: None,
                     skills: Vec::new(),
+                    thread_review: None,
                 }
             )).as_slice(), [HostEvent::ChatRejected { reason, .. }] if reason.contains("in progress")));
             sink.service().background_work_notify().notified().await;

@@ -288,6 +288,7 @@ fn start_chat(
                 attachments: Vec::new(),
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             },
         ))),
     ) else {

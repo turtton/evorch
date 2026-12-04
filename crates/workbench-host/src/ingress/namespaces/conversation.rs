@@ -146,7 +146,9 @@ impl CommandHost {
             ConversationCommand::CreateExecution(chat) => {
                 return self.send_chat(&chat, provenance);
             }
-            ConversationCommand::CreateGoal(goal) => {
+            ConversationCommand::CreateGoal(mut goal) => {
+                let review = goal.thread_review.take();
+                crate::ingress::review_permission(review.as_ref(), provenance)?;
                 self.goal_input(&goal)?;
                 self.reserve_new_thread(
                     &goal.project,
@@ -155,6 +157,7 @@ impl CommandHost {
                     true,
                     None,
                     false,
+                    crate::areas::workspace::ReviewCreation::from_wire(review.as_ref()),
                 )?;
                 return self.handle_command(
                     workbench_protocol::commands::Command::Execution(ExecutionCommand::SubmitGoal(

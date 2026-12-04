@@ -79,6 +79,10 @@ impl AgentRuntime {
             title: Some("Handoff · Orchestrator".into()), at_ns: crate::run_store::review_time_ns(),
         }).map_err(|e|e.to_string())?.lane
         };
+        // Settled while the source root is still bound and nothing is committed: a failure leaves the
+        // source Worker running. No runs, settings or commit-section lock is held here.
+        self.settle_lane_review(&lane.thread_id, &lane.origin_thread_id)
+            .map_err(|error| error.to_string())?;
         store
             .handle
             .upsert_thread_runtime(&storage::threads::ThreadUpsert {

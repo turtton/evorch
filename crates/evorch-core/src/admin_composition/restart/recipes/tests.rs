@@ -236,6 +236,7 @@ impl Fixture {
                 skills: Vec::new(),
                 model_preference: runtime::ModelPreferenceUpdate::Keep,
                 fork_seed: None,
+                thread_review: None,
             }),
             &Provenance::human(Surface::Desktop, ClientId::new("human").unwrap()),
         );
@@ -261,6 +262,7 @@ impl Fixture {
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let run = {
             let mut host = self.boot.host.lock().unwrap();

@@ -80,6 +80,7 @@ fn send(core: &BootstrappedHost, id: &str, text: &str) -> runtime::RunId {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     let mut host = core.host.lock().unwrap();
     host.reserve_new_chat_thread(&send).unwrap();

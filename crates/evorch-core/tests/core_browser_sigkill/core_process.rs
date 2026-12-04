@@ -107,6 +107,7 @@ fn chat(thread: &str, submission: &str, text: &str) -> SendChat {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }
 }
 

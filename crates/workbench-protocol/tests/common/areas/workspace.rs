@@ -90,6 +90,16 @@ pub fn samples() -> AreaSamples {
                     expected_revision: Revision(3),
                 },
             )),
+            ws(WorkspaceCommand::SetThreadSandboxReview(
+                SetThreadSandboxReview {
+                    thread: thread(),
+                    expected_revision: Revision(3),
+                    value: Some(workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+                        mode: workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo,
+                        escalate_to_user_on_deny: true,
+                    }),
+                },
+            )),
         ],
         queries: vec![
             Query::Workspace(WorkspaceQuery::GetProjectAccess(ProjectTarget {
@@ -107,6 +117,9 @@ pub fn samples() -> AreaSamples {
                 project: project(),
                 query: "migration plan".into(),
                 cursor: Some(ThreadSearchCursor::new("host:titles:20").unwrap()),
+            })),
+            Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(ProjectTarget {
+                project: project(),
             })),
         ],
         ui_events: vec![UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
@@ -162,7 +175,23 @@ pub fn samples() -> AreaSamples {
                 archived: false,
                 pinned: true,
                 revision: Revision(3),
+                sandbox_review: Some(ThreadSandboxReview {
+                    value: workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+                        mode: workbench_protocol::namespaces::settings::SandboxEscalationMode::Off,
+                        escalate_to_user_on_deny: false,
+                    },
+                    origin: ThreadReviewOrigin::Inherited,
+                }),
             }))),
+            QueryReply::Workspace(WorkspaceReply::NewThreadDefaults(NewThreadDefaults {
+                project: project(),
+                sandbox_review: Some(
+                    workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+                        mode: workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo,
+                        escalate_to_user_on_deny: false,
+                    },
+                ),
+            })),
             QueryReply::Workspace(WorkspaceReply::Retention(Page {
                 items: vec![
                     RetentionEntry {

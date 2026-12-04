@@ -138,6 +138,42 @@ impl DaybreakAccess {
     }
 }
 
+/// How a sandbox escalation is reviewed. Mirrors the configuration enum without depending on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    Auto,
+    User,
+    Off,
+    Yolo,
+}
+
+/// One review setting: the mode and whether a denial by the automatic review goes to the
+/// user. The two are one value; the flag is kept for every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewValue {
+    pub mode: ReviewMode,
+    pub escalate_to_user_on_deny: bool,
+}
+
+/// Where a thread's own review setting came from. Which one it is cannot be told from the
+/// value, because a thread can be set to what the global setting already is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOrigin {
+    /// Chosen for this thread.
+    Explicit,
+    /// Copied when the thread was created.
+    Inherited,
+}
+
+/// A thread's own review setting; absent, the thread follows the global one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReview {
+    pub value: ReviewValue,
+    pub origin: ReviewOrigin,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadChatRole {
@@ -212,6 +248,9 @@ pub struct ThreadRecord {
     /// owns it; the sidebar only keeps the latest revision it has seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<crate::LaneLink>,
+    /// This thread's own review setting. `None` follows the global setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_review: Option<ThreadReview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +318,7 @@ impl ThreadRecord {
             lineage: None,
             superseded: false,
             lane: None,
+            sandbox_review: None,
         }
     }
 

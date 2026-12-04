@@ -27,7 +27,10 @@ async fn shell_and_file_denials_keep_event_reasons_bare_and_guidance_once() {
             fixture.gate.human_timeout = Duration::ZERO;
             let expected = match outcome {
                 "off" => {
-                    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::Off, false);
+                    fixture
+                        .gate
+                        .settings
+                        .set_global((EscalationApproval::Off, false));
                     format!(
                         "{} is disabled",
                         if tool == "shell" {
@@ -38,7 +41,10 @@ async fn shell_and_file_denials_keep_event_reasons_bare_and_guidance_once() {
                     )
                 }
                 "human_timeout" => {
-                    *fixture.gate.settings.lock().unwrap() = (EscalationApproval::User, false);
+                    fixture
+                        .gate
+                        .settings
+                        .set_global((EscalationApproval::User, false));
                     format!(
                         "{} approval timed out",
                         if tool == "shell" {

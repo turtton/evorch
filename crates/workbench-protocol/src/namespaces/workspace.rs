@@ -31,6 +31,12 @@ pub use skills::{MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_SUMMARIES, SkillSummary,
 
 use serde::{Deserialize, Serialize};
 
+mod review;
+pub use review::{
+    NewThreadDefaults, NewThreadReview, SetThreadSandboxReview, ThreadReviewOrigin,
+    ThreadSandboxReview,
+};
+
 mod search;
 pub use search::{
     MAX_THREAD_SEARCH_CURSOR_BYTES, MAX_THREAD_SEARCH_KIND_BYTES, MAX_THREAD_SEARCH_QUERY_BYTES,
@@ -48,6 +54,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "set_family_archived",
     "set_family_pinned",
     "set_thread_extra_read_dirs",
+    "set_thread_sandbox_review",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "list_projects",
@@ -59,6 +66,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_retention",
     "list_skills",
     "search_threads",
+    "get_new_thread_defaults",
 ];
 pub const EVENT_TYPES: &[&str] = &["thread_changed", "workspace_changed"];
 /// Tagged choices inside a command's payload that classification names.
@@ -202,6 +210,7 @@ pub enum WorkspaceCommand {
     SetFamilyArchived(SetFamilyArchived),
     SetFamilyPinned(SetFamilyPinned),
     SetThreadExtraReadDirs(SetThreadExtraReadDirs),
+    SetThreadSandboxReview(SetThreadSandboxReview),
 }
 
 impl WorkspaceCommand {
@@ -217,6 +226,7 @@ impl WorkspaceCommand {
             Self::SetProjectTrust(_)
                 | Self::UpdateAllowedDirectory(_)
                 | Self::SetThreadExtraReadDirs(_)
+                | Self::SetThreadSandboxReview(_)
                 | Self::RegisterProject(_)
         )
     }
@@ -228,9 +238,10 @@ impl WorkspaceCommand {
                 check_line("path", &c.path, MAX_PATH_BYTES, false)
             }
             Self::RenameProject(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
-            Self::SetProjectTrust(_) | Self::SetFamilyArchived(_) | Self::SetFamilyPinned(_) => {
-                Ok(())
-            }
+            Self::SetProjectTrust(_)
+            | Self::SetFamilyArchived(_)
+            | Self::SetFamilyPinned(_)
+            | Self::SetThreadSandboxReview(_) => Ok(()),
             Self::UpdateAllowedDirectory(c) => match &c.action {
                 AllowedDirectoryAction::Add { path, .. }
                 | AllowedDirectoryAction::Remove { path } => {
@@ -332,6 +343,7 @@ pub enum WorkspaceQuery {
     GetRetention(PageRequest),
     ListSkills(ProjectTarget),
     SearchThreads(SearchThreads),
+    GetNewThreadDefaults(ProjectTarget),
 }
 
 impl WorkspaceQuery {
@@ -348,7 +360,8 @@ impl WorkspaceQuery {
             Self::GetThread(_)
             | Self::GetProjectAccess(_)
             | Self::GetThreadDetail(_)
-            | Self::ListSkills(_) => Ok(()),
+            | Self::ListSkills(_)
+            | Self::GetNewThreadDefaults(_) => Ok(()),
             Self::SearchThreads(search) => search.validate(),
         }
     }
@@ -491,7 +504,10 @@ pub struct ThreadDetail {
     pub extra_read_dirs: Vec<AllowedDirectoryView>,
     pub archived: bool,
     pub pinned: bool,
-    /// What `rename_thread` and `set_thread_extra_read_dirs` quote.
+    /// The thread's own review setting; absent, it follows the global one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_review: Option<ThreadSandboxReview>,
+    /// What `rename_thread`, `set_thread_extra_read_dirs` and `set_thread_sandbox_review` quote.
     pub revision: Revision,
 }
 
@@ -512,6 +528,7 @@ pub enum WorkspaceReply {
     ThreadDetail(Box<ThreadDetail>),
     Skills(Vec<SkillSummary>),
     ThreadSearchResults(ThreadSearchResults),
+    NewThreadDefaults(NewThreadDefaults),
 }
 
 impl WorkspaceReply {
@@ -536,6 +553,7 @@ impl WorkspaceReply {
                 check_bytes("title", &detail.title, MAX_TITLE_BYTES, true)
             }
             Self::ThreadSearchResults(results) => results.validate(),
+            Self::NewThreadDefaults(_) => Ok(()),
         }
     }
 }

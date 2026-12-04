@@ -34,6 +34,8 @@ pub struct ChatInput {
     pub model_preference: runtime::ModelPreferenceUpdate,
     /// Completed-turn boundary a forked thread starts from.
     pub fork_seed: Option<runtime::ChatForkSeed>,
+    /// What the client asked of the new thread's review setting, when this message creates it.
+    pub thread_review: Option<workbench_protocol::namespaces::workspace::NewThreadReview>,
 }
 
 /// A request to continue a thread; not a new user message.

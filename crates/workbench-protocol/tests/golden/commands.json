@@ -103,7 +103,16 @@
         ],
         "submission_id": "sub-a",
         "text": "hello\nworld",
-        "thread": "thr-1"
+        "thread": "thr-1",
+        "thread_review": {
+          "payload": {
+            "expected_default": {
+              "escalate_to_user_on_deny": false,
+              "mode": "yolo"
+            }
+          },
+          "type": "inherit"
+        }
       },
       "type": "create_execution"
     },
@@ -119,7 +128,16 @@
         "objective": "ship it",
         "project": "proj-1",
         "references": [],
-        "thread": "thr-1"
+        "thread": "thr-1",
+        "thread_review": {
+          "payload": {
+            "value": {
+              "escalate_to_user_on_deny": true,
+              "mode": "user"
+            }
+          },
+          "type": "set"
+        }
       },
       "type": "create_goal"
     },
@@ -199,7 +217,16 @@
         ],
         "submission_id": "sub-a",
         "text": "hello\nworld",
-        "thread": "thr-1"
+        "thread": "thr-1",
+        "thread_review": {
+          "payload": {
+            "expected_default": {
+              "escalate_to_user_on_deny": false,
+              "mode": "yolo"
+            }
+          },
+          "type": "inherit"
+        }
       },
       "type": "send_chat"
     },
@@ -308,7 +335,10 @@
             "value": "#12"
           }
         ],
-        "thread": "thr-1"
+        "thread": "thr-1",
+        "thread_review": {
+          "type": "reset"
+        }
       },
       "type": "submit_goal"
     },

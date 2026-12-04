@@ -392,6 +392,10 @@ fn errors_golden_covers_every_code_and_retry() {
         "capability".into(),
         WorkbenchError::unsupported_capability(Capability::Approvals),
     ));
+    samples.push((
+        "new_thread_review_default_changed".into(),
+        WorkbenchError::new_thread_review_default_changed(),
+    ));
     check("errors", samples);
 }
 

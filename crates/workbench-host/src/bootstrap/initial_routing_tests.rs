@@ -591,6 +591,7 @@ default_model = "{MODEL}"
         attachments: Vec::new(),
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     let command = |core: &BootstrappedHost, command: Command| {
         core.host
@@ -1254,6 +1255,7 @@ async fn verify_setup_reuse(
             skills: vec![],
             fork_seed: None,
             attachments,
+            thread_review: None,
         }))
     };
     send(&core, follow_up("with-attachment", vec![upload_id.clone()]));

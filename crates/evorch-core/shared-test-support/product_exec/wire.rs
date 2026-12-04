@@ -96,6 +96,7 @@ pub fn send_chat_as(role: ComposerRole, thread: &str, submission: &str, text: &s
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }))
 }
 

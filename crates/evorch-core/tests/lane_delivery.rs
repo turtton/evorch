@@ -179,6 +179,7 @@ impl Core {
                     attachments: Vec::new(),
                     model_preference: None,
                     fork_seed: None,
+                    thread_review: None,
                 },
             ))),
         ) else {
@@ -1115,6 +1116,7 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
                 attachments: Vec::new(),
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             },
         ))),
     ) else {

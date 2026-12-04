@@ -967,7 +967,7 @@ fn the_selector_row_orders_shield_role_model_and_reminders() {
         screen.harness.run_steps(3);
         let harness = &screen.harness;
         let controls = [
-            harness.get_by_label("Escalation: unavailable").rect(),
+            harness.get_by_label("Sandbox review: unavailable").rect(),
             harness.get_by_label("Role: Worker").rect(),
             harness.get_by_label("fixture/default").rect(),
             harness.get_by_label("Reminders").rect(),
@@ -1792,11 +1792,26 @@ fn the_open_model_list_follows_the_window_as_it_is_resized() {
     assert!(tall_again.list_height() > short.list_height() + 200.0);
 }
 
-fn answer_escalation(
-    screen: &mut Screen,
-    mut view: workbench_protocol::namespaces::settings::FeatureSettingsView,
-) {
+// The sandbox review of a thread: the shield, its dialog and the notice of a carried Yolo.
+
+use workbench_protocol::namespaces::settings::{SandboxEscalationFeature, SandboxEscalationMode};
+use workbench_protocol::namespaces::workspace::{
+    SetThreadSandboxReview, ThreadReviewOrigin, ThreadSandboxReview, WorkspaceCommand,
+};
+
+pub(super) fn review_value(mode: SandboxEscalationMode) -> SandboxEscalationFeature {
+    SandboxEscalationFeature {
+        mode,
+        escalate_to_user_on_deny: false,
+    }
+}
+
+/// What the core says the running global setting is, as the settings read answers it.
+pub(super) fn answer_global_review(screen: &mut Screen, mode: SandboxEscalationMode) {
     use workbench_protocol::namespaces::settings::{SettingsQuery, SettingsReply};
+    let mut values = super::features::values(false);
+    values.sandbox_escalation = review_value(mode);
+    let view = super::features::view('a', values, &[]);
     let reads: Vec<_> = screen
         .settle()
         .into_iter()
@@ -1810,10 +1825,7 @@ fn answer_escalation(
             _ => None,
         })
         .collect();
-    assert_eq!(reads.len(), 1, "one read for the new settings cut");
-    // The saved settings can differ after an unsuccessful live apply.
-    view.saved.sandbox_escalation.mode =
-        workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo;
+    assert_eq!(reads.len(), 1, "one read of the global setting");
     screen.shared.lock().unwrap().features.reply(
         FeatureId::Settings,
         reads[0],
@@ -1821,189 +1833,266 @@ fn answer_escalation(
             SettingsReply::FeatureSettings(Box::new(view)),
         ))),
     );
-    assert!(
-        !screen.settle().iter().any(|action| matches!(
-            action,
-            Action::Feature(FeatureAction {
-                request: FeatureRequest::Query(Query::Settings(
-                    SettingsQuery::GetFeatureSettings {}
-                )),
-                ..
-            })
-        )),
-        "no per-frame settings read"
-    );
+    screen.settle();
+    screen.harness.run_steps(2);
 }
 
-fn take_escalation_save(
-    screen: &mut Screen,
-) -> Vec<workbench_protocol::namespaces::settings::SaveFeatureSettings> {
-    use workbench_protocol::namespaces::settings::SettingsCommand;
-    // The click is rendered first, then the settings owner sends in its next pass.
-    screen.harness.run_steps(2);
+/// A window on thr-1 that holds `own` as its sandbox review, with `global` running.
+pub(super) fn review_screen(
+    size: egui::Vec2,
+    global: SandboxEscalationMode,
+    own: Option<(SandboxEscalationMode, ThreadReviewOrigin)>,
+) -> Screen {
+    THREAD_REVIEWS.with_borrow_mut(|reviews| {
+        reviews.clear();
+        if let Some((mode, origin)) = own {
+            reviews.insert(
+                "thr-1".into(),
+                ThreadSandboxReview {
+                    value: review_value(mode),
+                    origin,
+                },
+            );
+        }
+    });
+    NEW_THREAD_DEFAULT.with_borrow_mut(|default| *default = None);
+    let mut screen = screen(size);
+    answer_global_review(&mut screen, global);
     screen
-        .settle()
-        .into_iter()
+}
+
+/// The thread's review the screen asked the core to set since the last call.
+pub(super) fn review_sets(screen: &mut Screen) -> Vec<SetThreadSandboxReview> {
+    // Not settled: the command is left unanswered, as a core that has not replied yet.
+    screen.harness.run_steps(3);
+    std::iter::from_fn(|| screen.actions.try_recv().ok())
         .filter_map(|action| match action {
             Action::Feature(FeatureAction {
                 request:
-                    FeatureRequest::Command(Command::Settings(SettingsCommand::SaveFeatureSettings(
-                        save,
-                    ))),
+                    FeatureRequest::Command(Command::Workspace(
+                        WorkspaceCommand::SetThreadSandboxReview(set),
+                    )),
                 ..
-            }) => Some(save),
+            }) => Some(set),
             _ => None,
         })
         .collect()
 }
 
-#[test]
-fn the_global_shield_is_explicit_and_follows_the_running_value_in_new_and_existing_threads() {
-    use workbench_protocol::events::UiEvent;
-    use workbench_protocol::namespaces::settings::{
-        SandboxEscalationMode::{Auto, User, Yolo},
-        SandboxEscalationPatch, SettingsEvent, SettingsOperationKind, SettingsOperationView,
-    };
-    use workbench_protocol::operation::{OperationState, OperationView};
-    use workbench_protocol::wire::Revision;
-    let size = egui::vec2(620.0, 700.0);
-    let mut screen = screen(size);
-    let initial = super::features::view('a', super::features::values(false), &[]);
-    answer_escalation(&mut screen, initial.clone());
-    let draft = "keep this draft through the shield save";
-    screen.type_message(draft);
-    let shield = screen.harness.get_by_label("Escalation: Auto");
-    assert!(shield.rect().max.x <= size.x);
-    shield.click();
-    assert!(
-        take_escalation_save(&mut screen).is_empty(),
-        "opening does not change the mode"
-    );
-    screen.harness.get_by_label(
-        "Warning: Yolo skips execution review globally. Independent safety checks still apply.",
-    );
-    screen
-        .harness
-        .get_by_label("Yolo — No review or confirmation")
-        .click();
-    let saves = take_escalation_save(&mut screen);
-    let [save] = saves.as_slice() else {
-        panic!("expected a single patch: {saves:?}");
-    };
-    assert_eq!(save.expected_revision, initial.revision);
-    assert_eq!(
-        save.changes.sandbox_escalation,
-        Some(SandboxEscalationPatch {
-            mode: Some(Yolo),
-            escalate_to_user_on_deny: None
-        })
-    );
-    assert!(
-        screen
-            .harness
-            .get_by_label("Escalation: saving…")
-            .accesskit_node()
-            .is_disabled()
-    );
-    let completion = |id, state, message| {
-        UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
-            operation: SettingsOperationView {
-                operation: OperationView {
-                    operation_id: id,
-                    state,
-                    revision: Revision(1),
-                    result: None,
-                },
-                kind: SettingsOperationKind::SaveFeatureSettings,
-                revision: None,
-                message,
-            },
-        })
-    };
-    screen.shared.lock().unwrap().features.event(&completion(
-        workbench_protocol::ids::OperationId::new("some-other-operation").unwrap(),
-        OperationState::Failed {
-            code: workbench_protocol::errors::ErrorCode::InvalidRequest,
-        },
-        None,
-    ));
-    screen.harness.run_steps(1);
-    assert!(
-        screen
-            .harness
-            .get_by_label("Escalation: saving…")
-            .accesskit_node()
-            .is_disabled()
-    );
-    screen.shared.lock().unwrap().features.event(&completion(
-        save.operation_id.clone(),
-        OperationState::Failed {
-            code: workbench_protocol::errors::ErrorCode::StaleRevision,
-        },
-        None,
-    ));
-    let mut latest = super::features::view('b', super::features::values(false), &[]);
-    latest.running.sandbox_escalation.mode = User;
-    latest.running.sandbox_escalation.escalate_to_user_on_deny = true;
-    answer_escalation(&mut screen, latest);
-    assert_eq!(screen.draft("thr-1"), draft);
-    assert!(
-        take_escalation_save(&mut screen).is_empty(),
-        "do not resend a stale choice"
-    );
-    screen.harness.get_by_label("Escalation: Ask me").click();
-    screen.harness.run_steps(2);
-    screen
-        .harness
-        .get_by_label("Escalation settings changed elsewhere. Select again after they refresh.");
-    let fallback = screen
-        .harness
-        .get_by_label("Ask me when automatic review denies a call");
-    assert!(fallback.accesskit_node().is_disabled());
-    screen.harness.key_press(Key::Escape);
-    screen.harness.run_steps(1);
+const FOLLOW: &str = "Follow the global setting and clear the next thread's default";
+const YOLO_NOTICE: &str = "Warning: starts in Yolo";
 
-    screen.shared.lock().unwrap().disconnect();
-    screen.harness.run_steps(2);
-    assert!(
+fn open_shield(screen: &mut Screen, label: &str) {
+    screen.harness.get_by_label(label).click();
+    screen.harness.run_steps(3);
+}
+
+fn follow_is_enabled(screen: &Screen) -> bool {
+    !screen
+        .harness
+        .get_by_label(FOLLOW)
+        .accesskit_node()
+        .is_disabled()
+}
+
+// Given: thr-1 follows a global Auto, then holds its own Deny, then holds a copy of Yolo carried
+//        over when it was created; each at a usual and at a narrow width
+// When: its shield is read and its dialog opened
+// Then: each state says where its value comes from, "Follow the global setting" is reachable and
+//       enabled only when the thread holds a setting, nothing is sent by looking, the shield never
+//       carries a "Carried over" tag, and the carried Yolo is warned about with the dialog closed
+#[test]
+fn the_shield_dialog_tells_following_own_and_carried_over_apart() {
+    use SandboxEscalationMode::{Auto, Off, Yolo};
+    use ThreadReviewOrigin::{Explicit, Inherited};
+    for (width, tag) in [(1440.0, "wide"), (520.0, "narrow")] {
+        let size = egui::vec2(width, 900.0);
+
+        let mut screen = review_screen(size, Auto, None);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains(YOLO_NOTICE)
+                .is_none()
+        );
+        open_shield(
+            &mut screen,
+            "Sandbox review: Auto, follows the global setting",
+        );
         screen
             .harness
-            .get_by_label("Escalation: disconnected")
-            .accesskit_node()
-            .is_disabled()
-    );
-    super::history_refresh::replace_with_snapshot(&screen, |_| {});
-    screen.harness.run_steps(1);
-    assert!(
+            .get_by_label("This thread follows the global setting.");
+        crate::theme::widgets::assert_standard_modal(
+            screen.harness.output(),
+            screen.harness.ctx.content_rect(),
+        );
+        screen.harness.get_by_label("Global setting: Auto");
+        assert!(!follow_is_enabled(&screen), "nothing to give up");
+        screen.capture(&format!("shield-follows-{tag}"));
+        assert!(
+            review_sets(&mut screen).is_empty(),
+            "looking changes nothing"
+        );
+
+        let mut screen = review_screen(size, Auto, Some((Off, Explicit)));
+        open_shield(
+            &mut screen,
+            "Sandbox review: Deny, own setting for this thread",
+        );
         screen
             .harness
-            .get_by_label("Escalation: unavailable")
-            .accesskit_node()
-            .is_disabled()
+            .get_by_label("This thread has its own setting.");
+        assert!(follow_is_enabled(&screen));
+        screen.capture(&format!("shield-own-{tag}"));
+        screen.harness.key_press(Key::Escape);
+        screen.harness.run_steps(3);
+        assert!(
+            screen
+                .harness
+                .query_by_label("This thread has its own setting.")
+                .is_none()
+        );
+        assert!(review_sets(&mut screen).is_empty());
+
+        let mut screen = review_screen(size, Auto, Some((Yolo, Inherited)));
+        screen.harness.get_by_label_contains(YOLO_NOTICE);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Carried over")
+                .is_none(),
+            "the shield and the row carry no tag"
+        );
+        open_shield(
+            &mut screen,
+            "Sandbox review: Yolo, own setting for this thread",
+        );
+        screen
+            .harness
+            .get_by_label("Carried over when this thread was created.");
+        assert!(follow_is_enabled(&screen));
+        screen.capture(&format!("shield-carried-{tag}"));
+        assert!(review_sets(&mut screen).is_empty());
+    }
+}
+
+// Given: thr-1 following a global Auto, with the dialog open
+// When: Auto is chosen (what it already follows), then, on a thread holding Deny of its own,
+//       Deny again, Yolo, and "Follow the global setting"
+// Then: choosing the value already followed still pins the thread, and so does choosing what the
+//       thread already holds (it also becomes the project's next default, which another thread
+//       may have changed: the core settles that a no-op changes nothing), and Reset sends no
+//       value; each request quotes the revision the dialog was read at
+#[test]
+fn a_choice_in_the_dialog_pins_or_releases_this_thread_only() {
+    use SandboxEscalationMode::{Auto, Off, Yolo};
+    use ThreadReviewOrigin::Explicit;
+    let size = egui::vec2(1440.0, 900.0);
+    let mut screen = review_screen(size, Auto, None);
+    open_shield(
+        &mut screen,
+        "Sandbox review: Auto, follows the global setting",
     );
-    let mut reconnected = super::features::view('c', super::features::values(false), &[]);
-    reconnected.running.sandbox_escalation.mode = Auto;
-    answer_escalation(&mut screen, reconnected.clone());
-    screen.harness.get_by_label("New thread in evorch").click();
-    screen.settle();
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("Escalation: Auto").click();
-    screen.harness.run_steps(2);
     screen
         .harness
-        .get_by_label("Ask me when automatic review denies a call")
+        .get_by_role_and_label(
+            egui::accesskit::Role::RadioButton,
+            "Auto \u{2014} Review purpose and safety",
+        )
         .click();
-    let saves = take_escalation_save(&mut screen);
-    let [save] = saves.as_slice() else {
-        panic!("expected a fallback-only patch: {saves:?}");
+    let sets = review_sets(&mut screen);
+    let [set] = sets.as_slice() else {
+        panic!("one pin was expected: {sets:?}");
     };
-    assert_eq!(save.expected_revision, reconnected.revision);
     assert_eq!(
-        save.changes.sandbox_escalation,
-        Some(SandboxEscalationPatch {
-            mode: None,
-            escalate_to_user_on_deny: Some(true)
-        })
+        (set.thread.as_str(), set.value, set.expected_revision),
+        (
+            "thr-1",
+            Some(review_value(Auto)),
+            workbench_protocol::wire::Revision(3)
+        )
     );
-    assert_eq!(screen.draft("thr-1"), draft);
+
+    // Another thread made Yolo the project's next default meanwhile; this thread's Deny,
+    // chosen again, is what the next thread starts with once more.
+    let mut screen = review_screen(size, Auto, Some((Off, Explicit)));
+    NEW_THREAD_DEFAULT.with_borrow_mut(|default| *default = Some(review_value(Yolo)));
+    open_shield(
+        &mut screen,
+        "Sandbox review: Deny, own setting for this thread",
+    );
+    screen
+        .harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::RadioButton,
+            "Deny \u{2014} Block calls that need escalation",
+        )
+        .click();
+    let sets = review_sets(&mut screen);
+    let [set] = sets.as_slice() else {
+        panic!("choosing the held Deny again is still said: {sets:?}");
+    };
+    assert_eq!(set.value, Some(review_value(Off)));
+
+    let mut screen = review_screen(size, Auto, Some((Off, Explicit)));
+    open_shield(
+        &mut screen,
+        "Sandbox review: Deny, own setting for this thread",
+    );
+    screen
+        .harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::RadioButton,
+            "Yolo \u{2014} No review or confirmation",
+        )
+        .click();
+    let sets = review_sets(&mut screen);
+    let [set] = sets.as_slice() else {
+        panic!("one choice was expected: {sets:?}");
+    };
+    assert_eq!(set.value, Some(review_value(Yolo)));
+    // While that waits for the core the dialog does not take another choice.
+    assert!(!follow_is_enabled(&screen));
+
+    let mut screen = review_screen(size, Auto, Some((Off, Explicit)));
+    open_shield(
+        &mut screen,
+        "Sandbox review: Deny, own setting for this thread",
+    );
+    screen.harness.get_by_label(FOLLOW).click();
+    let sets = review_sets(&mut screen);
+    let [set] = sets.as_slice() else {
+        panic!("one reset was expected: {sets:?}");
+    };
+    assert_eq!(set.value, None);
+}
+
+// Given: thr-1 following a global Yolo, and thr-1 holding its own Yolo
+// When: each is drawn with the dialog closed
+// Then: neither warns of a carried Yolo (nobody was handed it); only the carried copy does
+#[test]
+fn a_yolo_that_was_not_carried_over_has_no_carried_over_warning() {
+    use SandboxEscalationMode::Yolo;
+    let size = egui::vec2(1440.0, 900.0);
+    let screen = review_screen(size, Yolo, None);
+    screen
+        .harness
+        .get_by_label("Sandbox review: Yolo, follows the global setting");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains(YOLO_NOTICE)
+            .is_none()
+    );
+    let screen = review_screen(
+        size,
+        SandboxEscalationMode::Auto,
+        Some((Yolo, ThreadReviewOrigin::Explicit)),
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains(YOLO_NOTICE)
+            .is_none()
+    );
 }

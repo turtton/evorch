@@ -73,6 +73,7 @@ fn local_chat(root: &std::path::Path, submission: &str, text: &str) -> ChatInput
         skills: Vec::new(),
         model_preference: runtime::ModelPreferenceUpdate::RoleDefault,
         fork_seed: None,
+        thread_review: None,
     }
 }
 

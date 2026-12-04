@@ -111,6 +111,7 @@ async fn chat(
             skills: vec![],
             model_preference: runtime::ModelPreferenceUpdate::Keep,
             fork_seed: None,
+            thread_review: None,
         }),
         &workbench_host::provenance::local_desktop(),
     );

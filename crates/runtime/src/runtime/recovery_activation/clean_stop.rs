@@ -326,6 +326,7 @@ impl AgentRuntime {
                 state.as_ref().and_then(|s| s.mcp_snapshot.as_ref()),
                 state.as_ref().and_then(|s| s.tool_descriptions.as_ref()),
                 plan_thread_bound,
+                record.thread.as_deref(),
                 // The model check above verified this choice against the
                 // reconstructed route pins, without installing them in the live model.
                 Some(input.edit_tool),

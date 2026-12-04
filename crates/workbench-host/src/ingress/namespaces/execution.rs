@@ -33,7 +33,15 @@ impl CommandHost {
                 thread_id: stop.thread.as_str().to_owned(),
                 run_id: stop.run.as_str().to_owned(),
             },
-            ExecutionCommand::SubmitGoal(goal) => HostCommand::SubmitGoal(self.goal_input(&goal)?),
+            ExecutionCommand::SubmitGoal(goal) => {
+                if goal.thread_review.is_some() {
+                    return Err(reject_error(
+                        RejectKind::Failed,
+                        "a review setting can only be given to a goal that creates its thread",
+                    ));
+                }
+                HostCommand::SubmitGoal(self.goal_input(&goal)?)
+            }
             ExecutionCommand::SetGoalReview(set) => HostCommand::SetGoalReview {
                 thread_id: set.thread.as_str().to_owned(),
                 goal_id: set.goal.as_str().to_owned(),
@@ -210,6 +218,7 @@ impl CommandHost {
                 attachments: Vec::new(),
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let reply = self.send_chat(&send, provenance)?;
             let run = reply
@@ -238,6 +247,7 @@ impl CommandHost {
                     start.role == InvocationRole::Orchestrator,
                     None,
                     false,
+                    crate::areas::workspace::ReviewCreation::ProjectDefault,
                 )?;
             }
             let run = self.service.start_invocation_run(InvocationRun {

@@ -318,6 +318,7 @@ fn send(
                     skills: vec![],
                     model_preference: None,
                     fork_seed: None,
+                    thread_review: None,
                 }),
             ),
             crate::provenance::local_desktop(),

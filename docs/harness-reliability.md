@@ -124,13 +124,39 @@ to role, tool policy and input checks:
 | `off` | Refused | Refused; search and browser actions without per-call review are unaffected |
 | `yolo` | No reviewer or user prompt | No reviewer or user prompt |
 
-The GUI composer's shield sets the mode globally for all projects and threads.
-In Auto, **Ask me when automatic review denies a call** controls
-`sandbox.escalate_to_user_on_deny` (off by default). The choice is retained
-when switching modes. The shield sends a `SaveFeatureSettings` patch that
-updates only the changed keys in `[sandbox]` in `config.toml`. The save
-applies the settings to the running core without a restart, or reports if
-they were saved but could not be applied.
+The mode and **Ask me when automatic review denies a call**
+(`sandbox.escalate_to_user_on_deny`, off by default, used only in Auto and
+retained when switching modes) form one value. ⚙ → Features → Sandbox review
+edits the global default: it is saved with the other features as a
+`SaveFeatureSettings` patch that updates only the changed keys in `[sandbox]`
+in `config.toml`, and applies to the running core without a restart (or
+reports that it was saved but could not be applied). It names no project or
+thread.
+
+The composer's shield opens a dialog for that one thread. A thread either
+follows the global value (the default) or holds its own, stored in the thread
+record of the shared sidebar and never in `config.toml`. Choosing a mode, or
+the fallback, pins the thread, even to the value the global setting already
+has, so a later global change no longer reaches it. **Follow the global
+setting** releases it. A pin also becomes what the next ordinary new thread of
+the same project starts with, and releasing it clears that start value; both
+are copied once when a thread is created and are independent afterwards. A new
+conversation keeps the choice as a draft until its first message, so
+looking at the dialog creates no thread. A fork, `open_lane` and
+`handoff_to_lane` copy the source thread's own setting (not the project's
+start value), before the lane's first tool decision and without waiting for the
+GUI. A delegated child run uses the current value of its root's thread. Only a
+person can set or release a thread's value (the writer requires a human
+transport provenance, also for the choice sent with a first message); agents,
+tools, MCP and lane briefs cannot. A thread that starts in a copied Yolo is
+marked by a warning in its composer, not by a tag on the shield.
+
+A change of the effective (mode, fallback) of a thread voids an approval still
+waiting for that thread, even if the value later changes back; edits of other
+threads, of the global value while the thread is pinned, and re-pinning the same
+value do not. The review value is never an input of the tool catalog, the
+system prompt or the sent history, so changing it keeps the provider prompt
+cache.
 
 The mode does not override safeguards or independent consent: a tool policy's
 `Ask`, MCP server approval, eval apply, and answers to `ask_user` still

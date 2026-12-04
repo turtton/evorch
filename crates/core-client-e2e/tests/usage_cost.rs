@@ -230,6 +230,7 @@ async fn a_completed_provider_request_updates_the_thread_cost_through_the_core_n
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             })),
             draft: None,
         })

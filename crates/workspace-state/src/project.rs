@@ -44,6 +44,10 @@ pub struct ProjectRecord {
     /// Whether the project's own instructions (`AGENTS.md`, repository skills) reach its runs.
     #[serde(default)]
     pub trust: TrustState,
+    /// The review setting the next ordinary new thread of this project starts with: the
+    /// last one a person set on any of its threads. Copied at creation, never looked at again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_thread_sandbox_review: Option<crate::ReviewValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

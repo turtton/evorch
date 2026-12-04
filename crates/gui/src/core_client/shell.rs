@@ -62,6 +62,13 @@ pub enum Effect {
     CoreLifecycle,
     Send(Box<Action>),
     ModelChoice(ThreadId, workbench_protocol::commands::ModelChoice),
+    /// The person chose, or reset (`None`), a thread's own sandbox review in its shield
+    /// dialog. `seen` is the setting the dialog showed, which the newest detail must still hold.
+    SandboxReview {
+        thread: ThreadId,
+        value: Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>,
+        seen: Option<workbench_protocol::namespaces::workspace::ThreadSandboxReview>,
+    },
     /// The model picker is open over these profiles: their model lists (labels, speeds and
     /// Daybreak) are read through the settings feature, as its ACCOUNT card reads them.
     ModelLists(Vec<String>),
@@ -642,6 +649,15 @@ impl TabViewer for Viewer<'_, '_> {
                     workspace.is_some_and(|w| {
                         thread.is_some_and(|t| w.model_choice_pending(t.as_str()))
                     }),
+                );
+                let detail =
+                    workspace.and_then(|w| thread.and_then(|t| w.model().details.get(t.as_str())));
+                self.conversation.sync_review(
+                    detail,
+                    workspace.is_some_and(|w| thread.is_some_and(|t| w.review_pending(t.as_str()))),
+                    workspace
+                        .zip(self.selection.project.as_ref())
+                        .and_then(|(w, p)| w.new_thread_default(p.as_str())),
                 );
                 {
                     let skills = workspace.zip(self.selection.project.as_ref());

@@ -26,6 +26,7 @@ mod setup;
 mod setup_diagnostics;
 use workbench_authority::IngressContext;
 
+use crate::areas::workspace::ReviewCreation;
 use workbench_protocol::commands::{
     Command, CommandDisposition, CommandReply, ComposerRole as WireRole, Delegation,
     ModelPreference, ReferenceKind as WireReferenceKind, SendChat, SubmitGoal, WithdrawFollowUp,
@@ -33,6 +34,7 @@ use workbench_protocol::commands::{
 use workbench_protocol::envelope::Provenance;
 use workbench_protocol::errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError};
 use workbench_protocol::ids::{ProjectId, RequestId, SessionId, SubmissionId};
+use workbench_protocol::namespaces::workspace::{NewThreadReview, actor_may_grant};
 use workbench_protocol::namespaces::{QuestionsCommand, browser::BrowserCommand};
 use workbench_protocol::queries::{CommandReceipt, Query, QueryReply};
 
@@ -387,6 +389,15 @@ impl CommandHost {
 
     /// Reserve an absent thread for a new chat, after resolving its project.
     pub fn reserve_new_chat_thread(&self, send: &SendChat) -> Result<(), WorkbenchError> {
+        // No provenance reaches here, so a choice the person made cannot be honored; refusing it
+        // keeps this entry from being a way around the human-only check of `send_chat`.
+        if send
+            .thread_review
+            .as_ref()
+            .is_some_and(NewThreadReview::is_explicit)
+        {
+            return Err(review_denied());
+        }
         let _permit = self
             .service
             .restart_gate()
@@ -405,9 +416,11 @@ impl CommandHost {
                 .as_ref()
                 .map(|seed| (seed.source_run_id.to_string(), seed.context_len.get())),
             true,
+            ReviewCreation::from_wire(send.thread_review.as_ref()),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_new_thread(
         &self,
         project: &ProjectId,
@@ -416,6 +429,7 @@ impl CommandHost {
         orchestrator: bool,
         fork: Option<(String, u64)>,
         title_by_model: bool,
+        review: ReviewCreation,
     ) -> Result<(), WorkbenchError> {
         let root = self.project_root(project)?;
         crate::lane::current_thread_project(
@@ -438,6 +452,8 @@ impl CommandHost {
                 project_root: Some(root),
                 orchestrator,
                 fork,
+                review,
+                begun: review.is_stated() && !self.begins_conversation(thread.as_str()),
             })
     }
 
@@ -1322,6 +1338,7 @@ impl CommandHost {
         send: &SendChat,
         provenance: &Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
+        review_permission(send.thread_review.as_ref(), provenance)?;
         // Resolve an identical receipt before reading files: archive deliberately
         // removes attachment metadata, but does not undo an accepted submission.
         if let Seen::Known {
@@ -1552,7 +1569,28 @@ fn wire_chat_input(
             source_run_id: seed.source_run_id.to_string(),
             context_len: seed.context_len.get(),
         }),
+        thread_review: send.thread_review.clone(),
     }
+}
+
+pub(crate) fn review_denied() -> WorkbenchError {
+    WorkbenchError::new(
+        ErrorCode::PermissionDenied,
+        "only a human actor may choose a conversation's sandbox review setting",
+        RetryAdvice::Never,
+    )
+}
+
+/// A creation that sets or resets the review setting is a person's choice. The actor comes from
+/// the authenticated transport, never from the request, and the check precedes every reservation.
+pub(crate) fn review_permission(
+    review: Option<&NewThreadReview>,
+    provenance: &Provenance,
+) -> Result<(), WorkbenchError> {
+    if review.is_some_and(NewThreadReview::is_explicit) && !actor_may_grant(provenance.actor) {
+        return Err(review_denied());
+    }
+    Ok(())
 }
 
 fn duplicate_wire_reply(

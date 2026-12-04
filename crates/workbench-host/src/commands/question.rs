@@ -155,6 +155,7 @@ impl CommandService {
                 ComposerRole::Orchestrator
             },
             skills: Vec::new(),
+            thread_review: None,
         }));
         events.splice(0..0, saved);
         for event in &mut events {

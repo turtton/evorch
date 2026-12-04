@@ -3,6 +3,8 @@
 use sha2::{Digest, Sha256};
 
 use crate::commands::{ChatInput, ComposerRole};
+use workbench_protocol::namespaces::settings::{SandboxEscalationFeature, SandboxEscalationMode};
+use workbench_protocol::namespaces::workspace::NewThreadReview;
 
 /// Bump when the encoding changes, so digests of the old encoding never match.
 const VERSION: &str = "chat-v2-attachments";
@@ -20,6 +22,18 @@ fn optional(hasher: &mut Sha256, value: Option<&[u8]>) {
         }
         None => hasher.update([0]),
     }
+}
+
+fn feature_byte(value: SandboxEscalationFeature) -> [u8; 2] {
+    [
+        match value.mode {
+            SandboxEscalationMode::Auto => 0,
+            SandboxEscalationMode::User => 1,
+            SandboxEscalationMode::Off => 2,
+            SandboxEscalationMode::Yolo => 3,
+        },
+        u8::from(value.escalate_to_user_on_deny),
+    ]
 }
 
 /// The digest of every field of `chat` that makes it this message: where it goes
@@ -73,6 +87,28 @@ pub fn chat_fingerprint(chat: &ChatInput) -> String {
         }
         None => hasher.update([0]),
     }
+    // Only a message that asks for a review setting adds bytes, so every digest saved before
+    // the request existed still matches the same message.
+    if let Some(review) = &chat.thread_review {
+        hasher.update([3]);
+        match review {
+            NewThreadReview::Inherit { expected_default } => {
+                hasher.update([1]);
+                optional(
+                    &mut hasher,
+                    expected_default
+                        .map(feature_byte)
+                        .as_ref()
+                        .map(|b| b.as_slice()),
+                );
+            }
+            NewThreadReview::Set { value } => {
+                hasher.update([2]);
+                field(&mut hasher, &feature_byte(*value));
+            }
+            NewThreadReview::Reset => hasher.update([3]),
+        }
+    }
     let mut wire = hasher.clone();
     hasher.update((chat.attachments.len() as u64).to_be_bytes());
     wire.update((chat.attachments.len() as u64).to_be_bytes());
@@ -107,6 +143,7 @@ mod tests {
             skills: vec!["review".into()],
             model_preference: runtime::ModelPreferenceUpdate::Keep,
             fork_seed: None,
+            thread_review: None,
         }
     }
 

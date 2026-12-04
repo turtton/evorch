@@ -735,7 +735,7 @@ async fn the_gate_records_a_shell_review_with_the_call_it_decided() {
     run.add_user_request(&id.to_string(), "Check the repository status");
     runtime.shared.review_runs.lock().unwrap().insert(id, run);
     let gate = SandboxEscalationGate::new(
-        Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
+        crate::sandbox_settings::ReviewSettings::fixed(config::EscalationApproval::Auto, false),
         Some(Arc::new(QuickModelReviewer::new(model.clone()))),
         bus.clone(),
     )

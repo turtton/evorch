@@ -149,6 +149,7 @@ fn input(thread: &str, id: &str, text: &str) -> SendChat {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }
 }
 
@@ -698,6 +699,7 @@ async fn only_chat_can_start_the_root_of_an_unopened_branch() {
         references: vec![],
         constraints: vec![],
         delegation: None,
+        thread_review: None,
     };
     let submit_goal = Command::Execution(ExecutionCommand::SubmitGoal(goal.clone()));
     let invocation = |name, role| {

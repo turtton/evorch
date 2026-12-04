@@ -500,7 +500,10 @@ impl AgentRuntime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.validated_restart_builtin_catalog(&executor, &input.request.tools)?
             };
-            let policy = self.execution_policy(Role::from_name(&intent.role).map_err(error)?);
+            let policy = self.execution_policy_for_thread(
+                Role::from_name(&intent.role).map_err(error)?,
+                member.thread_id.as_deref(),
+            );
             self.persist_restart_tool_snapshot(
                 session,
                 intent.run_id,
@@ -524,6 +527,7 @@ impl AgentRuntime {
         model: &Arc<dyn AgentModel>,
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
+        review_thread: Option<&str>,
     ) -> Result<(), RuntimeError> {
         self.read_adopted_recovery(false)?;
         let (candidate, catalog, policy) = self.restart_tool_candidate(
@@ -536,6 +540,7 @@ impl AgentRuntime {
             mcp,
             descriptions,
             self.goal_thread(run).is_some(),
+            review_thread,
             None,
         )?;
         let evidence =
@@ -560,6 +565,7 @@ impl AgentRuntime {
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
         plan_thread_bound: bool,
+        review_thread: Option<&str>,
         validated_edit: Option<config::EditToolConfig>,
     ) -> Result<
         (
@@ -587,7 +593,7 @@ impl AgentRuntime {
             .map_err(|kind| error(format!("saved MCP metadata invalid: {kind:?}")))?;
 
         let mut policy = self
-            .execution_policy(role)
+            .execution_policy_for_thread(role, review_thread)
             .for_run_config(config, parent.is_none())
             .with_image_generation(model.image_generation_enabled())
             .with_plan_thread_binding(plan_thread_bound);
@@ -1085,6 +1091,50 @@ mod tests {
         let fallback = original.with_escalate_to_user_on_deny(true);
         assert_ne!(fingerprint, policy_fingerprint(&mode).unwrap());
         assert_ne!(fingerprint, policy_fingerprint(&fallback).unwrap());
+    }
+
+    struct Unused;
+    #[async_trait::async_trait]
+    impl crate::AgentModel for Unused {
+        fn selected_model(&self, _: crate::Role, _: Option<&str>) -> String {
+            "unused".into()
+        }
+        async fn complete(
+            &self,
+            _: &crate::AgentInvocationContext,
+            _: crate::Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+            unreachable!("the fingerprint test makes no request")
+        }
+    }
+
+    // Given: a thread pinned to a pair / When: only the global pair changes
+    // Then: the pinned thread's authority, as the handoff compares it, is the same, while a
+    // thread that follows the global pair and a change of the pin are seen
+    #[test]
+    fn a_handoff_compares_the_threads_effective_pair_not_the_global_one() {
+        use config::EscalationApproval::{Auto, Off, Yolo};
+        let bus = std::sync::Arc::new(event_bus::EventBus::new(8));
+        let runtime = crate::AgentRuntime::new(
+            bus.clone(),
+            std::sync::Arc::new(crate::runtime::ToolExecutor::new(bus)),
+            std::sync::Arc::new(Unused),
+        );
+        let fingerprint = |thread: Option<&str>| {
+            policy_fingerprint(&runtime.execution_policy_for_thread(crate::Role::Worker, thread))
+                .unwrap()
+        };
+        runtime.set_sandbox_escalation(Auto, false);
+        runtime.set_thread_sandbox_review("pinned", Some((Off, false)));
+        let pinned = fingerprint(Some("pinned"));
+        let following = fingerprint(Some("following"));
+        runtime.set_sandbox_escalation(Yolo, true);
+        assert_eq!(pinned, fingerprint(Some("pinned")));
+        assert_ne!(following, fingerprint(Some("following")));
+        runtime.set_thread_sandbox_review("pinned", Some((Yolo, false)));
+        assert_ne!(pinned, fingerprint(Some("pinned")));
     }
 
     fn sent(tool: &ToolSpec, lite: bool) -> serde_json::Value {

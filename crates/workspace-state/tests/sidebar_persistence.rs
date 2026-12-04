@@ -222,6 +222,7 @@ fn sidebar_fixture_types_are_public_and_serializable() {
         repo_root: "/tmp/project".into(),
         allowed_directories: Vec::new(),
         trust: TrustState::Unapproved,
+        next_thread_sandbox_review: None,
     };
     let thread = ThreadRecord::new(ThreadId::new("t1"), project.id.clone(), "Thread");
 
@@ -256,4 +257,52 @@ fn projects_saved_without_trust_load_untrusted() {
     let sidebar = workspace_state::sidebar_from_json(&json.to_string()).expect("legacy sidebar");
 
     assert_eq!(sidebar.projects[0].trust, TrustState::Unapproved);
+}
+
+#[test]
+fn sidebar_saved_before_thread_review_settings_loads_without_them() {
+    // Given: a project and a thread written before either carried a review setting.
+    let (_project, sidebar) = valid_sidebar();
+    let mut json: serde_json::Value =
+        serde_json::from_str(&sidebar_to_json(&sidebar).unwrap()).unwrap();
+    assert!(
+        json["projects"][0]
+            .get("next_thread_sandbox_review")
+            .is_none()
+    );
+    assert!(json["threads"][0].get("sandbox_review").is_none());
+
+    // When: it is loaded.
+    json["version"] = serde_json::json!(workspace_state::SIDEBAR_SCHEMA_VERSION);
+    let loaded = sidebar_from_json(&json.to_string()).expect("an old sidebar must still load");
+
+    // Then: no thread has its own setting and no project has a next-thread default.
+    assert_eq!(loaded.threads[0].sandbox_review, None);
+    assert_eq!(loaded.projects[0].next_thread_sandbox_review, None);
+}
+
+#[test]
+fn thread_and_project_review_settings_survive_a_round_trip() {
+    use workspace_state::{ReviewMode, ReviewOrigin, ReviewValue, ThreadReview};
+    // Given: a pinned thread (copied from a default) and a project default.
+    let (_project, mut sidebar) = valid_sidebar();
+    let value = ReviewValue {
+        mode: ReviewMode::Yolo,
+        escalate_to_user_on_deny: true,
+    };
+    sidebar.threads[0].sandbox_review = Some(ThreadReview {
+        value,
+        origin: ReviewOrigin::Inherited,
+    });
+    sidebar.projects[0].next_thread_sandbox_review = Some(value);
+
+    // When: it is saved and loaded.
+    let restored = sidebar_from_json(&sidebar_to_json(&sidebar).unwrap()).unwrap();
+
+    // Then: the value and where it came from are both kept.
+    assert_eq!(
+        restored.threads[0].sandbox_review,
+        sidebar.threads[0].sandbox_review
+    );
+    assert_eq!(restored.projects[0].next_thread_sandbox_review, Some(value));
 }

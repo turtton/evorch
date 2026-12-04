@@ -1799,6 +1799,18 @@ fn apply_effect(
                     );
                 }
             }
+            shell::Effect::SandboxReview {
+                thread,
+                value,
+                seen,
+            } => {
+                if let Some(workspace) = shared.features.workspace_mut() {
+                    workspace.ask(
+                        thread.as_str(),
+                        features::workspace::Intent::SandboxReview { value, seen },
+                    );
+                }
+            }
             shell::Effect::RefreshSkills(project) => {
                 if let Some(workspace) = shared.features.workspace_mut() {
                     workspace.refresh_skills(&project);
@@ -1918,15 +1930,6 @@ fn apply_effect(
             shell::Effect::Settings(features::settings::SettingsIntent::Features) => {
                 if let Some(settings) = shared.features.settings_mut() {
                     settings.open_features();
-                }
-            }
-            shell::Effect::Settings(features::settings::SettingsIntent::SandboxEscalation(
-                patch,
-            )) => {
-                if shared.connected
-                    && let Some(settings) = shared.features.settings_mut()
-                {
-                    settings.queue_escalation(patch);
                 }
             }
             shell::Effect::Settings(features::settings::SettingsIntent::ConfigFile) => {

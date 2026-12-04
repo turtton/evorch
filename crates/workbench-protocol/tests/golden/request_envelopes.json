@@ -23,7 +23,16 @@
           ],
           "submission_id": "sub-a",
           "text": "hello\nworld",
-          "thread": "thr-1"
+          "thread": "thr-1",
+          "thread_review": {
+            "payload": {
+              "expected_default": {
+                "escalate_to_user_on_deny": false,
+                "mode": "yolo"
+              }
+            },
+            "type": "inherit"
+          }
         },
         "type": "send_chat"
       },

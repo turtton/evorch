@@ -54,6 +54,7 @@ mod eval_approval;
 mod mentions;
 mod new_chat;
 mod queue;
+mod review;
 mod skills;
 mod slash;
 
@@ -79,6 +80,14 @@ pub struct ConversationPane {
     model_thread: Option<ThreadId>,
     model_saving: bool,
     draft_model_choices: BTreeMap<String, workbench_protocol::commands::ModelChoice>,
+    /// What the selected conversation's sandbox review looks like to the core, as of the last frame.
+    review: review::ReviewView,
+    /// The sandbox review chosen on each new conversation's screen, until its first message.
+    draft_reviews: BTreeMap<String, review::DraftReview>,
+    /// The conversation whose sandbox review dialog is open.
+    review_dialog: Option<ThreadId>,
+    /// The new conversation whose first message waits for the project's sandbox review default.
+    review_send_waiting: Option<review::WaitingSend>,
     /// The question groups shown here and in the Questions tab: drafts, the question in
     /// front of each group and what was sent.
     pub(super) questions: super::questions::QuestionsState,
@@ -123,6 +132,10 @@ impl Default for ConversationPane {
             model_thread: None,
             model_saving: false,
             draft_model_choices: Default::default(),
+            review: Default::default(),
+            draft_reviews: Default::default(),
+            review_dialog: None,
+            review_send_waiting: None,
             questions: Default::default(),
             attachment_io: AttachmentIo::default(),
             attachment_imports: BTreeMap::new(),
@@ -158,6 +171,24 @@ impl ConversationPane {
             self.request_composer_focus();
         }
         change
+    }
+
+    /// What the core said of the selected conversation's sandbox review. A conversation the core
+    /// has takes the place of its screen's draft.
+    pub(super) fn sync_review(
+        &mut self,
+        detail: Option<&workbench_protocol::namespaces::workspace::ThreadDetail>,
+        pending: bool,
+        default: Option<Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>>,
+    ) {
+        self.review = review::ReviewView {
+            thread: detail.map(|detail| detail.sandbox_review),
+            pending,
+            default,
+        };
+        if let Some(detail) = detail {
+            self.draft_reviews.remove(detail.thread.as_str());
+        }
     }
 
     pub(super) fn sync_model_picker(

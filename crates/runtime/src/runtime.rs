@@ -253,9 +253,7 @@ pub(crate) struct Shared {
     pub(crate) web_tools_enabled: AtomicBool,
     /// `[tools.run_js]` (ADR 0039): whether `run_js` is offered and its limits.
     pub(crate) run_js: Mutex<config::RunJsConfig>,
-    pub(crate) sandbox_escalation: Arc<Mutex<(config::EscalationApproval, bool)>>,
-    /// Read and advanced under `sandbox_escalation` to detect intervening changes.
-    pub(crate) sandbox_escalation_revision: std::sync::atomic::AtomicU64,
+    pub(crate) sandbox_escalation: Arc<crate::sandbox_settings::ReviewSettings>,
     pub(crate) thread_replay_web_fetch_review: OnceLock<()>,
     /// Variables added to every shell command, including run-built executors'.
     pub(crate) shell_environment: OnceLock<Vec<(String, String)>>,
@@ -452,6 +450,10 @@ pub(crate) struct RunEntry {
     pub(crate) config: RunConfig,
     pub(crate) parent: Option<RunId>,
     escalated_from: Option<RunId>,
+    /// The conversation this run belongs to, fixed when it was registered: from the trusted
+    /// root binding, else inherited from its parent, so a run keeps the thread whose review
+    /// settings judge it after a hand-off has removed the live binding.
+    pub(crate) review_thread: Option<String>,
     completion_relay: CompletionRelay,
     completion_notice: Arc<crate::mailbox::CompletionNotice>,
     terminal_reason: Option<String>,
@@ -945,8 +947,10 @@ impl AgentRuntime {
                 orchestration: OnceLock::new(),
                 web_tools_enabled: AtomicBool::new(true),
                 run_js: Mutex::new(config::RunJsConfig::default()),
-                sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
-                sandbox_escalation_revision: std::sync::atomic::AtomicU64::new(0),
+                sandbox_escalation: Arc::new(crate::sandbox_settings::ReviewSettings::new(
+                    config::EscalationApproval::Auto,
+                    false,
+                )),
                 thread_replay_web_fetch_review: OnceLock::new(),
                 shell_environment: OnceLock::new(),
                 shell_cpu_budget: OnceLock::new(),
@@ -1399,8 +1403,10 @@ impl AgentRuntime {
                 orchestration: OnceLock::new(),
                 web_tools_enabled: AtomicBool::new(true),
                 run_js: Mutex::new(config::RunJsConfig::default()),
-                sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
-                sandbox_escalation_revision: std::sync::atomic::AtomicU64::new(0),
+                sandbox_escalation: Arc::new(crate::sandbox_settings::ReviewSettings::new(
+                    config::EscalationApproval::Auto,
+                    false,
+                )),
                 thread_replay_web_fetch_review: OnceLock::new(),
                 shell_environment: OnceLock::new(),
                 shell_cpu_budget: OnceLock::new(),
@@ -2317,6 +2323,7 @@ impl AgentRuntime {
             name: name.clone(),
             model,
             config: config.clone(),
+            review_thread: None,
             parent,
             escalated_from,
             completion_relay,
@@ -2374,6 +2381,8 @@ impl AgentRuntime {
         let mailbox = Arc::clone(&entry.mailbox);
         let thread =
             self.registration_thread_context(run_id, parent, &lock_runs(&self.shared.runs));
+        entry.review_thread =
+            self.registration_review_thread(run_id, parent, &lock_runs(&self.shared.runs));
         self.bind_approval_owner(run_id, &config, &entry.execution, thread);
         self.shared
             .review_runs

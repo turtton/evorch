@@ -509,6 +509,7 @@ async fn an_oversized_request_is_refused_locally() {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }));
     assert!(matches!(
         client.command(chat).await,

@@ -186,6 +186,7 @@ pub async fn enter_caller(
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     let peer = if cell == "eval_cli" {
         super::evaluation::enter(&client).await?;

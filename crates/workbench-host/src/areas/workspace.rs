@@ -20,12 +20,16 @@
 //! with [`WorkspaceRejection::Busy`] at once.
 mod online_retention;
 mod retention;
+mod review;
+#[cfg(test)]
+mod review_tests;
 mod title;
 use super::AreaHandles;
 use crate::areas::ProjectionSource;
 use crate::bootstrap::BootstrapError;
 use crate::queries::{Pager, revision};
 pub(crate) use online_retention::OnlineSnapshot;
+pub(crate) use review::ReviewCreation;
 use runtime::AgentRuntime;
 use runtime::thread_retention::{
     BindingPaths, StartupPaths, ThreadRetention, check_binding, startup_input,
@@ -93,6 +97,8 @@ struct LaneMaterial {
     /// The `threads` row's project, to find the sidebar project that lists the lane.
     project_id: Option<String>,
     project_root: Option<String>,
+    /// The thread whose setting a lane that did not run yet copies.
+    origin_thread: String,
 }
 
 impl LaneMaterial {
@@ -114,6 +120,7 @@ impl LaneMaterial {
             created_at: created_ns.max(0) / 1_000_000_000,
             project_id: row.and_then(|row| row.project_id.clone()),
             project_root: row.and_then(|row| row.project_root.clone()),
+            origin_thread: lane.origin_thread_id.clone(),
         }
     }
 }
@@ -133,6 +140,11 @@ pub struct NewThread<'a> {
     pub orchestrator: bool,
     /// The run and message count a fork starts after.
     pub fork: Option<(String, u64)>,
+    /// What the client asked of the thread's review setting.
+    pub(crate) review: ReviewCreation,
+    /// Whether the conversation already began (a root, a chat run or a saved root exists).
+    /// Only read when `review` states something: a begun thread is no reservation to retry.
+    pub(crate) begun: bool,
 }
 
 /// The `workspace` service, reached from `ingress/namespaces/workspace.rs` as
@@ -193,6 +205,7 @@ fn thread_revision(thread: &ThreadRecord) -> Revision {
         &thread.title,
         &thread.extra_read_dirs,
         &thread.model_preference,
+        &thread.sandbox_review,
     ))
 }
 
@@ -243,6 +256,9 @@ pub(crate) struct SavedArchive {
 
 struct Done {
     applied: Applied,
+    /// The thread whose own review setting the command saved, and its new value. The runtime takes
+    /// it before the sidebar lock is released.
+    review: Option<(ThreadId, Option<workspace_state::ThreadReview>)>,
     /// What a run may read or load changed: the runtime declarations are redone.
     access: bool,
 }
@@ -316,6 +332,9 @@ impl WorkspaceArea {
                 &service,
                 &handles.runtime,
             )));
+        handles
+            .runtime
+            .set_lane_review_authority(Arc::new(review::HostLaneReview::new(&service)));
         Ok(Self {
             inner: Some(service),
         })
@@ -389,7 +408,7 @@ impl WorkspaceArea {
         };
         service
             .register_thread(new, None)
-            .map_err(|reason| internal(&reason))
+            .map_err(review::CreateError::into_wire)
     }
 
     pub(crate) fn register_setup_thread(
@@ -569,6 +588,7 @@ impl WorkspaceArea {
         let service = self.inner.as_ref().ok_or_else(unwired)?;
         let document = service.read()?;
         service.declare(&document);
+        service.declare_review(&document);
         Ok(())
     }
 
@@ -638,6 +658,10 @@ impl WorkspaceArea {
             Q::GetThreadDetail(target) => service
                 .detail(&document, &target.thread)
                 .map(|detail| WorkspaceReply::ThreadDetail(Box::new(detail))),
+            Q::GetNewThreadDefaults(target) => {
+                Self::new_thread_defaults(&document, &target.project)
+                    .map(WorkspaceReply::NewThreadDefaults)
+            }
             Q::ListProjects(_)
             | Q::ListThreads(_)
             | Q::GetThread(_)
@@ -733,6 +757,12 @@ impl Service {
         let Some(project) = project else {
             return Ok(false);
         };
+        let record_is_started = record.is_started();
+        let origin_review = sidebar
+            .threads
+            .iter()
+            .find(|t| t.id.to_string() == lane.origin_thread)
+            .and_then(review::copy_of);
         let id = ThreadId::new(thread);
         let title = if lane.title.is_empty() {
             "New conversation"
@@ -746,6 +776,11 @@ impl Service {
             record.title_is_placeholder = false;
             record.created_at = lane.created_at;
             record.chat_role = Some(ThreadChatRole::Orchestrator);
+            // The copy is made once, with the lane's first record. A lane that already ran under
+            // the global setting is not given its creator's current setting after the fact.
+            if !record_is_started {
+                record.sandbox_review = origin_review;
+            }
         }
         Ok(true)
     }
@@ -754,9 +789,10 @@ impl Service {
         &self,
         new: &NewThread<'_>,
         setup: Option<workspace_state::SetupThreadBinding>,
-    ) -> Result<(), String> {
+    ) -> Result<(), review::CreateError> {
         let id = ThreadId::new(new.thread.as_str());
         if setup.is_none()
+            && !new.review.is_stated()
             && self
                 .registered
                 .lock()
@@ -774,7 +810,18 @@ impl Service {
         document.prune_threads(&*deleted);
         if let Some(existing) = document.sidebar.threads.iter().find(|t| t.id == id) {
             if setup.is_some() && existing.setup != setup {
-                return Err("setup thread identity conflict".into());
+                return Err("setup thread identity conflict".to_owned().into());
+            }
+            // A request that states what the new thread's setting should be is the retry of a
+            // reservation only while the conversation has not begun, and only when the saved
+            // record holds exactly what the request would have created. Nothing is rewritten and
+            // the project's default, which another thread may have changed since, is not read again.
+            if setup.is_none()
+                && new.fork.is_none()
+                && new.review.is_stated()
+                && (new.begun || existing.sandbox_review != new.review.intended())
+            {
+                return Err(review::CreateError::Conflict);
             }
             self.registered
                 .lock()
@@ -831,6 +878,28 @@ impl Service {
                     .flatten()
                     .and_then(|row| row.map(|row| row.thread_id))
             });
+        let project_id = workspace_state::ProjectId::new(new.project.as_str());
+        let thread_source = lane
+            .as_ref()
+            .map(|lane| ThreadId::new(&lane.origin_thread))
+            .or_else(|| parent.as_deref().map(ThreadId::new));
+        let source = match (&thread_source, new.fork.is_some()) {
+            (Some(origin), _) => review::ReviewSource::Thread(origin),
+            (None, true) if self.runtime.is_some() => {
+                return Err(
+                    "the thread this fork was made from could not be found, so its setting cannot be copied"
+                        .to_owned()
+                        .into(),
+                );
+            }
+            (None, true) => review::ReviewSource::Detached,
+            (None, false) => review::ReviewSource::Project,
+        };
+        let (first_review, next_default) = if setup.is_some() {
+            (None, None)
+        } else {
+            review::first_value(&document.sidebar, &project_id, &new.review, &source)?
+        };
         let parent_preference = parent
             .as_ref()
             .and_then(|parent| {
@@ -846,6 +915,7 @@ impl Service {
             .map_or_else(now_seconds, |lane| lane.created_at);
         if let Some(record) = document.sidebar.threads.iter_mut().find(|t| t.id == id) {
             record.model_preference = parent_preference;
+            record.sandbox_review = first_review;
             if let Some(binding) = setup {
                 record.model_preference = Some(workspace_state::ModelPreference {
                     profile: binding.provider.clone(),
@@ -877,9 +947,19 @@ impl Service {
         }
         document.sidebar.refresh_derived();
         let snapshot = self.repair_membership(&mut document.sidebar)?;
+        if let Some(next) = next_default
+            && let Some(project) = document
+                .sidebar
+                .projects
+                .iter_mut()
+                .find(|p| p.id == project_id)
+        {
+            project.next_thread_sandbox_review = next;
+        }
         self.store
             .write(&lock, &document)
             .map_err(|e| e.to_string())?;
+        self.apply_review_live(&id, first_review);
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
         self.registered
@@ -1059,7 +1139,7 @@ impl Service {
             && !workbench_protocol::namespaces::workspace::actor_may_grant(provenance.actor)
         {
             return Err(WorkspaceRejection::PermissionDenied {
-                reason: "only a human actor may change trust or reachable directories".into(),
+                reason: "only a human actor may change trust, reachable directories or a thread's sandbox review".into(),
             });
         }
         // Attachment locks precede the save lock; deletion never holds that lock.
@@ -1210,6 +1290,11 @@ impl Service {
             self.store
                 .write(&lock, &document)
                 .map_err(store_rejection)?;
+        }
+        // Still under the lock that saved it: a writer that saves after this one also reaches the
+        // runtime after it.
+        if let Some((thread, review)) = &done.review {
+            self.apply_review_live(thread, *review);
         }
         if let WorkspaceCommand::SetFamilyArchived(c) = command {
             *saved = Some(SavedArchive {
@@ -1412,6 +1497,7 @@ impl Service {
                         project: WireProject::new(id.to_string()).ok(),
                         ..applied(project_revision(project), true)
                     },
+                    review: None,
                     access: true,
                 })
             }
@@ -1427,6 +1513,7 @@ impl Service {
                 let project = Self::project(document, &id)?;
                 Ok(Done {
                     applied: applied(project_revision(project), project.name != before),
+                    review: None,
                     access: false,
                 })
             }
@@ -1441,6 +1528,7 @@ impl Service {
                     .map_err(project_rejection)?;
                 Ok(Done {
                     applied: applied(project_revision(Self::project(document, &id)?), changed),
+                    review: None,
                     access: true,
                 })
             }
@@ -1468,6 +1556,7 @@ impl Service {
                         project_revision(project),
                         project.allowed_directories != before,
                     ),
+                    review: None,
                     access: true,
                 })
             }
@@ -1493,6 +1582,7 @@ impl Service {
                 thread.model_preference = selection;
                 Ok(Done {
                     applied: applied(thread_revision(thread), changed),
+                    review: None,
                     access: false,
                 })
             }
@@ -1510,6 +1600,7 @@ impl Service {
                 thread.title_is_placeholder = false;
                 Ok(Done {
                     applied: applied(thread_revision(thread), changed),
+                    review: None,
                     access: false,
                 })
             }
@@ -1534,6 +1625,33 @@ impl Service {
                     .map_or(0, |s| s.pin_revision);
                 Ok(Done {
                     applied: applied(Revision(revision), changed),
+                    review: None,
+                    access: false,
+                })
+            }
+            WorkspaceCommand::SetThreadSandboxReview(c) => {
+                let (id, project) = {
+                    let thread = Self::thread_mut(document, &c.thread, deleted)?;
+                    check_expected(c.expected_revision, thread_revision(thread))?;
+                    (thread.id.clone(), thread.project_id.clone())
+                };
+                let value = c.value.map(review::value_from_wire);
+                let new = value.map(review::explicit);
+                let project = document
+                    .sidebar
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.id == project)
+                    .ok_or(WorkspaceRejection::NotFound)?;
+                let project_before = project.next_thread_sandbox_review;
+                project.next_thread_sandbox_review = value;
+                let project_changed = project_before != value;
+                let thread = Self::thread_mut(document, &c.thread, deleted)?;
+                let thread_changed = thread.sandbox_review != new;
+                thread.sandbox_review = new;
+                Ok(Done {
+                    applied: applied(thread_revision(thread), thread_changed || project_changed),
+                    review: Some((id, new)),
                     access: false,
                 })
             }
@@ -1561,6 +1679,7 @@ impl Service {
                 let thread = Self::thread_mut(document, &c.thread, deleted)?;
                 Ok(Done {
                     applied: applied(thread_revision(thread), thread.extra_read_dirs != before),
+                    review: None,
                     access: true,
                 })
             }
@@ -1786,6 +1905,7 @@ impl Service {
                 .collect(),
             archived: state.is_some_and(|s| s.archived),
             pinned: state.is_some_and(|s| s.pinned),
+            sandbox_review: record.sandbox_review.map(review::review_to_wire),
             revision: thread_revision(record),
         })
     }

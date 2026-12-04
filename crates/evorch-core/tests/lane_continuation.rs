@@ -219,6 +219,7 @@ impl Core {
                     attachments: Vec::new(),
                     model_preference: None,
                     fork_seed: None,
+                    thread_review: None,
                 },
             ))),
         ) else {
@@ -868,5 +869,147 @@ async fn a_message_to_a_finished_lane_restores_its_own_root_and_a_rename_survive
             ),
         )
         .unwrap();
+    core.boot.shutdown().await.unwrap();
+}
+
+impl Core {
+    /// What a person does in the shield dialog of `thread`: pins `mode` (or releases the pin).
+    fn pin_review(
+        &self,
+        id: &str,
+        thread: &str,
+        mode: Option<workbench_protocol::namespaces::settings::SandboxEscalationMode>,
+    ) {
+        use workbench_protocol::namespaces::settings::SandboxEscalationFeature;
+        use workbench_protocol::namespaces::workspace::SetThreadSandboxReview;
+        let target = ThreadId::new(thread).unwrap();
+        let ReplyPayload::Query(QueryReply::Workspace(WorkspaceReply::ThreadDetail(detail))) = self
+            .request(
+                &format!("detail-{id}"),
+                RequestBody::Query(Query::Workspace(WorkspaceQuery::GetThreadDetail(
+                    ThreadTarget {
+                        thread: target.clone(),
+                    },
+                ))),
+            )
+        else {
+            panic!("expected the thread detail");
+        };
+        self.request(
+            id,
+            RequestBody::Command(Command::Workspace(
+                WorkspaceCommand::SetThreadSandboxReview(SetThreadSandboxReview {
+                    thread: target,
+                    expected_revision: detail.revision,
+                    value: mode.map(|mode| SandboxEscalationFeature {
+                        mode,
+                        escalate_to_user_on_deny: false,
+                    }),
+                }),
+            )),
+        );
+    }
+}
+
+// Given: a lead conversation that follows the global sandbox review, and no client listing its lanes
+// When: a lane is opened, the lead is then pinned to Deny, a second lane is opened, and the lead
+//       is released again
+// Then: each lane's first decision already uses the value its creator held when it was created:
+//       the first follows the global setting, the second holds a copy of Deny, and neither is
+//       changed by what the lead does afterwards
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_takes_its_creators_sandbox_review_once_when_it_starts() {
+    use workbench_protocol::namespaces::settings::SandboxEscalationMode::Off;
+    let mut core = Core::open().await;
+    let lead = core.send("lead", LEAD, ComposerRole::Orchestrator, "coordinate");
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let rt = core.boot.runtime.clone();
+    let global = rt.effective_sandbox_review(None);
+
+    let first = rt.open_lane(lead, "first-lane", brief()).unwrap();
+    core.phase(&[first.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    assert_eq!(rt.effective_sandbox_review(Some(&first.thread_id)), global);
+
+    core.pin_review("pin-lead", LEAD, Some(Off));
+    let pinned = rt.effective_sandbox_review(Some(LEAD));
+    assert_ne!(pinned, global, "the pin changes the lead");
+    assert_eq!(
+        rt.effective_sandbox_review(Some(&first.thread_id)),
+        global,
+        "a lane that started earlier is not changed by the pin"
+    );
+
+    let second = rt.open_lane(lead, "second-lane", brief()).unwrap();
+    core.phase(&[second.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    assert_eq!(
+        rt.effective_sandbox_review(Some(&second.thread_id)),
+        pinned,
+        "the first decision of the lane is made on a copy of its creator's setting"
+    );
+    let entry = core
+        .sidebar_entry(&second.thread_id)
+        .expect("the copy is saved with the lane's first record");
+    assert_eq!(entry["sandbox_review"]["origin"], "inherited");
+
+    core.pin_review("release-lead", LEAD, None);
+    assert_eq!(rt.effective_sandbox_review(Some(LEAD)), global);
+    assert_eq!(
+        rt.effective_sandbox_review(Some(&second.thread_id)),
+        pinned,
+        "the copy is the lane's own"
+    );
+    assert_eq!(rt.effective_sandbox_review(Some(&first.thread_id)), global);
+    core.boot.shutdown().await.unwrap();
+}
+
+// Given: a Worker conversation pinned to Deny while the global setting is something else
+// When: it hands its work to a lane, with no client listing the lane
+// Then: the handed-over lane's first decision already uses a copy of Deny, saved as its own
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handoff_lane_takes_the_source_threads_sandbox_review() {
+    use workbench_protocol::namespaces::settings::SandboxEscalationMode::Off;
+    let mut core = Core::open().await;
+    let rt = core.boot.runtime.clone();
+    let global = rt.effective_sandbox_review(None);
+    let source = core.send(
+        "handoff-source",
+        "handoff-source",
+        ComposerRole::Worker,
+        "coordinate a handoff",
+    );
+    core.phase(&[source], AgentRunPhase::Waiting).await;
+    core.pin_review("pin-source", "handoff-source", Some(Off));
+    let pinned = rt.effective_sandbox_review(Some("handoff-source"));
+    assert_ne!(pinned, global);
+    core.script(source, ContentBlock::ToolUse {
+        id: "handoff-fixture".into(),
+        name: "handoff_to_lane".into(),
+        input: serde_json::json!({"original_request":"coordinate a handoff","escalation_reason":"needs orchestration"}),
+    }, "handoff now");
+    core.phase(&[source], AgentRunPhase::Done).await;
+    let handoff = core
+        .boot
+        .storage_writer()
+        .handoff_for_source(source.to_string())
+        .unwrap()
+        .unwrap();
+    let target: RunId = handoff.target_run_id.parse().unwrap();
+    core.phase(&[target], AgentRunPhase::Waiting).await;
+    let lane = rt
+        .with_storage_reader(|db| db.lane(&handoff.lane_id))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rt.effective_sandbox_review(Some(&lane.thread_id)),
+        pinned,
+        "the lane's first decision is made on a copy of the source thread's setting"
+    );
+    let entry = core
+        .sidebar_entry(&lane.thread_id)
+        .expect("the copy is saved with the lane's first record");
+    assert_eq!(entry["sandbox_review"]["origin"], "inherited");
     core.boot.shutdown().await.unwrap();
 }

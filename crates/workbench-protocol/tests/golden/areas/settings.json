@@ -112,9 +112,6 @@
       "payload": {
         "changes": {
           "agent_web_tools": false,
-          "sandbox_escalation": {
-            "mode": "user"
-          },
           "browser": {
             "coordinate_actions": false,
             "enabled": true,
@@ -149,6 +146,9 @@
             "pending_poll_seconds": 30,
             "stable_poll_seconds": 300,
             "timeout_seconds": 20
+          },
+          "sandbox_escalation": {
+            "mode": "user"
           },
           "thread_cleanup": {
             "archived_delete_after_days": 30,
@@ -435,10 +435,6 @@
         "revision": "2222222222222222222222222222222222222222222222222222222222222222",
         "running": {
           "agent_web_tools": true,
-          "sandbox_escalation": {
-            "mode": "auto",
-            "escalate_to_user_on_deny": false
-          },
           "browser": {
             "coordinate_actions": false,
             "enabled": true,
@@ -482,6 +478,10 @@
             "stable_poll_seconds": 300,
             "timeout_seconds": 20
           },
+          "sandbox_escalation": {
+            "escalate_to_user_on_deny": false,
+            "mode": "auto"
+          },
           "thread_cleanup": {
             "archived_delete_after_days": 7,
             "auto_archive_after_days": 7
@@ -489,10 +489,6 @@
         },
         "saved": {
           "agent_web_tools": true,
-          "sandbox_escalation": {
-            "mode": "auto",
-            "escalate_to_user_on_deny": false
-          },
           "browser": {
             "coordinate_actions": false,
             "enabled": false,
@@ -535,6 +531,10 @@
             "pending_poll_seconds": 30,
             "stable_poll_seconds": 300,
             "timeout_seconds": 20
+          },
+          "sandbox_escalation": {
+            "escalate_to_user_on_deny": false,
+            "mode": "auto"
           },
           "thread_cleanup": {
             "archived_delete_after_days": 7,

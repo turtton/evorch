@@ -39,8 +39,8 @@ use workbench_protocol::{
         workspace::{
             AllowedDirectoryAction, FamilyIdentity, FamilyView, ProjectAccessView, RegisterProject,
             RenameProject, RenameThread, SetFamilyArchived, SetFamilyPinned, SetProjectTrust,
-            ThreadDetail, TrustLevel, UpdateAllowedDirectory, WorkspaceCommand, WorkspaceRejection,
-            WorkspaceResult,
+            SetThreadSandboxReview, ThreadDetail, ThreadSandboxReview, TrustLevel,
+            UpdateAllowedDirectory, WorkspaceCommand, WorkspaceRejection, WorkspaceResult,
         },
     },
     queries::{PageRequest, Query, QueryReply},
@@ -68,6 +68,12 @@ pub enum Intent {
     ModelChoice(workbench_protocol::commands::ModelChoice),
     Archive(bool),
     Pin(bool),
+    /// Pin (`Some`) or release (`None`) a thread's own sandbox review. `seen` is the setting the
+    /// person decided on; it is sent only while the newest detail still holds exactly that.
+    SandboxReview {
+        value: Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>,
+        seen: Option<ThreadSandboxReview>,
+    },
 }
 
 /// A page of a listing, and how often it was asked again after a `Busy` refusal.
@@ -85,6 +91,8 @@ enum Inflight {
     Models(String, u64),
     Projects(Attempt),
     Detail(String, u8),
+    /// The review setting the next new thread of a project starts with.
+    NewDefaults(String, u8),
     Skills(String, u64),
     Command {
         thread: String,
@@ -249,6 +257,13 @@ pub struct WorkspaceFeature {
     model: SidebarModel,
     model_catalogs: BTreeMap<String, workbench_protocol::namespaces::settings::ProjectModelChoices>,
     model_catalog_generation: u64,
+    /// What the next new thread of each project starts with (`None`: nothing), as last read.
+    new_defaults: BTreeMap<
+        String,
+        Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>,
+    >,
+    /// Projects whose default could not be read since the core last said something changed.
+    absent_defaults: BTreeSet<String>,
     skills: BTreeMap<String, ProjectSkills>,
     skills_generation: u64,
     detail_generation: u64,
@@ -423,6 +438,51 @@ impl WorkspaceFeature {
     pub(super) fn invalidate_model_catalogs(&mut self) {
         self.model_catalogs.clear();
         self.model_catalog_generation += 1;
+        self.new_defaults.clear();
+        self.absent_defaults.clear();
+    }
+
+    /// A sandbox review choice of `thread` waits for its detail or for the core's answer.
+    pub fn review_pending(&self, thread: &str) -> bool {
+        matches!(self.intents.get(thread), Some(Intent::SandboxReview { .. }))
+            || self
+                .inflight
+                .values()
+                .any(|i| matches!(i, Inflight::Command { thread: t, .. } if t == thread))
+    }
+
+    /// What the next ordinary new thread of `project` starts with, once the core said: the
+    /// outer `None` is "not read yet", which is not "nothing".
+    pub fn new_thread_default(
+        &self,
+        project: &str,
+    ) -> Option<Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>> {
+        self.new_defaults.get(project).copied()
+    }
+
+    fn ask_new_defaults(&mut self, project: &str) {
+        self.ask_new_defaults_again(project, 0);
+    }
+
+    fn ask_new_defaults_again(&mut self, project: &str, retries: u8) {
+        if self.absent_defaults.contains(project)
+            || self
+                .inflight
+                .values()
+                .any(|f| matches!(f, Inflight::NewDefaults(p, _) if p == project))
+        {
+            return;
+        }
+        let Ok(id) = ProjectId::new(project) else {
+            return;
+        };
+        let tag = self.tag(Inflight::NewDefaults(project.to_owned(), retries));
+        self.outbox.push(Outgoing::Query(
+            tag,
+            Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(
+                workbench_protocol::namespaces::workspace::ProjectTarget { project: id },
+            )),
+        ));
     }
 
     pub fn model_choice_pending(&self, thread: &str) -> bool {
@@ -553,6 +613,9 @@ impl WorkspaceFeature {
             }
             self.want_model_catalog(project);
             self.want_skills(project);
+            if !self.new_defaults.contains_key(project.as_str()) {
+                self.ask_new_defaults(project.as_str());
+            }
         }
         if let Some(thread) = &selection.thread
             && cache.threads.contains_key(thread.as_str())
@@ -608,6 +671,25 @@ impl WorkspaceFeature {
         };
         let model_choice = matches!(intent, Intent::ModelChoice(_));
         let command = match intent {
+            Intent::SandboxReview { value, seen } => {
+                // Decided on what the dialog showed. A newest detail that holds anything else
+                // (changed in another window, or by the creation of a lane) is not overwritten:
+                // the person is asked to choose again. The revision itself may have moved on for
+                // an unrelated reason (a title), and is then simply the newest one.
+                if detail.sandbox_review != seen {
+                    self.notice = Some(
+                        "The sandbox review of this thread changed elsewhere. Open the shield and choose again."
+                            .into(),
+                    );
+                    self.refresh_after_thread_command(thread, false);
+                    return;
+                }
+                WorkspaceCommand::SetThreadSandboxReview(SetThreadSandboxReview {
+                    thread: detail.thread.clone(),
+                    expected_revision: detail.revision,
+                    value,
+                })
+            }
             Intent::ModelChoice(choice) => WorkspaceCommand::SetThreadModelChoice(
                 workbench_protocol::namespaces::workspace::SetThreadModelChoice {
                     thread: detail.thread.clone(),
@@ -917,6 +999,16 @@ impl WorkspaceFeature {
                 }
             }
             (
+                Inflight::NewDefaults(project, _),
+                FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::NewThreadDefaults(
+                    defaults,
+                )))),
+            ) => {
+                if defaults.project.as_str() == project {
+                    self.new_defaults.insert(project, defaults.sandbox_review);
+                }
+            }
+            (
                 Inflight::Detail(thread, _),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::ThreadDetail(
                     detail,
@@ -983,6 +1075,9 @@ impl WorkspaceFeature {
             Inflight::Access(project, retries) if *retries < MAX_BUSY_RETRIES => {
                 self.ask_access(project, retries + 1);
             }
+            Inflight::NewDefaults(project, retries) if *retries < MAX_BUSY_RETRIES => {
+                self.ask_new_defaults_again(project, retries + 1);
+            }
             Inflight::Detail(thread, retries) if *retries < MAX_BUSY_RETRIES => {
                 self.ask_detail_again(thread, usize::MAX, retries + 1);
             }
@@ -1009,6 +1104,9 @@ impl WorkspaceFeature {
             if !gave_up && !self.intents.contains_key(thread) {
                 return;
             }
+        }
+        if let Inflight::NewDefaults(project, _) = what {
+            self.absent_defaults.insert(project.clone());
         }
         if let Inflight::Access(project, _) = what
             && gave_up
@@ -1163,6 +1261,11 @@ impl Feature for WorkspaceFeature {
             self.detail_generation += 1;
             self.absent_details.clear();
             self.absent_access.clear();
+            self.absent_defaults.clear();
+            let known: Vec<String> = self.new_defaults.keys().cloned().collect();
+            for project in known {
+                self.ask_new_defaults(&project);
+            }
             self.refetch_details
                 .extend(self.model.details.keys().cloned());
             self.stale = true;
@@ -1318,6 +1421,7 @@ mod tests {
             archived: false,
             pinned: false,
             revision: Revision(revision),
+            sandbox_review: None,
         }
     }
 
@@ -3310,6 +3414,174 @@ mod tests {
             )))),
         );
         assert!(feature.model_catalog("p").is_none());
+    }
+
+    fn review(
+        mode: workbench_protocol::namespaces::settings::SandboxEscalationMode,
+        origin: workbench_protocol::namespaces::workspace::ThreadReviewOrigin,
+    ) -> ThreadSandboxReview {
+        ThreadSandboxReview {
+            value: workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+                mode,
+                escalate_to_user_on_deny: false,
+            },
+            origin,
+        }
+    }
+
+    fn read_detail(feature: &mut WorkspaceFeature, detail: ThreadDetail) {
+        feature.refetch_details.insert(detail.thread.to_string());
+        feature.model.details.remove(detail.thread.as_str());
+        feature.want_detail(detail.thread.as_str());
+        let tag = query_kinds(&feature.take_outbox())[0].0;
+        feature.on_reply(tag, detail_reply(detail));
+    }
+
+    // Given: a choice decided on a thread that had no setting of its own
+    // When: the detail moved to a newer revision for another reason (a title), or the setting
+    //       the choice was decided on is no longer the one held
+    // Then: the first is sent on the newest revision; the second is not sent at all, the
+    //       person is told to choose again, and the detail is read again
+    #[test]
+    fn a_sandbox_review_choice_is_sent_only_while_the_setting_it_was_decided_on_still_holds() {
+        use workbench_protocol::namespaces::settings::SandboxEscalationFeature;
+        use workbench_protocol::namespaces::settings::SandboxEscalationMode::{Off, Yolo};
+        use workbench_protocol::namespaces::workspace::ThreadReviewOrigin::{Explicit, Inherited};
+        let chosen = Some(SandboxEscalationFeature {
+            mode: Yolo,
+            escalate_to_user_on_deny: false,
+        });
+        let mut feature = WorkspaceFeature::default();
+        read_detail(&mut feature, detail("t1", 1, "t1"));
+        read_detail(&mut feature, detail("t1", 5, "t1"));
+        feature.ask(
+            "t1",
+            Intent::SandboxReview {
+                value: chosen,
+                seen: None,
+            },
+        );
+        let (_, command) = only_command(feature.take_outbox());
+        let WorkspaceCommand::SetThreadSandboxReview(set) = command else {
+            panic!("a review choice was expected");
+        };
+        assert_eq!((set.expected_revision, set.value), (Revision(5), chosen));
+
+        let mut other = detail("t1", 6, "t1");
+        other.sandbox_review = Some(review(Off, Explicit));
+        read_detail(&mut feature, other);
+        feature.ask(
+            "t1",
+            Intent::SandboxReview {
+                value: chosen,
+                seen: None,
+            },
+        );
+        assert!(
+            feature
+                .notice()
+                .is_some_and(|text| text.contains("changed elsewhere"))
+        );
+        let outbox = feature.take_outbox();
+        let [Outgoing::Query(fresh, Query::Workspace(WorkspaceQuery::GetThreadDetail(_)))] =
+            outbox.as_slice()
+        else {
+            panic!("only a fresh read follows: {outbox:?}");
+        };
+        let fresh = *fresh;
+
+        let mut carried = detail("t1", 7, "t1");
+        carried.sandbox_review = Some(review(Yolo, Inherited));
+        feature.on_reply(fresh, detail_reply(carried.clone()));
+        feature.ask(
+            "t1",
+            Intent::SandboxReview {
+                value: None,
+                seen: carried.sandbox_review,
+            },
+        );
+        let (_, command) = only_command(feature.take_outbox());
+        let WorkspaceCommand::SetThreadSandboxReview(set) = command else {
+            panic!("a reset was expected");
+        };
+        assert_eq!((set.expected_revision, set.value), (Revision(7), None));
+    }
+
+    // Given: the default of the next new thread asked for while the sidebar is being saved
+    // When: the core answers Busy, again, and then with the default
+    // Then: the read is asked again by itself and the default is known, not given up on
+    #[test]
+    fn a_busy_read_of_the_next_thread_default_is_asked_again() {
+        use workbench_protocol::namespaces::workspace::NewThreadDefaults;
+        let mut feature = WorkspaceFeature::default();
+        feature.ask_new_defaults("p");
+        for _ in 0..2 {
+            let outbox = feature.take_outbox();
+            let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))] =
+                outbox.as_slice()
+            else {
+                panic!("one read was expected: {outbox:?}");
+            };
+            feature.on_reply(*tag, FeatureReply::Query(Err(busy())));
+            assert_eq!(feature.new_thread_default("p"), None);
+        }
+        let outbox = feature.take_outbox();
+        let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))] =
+            outbox.as_slice()
+        else {
+            panic!("a third read was expected: {outbox:?}");
+        };
+        feature.on_reply(
+            *tag,
+            FeatureReply::Query(Ok(QueryReply::Workspace(
+                WorkspaceReply::NewThreadDefaults(NewThreadDefaults {
+                    project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                    sandbox_review: None,
+                }),
+            ))),
+        );
+        assert_eq!(feature.new_thread_default("p"), Some(None));
+    }
+
+    // Given: the default of the next new thread read for a project
+    // When: the core says something changed
+    // Then: the old value stays shown while it is read again, and a failed read is not
+    //       repeated until the core says something changes again
+    #[test]
+    fn the_next_thread_default_is_read_once_and_again_after_a_change() {
+        use workbench_protocol::namespaces::workspace::NewThreadDefaults;
+        let mut feature = WorkspaceFeature::default();
+        assert_eq!(feature.new_thread_default("p"), None);
+        feature.ask_new_defaults("p");
+        feature.ask_new_defaults("p");
+        let outbox = feature.take_outbox();
+        let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))] =
+            outbox.as_slice()
+        else {
+            panic!("one read was expected: {outbox:?}");
+        };
+        feature.on_reply(
+            *tag,
+            FeatureReply::Query(Ok(QueryReply::Workspace(
+                WorkspaceReply::NewThreadDefaults(NewThreadDefaults {
+                    project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                    sandbox_review: None,
+                }),
+            ))),
+        );
+        assert_eq!(feature.new_thread_default("p"), Some(None));
+        feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+            revision: Revision(2),
+        }));
+        assert_eq!(feature.new_thread_default("p"), Some(None));
+        let outbox = feature.take_outbox();
+        assert!(
+            outbox.iter().any(|out| matches!(
+                out,
+                Outgoing::Query(_, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))
+            )),
+            "{outbox:?}"
+        );
     }
 }
 

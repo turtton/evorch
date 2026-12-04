@@ -162,6 +162,12 @@ fn table() -> BTreeMap<&'static str, Guard> {
             "restore/diagnostics.rs::restore_diagnostics",
             Exempt(READ_ONLY),
         ),
+        (
+            "sandbox_settings.rs::set_thread_sandbox_review",
+            Exempt(
+                "keeps the live review value of a thread; creates no run and gives no membership, activity or retention protection",
+            ),
+        ),
     ])
 }
 
@@ -390,6 +396,10 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
         (
             "restore/diagnostics.rs::restore_diagnostics",
             "read-only diagnostics",
+        ),
+        (
+            "sandbox_settings.rs::set_thread_sandbox_review",
+            "keeps the live review value of a thread in memory; no activation, membership or retention protection",
         ),
     ]);
     let all = sources();

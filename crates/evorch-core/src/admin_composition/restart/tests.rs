@@ -135,6 +135,7 @@ async fn chat(core: &ComposedCore) -> runtime::RunId {
             skills: vec![],
             model_preference: runtime::ModelPreferenceUpdate::Keep,
             fork_seed: None,
+            thread_review: None,
         }),
         &Provenance::human(Surface::Desktop, ClientId::new("human").unwrap()),
     );

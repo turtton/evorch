@@ -2644,6 +2644,7 @@ pub(super) mod tests {
                 references: vec![],
                 constraints: vec![],
                 delegation: None,
+                thread_review: None,
             },
         ));
         let pending = Pending::command(&command, Some(("t".into(), 2)));
@@ -2709,6 +2710,7 @@ pub(super) mod tests {
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             },
         ));
         let pending = Pending::command(&command, Some(("t".into(), 2)));

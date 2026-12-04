@@ -88,7 +88,8 @@ impl CommandHost {
             WorkspaceQuery::GetProjectAccess(_)
             | WorkspaceQuery::ListFamilies(_)
             | WorkspaceQuery::GetThreadDetail(_)
-            | WorkspaceQuery::GetRetention(_) => self
+            | WorkspaceQuery::GetRetention(_)
+            | WorkspaceQuery::GetNewThreadDefaults(_) => self
                 .areas
                 .workspace
                 .query(namespace_query)

@@ -151,6 +151,7 @@ fn detail(fixture: &Fixture) -> ThreadDetail {
         archived: fixture.archived,
         pinned: fixture.pinned,
         revision: Revision(3),
+        sandbox_review: THREAD_REVIEWS.with_borrow(|reviews| reviews.get(fixture.id).copied()),
     }
 }
 
@@ -271,6 +272,12 @@ fn answer(query: &WorkspaceQuery) -> WorkspaceReply {
                 .expect("a fixture thread");
             WorkspaceReply::ThreadDetail(Box::new(detail(&fixture)))
         }
+        WorkspaceQuery::GetNewThreadDefaults(target) => WorkspaceReply::NewThreadDefaults(
+            workbench_protocol::namespaces::workspace::NewThreadDefaults {
+                project: target.project.clone(),
+                sandbox_review: NEW_THREAD_DEFAULT.with_borrow(|default| *default),
+            },
+        ),
         WorkspaceQuery::GetProjectAccess(target) => {
             let (id, name, root) = PROJECTS
                 .iter()
@@ -396,6 +403,12 @@ struct Screen {
 }
 
 thread_local! {
+    /// The sandbox review the fixture gives a thread of its own, by id.
+    static THREAD_REVIEWS: std::cell::RefCell<std::collections::BTreeMap<String, workbench_protocol::namespaces::workspace::ThreadSandboxReview>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// What the next new thread of every project starts with.
+    static NEW_THREAD_DEFAULT: std::cell::RefCell<Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>> =
+        const { std::cell::RefCell::new(None) };
     /// The threads a branching test put in the cache that the fixture does not know; the
     /// workspace feature asks for each one's detail.
     static BRANCH_THREADS: std::cell::RefCell<std::collections::BTreeSet<String>> =

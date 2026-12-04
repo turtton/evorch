@@ -63,6 +63,7 @@ impl SidebarState {
             repo_root,
             allowed_directories: Vec::new(),
             trust: TrustState::Unapproved,
+            next_thread_sandbox_review: None,
         });
         Ok(())
     }

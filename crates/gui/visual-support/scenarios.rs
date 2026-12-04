@@ -254,6 +254,7 @@ fn detail(fixture: &Fixture) -> ThreadDetail {
         archived: false,
         pinned: fixture.pinned,
         revision: Revision(3),
+        sandbox_review: None,
     }
 }
 
@@ -385,6 +386,12 @@ fn answer(query: &WorkspaceQuery, attention: bool) -> Result<WorkspaceReply, Str
                 revision: Revision(1),
             }))
         }
+        WorkspaceQuery::GetNewThreadDefaults(target) => WorkspaceReply::NewThreadDefaults(
+            workbench_protocol::namespaces::workspace::NewThreadDefaults {
+                project: target.project.clone(),
+                sandbox_review: None,
+            },
+        ),
         WorkspaceQuery::ListSkills(_) => WorkspaceReply::Skills(Vec::new()),
         // No scenario opens the thread search, so the core finds nothing: an explicit
         // arm, not a wildcard that would answer queries the fixture does not know.

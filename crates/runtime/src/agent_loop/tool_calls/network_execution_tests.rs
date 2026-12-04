@@ -13,6 +13,7 @@ use tools::{Permissions, Tool, ToolError, ToolExecutor};
 use super::*;
 
 const URL: &str = "https://example.test/document";
+const THREAD: &str = "thread-under-review";
 
 // Stand-in at the fetch execution boundary; the real network guard has its own tests.
 struct Fetch(Arc<AtomicUsize>);
@@ -109,6 +110,12 @@ enum DuringApproval {
     RoundTrip,
     ReplaceDocument,
     UpdateSource,
+    /// The thread of the call is pinned to another pair, then back to the first.
+    ThreadRoundTrip,
+    /// Another thread is pinned and released.
+    OtherThread,
+    /// The thread of the call is pinned to the pair it already has.
+    SamePin,
 }
 
 struct Execution {
@@ -219,6 +226,15 @@ impl Execution {
                                         self.runtime.set_sandbox_escalation(Off, false);
                                         self.runtime.set_sandbox_escalation(Auto, true);
                                     }
+                                    DuringApproval::ThreadRoundTrip => {
+                                        self.runtime.set_thread_sandbox_review(THREAD, Some((Off, false)));
+                                        self.runtime.set_thread_sandbox_review(THREAD, Some((User, false)));
+                                    }
+                                    DuringApproval::OtherThread => {
+                                        self.runtime.set_thread_sandbox_review("other", Some((Off, false)));
+                                        self.runtime.set_thread_sandbox_review("other", None);
+                                    }
+                                    DuringApproval::SamePin => self.runtime.set_thread_sandbox_review(THREAD, Some((User, false))),
                                     DuringApproval::ReplaceDocument => { self.target.document.fetch_add(1, Ordering::SeqCst); }
                                     DuringApproval::UpdateSource => {
                                         std::fs::write(self.workspace.path().join("report.txt"), "a later revision").unwrap();
@@ -686,6 +702,37 @@ async fn replay_off_fetch_and_model_errors_never_handoff() {
             event.kind,
             EventKind::Tool(ToolEvent::ApprovalRequested { .. })
         )));
+        fixture.finish().await;
+    }
+}
+
+// Given: a web call of one thread, approved by a person under User, with the global setting
+// pinned away from User for everyone else
+// When: that thread's own setting changes and returns, another thread's changes, or the thread
+// is pinned to the pair it has / Then: only the first stops the dispatch
+#[tokio::test]
+async fn a_human_approval_of_a_web_call_is_void_only_after_a_change_of_that_threads_setting() {
+    for (action, dispatched) in [
+        (DuringApproval::ThreadRoundTrip, false),
+        (DuringApproval::OtherThread, true),
+        (DuringApproval::SamePin, true),
+    ] {
+        let policy =
+            ApprovalPolicy::allow_all().with_override("web_fetch", PolicyDecision::AutoAllow);
+        let mut fixture = Execution::new(None, true, false, policy).await;
+        fixture.runtime.set_sandbox_escalation(Yolo, false);
+        fixture
+            .runtime
+            .set_thread_sandbox_review(THREAD, Some((User, false)));
+        fixture.state.thread_id = Some(THREAD.to_owned());
+        let (ok, _) = fixture
+            .invoke("web_fetch", json!({"url":URL}), Some(true), action)
+            .await;
+        assert_eq!(ok, dispatched);
+        assert_eq!(
+            fixture.effects.load(Ordering::SeqCst),
+            usize::from(dispatched)
+        );
         fixture.finish().await;
     }
 }

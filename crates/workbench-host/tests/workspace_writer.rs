@@ -570,6 +570,7 @@ fn send_receipts_use_the_original_choice_and_duplicates_never_roll_back_saved_se
         attachments: vec![],
         model_preference: runtime::ModelPreferenceUpdate::RoleDefault,
         fork_seed: None,
+        thread_review: None,
     };
     let local_events = host.submit_local(HostCommand::SendChat(local), &local_desktop());
     let local_run = local_events
@@ -682,6 +683,7 @@ fn a_saved_only_change_reaches_the_next_wire_send_not_an_internal_wake() {
         attachments: vec![],
         model_preference: runtime::ModelPreferenceUpdate::Keep,
         fork_seed: None,
+        thread_review: None,
     };
     host.submit_local(HostCommand::SendChat(internal), &local_desktop());
     rt.block_on(model.reached.notified());
@@ -2132,4 +2134,195 @@ fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed
     assert!(!f.detail("root").archived && f.detail("root").pinned);
     assert!(!files.path().exists());
     runtime.remove_thread_attachments("root").unwrap();
+}
+
+fn review_feature(
+    mode: workbench_protocol::namespaces::settings::SandboxEscalationMode,
+    ask: bool,
+) -> workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+    workbench_protocol::namespaces::settings::SandboxEscalationFeature {
+        mode,
+        escalate_to_user_on_deny: ask,
+    }
+}
+
+fn set_review(
+    f: &Fixture,
+    thread: &str,
+    expected: Revision,
+    value: Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature>,
+    who: &Provenance,
+) -> WorkspaceResult {
+    f.send_as(
+        WorkspaceCommand::SetThreadSandboxReview(SetThreadSandboxReview {
+            thread: wire_thread(thread),
+            expected_revision: expected,
+            value,
+        }),
+        who,
+    )
+}
+
+fn new_thread_default(
+    f: &Fixture,
+) -> Option<workbench_protocol::namespaces::settings::SandboxEscalationFeature> {
+    match f
+        .area
+        .query(&WorkspaceQuery::GetNewThreadDefaults(ProjectTarget {
+            project: wire_project(),
+        }))
+        .unwrap()
+    {
+        WorkspaceReply::NewThreadDefaults(defaults) => defaults.sandbox_review,
+        other => panic!("{other:?}"),
+    }
+}
+
+// Given: a thread that follows the global setting
+// When: a person pins it, resets it, and an agent tries the same
+// Then: only the person changes the thread and the project's next default; every refusal leaves
+// the file byte-identical
+#[test]
+fn only_a_human_may_pin_or_reset_a_threads_review_setting() {
+    use workbench_protocol::namespaces::settings::SandboxEscalationMode::{Off, Yolo};
+    let f = fixture(vec![thread("t1"), thread("t2")]);
+    let first = f.detail("t1");
+    assert_eq!(first.sandbox_review, None);
+    let yolo = review_feature(Yolo, false);
+
+    let before = std::fs::read(f.store.path()).unwrap();
+    assert!(matches!(
+        rejected(set_review(&f, "t1", first.revision, Some(yolo), &agent())),
+        WorkspaceRejection::PermissionDenied { .. }
+    ));
+    assert!(matches!(
+        rejected(set_review(&f, "t1", first.revision, None, &agent())),
+        WorkspaceRejection::PermissionDenied { .. }
+    ));
+    assert_eq!(std::fs::read(f.store.path()).unwrap(), before);
+
+    let pinned = applied(set_review(
+        &f,
+        "t1",
+        first.revision,
+        Some(yolo),
+        &local_desktop(),
+    ));
+    assert!(pinned.changed);
+    let detail = f.detail("t1");
+    let review = detail.sandbox_review.expect("pinned");
+    assert_eq!(review.value, yolo);
+    assert_eq!(review.origin, ThreadReviewOrigin::Explicit);
+    assert_eq!(detail.revision, pinned.revision);
+    assert_eq!(new_thread_default(&f), Some(yolo));
+    assert_eq!(f.detail("t2").sandbox_review, None);
+
+    // The same value again changes nothing; a different one replaces the default.
+    let again = applied(set_review(
+        &f,
+        "t1",
+        pinned.revision,
+        Some(yolo),
+        &local_desktop(),
+    ));
+    assert!(!again.changed);
+    let off = review_feature(Off, true);
+    let second = applied(set_review(
+        &f,
+        "t1",
+        again.revision,
+        Some(off),
+        &local_desktop(),
+    ));
+    assert!(second.changed);
+    assert_eq!(new_thread_default(&f), Some(off));
+
+    // Reset clears the thread and the default, and leaves other threads' settings alone.
+    let other = f.detail("t2");
+    let other_pinned = applied(set_review(
+        &f,
+        "t2",
+        other.revision,
+        Some(yolo),
+        &local_desktop(),
+    ));
+    assert!(other_pinned.changed);
+    let reset = applied(set_review(
+        &f,
+        "t1",
+        second.revision,
+        None,
+        &local_desktop(),
+    ));
+    assert!(reset.changed);
+    assert_eq!(f.detail("t1").sandbox_review, None);
+    assert_eq!(new_thread_default(&f), None);
+    assert_eq!(f.detail("t2").sandbox_review.unwrap().value, yolo);
+}
+
+// Given: a stale revision, a deleted thread, a failed save
+// Then: each is refused and the thread and the project default stay as they were
+#[test]
+fn a_refused_review_change_leaves_the_thread_and_the_default_alone() {
+    use workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo;
+    let f = fixture(vec![thread("t1")]);
+    let yolo = review_feature(Yolo, false);
+    let first = f.detail("t1");
+    applied(f.rename("t1", "renamed", first.revision));
+    let before = std::fs::read(f.store.path()).unwrap();
+    assert!(matches!(
+        rejected(set_review(
+            &f,
+            "t1",
+            first.revision,
+            Some(yolo),
+            &local_desktop()
+        )),
+        WorkspaceRejection::Conflict { .. }
+    ));
+    assert_eq!(std::fs::read(f.store.path()).unwrap(), before);
+
+    let current = f.detail("t1");
+    f.delete("t1");
+    assert!(matches!(
+        rejected(set_review(
+            &f,
+            "t1",
+            current.revision,
+            Some(yolo),
+            &local_desktop()
+        )),
+        WorkspaceRejection::Tombstoned
+    ));
+    assert_eq!(new_thread_default(&f), None);
+}
+
+// Given: a sidebar saved before the setting existed
+// Then: it loads with no setting and no default
+#[test]
+fn a_sidebar_saved_before_the_review_setting_existed_loads_without_one() {
+    let f = fixture(vec![thread("t1")]);
+    let text = std::fs::read_to_string(f.store.path()).unwrap();
+    assert!(!text.contains("sandbox_review"));
+    assert_eq!(f.detail("t1").sandbox_review, None);
+    assert_eq!(new_thread_default(&f), None);
+}
+
+// Given: a project the shared sidebar does not list (the core's own, before its first thread)
+// When: the default of its next thread is asked for
+// Then: the answer is "none" (the creation of its first thread starts without one) and not an
+//       error that would keep a new conversation from ever being sent
+#[test]
+fn a_project_the_sidebar_does_not_list_has_no_next_thread_default() {
+    let f = fixture(vec![thread("t1")]);
+    match f
+        .area
+        .query(&WorkspaceQuery::GetNewThreadDefaults(ProjectTarget {
+            project: workbench_protocol::ids::ProjectId::new("core-own-project").unwrap(),
+        }))
+        .unwrap()
+    {
+        WorkspaceReply::NewThreadDefaults(defaults) => assert_eq!(defaults.sandbox_review, None),
+        other => panic!("{other:?}"),
+    }
 }

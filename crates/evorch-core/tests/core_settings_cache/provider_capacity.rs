@@ -150,6 +150,7 @@ impl Setup {
                 serde_json::from_value(serde_json::json!({ "profile": profile })).unwrap()
             }),
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = self.core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();

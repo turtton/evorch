@@ -140,6 +140,7 @@ async fn two_turns_around_the_reload_hook_keep_the_sent_prefix_on_the_production
                 attachments: vec![],
                 model_preference: None,
                 fork_seed: None,
+                thread_review: None,
             };
             let mut host = core.host.lock().unwrap();
             host.reserve_new_chat_thread(&send).unwrap();
@@ -386,6 +387,7 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -600,6 +602,7 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -849,6 +852,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -1173,6 +1177,7 @@ async fn saving_escalation_changes_a_live_thread_without_resetting_its_provider_
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let mut host = core.host.lock().unwrap();
         host.reserve_new_chat_thread(&send).unwrap();
@@ -1358,4 +1363,290 @@ async fn saving_escalation_changes_a_live_thread_without_resetting_its_provider_
         EscalationApproval::Off
     );
     restarted.shutdown().await.unwrap();
+}
+
+/// A person's pin or reset of one thread's review setting, sent as the real command, changes
+/// the next escalation of that thread only: the provider input already sent stays
+/// byte-identical and the next requests still reuse it.
+#[tokio::test(flavor = "multi_thread")]
+async fn pinning_a_threads_review_setting_changes_its_next_call_without_resetting_its_provider_cache()
+ {
+    use config::EscalationApproval;
+    use workbench_protocol::commands::ThreadTarget;
+    use workbench_protocol::namespaces::settings::{
+        SandboxEscalationFeature, SandboxEscalationMode,
+    };
+    use workbench_protocol::namespaces::workspace::{SetThreadSandboxReview, WorkspaceResult};
+    use workbench_protocol::namespaces::{WorkspaceCommand, WorkspaceQuery, WorkspaceReply};
+
+    let project = cache::Project::new();
+    let provider = cache::Provider::new(false).await;
+    let root = project.root().canonicalize().unwrap();
+    let user = root.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!(
+            "version = {}\n[sandbox]\nescalation_approval = 'user'\n",
+            config::CURRENT_VERSION
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("evidence.txt"), "retained thread pin evidence").unwrap();
+    let store = SidebarStore::new(user.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(StateProject::new("p"), "repo", &root)
+        .unwrap();
+    for thread in ["t1", "t2"] {
+        document.sidebar.threads.push(ThreadRecord::new(
+            StateThread::new(thread),
+            StateProject::new("p"),
+            thread,
+        ));
+    }
+    document.sidebar.refresh_derived();
+    store.write(&store.lock().unwrap(), &document).unwrap();
+
+    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+    let mut provider_events = provider_bus.subscribe();
+    let model = workbench_host::bootstrap::models::compose_production_model(
+        &cache::configuration(&provider),
+        &workbench_host::bootstrap::models::ProductionModel {
+            load_options: config::LoadOptions {
+                user_config_dir: Some(user.clone()),
+                ..Default::default()
+            },
+            credential_store: project.secrets.clone(),
+            bus: provider_bus.clone(),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "MCP_CACHE_KEY",
+                "fixture-key",
+            )])),
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+        },
+    )
+    .unwrap();
+    let mut core = BootstrappedHost::open_with_test_seams(
+        BootstrapOptions {
+            config_dir: user.clone(),
+            project_root: root.clone(),
+            ownership_root: project.sockets().to_path_buf(),
+        },
+        TestSeams {
+            model: model.clone(),
+            sandbox: Arc::new(Unisolated),
+        },
+    )
+    .await
+    .unwrap();
+    let mut events = core.runtime.event_bus().subscribe();
+    let send = |thread: &str, submission_id: &str| -> runtime::RunId {
+        let send = SendChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new(thread).unwrap(),
+            submission_id: SubmissionId::new(submission_id).unwrap(),
+            composer_role: ComposerRole::Worker,
+            text: cache::GOAL.into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+            thread_review: None,
+        };
+        let mut host = core.host.lock().unwrap();
+        host.reserve_new_chat_thread(&send).unwrap();
+        host.handle_command(
+            Command::Conversation(
+                workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+            ),
+            local_desktop(),
+        )
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+    };
+    let revision = |thread: &str| match core
+        .host
+        .lock()
+        .unwrap()
+        .handle_query(
+            &SessionId::new("thread-pin-cache").unwrap(),
+            &Query::Workspace(WorkspaceQuery::GetThreadDetail(ThreadTarget {
+                thread: ThreadId::new(thread).unwrap(),
+            })),
+            &local_desktop(),
+        )
+        .unwrap()
+    {
+        QueryReply::Workspace(WorkspaceReply::ThreadDetail(detail)) => detail.revision,
+        other => panic!("{other:?}"),
+    };
+    let pin = |thread: &str,
+               value: Option<SandboxEscalationFeature>,
+               who: workbench_protocol::envelope::Provenance|
+     -> WorkspaceResult {
+        let expected_revision = revision(thread);
+        let reply = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_command(
+                Command::Workspace(WorkspaceCommand::SetThreadSandboxReview(
+                    SetThreadSandboxReview {
+                        thread: ThreadId::new(thread).unwrap(),
+                        expected_revision,
+                        value,
+                    },
+                )),
+                who,
+            )
+            .unwrap();
+        match *reply.result.unwrap() {
+            workbench_protocol::commands::CommandResult::Workspace(result) => result,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    provider.enqueue(vec![cache::answer()]);
+    let first = send("t1", "00000000-0000-4000-8000-000000000020");
+    cache::through(&mut events, first, AgentRunPhase::Waiting).await;
+    provider.enqueue(vec![
+        cache::call_with(
+            &provider.tool_name("read"),
+            serde_json::json!({"file_path": "evidence.txt"}),
+        ),
+        cache::answer(),
+    ]);
+    let other = send("t2", "00000000-0000-4000-8000-000000000021");
+    cache::through(&mut events, other, AgentRunPhase::Waiting).await;
+    let before = provider.requests();
+    assert_eq!(before.len(), 3);
+
+    // An agent cannot pin; the person can. t2 now escapes the global User setting, t1 does not.
+    let agent = workbench_protocol::envelope::Provenance::agent(
+        workbench_protocol::ids::RunId::new("run-agent").unwrap(),
+    );
+    let off = SandboxEscalationFeature {
+        mode: SandboxEscalationMode::Off,
+        escalate_to_user_on_deny: false,
+    };
+    assert!(matches!(
+        pin("t2", Some(off), agent),
+        WorkspaceResult::Rejected(_)
+    ));
+    assert_eq!(
+        core.runtime.effective_sandbox_review(Some("t2")),
+        Some((EscalationApproval::User, false))
+    );
+    assert!(matches!(
+        pin("t2", Some(off), local_desktop()),
+        WorkspaceResult::Applied(_)
+    ));
+    assert_eq!(
+        core.runtime.effective_sandbox_review(Some("t2")),
+        Some((EscalationApproval::Off, false))
+    );
+    assert_eq!(
+        core.runtime.effective_sandbox_review(Some("t1")),
+        Some((EscalationApproval::User, false)),
+        "another thread keeps following the global setting"
+    );
+
+    provider.enqueue(vec![
+        cache::call_with(&provider.tool_name("shell"), serde_json::json!({
+            "command": "printf pin-cache-canary", "sandbox_access": "unsandboxed", "justification": "exercise the pinned review route"
+        })),
+        cache::answer(),
+    ]);
+    core.runtime
+        .send_message(other, "Continue after the pin".into())
+        .unwrap();
+    loop {
+        use event_bus::{EventKind, LifecycleEvent, ToolEvent};
+        match events.recv().await.unwrap().kind {
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. }) => {
+                panic!("Off must not request human approval")
+            }
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
+                if run_id == other.to_string() =>
+            {
+                match to {
+                    AgentRunPhase::Waiting => break,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                        panic!("unexpected terminal state {to:?}")
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Reset returns the thread to the global setting; the next turn is a plain continuation.
+    assert!(matches!(
+        pin("t2", None, local_desktop()),
+        WorkspaceResult::Applied(_)
+    ));
+    assert_eq!(
+        core.runtime.effective_sandbox_review(Some("t2")),
+        Some((EscalationApproval::User, false))
+    );
+    provider.enqueue(vec![cache::answer()]);
+    core.runtime
+        .send_message(other, "Continue once more".into())
+        .unwrap();
+    cache::through(&mut events, other, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests[4]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("shell escalation is disabled"))
+            }),
+        "the pinned thread received the denial, not the command's output"
+    );
+    cache::assert_frozen(&provider, &requests[1..]);
+    let mut completions = Vec::new();
+    while completions.len() < requests.len() {
+        let event = provider_events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+        ) {
+            completions.push(event);
+        }
+    }
+    let usage = |event: &event_bus::Event| match event.kind {
+        event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            ..
+        }) => (input_tokens, cache_read_tokens),
+        _ => unreachable!("filtered to request completions"),
+    };
+    for pair in completions[1..].windows(2) {
+        assert!(
+            usage(&pair[1]).1 >= usage(&pair[0]).0,
+            "the complete prior request must be reused"
+        );
+    }
+    provider.assert_drained();
+    for run in [first, other] {
+        core.runtime
+            .stop(run, runtime::StopScope::SelfOnly)
+            .unwrap();
+        core.runtime.wait(run).await.unwrap();
+    }
+    core.shutdown().await.unwrap();
 }

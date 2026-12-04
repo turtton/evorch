@@ -89,6 +89,7 @@ async fn tool_body_retention_running_waiting_and_snapshot_races_do_not_delete() 
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     };
     let run: runtime::RunId = {
         let mut h = core.host.lock().unwrap();

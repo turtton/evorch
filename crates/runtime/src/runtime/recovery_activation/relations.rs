@@ -464,6 +464,7 @@ impl PreparedRelations {
             config,
             parent: source.record.parent,
             escalated_from: None,
+            review_thread: source.record.thread.clone(),
             completion_relay: if source.intent.terminal_replay_revoked() {
                 CompletionRelay::Automatic
             } else if archive.is_some() {

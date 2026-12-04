@@ -274,6 +274,7 @@ impl CoreArm {
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let command = if first {
             ConversationCommand::CreateExecution(input)

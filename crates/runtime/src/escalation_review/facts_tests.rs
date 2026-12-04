@@ -188,7 +188,7 @@ impl Harness {
             .unwrap()
             .insert(id, run.clone());
         let gate = SandboxEscalationGate::new(
-            Arc::new(Mutex::new((approval, false))),
+            crate::sandbox_settings::ReviewSettings::fixed(approval, false),
             Some(Arc::new(QuickModelReviewer::new(model.clone()))),
             Arc::clone(&bus),
         )
@@ -981,7 +981,7 @@ async fn a_fallback_attempt_uses_the_snapshot_the_review_was_built_with() {
         between: Mutex::new(None),
     });
     let gate = SandboxEscalationGate::new(
-        Arc::new(Mutex::new((EscalationApproval::Auto, false))),
+        crate::sandbox_settings::ReviewSettings::fixed(config::EscalationApproval::Auto, false),
         Some(Arc::new(QuickModelReviewer::new(model.clone()))),
         Arc::clone(&harness.bus),
     )

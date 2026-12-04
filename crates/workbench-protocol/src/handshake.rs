@@ -51,9 +51,11 @@ impl ProtocolVersion {
     /// slot (`RunWaitingKind::ProviderCapacity`, carried with `RunPhase::Running`). Version 23 replaces
     /// `AnswerUserQuestion` with the group command `AnswerUserQuestionGroup`, gives `QuestionView` its
     /// group, heading and body (instead of `title`) and adds the read-only `GetQuestionGroupContext`
-    /// and `GetLegacyPendingQuestions` queries. Earlier versions are not spoken at all, so a
+    /// and `GetLegacyPendingQuestions` queries. Version 24 adds the thread's own sandbox review setting
+    /// (`ThreadDetail::sandbox_review`, `SetThreadSandboxReview`, `GetNewThreadDefaults`) and the setting a new thread is
+    /// created with (`SendChat::thread_review`, `SubmitGoal::thread_review`). Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(23);
+    pub const CURRENT: Self = Self(24);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

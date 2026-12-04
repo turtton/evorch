@@ -116,6 +116,7 @@ fn input(thread: &str, role: ComposerRole) -> SendChat {
         attachments: vec![],
         model_preference: None,
         fork_seed: None,
+        thread_review: None,
     }
 }
 pub async fn enter(client: &WorkbenchClient) -> io::Result<()> {

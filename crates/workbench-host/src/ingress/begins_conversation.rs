@@ -114,6 +114,7 @@ fn the_model_applied_at_acceptance_is_kept_for_the_title() {
             skills: vec![],
             model_preference: runtime::ModelPreferenceUpdate::default(),
             fork_seed: None,
+            thread_review: None,
         })
     };
 

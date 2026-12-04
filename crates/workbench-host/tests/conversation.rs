@@ -271,6 +271,7 @@ fn unapproved_conversations_allow_send_and_continue_but_preserve_the_project_bin
                     references: Vec::new(),
                     constraints: Vec::new(),
                     delegation: Some(workbench_protocol::commands::Delegation::Direct),
+                    thread_review: None,
                 },
             ),
         );

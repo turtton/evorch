@@ -4,7 +4,7 @@
 //! left and Stop, Queue and Send on its right.
 use egui::Ui;
 use workbench_protocol::namespaces::execution::AskBtw;
-use workbench_protocol::namespaces::settings::{SandboxEscalationMode, SandboxEscalationPatch};
+
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*};
 
@@ -15,10 +15,7 @@ use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
 use crate::core_client::connection::Action;
-use crate::core_client::features::{
-    Navigation,
-    settings::{EscalationView, SettingsIntent},
-};
+use crate::core_client::features::Navigation;
 use crate::core_client::shell::Effect;
 use crate::panes::attachment_widgets::{
     AttachmentRowStatus, AttachmentRowView, attach_plus_button, attachment_chips, preparing,
@@ -242,12 +239,15 @@ pub(super) fn composer(
                 // The core takes the role when the root run starts and no switch after
                 // it, so the button shows that run's role (the composer's own while
                 // the current root is not known) and waits for a new conversation.
+                let exists = io.cache.threads.contains_key(thread.as_str());
+                let shield = super::review::shield_view(pane, io, thread, exists);
+                let mut shield_pressed = false;
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
                 if let Some(choice) =
                     selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
                         Slot::Before => {
-                            escalation_shield(ui, &io.escalation, io.connected, effects);
+                            shield_pressed |= super::review::shield(ui, &shield);
                         }
                         Slot::After => {
                             if let Some(model) = reminders {
@@ -267,6 +267,18 @@ pub(super) fn composer(
                         pane.model_choice = choice;
                     }
                 }
+                if shield_pressed {
+                    pane.review_dialog = Some(thread.clone());
+                }
+                super::review::carried_yolo_notice(
+                    ui,
+                    pane,
+                    io,
+                    thread,
+                    exists,
+                    io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
+                );
+                super::review::dialog(ui, pane, io, project, thread, exists, effects);
                 let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
                 if !lists.is_empty() {
                     effects.push(Effect::ModelLists(lists));
@@ -417,6 +429,14 @@ pub(super) fn composer(
         ui.ctx().request_discard("composer input rows changed");
         ui.ctx().request_repaint();
     }
+    release_waiting_send(
+        pane,
+        io,
+        project,
+        thread,
+        activity.role(pane.composer_role),
+        effects,
+    );
     // The panel below the transcript is sized from the last pass, so a list of
     // completions or files that appears or goes is laid out again at once instead of
     // spilling under the panels beneath it for a frame.
@@ -516,107 +536,6 @@ fn selectors(
         chosen
     })
     .inner
-}
-
-fn escalation_shield(
-    ui: &mut Ui,
-    view: &EscalationView,
-    connected: bool,
-    effects: &mut Vec<Effect>,
-) {
-    use SandboxEscalationMode::{Auto, Off, User, Yolo};
-    const SCOPE: &str = "Escalation policy applies to all projects and threads.";
-    // The row shows only the mode beside the shield glyph; the accessible name and the
-    // tooltip keep naming the escalation policy.
-    let (label, current) = match (connected, view.saving, view.running) {
-        (false, _, _) => ("disconnected", None),
-        (true, true, _) => ("saving…", None),
-        (true, false, Some(value)) => (
-            match value.mode {
-                Auto => "Auto",
-                User => "Ask me",
-                Off => "Deny",
-                Yolo => "Yolo",
-            },
-            Some(value),
-        ),
-        _ => ("unavailable", None),
-    };
-    let accessible = format!("Escalation: {label}");
-    let editable = view.editable && current.is_some();
-    let tip = if view.status.is_empty() || !connected {
-        SCOPE.to_owned()
-    } else {
-        format!("{SCOPE}\n{}", view.status)
-    };
-    let response = ui
-        .add_enabled(
-            editable,
-            egui::Button::new(icons::with_icon(icons::SHIELD, label)),
-        )
-        .on_hover_text(&tip)
-        .on_disabled_hover_text(&tip);
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, editable, &accessible));
-    if !editable {
-        return;
-    }
-    let Some(value) = current else {
-        return;
-    };
-    egui::Popup::menu(&response).show(|ui| {
-        ui.set_max_width(270.0);
-        ui.label(SCOPE);
-        if !view.status.is_empty() {
-            ui.colored_label(palette().WARNING_FG, &view.status);
-        }
-        ui.separator();
-        for (mode, text) in [
-            (Auto, "Auto — Review purpose and safety"),
-            (User, "Ask me — Confirm every time"),
-            (Off, "Deny — Block calls that need escalation"),
-            (Yolo, "Yolo — No review or confirmation"),
-        ] {
-            let selected = mode == value.mode;
-            let text = if mode == Yolo {
-                egui::RichText::new(text).color(palette().WARNING_FG)
-            } else {
-                egui::RichText::new(text)
-            };
-            if ui.selectable_label(selected, text).clicked()
-                && (!selected || view.saved_mode != Some(mode))
-            {
-                effects.push(Effect::Settings(SettingsIntent::SandboxEscalation(
-                    SandboxEscalationPatch {
-                        mode: Some(mode),
-                        ..Default::default()
-                    },
-                )));
-            }
-        }
-        ui.small(
-            "Warning: Yolo skips execution review globally. Independent safety checks still apply.",
-        );
-        ui.separator();
-        let mut fallback = value.escalate_to_user_on_deny;
-        if ui
-            .add_enabled(
-                value.mode == Auto,
-                egui::Checkbox::new(&mut fallback, "Ask me when automatic review denies a call"),
-            )
-            .on_disabled_hover_text(
-                "Only used in Auto mode. Your choice is kept when you switch modes.",
-            )
-            .changed()
-        {
-            effects.push(Effect::Settings(SettingsIntent::SandboxEscalation(
-                SandboxEscalationPatch {
-                    escalate_to_user_on_deny: Some(fallback),
-                    ..Default::default()
-                },
-            )));
-        }
-    });
 }
 
 /// The "+" left of the input opens the file picker; it waits while the thread's
@@ -763,6 +682,56 @@ pub(in crate::core_client) fn explain(
     start_btw(pane, thread, ask.question, None, effects);
 }
 
+/// A message sent before the project's sandbox review default was known: it goes out once the
+/// default is known, exactly as it was when the person sent it. A changed draft, a Yolo default
+/// that was not shown yet, or leaving the screen cancels it; a send that is not allowed right
+/// now (files still arriving, a model choice being saved) stays queued.
+fn release_waiting_send(
+    pane: &mut ConversationPane,
+    io: &mut ConversationIo<'_>,
+    project: &ProjectId,
+    thread: &ThreadId,
+    role: ComposerRole,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(waiting) = pane.review_send_waiting.as_ref() else {
+        return;
+    };
+    if waiting.thread != *thread || io.cache.threads.contains_key(thread.as_str()) {
+        pane.review_send_waiting = None;
+        return;
+    }
+    let draft = io.drafts.get(thread.as_str());
+    let attached: Vec<_> = io
+        .attachment_drafts
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
+        .collect();
+    if draft.is_none_or(|draft| draft.revision != waiting.revision)
+        || attached != waiting.attachments
+        || role != waiting.role
+    {
+        pane.review_send_waiting = None;
+        pane.notice(thread, super::review::DRAFT_CHANGED_WHILE_WAITING.into());
+        return;
+    }
+    if !super::review::default_known(pane, thread, waiting.inherits) {
+        return;
+    }
+    if super::review::unseen_yolo(pane, thread, waiting.inherits) {
+        pane.review_send_waiting = None;
+        pane.notice(thread, super::review::YOLO_DEFAULT_APPEARED.into());
+        return;
+    }
+    if pane.model_saving || !io.can_send(thread.as_str()) {
+        return;
+    }
+    pane.review_send_waiting = None;
+    submit(pane, io, project, thread, role, effects);
+}
+
 /// Carries out a slash command, or sends the draft as a message.
 fn submit(
     pane: &mut ConversationPane,
@@ -771,13 +740,20 @@ fn submit(
     thread: &ThreadId,
     role: ComposerRole,
     effects: &mut Vec<Effect>,
-) {
+) -> bool {
     if pane.model_saving {
-        return;
+        return false;
     }
     let exists = io.cache.threads.contains_key(thread.as_str());
+    let attachments: Vec<_> = io
+        .attachment_drafts
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
+        .collect();
     let Some(draft) = io.drafts.get_mut(thread.as_str()) else {
-        return;
+        return false;
     };
     let ctx = Ctx {
         project,
@@ -790,42 +766,69 @@ fn submit(
         Outcome::Chat => {}
         // As a message, the text stays until the core accepts it, so a refused
         // command keeps it; the files wait for the next message (see `takes_files`).
-        Outcome::Command(command) => {
+        Outcome::Command(mut command) => {
+            if let Command::Conversation(ConversationCommand::CreateGoal(goal)) = &mut *command {
+                let Some(review) = super::review::creation(pane, thread) else {
+                    super::review::wait_for_default(
+                        pane,
+                        thread,
+                        draft.revision,
+                        attachments,
+                        role,
+                        false,
+                    );
+                    return false;
+                };
+                goal.thread_review = Some(review);
+            }
             effects.push(Effect::send(Action::Command {
                 command: *command,
                 draft: Some((thread.to_string(), draft.revision)),
             }));
             pane.notices.remove(thread.as_str());
-            return;
+            return true;
         }
         Outcome::Help(text) => {
             clear(draft);
             pane.notice(thread, text);
-            return;
+            return false;
         }
         Outcome::Usage(text) => {
             pane.notice(thread, text);
-            return;
+            return false;
         }
         Outcome::NewConversation => {
             clear(draft);
             pane.navigation = Some(Navigation::NewConversation(project.clone()));
-            return;
+            return false;
         }
         Outcome::Btw(_) if pane.btw_asking => {
             pane.notice(thread, BTW_BUSY.into());
-            return;
+            return false;
         }
         // The draft goes when the core accepts, and a refusal keeps it; the card is
         // registered first so that its read follows the command.
         Outcome::Btw(question) => {
             let draft = Some((thread.to_string(), draft.revision));
             start_btw(pane, thread, question, draft, effects);
-            return;
+            return false;
         }
         // A Worker in a thread of its own: the screen stays on this one, and the files
         // wait for the next message.
         Outcome::Run(text) => {
+            // The new thread takes the project's default, not this screen's choice: the default
+            // shown here is what it is created against, and none known means none started.
+            let Some(review) = super::review::inherited(pane) else {
+                super::review::wait_for_default(
+                    pane,
+                    thread,
+                    draft.revision,
+                    attachments,
+                    role,
+                    true,
+                );
+                return false;
+            };
             let chat = SendChat {
                 project: project.clone(),
                 thread: ThreadId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
@@ -836,6 +839,7 @@ fn submit(
                 attachments: Vec::new(),
                 model_preference: None,
                 fork_seed: None,
+                thread_review: Some(review),
             };
             effects.push(Effect::send(Action::Command {
                 command: Command::Conversation(ConversationCommand::CreateExecution(chat)),
@@ -843,16 +847,9 @@ fn submit(
             }));
             pane.notices.remove(thread.as_str());
             pane.notice(thread, RUN_STARTED.into());
-            return;
+            return true;
         }
     }
-    let attachments: Vec<_> = io
-        .attachment_drafts
-        .get(thread.as_str())
-        .into_iter()
-        .flatten()
-        .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
-        .collect();
     let mut unlisted = false;
     let known = pane.skills.project.as_ref() == Some(project);
     let state = pane.skills.state.as_ref().filter(|_| known);
@@ -866,12 +863,21 @@ fn submit(
         SkillSend::Wait => {
             effects.push(Effect::RefreshSkills(project.clone()));
             pane.notice(thread, WAITING_FOR_SKILLS.into());
-            return;
+            return false;
         }
         SkillSend::TooMany => {
             pane.notice(thread, TOO_MANY_SKILLS.into());
-            return;
+            return false;
         }
+    };
+    let thread_review = if exists {
+        None
+    } else {
+        let Some(review) = super::review::creation(pane, thread) else {
+            super::review::wait_for_default(pane, thread, draft.revision, attachments, role, false);
+            return false;
+        };
+        Some(review)
     };
     let chat = SendChat {
         project: project.clone(),
@@ -890,6 +896,7 @@ fn submit(
             }
         },
         fork_seed: None,
+        thread_review,
     };
     let command = if exists {
         Command::Conversation(ConversationCommand::SendChat(chat))
@@ -904,6 +911,7 @@ fn submit(
     if unlisted {
         pane.notice(thread, SKILLS_UNLISTED.into());
     }
+    true
 }
 
 #[cfg(test)]
