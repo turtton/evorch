@@ -586,3 +586,98 @@ Rust preset の初期候補は Cargo registry と git source cache、および�
 この追記で再利用した候補値は添付 web_researcher 報告の区別を保持する。今回確認分の取得日は **2026-12-04（UTC）**。Sprites の CPU/RAM・storage料金・新規試用条件は報告上「公式原文」、egress allow-list/checkpoint詳細は「公式検索結果越し」、Hetzner の一部storage/価格と Daytona の料金・試用条件は「検索結果越し」、E2B料金は「公式原文」、Blaxel/Morph等の一部は「前回メモ」としている。価格は現行保証ではなく契約前に再確認する。コード根拠は添付 explorer 報告の file:line を再掲したもので、実装済み機能を意味しない。
 
 本追記は §1 の旧結論「固定費 Hetzner」「Spot VM」「SaaS 複数案」および §7 の旧段階案を削除しない。これらは前回の調査・議論時点の案として残し、**ユーザー回答後の今回の判断は §10 を優先**する。旧 §5.3 の「未コミット差分を含める暫定推奨」と §6.2 の「選択式 branch/PR 等」は、今回回答の既定（コミット済み追跡ファイルのみ、patch でローカル適用）により上書きされる。今回の目的は lane 全体の cloud 化であり、ビルドだけを送る §6.3 #1 は PoC の主対象ではない。
+
+## 11. Sprites PoC 実測結果と推奨
+
+実施 2026-12-04（UTC）、commit `e4a7163d`、Sprite 3 つ（最大同時 2、すべて削除済み）。生データ・手順・コマンドは PoC 作業ディレクトリの `results.md`（repo 外。必要なら本節へ転記）。以下の数値は **upstream cargo 1.99.0・CI 準拠の環境変数・support テストグループ**（CEF/Chromium/Nix 系は対象外）での実測で、ローカルは混雑したホスト（load 33〜87）上の値。
+
+**4 CPU 列の位置づけ**: Sprite は 8 vCPU 固定で 4 vCPU 構成は選べない。「Sprite 4 CPU」は、承認済みの代替として **同じ 8 vCPU の Sprite 上で `taskset -c 0-3` + `cargo -j4`（テスト並列 4）に制限した測定**であり、専用 4 vCPU 構成の実測ではない（メモリ・ストレージは 8 vCPU 時と同じ。ローカルの 4 コア列も 24 thread ホスト上の `taskset -c 0-3`）。
+
+### 11.1 実測値
+
+| 項目 | Sprite 8 CPU | Sprite 4 CPU 相当（8 vCPU 上の taskset + -j4） | ローカル 24 thread / taskset 4 | GitHub CI（4 vCPU） |
+|---|---|---|---|---|
+| cold build A（`evorch`+`evorch-js-worker`） | 108〜219 s、CPU 389〜434 s | 120 s（再実行 276 s）、CPU 385〜413 s | 116 s / 118 s、CPU 300 / 261 s | – |
+| cold build B（support テストバイナリ全部） | **3,132〜4,354 s**、CPU 2,232〜2,693 s | **801 s**（再実行 2,793 s）、CPU 1,962〜2,177 s | 346 s / 432 s、CPU 1,335 / 1,093 s | `tests (support 1/1)` 735〜1,166 s（cache 復元あり） |
+| 差分 build B（葉 issue-report / 中核 event-bus） | 2,791 s / 4,298 s | 472 s / 643 s | 61 s / 135 s、71 s / 163 s | – |
+| support 全テスト（4,397 件） | 約 400 s（CPU 約 1,600 s）、**失敗あり**（cache 1 件、remaining は workbench-host で 10 件超） | 約 650 s（CPU 約 1,500 s）、**cache・remaining とも rc=100 で失敗**（失敗件数は未取得） | 約 106 s / 約 295 s、全 pass | 同ジョブ内 |
+| メモリ（cgroup avg / peak） | 2.4〜4.9 / 4.2〜6.8 GB | 2.1〜7.0 / 4.5〜8.2 GB | 未計測 | – |
+| disk | `target/` 28.9 GB（cold 後）〜32.4 GB（テスト後）、cargo-home 1.3 GB、clone 0.14 GB（lane 1 つ約 34 GB） | 同左 | 32.3 GB | – |
+
+- **CPU 秒は Sprite がローカルより約 1.6〜1.9 倍多く、wall はさらに数倍〜十数倍遅くばらつく**。cold A+B の CPU は Sprite 8 CPU が 2,621〜3,127 s・4 CPU 相当が 2,347〜2,591 s、ローカルが 1,635 s（24 thread）・1,354 s（taskset 4）。support テストの remaining も 1,454〜1,595 s 対 919〜1,041 s で約 1.5 倍。ただし**測定方法とリンカが違う**（Sprite = cgroup `cpu.stat` の usage で kernel の I/O 処理等を含み sys が 270〜780 s と大きい。ローカル = `time` の user+sys、gcc+mold。Sprite = clang+mold）ため、純粋な計算量の差とは言えない。
+- B の最中は `io.pressure full` 60〜90%、`MemTotal` 16 GB のうち約 8〜9 GB が guest から見えず実効 RAM が約 7〜8 GB、page cache 不足で rlib を nbd 経由に再読込していた。8 並列は 4 並列相当より速くならなかった（-j8 で B 3,100〜4,350 s、-j4 相当で 801〜2,793 s）。再現性が低く、最速値（801 s）は例外。
+- sleep: idle が長いほど最初の exec が遅い（hot 1.5 s → 15 分 3.7 s、17 分 6.1 s、約 45 分 18.0 s）。**プロセス・ファイルは保持**。ただし **バックグラウンドプロセスは Sprite を起こし続けない**（hold 無しは 28 分で CPU 77 s）。Tasks API（`/.sprite/api.sock`）で hold と heartbeat が必須。ストレージ(nbd)再マウントで実行中ジョブが 1 回強制終了、flyctl の websocket 切断が 2 回。
+- checkpoint: 作成 1.5 s（2 GB）/ 4.0 s（32 GB）、復元 6.4 s（2 GB）/ **87 s**（32 GB。復元後は lazy 読み込みで最初の build が +2.5 分）。一覧・info に**サイズ表示なし**（課金サイズは不明）。復元でプロセスは消える。
+- cache 保持 30 日（34 GB/Sprite）: hot $16.7、cold $0.66（7 lane で hot $117、cold $4.6）。
+- egress: 既定は無制限（`rules: []`）。policy は DNS 許可/拒否のみで**監査ログなし**。Sprite 内の `tcpdump`（DNS + TCP SYN、約 3,300 行/時）で通信先は取得でき、**crates.io（index/static）、static.rust-lang.org、github.com / release-assets.githubusercontent.com、get.nexte.st、archive.ubuntu.com** を確認。**models.dev**（既定イメージ内のツールが 80 回解決。こちらは起動していない）も観測。tcpdump は lane 内から停止・改ざん可能で、**観測対象は DNS と TCP SYN のみ。非 TCP や DNS を使わない通信、キャプチャ外の経路は網羅しない**。
+- 認証: `flyctl sprites ...`（v0.5.26）は flyctl のホストログインでそのまま動いた。`sprite` CLI は別 token（sprites.dev）が必要で、`fly tokens create` の token は 401。課金は `flyctl billing`（`usage --by sprite`、`alert set`）で取得可、反映は数時間遅れ。**金額の hard cap は無く、alert（メールのみ）まで**（$40 を設定済み）。
+
+### 11.2 実費
+
+PoC 全体の請求（`fly billing`、全 Sprite 削除直後）: **usage $1.24（CPU $0.27 / RAM $0.94 / hot storage $0.03）、credit $1.00 使用、due $0.24**（反映遅延で若干増え得る）。内訳は cgroup の CPU 秒・`memory.current`（page cache 込み）× wall から出した試算（CPU $0.23 + RAM $0.72 + storage 少額）と整合。Starter Credit は消費済みで実請求 $0.24 が発生。予算上限（$50 が実支出上限、$40 が警告）に対し 5% 未満。Fly.io 側に自動停止はなく、$40 は alert（メール通知のみ）で、停止は lane 側の見積もりと手動の destroy に依る。
+
+### 11.3 月額試算（使用量ベース、§10.2 の前提を実測で置換）
+
+**算入範囲**: CPU 秒・RAM GB-h・storage GB-月の PAYG 単価（CPU $0.0385/CPU-h、RAM $0.021875/GB-h、hot $0.000683/GB-h、cold $0.000027/GB-h）。**未算入**: egress（現時点で非計量とされるが将来不明）、税、checkpoint の保持（課金サイズ不明）、warm 待機・起動の端数、Sprite 作成/復元に要する時間の課金、cold からの復元で増える wall。
+
+前提: 900〜1,030 lane 時/月、同時 7 lane、Cargo 時間は 2〜7%（18〜72 h）、lane あたり 34 GB（support グループ分のみ。全 workspace は未測定で増える）。S1 = ビルド/テストのみ Sprite（agent loop はローカル）、S2 = lane 時間中ずっと Sprite active（常時消費 0.15 CPU・1.0 GB は**未実測の仮定**）。**CPU 時間は「ローカルの Cargo 時間 × 平均 3 コア」という仮定**で、実測の Sprite/ローカル比 1.6〜1.9 を build 分に掛けると、S1 高・S2 高の build CPU は 216 CPU-h → 約 346〜410 CPU-h（月約 $5〜7.5 増）になる。**変わるのは予算の区分（$100 / $200 との大小）ではなく金額の端数**だが、S2 高は常時分 約 154 h と合わせて約 500〜565 CPU-h となり、Adventurer の CPU 枠 450 h を超え得る（超過 約 50〜115 h ＝ $2〜4.4）。以下の表は、この補正を入れない値。
+
+| | 月使用量 | PAYG compute |
+|---|---|---:|
+| S1 低 / 高 | CPU 54 / 216 h、RAM 160 / 1,300 GB-h | $5.6 / $36.8 |
+| S2 低 / 高 | CPU 190 / 370 h、RAM 1,060 / 2,330 GB-h | $30.5 / $65.2 |
+
+storage は保持条件で分かれる（7 環境 × 34 GB = 238 GB-月。cold $0.0194/GB-月、hot $0.492/GB-月）:
+
+| 保持条件 | storage | S1 低〜高 合計 | S2 低〜高 合計 |
+|---|---:|---:|---:|
+| 7 環境・全期間 cold | $4.6 | **$10〜41** | **$35〜70** |
+| 7 環境・全期間 hot | $117 | $123〜154 | $148〜182 |
+| §10.2 の close 後 7 日保持（約 66 環境 × 34 GB = 2,244 GB-月）・全 cold | $43.6 | $49〜80 | $74〜109（S2 高 約 $109） |
+| 同・全 hot | 約 $1,103 | 約 $1,109 以上 | 約 $1,134 以上 |
+
+**判定（条件付き）**: 算入範囲（上記）に限り、**7 環境を全期間 cold で保持できるなら $100・$200 に収まる**。全期間 hot では S1 で $100 超、S2 高で $200 近傍（$182）。66 環境を cold 保持すると S2 高は約 $109 で $100 を超える（$200 内）。66 環境を hot にすると $200 を大きく超える。**したがって判定は storage の tier と保持環境数に依存する**。重要な未確認: **hot から cold への移行条件・課金開始タイミングは確認できていない**（上記 87 s は checkpoint の**復元**時間であって tier 移行ではない。cold 保持の費用は「cold 単価が適用される」前提の試算）。
+
+**サブスクリプションプランとの比較（加入操作はしていない）**: 公式 changelog の Adventurer $20（CPU 450 h / RAM 1,800 GB-h / storage 50 GB-月 / 同時 20）、Veteran $50（800 h / 3,200 GB-h / 100 GB-月 / 50）、Hero $100（1,200 h / 4,800 GB-h / 150 GB-月 / 100）。月額は含有量付きの基本料で、超過は標準単価で上乗せ、cap にならず繰り越しは不明。下は同じ使用量での「基本料 + 超過」。
+
+| compute 使用量 | PAYG | Adventurer（基本 $20 + 超過） | Veteran（基本 $50 + 超過） | Hero（基本 $100 + 超過） |
+|---|---:|---:|---:|---:|
+| S1 低（54 h / 160 GB-h） | $5.6 | $20.00 + $0 = $20.00 | $50.00 | $100.00 |
+| S1 高（216 / 1,300） | $36.8 | $20.00 + $0 = $20.00 | $50.00 | $100.00 |
+| S2 低（190 / 1,060） | $30.5 | $20.00 + $0 = $20.00 | $50.00 | $100.00 |
+| S2 高（370 / 2,330） | $65.2 | $20.00 + **RAM 超過 $11.59**（530 GB-h）= $31.59 | $50.00 | $100.00 |
+
+storage（238 GB-月、枠は Adventurer 50 / Veteran 100 / Hero 150 GB-月）を**枠が同じ tier で差し引かれると仮定した場合**の超過分: cold は PAYG $4.6 に対し Adventurer $3.7 / Veteran $2.7 / Hero $1.7、hot は PAYG $117 に対し Adventurer $92.5 / Veteran $67.9 / Hero $43.3。**storage 枠が hot/cold どちらで評価されるか、checkpoint を含むかは未確認**。総額（compute + storage。Adventurer/Veteran/Hero は上記の storage 枠仮定を含む）:
+
+| 総額（7 環境） | PAYG | Adventurer | Veteran | Hero |
+|---|---:|---:|---:|---:|
+| S1 低・cold | $10 | $23.7 | $52.7 | $101.7 |
+| S1 高・cold | $41 | $23.7 | $52.7 | $101.7 |
+| S2 低・cold | $35 | $23.7 | $52.7 | $101.7 |
+| S2 高・cold | $70 | $35.2 | $52.7 | $101.7 |
+| S1 低・hot | $123 | $112.5 | $117.9 | $143.3 |
+| S2 高・hot | $182 | $124.0 | $117.9 | $143.3 |
+
+**現行の新規加入可否は未確認**（sprites.dev/pricing には Free/PAYG/Enterprise のみで、changelog の数値との整合は未検証）。**以下の順位は、上の 7 環境の総額表の 6 行から直接読み取れる範囲に限る**（66 環境や、表にない hot の行へは一般化しない）:
+- **cold**: S1 低だけは PAYG が最安（$10 対 Adventurer $23.7）。S1 高・S2 低・S2 高では Adventurer が最安（それぞれ PAYG 比 $17.7・$11.5・$34.6 安い）。
+- **hot**（**storage 枠が同じ tier で差し引かれるという未確認の仮定の下で**）: S1 低は Adventurer が最安（$112.5。PAYG $123、Veteran $117.9）、S2 高は Veteran が最安（$117.9。Adventurer $124.0、Hero $143.3、PAYG $182）。
+- **Hero はどの行でも最安にならない**。
+- CPU 1.6〜1.9 倍の補正（上記）を入れても、この 6 行の順位は変わらない（PAYG は +$2〜7.5、S2 高の Adventurer は CPU 超過 $2〜4.4 が加わるのみ。S2 高・hot では Veteran との差が $6.1 から $8〜10.6 に広がる）。
+
+**PAYG で開始する理由は、どれかが「安い」ことではなく、判断に必要な次の 3 点が未確認なこと**: (1) 現行プランに新規加入できるか、(2) storage 枠がどの tier（hot/cold）に適用されるか、(3) 実際の使用量（CPU-h、RAM GB-h、storage GB-月と tier、保持環境数）。加入は金額 cap にならず、枠が余る月は基本料が無駄になる。**ただし表の範囲で PAYG を選ぶと、最安の選択より割高になり得る**（S2 高で、cold は Adventurer 比で約 $35/月、hot は Veteran 比で約 $64/月。S1 高・cold でも約 $18/月）。逆に、枠が余るのに加入した場合の損は S1 低・cold で約 $13/月（Adventurer $23.7 対 PAYG $10.2）。
+
+**切り替えの手順**: (a) 加入できるかと storage 枠の適用 tier を確認する。(b) 実際の使用量（`fly billing usage --by sprite`）から、**PAYG の継続を含む全候補（Adventurer / Veteran / Hero）の月額総額（基本料 + 超過 + storage）を計算して比べ、最小のものを選ぶ**。請求総額が $20 を超えたかどうかは判断基準にしない。
+
+### 11.4 推奨
+
+- **evorch の build/test を載せる主要な実行環境としては、現時点では推奨しない（保留）**。費用は問題ない（PoC 全体で約 $1〜2、月額は保持条件次第で $10〜180 超）が、cold build の wall が 13〜73 分でばらつき（CI の `tests (support 1/1)` は cache 復元込みで 12〜19 分、cache-save の cold 級でも最大 31 分）、実効 RAM 不足による I/O 律速、再マウントによるジョブ強制終了、テスト失敗（未調査）、Tasks hold 必須という運用上の落とし穴がある。
+- 使う場合の条件: 並列度は 4 以下、`target` の cache は cold 保持、重い job は detached + Tasks hold + 結果ファイル回収（exec セッション依存にしない）、checkpoint は定期的に作り復元時間（32 GB で 87 s）を織り込む。cache の lane 間再利用（雛形 checkpoint の複製）と cold tier 移行条件は未検証。
+
+### 11.5 §10.4 最小設計案への修正点
+
+1. **tool dispatch / 実行**: 長時間コマンドは flyctl/API の exec セッションに依存させず、Sprite 内で detached 起動 + Tasks API hold（5 分 expiry、60 s heartbeat、終了時 DELETE）+ 結果ファイル回収にする。接続断・再マウント後は lane 復旧で再実行できる設計にする。
+2. **egress（§10.4 の「現行の既定 deny を remote 側で強制」を修正）**: **制限はかけず（`rules: []`）通信先を記録する方針**に変更。記録は Sprite 内の常駐 `tcpdump`（DNS + TCP SYN）を lane 開始時に起動し、lane close 時にホストへ回収して通信先一覧にする。Sprites の policy は DNS allow/deny のみで監査ログが無く、tcpdump は lane 内から停止・改ざんできるため、**改ざん耐性のある監査ではなく、非 TCP や DNS なしの通信も網羅しない**ことを明記する。既定イメージの models.dev 等、lane が起動していない通信先も出る。
+3. **close・費用**: §10.4 の「費用 API 未確認」を更新。`flyctl billing usage --by sprite` / `billing alert set` が使える（反映は数時間遅れ、alert はメールのみで停止しない）。停止は lane 側の destroy/idle 管理で担保し、PAYG に金額 cap が無い前提で `ask_user` による継続確認を残す。
+4. **cache（§10.5）**: lane あたり実測 34 GB（support 群のみ）。hot 常時保持は 7 lane で $117/月、close 後 7 日保持（約 66 環境）を cold 保持しても約 $44/月なので、**idle の lane の cold 化と削除ポリシー（cold tier への移行条件・課金の確認を含む）を前提**にし、`target` 全体の保持か registry のみの保持かは再評価する。checkpoint は作成が秒単位だが、一覧にサイズが出ず課金サイズは不明。
+5. **snapshot**: 測定できたのは「**公開済みの固定 SHA（`e4a7163d`）を Sprite 内で匿名 https clone して取得できた（5 s）**」ことだけ。§10.4 の片方向 snapshot（lane に結び付く**未 push の branch HEAD** を起点とする）を置き換えるものではなく、未 push の HEAD は clone では届かないため、その経路は引き続き別途設計が必要。認証は flyctl のホストログイン（`flyctl sprites`）。`sprite` CLI は別 token が必要なので採用しない。
+6. **未検証**: テスト失敗（8 CPU・4 CPU 相当とも）の原因、cache の lane 間複製、全 workspace の cache 容量、実効 RAM が変動する原因（balloon 疑い）、1 時間超 idle 後の復帰、cold tier 移行条件と storage 枠の評価 tier、現行の新規加入可否。
