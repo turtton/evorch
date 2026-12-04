@@ -111,7 +111,7 @@ impl Respond for Channel {
         let number = |key: &str| query.get(key).and_then(|v| v.parse::<u64>().ok());
         let limit = number("limit").unwrap_or(50) as usize;
         let mut all = self.0.lock().unwrap().clone();
-        all.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        all.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let page: Vec<Value> = all
             .into_iter()
             .filter(|(id, _)| number("before").is_none_or(|before| *id < before))
