@@ -631,6 +631,7 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool, se
     let work =
         ScriptedResponse::tool_call("scheduled-work", MODEL, 0, "scheduled-read", "read", ["{}"]);
     let after_work = text("scheduled work complete");
+    let next_turn = text("next normal turn");
     if route == ReminderRoute::Running {
         w.mock.enqueue(vec![
             ScriptedResponse::tool_call(
@@ -806,6 +807,26 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool, se
             .unwrap()
             .iter()
             .any(|m| m["tool_call_id"] == "scheduled-read")
+    );
+    // The next ordinary turn is a plain append: it keeps the reminder input, the tool
+    // result and everything before them, and a later turn adds no second reminder input.
+    w.mock.enqueue(vec![next_turn]);
+    w.runtime
+        .send_message(w.run, "ordinary follow-up".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    let after = w.requests();
+    assert_eq!(after.len(), first + 3);
+    let follow_up = after[first + 2]["messages"].as_array().unwrap();
+    assert_eq!(follow_up.last().unwrap()["content"], "ordinary follow-up");
+    assert_eq!(
+        follow_up
+            .iter()
+            .filter(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("[Scheduled ")))
+            .count(),
+        1
     );
     for pair in after.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();

@@ -72,9 +72,15 @@ fn series(r: &Row<'_>, project: &str, thread: &str) -> Option<ReminderSeries> {
         if first_project != project || first_thread != thread || first_series != id {
             return None;
         }
+        let index: u32 = r.get(18).ok()?;
+        // A delivery row's id is fixed by its series and start index; any other pairing
+        // refers to some other series' row.
+        if r.get::<_, String>(0).ok()? != series_row_id(&id, index) {
+            return None;
+        }
         Some(SeriesRow {
             series_id: id.clone(),
-            index: r.get(18).ok()?,
+            index,
             schedule: ReminderSchedule::decode(&recurrence).ok()?,
             covered_end_index: r.get(19).ok()?,
             covered_last_due_ns: r.get(20).ok()?,
@@ -413,10 +419,15 @@ pub(crate) fn cancel(
     human: bool,
 ) -> Result<Reminder, StorageError> {
     let tx = immediate(conn)?;
+    // The same project and registrant authority applies to the registration and to
+    // whichever row of its series is actually cancelled.
+    let allowed = |r: &Reminder| {
+        r.project_id == project
+            && r.thread_id == thread
+            && (human || matches!(r.creator, ReminderCreator::Agent { .. }))
+    };
     let r = get(&tx, thread, id)?
-        .filter(|r| {
-            r.project_id == project && (human || matches!(r.creator, ReminderCreator::Agent { .. }))
-        })
+        .filter(allowed)
         .ok_or_else(|| reject("unknown_reminder"))?;
     let target = match &r.series {
         None => r,
@@ -427,16 +438,17 @@ pub(crate) fn cancel(
         Some(_) => {
             let row: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM reminders WHERE series_id=?1
-                 ORDER BY state IN ('scheduled','pending') DESC,series_index DESC LIMIT 1",
-                    [id],
+                    "SELECT id FROM reminders WHERE series_id=?1 AND project_id=?2 AND thread_id=?3
+                       AND (?4 OR creator_kind='agent')
+                     ORDER BY state IN ('scheduled','pending') DESC,series_index DESC LIMIT 1",
+                    params![id, project, thread, human],
                     |row| row.get(0),
                 )
                 .optional()?;
             match row {
-                Some(row) if row != id => {
-                    get(&tx, thread, &row)?.ok_or_else(|| reject("unknown_reminder"))?
-                }
+                Some(row) if row != id => get(&tx, thread, &row)?
+                    .filter(allowed)
+                    .ok_or_else(|| reject("unknown_reminder"))?,
                 _ => r,
             }
         }

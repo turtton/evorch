@@ -744,7 +744,7 @@ fn recovery_and_a_rewound_clock_consume_at_least_the_promoted_occurrence() {
     for (return_at, covered, next) in [
         (12 * HOUR + 40 * 60_000_000_000, 4, Some(13 * HOUR)),
         (14 * HOUR, 5, None),
-        (9 * HOUR + 5, 1, Some(10 * HOUR)),
+        (9 * HOUR - 5, 1, Some(10 * HOUR)),
     ] {
         let db = Db::new();
         let storage = db.open();
@@ -923,6 +923,76 @@ fn cancelling_a_series_ends_it_whichever_commits_first() {
         cancel(&agent.id, true).unwrap().state,
         ReminderState::Cancelled
     );
+}
+
+// Given: an agent series whose pending row was altered to another project, to another
+//        registrant, or to a row id its series does not produce
+// When: the agent cancels the series by its registration id (the first two cases)
+// Then: that row and its unread outbox row are left untouched; a row id that does not
+//       match its series is listed as unreadable series data
+#[test]
+fn cancelling_a_series_never_updates_a_row_outside_its_project_or_authority() {
+    for case in ["project", "registrant", "row id"] {
+        let db = Db::new();
+        let storage = db.open();
+        let h = storage.handle();
+        db.thread("t");
+        let first = add_series(
+            &h,
+            agent_series("t", "agent", "run-a", ReminderEnd::Count(4)),
+            0,
+        )
+        .unwrap();
+        deliver(&h, "t", HOUR + 500);
+        h.promote_due_reminders_page(2 * HOUR, false).unwrap();
+        let next = format!("{}-2", first.id);
+        assert_eq!(row_of(&db, &next).0, "pending");
+        let sql = db.sql();
+        match case {
+            "project" => sql.execute("UPDATE reminders SET project_id='other' WHERE id=?1", [&next]),
+            "registrant" => sql.execute(
+                "UPDATE reminders SET creator_kind='human',creator_run_id=NULL,creator_role=NULL WHERE id=?1",
+                [&next],
+            ),
+            _ => sql.execute("UPDATE reminders SET series_index=7 WHERE id=?1", [&next]),
+        }
+        .unwrap();
+        let target = next.as_str();
+        let before = row_of(&db, target);
+        let revision = |id: &str| -> i64 {
+            sql.query_row("SELECT revision FROM reminders WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let revision_before = revision(target);
+
+        if case != "row id" {
+            let result = h.cancel_reminder("project".into(), "t".into(), first.id.clone(), false);
+            assert_eq!(
+                result,
+                Err(StorageError::ReminderRejected("already_delivered"))
+            );
+            assert_eq!(row_of(&db, target), before);
+            assert_eq!(revision(target), revision_before);
+            assert_eq!(
+                db.count("SELECT COUNT(*) FROM lane_notifications WHERE state='obsolete'"),
+                0
+            );
+            assert_eq!(
+                db.count("SELECT COUNT(*) FROM lane_notifications WHERE state='pending' AND reminder_id IS NOT NULL"),
+                1
+            );
+        }
+        let listed = Database::open(&db.config)
+            .unwrap()
+            .reminder_page("project", "t", true, None, 50)
+            .unwrap();
+        if case == "row id" {
+            let stray = listed.iter().find(|r| r.id == next).unwrap();
+            assert!(matches!(stray.series, Some(ReminderSeries::Invalid { .. })));
+        }
+    }
 }
 
 // Given: a poisoned series row (unreadable rule), a derived row with no first row, a row
