@@ -74,6 +74,12 @@ pub fn samples() -> AreaSamples {
                 "get_live_usage",
                 json!({"operation_id": "op-5", "range": "last30_days", "filter": {"provider": "openai", "model": "gpt"}}),
             ),
+            query(
+                "list_usage_requests",
+                json!({"operation_id": "op-6", "range": "last7_days", "filter": {
+                    "project": "project-1", "provider": "openai", "model": "gpt"},
+                    "run": "run-1", "status": "failed", "page": {"cursor": "cursor-1", "limit": 100}}),
+            ),
             query("get_provider_quotas", json!({})),
         ],
         ui_events: vec![
@@ -148,6 +154,21 @@ pub fn samples() -> AreaSamples {
                     "latest": {"tokens_per_second_x10": 333, "ttft_ms": null},
                     "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
                     "wall_ms": 12_345, "running": false}}),
+            ),
+            reply(
+                "usage_requests",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "items": [{
+                        "request_id": "req-1", "at_ms": 1700000000000u64,
+                        "local_time": "2026-01-07 12:34:56", "thread": "thr-1", "run": "run-1",
+                        "provider": "openai", "profile": "work", "model": "gpt",
+                        "role": "worker", "purpose": "agent", "failed": false,
+                        "finish_reason": "stop", "service_tier": "priority", "usage_reported": true,
+                        "reasoning_tokens": 50, "ttft_ms": 800, "duration_ms": 4_000,
+                        "tokens_per_second_x10": 500,
+                        "context": {"tokens": 12_000, "source": "provider_context"},
+                        "usage": priced_totals()}],
+                    "next_cursor": "cursor-2"}}),
             ),
             reply(
                 "live_usage",

@@ -495,3 +495,201 @@ fn a_usage_commit_is_announced_after_the_rows_are_visible_and_only_when_the_writ
         .unwrap();
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
+
+fn page<'a>(
+    database: &Database,
+    day: &'a str,
+    configure: impl FnOnce(&mut storage::usage::UsageRequestPageQuery<'a>),
+) -> (Vec<String>, bool) {
+    let mut query = storage::usage::UsageRequestPageQuery {
+        from_day: day,
+        to_day: day,
+        limit: 2,
+        ..Default::default()
+    };
+    configure(&mut query);
+    let (rows, more) = database.usage_requests_page(&query).unwrap();
+    (
+        rows.into_iter().map(|row| row.record.request_id).collect(),
+        more,
+    )
+}
+
+#[test]
+fn a_request_page_follows_an_exclusive_keyset_newest_first_and_never_repeats_a_row() {
+    // Given: five requests, three of them in the same nanosecond (ordered by id), one failed.
+    let temp_dir = TempDir::new().unwrap();
+    let config = config(&temp_dir);
+    let storage = Storage::open(config.clone()).unwrap();
+    let handle = storage.handle();
+    let base = SystemTime::now();
+    let mut failed = record("c", base, None);
+    failed.status = UsageStatus::Failed;
+    failed.failure = Some("Timeout".into());
+    handle
+        .record_usage_requests(vec![
+            record("a", base - Duration::from_secs(2), Some(0.1)),
+            record("b", base - Duration::from_secs(1), Some(0.1)),
+            failed,
+            record("d", base, Some(0.1)),
+            record("e", base, Some(0.1)),
+        ])
+        .unwrap();
+    let database = Database::open_unchecked(&config).unwrap();
+    let day = database.usage_local_today().unwrap();
+    let at = |id: &str| {
+        database
+            .usage_requests_between(0, i64::MAX)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap()
+            .record
+            .at_ns
+    };
+
+    // When: the pages are read one after another by the last row of the page before.
+    let (first, more) = page(&database, &day, |_| {});
+    assert_eq!(
+        (first.as_slice(), more),
+        (["e".into(), "d".into()].as_slice(), true)
+    );
+    let (second, more) = page(&database, &day, |query| query.before = Some((at("d"), "d")));
+    assert_eq!(
+        (second.as_slice(), more),
+        (["c".into(), "b".into()].as_slice(), true)
+    );
+
+    // And: a request that arrives meanwhile does not move the page that follows.
+    handle
+        .record_usage_requests(vec![record("z", base + Duration::from_secs(5), Some(0.1))])
+        .unwrap();
+    let (third, more) = page(&database, &day, |query| query.before = Some((at("b"), "b")));
+
+    // Then: the pages are disjoint, complete and the end is told.
+    assert_eq!((third.as_slice(), more), (["a".into()].as_slice(), false));
+    let (newest, _) = page(&database, &day, |_| {});
+    assert_eq!(newest, ["z", "e"]);
+
+    // And: Failed keeps the failed rows only; a limit larger than the rows reads them all.
+    let (failed, more) = page(&database, &day, |query| query.failed_only = true);
+    assert_eq!((failed.as_slice(), more), (["c".into()].as_slice(), false));
+    storage.close();
+}
+
+#[test]
+fn a_request_page_applies_the_owner_run_and_attribute_conditions() {
+    // Given: requests of two runs, bound to two threads of two projects, by two roles.
+    let temp_dir = TempDir::new().unwrap();
+    let config = config(&temp_dir);
+    let storage = Storage::open(config.clone()).unwrap();
+    let handle = storage.handle();
+    let now = SystemTime::now();
+    let mut other = record("other", now - Duration::from_secs(1), Some(0.1));
+    other.run_id = Some("run-2".into());
+    other.role = Some("reviewer".into());
+    other.model = "gpt-other".into();
+    let mut unowned = record("unowned", now - Duration::from_secs(2), Some(0.1));
+    unowned.run_id = None;
+    handle
+        .record_usage_requests(vec![record("mine", now, Some(0.1)), other, unowned])
+        .unwrap();
+    assert!(handle.try_attribute_usage_runs(vec![
+        RunAttribution {
+            run_id: "run-1".into(),
+            thread_id: "thread-1".into(),
+            project_id: Some("project-1".into()),
+        },
+        RunAttribution {
+            run_id: "run-2".into(),
+            thread_id: "thread-2".into(),
+            project_id: Some("project-2".into()),
+        },
+    ]));
+    let database = Database::open_unchecked(&config).unwrap();
+    let day = database.usage_local_today().unwrap();
+    let ids = |configure: fn(&mut storage::usage::UsageRequestPageQuery<'_>)| {
+        let mut ids = page(&database, &day, |query| {
+            query.limit = 10;
+            configure(query);
+        })
+        .0;
+        ids.sort();
+        ids
+    };
+    let runs = ["run-2".to_owned(), "other-run".to_owned()];
+
+    // Then: each condition narrows the same way the summary's predicate does, and a
+    // request without an owner matches no project.
+    assert_eq!(ids(|_| {}), ["mine", "other", "unowned"]);
+    assert_eq!(ids(|q| q.project_id = Some("project-1")), ["mine"]);
+    assert_eq!(ids(|q| q.run_id = Some("run-2")), ["other"]);
+    assert_eq!(ids(|q| q.model = Some("gpt-other")), ["other"]);
+    assert_eq!(ids(|q| q.role = Some("worker")), ["mine", "unowned"]);
+    assert_eq!(
+        ids(|q| q.purpose = Some("compaction")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        page(&database, &day, |q| q.run_ids = Some(&runs)).0,
+        ["other"]
+    );
+    assert_eq!(
+        page(&database, &day, |q| {
+            q.run_ids = Some(&[]);
+        })
+        .0,
+        Vec::<String>::new()
+    );
+    storage.close();
+}
+
+#[test]
+fn a_request_page_does_not_see_rows_a_roll_up_moved_and_its_cursor_still_works() {
+    // Given: an old request, a recent one and a cursor on the recent one.
+    let temp_dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        usage_retention_days: 30,
+        ..config(&temp_dir)
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(40 * 86_400);
+    storage
+        .handle()
+        .record_usage_requests(vec![
+            record("old", old, Some(0.1)),
+            record("recent", now, Some(0.1)),
+        ])
+        .unwrap();
+    let database = Database::open_unchecked(&config).unwrap();
+    let today = database.usage_local_clock().unwrap().today;
+    let wide = |database: &Database, before: Option<(i64, &str)>| {
+        let query = storage::usage::UsageRequestPageQuery {
+            from_day: "0000-01-01",
+            to_day: &today,
+            before,
+            limit: 10,
+            ..Default::default()
+        };
+        database
+            .usage_requests_page(&query)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|row| row.record.request_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(wide(&database, None), ["recent", "old"]);
+    let recent_at = system_time_to_ns(now).unwrap();
+
+    // When: maintenance moves the old row into the daily totals.
+    storage.handle().checkpoint_now().unwrap();
+    let database = Database::open_unchecked(&config).unwrap();
+
+    // Then: the old row is no longer listed, and the page after the cursor is empty
+    // rather than failing.
+    assert_eq!(wide(&database, None), ["recent"]);
+    assert!(wide(&database, Some((recent_at, "recent"))).is_empty());
+    storage.close();
+}

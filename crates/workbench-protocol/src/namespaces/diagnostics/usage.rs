@@ -12,8 +12,9 @@
 //! [`ReadOutcome`]: super::ReadOutcome
 use super::{UsageRange, UsageTotals};
 use crate::{
-    ids::{OperationId, ProjectId, RunId, ThreadId},
-    limits::MAX_NAME_BYTES,
+    ids::{OperationId, PageCursor, ProjectId, RunId, ThreadId},
+    limits::{MAX_NAME_BYTES, MAX_PAGE_SIZE},
+    queries::PageRequest,
     validation::{ValidationError, check_count, check_line},
 };
 use serde::{Deserialize, Serialize};
@@ -339,5 +340,160 @@ impl UsageChange {
             });
         }
         Ok(())
+    }
+}
+
+// ---- request events -----------------------------------------------------------
+
+/// Which requests the request log lists, on top of the filter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageRequestStatus {
+    #[default]
+    All,
+    /// Only the attempts that failed.
+    Failed,
+}
+
+/// One page of the log of retained requests, newest first.
+///
+/// The conditions are the ones of the usage summary: the period, the [`UsageFilter`] (one
+/// predicate for every usage read, a thread counting the last [`THREAD_USAGE_DAYS`] days),
+/// and, on top, one run and whether only the failed attempts are listed. A request that a
+/// roll-up already folded into a day is not listed: a rolled-up day keeps no request.
+///
+/// Each page is a read operation of its own, named by `operation_id`: the same id with the
+/// same request (cursor included) answers the same page again. `page.cursor` is the
+/// `next_cursor` of the page before and is valid only for the same conditions: another
+/// condition, a cursor the core no longer holds (it keeps a bounded number, and none
+/// survives a restart) or one it never issued is a `Conflict`, to be answered by asking
+/// for the first page again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetUsageRequests {
+    pub operation_id: OperationId,
+    pub range: UsageRange,
+    #[serde(default, skip_serializing_if = "UsageFilter::is_empty")]
+    pub filter: UsageFilter,
+    /// Only the requests of this run (the run alone, not the runs it started).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+    #[serde(default)]
+    pub status: UsageRequestStatus,
+    #[serde(default)]
+    pub page: PageRequest,
+}
+
+/// Where the context figure of a request comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageContextSource {
+    /// The context the provider reported as occupied when the request ended.
+    ProviderContext,
+    /// No such report: the input the provider reported for this successful request, the
+    /// cached part included.
+    ReportedInput,
+}
+
+/// The context a request ran with, and what says so. A request that has neither a reported
+/// context nor reported input (a failed attempt, or one whose provider reported no usage)
+/// has none: a placeholder zero is not a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRequestContext {
+    pub tokens: u64,
+    pub source: UsageContextSource,
+}
+
+/// One retained request of the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRequestEvent {
+    pub request_id: String,
+    /// When the request ended, in Unix milliseconds.
+    pub at_ms: u64,
+    /// The same moment on the ledger's local clock, `YYYY-MM-DD HH:MM:SS`.
+    pub local_time: String,
+    /// The thread that owns the run, if the ledger knows it (it can be bound after the
+    /// request was recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub model: String,
+    /// The agent role that made the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    pub failed: bool,
+    /// Why a failed attempt failed (the ledger's label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// `false` when the provider reported no usage: the token counts are then placeholder
+    /// zeros and the cost is unknown.
+    pub usage_reported: bool,
+    /// The reasoning part of the output, when the provider broke it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    /// Output tokens over the whole duration, in tenths of a token/s, as
+    /// [`RequestTiming::tokens_per_second_x10`] defines it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second_x10: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<UsageRequestContext>,
+    /// This request alone, counted as the usage summary counts a request (`requests` is 1):
+    /// its tokens, its recorded cost and, in `current`, the same request at the prices in
+    /// force when the page was read. The two costs read like the summary's.
+    pub usage: UsageTotals,
+}
+
+impl UsageRequestEvent {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("request_id", &self.request_id, MAX_NAME_BYTES, false)?;
+        check_line("local_time", &self.local_time, 32, false)?;
+        check_line("provider", &self.provider, MAX_NAME_BYTES, true)?;
+        check_line("model", &self.model, MAX_NAME_BYTES, true)?;
+        for (field, value) in [
+            ("profile", &self.profile),
+            ("role", &self.role),
+            ("purpose", &self.purpose),
+            ("failure", &self.failure),
+            ("finish_reason", &self.finish_reason),
+            ("service_tier", &self.service_tier),
+        ] {
+            if let Some(value) = value {
+                check_line(field, value, MAX_NAME_BYTES, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One page of [`GetUsageRequests`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRequestPage {
+    /// Newest first; at most the requested page size.
+    pub items: Vec<UsageRequestEvent>,
+    /// Present when older requests follow. Opaque: valid only for the same conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<PageCursor>,
+}
+
+impl UsageRequestPage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("items", self.items.len(), MAX_PAGE_SIZE as usize)?;
+        self.items.iter().try_for_each(UsageRequestEvent::validate)
     }
 }

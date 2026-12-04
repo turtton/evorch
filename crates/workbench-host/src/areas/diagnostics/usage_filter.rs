@@ -12,7 +12,7 @@ use super::{day_label, day_number};
 use crate::queries::storage_error;
 use storage::{
     Database,
-    usage::{UsageDailyRow, UsageRequestRow},
+    usage::{UsageDailyRow, UsageRequestPageQuery, UsageRequestRow},
 };
 use workbench_protocol::{
     errors::WorkbenchError,
@@ -73,6 +73,33 @@ impl Resolved {
             runs,
             thread_floor,
         })
+    }
+
+    /// The runs of the chosen thread; `None` when no thread is chosen.
+    pub(super) fn thread_runs(&self) -> Option<Vec<String>> {
+        self.runs
+            .as_ref()
+            .map(|runs| runs.iter().cloned().collect())
+    }
+
+    /// The first day a retained request counts, given the first day of the period: a thread's
+    /// requests are counted from [`THREAD_USAGE_DAYS`] days back at the earliest.
+    pub(super) fn first_day<'a>(&'a self, from: &'a str) -> &'a str {
+        match &self.thread_floor {
+            Some(floor) if floor.as_str() > from => floor,
+            _ => from,
+        }
+    }
+
+    /// Sets on a page query the conditions that are columns of a request: the project, the
+    /// provider, the model, the role and the purpose (the same as [`Self::request`] tests).
+    pub(super) fn narrow<'a>(&'a self, query: &mut UsageRequestPageQuery<'a>) {
+        let filter = &self.filter;
+        query.project_id = filter.project.as_ref().map(ProjectId::as_str);
+        query.provider = filter.provider.as_deref();
+        query.model = filter.model.as_deref();
+        query.role = filter.role.as_deref();
+        query.purpose = filter.purpose.as_deref();
     }
 
     fn is_all(&self) -> bool {

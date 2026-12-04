@@ -1,0 +1,173 @@
+//! Manual host-side performance harness for the usage reads. Never asserts on wall-clock time.
+//! Run with `cargo test --release --offline -p workbench-host --test usage_requests_measure
+//! -- --ignored --nocapture`. Only synthetic TempDir data is used: `USAGE_MEASURE_ROWS` (default
+//! 100000) requests spread over the last 90 days.
+//!
+//! One run prints one line, `RESULT summary_ms=.. first_page_ms=.. next_page_ms=..`: a read
+//! is the whole `ask, wait for the counted task, ask again` of a client. Each is read once
+//! before it is timed, so the file cache is warm and the second is the one measured.
+#[path = "memory_reads/support.rs"]
+mod support;
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use storage::usage::{UsageRequestRecord, UsageStatus};
+use support::{World, operation, world_with};
+use workbench_host::areas::{Areas, diagnostics::DiagnosticsArea};
+use workbench_protocol::namespaces::diagnostics::{
+    DiagnosticsQuery, DiagnosticsReply, GetUsageSummary, UsageFilter, UsageRange,
+};
+use workbench_protocol::namespaces::diagnostics::{GetUsageRequests, UsageRequestStatus};
+use workbench_protocol::queries::PageRequest;
+use workbench_protocol::queries::{Query, QueryReply};
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+fn measured_world() -> World {
+    world_with(
+        |config| config.usage_retention_days = 90,
+        |parts| Areas {
+            diagnostics: DiagnosticsArea::from_parts(
+                parts.tasks,
+                parts.projection.source("diagnostics").unwrap(),
+                parts.database,
+                parts.runtime,
+                &parts.storage,
+                90,
+                Default::default(),
+            ),
+            ..Default::default()
+        },
+    )
+}
+
+fn seed(w: &World, rows: usize) {
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let span = 89 * DAY_NS;
+    let writer = w.store.handle();
+    let mut batch = Vec::new();
+    for n in 0..rows {
+        let step = i64::try_from(n).unwrap();
+        let total = i64::try_from(rows).unwrap();
+        let failed = n % 33 == 0;
+        let tick = n as u64;
+        batch.push(UsageRequestRecord {
+            context_tokens: Some(1_000 + tick % 90_000),
+            request_id: format!("request-{n:08}"),
+            at_ns: now - step * span / total,
+            provider: "main".into(),
+            profile: None,
+            model: format!("model-{}", n % 6),
+            run_id: None,
+            parent_run_id: None,
+            role: Some(["Worker", "Reviewer", "Planner"][n % 3].into()),
+            purpose: None,
+            status: if failed {
+                UsageStatus::Failed
+            } else {
+                UsageStatus::Ok
+            },
+            failure: failed.then(|| "Timeout".into()),
+            finish_reason: (!failed).then(|| "stop".into()),
+            input_tokens: 1_000 + tick % 5_000,
+            output_tokens: 200 + tick % 700,
+            cache_read_tokens: 500,
+            cache_write_tokens: 0,
+            reasoning_tokens: None,
+            ttft_ms: Some(300 + tick % 1_500),
+            duration_ms: 2_000 + tick % 9_000,
+            cost_usd: Some(0.01),
+            usage_reported: true,
+            service_tier: None,
+        });
+        if batch.len() == 5_000 {
+            writer
+                .record_usage_requests(std::mem::take(&mut batch))
+                .unwrap();
+        }
+    }
+    writer.record_usage_requests(batch).unwrap();
+}
+
+fn summary(w: &World, id: &str) {
+    let outcome = w.read(|| {
+        w.query(Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(
+            GetUsageSummary {
+                operation_id: operation(id),
+                range: UsageRange::Last90Days,
+                filter: UsageFilter::default(),
+            },
+        )))
+    });
+    match outcome {
+        QueryReply::Diagnostics(DiagnosticsReply::Usage(outcome)) => {
+            assert!(outcome.data.is_some(), "the summary is read");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn page(
+    w: &World,
+    id: &str,
+    cursor: Option<workbench_protocol::ids::PageCursor>,
+) -> workbench_protocol::namespaces::diagnostics::UsageRequestPage {
+    let outcome = w.read(|| {
+        w.query(Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(
+            GetUsageRequests {
+                operation_id: operation(id),
+                range: UsageRange::Last90Days,
+                filter: UsageFilter::default(),
+                run: None,
+                status: UsageRequestStatus::All,
+                page: PageRequest {
+                    cursor: cursor.clone(),
+                    limit: 50,
+                },
+            },
+        )))
+    });
+    match outcome {
+        QueryReply::Diagnostics(DiagnosticsReply::UsageRequests(outcome)) => {
+            outcome.data.expect("the page is read")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn ms(at: Instant) -> f64 {
+    at.elapsed().as_secs_f64() * 1000.0
+}
+
+#[test]
+#[ignore = "manual performance measurement"]
+fn measure_usage_reads() {
+    let rows = std::env::var("USAGE_MEASURE_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(100_000);
+    let w = measured_world();
+    seed(&w, rows);
+    summary(&w, "summary-warm");
+    let at = Instant::now();
+    summary(&w, "summary");
+    let summary_ms = ms(at);
+    let warm = page(&w, "first-warm", None);
+    page(&w, "next-warm", warm.next_cursor);
+    let at = Instant::now();
+    let first = page(&w, "first", None);
+    let first_page_ms = ms(at);
+    let at = Instant::now();
+    let next = page(&w, "next", first.next_cursor);
+    let next_page_ms = ms(at);
+    assert_eq!(first.items.len() + next.items.len(), 100);
+    println!(
+        "RESULT rows={rows} summary_ms={summary_ms:.1} first_page_ms={first_page_ms:.1} next_page_ms={next_page_ms:.1}"
+    );
+}

@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
-use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
+use super::{
+    Availability, Feature, FeatureContext, FeatureId, FeatureReply, Navigation, Visibility,
+};
 use crate::core_client::tool_activity::Clock;
 use crate::panes::usage_widgets::{SortColumn, segment};
 use crate::theme::text::{h3, muted};
@@ -39,6 +41,7 @@ mod live;
 pub(crate) mod metrics;
 pub mod quota;
 pub(crate) mod read;
+mod request_events;
 mod run_usage;
 mod thread_usage;
 mod usage;
@@ -72,17 +75,25 @@ enum View {
     #[default]
     Overview,
     Breakdown,
+    Requests,
     Live,
     Context,
 }
 
 impl View {
-    const ALL: [Self; 4] = [Self::Overview, Self::Breakdown, Self::Live, Self::Context];
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Breakdown,
+        Self::Requests,
+        Self::Live,
+        Self::Context,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Breakdown => "Breakdown",
+            Self::Requests => "Request events",
             Self::Live => "Live",
             Self::Context => "Context",
         }
@@ -98,6 +109,7 @@ enum Pending {
     Run(GetRunUsage),
     Live { generation: u64 },
     Choices { generation: u64 },
+    Requests { generation: u64 },
     Context { generation: u64, append: bool },
 }
 
@@ -125,6 +137,8 @@ pub struct DiagnosticsFeature {
     usage: Option<UsageData>,
     usage_due: bool,
     usage_next: Option<Instant>,
+    /// The retained requests of the period, read page by page while their view is drawn.
+    requests: request_events::RequestLog,
     run: Option<RunId>,
     context_read: Read,
     context_request: Option<GetRunContext>,
@@ -174,6 +188,7 @@ impl Default for DiagnosticsFeature {
             usage: None,
             usage_due: true,
             usage_next: None,
+            requests: request_events::RequestLog::default(),
             run: None,
             context_read: Read::default(),
             context_request: None,
@@ -537,6 +552,7 @@ impl DiagnosticsFeature {
         match self.view {
             View::Context => self.context_read.phase(),
             View::Live => self.live_read.phase(),
+            View::Requests => self.requests.phase(),
             _ => self.usage_read.phase(),
         }
     }
@@ -598,6 +614,7 @@ impl DiagnosticsFeature {
         self.live_due = true;
         self.live_asked = None;
         self.live_next = None;
+        self.requests.counting_changed();
     }
 
     /// The `+ Filter` menu and chips, and the note of what a thread condition leaves out,
@@ -666,6 +683,28 @@ impl DiagnosticsFeature {
                     sort: &mut self.sort,
                 },
             );
+        }
+    }
+
+    /// The Request events view: the first page of the retained requests when it is drawn,
+    /// the next one when the end of the rows comes into view, and a row's thread opened on
+    /// a click. Nothing is asked while another view is drawn.
+    fn requests_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
+        self.keep_choices(ctx);
+        if let Some(ask) = self.requests.next_ask(self.range, &self.filter) {
+            let tag = self.tag(Pending::Requests {
+                generation: ask.generation,
+            });
+            ctx.query(
+                tag,
+                Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(ask.request)),
+            );
+        }
+        let outcome = self
+            .requests
+            .render(ui, ctx.cache(), self.basis, !self.filter.is_empty());
+        if let Some((project, thread)) = outcome.open {
+            ctx.navigate(Navigation::SelectThread { project, thread });
         }
     }
 
@@ -887,6 +926,7 @@ impl Feature for DiagnosticsFeature {
         self.live_due = true;
         self.live_asked = None;
         self.live_next = None;
+        self.requests.reset();
         self.forget_context();
         self.context_due = self.run.is_some();
     }
@@ -904,12 +944,14 @@ impl Feature for DiagnosticsFeature {
                 self.thread_usage.read().event(view);
                 self.run_usage.event(view);
                 self.live_read.event(view);
+                self.requests.event(view);
                 self.choices.read().event(view);
             }
             DiagnosticsEvent::UsageChanged { change } => {
                 // The live usage changes with every request; the selected thread's only
                 // when the notice names it, which needs the cache and is decided when asking.
                 self.live_due = true;
+                self.requests.notice();
                 self.thread_usage.notice(change);
                 self.run_usage.notice(change);
             }
@@ -965,6 +1007,9 @@ impl Feature for DiagnosticsFeature {
                     Pending::Choices { generation } => {
                         self.choices.refused(generation, error.message);
                     }
+                    Pending::Requests { generation } => {
+                        self.requests.refused(generation, error.code, error.message);
+                    }
                     Pending::Context { generation, .. } => {
                         self.context_read.fail(generation, error.message);
                     }
@@ -982,6 +1027,10 @@ impl Feature for DiagnosticsFeature {
                         .adopt(summary.range, &summary.to_day, &summary.facets);
                     self.usage = Some(UsageData::new(summary, self.basis));
                 }
+            }
+            (Pending::Requests { generation }, DiagnosticsReply::UsageRequests(outcome)) => {
+                self.requests
+                    .adopt(generation, &outcome.operation, outcome.data);
             }
             (Pending::Choices { generation }, DiagnosticsReply::Usage(outcome)) => {
                 let summary = outcome
@@ -1073,6 +1122,10 @@ impl Feature for DiagnosticsFeature {
             return;
         }
         self.filter_bar(ui, ctx);
+        if self.view == View::Requests {
+            self.requests_view(ui, ctx);
+            return;
+        }
         if self.view == View::Live {
             let now = Instant::now();
             self.keep_choices(ctx);

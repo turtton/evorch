@@ -42,10 +42,11 @@ mod system_stats;
 pub use system_stats::{ByteUsage, MAX_CPU_BASIS_POINTS, SystemStats};
 mod usage;
 pub use usage::{
-    GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
-    MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, MAX_USAGE_FACETS, QuotaWindowUsage,
-    RequestTiming, RootTiming, RunUsage, THREAD_USAGE_DAYS, ThreadUsage, UsageChange, UsageFacets,
-    UsageFilter, UsageModelRef, UsageValue,
+    GetLiveUsage, GetRunUsage, GetThreadUsage, GetUsageRequests, LIVE_USAGE_MINUTES, LaneUsage,
+    LiveUsage, MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, MAX_USAGE_FACETS, QuotaWindowUsage,
+    RequestTiming, RootTiming, RunUsage, THREAD_USAGE_DAYS, ThreadUsage, UsageChange,
+    UsageContextSource, UsageFacets, UsageFilter, UsageModelRef, UsageRequestContext,
+    UsageRequestEvent, UsageRequestPage, UsageRequestStatus, UsageValue,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];
@@ -56,6 +57,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_thread_usage",
     "get_run_usage",
     "get_live_usage",
+    "list_usage_requests",
     "get_provider_quotas",
     "get_setup_summary",
     "list_setup_failures",
@@ -412,6 +414,7 @@ pub enum DiagnosticsQuery {
     GetThreadUsage(GetThreadUsage),
     GetRunUsage(GetRunUsage),
     GetLiveUsage(GetLiveUsage),
+    ListUsageRequests(GetUsageRequests),
     GetProviderQuotas(GetProviderQuotas),
 }
 
@@ -425,6 +428,10 @@ impl DiagnosticsQuery {
             Self::ListSetupFailures(_) | Self::GetSetupSummary(_) => Ok(()),
             Self::GetUsageSummary(query) => query.filter.validate(),
             Self::GetLiveUsage(query) => query.filter.validate(),
+            Self::ListUsageRequests(query) => {
+                query.filter.validate()?;
+                query.page.validate()
+            }
             Self::GetDiagnosticsOperation(_)
             | Self::GetThreadUsage(_)
             | Self::GetRunUsage(_)
@@ -450,6 +457,7 @@ pub enum DiagnosticsReply {
     ThreadUsage(Box<ReadOutcome<ThreadUsage>>),
     RunUsage(Box<ReadOutcome<RunUsage>>),
     LiveUsage(Box<ReadOutcome<LiveUsage>>),
+    UsageRequests(Box<ReadOutcome<UsageRequestPage>>),
     ProviderQuotas(ProviderQuotas),
 }
 
@@ -464,6 +472,7 @@ impl DiagnosticsReply {
             Self::ThreadUsage(outcome) => outcome.validate_with(|_| Ok(())),
             Self::RunUsage(outcome) => outcome.validate_with(|_| Ok(())),
             Self::LiveUsage(outcome) => outcome.validate_with(LiveUsage::validate),
+            Self::UsageRequests(outcome) => outcome.validate_with(UsageRequestPage::validate),
             Self::ProviderQuotas(quotas) => quotas.validate(),
         }
     }
