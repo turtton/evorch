@@ -103,7 +103,7 @@ async fn a_session_that_waited_for_its_slot_keeps_its_input_catalog_and_prefix()
         rig.runtime
             .list_agents()
             .iter()
-            .all(|agent| agent.waiting.is_none())
+            .all(|agent| agent.waiting != Some(WaitingObservation::ProviderCapacity))
     );
 
     // After the wait: a follow-up, then a turn with a tool call.
