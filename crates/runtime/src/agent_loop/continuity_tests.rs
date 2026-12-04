@@ -1263,6 +1263,144 @@ async fn assert_readable_d3_recovery(model_switch: bool, structural: bool) {
     runtime.cancel(run).unwrap();
 }
 
+/// Manual 0e measurement for repeated structural model-switch summaries.
+///
+/// This is intentionally ignored in CI: the output records the current
+/// implementation's result without making the measurement itself a pass/fail
+/// gate. Run with `--ignored --nocapture` to print all four cases.
+#[tokio::test]
+#[ignore = "manual 0e structural re-summary measurement; see output for the acceptance result"]
+async fn measure_repeated_structural_model_switch_resummaries() {
+    const DEFAULT_MAX_SUMMARY_BYTES: u64 = 16_384;
+    const ROUNDS: usize = 8;
+    const CALLS_PER_BATCH: usize = 3;
+    const NOTE_BYTES: usize = 8_192;
+    let mut all_cases_accepted = true;
+
+    for goal_bytes in [512_usize, 4_096] {
+        for with_working_note in [false, true] {
+            let (_dir, storage, runtime, mut state) = stored_fixture().await;
+            let run = state.caller_run_id();
+            state.shared.compaction.summarizer =
+                crate::compaction::policy::SummarizerKindSel::Structural;
+            state.shared.compaction.max_summary_bytes = DEFAULT_MAX_SUMMARY_BYTES;
+            state.context.messages.clear();
+            state.context.push_system("system");
+
+            let goal_prefix = format!("goal-{goal_bytes}-byte-");
+            let goal = format!(
+                "{goal_prefix}{}",
+                "g".repeat(goal_bytes.saturating_sub(goal_prefix.len()))
+            );
+            assert_eq!(goal.len(), goal_bytes);
+            state.context.push_user(&goal);
+
+            if with_working_note {
+                let note_prefix = "working-note-8192-byte-";
+                let note = format!(
+                    "{note_prefix}{}",
+                    "n".repeat(NOTE_BYTES.saturating_sub(note_prefix.len()))
+                );
+                assert_eq!(note.len(), NOTE_BYTES);
+                storage
+                    .handle()
+                    .append_run_ledger(&run.to_string(), &note)
+                    .unwrap();
+            }
+
+            let mut first_failure: Option<(usize, String)> = None;
+            let mut case_accepted = true;
+            for round in 1..=ROUNDS {
+                let batch_markers: Vec<_> = (1..=CALLS_PER_BATCH)
+                    .map(|call| format!("latest-batch-{round:02}-call-{call:02}"))
+                    .collect();
+                let batch_contents: Vec<_> = batch_markers
+                    .iter()
+                    .map(|marker| format!("{marker}: test result: ok. 1 passed; 0 failed."))
+                    .collect();
+                state.context.push_assistant(Message {
+                    role: MessageRole::Assistant,
+                    content: batch_markers
+                        .iter()
+                        .enumerate()
+                        .map(|(index, marker)| ContentBlock::ToolUse {
+                            id: format!("tool-{round:02}-{:02}", index + 1),
+                            name: "read".into(),
+                            input: json!({
+                                "path": format!("measurement/{marker}.txt"),
+                            }),
+                        })
+                        .collect(),
+                });
+                for (index, result) in batch_contents.iter().enumerate() {
+                    state.context.push_tool_result(
+                        format!("tool-{round:02}-{:02}", index + 1),
+                        tools::ToolResult::success(result),
+                    );
+                }
+
+                let outcome = crate::compaction::prepare_model_switch(
+                    &mut state,
+                    "codex/measurement",
+                    true,
+                    None,
+                )
+                .await;
+                let checkpoint = state.context.latest_checkpoint();
+                let checkpoint_bytes = checkpoint
+                    .map(|checkpoint| {
+                        checkpoint
+                            .summary
+                            .content
+                            .iter()
+                            .filter_map(|block| match block {
+                                ContentBlock::Text { text } => Some(text.len()),
+                                _ => None,
+                            })
+                            .sum::<usize>()
+                    })
+                    .unwrap_or_default();
+                let checkpoint_body = checkpoint
+                    .map(|checkpoint| serde_json::to_string(&checkpoint.summary).unwrap())
+                    .unwrap_or_default();
+                let latest_batch_truncated = batch_contents
+                    .iter()
+                    .any(|result| !checkpoint_body.contains(result));
+                case_accepted &= outcome.is_ok() && !latest_batch_truncated;
+
+                match &outcome {
+                    Ok(()) => println!(
+                        "case goal_bytes={goal_bytes} working_note={} round={round} checkpoint_bytes={checkpoint_bytes} latest_batch_truncated={latest_batch_truncated} outcome=success",
+                        if with_working_note { NOTE_BYTES } else { 0 },
+                    ),
+                    Err(error) => {
+                        let error = error.to_string();
+                        println!(
+                            "case goal_bytes={goal_bytes} working_note={} round={round} checkpoint_bytes={checkpoint_bytes} latest_batch_truncated={latest_batch_truncated} outcome=error error={error:?}",
+                            if with_working_note { NOTE_BYTES } else { 0 },
+                        );
+                        first_failure.get_or_insert((round, error));
+                    }
+                }
+            }
+
+            match &first_failure {
+                Some((round, error)) => println!(
+                    "result goal_bytes={goal_bytes} working_note={} first_failure_round={round} first_failure_error={error:?} case_accepted={case_accepted}",
+                    if with_working_note { NOTE_BYTES } else { 0 },
+                ),
+                None => println!(
+                    "result goal_bytes={goal_bytes} working_note={} first_failure=none case_accepted={case_accepted}",
+                    if with_working_note { NOTE_BYTES } else { 0 },
+                ),
+            }
+            all_cases_accepted &= case_accepted;
+            runtime.cancel(run).unwrap();
+        }
+    }
+    println!("overall_acceptance_passed={all_cases_accepted}");
+}
+
 #[derive(Default)]
 struct FailedProtectedSummaryModel(std::sync::Mutex<Vec<Vec<Message>>>);
 
