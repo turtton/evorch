@@ -284,7 +284,7 @@ async fn initial_routing_race_leaves_main_or_dropin_edits_intact() {
         assert_eq!(
             refused.operation.state,
             OperationState::Failed {
-                code: if change == "main" {
+                code: if change == "main" || change == "default" {
                     ErrorCode::StaleRevision
                 } else {
                     ErrorCode::InvalidRequest

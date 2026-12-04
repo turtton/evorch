@@ -222,6 +222,57 @@ impl Config {
         Ok(config)
     }
 
+    /// Whether the layers (the user file with its drop-ins, the environment and command-line
+    /// overrides, with `text` read as the file at `path`) define the provider `name`.
+    ///
+    /// Only the merge is done: nothing is deserialized or checked, so a reference to a provider
+    /// that `text` lacks (a tool description, a route) does not get in the way.
+    ///
+    /// # Errors
+    /// Returns file, syntax or migration errors of a layer, or an error if `path` was not read.
+    pub(crate) fn layers_define_provider(
+        opts: &LoadOptions,
+        path: &Path,
+        text: &str,
+        name: &str,
+    ) -> Result<bool, ConfigError> {
+        let mut merged = migrate::Layer::current(builtin_layer()?);
+        let mut source = FileSource {
+            replacement: Some((path, text)),
+            consumed: false,
+        };
+        if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
+            merge_dir_layer(
+                &mut merged,
+                &dir,
+                USER_MAIN_FILE,
+                &opts.file_overrides,
+                &mut source,
+            )?;
+        }
+        if !source.consumed {
+            return Err(crate::save::invalid_field(
+                &path.display().to_string(),
+                "save target was not loaded; new drop-in files are not supported",
+            ));
+        }
+        if opts.read_env {
+            let vars: BTreeMap<String, String> = match &opts.env {
+                Some(vars) => vars.clone(),
+                None => std::env::vars().collect(),
+            };
+            merged.merge(migrate::Layer::current(env::build_layer(&vars)?));
+        }
+        if let Some(overrides) = &opts.cli_overrides {
+            merged.merge(migrate::Layer::current(overrides.clone()));
+        }
+        Ok(merged
+            .finish()
+            .get("providers")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|providers| providers.contains_key(name)))
+    }
+
     /// Treat this text as the only user layer; never discover home or neighbors.
     ///
     /// # Errors

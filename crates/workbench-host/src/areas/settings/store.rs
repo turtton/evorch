@@ -175,6 +175,57 @@ pub(super) fn revision_of(bytes: &[u8]) -> SettingsRevision {
     SettingsRevision::from_bytes(&Sha256::digest(bytes).into())
 }
 
+impl ConfigStore {
+    /// The revision of the configuration whose file holds `main`: the digest of its bytes, and
+    /// with the `config.d` drop-ins that define providers also theirs (names and bytes, in the
+    /// order they are layered). A provider form shows the merge of those layers, so a drop-in
+    /// of providers that is added, changed or removed makes a form opened before it stale.
+    /// Without such a drop-in the revision is the digest of the file alone, so every other
+    /// drop-in (and the environment, which cannot change in a running core) leaves it as it was.
+    pub(super) fn revision_for(&self, main: &[u8]) -> SettingsRevision {
+        let Ok(entries) = std::fs::read_dir(self.dir.join("config.d")) else {
+            return revision_of(main);
+        };
+        let mut layers: Vec<(PathBuf, Vec<u8>)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml") && path.is_file())
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap_or_else(|_| b"\0unreadable".to_vec());
+                (path, bytes)
+            })
+            .filter(|(_, bytes)| defines_providers(bytes))
+            .collect();
+        if layers.is_empty() {
+            return revision_of(main);
+        }
+        layers.sort();
+        let mut digest = Sha256::new();
+        digest.update(main);
+        for (path, bytes) in layers {
+            digest.update(b"\0config.d\0");
+            digest.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+            digest.update(b"\0");
+            digest.update(bytes);
+        }
+        SettingsRevision::from_bytes(&digest.finalize().into())
+    }
+}
+
+/// Whether a drop-in defines a provider; one that cannot be read as TOML counts, so that it is
+/// never skipped by mistake.
+fn defines_providers(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    match text.parse::<toml::Table>() {
+        Ok(table) => table
+            .get("providers")
+            .is_some_and(|providers| providers.as_table().is_none_or(|table| !table.is_empty())),
+        Err(_) => true,
+    }
+}
+
 fn local_options() -> LoadOptions {
     LoadOptions {
         user_config_dir: Some(PathBuf::from(LOCAL_VIEW_DIR)),
@@ -230,7 +281,7 @@ impl ConfigStore {
     }
 
     pub(super) fn revision(&self) -> Result<SettingsRevision, SaveError> {
-        Ok(revision_of(&self.read()?))
+        Ok(self.revision_for(&self.read()?))
     }
 
     /// The file's text, with the revision of the very bytes it was read from; why it cannot
@@ -241,7 +292,7 @@ impl ConfigStore {
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
             Err(_) => return (revision_of(&[]), Err(SettingsProblem::Unreadable)),
         };
-        let revision = revision_of(&bytes);
+        let revision = self.revision_for(&bytes);
         if bytes.len() > MAX_DOCUMENT_BYTES {
             return (revision, Err(SettingsProblem::DocumentTooLarge));
         }
@@ -303,7 +354,7 @@ impl ConfigStore {
         verified: Option<&crate::issue_submission::VerifiedLocal>,
     ) -> Result<SettingsRevision, SaveError> {
         let current = self.read()?;
-        if &revision_of(&current) != expected {
+        if &self.revision_for(&current) != expected {
             return Err(SaveError::Stale);
         }
         let current_text = String::from_utf8(current)
@@ -319,7 +370,7 @@ impl ConfigStore {
         let discord_before = crate::discord::host::effective_before(&self.dir);
         self.write(text, expected, restart)?;
         crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
-        Ok(revision_of(text.as_bytes()))
+        Ok(self.revision_for(text.as_bytes()))
     }
 
     /// The effective configuration the files hold now (every layer but the project's),
@@ -473,14 +524,14 @@ impl ConfigStore {
                 self.guard_issue_submission(&current, text, save.config(), None)?;
                 self.guard_discord(&current, text, save.config(), None)?;
                 self.write(text, expected, None)?;
-                Ok(revision_of(text.as_bytes()))
+                Ok(self.revision_for(text.as_bytes()))
             },
         )
     }
 
     fn initial_routing_text(&self, expected: &SettingsRevision) -> Result<String, SaveError> {
         let before = self.read()?;
-        if &revision_of(&before) != expected {
+        if &self.revision_for(&before) != expected {
             return Err(SaveError::Stale);
         }
         if before.len() > MAX_DOCUMENT_BYTES {
@@ -507,7 +558,7 @@ impl ConfigStore {
         verify: impl FnOnce(&Config) -> Result<(), SaveError>,
     ) -> Result<SettingsRevision, SaveError> {
         let current = self.read()?;
-        if &revision_of(&current) != expected {
+        if &self.revision_for(&current) != expected {
             return Err(SaveError::Stale);
         }
         let current_text = String::from_utf8(current)
@@ -525,7 +576,7 @@ impl ConfigStore {
             self.write(&text, expected, restart)?;
             crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         }
-        Ok(revision_of(text.as_bytes()))
+        Ok(self.revision_for(text.as_bytes()))
     }
 
     /// Write one provider through the configuration crate's typed save.
@@ -768,7 +819,7 @@ impl ConfigStore {
         save: impl FnOnce(&LoadOptions, &Path) -> Result<(), ConfigError>,
     ) -> Result<SettingsRevision, SaveError> {
         let original = self.read()?;
-        if &revision_of(&original) != expected {
+        if &self.revision_for(&original) != expected {
             return Err(SaveError::Stale);
         }
         let io = |_| SaveError::Io("the configuration could not be checked".into());
@@ -789,7 +840,7 @@ impl ConfigStore {
         // A typed save edits what it names and carries no local proof: the configuration
         // crate refuses a change of the restart targets in what it writes.
         self.write(&text, expected, None)?;
-        Ok(revision_of(text.as_bytes()))
+        Ok(self.revision_for(text.as_bytes()))
     }
 
     /// `text` as the file, loaded the way the core loads its configuration:

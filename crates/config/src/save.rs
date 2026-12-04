@@ -272,9 +272,10 @@ pub(crate) fn save_provider_edit_keeping(
 /// drop-in, or an environment or command-line override). What the form holds is the merged
 /// value of those layers; writing it into this file would copy another layer's values here,
 /// replace what this file says, or (for a rename) leave the other definition behind. Whether
-/// another layer defines it is decided on the composition of the document without the
-/// profile, not on values, so a layer that repeats this file's values is found too. Nothing of
-/// the profile (value or credential) is named in the reason.
+/// another layer defines it is decided on the merge of the layers with this file's table
+/// removed (nothing is validated, so a reference to the profile elsewhere does not matter), not
+/// on values, so a layer that repeats this file's values is found too. Nothing of the profile
+/// (value or credential) is named in the reason.
 fn refuse_when_defined_in_another_layer(
     path: &Path,
     doc: &DocumentMut,
@@ -288,11 +289,7 @@ fn refuse_when_defined_in_another_layer(
     {
         providers.remove(original);
     }
-    if !scope
-        .compose(path, &without.to_string())?
-        .providers
-        .contains_key(original)
-    {
+    if !scope.defines_provider(path, &without.to_string(), original)? {
         return Ok(());
     }
     let drop_ins = drop_ins_defining(path, original);

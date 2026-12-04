@@ -71,6 +71,19 @@ pub(crate) enum SaveScope<'a> {
 }
 
 impl SaveScope<'_> {
+    /// Whether a layer other than the one `text` stands for defines the provider `name`.
+    pub(crate) fn defines_provider(
+        self,
+        path: &Path,
+        text: &str,
+        name: &str,
+    ) -> Result<bool, ConfigError> {
+        match self {
+            Self::Layered(options) => Config::layers_define_provider(options, path, text, name),
+            Self::Standalone => Ok(false),
+        }
+    }
+
     pub(crate) fn compose(self, path: &Path, text: &str) -> Result<Config, ConfigError> {
         match self {
             Self::Layered(options) => Config::load_unresolved_with_file_text(options, path, text),

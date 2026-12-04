@@ -830,3 +830,151 @@ fn with_window(mut input: ProviderInput) -> ProviderInput {
     }
     input
 }
+
+async fn edit_from(
+    f: &mut Fixture,
+    id: &str,
+    expected: SettingsRevision,
+    original: &str,
+    input: ProviderInput,
+) -> OperationState {
+    f.finish(
+        id,
+        SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            operation_id: op(id),
+            expected_revision: expected,
+            original_name: Some(original.into()),
+            provider: input,
+        })),
+    )
+    .await
+}
+
+// Given: a Claude API profile a drop-in defines, and a save the screen was refused
+// When: the drop-in is removed and Save is pressed again from the same form (which still holds
+//       the drop-in's values), and then the form is opened again and saved
+// Then: the first save is refused as stale and `config.toml` keeps its bytes; the second saves
+//       what the reopened form shows, and the main file's own models stay
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_opened_before_a_drop_in_went_away_is_stale() {
+    let mut f = Fixture::new(DROP_IN_BASE);
+    drop_in(
+        &mut f,
+        "opus",
+        "[providers.work]\nmodels = ['claude-opus-4-7']\ndefault_model = 'claude-opus-4-7'\n",
+    )
+    .await;
+    let opened = f.snapshot();
+    let shown = opened
+        .providers
+        .iter()
+        .find(|view| view.name == "work")
+        .unwrap()
+        .clone();
+    assert_eq!(shown.default_model, "claude-opus-4-7");
+    let form = |base_url: &str| {
+        anthropic(
+            "work",
+            base_url,
+            shown.credential.clone(),
+            &["claude-opus-4-7"],
+        )
+    };
+    let refused = edit_from(
+        &mut f,
+        "defined-elsewhere",
+        opened.revision.clone(),
+        "work",
+        form("https://proxy.example.invalid/v1"),
+    )
+    .await;
+    failed_with(&refused, &f, &["providers.work", "config.d"]);
+    assert_eq!(f.file(), DROP_IN_BASE);
+
+    std::fs::remove_file(f.dir.path().join("config.d/opus.toml")).unwrap();
+    let before = all_files(&f);
+    let stale = edit_from(
+        &mut f,
+        "stale",
+        opened.revision,
+        "work",
+        form("https://proxy.example.invalid/v1"),
+    )
+    .await;
+    assert!(
+        matches!(
+            stale,
+            OperationState::Failed {
+                code: ErrorCode::StaleRevision
+            }
+        ),
+        "{stale:?} {:?}",
+        f.message
+    );
+    assert_eq!(all_files(&f), before);
+    assert_eq!(f.file(), DROP_IN_BASE);
+
+    let refresh = f
+        .finish(
+            "refresh-after",
+            SettingsCommand::RefreshSettings(RefreshSettings {
+                operation_id: op("refresh-after"),
+            }),
+        )
+        .await;
+    assert_eq!(refresh, OperationState::Ready);
+    let reopened = f.snapshot();
+    let shown = reopened
+        .providers
+        .iter()
+        .find(|view| view.name == "work")
+        .unwrap()
+        .clone();
+    assert_eq!(shown.default_model, "claude-sonnet-4-6");
+    let ids: Vec<&str> = shown.models.iter().map(|model| model.id.as_str()).collect();
+    let mut input = anthropic(
+        "work",
+        "https://proxy.example.invalid/v1",
+        shown.credential.clone(),
+        &ids,
+    );
+    if let ProviderInput::Anthropic { models, .. } = &mut input {
+        models[0].context_override = Some(200_000);
+    }
+    let saved = edit_from(&mut f, "reopened", reopened.revision, "work", input).await;
+    assert_eq!(saved, OperationState::Ready, "{saved:?} {:?}", f.message);
+    let file = f.file();
+    assert!(file.contains("claude-haiku-4-5"), "{file}");
+    assert!(file.contains("proxy.example.invalid"), "{file}");
+    assert!(!file.contains("claude-opus-4-7"), "{file}");
+}
+
+// Given: a single-file configuration with a model tool description of the profile
+// When: the profile is edited / Then: it is saved (the description is no reference to a profile
+//       that is gone) and the description stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_tool_description_does_not_stop_a_single_file_edit() {
+    let text = format!(
+        "{DROP_IN_BASE}\n[model_tool_descriptions.work.claude-sonnet-4-6]\nbash = 'Run a command.'\n"
+    );
+    let mut f = Fixture::new(&text);
+    let state = edit(
+        &mut f,
+        "described",
+        "work",
+        anthropic(
+            "work",
+            "https://proxy.example.invalid/v1",
+            env("WORK_ANTHROPIC_KEY"),
+            &["claude-sonnet-4-6", "claude-haiku-4-5"],
+        ),
+    )
+    .await;
+    assert_eq!(state, OperationState::Ready, "{state:?} {:?}", f.message);
+    let file = f.file();
+    assert!(file.contains("proxy.example.invalid"), "{file}");
+    assert!(
+        file.contains("[model_tool_descriptions.work.claude-sonnet-4-6]"),
+        "{file}"
+    );
+}
