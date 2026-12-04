@@ -61,8 +61,19 @@ run_case pr-cache-missing "" \
   "login --set-default home $url pr-token|use home|use home-pr" \
   EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token FAIL_USE="use home-pr"
 
+run_case pr-custom-cache-name evorch-pr \
+  "login --set-default home $url pr-token|use home|use evorch-pr" \
+  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch-pr
+run_case pr-cache-name-is-main "" \
+  "login --set-default home $url pr-token|use home" \
+  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home
+run_case pr-empty-cache-name home-pr \
+  "login --set-default home $url pr-token|use home|use home-pr" \
+  EVENT_NAME=pull_request SAME_REPO=true ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=
+
 # A pull request must never end up pushing to the main cache.
-for name in pr-with-pr-token pr-without-pr-token pr-fork pr-fork-with-token pr-cache-missing; do
+for name in pr-with-pr-token pr-without-pr-token pr-fork pr-fork-with-token pr-cache-missing \
+  pr-custom-cache-name pr-cache-name-is-main pr-empty-cache-name; do
   if grep -qx 'ATTIC_PUSH_CACHE=home' "$work/$name.env"; then
     echo "FAIL $name: a pull request would push to home"
     failures=$((failures + 1))

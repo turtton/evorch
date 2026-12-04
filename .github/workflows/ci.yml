@@ -932,6 +932,7 @@ jobs:
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
           ATTIC_PR_TOKEN: ${{ secrets.ATTIC_PR_TOKEN }}
+          ATTIC_PR_CACHE: ${{ vars.ATTIC_PR_CACHE }}
       - name: Build patched attic client
         run: |
           # Build on PRs too so changes to the upload timeout patch are checked.
@@ -996,6 +997,7 @@ jobs:
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
           ATTIC_PR_TOKEN: ${{ secrets.ATTIC_PR_TOKEN }}
+          ATTIC_PR_CACHE: ${{ vars.ATTIC_PR_CACHE }}
       - name: Build and smoke-test the evorch-core package in the Nix sandbox
         run: nix build -L .#evorch-core --out-link ./result-core
       # Only main uploads; scripts/push-attic.sh runs the client at

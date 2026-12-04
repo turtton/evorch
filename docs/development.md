@@ -58,7 +58,7 @@ The Nix jobs of `.github/workflows/ci.yml` read and write the attic server throu
 | Event | Reads | Writes |
 |---|---|---|
 | push to `main` | `home` | `home` (unchanged) |
-| same-repository PR, `ATTIC_PR_TOKEN` set and cache `home-pr` usable | `home`, `home-pr` | `home-pr` (CLI and CEF dependencies only) |
+| same-repository PR, `ATTIC_PR_TOKEN` set and the PR cache (`home-pr`, or `ATTIC_PR_CACHE`) usable | `home`, PR cache | PR cache (CLI and CEF dependencies only) |
 | same-repository PR, `ATTIC_PR_TOKEN` unset or `home-pr` unusable | `home` (with `ATTIC_TOKEN`) | nothing |
 | fork PR (no secrets) | `home` (without a token) | nothing |
 
@@ -76,4 +76,4 @@ attic cache configure home-pr --retention-period "14 days"
 atticadm make-token --sub github-ci-pr --validity "1y" --pull "home,home-pr" --push "home-pr"
 ```
 
-Then add the token as the repository secret `ATTIC_PR_TOKEN`. The existing `ATTIC_TOKEN` stays as the main-cache token and is used by `main` runs. Without `ATTIC_PR_TOKEN`, pull requests only read `home`.
+Then add the token as the repository secret `ATTIC_PR_TOKEN`. The cache name defaults to `home-pr`; to use another name, set the repository variable `ATTIC_PR_CACHE` (and create the cache, and scope the token, under that name). A name equal to the main cache is refused. The existing `ATTIC_TOKEN` stays as the main-cache token and is used by `main` runs. Without `ATTIC_PR_TOKEN`, pull requests only read `home`.
