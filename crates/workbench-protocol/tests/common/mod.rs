@@ -19,10 +19,10 @@ use workbench_protocol::namespaces::conversation::{
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
     ConversationEvent, ConversationQuery, ConversationReply, ExecutionCommand, ExecutionEvent,
-    ExecutionQuery, ExecutionReply, LanesCommand, LanesQuery, LanesReply, LifecycleEvent,
-    LifecycleQuery, LifecycleReply, ProjectionEvent, ProjectionQuery, ProjectionReply,
-    QuestionGroupContextQuery, QuestionsCommand, QuestionsEvent, QuestionsQuery, QuestionsReply,
-    WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
+    ExecutionQuery, ExecutionReply, LanesCommand, LanesQuery, LanesReply, LegacyPendingQuery,
+    LifecycleEvent, LifecycleQuery, LifecycleReply, ProjectionEvent, ProjectionQuery,
+    ProjectionReply, QuestionGroupContextQuery, QuestionsCommand, QuestionsEvent, QuestionsQuery,
+    QuestionsReply, WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
 };
 use workbench_protocol::queries::*;
 use workbench_protocol::views::*;
@@ -337,7 +337,12 @@ pub fn queries() -> Vec<Query> {
                 group_id: QuestionGroupId::new("qgroup-1").unwrap(),
             },
         )),
-        Query::Questions(QuestionsQuery::GetLegacyPendingQuestions {}),
+        Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(
+            LegacyPendingQuery {
+                thread: Some(thread()),
+                page: page_req(),
+            },
+        )),
         Query::Approvals(ApprovalsQuery::ListApprovals(pending())),
         Query::Conversation(ConversationQuery::GetInputReceipts(ThreadQuery {
             thread: thread(),
@@ -804,14 +809,13 @@ pub fn query_replies() -> Vec<QueryReply> {
                 created_at: UnixMillis(1_700_000_000_000),
             }],
         })),
-        QueryReply::Questions(QuestionsReply::LegacyPending(LegacyPendingQuestionsView {
-            entries: vec![LegacyPendingQuestionsEntry {
+        QueryReply::Questions(QuestionsReply::LegacyPending(page(vec![
+            LegacyPendingQuestionsEntry {
                 thread: Some(thread()),
                 lane: true,
                 count: 2,
-            }],
-            omitted: 0,
-        })),
+            },
+        ]))),
         QueryReply::Approvals(ApprovalsReply::Approvals(page(vec![approval()]))),
         QueryReply::Conversation(ConversationReply::InputReceipts(page(vec![receipt()]))),
         QueryReply::Conversation(ConversationReply::Reminders(ReminderPage {

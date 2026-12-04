@@ -343,14 +343,15 @@
   "questions/legacy_pending": {
     "payload": {
       "payload": {
-        "entries": [
+        "items": [
           {
             "count": 2,
             "lane": true,
             "thread": "thr-1"
           }
         ],
-        "omitted": 0
+        "next_cursor": "cur-2",
+        "snapshot_revision": "100"
       },
       "type": "legacy_pending"
     },

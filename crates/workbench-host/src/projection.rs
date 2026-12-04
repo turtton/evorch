@@ -1209,6 +1209,7 @@ impl Projection {
             Query::Conversation(ConversationQuery::GetInputReceipts(q)) => q.page.cursor = None,
             Query::Questions(QuestionsQuery::ListQuestions(q))
             | Query::Approvals(ApprovalsQuery::ListApprovals(q)) => q.page.cursor = None,
+            Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(q)) => q.page.cursor = None,
             _ => {}
         }
         self.pager.page(
@@ -1335,7 +1336,9 @@ impl Projection {
             QuestionsQuery::GetQuestionGroupContext(context) => {
                 return self.question_group_context(context);
             }
-            QuestionsQuery::GetLegacyPendingQuestions {} => return self.legacy_pending_questions(),
+            QuestionsQuery::GetLegacyPendingQuestions(legacy) => {
+                return self.legacy_pending_questions(query, legacy);
+            }
         };
         self.with_models(|m| {
             Ok(QuestionsReply::Questions(
@@ -1355,18 +1358,21 @@ impl Projection {
         })
     }
 
-    /// Where unanswered questions of the old format are stuck. Read from the stored rows on
-    /// every call, so a client that connects after the update sees them too.
-    fn legacy_pending_questions(&self) -> Result<QuestionsReply, WorkbenchError> {
+    /// Where unanswered questions of the old format are stuck, one page at a time. Read from the
+    /// stored rows on every call, so a client that connects after the update sees them too.
+    /// A conversation is selected before the page is cut, so the bound is never what hides it.
+    fn legacy_pending_questions(
+        &self,
+        query: &Query,
+        legacy: &workbench_protocol::namespaces::LegacyPendingQuery,
+    ) -> Result<QuestionsReply, WorkbenchError> {
         let stuck = self
             .runtime
             .with_storage_reader(|db| db.legacy_pending_questions())
             .map_err(queries::storage_error)?
             .unwrap_or_default();
-        let total = stuck.len();
         let entries = stuck
             .into_iter()
-            .take(workbench_protocol::limits::MAX_LEGACY_PENDING_ENTRIES)
             .map(
                 |row| workbench_protocol::views::LegacyPendingQuestionsEntry {
                     thread: row.thread_id.and_then(|id| ThreadId::new(id).ok()),
@@ -1374,13 +1380,18 @@ impl Projection {
                     count: row.count,
                 },
             )
+            .filter(|entry| {
+                legacy
+                    .thread
+                    .as_ref()
+                    .is_none_or(|wanted| entry.thread.as_ref() == Some(wanted))
+            })
             .collect::<Vec<_>>();
-        Ok(QuestionsReply::LegacyPending(
-            workbench_protocol::views::LegacyPendingQuestionsView {
-                omitted: u32::try_from(total - entries.len()).unwrap_or(u32::MAX),
-                entries,
-            },
-        ))
+        Ok(QuestionsReply::LegacyPending(self.page_of(
+            query,
+            entries,
+            &legacy.page,
+        )?))
     }
 
     /// The lane reports around one question group. Only a group the user can see is

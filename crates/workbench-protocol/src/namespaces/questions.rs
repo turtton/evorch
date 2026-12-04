@@ -4,9 +4,9 @@ use crate::{
     handshake::{Capability, WireLimits},
     ids::{QuestionGroupId, ThreadId},
     limits::{MAX_QUESTION_ANSWER_BYTES, MAX_QUESTION_GROUP_SIZE},
-    queries::PendingQuery,
+    queries::{PageRequest, PendingQuery},
     validation::{ValidationError, check_count, check_text},
-    views::{LegacyPendingQuestionsView, Page, QuestionGroupContextView, QuestionView},
+    views::{LegacyPendingQuestionsEntry, Page, QuestionGroupContextView, QuestionView},
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,17 @@ pub struct QuestionGroupContextQuery {
     pub group_id: QuestionGroupId,
 }
 
+/// Which page of the unreadable pending questions of the old format to read, for one conversation
+/// or for all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPendingQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    #[serde(default)]
+    pub page: PageRequest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -72,7 +83,7 @@ pub enum QuestionsQuery {
     ListQuestions(PendingQuery),
     GetQuestionGroupContext(QuestionGroupContextQuery),
     /// Unanswered questions an earlier version stored, which can no longer be read.
-    GetLegacyPendingQuestions {},
+    GetLegacyPendingQuestions(LegacyPendingQuery),
 }
 
 impl QuestionsQuery {
@@ -84,7 +95,7 @@ impl QuestionsQuery {
         match self {
             Self::ListQuestions(q) => q.page.validate(),
             Self::GetQuestionGroupContext(_) => Ok(()),
-            Self::GetLegacyPendingQuestions {} => Ok(()),
+            Self::GetLegacyPendingQuestions(q) => q.page.validate(),
         }
     }
 }
@@ -99,7 +110,7 @@ impl QuestionsQuery {
 pub enum QuestionsReply {
     Questions(Page<QuestionView>),
     GroupContext(QuestionGroupContextView),
-    LegacyPending(LegacyPendingQuestionsView),
+    LegacyPending(Page<LegacyPendingQuestionsEntry>),
 }
 
 impl QuestionsReply {
@@ -107,7 +118,7 @@ impl QuestionsReply {
         match self {
             Self::Questions(page) => page.validate_with(QuestionView::validate),
             Self::GroupContext(context) => context.validate(),
-            Self::LegacyPending(legacy) => legacy.validate(),
+            Self::LegacyPending(page) => page.validate(),
         }
     }
 }

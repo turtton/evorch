@@ -6,6 +6,8 @@ mod data;
 mod detail_dispatch_tests;
 mod history;
 pub(in crate::core_client) mod html_artifact;
+#[cfg(test)]
+mod legacy_questions_tests;
 mod queue;
 #[cfg(test)]
 mod resync_tests;
@@ -177,14 +179,54 @@ const SNAPSHOT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// large projection, and a page of this size is still far below the frame limit.
 const SNAPSHOT_PAGE_LIMIT: u32 = workbench_protocol::limits::MAX_PAGE_SIZE;
 
-/// Where unanswered questions of an earlier version are stuck, as the core reports them.
+/// Where unanswered questions of an earlier version are stuck, as the core reports them: every
+/// page, read to the end, so no conversation is left out by a bound. A page that cannot be read
+/// makes the whole read `Failed` instead of a list that looks complete and is not.
 async fn read_legacy_questions(client: &WorkbenchClient) -> super::cache::LegacyQuestions {
-    let query = workbench_protocol::namespaces::QuestionsQuery::GetLegacyPendingQuestions {};
-    match client.query(Query::Questions(query)).await {
-        Ok(QueryReply::Questions(
-            workbench_protocol::namespaces::QuestionsReply::LegacyPending(view),
-        )) => super::cache::LegacyQuestions::Loaded(Box::new(view)),
-        other => super::cache::LegacyQuestions::Failed(failure_reason(&other)),
+    use workbench_protocol::namespaces::{LegacyPendingQuery, QuestionsQuery, QuestionsReply};
+    collect_legacy_questions(|cursor| async move {
+        let query = QuestionsQuery::GetLegacyPendingQuestions(LegacyPendingQuery {
+            thread: None,
+            page: workbench_protocol::queries::PageRequest {
+                cursor,
+                limit: SNAPSHOT_PAGE_LIMIT,
+            },
+        });
+        match client.query(Query::Questions(query)).await {
+            Ok(QueryReply::Questions(QuestionsReply::LegacyPending(page))) => Ok(page),
+            other => Err(failure_reason(&other)),
+        }
+    })
+    .await
+}
+
+/// Follows the pages `fetch` returns until the last, keeping every entry. One page that fails
+/// fails the read.
+async fn collect_legacy_questions<F, Fut>(mut fetch: F) -> super::cache::LegacyQuestions
+where
+    F: FnMut(Option<workbench_protocol::ids::PageCursor>) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                workbench_protocol::views::Page<
+                    workbench_protocol::views::LegacyPendingQuestionsEntry,
+                >,
+                String,
+            >,
+        >,
+{
+    let mut entries = Vec::new();
+    let mut cursor = None;
+    loop {
+        match fetch(cursor.take()).await {
+            Ok(page) => {
+                entries.extend(page.items);
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => return super::cache::LegacyQuestions::Loaded(entries),
+                }
+            }
+            Err(reason) => return super::cache::LegacyQuestions::Failed(reason),
+        }
     }
 }
 

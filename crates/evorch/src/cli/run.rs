@@ -35,7 +35,7 @@ use workbench_protocol::{
     ids::{InvocationId, ThreadId},
     namespaces::{
         ApprovalsCommand, ApprovalsQuery, ApprovalsReply, ExecutionCommand, ExecutionQuery,
-        ExecutionReply, QuestionsCommand, QuestionsQuery, QuestionsReply,
+        ExecutionReply, LegacyPendingQuery, QuestionsCommand, QuestionsQuery, QuestionsReply,
         execution::{
             ExecutionResult,
             invocation::{
@@ -44,7 +44,7 @@ use workbench_protocol::{
             },
         },
     },
-    queries::{GetApprovalInput, PendingQuery, Query, QueryReply},
+    queries::{GetApprovalInput, PageRequest, PendingQuery, Query, QueryReply},
     views::{ApprovalState, ApprovalView, QuestionTarget, QuestionView},
     wire::ByteOffset,
 };
@@ -449,20 +449,60 @@ async fn legacy_pending_in(
     client: &WorkbenchClient,
     thread: &ThreadId,
 ) -> Result<u32, ClientError> {
-    let QueryReply::Questions(QuestionsReply::LegacyPending(view)) = client
-        .query(Query::Questions(
-            QuestionsQuery::GetLegacyPendingQuestions {},
-        ))
-        .await?
-    else {
-        return Ok(0);
-    };
-    Ok(view
-        .entries
-        .iter()
-        .filter(|entry| entry.thread.as_ref() == Some(thread))
-        .map(|entry| entry.count)
-        .fold(0, u32::saturating_add))
+    count_legacy_pending(thread, |query| async move {
+        let reply = client
+            .query(Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(
+                query,
+            )))
+            .await?;
+        Ok(match reply {
+            QueryReply::Questions(QuestionsReply::LegacyPending(page)) => Some(page),
+            _ => None,
+        })
+    })
+    .await
+}
+
+/// Reads the pages of the listing for `thread` alone, so the count never depends on how many other
+/// conversations have such questions. A reply of another kind ends the read with what it has.
+async fn count_legacy_pending<F, Fut>(thread: &ThreadId, mut fetch: F) -> Result<u32, ClientError>
+where
+    F: FnMut(LegacyPendingQuery) -> Fut,
+    Fut: Future<
+        Output = Result<
+            Option<
+                workbench_protocol::views::Page<
+                    workbench_protocol::views::LegacyPendingQuestionsEntry,
+                >,
+            >,
+            ClientError,
+        >,
+    >,
+{
+    let mut count = 0u32;
+    let mut cursor = None;
+    loop {
+        let query = LegacyPendingQuery {
+            thread: Some(thread.clone()),
+            page: PageRequest {
+                cursor: cursor.take(),
+                ..Default::default()
+            },
+        };
+        let Some(page) = fetch(query).await? else {
+            return Ok(count);
+        };
+        count = page
+            .items
+            .iter()
+            .filter(|entry| entry.thread.as_ref() == Some(thread))
+            .map(|entry| entry.count)
+            .fold(count, u32::saturating_add);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(count),
+        }
+    }
 }
 
 /// The line that tells the person about `count` such questions of `thread`.
@@ -1159,6 +1199,54 @@ mod tests {
             failed.render().1.as_deref(),
             Some("the run failed: bad\\ngateway\\u{1b}[2J\\u{9b}1m\\r\\ttab é")
         );
+    }
+
+    // Given: 70 conversations with old pending questions, served ten to a page
+    // When: the 70th and a 66th are counted by their thread
+    // Then: each count is found, and every request names its thread
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_past_sixty_four_is_counted_by_its_thread() {
+        use workbench_protocol::{
+            ids::PageCursor,
+            views::{LegacyPendingQuestionsEntry, Page},
+            wire::Revision,
+        };
+        let all: Vec<_> = (1..=70)
+            .map(|n| LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new(format!("thread-{n}")).unwrap()),
+                lane: false,
+                count: n as u32,
+            })
+            .collect();
+        for (name, expected) in [("thread-70", 70), ("thread-66", 66), ("thread-71", 0)] {
+            let wanted = ThreadId::new(name).unwrap();
+            let mut requests = 0;
+            let counted = count_legacy_pending(&wanted, |query| {
+                requests += 1;
+                assert_eq!(query.thread.as_ref(), Some(&wanted), "the thread is named");
+                let selected: Vec<_> = all
+                    .iter()
+                    .filter(|entry| entry.thread == query.thread)
+                    .cloned()
+                    .collect();
+                let start = query
+                    .page
+                    .cursor
+                    .map_or(0, |c| c.as_str().parse::<usize>().unwrap());
+                let end = (start + 1).min(selected.len());
+                let page = Page {
+                    items: selected[start..end].to_vec(),
+                    next_cursor: (end < selected.len())
+                        .then(|| PageCursor::new(end.to_string()).unwrap()),
+                    snapshot_revision: Revision(1),
+                };
+                async move { Ok(Some(page)) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(counted, expected, "{name}");
+            assert_eq!(requests, 1, "{name}");
+        }
     }
 
     #[test]

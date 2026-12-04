@@ -835,27 +835,22 @@ fn a_sent_group_keeps_the_note_the_reports_and_the_heading_tabs() {
 #[test]
 fn old_pending_questions_are_told_to_the_conversation_they_belong_to() {
     use crate::core_client::cache::LegacyQuestions;
-    use workbench_protocol::views::{LegacyPendingQuestionsEntry, LegacyPendingQuestionsView};
+    use workbench_protocol::views::LegacyPendingQuestionsEntry;
     let mut screen = screen_asking(egui::vec2(1440.0, 900.0), Vec::new());
     {
         let mut shared = screen.shared.lock().unwrap();
-        shared.cache.legacy_questions = Some(LegacyQuestions::Loaded(Box::new(
-            LegacyPendingQuestionsView {
-                entries: vec![
-                    LegacyPendingQuestionsEntry {
-                        thread: Some(ThreadId::new("thr-1").unwrap()),
-                        lane: false,
-                        count: 2,
-                    },
-                    LegacyPendingQuestionsEntry {
-                        thread: Some(ThreadId::new("thr-other").unwrap()),
-                        lane: true,
-                        count: 1,
-                    },
-                ],
-                omitted: 0,
+        shared.cache.legacy_questions = Some(LegacyQuestions::Loaded(vec![
+            LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new("thr-1").unwrap()),
+                lane: false,
+                count: 2,
             },
-        )));
+            LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new("thr-other").unwrap()),
+                lane: true,
+                count: 1,
+            },
+        ]));
     }
     screen.harness.run_steps(4);
 
@@ -869,4 +864,35 @@ fn old_pending_questions_are_told_to_the_conversation_they_belong_to() {
             .is_none(),
         "another conversation's questions are not told here"
     );
+}
+
+// Given: 70 conversations with old pending questions, the open one listed last
+// When: the conversation is drawn
+// Then: its own count is told, whatever place it has in the listing
+#[test]
+fn old_pending_questions_of_the_last_listed_conversation_are_told() {
+    use crate::core_client::cache::LegacyQuestions;
+    use workbench_protocol::views::LegacyPendingQuestionsEntry;
+    let mut screen = screen_asking(egui::vec2(1440.0, 900.0), Vec::new());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let mut entries: Vec<_> = (2..=70)
+            .map(|n| LegacyPendingQuestionsEntry {
+                thread: Some(ThreadId::new(format!("thr-other-{n}")).unwrap()),
+                lane: false,
+                count: 1,
+            })
+            .collect();
+        entries.push(LegacyPendingQuestionsEntry {
+            thread: Some(ThreadId::new("thr-1").unwrap()),
+            lane: false,
+            count: 3,
+        });
+        shared.cache.legacy_questions = Some(LegacyQuestions::Loaded(entries));
+    }
+    screen.harness.run_steps(4);
+
+    screen
+        .harness
+        .get_by_label_contains("3 unanswered question(s) from before the update");
 }

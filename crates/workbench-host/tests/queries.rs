@@ -965,21 +965,89 @@ fn a_client_connecting_after_the_update_reads_where_old_pending_questions_are_st
     }
     drop(db);
 
-    let QueryReply::Questions(QuestionsReply::LegacyPending(view)) = f.query(Query::Questions(
-        QuestionsQuery::GetLegacyPendingQuestions {},
-    )) else {
-        panic!()
-    };
+    let first = legacy_page(&f, None, None, 25);
 
     // Only the two pending ones are told, with their conversation and count.
-    assert_eq!(view.omitted, 0);
-    assert_eq!(view.entries.len(), 1);
-    assert_eq!(
-        view.entries[0].thread.as_ref().unwrap().as_str(),
-        "thread-1"
+    assert!(first.next_cursor.is_none());
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].thread.as_ref().unwrap().as_str(), "thread-1");
+    assert_eq!(first.items[0].count, 2);
+    assert!(!first.items[0].lane);
+}
+
+fn legacy_page(
+    f: &Fixture,
+    thread: Option<&str>,
+    cursor: Option<workbench_protocol::ids::PageCursor>,
+    limit: u32,
+) -> workbench_protocol::views::Page<workbench_protocol::views::LegacyPendingQuestionsEntry> {
+    let QueryReply::Questions(QuestionsReply::LegacyPending(page)) =
+        f.query(Query::Questions(QuestionsQuery::GetLegacyPendingQuestions(
+            workbench_protocol::namespaces::LegacyPendingQuery {
+                thread: thread.map(|id| ThreadId::new(id).unwrap()),
+                page: PageRequest { cursor, limit },
+            },
+        )))
+    else {
+        panic!()
+    };
+    page
+}
+
+// Given: 70 conversations that each hold one unreadable pending question, and a page of 10
+// When: the last conversation is read by its thread, and every page of the whole listing is read
+// Then: the last conversation is found with no bound in the way, and the pages hold all 70 once
+#[test]
+fn old_pending_questions_of_the_seventieth_conversation_are_found_by_thread_and_by_paging() {
+    let f = Fixture::new();
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    for n in 1..=70 {
+        let id = format!("question-old-{n}");
+        let root = format!("chat:Worker:thread-{n}");
+        let payload = serde_json::json!({
+            "id": id, "run_id": "run-1", "root_run_id": "run-1",
+            "root_name": root, "recipient_run_ids": [],
+            "title": "old", "options": [], "blocking": true, "answer": null,
+            "answer_origin": null, "cancelled": false,
+        });
+        db.execute(
+            "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload,answered,cancelled) VALUES (?1,'run-1','run-1',?2,?3,0,0)",
+            rusqlite::params![id, root, payload.to_string()],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let last = legacy_page(&f, Some("thread-70"), None, 10);
+    assert!(last.next_cursor.is_none());
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].thread.as_ref().unwrap().as_str(), "thread-70");
+    assert_eq!(last.items[0].count, 1);
+    assert!(
+        legacy_page(&f, Some("thread-71"), None, 10)
+            .items
+            .is_empty()
     );
-    assert_eq!(view.entries[0].count, 2);
-    assert!(!view.entries[0].lane);
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = legacy_page(&f, None, cursor, 10);
+        assert!(page.items.len() <= 10);
+        pages += 1;
+        for entry in page.items {
+            let thread = entry.thread.unwrap().as_str().to_owned();
+            assert!(seen.insert(thread.clone()), "{thread} listed twice");
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 7);
+    assert_eq!(seen.len(), 70);
+    assert!(seen.contains("thread-70"));
 }
 
 #[test]

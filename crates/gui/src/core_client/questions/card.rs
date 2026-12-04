@@ -362,7 +362,7 @@ pub(in crate::core_client) fn legacy_notice(
         return;
     };
     let mut lines = Vec::new();
-    for entry in &found.entries {
+    for entry in found {
         if thread.is_some_and(|wanted| entry.thread.as_ref() != Some(wanted)) {
             continue;
         }
@@ -378,12 +378,6 @@ pub(in crate::core_client) fn legacy_notice(
         lines.push(format!(
             "{name} ({kind}): {} unanswered question(s) from before the update can no longer be shown or answered. Ask the agent to ask again.",
             entry.count
-        ));
-    }
-    if thread.is_none() && found.omitted > 0 {
-        lines.push(format!(
-            "{} more conversation(s) have such questions.",
-            found.omitted
         ));
     }
     for line in lines {

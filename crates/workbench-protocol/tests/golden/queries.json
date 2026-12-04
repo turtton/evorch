@@ -172,7 +172,13 @@
   },
   "questions/get_legacy_pending_questions": {
     "payload": {
-      "payload": {},
+      "payload": {
+        "page": {
+          "cursor": "cur-1",
+          "limit": 25
+        },
+        "thread": "thr-1"
+      },
       "type": "get_legacy_pending_questions"
     },
     "type": "questions"

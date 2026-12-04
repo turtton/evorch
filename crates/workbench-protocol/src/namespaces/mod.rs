@@ -314,8 +314,8 @@ pub use projection::{
     ProjectionCommand, ProjectionEvent, ProjectionQuery, ProjectionReply, ProjectionResult,
 };
 pub use questions::{
-    QuestionGroupContextQuery, QuestionsCommand, QuestionsEvent, QuestionsQuery, QuestionsReply,
-    QuestionsResult,
+    LegacyPendingQuery, QuestionGroupContextQuery, QuestionsCommand, QuestionsEvent,
+    QuestionsQuery, QuestionsReply, QuestionsResult,
 };
 pub use workspace::{
     WorkspaceCommand, WorkspaceEvent, WorkspaceQuery, WorkspaceReply, WorkspaceResult,

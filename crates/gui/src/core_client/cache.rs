@@ -99,7 +99,7 @@ pub enum QuestionContext {
 /// What the read of the unreadable pending questions of the old format found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyQuestions {
-    Loaded(Box<workbench_protocol::views::LegacyPendingQuestionsView>),
+    Loaded(Vec<workbench_protocol::views::LegacyPendingQuestionsEntry>),
     Failed(String),
 }
 
