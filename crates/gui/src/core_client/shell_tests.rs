@@ -203,6 +203,9 @@ fn extra_lane(id: &str) -> Option<Fixture> {
     } else if let Some(number) = id.strip_prefix("thr-olane-") {
         // A lane of another lead, thr-7.
         ("thr-7", "thr-7", false, format!("Other lane {number}"))
+    } else if let Some(name) = id.strip_prefix("thr-ag-") {
+        // A lane of thr-1 the Agents tab tests list; the cache holds the title each test gives it.
+        ("thr-1", "thr-1", false, format!("Agents lane {name}"))
     } else {
         // A lane of the lane "Lane 7", itself a lane of thr-1.
         let number = id.strip_prefix("thr-nlane-")?;
@@ -2989,7 +2992,7 @@ mod run_tabs {
         screen
     }
 
-    const FINISHED_ONE_UNREAD: &str = "Finished subagents: 1, 1 unread";
+    const FINISHED_ONE_UNREAD: &str = "Finished: 1, 1 unread";
 
     // Given: thr-1 drawn with the Conversation focused
     // When: its subagent run-1a starts, ends and works again
@@ -3012,7 +3015,7 @@ mod run_tabs {
         let sent = screen.settle_runs();
         assert_eq!(history_of_run_1a(&sent), 1, "the stacked pane reads it");
         assert_eq!(dock_shape(&screen), shape);
-        screen.harness.get_by_label("Subagents(1) tab");
+        screen.harness.get_by_label("Agents tab");
         screen.harness.get_by_label("Transcript of redirect-tester");
         let page = Page {
             items: vec![child_message()],
@@ -3067,7 +3070,7 @@ mod run_tabs {
             .click();
         screen.settle_runs();
         assert!(screen.shared.lock().unwrap().cache.run_history.is_empty());
-        screen.harness.get_by_label("Subagents(0) tab");
+        screen.harness.get_by_label("Agents tab");
 
         screen.harness.get_by_label("Fix login redirect").click();
         let sent = screen.settle_runs();
@@ -3093,10 +3096,8 @@ mod run_tabs {
         }
         screen.settle_runs();
         assert!(screen.run_tabs().is_empty());
-        screen.harness.get_by_label("Subagents(2) tab");
-        screen
-            .harness
-            .get_by_label("Finished subagents: 2, 2 unread");
+        screen.harness.get_by_label("Agents tab");
+        screen.harness.get_by_label("Finished: 2, 2 unread");
     }
 
     // Given: thr-1 drawn with the Conversation focused
@@ -3115,7 +3116,7 @@ mod run_tabs {
         }
         screen.settle_runs();
         assert!(screen.run_tabs().is_empty());
-        screen.harness.get_by_label("Subagents(0) tab");
+        screen.harness.get_by_label("Agents tab");
         assert!(
             !screen
                 .shared
@@ -3132,7 +3133,7 @@ mod run_tabs {
             .click();
         screen.settle_runs();
         assert!(screen.run_tabs().is_empty());
-        screen.harness.get_by_label("Subagents(1) tab");
+        screen.harness.get_by_label("Agents tab");
         assert!(
             screen
                 .shared
@@ -3675,6 +3676,7 @@ mod find;
 mod lanes;
 mod sidebar_lanes;
 
+mod agents_scope;
 mod band;
 mod band_eval;
 mod band_modes;

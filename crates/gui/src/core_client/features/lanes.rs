@@ -176,6 +176,24 @@ struct Lookup {
     wanted: BTreeSet<ThreadId>,
     cursor: Option<PageCursor>,
     due: bool,
+    /// Lanes already in the directory that are to be read again: they are found only when a
+    /// page of the lead's lanes holds them.
+    reread: BTreeSet<ThreadId>,
+    /// A reread was asked for while a page was in flight: the read starts again from the
+    /// first page once that answer is in.
+    again: bool,
+}
+
+/// What the directory knows of a lane thread, for the Agents tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneState<'a> {
+    /// Not read yet, or being read.
+    Unknown,
+    /// The core refused the read; it is read again only when asked.
+    Unreadable,
+    /// No lane its lead manages: not listed, detached, or listed with no lead.
+    NotManaged,
+    Managed(&'a LaneSummary),
 }
 
 /// The lane card of the selected thread, when it is a lane.
@@ -209,6 +227,9 @@ pub enum LaneIntent {
     /// Find the lane of `thread`, a lane of `lead`: its menu is open, or its row is on screen
     /// (for the badge of a lane whose close stands).
     Lookup { thread: ThreadId, lead: ThreadId },
+    /// Read the lane of `thread` again from the lead's list, though the directory has it: the
+    /// Agents tab saw a root run the lane's entry does not name.
+    Reread { thread: ThreadId, lead: ThreadId },
     /// The core refused to read the lane of `thread`; the user asked to read it again.
     Retry { thread: ThreadId, lead: ThreadId },
     /// Change the lane's management, naming the revision the menu showed.
@@ -317,6 +338,17 @@ pub struct LanesFeature {
     missing: BTreeSet<ThreadId>,
     /// Lane threads whose lookup the core refused.
     unreadable: BTreeSet<ThreadId>,
+    /// Counts the lane events received.
+    event_seq: u64,
+    /// For each lane read in flight, how many lane events had arrived when it was sent. A
+    /// close or a close lifted moves neither the generation nor the management revision,
+    /// so only this tells an answer that was read before an event from one read after it.
+    sent_at: BTreeMap<u64, u64>,
+    /// The event count of the latest event of each lane thread, kept while a read sent
+    /// before it is unanswered.
+    changed_at: BTreeMap<ThreadId, u64>,
+    /// What the read being answered was sent at, while its answer is applied.
+    answering: Option<u64>,
     /// The outcome of the last lane operation chosen from a menu, while it was not applied.
     sidebar_notice: Option<String>,
     lookups: BTreeMap<ThreadId, Lookup>,
@@ -534,9 +566,9 @@ impl LanesFeature {
             .values()
             .flat_map(|lookup| lookup.wanted.iter().cloned())
             .chain(self.intents.iter().filter_map(|intent| match intent {
-                LaneIntent::Lookup { thread, .. } | LaneIntent::Retry { thread, .. } => {
-                    Some(thread.clone())
-                }
+                LaneIntent::Lookup { thread, .. }
+                | LaneIntent::Reread { thread, .. }
+                | LaneIntent::Retry { thread, .. } => Some(thread.clone()),
                 _ => None,
             }))
             .collect();
@@ -605,6 +637,7 @@ impl LanesFeature {
     fn apply_intent(&mut self, ctx: &mut FeatureContext<'_>, intent: LaneIntent) {
         match intent {
             LaneIntent::Lookup { thread, lead } => self.lookup(thread, lead),
+            LaneIntent::Reread { thread, lead } => self.reread_lane(thread, lead),
             LaneIntent::Retry { thread, lead } => {
                 self.unreadable.remove(&thread);
                 self.lookup(thread, lead);
@@ -1046,6 +1079,81 @@ impl LanesFeature {
         }
     }
 
+    /// Takes in lanes a read answered. A lane that an event announced after the read was
+    /// sent keeps what the event said, and one the directory holds at a later generation is
+    /// not taken back to an earlier one; the other lanes of the page are taken in.
+    fn remember_read(&mut self, lanes: &[LaneSummary]) {
+        let sent = self.answering;
+        for lane in lanes {
+            let moved_since = sent.is_some_and(|sent| {
+                self.changed_at
+                    .get(&lane.thread_id)
+                    .is_some_and(|changed| *changed > sent)
+            });
+            let older = self
+                .directory
+                .get(&lane.thread_id)
+                .is_some_and(|held| held.generation.0 > lane.generation.0);
+            if moved_since || older {
+                continue;
+            }
+            self.remember(std::slice::from_ref(lane));
+        }
+    }
+
+    /// What the directory knows of the lane thread `thread`, a lane of `lead`.
+    pub fn lane_state(&self, thread: &ThreadId, lead: &ThreadId) -> LaneState<'_> {
+        if let Some(summary) = self.directory.get(thread) {
+            return if summary.policy == LaneManagementPolicy::Detached
+                || summary.lead_thread_id.as_ref() != Some(lead)
+            {
+                LaneState::NotManaged
+            } else {
+                LaneState::Managed(summary)
+            };
+        }
+        if self.unreadable.contains(thread) {
+            LaneState::Unreadable
+        } else if self.missing.contains(thread) {
+            LaneState::NotManaged
+        } else {
+            LaneState::Unknown
+        }
+    }
+
+    /// Whether a read of the lane of `thread` is asked for and not answered yet.
+    pub fn is_asked(&self, thread: &ThreadId) -> bool {
+        self.lookups
+            .values()
+            .any(|lookup| lookup.wanted.contains(thread))
+            || self.intents.iter().any(|intent| match intent {
+                LaneIntent::Lookup { thread: t, .. }
+                | LaneIntent::Reread { thread: t, .. }
+                | LaneIntent::Retry { thread: t, .. } => t == thread,
+                _ => false,
+            })
+    }
+
+    /// Reads the lane of `thread` again from the first page of `lead`'s lanes, whatever the
+    /// directory holds of it.
+    fn reread_lane(&mut self, thread: ThreadId, lead: ThreadId) {
+        self.unreadable.remove(&thread);
+        self.missing.remove(&thread);
+        let in_flight = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Lookup { lead: l } if *l == lead));
+        let lookup = self.lookups.entry(lead).or_default();
+        lookup.wanted.insert(thread.clone());
+        lookup.reread.insert(thread);
+        if in_flight {
+            lookup.again = true;
+        } else if !lookup.due {
+            lookup.cursor = None;
+            lookup.due = true;
+        }
+    }
+
     fn lookup_answered(
         &mut self,
         lead: ThreadId,
@@ -1060,10 +1168,22 @@ impl LanesFeature {
             self.unreadable.extend(lookup.wanted);
             return;
         };
-        self.remember(&items);
+        self.remember_read(&items);
+        for item in &items {
+            lookup.reread.remove(&item.thread_id);
+        }
+        if lookup.again {
+            lookup.again = false;
+            lookup.cursor = None;
+            lookup.due = true;
+            self.lookups.insert(lead, lookup);
+            return;
+        }
+        let directory = &self.directory;
+        let reread = &lookup.reread;
         lookup
             .wanted
-            .retain(|thread| !self.directory.contains_key(thread));
+            .retain(|thread| reread.contains(thread) || !directory.contains_key(thread));
         if lookup.wanted.is_empty() {
             return;
         }
@@ -1073,7 +1193,13 @@ impl LanesFeature {
                 lookup.due = true;
                 self.lookups.insert(lead, lookup);
             }
-            None => self.missing.extend(lookup.wanted),
+            None => {
+                let missing = lookup
+                    .wanted
+                    .into_iter()
+                    .filter(|thread| !self.directory.contains_key(thread));
+                self.missing.extend(missing.collect::<Vec<_>>());
+            }
         }
     }
 }
@@ -1118,106 +1244,8 @@ fn failure(label: &str, error: &FeatureError) -> String {
     }
 }
 
-impl Feature for LanesFeature {
-    fn id(&self) -> FeatureId {
-        FeatureId::Lanes
-    }
-
-    fn title(&self) -> &'static str {
-        "Lanes"
-    }
-
-    fn availability(&self) -> Availability {
-        Availability::Implemented {
-            required: &[Capability::Queries, Capability::Commands],
-        }
-    }
-
-    fn as_lanes(&self) -> Option<&LanesFeature> {
-        Some(self)
-    }
-
-    fn as_lanes_mut(&mut self) -> Option<&mut LanesFeature> {
-        Some(self)
-    }
-
-    fn reset(&mut self) {
-        self.lanes.clear();
-        self.next_cursor = None;
-        self.detail = None;
-        self.lead_root = LeadRoot::default();
-        self.lead_root.follow(self.thread.clone());
-        self.detached.clear();
-        self.detached_next = None;
-        self.detached_pages = 0;
-        self.detached_target_pages = 0;
-        self.managed_window.reset();
-        self.detached_window.reset();
-        self.list_failure = None;
-        self.detached_failure = None;
-        self.more_requested = false;
-        self.detached_more_requested = false;
-        self.list_stale = self.thread.is_some();
-        self.detached_stale = self.thread.is_some();
-        self.detail_stale = self.opened.is_some();
-        self.directory.clear();
-        self.missing.clear();
-        self.unreadable.clear();
-        self.lookups.clear();
-        self.link = None;
-        self.link_outcome = None;
-        self.pending
-            .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
-        if let Some(card) = &mut self.card {
-            card.detail = None;
-            card.detail_stale = true;
-            card.root = LeadRoot::default();
-            card.root.follow(Some(card.lead.clone()));
-        }
-        // What the dialog showed came from the core: it is read again, and nothing is sent
-        // from the old reading. A close that was sent keeps its tag.
-        if let Some(dialog) = &mut self.close {
-            dialog.phase = close::ClosePhase::Loading;
-            dialog.read_due = true;
-        }
-    }
-
-    fn event(&mut self, event: &UiEvent) {
-        let UiEvent::Lanes(LanesEvent::LaneChanged { lane, also_for }) = event else {
-            return;
-        };
-        self.remember(std::slice::from_ref(lane));
-        if let Some(card) = &mut self.card
-            && card.thread == lane.thread_id
-        {
-            card.detail_stale = true;
-        }
-        // A lane another client moved to a lead that is not ours has no tie to us in the
-        // event except `also_for`, or the row we already show for it.
-        let ours = self.thread.is_some()
-            && (lane.lead_thread_id == self.thread
-                || self.thread.as_ref().is_some_and(|t| also_for.contains(t))
-                || self.lanes.iter().any(|l| l.lane_id == lane.lane_id)
-                || self.detached.iter().any(|l| l.lane_id == lane.lane_id));
-        if ours {
-            self.list_stale = true;
-        }
-        // A detached lane has no lead: it is told apart only by asking the core again.
-        if self.thread.is_some() && (ours || lane.lead_thread_id.is_none()) {
-            self.detached_stale = true;
-        }
-        if self.opened.as_ref() == Some(&lane.lane_id) {
-            self.detail_stale = true;
-        }
-        if let Some(dialog) = &mut self.close
-            && dialog.lane == lane.lane_id
-            && dialog.moved_by(lane)
-        {
-            dialog.stale = true;
-        }
-    }
-
-    fn reply(&mut self, tag: u64, reply: FeatureReply) {
+impl LanesFeature {
+    fn answer(&mut self, tag: u64, reply: FeatureReply) {
         let Some(pending) = self.pending.remove(&tag) else {
             return;
         };
@@ -1349,7 +1377,7 @@ impl Feature for LanesFeature {
                 Pending::LinkLane { seq },
                 FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lane(detail)))),
             ) => {
-                self.remember(std::slice::from_ref(&detail.summary));
+                self.remember_read(std::slice::from_ref(&detail.summary));
                 self.finish_link(seq, Some(detail.summary.thread_id));
             }
             (Pending::LinkLane { seq }, _) => self.finish_link(seq, None),
@@ -1406,7 +1434,7 @@ impl Feature for LanesFeature {
                 if self.thread.as_ref() != Some(&thread) {
                     return;
                 }
-                self.remember(&page.items);
+                self.remember_read(&page.items);
                 if append {
                     for lane in page.items {
                         if !self.lanes.iter().any(|l| l.lane_id == lane.lane_id) {
@@ -1425,7 +1453,7 @@ impl Feature for LanesFeature {
                 if self.thread.as_ref() != Some(&thread) {
                     return;
                 }
-                self.remember(&page.items);
+                self.remember_read(&page.items);
                 if append {
                     for lane in page.items {
                         if !self.detached.iter().any(|l| l.lane_id == lane.lane_id) {
@@ -1470,6 +1498,136 @@ impl Feature for LanesFeature {
                 FeatureReply::Query(Ok(QueryReply::Execution(ExecutionReply::RunDetails(page)))),
             ) => self.lead_root.answer(&thread, page),
             _ => {}
+        }
+    }
+}
+
+impl Feature for LanesFeature {
+    fn id(&self) -> FeatureId {
+        FeatureId::Lanes
+    }
+
+    fn title(&self) -> &'static str {
+        "Lanes"
+    }
+
+    fn availability(&self) -> Availability {
+        Availability::Implemented {
+            required: &[Capability::Queries, Capability::Commands],
+        }
+    }
+
+    fn as_lanes(&self) -> Option<&LanesFeature> {
+        Some(self)
+    }
+
+    fn as_lanes_mut(&mut self) -> Option<&mut LanesFeature> {
+        Some(self)
+    }
+
+    fn reset(&mut self) {
+        self.lanes.clear();
+        self.next_cursor = None;
+        self.detail = None;
+        self.lead_root = LeadRoot::default();
+        self.lead_root.follow(self.thread.clone());
+        self.detached.clear();
+        self.detached_next = None;
+        self.detached_pages = 0;
+        self.detached_target_pages = 0;
+        self.managed_window.reset();
+        self.detached_window.reset();
+        self.list_failure = None;
+        self.detached_failure = None;
+        self.more_requested = false;
+        self.detached_more_requested = false;
+        self.list_stale = self.thread.is_some();
+        self.detached_stale = self.thread.is_some();
+        self.detail_stale = self.opened.is_some();
+        self.directory.clear();
+        self.missing.clear();
+        self.unreadable.clear();
+        self.lookups.clear();
+        self.link = None;
+        self.link_outcome = None;
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
+        if let Some(card) = &mut self.card {
+            card.detail = None;
+            card.detail_stale = true;
+            card.root = LeadRoot::default();
+            card.root.follow(Some(card.lead.clone()));
+        }
+        // What the dialog showed came from the core: it is read again, and nothing is sent
+        // from the old reading. A close that was sent keeps its tag.
+        if let Some(dialog) = &mut self.close {
+            dialog.phase = close::ClosePhase::Loading;
+            dialog.read_due = true;
+        }
+    }
+
+    fn event(&mut self, event: &UiEvent) {
+        let UiEvent::Lanes(LanesEvent::LaneChanged { lane, also_for }) = event else {
+            return;
+        };
+        self.event_seq += 1;
+        if !self.sent_at.is_empty() {
+            self.changed_at
+                .insert(lane.thread_id.clone(), self.event_seq);
+        }
+        self.remember(std::slice::from_ref(lane));
+        if let Some(card) = &mut self.card
+            && card.thread == lane.thread_id
+        {
+            card.detail_stale = true;
+        }
+        // A lane another client moved to a lead that is not ours has no tie to us in the
+        // event except `also_for`, or the row we already show for it.
+        let ours = self.thread.is_some()
+            && (lane.lead_thread_id == self.thread
+                || self.thread.as_ref().is_some_and(|t| also_for.contains(t))
+                || self.lanes.iter().any(|l| l.lane_id == lane.lane_id)
+                || self.detached.iter().any(|l| l.lane_id == lane.lane_id));
+        if ours {
+            self.list_stale = true;
+        }
+        // A detached lane has no lead: it is told apart only by asking the core again.
+        if self.thread.is_some() && (ours || lane.lead_thread_id.is_none()) {
+            self.detached_stale = true;
+        }
+        if self.opened.as_ref() == Some(&lane.lane_id) {
+            self.detail_stale = true;
+        }
+        if let Some(dialog) = &mut self.close
+            && dialog.lane == lane.lane_id
+            && dialog.moved_by(lane)
+        {
+            dialog.stale = true;
+        }
+    }
+
+    /// Notes how many lane events had arrived when a lane read was sent, so that an answer
+    /// read before a later event does not undo it.
+    fn query_sending(&mut self, tag: u64) {
+        if matches!(
+            self.pending.get(&tag),
+            Some(
+                Pending::List { .. }
+                    | Pending::Detached { .. }
+                    | Pending::Lookup { .. }
+                    | Pending::LinkLane { .. }
+            )
+        ) {
+            self.sent_at.insert(tag, self.event_seq);
+        }
+    }
+
+    fn reply(&mut self, tag: u64, reply: FeatureReply) {
+        self.answering = self.sent_at.remove(&tag);
+        self.answer(tag, reply);
+        self.answering = None;
+        if self.sent_at.is_empty() {
+            self.changed_at.clear();
         }
     }
 

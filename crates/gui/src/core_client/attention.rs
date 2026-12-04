@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::theme::tokens::ThreadRunPhase;
-use workbench_protocol::ids::ThreadId;
+use workbench_protocol::ids::{RunId, ThreadId};
 use workbench_protocol::views::{RunPhase, RunSummary};
 
 use super::cache::Cache;
@@ -37,13 +37,17 @@ impl Surface {
 
 type Key = (Surface, String);
 
+/// A run that ended: done, failed or cancelled.
+fn ended(run: &RunSummary) -> bool {
+    matches!(
+        run.phase,
+        RunPhase::Done | RunPhase::Failed | RunPhase::Cancelled
+    )
+}
+
 /// A subagent (a run with a parent) that ended: what the Subagents tab lists as finished.
 pub fn finished_subagent(run: &RunSummary) -> bool {
-    run.parent_run.is_some()
-        && matches!(
-            run.phase,
-            RunPhase::Done | RunPhase::Failed | RunPhase::Cancelled
-        )
+    run.parent_run.is_some() && ended(run)
 }
 
 #[derive(Default)]
@@ -102,15 +106,33 @@ impl TabAttention {
                 // that thread is selected again; the run working again or going away
                 // ends it, so its next end is unread.
                 || (key.0 == Surface::FinishedBand
-                    && cache.runs.get(&key.1).is_some_and(finished_subagent))
+                    && cache.runs.get(&key.1).is_some_and(ended))
         });
         for (key, phase) in observed {
-            let ack = self.acks.entry(key).or_default();
-            if ack.observe(phase).is_err() {
-                // A fresh lifetime invalidates outstanding tokens if the sequence is exhausted.
-                *ack = AttentionAck::default();
-                let _ = ack.observe(phase);
+            self.observe_key(key, phase);
+        }
+    }
+
+    /// Follows the ended runs the Agents tab lists as finished that `observe` does not: the
+    /// current roots of lanes, seen from their lead. A run whose end was read stays read when
+    /// the tab stops listing it (another filter, a lane closed) and lists it again.
+    pub fn observe_listed<'a>(&mut self, runs: impl IntoIterator<Item = &'a RunId>, cache: &Cache) {
+        for run in runs {
+            if let Some(summary) = cache.runs.get(run.as_str()).filter(|run| ended(run)) {
+                self.observe_key(
+                    (Surface::FinishedBand, run.as_str().to_owned()),
+                    run_phase(summary),
+                );
             }
+        }
+    }
+
+    fn observe_key(&mut self, key: Key, phase: ThreadRunPhase) {
+        let ack = self.acks.entry(key).or_default();
+        if ack.observe(phase).is_err() {
+            // A fresh lifetime invalidates outstanding tokens if the sequence is exhausted.
+            *ack = AttentionAck::default();
+            let _ = ack.observe(phase);
         }
     }
 

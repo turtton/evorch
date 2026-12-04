@@ -128,7 +128,15 @@ pub struct SplitRange {
 
 /// The list's height range in a tab `total` tall. The upper end leaves what is below its
 /// least: the band's row, the open text's least and, only when a pane is stacked, a pane's.
-pub fn split_range(total: f32, below: Below, metrics: Metrics, pane_min: f32) -> SplitRange {
+/// `head` is what the list draws above its cards (the filter): the border starts that much
+/// lower, so the cards keep the room they had; the least the list keeps does not grow.
+pub fn split_range(
+    total: f32,
+    below: Below,
+    metrics: Metrics,
+    pane_min: f32,
+    head: f32,
+) -> SplitRange {
     let needed = if below.band { metrics.band_row() } else { 0.0 }
         + if below.open { pane_min } else { 0.0 }
         + if below.running { pane_min } else { 0.0 };
@@ -136,7 +144,7 @@ pub fn split_range(total: f32, below: Below, metrics: Metrics, pane_min: f32) ->
     let max = (total - needed).max(LIST_MIN_HEIGHT);
     let min = LIST_MIN_HEIGHT.min(max);
     SplitRange {
-        default: (total * SPLIT_FRACTION).clamp(min, max),
+        default: (total * SPLIT_FRACTION + head).clamp(min, max),
         min,
         max,
     }
@@ -211,7 +219,7 @@ mod tests {
     #[test]
     fn the_list_starts_at_forty_percent_and_leaves_room_for_a_pane() {
         let pane_min = METRICS.pane_min(false, 0);
-        let range = split_range(400.0, below(true, false, true), METRICS, pane_min);
+        let range = split_range(400.0, below(true, false, true), METRICS, pane_min, 0.0);
         assert_eq!(range.default, 160.0);
         assert_eq!(range.min, LIST_MIN_HEIGHT);
         assert_eq!(range.max, 400.0 - METRICS.band_row() - pane_min);
@@ -223,8 +231,8 @@ mod tests {
     #[test]
     fn without_a_pane_the_upper_end_reserves_none() {
         let pane_min = METRICS.pane_min(false, 0);
-        let open_only = split_range(400.0, below(true, true, false), METRICS, pane_min);
-        let with_pane = split_range(400.0, below(true, true, true), METRICS, pane_min);
+        let open_only = split_range(400.0, below(true, true, false), METRICS, pane_min, 0.0);
+        let with_pane = split_range(400.0, below(true, true, true), METRICS, pane_min, 0.0);
         assert_eq!(open_only.max, 400.0 - METRICS.band_row() - pane_min);
         assert!(with_pane.max < open_only.max);
         assert_eq!(open_only.max - with_pane.max, pane_min);
@@ -236,7 +244,7 @@ mod tests {
     #[test]
     fn a_tab_too_short_keeps_the_list_usable() {
         let pane_min = METRICS.pane_min(false, 0);
-        let range = split_range(150.0, below(true, false, true), METRICS, pane_min);
+        let range = split_range(150.0, below(true, false, true), METRICS, pane_min, 0.0);
         assert_eq!(range.min, LIST_MIN_HEIGHT);
         assert_eq!(range.max, LIST_MIN_HEIGHT);
         assert_eq!(range.default, LIST_MIN_HEIGHT);
