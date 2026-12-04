@@ -43,7 +43,7 @@ fn record(id: &str, parent: Option<&str>, text: &str) -> storage::RunContextReco
 }
 
 pub(super) struct Fixture {
-    _dir: tempfile::TempDir,
+    pub(in crate::learning) _dir: tempfile::TempDir,
     pub(super) storage: Storage,
     pub(super) runtime: AgentRuntime,
 }

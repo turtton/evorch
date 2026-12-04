@@ -5469,6 +5469,347 @@ async fn a_reviewed_merge_keeps_the_responses_prefix_and_affinity_key() {
     subtraction_scenario(Wire::Responses).await;
 }
 
+// Given: a project whose AGENTS.md repeats a rule, and an open conversation learned from at its
+//        idle boundary
+// When: the pass proposes merging the two paragraphs, the independent review approves, a person's
+//       confirmation writes the file, the user continues, and a new task starts afterwards
+// Then: publication leaves a pending proposal and the file untouched; the source conversation's
+//       next request is its last request plus the new input (system, tools, settings and sent
+//       ToolResults unchanged, no file tool in its catalog); the extraction and review runs each
+//       keep their own prefix and read their own whole input from the cache; a normal run's tool
+//       catalog and System are what they were before file proposals existed
+#[tokio::test]
+async fn a_reviewed_file_proposal_changes_no_normal_run_and_every_internal_prefix_holds() {
+    file_proposal_scenario(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn a_reviewed_file_proposal_keeps_the_responses_prefix_and_affinity_key() {
+    file_proposal_scenario(Wire::Responses).await;
+}
+
+async fn file_proposal_scenario(wire: Wire) {
+    use runtime::idle_compaction::ManualIdleClock;
+    use runtime::learning_boundary::{BoundaryOutcome, IDLE_DEBOUNCE};
+    use storage::file_proposals::{FileProposalState, Write, apply_edits, content_hash};
+    const DOC: &str =
+        "Run the formatter.\n\nRun the formatter before every commit.\n\nAsk before pushing.\n";
+    const MERGED: &str = "Run the formatter before every commit.";
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_root = project_dir.path().canonicalize().unwrap();
+    let agents = project_root.join("AGENTS.md");
+    std::fs::write(&agents, DOC).unwrap();
+    let file_ref = format!("file:f0@{}", &content_hash(DOC.as_bytes())[..12]);
+    let refs = json!([file_ref]);
+    let call = |id: &str, name: &str, input: Value| {
+        ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])
+    };
+    let mut harness = harness_with_wire(
+        wire,
+        vec![
+            read_response(0),
+            text_response("First answer"),
+            // The extraction pass lists the files, reads the whole one and merges two paragraphs.
+            call("files", "inspect_file_snapshot", json!({})),
+            call(
+                "page",
+                "inspect_file_snapshot",
+                json!({"file":"f0","offset":0,"limit":4}),
+            ),
+            call(
+                "merge",
+                "stack_lesson_candidate",
+                json!({"operation":"file_edit","target":"f0",
+                       "edits":[{"start":0,"end":2,"text":MERGED}],
+                       "evidence_refs":refs,
+                       "reason":"the two paragraphs state the same rule"}),
+            ),
+            text_response("One edit"),
+            // The independent review reads the whole file itself, then approves.
+            call("list", "list_lesson_candidates", json!({})),
+            call("review-files", "inspect_file_snapshot", json!({})),
+            call(
+                "review-page",
+                "inspect_file_snapshot",
+                json!({"file":"f0","offset":0,"limit":4}),
+            ),
+            call(
+                "approve",
+                "submit_lesson_review",
+                json!({"candidate_id":"lesson-run-2-1","verdict":"approve",
+                       "rationale":"The whole file was read; no condition of either paragraph is lost",
+                       "evidence_refs":refs}),
+            ),
+            text_response("Reviewed"),
+            text_response("Second answer"),
+            text_response("New task answer"),
+            text_response("New task follow-up answer"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    let config = storage::StorageConfig {
+        db_path: harness._directory.path().join("boundary-file.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    harness.runtime.set_project_root(project_root).unwrap();
+    let conversation_memory = runtime::memory::MemoryBoundary::capture(&config, "test").unwrap();
+    let conversation_config = || RunConfig {
+        interactive: true,
+        keep_alive: true,
+        conversation: true,
+        memory: Some(conversation_memory.clone()),
+        ..Default::default()
+    };
+    let clock = ManualIdleClock::new();
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap())
+        .with_idle_clock(clock.clone())
+        .with_learning(runtime::memory_queue::LearningSettings {
+            writer: storage.handle(),
+            storage: config.clone(),
+            project: "test".into(),
+            quick: runtime::ModelPreference {
+                profile: "local".into(),
+                model: None,
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            },
+        })
+        .with_self_improvement(runtime::self_improvement::ImprovementSettings {
+            writer: storage.handle(),
+            project: "test".into(),
+            policy: runtime::self_improvement::ImprovementPolicy {
+                auto_on_boundaries: true,
+                ..Default::default()
+            },
+        })
+        .with_learning_origin(runtime::learning_jobs::current_origin(
+            storage::learning_jobs::LearningOriginKind::Core,
+            Some("boundary-file".into()),
+        ));
+    let mut results = harness.runtime.subscribe_boundary_results();
+    let root = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .bind_thread_root("boundary-file", root)
+        .unwrap();
+    harness
+        .runtime
+        .spawn_reserved(
+            root,
+            None,
+            Role::Worker,
+            "Summarize the options",
+            conversation_config(),
+        )
+        .unwrap();
+    let mut events = through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let BoundaryOutcome::Admitted { .. } = results.recv().await.unwrap().outcome else {
+        panic!("the idle conversation must be admitted");
+    };
+    harness.runtime.join_learning_tasks().await.unwrap();
+
+    // Publication shows one pending proposal and has written no byte of the file.
+    let db = storage::Database::open(&config).unwrap();
+    let proposals = db.file_proposals("test", 10).unwrap();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(proposals[0].state, FileProposalState::Pending);
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), DOC);
+    // A person's confirmation: the receipt first, then the previewed bytes, as the host does it.
+    let proposal = &proposals[0];
+    let handle = storage.handle();
+    handle
+        .write_file_proposal(
+            Write::BeginApply {
+                project: "test".into(),
+                id: proposal.id.clone(),
+                expected_digest: proposal.digest.clone(),
+                operation_id: "confirm-1".into(),
+            },
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+    let after = apply_edits(DOC, &proposal.edits).unwrap();
+    std::fs::write(&agents, &after).unwrap();
+    assert_eq!(after, format!("{MERGED}\n\nAsk before pushing.\n"));
+    handle
+        .write_file_proposal(
+            Write::FinishApply {
+                project: "test".into(),
+                id: proposal.id.clone(),
+                operation_id: "confirm-1".into(),
+                result: storage::file_proposals::ApplyResult::Applied,
+            },
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+
+    harness
+        .runtime
+        .send_message(root, "Clarify the conclusion".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await);
+    let boundary = runtime::memory::MemoryBoundary::capture(&config, "test").unwrap();
+    let new_task = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .spawn_reserved(
+            new_task,
+            None,
+            Role::Worker,
+            "Start something new",
+            RunConfig {
+                memory: Some(boundary),
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, new_task, AgentRunPhase::Waiting).await);
+    harness
+        .runtime
+        .send_message(new_task, "And one more thing".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, new_task, AgentRunPhase::Waiting).await);
+
+    let requests: Vec<Value> = harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == wire.path())
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(requests.len(), 14);
+    assert_eq!(harness.mock.remaining_scripts(), 0);
+    // The conversation: its next request is its last one plus the new input, after the
+    // proposal was published and the file was written.
+    assert_append_only(wire.protocol(), &requests[1], &requests[11]).unwrap();
+    assert_append_only(wire.protocol(), &requests[0], &requests[11]).unwrap();
+    for field in ["model", "tools"] {
+        assert_eq!(requests[0][field], requests[11][field], "{field}");
+    }
+    assert_eq!(system_view(&requests[0]), system_view(&requests[11]));
+    for pair in [
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (6, 7),
+        (7, 8),
+        (8, 9),
+        (9, 10),
+        (12, 13),
+    ] {
+        assert_append_only(wire.protocol(), &requests[pair.0], &requests[pair.1]).unwrap();
+        assert_eq!(
+            requests[pair.0]["tools"], requests[pair.1]["tools"],
+            "{pair:?}"
+        );
+        assert_eq!(
+            system_view(&requests[pair.0]),
+            system_view(&requests[pair.1]),
+            "{pair:?}"
+        );
+    }
+    let tool_names = |request: &Value| -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| {
+                        tool["function"]["name"]
+                            .as_str()
+                            .or_else(|| tool["name"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for index in [2, 6] {
+        assert!(tool_names(&requests[index]).contains(&"inspect_file_snapshot".to_owned()));
+    }
+    for index in [0, 1, 11, 12, 13] {
+        assert!(
+            !tool_names(&requests[index]).contains(&"inspect_file_snapshot".to_owned()),
+            "request {index}"
+        );
+    }
+    // The internal runs read the file; the conversation's requests never carry its text.
+    assert!(requests[4].to_string().contains("Ask before pushing."));
+    for index in [0, 1, 11] {
+        assert!(!requests[index].to_string().contains("Ask before pushing."));
+    }
+    let mut internal_runs: Vec<String> = Vec::new();
+    for event in &events {
+        if let EventKind::Provider(ProviderEvent::RequestCompleted {
+            run_id: Some(id), ..
+        }) = &event.kind
+            && *id != root.to_string()
+            && *id != new_task.to_string()
+            && !internal_runs.contains(id)
+        {
+            internal_runs.push(id.clone());
+        }
+    }
+    assert_eq!(internal_runs.len(), 2, "{internal_runs:?}");
+    let reuse = |usage: &[(u64, u64)], who: &str| {
+        for pair in usage.windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].0,
+                "{who} reads its previous request's whole input from the cache: {usage:?}"
+            );
+        }
+    };
+    let usage = completed_requests(&events, root);
+    assert_eq!(usage.len(), 3, "{usage:?}");
+    reuse(&usage, "the conversation");
+    for (index, (run, requests)) in internal_runs.iter().zip([4, 5]).enumerate() {
+        let usage = completed_requests(&events, run.parse().unwrap());
+        assert_eq!(usage.len(), requests, "internal run {index}: {usage:?}");
+        reuse(&usage, ["the extraction run", "the review run"][index]);
+    }
+    let usage = completed_requests(&events, new_task);
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    reuse(&usage, "the new task");
+    if matches!(wire, Wire::Responses) {
+        for index in [0, 1, 11] {
+            assert_eq!(requests[index]["prompt_cache_key"], root.to_string());
+        }
+        for index in [12, 13] {
+            assert_eq!(requests[index]["prompt_cache_key"], new_task.to_string());
+        }
+    }
+    let (tools, system) = normal_run_wire_digests(wire).await;
+    assert_eq!(
+        (tools.as_str(), system.as_str()),
+        normal_run_baseline(wire),
+        "a normal run's tool catalog or System changed"
+    );
+    harness
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(root).await.unwrap();
+    harness
+        .runtime
+        .stop(new_task, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(new_task).await.unwrap();
+}
+
 // Given: three promoted lessons with production-length ids, and a Boundary job that merges two
 //        of them and adds a lesson, each also citing the third lesson it did not consume
 // When: the independent review approves both and the job publishes

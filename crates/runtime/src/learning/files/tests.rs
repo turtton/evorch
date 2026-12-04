@@ -486,3 +486,91 @@ async fn the_file_tool_reads_pages_and_cites_a_file_only_after_all_of_it() {
             .is_err()
     );
 }
+
+fn hold(fixture: &Fixture, key: &str, base: &str, state: &str, slot: i64) {
+    let connection = rusqlite::Connection::open(fixture._dir.path().join("learning.db")).unwrap();
+    connection
+        .execute(
+            "INSERT INTO improvement_file_proposals (proposal_id, project, task_id, slot, kind, scope,
+                target_kind, target_key, target_label, target_path, base_hash, after_hash, edits_json,
+                reason, evidence_json, review_rationale, state, digest, created_at_ns, updated_at_ns)
+             VALUES (?1, 'project', ?2, ?3, 'advisory', 'project', 'agents_md', ?4, ?4, '/x', ?5,
+                NULL, '[]', 'r', '[]', 'ok', ?6, ?7, 1, 1)",
+            rusqlite::params![
+                format!("fp-{slot}"),
+                format!("task-{slot}"),
+                slot,
+                key,
+                base,
+                state,
+                "d".repeat(64)
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_automatic_pass_skips_files_with_an_open_or_unchanged_closed_proposal_and_a_manual_one_does_not()
+ {
+    let fixture = Fixture::new();
+    let (_dir, root) = project_with_files();
+    with_skills(&fixture, Vec::new());
+    let skill_path = root.join(".agents/skills/release/SKILL.md");
+    let skill_text = std::fs::read_to_string(&skill_path).unwrap();
+    let automatic = |fixture: &Fixture| {
+        fixture
+            .runtime
+            .capture_file_scope(&root, "project", &FileSelection::automatic(), false)
+            .map(|scope| {
+                scope
+                    .files
+                    .iter()
+                    .map(|file| file.target.key.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(automatic(&fixture), ["AGENTS.md", "skill:release"]);
+
+    // An open proposal holds its file; a stale one does not.
+    hold(
+        &fixture,
+        "AGENTS.md",
+        &content_hash(DOC.as_bytes()),
+        "pending",
+        1,
+    );
+    assert_eq!(automatic(&fixture), ["skill:release"]);
+    let connection = rusqlite::Connection::open(fixture._dir.path().join("learning.db")).unwrap();
+    connection
+        .execute("UPDATE improvement_file_proposals SET state='stale'", [])
+        .unwrap();
+    assert_eq!(automatic(&fixture), ["AGENTS.md", "skill:release"]);
+
+    // A closed proposal holds its file only while the bytes are the ones it was made from.
+    hold(
+        &fixture,
+        "skill:release",
+        &content_hash(skill_text.as_bytes()),
+        "dismissed",
+        2,
+    );
+    assert_eq!(automatic(&fixture), ["AGENTS.md"]);
+    std::fs::write(&skill_path, format!("{skill_text}\nAnd tell the team.\n")).unwrap();
+    assert_eq!(automatic(&fixture), ["AGENTS.md", "skill:release"]);
+
+    // A person who asks is not held back by any of it.
+    hold(
+        &fixture,
+        "AGENTS.md",
+        &content_hash(DOC.as_bytes()),
+        "pending",
+        3,
+    );
+    let manual = fixture
+        .runtime
+        .capture_file_scope(&root, "project", &FileSelection::automatic(), true)
+        .unwrap();
+    assert_eq!(manual.files.len(), 2);
+    assert!(manual.manual);
+}
