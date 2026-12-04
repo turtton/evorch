@@ -9,8 +9,9 @@
 # whose file name starts with `<area>`.
 #
 # V0-reg owns integration-only test target registrations and shared module roots;
-# each leaf below is owned by the PR listed in 5a-v-plan.md §3. The test target
-# roots stay integration-owned, including public_restart_cache.rs.
+# each leaf below is owned by the PR listed in §3.2 of the 5a-v plan (removed; see
+# git history, commit 4a4c7fb6). The test target roots stay integration-owned,
+# including public_restart_cache.rs.
 #
 # memory, improvement and evaluation are owned by PR 13 first; 14 and 17c take
 # them over only after 13 is merged, so no two scopes are open on them at once.

@@ -1,31 +1,36 @@
 # Existing desktop workbench design
 
+Tokens and their values, colour roles, type, spacing, radii, the run phase table
+(label, colour, glyph, badge) and component dimensions are described in the
+[UI design guidelines](../../docs/ui-design-guidelines.md); this file keeps the
+rules and behaviour that are not there.
+
 ## 1. Direction
 Preserve the operational egui workbench; no redesign or new visual dependencies.
 
 ## 2. Color
-Use `theme/tokens.rs`: CANVAS, SURFACE, TEXT, TEXT_MUTED, ERROR_FG.
+Colour roles and tokens: [UI design guidelines](../../docs/ui-design-guidelines.md)
+§2 (values in §9.1); run phases and the state colours of other views: §7.
 Status is expressed in text as well as color.
 Run status text and color come only from `phase_label`/`agent_phase_label` and
-`phase_color`/`agent_phase_color`: Pending, Running, Idle, Needs you, Waiting for input,
-Done, Failed, Stopped (resumable); owner-cancelled runs read Cancelled in TEXT_MUTED.
+`phase_color`/`agent_phase_color`.
 A run that waits is told apart by the reason the core carries (`RunSummary::waiting_kind`),
-never guessed from questions or history: a finished turn is Idle (TEXT_MUTED, a moon), a
-blocking question is Needs you (WARNING_FG, a speech bubble with "?") and a pending approval
-is Needs you with a shield; any other wait stays Waiting for input in WAITING, as a plain dot.
-Done is a SUCCESS checked circle, Stopped a WARNING_FG rounded square and Failed an
-ERROR_FG triangle with "!". The shapes (`panes/phase_glyph.rs`) are drawn with the painter,
-so the states differ by form as well as colour; hover and accessible names tell a question
-from an approval. Running keeps its spinner and Pending its dot. The run tab badge fills for
-Needs you however much was read, as reading a tab answers nothing, and an Agents card names
-its own open questions to the user ("· 2 questions"). Questions and approvals awaiting the
-user use `attention_color` (WARNING_FG); error text uses ERROR_FG.
+never guessed from questions or history: a finished turn is Idle, a blocking question and a
+pending approval are Needs you, and any other wait stays Waiting for input.
+The shapes (`panes/phase_glyph.rs`) are drawn with the painter, so the states differ by
+form as well as colour; the question bubble carries "?" and the Failed triangle "!", and
+hover and accessible names tell a question from an approval.
+The run tab badge fills for Needs you however much was read, as reading a tab answers
+nothing, and an Agents card names its own open questions to the user ("· 2 questions").
+Questions and approvals awaiting the user take their colour from `attention_color`.
 
 ## 3. Typography
-Use the installed egui theme: body 14, small/mono 12. IDs use monospace.
+Sizes, weights and fonts: [UI design guidelines](../../docs/ui-design-guidelines.md) §4.
+IDs use monospace.
 
 ## 4. Spacing
-Use SP_1 through SP_4 (4/8/12/16). Panels own their scrolling.
+Spacing, radii and strokes: [UI design guidelines](../../docs/ui-design-guidelines.md) §3.
+Panels own their scrolling.
 
 ## 5. Primitives
 Reuse egui TextEdit, ComboBox, Button, ScrollArea, Grid and collapsing headers.
@@ -45,8 +50,8 @@ Thread titles open a right-click menu with Copy thread ID / Copy thread title. W
 pull request's repository is not the project's origin.
 A thread linked to a pull request (ADR 0043) shows a PR bar directly above the composer, also
 in a subagent's transcript, and a badge on its row: `#12` and a glyph (check, cross, filled
-circle for running) or the word `merged`; colour is never the only signal and merged is the
-purple `MERGED_FG` (Graphite `#a371f7`, Tokyo Night `#bb9af7`). The bar's collapsed line holds
+circle for running) or the word `merged`; colour is never the only signal and merged is
+`MERGED_FG`. The bar's collapsed line holds
 the number, state icon and word, the CI summary (`CI failing 2/5`), a status when this window
 does not poll the thread (`Not tracked in this window · last fetched 5m 12s ago`), stale or
 failed, and the head branch. Expanded it grows upward to at most 40% of the conversation area
