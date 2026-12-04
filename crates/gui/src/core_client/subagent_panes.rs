@@ -1,145 +1,230 @@
-//! The Subagents tab's own view of a thread's subagents, in place of docking a tab of
-//! their own for each: the runs that work or wait are stacked as panes under the list of
-//! runs, and the ones that ended are offered in a band to read one at a time. Nothing here
-//! moves a dock tab or takes the focus, whatever a run does; the tabs opened with Open
-//! pane stay as they are (see [`super::run_tabs`]).
+//! The Agents tab's own view of the runs it shows, in place of docking a tab of their own for
+//! each: the runs that work or wait are stacked as panes under the list of runs, and the ones
+//! that ended are offered in a band to read one at a time. Nothing here moves a dock tab or
+//! takes the focus, whatever a run does; the tabs opened with Open pane stay as they are (see
+//! [`super::run_tabs`]).
 //!
-//! The set comes from the projection ([`Cache::runs`]): every run of the selected thread
-//! that has a parent, however deep and whichever root it hangs from. This holds only
-//! which runs are in which group and which finished one is open: the history, the
-//! pictures and the unread marks stay where they are kept.
-use std::collections::BTreeSet;
+//! The set comes from [`scope::resolve`]: the runs of the selected thread that have a parent,
+//! however deep and whichever root they hang from, and, for a lead thread, the current root
+//! of each lane it manages as the tab's filter chooses. This holds only which runs are in
+//! which group and which finished one is open: the history, the pictures and the unread marks
+//! stay where they are kept.
+use std::collections::{BTreeMap, BTreeSet};
 
 use workbench_protocol::ids::{RunId, ThreadId};
-use workbench_protocol::views::RunPhase;
 
 use super::cache::Cache;
 use super::features::evaluation::related::EvalKey;
+use super::features::lanes::LaneIntent;
 
 mod band;
 mod browser_mode;
 mod column;
 pub mod layout;
 mod modes;
+pub mod scope;
 mod shell_mode;
 mod tab;
 mod tail;
 
+pub use scope::{Entry, ListView, Scope};
 pub use tab::show;
-
-/// Whether `phase` is one of a run that works or waits: it is stacked as a pane. The
-/// others ended, and are offered in the band.
-pub const fn is_running(phase: RunPhase) -> bool {
-    matches!(
-        phase,
-        RunPhase::Pending
-            | RunPhase::Running
-            | RunPhase::WaitingForUser
-            | RunPhase::WaitingForApproval
-    )
-}
 
 #[derive(Default)]
 pub struct SubagentPanes {
     thread: Option<ThreadId>,
+    scope: Scope,
     /// The subagents that work or wait, in run id order.
-    running: Vec<RunId>,
+    running: Vec<Entry>,
     /// The subagents that ended, the newest id first.
-    finished: Vec<RunId>,
+    finished: Vec<Entry>,
+    /// What the list draws of the scope.
+    list: ListView,
+    /// The title of each lane root shown, in the place of a run's own name.
+    titles: BTreeMap<RunId, String>,
+    /// The parentless runs of the lanes met, so that a root that appears is told from one
+    /// already known.
+    seen_roots: BTreeSet<RunId>,
+    /// The lanes to read, for the lanes feature to be told of.
+    intents: Vec<LaneIntent>,
     /// The finished subagent the band shows the text of.
     open: Option<RunId>,
     /// The evaluation member the band shows the page of, in the place of a finished run: one
     /// of the two is open at a time.
     eval: Option<EvalKey>,
-    /// The runs whose history this view keeps in the cache: the stacked ones and the open one.
-    held: BTreeSet<RunId>,
-    /// Whether the Subagents tab was drawn this frame.
+    /// The runs whose history this view keeps in the cache, with their threads: the stacked
+    /// ones and the open one.
+    held: BTreeMap<RunId, ThreadId>,
+    /// Whether the Agents tab was drawn this frame.
     drawn: bool,
+    /// Whether it was drawn in the frame before.
+    drawn_before: bool,
     /// What each stacked pane shows.
     modes: modes::Modes,
 }
 
 impl SubagentPanes {
-    /// Follows the runs of `thread` in `cache`; call it once a frame before drawing.
+    /// Follows what `thread` shows in `cache`; call it once a frame before drawing.
     /// Returns the runs this view no longer keeps the history of (it ends if no tab keeps
-    /// it either): those of another thread, or that ended or went away and were not open.
-    pub fn sync(&mut self, thread: Option<&ThreadId>, cache: &Cache) -> Vec<RunId> {
+    /// it either): those of another thread, or that ended, left the scope or went away and
+    /// were not open.
+    pub fn sync(
+        &mut self,
+        thread: Option<&ThreadId>,
+        cache: &Cache,
+        lanes: Option<&dyn scope::LaneSource>,
+    ) -> Vec<RunId> {
         if self.thread.as_ref() != thread {
             self.thread = thread.cloned();
             self.open = None;
             self.eval = None;
             self.modes.clear();
         }
-        self.running.clear();
-        self.finished.clear();
-        if let Some(thread) = thread {
-            for run in cache.runs.values() {
-                if &run.thread != thread || run.parent_run.is_none() {
-                    continue;
-                }
-                if is_running(run.phase) {
-                    self.running.push(run.id.clone());
-                } else {
-                    self.finished.push(run.id.clone());
-                }
-            }
-        }
-        // A run read first (a map is in id order) is also the one that began first.
-        self.finished.reverse();
+        // A tab that was not drawn reads no lanes: what only it shows is not asked for.
+        let lanes = lanes.filter(|_| self.drawn);
+        let resolved = scope::resolve(thread, self.scope, cache, lanes, &mut self.seen_roots);
+        self.running = resolved.running;
+        self.finished = resolved.finished;
+        self.list = resolved.list;
+        self.titles = resolved.titles;
+        self.intents.extend(resolved.intents);
         // What was open ends with its run: it works again, or is gone.
         if self
             .open
             .as_ref()
-            .is_some_and(|open| !self.finished.contains(open))
+            .is_some_and(|open| !self.finished.iter().any(|entry| &entry.run == open))
         {
             self.open = None;
         }
         // A run that ended or went away takes its choices with it; one that works again
         // starts from its transcript.
         let running = &self.running;
-        self.modes.retain(|run| running.contains(run));
-        let held: BTreeSet<RunId> = self.running.iter().chain(&self.open).cloned().collect();
-        let released = self.held.difference(&held).cloned().collect();
+        self.modes
+            .retain(|run| running.iter().any(|entry| &entry.run == run));
+        let mut held: BTreeMap<RunId, ThreadId> = self
+            .running
+            .iter()
+            .map(|entry| (entry.run.clone(), entry.thread.clone()))
+            .collect();
+        if let Some(entry) = self
+            .open
+            .as_ref()
+            .and_then(|open| self.finished.iter().find(|entry| &entry.run == open))
+        {
+            held.insert(entry.run.clone(), entry.thread.clone());
+        }
+        let released = self
+            .held
+            .keys()
+            .filter(|run| !held.contains_key(*run))
+            .cloned()
+            .collect();
         self.held = held;
         released
     }
 
     pub fn begin_frame(&mut self) {
+        self.drawn_before = self.drawn;
         self.drawn = false;
     }
 
-    /// The runs whose history the Subagents tab shows this frame and so asks for: each
-    /// one that works or waits, whether or not scrolled into view, and the open one.
-    /// None while the tab is not drawn.
+    /// Whether the tab was drawn in the frame before the one being drawn: the lanes it lists
+    /// are read only then, so the first frame it is drawn asks for another.
+    pub fn was_drawn(&self) -> bool {
+        self.drawn_before
+    }
+
+    /// The lanes the frame wants read, once.
+    pub fn take_intents(&mut self) -> Vec<LaneIntent> {
+        std::mem::take(&mut self.intents)
+    }
+
+    /// Asks for the lanes the core refused to be read again.
+    pub fn retry_failed(&mut self) {
+        let Some(lead) = self.thread.clone() else {
+            return;
+        };
+        self.intents
+            .extend(self.list.failed.iter().map(|thread| LaneIntent::Retry {
+                thread: thread.clone(),
+                lead: lead.clone(),
+            }));
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
+    }
+
+    /// The list's view of the scope.
+    pub fn list_view(&self) -> &ListView {
+        &self.list
+    }
+
+    /// Whether the filter is offered: only a thread that is not itself a lane shows lanes.
+    pub fn filter_offered(&self) -> bool {
+        self.list.filter
+    }
+
+    /// The title of a lane root shown, in the place of a run's own name.
+    pub fn title(&self, run: &RunId) -> Option<&str> {
+        self.titles.get(run).map(String::as_str)
+    }
+
+    /// The runs whose history the Agents tab shows this frame and so asks for: each one that
+    /// works or waits, whether or not scrolled into view, and the open one, with the thread
+    /// that owns each. None while the tab is not drawn.
     pub fn wanted(&self) -> impl Iterator<Item = (&ThreadId, &RunId)> {
-        let thread = self.thread.as_ref().filter(|_| self.drawn);
-        thread
-            .into_iter()
-            .flat_map(|thread| self.held.iter().map(move |run| (thread, run)))
+        self.held
+            .iter()
+            .filter(|_| self.drawn)
+            .map(|(run, thread)| (thread, run))
     }
 
     /// Whether the history of `run` is kept for this view.
     pub fn holds(&self, run: &RunId) -> bool {
-        self.held.contains(run)
+        self.held.contains_key(run)
     }
 
-    /// The runs this view names, to ask the core for the name and model of: the stacked
-    /// ones and the open one, not every finished one in the band. None while the tab is
-    /// not drawn.
+    /// The runs this view names, to ask the core for the name of: the stacked ones and the
+    /// open one, not every finished one in the band. None while the tab is not drawn.
     pub fn shown_runs(&self) -> impl Iterator<Item = (&ThreadId, &RunId)> {
         self.wanted()
     }
 
-    pub fn running(&self) -> &[RunId] {
+    /// The open finished run and its thread, whose heading names its model.
+    pub fn open_owned(&self) -> Option<(&ThreadId, &RunId)> {
+        let open = self.open()?;
+        self.held
+            .get_key_value(open)
+            .filter(|_| self.drawn)
+            .map(|(run, thread)| (thread, run))
+    }
+
+    pub fn running(&self) -> &[Entry] {
         &self.running
     }
 
-    pub fn finished(&self) -> &[RunId] {
+    pub fn finished(&self) -> &[Entry] {
         &self.finished
     }
 
+    /// The thread that owns `run`, among the runs the tab shows.
+    pub fn owner(&self, run: &RunId) -> Option<&ThreadId> {
+        self.running
+            .iter()
+            .chain(&self.finished)
+            .find(|entry| &entry.run == run)
+            .map(|entry| &entry.thread)
+    }
+
     pub fn open(&self) -> Option<&RunId> {
-        self.open.as_ref().filter(|_| !self.finished.is_empty())
+        self.open
+            .as_ref()
+            .filter(|open| self.finished.iter().any(|entry| &entry.run == *open))
     }
 
     /// The evaluation member open in the band.
@@ -156,7 +241,7 @@ impl SubagentPanes {
     pub fn toggle(&mut self, run: &RunId) {
         if self.open.as_ref() == Some(run) {
             self.open = None;
-        } else if self.finished.contains(run) {
+        } else if self.finished.iter().any(|entry| &entry.run == run) {
             self.open = Some(run.clone());
             self.eval = None;
         }
@@ -176,6 +261,11 @@ impl SubagentPanes {
 
     pub fn close(&mut self) {
         self.open = None;
+        self.eval = None;
+    }
+
+    /// Closes the evaluation open in the band, if any.
+    pub fn close_eval(&mut self) {
         self.eval = None;
     }
 

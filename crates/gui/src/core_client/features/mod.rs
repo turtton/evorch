@@ -1000,6 +1000,11 @@ impl Features {
         self.features.iter_mut().find_map(|f| f.as_lanes_mut())
     }
 
+    /// The lanes feature, available or not: what its directory holds is read-only here.
+    pub fn lanes(&self) -> Option<&lanes::LanesFeature> {
+        self.features.iter().find_map(|f| f.as_lanes())
+    }
+
     pub fn pull_requests_mut(&mut self) -> Option<&mut pull_requests::PullRequestsFeature> {
         self.features
             .iter_mut()

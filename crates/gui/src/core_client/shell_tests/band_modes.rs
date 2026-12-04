@@ -206,6 +206,52 @@ impl Screen {
         format!("Show {mode} of {}", name_of(run))
     }
 
+    /// The pane's mode control: the button of a wide pane, or the menu of a narrow one that
+    /// names the mode shown.
+    fn view_control(&self, run: &str) -> Option<Rect> {
+        let name = name_of(run);
+        let button = format!("Show Transcript of {name}");
+        let menu = format!("View of {name}:");
+        self.harness
+            .query_by_label(&button)
+            .or_else(|| self.harness.query_by_label_contains(&menu))
+            .map(|node| node.rect())
+    }
+
+    /// Opens the narrow pane's menu; false when the pane has buttons.
+    fn open_view_menu(&mut self, run: &str) -> bool {
+        let name = name_of(run);
+        if self
+            .harness
+            .query_by_label(&format!("Show Transcript of {name}"))
+            .is_some()
+        {
+            return false;
+        }
+        self.harness
+            .get_by_label_contains(&format!("View of {name}:"))
+            .click();
+        self.harness.run_steps(3);
+        true
+    }
+
+    fn mode_enabled(&mut self, mode: &str, run: &str) -> bool {
+        let label = self.show_mode(mode, run);
+        let opened = self.open_view_menu(run);
+        let enabled = self.pane_enabled(&label);
+        if opened {
+            self.harness.key_press(egui::Key::Escape);
+            self.harness.run_steps(3);
+        }
+        enabled
+    }
+
+    fn press_mode(&mut self, mode: &str, run: &str) {
+        let label = self.show_mode(mode, run);
+        self.open_view_menu(run);
+        self.press_pane(&label);
+    }
+
     fn pane_enabled(&self, label: &str) -> bool {
         !self
             .harness
@@ -274,15 +320,12 @@ fn browser_and_shell_are_enabled_only_where_the_run_has_a_page_or_a_job() {
     let mut core = Browser::listing(&["run-1-a"]);
     screen.serve_browser(&mut core, &RUNNING);
     for run in ["run-1-a", "run-1-b"] {
-        assert!(
-            screen.pane_enabled(&screen.show_mode("Transcript", run)),
-            "{run}"
-        );
+        assert!(screen.mode_enabled("Transcript", run), "{run}");
     }
-    assert!(screen.pane_enabled(&screen.show_mode("Browser", "run-1-a")));
-    assert!(!screen.pane_enabled(&screen.show_mode("Browser", "run-1-b")));
-    assert!(!screen.pane_enabled(&screen.show_mode("Shell", "run-1-a")));
-    assert!(screen.pane_enabled(&screen.show_mode("Shell", "run-1-b")));
+    assert!(screen.mode_enabled("Browser", "run-1-a"));
+    assert!(!screen.mode_enabled("Browser", "run-1-b"));
+    assert!(!screen.mode_enabled("Shell", "run-1-a"));
+    assert!(screen.mode_enabled("Shell", "run-1-b"));
     assert!(screen.run_tabs().is_empty());
     assert_eq!(core.subscribed().len(), 0, "listing subscribes to nothing");
     assert_eq!(core.listed(), 1);
@@ -300,12 +343,12 @@ fn one_browser_is_watched_and_the_others_offer_to_take_over() {
     let mut core = Browser::listing(&["run-1-a", "run-1-b"]);
     screen.serve_browser(&mut core, &RUNNING);
 
-    screen.press_pane(&screen.show_mode("Browser", "run-1-a"));
+    screen.press_mode("Browser", "run-1-a");
     screen.serve_browser(&mut core, &RUNNING);
     assert_eq!(core.subscribed(), ["run-1-a"]);
     screen.harness.get_by_label("Waiting for a frame…");
 
-    screen.press_pane(&screen.show_mode("Browser", "run-1-b"));
+    screen.press_mode("Browser", "run-1-b");
     screen.serve_browser(&mut core, &RUNNING);
     assert_eq!(core.subscribed(), ["run-1-a", "run-1-b"]);
     assert_eq!(core.unsubscribed(), 1, "the first was let go");
@@ -318,7 +361,7 @@ fn one_browser_is_watched_and_the_others_offer_to_take_over() {
     assert_eq!(core.subscribed(), ["run-1-a", "run-1-b", "run-1-a"]);
     assert_eq!(core.unsubscribed(), 2);
 
-    screen.press_pane(&screen.show_mode("Transcript", "run-1-a"));
+    screen.press_mode("Transcript", "run-1-a");
     screen.serve_browser(&mut core, &RUNNING);
     assert_eq!(
         core.unsubscribed(),
@@ -341,14 +384,12 @@ fn a_pane_scrolled_out_of_view_does_not_hold_the_watch() {
     let mut screen = open(vec2(1024.0, 768.0), &RUNNING);
     let mut core = Browser::listing(&["run-1-a"]);
     screen.serve_browser(&mut core, &RUNNING);
-    screen.press_pane(&screen.show_mode("Browser", "run-1-a"));
+    screen.press_mode("Browser", "run-1-a");
     screen.serve_browser(&mut core, &RUNNING);
     assert_eq!(core.subscribed(), ["run-1-a"]);
     assert_eq!(core.unsubscribed(), 0);
 
-    let at = screen
-        .rect(&screen.show_mode("Browser", "run-1-a"))
-        .center();
+    let at = screen.view_control("run-1-a").unwrap().center();
     screen.harness.hover_at(at);
     screen.harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
@@ -358,12 +399,7 @@ fn a_pane_scrolled_out_of_view_does_not_hold_the_watch() {
     });
     screen.harness.run_steps(30);
     screen.serve_browser(&mut core, &RUNNING);
-    assert!(
-        screen
-            .harness
-            .query_by_label(&screen.show_mode("Browser", "run-1-a"))
-            .is_none()
-    );
+    assert!(screen.view_control("run-1-a").is_none());
     assert_eq!(core.unsubscribed(), 1);
 }
 
@@ -386,8 +422,8 @@ fn each_pane_shows_the_jobs_of_its_own_run_whatever_the_handle() {
     let mut core = Browser::listing(&[]);
     screen.serve_browser(&mut core, &RUNNING);
 
-    screen.press_pane(&screen.show_mode("Shell", "run-1-a"));
-    screen.press_pane(&screen.show_mode("Shell", "run-1-b"));
+    screen.press_mode("Shell", "run-1-a");
+    screen.press_mode("Shell", "run-1-b");
     screen.harness.get_by_label("output of a two");
     screen.harness.get_by_label("output of b one");
     assert!(screen.harness.query_by_label("output of a one").is_none());
@@ -411,7 +447,7 @@ fn browser_and_shell_keep_the_last_two_lines_under_them() {
     let mut core = Browser::listing(&["run-1-a"]);
     screen.serve_browser(&mut core, &RUNNING);
     for mode in ["Shell", "Browser"] {
-        screen.press_pane(&screen.show_mode(mode, "run-1-a"));
+        screen.press_mode(mode, "run-1-a");
         screen.serve_browser(&mut core, &RUNNING);
         let foot = screen.rect(&format!("Last lines of {}", name_of("run-1-a")));
         let line = screen.rect("two");
@@ -441,37 +477,41 @@ fn browser_and_shell_keep_the_last_two_lines_under_them() {
     }
 }
 
-// Given: the default dock at 1024×768 (a narrow pane) and at 1440×900, a page and a job for
+// Given: the default dock at 1024×768 and at 1440×900 (a narrow pane), a page and a job for
 //        the first pane
-// When: the window is drawn
-// Then: the three buttons of the first pane are inside the tab, left to right in order, and
-//       the pane keeps four lines of its text
+// When: the window is drawn, and the menu of the heading is opened
+// Then: the menu that names the mode shown is one control inside the tab, on the row of the
+//       pane's title, the modes can be chosen in it, and the pane keeps four lines of its text
 #[test]
-fn the_buttons_fit_a_narrow_pane_and_a_wide_one() {
+fn a_narrow_pane_offers_its_modes_in_one_menu_on_the_row_of_its_title() {
     for size in [vec2(1024.0, 768.0), vec2(1440.0, 900.0)] {
         let mut screen = open(size, &KIDS);
         add_job(&screen, &job("run-1-a", "job-a1", "job-1", 1));
         let mut core = Browser::listing(&["run-1-a"]);
         screen.serve_browser(&mut core, &KIDS);
         let tab = screen.rect(TAB);
-        let rects: Vec<Rect> = ["Transcript", "Browser", "Shell"]
-            .iter()
-            .map(|mode| screen.rect(&screen.show_mode(mode, "run-1-a")))
-            .collect();
-        for rect in &rects {
-            assert!(
-                tab.contains_rect(rect.shrink(0.5)),
-                "{size:?}: {rect:?} is outside {tab:?}"
-            );
-        }
+        let menu = screen.view_control("run-1-a").expect("the menu is drawn");
         assert!(
-            rects[0].right() <= rects[1].left() + 1.0,
-            "{size:?}: {rects:?}"
+            screen
+                .harness
+                .query_by_label("Show Browser of agent a")
+                .is_none(),
+            "{size:?}: the buttons are not drawn as well"
         );
         assert!(
-            rects[1].right() <= rects[2].left() + 1.0,
-            "{size:?}: {rects:?}"
+            tab.contains_rect(menu.shrink(0.5)),
+            "{size:?}: {menu:?} is outside {tab:?}"
         );
+        let on_the_row = screen
+            .harness
+            .get_all_by_label("agent a")
+            .any(|title| (title.rect().center().y - menu.center().y).abs() < 2.0);
+        assert!(
+            on_the_row,
+            "{size:?}: the title and the menu {menu:?} share a row"
+        );
+        assert!(screen.mode_enabled("Transcript", "run-1-a"));
+        assert!(screen.mode_enabled("Shell", "run-1-a"));
         let text = screen.rect(&transcript("run-1-a")).intersect(tab);
         let lines = 4.0 * screen.body_font_size();
         assert!(
@@ -491,7 +531,7 @@ fn a_mode_whose_jobs_are_gone_gives_way_to_the_transcript() {
     let only = job("run-1-a", "job-a1", "job-1", 1);
     add_job(&screen, &only);
     screen.serve_browser(&mut Browser::listing(&[]), &RUNNING);
-    screen.press_pane(&screen.show_mode("Shell", "run-1-a"));
+    screen.press_mode("Shell", "run-1-a");
     screen
         .harness
         .get_by_label(&format!("Shell jobs of {}", name_of("run-1-a")));
@@ -499,7 +539,7 @@ fn a_mode_whose_jobs_are_gone_gives_way_to_the_transcript() {
     screen.shared.lock().unwrap().cache.shell_jobs = Default::default();
     screen.harness.run_steps(4);
     screen.harness.get_by_label(&transcript("run-1-a"));
-    assert!(!screen.pane_enabled(&screen.show_mode("Shell", "run-1-a")));
+    assert!(!screen.mode_enabled("Shell", "run-1-a"));
 }
 
 /// A window of `size` that has not been settled yet, so that the first requests of the
@@ -518,11 +558,11 @@ fn a_revoked_page_sends_its_pane_back_to_the_transcript_before_the_next_list() {
     let mut core = Browser::listing(&["run-1-a"]);
     screen.serve_browser(&mut core, &RUNNING);
     core.revoked.push("run-1-a".to_owned());
-    screen.press_pane(&screen.show_mode("Browser", "run-1-a"));
+    screen.press_mode("Browser", "run-1-a");
     screen.serve_browser(&mut core, &RUNNING);
     screen.harness.run_steps(4);
     screen.harness.get_by_label(&transcript("run-1-a"));
-    assert!(!screen.pane_enabled(&screen.show_mode("Browser", "run-1-a")));
+    assert!(!screen.mode_enabled("Browser", "run-1-a"));
     assert_eq!(core.listed(), 1);
 }
 
@@ -535,7 +575,7 @@ fn a_pane_whose_body_is_out_of_view_does_not_hold_the_watch_though_its_foot_is_i
     let mut screen = open(vec2(1024.0, 768.0), &RUNNING);
     let mut core = Browser::listing(&["run-1-a"]);
     screen.serve_browser(&mut core, &RUNNING);
-    screen.press_pane(&screen.show_mode("Browser", "run-1-a"));
+    screen.press_mode("Browser", "run-1-a");
     screen.serve_browser(&mut core, &RUNNING);
     assert_eq!(core.unsubscribed(), 0);
 
@@ -609,7 +649,7 @@ fn a_wide_pane_switches_its_view_and_keeps_the_last_two_lines() {
             "Waiting for a frame…",
         ),
     ] {
-        screen.press_pane(&screen.show_mode(mode, "run-1-a"));
+        screen.press_mode(mode, "run-1-a");
         screen.serve_browser(&mut core, &RUNNING);
         screen.harness.get_by_label(shown);
         let (foot, body) = (screen.rect(&foot), screen.rect(&body));
@@ -618,7 +658,7 @@ fn a_wide_pane_switches_its_view_and_keeps_the_last_two_lines() {
         assert!(foot.contains_rect(screen.rect("three")), "{mode}");
         assert!(screen.harness.query_by_label("one").is_none(), "{mode}");
     }
-    screen.press_pane(&screen.show_mode("Transcript", "run-1-a"));
+    screen.press_mode("Transcript", "run-1-a");
     screen.serve_browser(&mut core, &RUNNING);
     screen.harness.get_by_label(&transcript("run-1-a"));
 }

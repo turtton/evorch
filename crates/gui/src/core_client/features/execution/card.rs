@@ -9,6 +9,7 @@ use crate::core_client::features::diagnostics::{
         context_metric, rate_text, ttft_text, wall_text,
     },
 };
+use crate::core_client::subagent_panes::scope::role_name;
 use crate::panes::phase_glyph::Glyph;
 use crate::panes::run_card_widgets::{
     RunCardHeader, RunMark, StatusTone, open_pane_button, role_label, run_card as card,
@@ -23,7 +24,7 @@ use workbench_protocol::{
         diagnostics::RunUsage,
         execution::{CacheMissNoticeView, RunDetail, RunLifecycle, RunSource},
     },
-    views::{QuestionTarget, RunContextUsage, RunRole},
+    views::{QuestionTarget, RunContextUsage},
 };
 
 const DRILL_HINT: &str = "Show this run's subagents";
@@ -229,17 +230,6 @@ fn status_mark(run: &RunDetail, shown: Shown) -> RunMark<'static> {
             color: phase_color(shown.phase),
             active: run.source == RunSource::Live && shown.phase == ThreadRunPhase::Running,
         },
-    }
-}
-
-fn role_name(role: RunRole) -> &'static str {
-    match role {
-        RunRole::Orchestrator => "orchestrator",
-        RunRole::Worker => "worker",
-        RunRole::Planner => "planner",
-        RunRole::Reviewer => "reviewer",
-        RunRole::Advisor => "advisor",
-        RunRole::Other => "other",
     }
 }
 

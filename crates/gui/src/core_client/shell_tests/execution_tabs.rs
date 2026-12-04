@@ -87,8 +87,8 @@ impl Screen {
 //        with 0, 9, 10, 99, 100 and 1000 subagents
 // When: the right-hand top tab bar is drawn and each of its tabs is pressed in turn
 // Then: whatever the size and count, the four tabs do not overlap, lie inside the leaf without the
-//       tab bar scrolling, and each comes to the front when pressed; the whole name with the
-//       whole count stays the accessible name
+//       tab bar scrolling, and each comes to the front when pressed; the name of the Agents tab
+//       is the same whatever the count
 #[test]
 fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
     let ids = [
@@ -112,7 +112,7 @@ fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
             }
         }
         screen.serve_execution(&|_| None);
-        let agents = format!("Subagents({count}) tab");
+        let agents = "Agents tab".to_owned();
         let execution = CoreTab::Feature(FeatureId::Execution);
         let names = [(agents.as_str(), execution)]
             .into_iter()
@@ -197,7 +197,7 @@ fn execution_tabs_show_text_only_in_front_and_reveal_background_names_on_hover()
 
     let execution = CoreTab::Feature(FeatureId::Execution);
     let tabs = [
-        ("Subagents(10)", execution, icons::ROBOT, "Agents 9+"),
+        ("Agents", execution, icons::ROBOT, "Agents"),
         ("Shell jobs", CoreTab::ShellJobs, icons::TERMINAL, "Jobs"),
         ("Working note", CoreTab::WorkingNote, icons::NOTEPAD, "Note"),
     ];

@@ -20,7 +20,7 @@ use workbench_protocol::{
 };
 
 const KIDS: [(&str, &str); 2] = [("run-1-a", "running"), ("run-1-d", "done")];
-const FINISHED_AND_EVALS: &str = "Finished subagents: 1, 1 unread; Evaluations: 1";
+const FINISHED_AND_EVALS: &str = "Finished: 1, 1 unread; Evaluations: 1";
 
 /// A scripted core of the evaluation area: its groups newest first, each with its members as
 /// (member, thread), and the groups it cannot read.
@@ -299,10 +299,7 @@ fn what_could_not_be_read_is_said_and_nothing_is_declared_missing() {
         ..Evals::default()
     };
     screen.serve_evals(&mut core);
-    screen
-        .harness
-        .get_by_label("Finished subagents: 1, 1 unread")
-        .click();
+    screen.harness.get_by_label("Finished: 1, 1 unread").click();
     screen.harness.run_steps(2);
     screen.harness.get_by_label(
         "Checked 1 group. Not confirmed: 1 group failed to load. Others of this thread may exist.",
@@ -383,12 +380,7 @@ fn with_no_finished_run_and_no_match_the_band_still_says_what_was_checked_and_re
     };
     screen.serve_evals_of(&mut core, &RUNNING_ONLY);
     assert_eq!(core.lists(), 1);
-    assert!(
-        screen
-            .harness
-            .query_by_label_contains("Finished subagents")
-            .is_none()
-    );
+    assert!(screen.harness.query_by_label_contains("Finished").is_none());
     screen.harness.get_by_label("Evaluations: 0").click();
     screen.harness.run_steps(2);
     screen.harness.get_by_label(
