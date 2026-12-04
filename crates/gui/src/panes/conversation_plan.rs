@@ -73,7 +73,7 @@ pub fn status_style(status: PlanTaskStatus) -> (&'static str, &'static str, Colo
     match status {
         PlanTaskStatus::Completed => (icons::CHECK_CIRCLE, "Completed", palette().SUCCESS),
         PlanTaskStatus::InProgress => (icons::CIRCLE_HALF, "In progress", palette().RUNNING),
-        PlanTaskStatus::Interrupted => (icons::WARNING_CIRCLE, "Interrupted", palette().WARNING),
+        PlanTaskStatus::Interrupted => (icons::WARNING_CIRCLE, "Interrupted", palette().WARNING_FG),
         PlanTaskStatus::Pending => (icons::CIRCLE, "Pending", palette().TEXT_MUTED),
         PlanTaskStatus::Blocked => (icons::PROHIBIT, "Blocked", palette().ERROR_FG),
     }

@@ -662,3 +662,34 @@ fn a_wide_pane_switches_its_view_and_keeps_the_last_two_lines() {
     screen.serve_browser(&mut core, &RUNNING);
     screen.harness.get_by_label(&transcript("run-1-a"));
 }
+
+// Given: one run whose Shell pane holds a finished job (exit 0, the newest) and a running one
+// When: Shell is chosen in the pane, then the running job is picked
+// Then: both frames are saved to `EVORCH_CORE_CLIENT_CAPTURE` with `-subagent-shell-exit0` and
+// `-subagent-shell-running` on the stem, when that variable is set.
+#[test]
+fn subagent_shell_capture() {
+    if std::env::var("EVORCH_CORE_CLIENT_CAPTURE").is_err() {
+        return;
+    }
+    let mut screen = open(vec2(1100.0, 700.0), &RUNNING);
+    let running = job("run-1-a", "job-a1", "job-1", 1);
+    let finished = view(json!({
+        "thread": "thr-1", "run": "run-1-a", "job_uid": "job-a2", "handle": "job-2",
+        "command": "cargo test -p job-a2", "state": "completed", "exit_code": 0,
+        "observed_seq": "3",
+    }));
+    for job in [&running, &finished] {
+        add_job(&screen, job);
+    }
+    give_output(&screen, &running, "output of a one");
+    give_output(&screen, &finished, "output of a two");
+    let mut core = Browser::listing(&[]);
+    screen.serve_browser(&mut core, &RUNNING);
+    screen.press_mode("Shell", "run-1-a");
+    screen.harness.get_by_label("output of a two");
+    screen.capture("subagent-shell-exit0");
+    screen.press_pane(&format!("Shell job job-1, running, {}", name_of("run-1-a")));
+    screen.harness.get_by_label("output of a one");
+    screen.capture("subagent-shell-running");
+}

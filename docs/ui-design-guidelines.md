@@ -51,7 +51,8 @@ Web（`app.css` の `:root`）:
 - **面の階層**: `CANVAS`（ペイン背景）< `SURFACE` < `SURFACE_RAISED`（コード・通常ボタン・タブ active）< `OVERLAY`（ウィンドウ・モーダル背景）。入力欄は `INPUT`。`visuals_for` の割当: panel_fill=`CANVAS`、window_fill=`OVERLAY`、faint_bg=`SURFACE`、code_bg=`SURFACE_RAISED`、extreme_bg / text_edit_bg=`INPUT`。
 - **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `ACCENT`。
 - **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的。§11）。
-- **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。実際の画面は主に `*_FG` と `*_SURFACE` の組を使い、基本色は一部（plan の Interrupted が `WARNING`、認証状態が `ERROR`、添付失敗の枠が `WARNING` など）に限られる。
+- **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。状態を文字・アイコン・進捗の色で伝えるときは**前景（`*_FG`）と `SUCCESS` / `RUNNING` / `WAITING`** を使い、状態の割当は §7.1・§7.2 を参照する。基本色は状態語の色の基準ではなく、認証状態が `ERROR`、添付失敗の枠が `WARNING` のように一部の枠・強調に残っている。実際の画面は主に `*_FG` と `*_SURFACE` の組を使う。
+- **同じ意味は同じトークン**: Running は `RUNNING`、成功・完了は `SUCCESS`、停止・中断は `WARNING_FG`、失敗は `ERROR_FG`（シェルジョブ・run フェーズ・plan・レーン・PR で共通。§7.2）。意味が違う語は同じ見た目にしない。plan / run の Pending は未着手なので `TEXT_MUTED`、PR の Pending は未完了の CI check があるという判定なので `RUNNING` を使う。
 - **注意行の専用ペア**: `QUESTION_*`、`UNREAD_*`、`EXTERNAL_WORKING_*`（それぞれ FG と SURFACE）。マージ済み PR は `MERGED_FG`。
 - **テキスト選択**（`visuals_for`）:
 
@@ -82,8 +83,7 @@ Web（`app.css` の変数名）:
 | ターミナル ANSI 8–15 `#414868 #ff899d #b9f27c #ff9e64 #8db6ff #c7a9ff #a4daff #c0caf5` | 端末の明色 | `terminal/colors.rs` `ANSI` | 同上 |
 | ターミナル 16–231 / 232–255 | 6×6×6 cube（段階 `0,95,135,175,215,255`）/ グレー `8 + 10×(i−232)` | `terminal/colors.rs` `CUBE_LEVELS` `resolve_rgb` | 同上 |
 | ターミナル既定前景/背景 | `TEXT` / `INPUT`（テーマ追従） | `terminal/colors.rs` `default_rgb` | — |
-| シェルジョブ Success `#50b464` | シェルジョブ一覧の成功文字色 | `crates/gui/src/core_client/shell_jobs.rs` `tone_color` | 明記なし |
-| 黒 α170 / 白 | ブラウザ観察画面の暗幕と活動テキスト | `crates/gui/src/core_client/features/browser/observation/view.rs` | 明記なし |
+| 黒 α170 / 白 | ブラウザ観察画面の、ページ画像の上に重ねる暗幕と通常の活動テキスト。任意のページ画像の上で読めるよう、暗幕と白を組で固定する（失敗・blocked 行は `error_fg`）。画像がないときは暗幕を描かず、通常行は `TEXT` | `crates/gui/src/core_client/features/browser/observation/view.rs` | コメントで明記 |
 | 黒 α160 | ウィンドウ・ポップアップ影 | `style.rs` `visuals_for`（`window_shadow` / `popup_shadow`） | — |
 
 diff の追加行・削除行は固定 RGB ではなく、テーマ色の混合で作る（`crates/gui/src/panes/diff.rs`）: 追加行背景 = `SURFACE` に `SUCCESS` を 10%、削除行背景 = `SURFACE` に `ERROR_FG` を 10%、行番号 gutter = 行背景に種別色（`SUCCESS` / `ERROR_FG` / `TEXT_MUTED`）を 8% 混色、hunk 行 = `SURFACE_RAISED`、その他 = `SURFACE`。
@@ -211,12 +211,26 @@ Web:
 
 ### 7.2 ネイティブ: 注意行・通知・その他
 
+ネイティブの状態色の割当（意味 → トークン → その色を使う文脈）。画面ごとに色を選び直さず、ここを参照する。値は §9.1。
+
+| 意味 | 色 | 文脈 |
+|---|---|---|
+| 実行中 | `RUNNING` | run phase Running、シェルジョブ running、plan In progress、レーン Working、PR Pending（未完了の CI check） |
+| 成功・完了 | `SUCCESS` | run phase Done、シェルジョブ exit 0、plan Completed、PR Passing、通知 Completed |
+| 停止・中断 | `WARNING_FG` | run phase Stopped、シェルジョブ cancelled / interrupted、plan Interrupted、レーン Blocked / Ready |
+| ユーザー対応が必要 | `WARNING_FG` | run phase Question / Approval、通知 Question / Approval、サイドバーの Approval 行。サイドバーの Question 行だけは他の注意行と区別するため `QUESTION_*` |
+| 失敗 | `ERROR_FG` | run phase Error、シェルジョブの非ゼロ終了・failed・timed out、plan Blocked、レーン Failed、PR Failing、通知 Failed |
+| 待機 | `WAITING` | run phase Waiting、レーン Waiting |
+| 未着手・弱い | `TEXT_MUTED` | run phase Pending / Idle、plan Pending、PR Closed / Unknown、通知 Cancelled |
+
+語が同じでも文脈で意味が違う場合は値を揃えない（Pending は上表のとおり plan / run と PR で意味が違う）。Web の承認色などネイティブ外の割当は §10 と §11.3 に残す。
+
 - サイドバー行の注意（`sidebar_widgets.rs` `RowAttention::colors`）: 文字色・左の 3px 帯 = FG、行背景 = SURFACE。ExternalWorking=`EXTERNAL_WORKING_*`、Unread=`UNREAD_*`、Approval=`WARNING_FG` / `WARNING_SURFACE`、Question=`QUESTION_FG` / `QUESTION_SURFACE`。優先は Question > Approval > Unread > ExternalWorking。選択中の注意行は色を保ち、1px の `ACCENT` 枠で示す。hover / 選択の色は、注意色と `HOVER_ROW` / `ACTIVE_ROW` を半分混ぜる（`toned_row_target`）。
 - 通常の行（`compact_row`）: 高さ `ROW_DENSE`、角丸 `R_SM`、横余白 `SP_2`。透明から hover で `HOVER_ROW`、選択で `ACTIVE_ROW` へ 0.12 秒で遷移。
 - 通知（`notification_widgets.rs`）: 種別ピル（`status_pill`）+「Unread」/「Read」+ 要約。ピルは角丸 `R_SM`・枠 1・文字 `FONT_BADGE`。**未読は塗り（文字 `CANVAS`）、既読は枠線のみ**。要約は未読が `TEXT`・strong、既読が `TEXT_MUTED`。トースト型の通知は確認していない。
 - レーンの report 状態（`lane_widgets.rs` `status_colors`）: Working=`RUNNING` / `SURFACE_RAISED`、Waiting=`WAITING` / `SURFACE_RAISED`、Blocked・Ready=`WARNING_FG` / `WARNING_SURFACE`、Failed=`ERROR_FG` / `ERROR_SURFACE`。
-- シェルジョブ（`shell_jobs.rs` `tone_color`）: Running=hyperlink 色（`ACCENT`）、Success=固定 `#50b464`、Failure=error_fg（`ERROR_FG`）、Stopped=warn_fg（`WARNING_FG`）。
-- plan タスク（`conversation_plan.rs` `status_style`）の色: Completed `SUCCESS`、In progress `RUNNING`、Interrupted `WARNING`、Pending `TEXT_MUTED`、Blocked `ERROR_FG`。PR 状態（`pull_request_widgets.rs` `glyph_style`）: Passing `SUCCESS`、Failing `ERROR_FG`、Pending `RUNNING`、Merged `MERGED_FG`、Closed / Unknown `TEXT_MUTED`。グリフは §5。
+- シェルジョブ（`shell_jobs.rs` `tone_color`）: Running=`RUNNING`、Success（exit 0）=`SUCCESS`、Failure（非ゼロ終了・failed・timed out）=error_fg（`ERROR_FG`）、Stopped（cancelled・interrupted）=warn_fg（`WARNING_FG`）。サブエージェントペインの Shell 表示（`status_text`）も同じ割当。
+- plan タスク（`conversation_plan.rs` `status_style`）の色: Completed `SUCCESS`、In progress `RUNNING`、Interrupted `WARNING_FG`、Pending `TEXT_MUTED`、Blocked `ERROR_FG`。PR 状態（`pull_request_widgets.rs` `glyph_style`）: Passing `SUCCESS`、Failing `ERROR_FG`、Pending `RUNNING`（未完了の check がある）、Merged `MERGED_FG`、Closed / Unknown `TEXT_MUTED`。グリフは §5。
 - disabled: 専用スタイルは確認していない（egui 既定）。
 
 ### 7.3 Web
@@ -306,15 +320,15 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | `HOVER_ROW` | `#131313` | `#1f2335` | hover 行 |
 | `ACTIVE_ROW` | `#1a1b1b` | `#283457` | active 行・フォーカス中タブ |
 | `SELECTED_ROW` | `#111111` | `#283457` | 選択行 |
-| `ERROR` | `#fb414a` | `#db4b4b` | エラー基本色 |
-| `ERROR_FG` | `#ff6467` | `#f7768e` | エラー前景 |
+| `ERROR` | `#fb414a` | `#db4b4b` | エラー基本色（状態語の基準ではない。認証状態など一部の枠・強調。§2.2） |
+| `ERROR_FG` | `#ff6467` | `#f7768e` | エラー前景（失敗。§7.2） |
 | `ERROR_SURFACE` | `#301214` | `#37222c` | エラー面 |
-| `WARNING` | `#fe9a00` | `#ff9e64` | 警告基本色 |
-| `WARNING_FG` | `#ffb900` | `#ffc777` | 警告前景 |
+| `WARNING` | `#fe9a00` | `#ff9e64` | 警告基本色（状態語の基準ではない。添付失敗の枠など一部の枠・強調。§2.2） |
+| `WARNING_FG` | `#ffb900` | `#ffc777` | 警告前景（停止・中断・ユーザー対応が必要。§7.2） |
 | `WARNING_SURFACE` | `#312108` | `#3c2f2f` | 警告面 |
-| `SUCCESS` | `#34d399` | `#9ece6a` | 成功 |
+| `SUCCESS` | `#34d399` | `#9ece6a` | 成功・完了（run Done、シェルジョブ exit 0、plan Completed、PR Passing） |
 | `INFO` | `#60a5fa` | `#2ac3de` | 情報 |
-| `RUNNING` | `#22d3ee` | `#7dcfff` | 実行中 |
+| `RUNNING` | `#22d3ee` | `#7dcfff` | 実行中（run、シェルジョブ、plan、レーン、PR の未完了 check。§7.2） |
 | `WAITING` | `#60a5fa` | `#2ac3de` | 待機 |
 | `QUESTION_FG` | `#f472b6` | `#ff8ac7` | 未回答質問の前景 |
 | `QUESTION_SURFACE` | `#2b1320` | `#3a2537` | 未回答質問の面 |
@@ -410,12 +424,12 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | D3 | 面の命名と段数 | `CANVAS` / `SURFACE` / `SURFACE_RAISED` / `OVERLAY` / `INPUT`（5 段） | `--bg` / `--surface` / `--surface-2`（3 段）。入力欄背景は `--bg`（native は専用 `INPUT`） |
 | D4 | 文字・境界の命名 | `TEXT` / `TEXT_MUTED` / `BORDER` | `--text` / `--muted` / `--border` |
 | D5 | アクセント | `ACCENT` `#346bf1`（Graphite）/ `#7aa2f7`（TokyoNight） + `ACCENT_FG` | `--accent` `#2f5bd3` / `#7aa2ff` + `--accent-text`。値はどのテーマとも一致しない |
-| D6 | 成功色 | `SUCCESS`（Done・PR passing など） | 成功を表す変数なし。`--ok` は接続 live のみ |
-| D7 | 承認の色 | `WARNING_FG`（phase・サイドバー行とも警告色） | 件数の `.badge.approval`、ツール名チップ `.chip.tool`、カード左線が `--danger`（危険色）。カード見出しの「承認待ち」は無着色 `.chip`。承認ボタンは全文表示後に有効、二度押しで確定（§7.3） |
-| D8 | 質問の色 | phase は `WARNING_FG`、サイドバー行は専用 `QUESTION_*`（ピンク） | 質問カードの左線と一覧の `.badge.question` が `--warn`。カード見出しの「質問」は無着色 `.chip`（ブロッキング時のみ `.chip.warn`）、lead 経由カードの見出しは `.chip.info` |
-| D9 | 実行中の色 | `RUNNING`（シアン系） | `--info`（青系） |
+| D6 | 成功色 | `SUCCESS`（Done・シェルジョブ exit 0・PR passing など。§7.2） | 成功を表す変数なし。`--ok` は接続 live のみ |
+| D7 | 承認の色 | `WARNING_FG`（phase・サイドバー行とも警告色。§7.1・§7.2） | 件数の `.badge.approval`、ツール名チップ `.chip.tool`、カード左線が `--danger`（危険色）。カード見出しの「承認待ち」は無着色 `.chip`。承認ボタンは全文表示後に有効、二度押しで確定（§7.3） |
+| D8 | 質問の色 | phase と通知は `WARNING_FG`、サイドバー行は専用 `QUESTION_*`（ピンク）。§7.2 | 質問カードの左線と一覧の `.badge.question` が `--warn`。カード見出しの「質問」は無着色 `.chip`（ブロッキング時のみ `.chip.warn`）、lead 経由カードの見出しは `.chip.info` |
+| D9 | 実行中の色 | `RUNNING`（シアン系。run・シェルジョブ・plan・レーンで共通。§7.2） | `--info`（青系） |
 | D10 | 待機（Waiting）/ idle | Waiting は `WAITING`、Idle は `TEXT_MUTED` + 月グリフ | `waiting_for_*` は `--warn`、`idle` は着色なし |
-| D11 | 完了・停止・取消 | Done `SUCCESS`、Stopped `WARNING_FG`、Cancelled `TEXT_MUTED` | run フェーズ（done / cancelled など）は着色なし |
+| D11 | 完了・停止・取消 | Done `SUCCESS`、Stopped `WARNING_FG`、Cancelled `TEXT_MUTED`（§7.1・§7.2） | run フェーズ（done / cancelled など）は着色なし |
 | D12 | 未読・外部作業・マージ済み | 専用トークン `UNREAD_*` `EXTERNAL_WORKING_*` `MERGED_FG` | 相当する変数・表現を確認できない |
 | D13 | 形による状態表現 | 線画グリフ・Phosphor アイコン・spinner・halo。色に頼らない設計 | 日本語ラベル + 色。グリフなし |
 | D14 | 意味色の段数 | error / warning は基本・FG・SURFACE の 3 段 | `--danger` / `--warn` / `--info` は前景 + `-soft` 背景の 2 段 |
@@ -443,9 +457,6 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 | ID | 場所 | 内容 | 影響 |
 |---|---|---|---|
-| N1 | `core_client/shell_jobs.rs` `tone_color` | 成功色が固定 `rgb(80,180,100)`。同じ意味の `SUCCESS` と値が異なる | テーマを変えても追従しない。Done 等と見た目の成功色が揃わない |
-| N2 | 同 `tone_color` / `phase_color` | シェルジョブの Running は `hyperlink_color`（`ACCENT`）、run フェーズの Running は `RUNNING`。plan の In progress は `RUNNING`、レーン Working も `RUNNING` | 「実行中」の色が画面ごとに異なる |
-| N3 | `conversation_plan.rs` `status_style` ほか | Interrupted は `WARNING`、run の Stopped は `WARNING_FG`。Pending は plan が `TEXT_MUTED`、PR の Pending が `RUNNING` | 同じ語・近い意味に違う色。基本色（`WARNING` `ERROR`）の使い分け基準が文書化されていない |
 | N4 | `tokens.rs`（`Palette`） | 値が同じ別トークンが多い。`INFO` = `WAITING`（両テーマ）、`ACTIVE_ROW` = `SELECTED_ROW`（TokyoNight）、`HOVER_ROW` = `SURFACE`（TokyoNight）、`BORDER` = `SURFACE_RAISED`（TokyoNight）、`BORDER` = `OVERLAY`（Graphite）、`SELECTED_ROW` = `SURFACE`（Graphite）、`UNREAD_FG` = `INFO`（Graphite）/ `ACCENT`（TokyoNight）、`EXTERNAL_WORKING_FG` = `MERGED_FG`（TokyoNight）、`INPUT` = `SIDEBAR`（TokyoNight） | 面や状態の境界が値の上で区別されない場所がある。意味ごとに値を変える／変えないの判断基準がない |
 | N5 | `tokens.rs` `SIDEBAR` | テスト以外で参照が見つからない（サイドバー面は別のトークンを使っている可能性。未精査） | 死んだトークン、または用途の取り違え |
 | N6 | `style.rs` `ThemePreset::HighContrast` | Palette は Graphite と同一で、選択色だけが違う。テスト内コメントで選択文字のコントラストが既知の問題と書かれている | 名称から期待されるコントラスト強化がない |
@@ -454,7 +465,6 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 | N9 | `widgets.rs` `switch` / `paint_spinner` | スイッチ 32×18・角丸 9・つまみ半径 7、spinner 線幅 3、`interact_size` の幅 40 が直書き | トークン化されておらず、寸法の意図が読めない |
 | N10 | `panes/diff.rs` | 行高 24、本文オフセット 5、gutter 幅 112 / 64、行番号の余白 4 が直書き | 同上。4px グリッドのテスト対象外 |
 | N11 | バッジ系の実装（`widgets.rs` `badge`、`notification_widgets.rs` `status_pill`、`phase_indicator.rs`、`rows.rs` `chip`） | 同種の小ラベルが pill（`R_PILL`・横 6）、`R_SM`（横 4）、`R_SM`（横 `SP_1`）と別規則で、塗り / 枠のルールも実装ごと | 見た目が揃わない |
-| N12 | `core_client/features/browser/observation/view.rs` | 暗幕が黒 α170、活動テキストが `Color32::WHITE` の直書き | テーマに追従しない（ページ画像の上に重なるための意図かは未確認） |
 | N13 | `style.rs` `style_for` | `interact_size` の高さにタブ高さ定数 `TAB_HEIGHT` を使う。操作ボタンの最小高がタブ高の変更に連動する | 命名と依存の取り違えの可能性 |
 
 ### 11.2 Web
@@ -476,7 +486,7 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 | ID | 内容 | 影響 |
 |---|---|---|
-| X1 | 状態語彙の色割当が両者で異なる（D7〜D11）。特に承認は native が警告色、Web が危険色 | Web 再構築時に「どちらに合わせるか」の判断が要る。割当表が別々に管理されている |
+| X1 | Web の状態色の割当がネイティブと異なる（D7〜D11）。特に承認は native が警告色、Web が危険色。ネイティブ側の割当は §7.1・§7.2 に整理済みで、この項目は Web 側をどちらに合わせるかの判断だけが残る | Web 再構築時に「どちらに合わせるか」の判断が要る。割当表はネイティブ（§7.2）と Web（§7.3）で別々に管理されている |
 | X2 | 両者のトークンを結ぶ共有定義・対応表がない（D2〜D5） | 色を変えるたびに 2 か所を手で追う |
 
 ## 未確認事項

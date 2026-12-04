@@ -342,10 +342,11 @@ fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut
     let ctx = harness.ctx.clone();
     let font = egui::TextStyle::Button.resolve(&ctx.global_style());
     let visuals = visuals_for(ThemePreset::Graphite);
+    let palette = ThemePreset::Graphite.palette();
     let probe = Row::layout(
         &ctx,
         &font,
-        &visuals,
+        &|tone| tone_color(&palette, &visuals, tone),
         egui::Color32::WHITE,
         &jobs[0],
         None,
@@ -362,7 +363,7 @@ fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut
         let row = Row::layout(
             &ctx,
             &font,
-            &visuals,
+            &|tone| tone_color(&palette, &visuals, tone),
             egui::Color32::WHITE,
             view,
             duration,
@@ -431,14 +432,93 @@ fn status_stays_readable_on_the_selected_row_in_every_theme() {
         let (visuals, palette) = (visuals_for(preset), preset.palette());
         let fill = selected_fill(&palette);
         for tone in [Tone::Running, Tone::Success, Tone::Failure, Tone::Stopped] {
-            let ratio = contrast(tone_color(&visuals, tone), fill);
+            let ratio = contrast(tone_color(&palette, &visuals, tone), fill);
             assert!(ratio >= 3.0, "{tone:?} on the selected row: {ratio}");
         }
         let ratio = contrast(palette.TEXT, fill);
         assert!(ratio >= 3.0, "row text on the selected row: {ratio}");
     }
 }
-// Given: the product themes / When: the running or the interrupted job is selected
+// Given: every preset / When: a running, a successful, a failed and a stopped job get their colour
+// Then: running and success are that preset's own `RUNNING` and `SUCCESS`, the ones thread phases,
+// plan tasks and lanes use, and a failure and a stop are still the theme's error and warning
+// foregrounds, in the list row and in the subagent pane's `status_text`.
+#[test]
+fn status_colours_follow_the_state_colours_of_the_preset() {
+    use crate::theme::{
+        style::{ThemePreset, visuals_for},
+        tokens::install_palette,
+    };
+    let ctx = egui::Context::default();
+    let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
+    first.textures_delta.clear();
+    let font = egui::FontId::monospace(12.0);
+    for preset in [
+        ThemePreset::Graphite,
+        ThemePreset::HighContrast,
+        ThemePreset::TokyoNight,
+    ] {
+        let (visuals, palette) = (visuals_for(preset), preset.palette());
+        install_palette(palette);
+        let cases = [
+            (ShellJobState::Running, palette.RUNNING),
+            (ShellJobState::Completed, palette.SUCCESS),
+            (ShellJobState::Failed, visuals.error_fg_color),
+            (ShellJobState::TimedOut, visuals.error_fg_color),
+            (ShellJobState::Cancelled, visuals.warn_fg_color),
+            (ShellJobState::Interrupted, visuals.warn_fg_color),
+        ];
+        for (state, expected) in cases {
+            let view = job("run", "uid", state);
+            let row = Row::layout(
+                &ctx,
+                &font,
+                &|tone| tone_color(&palette, &visuals, tone),
+                palette.TEXT,
+                &view,
+                None,
+                400.0,
+            );
+            let painted = row.status.job.sections[0].format.color;
+            assert_eq!(painted, expected, "{preset:?} {state:?} row");
+            assert_eq!(
+                status_text(&visuals, &view).1,
+                expected,
+                "{preset:?} {state:?}"
+            );
+        }
+        let mut nonzero = job("run", "uid", ShellJobState::Completed);
+        nonzero.exit_code = Some(2);
+        assert_eq!(status_text(&visuals, &nonzero).1, visuals.error_fg_color);
+    }
+}
+// Given: the list drawn under Tokyo Night, not the thread's default Graphite / When: it is shown
+// Then: the painted status words of a running and a successful job are Tokyo Night's own
+// `RUNNING` and `SUCCESS`.
+#[test]
+fn the_drawn_list_paints_status_words_in_the_installed_presets_colours() {
+    use crate::theme::style::{ThemePreset, install_preset};
+    let palette = ThemePreset::TokyoNight.palette();
+    let mut harness = panel_harness(mixed_catalog(), 460.0);
+    install_preset(&harness.ctx, ThemePreset::TokyoNight);
+    harness.run();
+    let painted = |word: &str| {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == word => {
+                    Some(text.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{word:?} was not painted"))
+    };
+    assert_eq!(painted("running"), palette.RUNNING);
+    assert_eq!(painted("exit 0"), palette.SUCCESS);
+}
+// Given: the product themes / When: the running, the completed or the interrupted job is selected
 // Then: the frame is saved to `EVORCH_CORE_CLIENT_CAPTURE` with `-<preset>-<job>-<width>` on the
 // stem, when that variable is set.
 #[test]
@@ -449,6 +529,7 @@ fn selected_row_capture_in_every_theme() {
     };
     let rows = [
         ("running", LIVE_ROW),
+        ("completed", "exit 0 · seen 1m 5s · job-1 · cargo check"),
         ("interrupted", "interrupted · seen — · job-1 · cargo check"),
     ];
     for (name, preset) in [

@@ -206,7 +206,8 @@ impl ObservationFeature {
                 if current.live {
                     ui.label(muted("Waiting for the first frame of this page..."));
                 }
-                activity_lines(ui, recent);
+                // No picture, so no dark overlay: the lines sit on the pane's own background.
+                activity_lines(ui, recent, palette().TEXT);
             }
         }
     }
@@ -220,8 +221,10 @@ fn overlay(ui: &mut egui::Ui, image: egui::Rect, recent: &[ObservationActivity])
     );
     ui.painter()
         .rect_filled(area, 0.0, egui::Color32::from_black_alpha(170));
+    // The one fixed pair: the page picture is arbitrary, so the dark scrim and white text are
+    // chosen against each other and not against the theme.
     ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink(6.0)), |ui| {
-        activity_lines(ui, recent);
+        activity_lines(ui, recent, egui::Color32::WHITE);
     });
 }
 
@@ -240,13 +243,14 @@ pub(super) fn activity_text(entry: &ObservationActivity) -> (String, bool) {
     }
 }
 
-fn activity_lines(ui: &mut egui::Ui, recent: &[ObservationActivity]) {
+/// The activity lines in `normal`; a failed or blocked line is the theme's error colour.
+fn activity_lines(ui: &mut egui::Ui, recent: &[ObservationActivity], normal: egui::Color32) {
     for entry in recent {
         let (text, failed) = activity_text(entry);
         let color = if failed {
             ui.visuals().error_fg_color
         } else {
-            egui::Color32::WHITE
+            normal
         };
         ui.add(egui::Label::new(egui::RichText::new(text).color(color).monospace()).truncate());
     }

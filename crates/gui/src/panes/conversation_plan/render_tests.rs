@@ -3,6 +3,30 @@
 
 use super::*;
 
+// Given: every preset / When: the plan paints a task's state
+// Then: an interrupted task is the preset's `WARNING_FG` (the foreground a stopped thread and a
+// waiting question use), still named "Interrupted" with its own glyph, and the other states keep
+// their colours.
+#[test]
+fn an_interrupted_task_is_the_warning_foreground_of_every_preset() {
+    use crate::theme::{style::ThemePreset, tokens::install_palette};
+    for preset in [
+        ThemePreset::Graphite,
+        ThemePreset::HighContrast,
+        ThemePreset::TokyoNight,
+    ] {
+        let p = preset.palette();
+        install_palette(p);
+        let (icon, name, color) = status_style(PlanTaskStatus::Interrupted);
+        assert_eq!((icon, name), (icons::WARNING_CIRCLE, "Interrupted"));
+        assert_eq!(color, p.WARNING_FG, "{preset:?}");
+        assert_eq!(status_style(PlanTaskStatus::Completed).2, p.SUCCESS);
+        assert_eq!(status_style(PlanTaskStatus::InProgress).2, p.RUNNING);
+        assert_eq!(status_style(PlanTaskStatus::Pending).2, p.TEXT_MUTED);
+        assert_eq!(status_style(PlanTaskStatus::Blocked).2, p.ERROR_FG);
+    }
+}
+
 #[test]
 fn a_removed_task_is_named_by_the_title_its_history_saved() {
     let entry = |revision, change| PlanHistoryEntry {
@@ -145,6 +169,16 @@ mod panel {
         newest_change: Option<PlanChange>,
         progress: PlanProgress,
     ) -> PlanState {
+        let nodes = tasks.iter().map(|id| node(id)).collect();
+        plan_with_nodes(revision, nodes, newest_change, progress)
+    }
+
+    fn plan_with_nodes(
+        revision: u64,
+        nodes: Vec<PlanNodeView>,
+        newest_change: Option<PlanChange>,
+        progress: PlanProgress,
+    ) -> PlanState {
         let thread = ThreadId::new("t1").expect("thread id");
         let mut state = PlanState::default();
         state.set_thread(Some(thread.clone()));
@@ -165,7 +199,7 @@ mod panel {
                             plan_id: (revision > 0).then(|| "plan-1".into()),
                             revision: Revision(revision),
                             progress,
-                            nodes: tasks.iter().map(|id| node(id)).collect(),
+                            nodes: nodes.clone(),
                             next_cursor: None,
                         }))
                     }
@@ -539,5 +573,58 @@ mod panel {
         };
         assert!(text.ends_with(", band-draft"), "{text:?}");
         assert!(harness.query_all_by_label("band-draft").next().is_some());
+    }
+
+    // Given: a plan with a task in each state, two of them interrupted
+    // When: the band and the panel are drawn
+    // Then: they are saved to `EVORCH_CORE_CLIENT_CAPTURE` with `-plan-band` and `-plan-tab` on
+    // the stem, when that variable is set.
+    #[test]
+    fn interrupted_plan_capture() {
+        let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+            return;
+        };
+        let leaf = |id: &str, title: &str, status| PlanNodeView {
+            title: title.into(),
+            status: Some(status),
+            ..node(id)
+        };
+        let nodes = vec![
+            leaf("a", "Read the migration notes", PlanTaskStatus::Completed),
+            leaf("b", "Rewrite the schema loader", PlanTaskStatus::InProgress),
+            leaf("c", "Run the migration", PlanTaskStatus::Interrupted),
+            leaf("d", "Verify the backfill", PlanTaskStatus::Interrupted),
+            leaf("e", "Update the docs", PlanTaskStatus::Pending),
+            leaf("f", "Wait for the schema review", PlanTaskStatus::Blocked),
+        ];
+        let progress = PlanProgress {
+            node_count: 6,
+            leaf_count: 6,
+            leaf_counts: PlanStatusValues {
+                completed: 1,
+                in_progress: 1,
+                interrupted: 2,
+                pending: 1,
+                blocked: 1,
+            },
+            weighted_ppm: PlanStatusValues {
+                completed: 166_667,
+                in_progress: 166_667,
+                interrupted: 333_333,
+                pending: 166_667,
+                blocked: 166_666,
+            },
+        };
+        let make = || plan_with_nodes(4, nodes.clone(), None, progress);
+        fn save<S>(harness: &mut Harness<'_, S>, path: &str, scene: &str) {
+            let mut path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-{scene}.png"));
+            harness.render().unwrap().save(path).unwrap();
+        }
+        let mut band = band(make());
+        save(&mut band, &path, "plan-band");
+        let mut panel = sized_panel(make(), egui::vec2(640.0, 520.0));
+        save(&mut panel, &path, "plan-tab");
     }
 }
