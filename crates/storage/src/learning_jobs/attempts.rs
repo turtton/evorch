@@ -762,7 +762,7 @@ fn finish(
     Ok(())
 }
 
-fn json_error(error: serde_json::Error) -> StorageError {
+pub(crate) fn json_error(error: serde_json::Error) -> StorageError {
     StorageError::Serialization(error.to_string())
 }
 fn command_hash(key: &LearningAttemptKey, change: &LearningAttemptChange) -> String {

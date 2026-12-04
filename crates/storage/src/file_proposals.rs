@@ -9,6 +9,7 @@
 //! a confirmation is checked against, and what an automatic review compares a closed
 //! proposal with before it looks at the file again.
 
+use crate::learning_jobs::attempts::json_error;
 use crate::{Database, StorageError};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -690,10 +691,6 @@ fn changed(tx: &Connection, project: &str, id: &str) -> Result<Written, StorageE
 
 fn corrupt(message: String) -> StorageError {
     StorageError::Serialization(message)
-}
-
-fn json_error(error: serde_json::Error) -> StorageError {
-    StorageError::Serialization(error.to_string())
 }
 
 #[cfg(test)]
