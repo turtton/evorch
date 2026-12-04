@@ -62,24 +62,67 @@ pub enum ConnectFailure {
     Transport,
 }
 
+/// A digest of the credential an adapter was made with: it says whether the credential that is
+/// stored now is that one, and holds nothing from which the token could be rebuilt.
+pub type CredentialDigest = [u8; 32];
+
+/// An adapter and the credential it was made with.
+pub struct Connected {
+    pub adapter: DiscordAdapter,
+    pub credential: CredentialDigest,
+}
+
 /// Makes the adapter of a binding. Production reads the keyring and talks to Discord; a test
 /// build supplies one that talks to a mock on the loopback interface.
 #[async_trait::async_trait]
 pub trait Connector: Send + Sync + 'static {
-    async fn connect(&self, binding: &DiscordBinding) -> Result<DiscordAdapter, ConnectFailure>;
+    async fn connect(&self, binding: &DiscordBinding) -> Result<Connected, ConnectFailure>;
+
+    /// The credential stored now. A connection is used only while this is the one it was made
+    /// with: a removed, locked or replaced entry ends it.
+    async fn credential(
+        &self,
+        binding: &DiscordBinding,
+    ) -> Result<CredentialDigest, ConnectFailure>;
+}
+
+pub(super) fn digest_of(token: &super::credential::BotToken) -> CredentialDigest {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.expose().as_bytes()).into()
 }
 
 /// The only production connector: the OS keyring and `https://discord.com`.
 pub struct KeyringConnector;
 
+impl KeyringConnector {
+    async fn token(
+        binding: &DiscordBinding,
+    ) -> Result<super::credential::BotToken, ConnectFailure> {
+        let store = open_keyring().await.map_err(ConnectFailure::Credential)?;
+        resolve_token(store, &binding.credential)
+            .await
+            .map_err(ConnectFailure::Credential)
+    }
+}
+
 #[async_trait::async_trait]
 impl Connector for KeyringConnector {
-    async fn connect(&self, binding: &DiscordBinding) -> Result<DiscordAdapter, ConnectFailure> {
-        let store = open_keyring().await.map_err(ConnectFailure::Credential)?;
-        let token = resolve_token(store, &binding.credential)
-            .await
-            .map_err(ConnectFailure::Credential)?;
-        DiscordAdapter::connect(binding, token).map_err(|_| ConnectFailure::Transport)
+    async fn connect(&self, binding: &DiscordBinding) -> Result<Connected, ConnectFailure> {
+        let token = Self::token(binding).await?;
+        let credential = digest_of(&token);
+        let adapter =
+            DiscordAdapter::connect(binding, token).map_err(|_| ConnectFailure::Transport)?;
+        Ok(Connected {
+            adapter,
+            credential,
+        })
+    }
+
+    async fn credential(
+        &self,
+        binding: &DiscordBinding,
+    ) -> Result<CredentialDigest, ConnectFailure> {
+        Ok(digest_of(&Self::token(binding).await?))
     }
 }
 
@@ -170,6 +213,10 @@ impl Live {
 }
 
 struct Connection {
+    credential: CredentialDigest,
+    /// Whether the credential it was made with is still the stored one; the reply service asks
+    /// it through its binding source, so a connection that lost it sends nothing more.
+    credential_valid: Arc<AtomicBool>,
     name: String,
     channel: DiscordId,
     generation: ConnectionGeneration,
@@ -331,7 +378,14 @@ impl DiscordHost {
     /// one whose `auto_reply` was off and now is on: that is the owner's explicit
     /// re-enabling. No other path lifts a stop, and a message whose POST may have gone out
     /// is never answered again.
-    pub fn owner_saved(&self, before: &DiscordConfig, after: &DiscordConfig) {
+    pub fn owner_saved(&self, before: &DiscordConfig) {
+        // The transition is judged between the effective configurations, not the text of the
+        // file that was written: a drop-in that still wins leaves a save without effect. Without
+        // an observed new configuration nothing is lifted.
+        let Some(after) = self.observed() else {
+            return;
+        };
+        let after = &after;
         let key = |b: &DiscordBinding| (b.bot_user_id.to_string(), b.channel_id.to_string());
         let enabled: std::collections::BTreeSet<_> = before
             .bindings
@@ -467,8 +521,8 @@ impl DiscordHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(name.clone(), now + CONNECT_RETRY_MS);
         };
-        let adapter = match self.connector.connect(&live.binding).await {
-            Ok(adapter) => Arc::new(adapter),
+        let (adapter, credential) = match self.connector.connect(&live.binding).await {
+            Ok(connected) => (Arc::new(connected.adapter), connected.credential),
             Err(failure) => {
                 tracing::warn!(?failure, "a Discord connection could not be made");
                 later(self);
@@ -498,10 +552,17 @@ impl DiscordHost {
             later(self);
             return None;
         }
+        let credential_valid = Arc::new(AtomicBool::new(true));
         let source = {
             let weak: Weak<Self> = Arc::downgrade(self);
             let (name, generation) = (name.clone(), live.resolved.generation);
-            move || weak.upgrade()?.current(&name, generation)
+            let valid = credential_valid.clone();
+            move || {
+                if !valid.load(Ordering::Acquire) {
+                    return None;
+                }
+                weak.upgrade()?.current(&name, generation)
+            }
         };
         let reply = ReplyService::open(
             self.storage.clone(),
@@ -513,6 +574,8 @@ impl DiscordHost {
         .map_err(|error| tracing::warn!(%error, "the Discord reply ledger could not be used"))
         .ok()?;
         let connection = Arc::new(Connection {
+            credential,
+            credential_valid,
             name: name.clone(),
             channel: live.binding.channel_id.clone(),
             generation: live.resolved.generation,
@@ -547,11 +610,36 @@ impl DiscordHost {
             );
     }
 
+    /// Whether the credential stored now is the one the connection was made with. A removed,
+    /// locked or replaced entry ends the connection: nothing more is sent through it, what
+    /// waits for the owner lapses, and the next tick connects again from the keyring.
+    async fn credential_holds(
+        &self,
+        connection: &Arc<Connection>,
+        binding: &DiscordBinding,
+    ) -> bool {
+        if self
+            .connector
+            .credential(binding)
+            .await
+            .is_ok_and(|now| now == connection.credential)
+        {
+            return true;
+        }
+        connection.credential_valid.store(false, Ordering::Release);
+        self.drop_connection(connection);
+        connection.reply.shutdown().await;
+        false
+    }
+
     /// Walk the channel from the stored position, a bounded number of pages.
     async fn poll(self: &Arc<Self>, connection: &Arc<Connection>, live: &Live) {
         let Some(runtime) = self.runtime() else {
             return;
         };
+        if !self.credential_holds(connection, &live.binding).await {
+            return;
+        }
         let now = self.clock.now_ms();
         if now
             < *connection
@@ -629,9 +717,14 @@ impl DiscordHost {
                         before: scan.next_before().to_string(),
                     }
                 };
-                // Judged under what the host issues right now: a binding that moved while
-                // the page was read is refused by storage and walked again.
-                let Some(current) = self.current(&live.resolved.name, epochs.generation) else {
+                // A binding that moved while the page was read is walked again:
+                let Some(current) = self
+                    .current(&live.resolved.name, epochs.generation)
+                    .filter(|current| current.epochs == epochs)
+                else {
+                    // The roles were judged under `epochs`: under any other version they
+                    // may be wrong (a role block added since), so nothing is committed and
+                    // the cursor stays; the next tick walks the page again.
                     return Ok(());
                 };
                 if runtime
@@ -663,6 +756,12 @@ impl DiscordHost {
             Baseline::At(id) => (Some(id.to_string()), Floor::At(id)),
         };
         let epochs = live.epochs();
+        if self
+            .current(&live.resolved.name, epochs.generation)
+            .is_none_or(|current| current.epochs != epochs)
+        {
+            return Ok(());
+        }
         // The floor first: a committed baseline must always have one.
         if self
             .floors
@@ -729,24 +828,36 @@ impl DiscordToolSink for DiscordHost {
         let Some((connection, live)) = self.caller_connection(caller) else {
             return DiscordToolAnswer::Unavailable;
         };
+        if !self.credential_holds(&connection, &live.binding).await {
+            return DiscordToolAnswer::Unavailable;
+        }
         let Some(floor) = self
             .floors
             .get(&live.binding.channel_id, live.resolved.generation)
         else {
             return DiscordToolAnswer::Unavailable;
         };
-        match read::read(
+        let epochs = live.epochs();
+        let line = read::read(
             &connection.adapter,
             &live.binding,
-            &live.epochs(),
+            &epochs,
             &floor,
             cursor.as_deref(),
             limit.map(usize::from),
         )
-        .await
-        {
-            Some(line) => DiscordToolAnswer::Json(line),
-            None => DiscordToolAnswer::Unavailable,
+        .await;
+        // The history and the members were fetched while the owner may have saved a block, a
+        // new generation or a stop: what was read is handed over only if the binding is still
+        // under the versions it was judged under, the configuration can be observed again, and
+        // the run is still the live one. Otherwise it is dropped unseen.
+        let unchanged = self
+            .current(&live.resolved.name, epochs.generation)
+            .is_some_and(|now| now.epochs == epochs)
+            && caller.live.is_live();
+        match line {
+            Some(line) if unchanged => DiscordToolAnswer::Json(line),
+            _ => DiscordToolAnswer::Unavailable,
         }
     }
 
@@ -756,9 +867,13 @@ impl DiscordToolSink for DiscordHost {
         message_ref: String,
         text: String,
     ) -> DiscordToolAnswer {
-        let Some((connection, _)) = self.caller_connection(caller) else {
+        let Some((connection, live)) = self.caller_connection(caller) else {
             return DiscordToolAnswer::Unavailable;
         };
+        if !self.credential_holds(&connection, &live.binding).await {
+            return DiscordToolAnswer::Unavailable;
+        }
+        let alive = caller.live.clone();
         let status = connection
             .reply
             .reply(ReplyCall {
@@ -767,6 +882,7 @@ impl DiscordToolSink for DiscordHost {
                 call_id: caller.call_id.clone(),
                 message_ref,
                 text,
+                live: Some(Arc::new(move || alive.is_live())),
             })
             .await;
         DiscordToolAnswer::Json(json!({"status": status.as_str()}).to_string())
@@ -788,14 +904,6 @@ fn register_save_observer(dir: &std::path::Path, host: Weak<DiscordHost>) {
     observers.push((dir.to_owned(), host));
 }
 
-fn discord_section(text: &str) -> DiscordConfig {
-    toml::from_str::<toml::Table>(text)
-        .ok()
-        .and_then(|mut table| table.remove("discord"))
-        .and_then(|value| value.try_into().ok())
-        .unwrap_or_default()
-}
-
 fn hosts_of(dir: &std::path::Path) -> Vec<Arc<DiscordHost>> {
     save_observers()
         .lock()
@@ -814,24 +922,29 @@ pub(crate) fn observe_saved(dir: &std::path::Path) {
     }
 }
 
-/// A save made by a live verified local human replaced `before` with `after`: a binding that
-/// was not enabled and now is has its stopped replies lifted (see
-/// [`DiscordHost::owner_saved`]). Any other save never does.
+/// The effective Discord configuration of `dir` as it stands, read strictly. A save takes it
+/// before it writes; `None` when it cannot be read.
+pub(crate) fn effective_before(dir: &std::path::Path) -> Option<DiscordConfig> {
+    config::Config::load_discord_settings(dir).ok()
+}
+
+/// A save made by a live verified local human replaced the effective configuration `before`
+/// by the one now in the files: a binding that was not enabled and now is has its stopped
+/// replies lifted (see [`DiscordHost::owner_saved`]). Any other save never does, and one
+/// whose effective configuration is unchanged or unknown lifts nothing.
 pub(crate) fn owner_saved(
     dir: &std::path::Path,
-    before: &str,
-    after: &str,
+    before: Option<&DiscordConfig>,
     verified: Option<&crate::issue_submission::VerifiedLocal>,
 ) {
+    let Some(before) = before else {
+        return;
+    };
     if !verified.is_some_and(|owner| owner.is_live()) {
         return;
     }
-    let (before, after) = (discord_section(before), discord_section(after));
-    if before == after {
-        return;
-    }
     for host in hosts_of(dir) {
-        host.owner_saved(&before, &after);
+        host.owner_saved(before);
     }
 }
 

@@ -5,13 +5,13 @@
 //! temporary directory.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use config::{ConnectionGeneration, DiscordConfig};
 use event_bus::EventBus;
-use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
+use runtime::discord_tools::{CallerLive, DiscordCaller, DiscordToolAnswer, DiscordToolSink};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, RunId, RunStore};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex};
@@ -23,7 +23,10 @@ use workspace_state::{
 use super::adapter::DiscordAdapter;
 use super::adapter_tests::{HISTORY, TOKEN, VIEW, mount_guild_access, mount_json};
 use super::credential::BotToken;
-use super::host::{ConnectFailure, Connector, DiscordHost, DiscordHostParts};
+use super::host::{
+    ConnectFailure, Connected, Connector, CredentialDigest, DiscordHost, DiscordHostParts,
+    digest_of,
+};
 use super::reply::Clock;
 
 const API: &str = "/api/v10";
@@ -62,34 +65,59 @@ impl Clock for Time {
 struct Loopback {
     origin: String,
     refuse: Arc<Mutex<bool>>,
+    /// The keyring entry is gone after the connection was made.
+    gone: Arc<Mutex<bool>>,
     connects: Arc<Mutex<usize>>,
 }
 
 #[async_trait::async_trait]
 impl Connector for Loopback {
-    async fn connect(
+    async fn credential(
         &self,
-        binding: &config::DiscordBinding,
-    ) -> Result<DiscordAdapter, ConnectFailure> {
+        _: &config::DiscordBinding,
+    ) -> Result<CredentialDigest, ConnectFailure> {
+        if *self.refuse.lock().unwrap() || *self.gone.lock().unwrap() {
+            return Err(ConnectFailure::Credential(
+                super::credential::CredentialFailure::Missing,
+            ));
+        }
+        Ok(digest_of(&BotToken::for_test(TOKEN)))
+    }
+
+    async fn connect(&self, binding: &config::DiscordBinding) -> Result<Connected, ConnectFailure> {
         *self.connects.lock().unwrap() += 1;
         if *self.refuse.lock().unwrap() {
             return Err(ConnectFailure::Credential(
                 super::credential::CredentialFailure::Locked,
             ));
         }
-        DiscordAdapter::connect_to_loopback_mock(
+        let adapter = DiscordAdapter::connect_to_loopback_mock(
             binding,
             BotToken::for_test(TOKEN),
             &self.origin,
             Duration::from_secs(30),
         )
-        .map_err(|_| ConnectFailure::Transport)
+        .map_err(|_| ConnectFailure::Transport)?;
+        Ok(Connected {
+            adapter,
+            credential: digest_of(&BotToken::for_test(TOKEN)),
+        })
     }
 }
 
 /// The channel as Discord serves it: `(id, author)` pairs, newest first on read.
 #[derive(Clone, Default)]
-struct Channel(Arc<Mutex<Vec<(u64, String)>>>);
+struct Channel(
+    Arc<Mutex<Vec<(u64, String)>>>,
+    /// Runs once, while the next history request is in flight.
+    Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+);
+
+impl Channel {
+    fn arm(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.1.lock().unwrap() = Some(hook);
+    }
+}
 
 fn message(id: u64, author: &str) -> Value {
     json!({
@@ -107,6 +135,9 @@ fn message(id: u64, author: &str) -> Value {
 
 impl Respond for Channel {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        if let Some(hook) = self.1.lock().unwrap().take() {
+            hook();
+        }
         let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
         let number = |key: &str| query.get(key).and_then(|v| v.parse::<u64>().ok());
         let limit = number("limit").unwrap_or(50) as usize;
@@ -123,10 +154,22 @@ impl Respond for Channel {
     }
 }
 
-struct Single(Channel);
+/// Holds one request of the mock in flight until the test lets it go, so the owner's Stop or
+/// save can land at an exact point of a call.
+struct Hold {
+    armed: AtomicBool,
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+struct Single(Channel, Arc<Hold>);
 
 impl Respond for Single {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        if self.1.armed.swap(false, Ordering::SeqCst) {
+            let _ = self.1.entered.send(());
+            let _ = self.1.release.lock().unwrap().recv();
+        }
         let id: u64 = request
             .url
             .path()
@@ -151,7 +194,13 @@ struct Rig {
     host: Arc<DiscordHost>,
     connects: Arc<Mutex<usize>>,
     refuse: Arc<Mutex<bool>>,
+    gone: Arc<Mutex<bool>>,
     time: Arc<Time>,
+    /// Whether the run that makes the tool calls is still the live one (not stopped).
+    alive: Arc<AtomicBool>,
+    hold: Arc<Hold>,
+    entered: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    release: std::sync::mpsc::Sender<()>,
 }
 
 impl Rig {
@@ -205,6 +254,13 @@ visibility = "ignore"
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
         let server = MockServer::start().await;
         let channel = Channel::default();
+        let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold = Arc::new(Hold {
+            armed: AtomicBool::new(false),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
         Mock::given(method("GET"))
             .and(path(format!("{API}/channels/200/messages")))
             .respond_with(channel.clone())
@@ -212,7 +268,7 @@ visibility = "ignore"
             .await;
         Mock::given(method("GET"))
             .and(path_regex(format!("^{API}/channels/200/messages/[0-9]+$")))
-            .respond_with(Single(channel.clone()))
+            .respond_with(Single(channel.clone(), hold.clone()))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -286,6 +342,7 @@ visibility = "ignore"
 
         let connects = Arc::new(Mutex::new(0));
         let refuse = Arc::new(Mutex::new(false));
+        let gone = Arc::new(Mutex::new(false));
         let time = Arc::new(Time(AtomicI64::new(1_000_000)));
         let host = DiscordHost::open(DiscordHostParts {
             config_dir: dir.path().join("user"),
@@ -297,6 +354,7 @@ visibility = "ignore"
             connector: Arc::new(Loopback {
                 origin: server.uri(),
                 refuse: refuse.clone(),
+                gone: gone.clone(),
                 connects: connects.clone(),
             }),
         })
@@ -312,7 +370,12 @@ visibility = "ignore"
             host,
             connects,
             refuse,
+            gone,
             time,
+            alive: Arc::new(AtomicBool::new(true)),
+            hold,
+            entered: tokio::sync::Mutex::new(entered_rx),
+            release: release_tx,
         };
         if configured {
             rig.write_config(auto_reply, true);
@@ -344,6 +407,10 @@ visibility = "ignore"
             call_id: "call-1".into(),
             project_root: binding.resolved.root.clone(),
             generation: binding.resolved.generation,
+            live: {
+                let alive = self.alive.clone();
+                CallerLive::new(move || alive.load(Ordering::SeqCst))
+            },
         }
     }
 
@@ -578,15 +645,9 @@ async fn only_the_owners_save_lifts_a_stop_and_an_unknown_target_stays_answered(
     let stopped = json_of(rig.host.reply(&caller, target.clone(), REPLY.into()).await);
     assert_eq!(stopped["status"], "paused");
 
-    let mut off = DiscordConfig::default();
-    let mut on = DiscordConfig::default();
-    let loaded = config::Config::load_discord_settings(&rig.config_dir()).unwrap();
-    let mut binding = loaded.bindings["main"].clone();
-    on.bindings.insert("main".into(), binding.clone());
-    binding.enabled = false;
-    off.bindings.insert("main".into(), binding);
-    // An unchanged configuration, or an edit that leaves the binding as it was, lifts nothing.
-    rig.host.owner_saved(&on, &on);
+    let on = config::Config::load_discord_settings(&rig.config_dir()).unwrap();
+    // An unchanged configuration lifts nothing.
+    rig.host.owner_saved(&on);
     assert!(
         handle
             .discord_reply_pause("300".into(), "200".into())
@@ -594,7 +655,10 @@ async fn only_the_owners_save_lifts_a_stop_and_an_unknown_target_stays_answered(
             .is_some()
     );
     // Turning the binding on again is the owner's explicit re-enabling.
-    rig.host.owner_saved(&off, &on);
+    rig.write_config(true, false);
+    let off = super::host::effective_before(&rig.config_dir()).unwrap();
+    rig.write_config(true, true);
+    rig.host.owner_saved(&off);
     assert!(
         handle
             .discord_reply_pause("300".into(), "200".into())
@@ -603,4 +667,208 @@ async fn only_the_owners_save_lifts_a_stop_and_an_unknown_target_stays_answered(
     );
     let after = json_of(rig.host.reply(&caller, target, REPLY.into()).await);
     assert_eq!(after["status"], "sent");
+}
+
+#[tokio::test]
+async fn owner_saves_lift_a_stop_by_the_effective_configuration_not_the_main_file() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let handle = rig.storage.handle();
+    handle
+        .pause_discord_replies(
+            "300".into(),
+            "200".into(),
+            storage::discord_reply::DiscordReplyPause::OutcomeUnknown,
+            1,
+        )
+        .unwrap();
+    let stopped = || {
+        handle
+            .discord_reply_pause("300".into(), "200".into())
+            .unwrap()
+            .is_some()
+    };
+    // A drop-in keeps the binding off whatever the main file says.
+    let drop_in = rig.config_dir().join("config.d");
+    std::fs::create_dir_all(&drop_in).unwrap();
+    std::fs::write(
+        drop_in.join("10-off.toml"),
+        "[discord.bindings.main]\nenabled = false\n",
+    )
+    .unwrap();
+    let before = super::host::effective_before(&rig.config_dir()).expect("a valid configuration");
+    assert!(!before.bindings["main"].enabled);
+    // The save turns the main file's switch on, but the effective value is unchanged.
+    rig.write_config(true, true);
+    rig.host.owner_saved(&before);
+    assert!(
+        stopped(),
+        "a save without an effective change lifts nothing"
+    );
+    // The drop-in goes: now the effective value really changes from off to on.
+    std::fs::remove_file(drop_in.join("10-off.toml")).unwrap();
+    rig.host.owner_saved(&before);
+    assert!(
+        !stopped(),
+        "the effective off-to-on change is the owner's re-enabling"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_lifted_when_the_new_configuration_cannot_be_observed() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    let handle = rig.storage.handle();
+    handle
+        .pause_discord_replies(
+            "300".into(),
+            "200".into(),
+            storage::discord_reply::DiscordReplyPause::OutcomeUnknown,
+            1,
+        )
+        .unwrap();
+    let mut off = DiscordConfig::default();
+    let mut binding = config::Config::load_discord_settings(&rig.config_dir())
+        .unwrap()
+        .bindings["main"]
+        .clone();
+    binding.enabled = false;
+    off.bindings.insert("main".into(), binding);
+    // The saved text is not a configuration that loads strictly.
+    std::fs::write(rig.config_dir().join("config.toml"), "[discord\nnot toml").unwrap();
+    rig.host.owner_saved(&off);
+    assert!(
+        handle
+            .discord_reply_pause("300".into(), "200".into())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_during_the_look_at_the_target_sends_nothing() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let target = ref_of(&read, "1001");
+    // The mock holds the look at the target; the run is stopped; then it answers.
+    rig.hold.armed.store(true, Ordering::SeqCst);
+    let host = rig.host.clone();
+    let task = tokio::spawn(async move { host.reply(&caller, target, REPLY.into()).await });
+    rig.entered.lock().await.recv().await.unwrap();
+    rig.alive.store(false, Ordering::SeqCst);
+    rig.release.send(()).unwrap();
+    let answer = json_of(task.await.unwrap());
+    assert_eq!(answer["status"], "unavailable");
+    assert!(rig.posts().await.is_empty());
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM discord_reply_attempts WHERE state IN ('sent','unknown')"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_block_saved_while_the_history_is_read_is_not_handed_over() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1004, "45".into()));
+    rig.host.tick().await;
+    let caller = rig.caller();
+    // The owner saves a block on author 45 while the history request is in flight.
+    let dir = rig.config_dir().join("config.d");
+    rig.channel.arm(Box::new(move || {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("20-block.toml"),
+            "[discord.bindings.main.users.45]\nvisibility = \"blocked\"\n",
+        )
+        .unwrap();
+    }));
+    assert!(matches!(
+        rig.host.read(&caller, None, None).await,
+        DiscordToolAnswer::Unavailable
+    ));
+    // Read again under the new policy: the blocked author is not there at all.
+    let line = match rig.host.read(&rig.caller(), None, None).await {
+        DiscordToolAnswer::Json(line) => line,
+        DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    };
+    assert!(!line.contains("#1004 "), "{line}");
+}
+
+#[tokio::test]
+async fn a_page_judged_under_an_older_policy_is_not_committed_and_is_walked_again() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    {
+        let mut channel = rig.channel.0.lock().unwrap();
+        channel.push((1001, "42".into()));
+        channel.push((1004, "45".into()));
+    }
+    let dir = rig.config_dir().join("config.d");
+    rig.channel.arm(Box::new(move || {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("20-block.toml"),
+            "[discord.bindings.main.users.45]\nvisibility = \"blocked\"\n",
+        )
+        .unwrap();
+    }));
+    rig.host.tick().await;
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM discord_notices"),
+        0,
+        "nothing is committed under a policy the page was not judged by"
+    );
+    rig.host.tick().await;
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM discord_notices"),
+        1,
+        "walked again: the owner's message is noticed, the blocked author's is not"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_removed_while_connected_ends_every_use_of_the_connection() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1001, "42".into()));
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let read = json_of(rig.host.read(&caller, None, None).await);
+    let target = ref_of(&read, "1001");
+    // The keyring entry is deleted after the connection was made.
+    *rig.gone.lock().unwrap() = true;
+    let before = rig.requests().await;
+    assert!(matches!(
+        rig.host.read(&caller, None, None).await,
+        DiscordToolAnswer::Unavailable
+    ));
+    assert!(matches!(
+        rig.host.reply(&caller, target, REPLY.into()).await,
+        DiscordToolAnswer::Unavailable
+    ));
+    rig.channel.0.lock().unwrap().push((1002, "42".into()));
+    rig.host.tick().await;
+    assert_eq!(
+        rig.requests().await,
+        before,
+        "no request leaves on the old adapter"
+    );
+    // The entry is back (a new token would be another connection): connecting resumes.
+    *rig.gone.lock().unwrap() = false;
+    rig.time.0.fetch_add(61_000, Ordering::SeqCst);
+    rig.host.tick().await;
+    assert!(rig.requests().await > before);
 }

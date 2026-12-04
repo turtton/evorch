@@ -313,6 +313,7 @@ impl Rig {
 
     fn call(&self, target: u64, text: &str) -> ReplyCall {
         ReplyCall {
+            live: None,
             run_id: "run-1".into(),
             thread_id: Some("thread-intake".into()),
             call_id: format!("call-{target}"),
@@ -1292,4 +1293,50 @@ async fn a_result_the_ledger_cannot_record_stops_this_core_until_the_owner_re_en
     assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
     assert_eq!(rig.reply(901).await, ReplyStatus::Sent);
     assert_eq!(rig.posts().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_while_the_attempt_is_reserved_calls_the_automatic_reply_off() {
+    let rig = Rig::new(true).await;
+    // The run is live at the first look (before the attempt is recorded) and stopped at the
+    // second, which is taken once the reservation is made: the POST is not started.
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut call = rig.call(900, REPLY_MARKER);
+    call.live = Some({
+        let looks = looks.clone();
+        Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) == 0)
+    });
+    assert_eq!(rig.service.reply(call).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+    assert_eq!(
+        rig.attempts().iter().map(|a| a.state).collect::<Vec<_>>(),
+        [DiscordReplyAttemptState::NotDelivered],
+        "the attempt is closed as not delivered, which still counts against the budget"
+    );
+    assert_eq!(rig.pause(), None);
+    // The message is free again for a run that is live.
+    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+    assert_eq!(rig.posts().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_binding_changed_while_the_attempt_is_reserved_is_not_posted_under_the_old_one() {
+    let mut rig = Rig::new(true).await;
+    let source = rig.binding.clone();
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The owner switches `auto_reply` off between the first look and the second.
+    let mut call = rig.call(900, REPLY_MARKER);
+    call.live = Some({
+        let looks = looks.clone();
+        Arc::new(move || {
+            if looks.fetch_add(1, Ordering::SeqCst) == 1 {
+                let mut guard = source.lock().unwrap();
+                guard.as_mut().unwrap().binding.auto_reply = false;
+            }
+            true
+        })
+    });
+    assert_eq!(rig.service.reply(call).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+    rig.set_binding(binding());
 }

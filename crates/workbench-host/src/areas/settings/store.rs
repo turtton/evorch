@@ -303,8 +303,9 @@ impl ConfigStore {
         self.strict_check(text)?;
         self.guard_issue_submission(&current_text, text, &effective, verified)?;
         self.guard_discord(&current_text, text, &effective, verified)?;
+        let discord_before = crate::discord::host::effective_before(&self.dir);
         self.write(text, expected, restart)?;
-        crate::discord::host::owner_saved(&self.dir, &current_text, text, verified);
+        crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         Ok(revision_of(text.as_bytes()))
     }
 
@@ -507,8 +508,9 @@ impl ConfigStore {
         if text != current_text {
             self.guard_issue_submission(&current_text, &text, &effective, verified)?;
             self.guard_discord(&current_text, &text, &effective, verified)?;
+            let discord_before = crate::discord::host::effective_before(&self.dir);
             self.write(&text, expected, restart)?;
-            crate::discord::host::owner_saved(&self.dir, &current_text, &text, verified);
+            crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         }
         Ok(revision_of(text.as_bytes()))
     }

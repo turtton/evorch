@@ -34,6 +34,19 @@ impl StorageHandle {
         })
     }
 
+    /// The owner's re-enabling after a recording failure: what this bot left reserved in this
+    /// channel ended in the dark and becomes unknown. Returns how many.
+    pub fn settle_open_discord_replies(
+        &self,
+        bot: String,
+        channel: String,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::settle_open_tx(c, &bot, &channel, now_ms)
+        })
+    }
+
     /// Stop the replies of a bot in a channel until the owner re-enables them.
     pub fn pause_discord_replies(
         &self,

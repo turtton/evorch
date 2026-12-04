@@ -27,6 +27,28 @@ const REF_MAX: usize = 160;
 /// Longest reply text the schema admits, in characters (the host judges it again).
 const TEXT_MAX: usize = 1_000;
 
+/// Asks the runtime again whether a call's run is still the live intake run of its connection:
+/// not stopped, not deleted, and the host still names this binding. A host asks it right
+/// before an effect that cannot be taken back.
+#[derive(Clone)]
+pub struct CallerLive(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl CallerLive {
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    pub fn is_live(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for CallerLive {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CallerLive")
+    }
+}
+
 /// What the runtime stamped on a call. None of it comes from the agent's arguments.
 #[derive(Debug, Clone)]
 pub struct DiscordCaller {
@@ -35,6 +57,7 @@ pub struct DiscordCaller {
     pub call_id: String,
     pub project_root: PathBuf,
     pub generation: ConnectionGeneration,
+    pub live: CallerLive,
 }
 
 /// What a tool answers: one line of JSON the host built, or nothing the agent may learn the
@@ -166,12 +189,20 @@ fn caller(state: &LoopState, runtime: &AgentRuntime) -> Option<DiscordCaller> {
     runtime.validate_run_mutation(run).ok()?;
     let thread = state.thread_id.clone()?;
     let generation = runtime.discord_intake_caller(run, &thread)?;
+    let weak = runtime.downgrade();
+    let live_thread = thread.clone();
     Some(DiscordCaller {
         run,
         thread,
         call_id: state.meta_call_id.clone()?,
         project_root: config.project_root.clone()?,
         generation,
+        live: CallerLive::new(move || {
+            weak.upgrade().is_some_and(|runtime| {
+                runtime.validate_run_mutation(run).is_ok()
+                    && runtime.discord_intake_caller(run, &live_thread) == Some(generation)
+            })
+        }),
     })
 }
 
