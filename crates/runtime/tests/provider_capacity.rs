@@ -87,6 +87,9 @@ struct World {
     servers: Vec<StreamingMockOpenAi>,
     capacity: ProviderCapacity,
     model: Arc<RoutedModel>,
+    /// Terminal phases already read off the bus, so that a run which ends while the test
+    /// waits for another is not lost.
+    ended: std::collections::BTreeMap<String, AgentRunPhase>,
 }
 
 /// One profile per script (`a`, `b`, ...), chained in that order for the worker. `limits[i]`
@@ -182,6 +185,7 @@ fn world_holding(
         servers,
         capacity,
         model,
+        ended: Default::default(),
     }
 }
 
@@ -195,6 +199,7 @@ impl World {
     async fn until(&mut self, matches: impl Fn(&EventKind) -> bool) {
         loop {
             let event = self.receiver.recv().await.unwrap();
+            self.note(&event.kind);
             if matches(&event.kind) {
                 return;
             }
@@ -204,17 +209,22 @@ impl World {
     async fn finished(&mut self, run: RunId) -> AgentRunPhase {
         let id = run.to_string();
         loop {
-            let event = self.receiver.recv().await.unwrap();
-            if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
-                &event.kind
-                && run_id == &id
-                && matches!(
-                    to,
-                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
-                )
-            {
-                return *to;
+            if let Some(phase) = self.ended.get(&id) {
+                return *phase;
             }
+            let event = self.receiver.recv().await.unwrap();
+            self.note(&event.kind);
+        }
+    }
+
+    fn note(&mut self, kind: &EventKind) {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) = kind
+            && matches!(
+                to,
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+            )
+        {
+            self.ended.insert(run_id.clone(), *to);
         }
     }
 
