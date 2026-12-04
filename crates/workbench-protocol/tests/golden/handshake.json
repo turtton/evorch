@@ -54,7 +54,7 @@
       "reason": "missing_capabilities",
       "recommended_action": "upgrade_core",
       "supported_versions": [
-        24
+        25
       ]
     },
     "type": "rejected"
