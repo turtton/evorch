@@ -1809,6 +1809,8 @@ mod continuation {
         );
     }
 
+    // Experiment only; do not adopt B in production. ToolResult-ending
+    // transcripts failed the G0 wire-history check.
     fn stage_b(lab: &Lab, config: &Path, id: &str, history: &[Value]) {
         // This is not a transcript exporter. In particular an update to pin.json
         // does not permit us to write these private rows for a different CLI.

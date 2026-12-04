@@ -5,6 +5,7 @@
 初回の option を変えなくても、今回の既定方式で作成した副本で成立した。
 一方、**同じ方式で副本欠落や sealed pending は解けない**。B は通常の
 assistant 終端で offline の 5 本を満たしたが、ToolResult 終端では満たさない。
+**B は比較実験であり、ToolResult 終端で不成立のため製品では採用しない。**
 従って G0 全体として進行可ではない。本体の拒否条件は維持する。
 
 ## 条件と判定
@@ -51,7 +52,7 @@ tool の名前・順序・description・schema は `ToolSpec` から別々に検
 | R: 既定開始、`forkSession` の新 ID を既定 resume、変更 catalog、同標本 | 新 / **旧** | 不成立（③） | 5691 / 5691 |
 | R: 副本欠落・実際の sealed pending（host にだけ確定した ToolResult） | — | 未測定（R の適用外） | — |
 | A: assistant 終端・ToolResult 終端とも | — | 不成立（公開入力の契約。wire 未測定） | — |
-| B: assistant 終端、過去 thinking と tool batch の thinking を持つ由来 | 新 / 新 | **B の採否待ち**（offline 5 本は成立） | 4828 / 4828 |
+| B: assistant 終端、過去 thinking と tool batch の thinking を持つ由来 | 新 / 新 | 実験上は成立（B は製品不採用） | 4828 / 4828 |
 | B: ToolResult 終端、直前の `tool_use` assistant に thinking、user 発言なし | 新 / 新 | **不成立（②）**。⑤の N は未測定 | — |
 
 全実測行で、準備時の Messages は **0**、B の Messages は **1**、継続時の
@@ -85,7 +86,7 @@ MIME・base64 の中身・result ID・artifact ref は独立に一致を検査�
   添付の保存パス、未確定行は転写しない。`sessionStore.load` は使わず、
   `@alpha` 依存なし。公開の `sessionStore` を使っても、host が内部形式の
   `SessionStoreEntry` を生成するなら B (`:7288–7336,7380–7411`)。
-  CLI の版や hash が違えば試験の B は停止する。採用を再検討する場合にも
+  CLI の版や hash が違えば試験の B は停止する。別 pin で改めて実験する場合にも
   更新ごとに project path、UUID 連鎖、block の分割・結合、result の紐付け、
   resume の終端処理を実 wire で見直す必要がある。
 
@@ -97,6 +98,14 @@ SDK に追加の結果や user 本文を渡さず、空の user content で駆�
 みなして隠すと②を偽って通す。**この試行の不成立**であって、未知の SDK
 入口まで全否定する結果ではない。実サービスが thinking のない tool 履歴を
 受理するかも未確認。B を採用せず、別 pin/別方式の offline 計画判断に戻す。
+
+### 副本欠落・版差への影響
+
+副本欠落や SDK・CLI・Node の版差で R を使えず、A も成立せず B も採用しない
+場合、この PR で確認できた継続方式はない。既存の拒否を維持し、lane の方針は
+ユーザーに確認中。別 pin・別接続方式の offline 再評価に加え、host が要約した
+うえで新しい session を通常の user 入力から始める案も検討中。この案は
+旧 session の履歴をそのまま継続するものではなく、未承認・未実装。
 
 ### 代表試行の session ID
 
