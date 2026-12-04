@@ -21,7 +21,9 @@ use crate::{AgentRuntime, RunConfig, RunId};
 /// Prefix of the evidence reference of a lesson read with `inspect_lesson_snapshot`:
 /// `lesson:n<index>@<revision>`. A subtraction must cite each lesson it consumes this way, so a
 /// verdict is bound to the exact revision the reviewer read. The index, not the lesson id, is
-/// cited: a production id is longer than the 128 bytes an evidence reference may have.
+/// cited: a production id is longer than the 128 bytes an evidence reference may have. That
+/// short form lives only in tool input and output and means something only inside its job;
+/// what is stored is `lesson:<id>@<revision>`, see [`stored_refs`].
 const LESSON_REF_PREFIX: &str = "lesson:";
 const MAX_SNAPSHOT_LESSONS: usize = 40;
 const MAX_SNAPSHOT_BYTES: usize = 48 * 1024;
@@ -81,6 +83,36 @@ impl SnapshotLesson {
     }
 }
 
+/// The evidence references to store for a candidate: a snapshot lesson's job-local short
+/// reference becomes `lesson:<id>@<revision>`, which names the lesson after the job is gone.
+/// Every other reference passes through, and the candidate keeps the short form the reviewer
+/// checks. A `lesson:` reference the snapshot does not hold is an error, so a job-local
+/// handle can never be stored as if it were an id.
+pub(crate) fn stored_refs(
+    subtraction: Option<&SubtractionScope>,
+    references: &[String],
+) -> Result<Vec<String>, String> {
+    let Some(scope) = subtraction else {
+        return Ok(references.to_vec());
+    };
+    references
+        .iter()
+        .map(|reference| {
+            if !reference.starts_with(LESSON_REF_PREFIX) {
+                return Ok(reference.clone());
+            }
+            scope
+                .lessons
+                .iter()
+                .find(|lesson| &lesson.reference() == reference)
+                .map(|lesson| format!("{LESSON_REF_PREFIX}{}@{}", lesson.id, lesson.revision))
+                .ok_or_else(|| {
+                    format!("{reference} is not a reference returned by inspect_lesson_snapshot")
+                })
+        })
+        .collect()
+}
+
 /// A candidate after the rules here accepted it.
 pub(super) struct ValidatedChange {
     pub content: String,
@@ -94,6 +126,7 @@ pub(super) fn validate_candidate(
     args: &StackCandidateArgs,
 ) -> Result<ValidatedChange, String> {
     let manual = subtraction.is_some_and(|scope| scope.manual);
+    stored_refs(subtraction, &args.evidence_refs)?;
     if manual
         && args
             .evidence_refs
@@ -284,12 +317,14 @@ pub(crate) fn ordered(
 }
 
 /// The operation a subtraction candidate publishes as; `slot` is its 1-based position among
-/// the operations and names the replacement lesson.
+/// the operations and names the replacement lesson. `evidence` is what is stored, from
+/// [`stored_refs`].
 pub(crate) fn operation(
     project: &str,
     task_id: &str,
     candidate: &LessonCandidate,
     slot: usize,
+    evidence: &[String],
 ) -> Option<LessonOperation> {
     let kind = candidate.change.operation_kind()?;
     let replacement = (kind != LessonOperationKind::Retire).then(|| Lesson {
@@ -297,8 +332,7 @@ pub(crate) fn operation(
         project: project.into(),
         task_id: task_id.into(),
         content: candidate.content.clone(),
-        evidence: serde_json::to_string(&candidate.evidence_refs)
-            .expect("evidence references serialize"),
+        evidence: serde_json::to_string(evidence).expect("evidence references serialize"),
         scope: candidate.scope,
     });
     Some(LessonOperation {

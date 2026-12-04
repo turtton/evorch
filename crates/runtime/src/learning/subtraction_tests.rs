@@ -624,16 +624,61 @@ fn additions_come_first_and_each_change_names_its_own_replacement() {
         changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
         ["c1", "c3"]
     );
-    let retire = operation("proj", "task", changes[0], 1).unwrap();
+    let retire = operation("proj", "task", changes[0], 1, &changes[0].evidence_refs).unwrap();
     assert_eq!(
         retire.kind,
         storage::learning_jobs::LessonOperationKind::Retire
     );
     assert!(retire.replacement.is_none());
-    let merge = operation("proj", "task", changes[1], 2).unwrap();
+    let merge = operation("proj", "task", changes[1], 2, &changes[1].evidence_refs).unwrap();
     assert_eq!(merge.replacement.as_ref().unwrap().id, "proj:task:op2");
     assert_eq!(merge.sources.len(), 2);
-    assert!(operation("proj", "task", adds[0], 1).is_none());
+    assert!(operation("proj", "task", adds[0], 1, &adds[0].evidence_refs).is_none());
+}
+
+// Given: a snapshot whose lessons have handles unlike their ids
+// When: references are resolved for storage
+// Then: a snapshot reference becomes `lesson:<id>@<revision>`, a conversation reference passes
+//       unchanged, and a `lesson:` reference the snapshot does not hold is refused
+#[test]
+fn a_stored_reference_names_the_lesson_by_id_and_a_stray_handle_is_refused() {
+    let lessons = scope(
+        false,
+        vec![
+            SnapshotLesson {
+                handle: "n0".into(),
+                ..lesson("project:long-id", LessonScope::Project, false)
+            },
+            SnapshotLesson {
+                handle: "n1".into(),
+                ..lesson("project:other", LessonScope::Project, false)
+            },
+        ],
+    );
+    let refs = |list: &[&str]| list.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        stored_refs(
+            Some(&lessons),
+            &refs(&["run-1@6:m4:b0", "lesson:n1@3", "lesson:n0@3"])
+        )
+        .unwrap(),
+        [
+            "run-1@6:m4:b0",
+            "lesson:project:other@3",
+            "lesson:project:long-id@3"
+        ]
+    );
+    assert!(stored_refs(Some(&lessons), &refs(&["lesson:n2@3"])).is_err());
+    assert!(stored_refs(Some(&lessons), &refs(&["lesson:n0@9"])).is_err());
+    assert!(stored_refs(Some(&lessons), &refs(&["lesson:project:long-id@3"])).is_err());
+    let args = change(
+        LessonChange::Add,
+        &[],
+        "A new rule",
+        Some(LessonScope::Project),
+        refs(&["lesson:n5@3"]),
+    );
+    assert!(super::operations::validate_candidate(Some(&lessons), &[], &args).is_err());
 }
 
 // Given: promoted lessons whose ids have the length a Boundary job's published lessons really

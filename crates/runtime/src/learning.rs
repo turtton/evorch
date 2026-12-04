@@ -817,7 +817,10 @@ fn bound_output(value: &Value) -> Result<(), String> {
 }
 
 mod operations;
-pub(crate) use operations::{extractor_instructions, operation, ordered, reviewer_instructions};
+pub(crate) use operations::{
+    SubtractionScope, extractor_instructions, operation, ordered, reviewer_instructions,
+    stored_refs,
+};
 #[cfg(test)]
 mod subtraction_tests;
 #[cfg(test)]

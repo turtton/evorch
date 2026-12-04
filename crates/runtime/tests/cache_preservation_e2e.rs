@@ -5469,6 +5469,210 @@ async fn a_reviewed_merge_keeps_the_responses_prefix_and_affinity_key() {
     subtraction_scenario(Wire::Responses).await;
 }
 
+// Given: three promoted lessons with production-length ids, and a Boundary job that merges two
+//        of them and adds a lesson, each also citing the third lesson it did not consume
+// When: the independent review approves both and the job publishes
+// Then: what is stored cites every lesson as `lesson:<id>@<revision>`, naming the real lesson
+//       after the job is gone; no job-local handle (`lesson:n<index>`) reaches the database
+#[tokio::test]
+async fn a_published_lesson_cites_lessons_by_their_real_ids_not_the_jobs_handles() {
+    use runtime::idle_compaction::ManualIdleClock;
+    use runtime::learning_boundary::{BoundaryOutcome, IDLE_DEBOUNCE};
+    use storage::memory::MemoryStatus;
+    const MERGED: &str = "On the final commit, run the entire test suite before any merge";
+    const ADDED: &str = "Name the lesson a change relies on by its id";
+    let ids: Vec<String> = (1..=3)
+        .map(|slot| {
+            format!(
+                "test:boundary-learning:run-01m8z2j480q5nr5xsh23yk71eq:{}:op{slot}",
+                "0123456789abcdef".repeat(4)
+            )
+        })
+        .collect();
+    let wire = Wire::ChatCompletions;
+    let source = "run-1@6:m4:b0";
+    // Newest first: ids[2] is n0, ids[1] is n1 and ids[0] is n2.
+    let merge_refs = json!([source, "lesson:n2@3", "lesson:n1@3", "lesson:n0@3"]);
+    let add_refs = json!([source, "lesson:n0@3"]);
+    let call = |id: &str, name: &str, input: Value| {
+        ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])
+    };
+    let mut harness = harness_with_wire(
+        wire,
+        vec![
+            read_response(0),
+            text_response("First answer"),
+            call(
+                "inspect",
+                "inspect_learning_source",
+                json!({"run_id":"run-1"}),
+            ),
+            call("lessons", "inspect_lesson_snapshot", json!({"limit":3})),
+            call(
+                "merge",
+                "stack_lesson_candidate",
+                json!({"operation":"merge","source_ids":[ids[0],ids[1]],
+                       "content":MERGED,"scope":"project","evidence_refs":merge_refs,
+                       "reason":"the two lessons state the same rule"}),
+            ),
+            call(
+                "add",
+                "stack_lesson_candidate",
+                json!({"content":ADDED,"scope":"project","evidence_refs":add_refs}),
+            ),
+            text_response("One merge and one addition"),
+            call("list", "list_lesson_candidates", json!({"limit":2})),
+            call(
+                "review-source",
+                "inspect_learning_source",
+                json!({"run_id":"run-1"}),
+            ),
+            call(
+                "review-lessons",
+                "inspect_lesson_snapshot",
+                json!({"limit":3}),
+            ),
+            call(
+                "approve-merge",
+                "submit_lesson_review",
+                json!({"candidate_id":"lesson-run-2-1","verdict":"approve",
+                       "rationale":"Both sources read; every condition of each survives",
+                       "evidence_refs":merge_refs}),
+            ),
+            call(
+                "approve-add",
+                "submit_lesson_review",
+                json!({"candidate_id":"lesson-run-2-2","verdict":"approve",
+                       "rationale":"The conversation supports it",
+                       "evidence_refs":add_refs}),
+            ),
+            text_response("Reviewed"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    let config = storage::StorageConfig {
+        db_path: harness._directory.path().join("boundary-cite.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        let lesson = storage::memory::Lesson {
+            id: id.clone(),
+            project: "test".into(),
+            task_id: "seed".into(),
+            content: format!("guidance {index}"),
+            evidence: "[\"seed#1\"]".into(),
+            scope: storage::memory::LessonScope::Project,
+        };
+        storage.handle().append_lesson(&lesson).unwrap();
+        storage
+            .handle()
+            .validate_lesson(&lesson.id, &lesson.evidence)
+            .unwrap();
+        storage.handle().promote_lesson(&lesson.id).unwrap();
+    }
+    let clock = ManualIdleClock::new();
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap())
+        .with_idle_clock(clock.clone())
+        .with_learning(runtime::memory_queue::LearningSettings {
+            writer: storage.handle(),
+            storage: config.clone(),
+            project: "test".into(),
+            quick: runtime::ModelPreference {
+                profile: "local".into(),
+                model: None,
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            },
+        })
+        .with_self_improvement(runtime::self_improvement::ImprovementSettings {
+            writer: storage.handle(),
+            project: "test".into(),
+            policy: runtime::self_improvement::ImprovementPolicy {
+                auto_on_boundaries: true,
+                ..Default::default()
+            },
+        })
+        .with_learning_origin(runtime::learning_jobs::current_origin(
+            storage::learning_jobs::LearningOriginKind::Core,
+            Some("boundary-cite".into()),
+        ));
+    let mut results = harness.runtime.subscribe_boundary_results();
+    let root = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .bind_thread_root("boundary-cite", root)
+        .unwrap();
+    harness
+        .runtime
+        .spawn_reserved(
+            root,
+            None,
+            Role::Worker,
+            "Summarize the options",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let BoundaryOutcome::Admitted { .. } = results.recv().await.unwrap().outcome else {
+        panic!("the idle conversation must be admitted");
+    };
+    harness.runtime.join_learning_tasks().await.unwrap();
+    assert_eq!(harness.mock.remaining_scripts(), 0);
+
+    let db = storage::Database::open(&config).unwrap();
+    let promoted = db
+        .search_memory("test", "", Some(MemoryStatus::Promoted))
+        .unwrap();
+    let stored_evidence = |content: &str| -> Vec<String> {
+        let entry = promoted
+            .iter()
+            .find(|entry| entry.lesson.content == content)
+            .unwrap_or_else(|| panic!("{content} is promoted: {promoted:?}"));
+        serde_json::from_str(&entry.lesson.evidence).unwrap()
+    };
+    let real = |index: usize| format!("lesson:{}@3", ids[index]);
+    assert_eq!(
+        stored_evidence(MERGED),
+        [source.to_owned(), real(0), real(1), real(2)],
+        "the merge names its sources and the lesson it only cited by id"
+    );
+    assert_eq!(
+        stored_evidence(ADDED),
+        [source.to_owned(), real(2)],
+        "an added lesson names the lesson it cited by id"
+    );
+    for entry in &promoted {
+        assert!(
+            !entry.lesson.evidence.contains("lesson:n"),
+            "a job-local handle was stored: {}",
+            entry.lesson.evidence
+        );
+    }
+    // The cited lesson can be found from what was stored.
+    assert!(!db.memory_history(&ids[2]).unwrap().is_empty());
+    harness
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(root).await.unwrap();
+}
+
 async fn subtraction_scenario(wire: Wire) {
     use runtime::idle_compaction::ManualIdleClock;
     use runtime::learning_boundary::{BoundaryOutcome, IDLE_DEBOUNCE};

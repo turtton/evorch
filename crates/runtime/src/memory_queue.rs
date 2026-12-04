@@ -184,19 +184,18 @@ impl LearningQueue {
             return Err(LearningError::ProducerClosed);
         };
         let extractor = self.runtime.reserve_run_id();
-        let (extra, review_extra) = snapshot.subtraction.as_ref().map_or_else(
-            || (String::new(), String::new()),
-            |scope| {
-                (
-                    format!("{} ", crate::learning::extractor_instructions(scope)),
-                    crate::learning::reviewer_instructions(scope),
-                )
-            },
-        );
+        let extra = snapshot
+            .subtraction
+            .as_ref()
+            .map_or_else(String::new, |scope| {
+                format!("{} ", crate::learning::extractor_instructions(scope))
+            });
         let manual = snapshot
             .subtraction
             .as_ref()
             .is_some_and(|scope| scope.manual);
+        // What is stored names a lesson by its id, which only the job's snapshot can tell.
+        let subtraction = snapshot.subtraction.clone();
         self.runtime
             .seed_learning_snapshot(extractor, source_run_id, snapshot);
         let runtime = self.runtime.clone();
@@ -219,7 +218,14 @@ impl LearningQueue {
         }).await.map_err(LearningError::Stage)? { self.runtime.clear_learning_run(extractor); return Err(LearningError::Interrupted) }
         drop(producer);
         let outcome = self
-            .complete_extraction(task, source_run_id, extractor, entry, jobs, &review_extra)
+            .complete_extraction(
+                task,
+                source_run_id,
+                extractor,
+                entry,
+                jobs,
+                subtraction.as_ref(),
+            )
             .await;
         self.runtime.clear_learning_run(extractor);
         outcome
@@ -251,7 +257,7 @@ impl LearningQueue {
         extractor: RunId,
         entry: &std::sync::Arc<crate::learning_suspend::LearningExecution>,
         jobs: &crate::learning_jobs::LearningJobQueue,
-        review_extra: &str,
+        subtraction: Option<&crate::learning::SubtractionScope>,
     ) -> Result<Vec<Lesson>, LearningError> {
         self.wait_internal(extractor, entry).await?;
         let candidates = self
@@ -261,18 +267,29 @@ impl LearningQueue {
         // Added lessons keep their own slots; changes to existing lessons are staged beside
         // them and reviewed after them, in this order.
         let (adds, changes) = crate::learning::ordered(&candidates);
-        let lessons: Vec<_> = adds
+        // Resolved before anything is staged, so no later path, a failed job's candidates
+        // included, can store a reference that only means something inside this job.
+        let stored = |candidate: &LessonCandidate| {
+            crate::learning::stored_refs(subtraction, &candidate.evidence_refs)
+                .map_err(LearningError::Stage)
+        };
+        let lessons = adds
             .iter()
             .enumerate()
-            .map(|(slot, candidate)| lesson(task, candidate, slot + 1))
-            .collect();
-        let operations: Vec<_> = changes
+            .map(|(slot, candidate)| Ok(lesson(task, candidate, slot + 1, &stored(candidate)?)))
+            .collect::<Result<Vec<_>, LearningError>>()?;
+        let operations = changes
             .iter()
             .enumerate()
             .filter_map(|(slot, candidate)| {
-                crate::learning::operation(task.project, task.id, candidate, slot + 1)
+                let evidence = match stored(candidate) {
+                    Ok(evidence) => evidence,
+                    Err(error) => return Some(Err(error)),
+                };
+                crate::learning::operation(task.project, task.id, candidate, slot + 1, &evidence)
+                    .map(Ok)
             })
-            .collect();
+            .collect::<Result<Vec<_>, LearningError>>()?;
         if !entry
             .change_async(jobs, Change::ExtractionReady(lessons.clone()))
             .await
@@ -295,6 +312,9 @@ impl LearningQueue {
             let reviewer = self.runtime.reserve_run_id();
             let runtime = self.runtime.clone();
             let prompt = task.prompt.to_owned();
+            let review_extra = subtraction
+                .map(crate::learning::reviewer_instructions)
+                .unwrap_or_default();
             let review_extra = if review_extra.is_empty() {
                 String::new()
             } else {
@@ -373,14 +393,18 @@ impl LearningQueue {
     }
 }
 
-fn lesson(task: &QueuedTask<'_>, candidate: &LessonCandidate, slot: usize) -> Lesson {
+fn lesson(
+    task: &QueuedTask<'_>,
+    candidate: &LessonCandidate,
+    slot: usize,
+    evidence: &[String],
+) -> Lesson {
     Lesson {
         id: format!("{}:{}:{}", task.project, task.id, slot),
         project: task.project.into(),
         task_id: task.id.into(),
         content: candidate.content.clone(),
-        evidence: serde_json::to_string(&candidate.evidence_refs)
-            .expect("evidence references serialize"),
+        evidence: serde_json::to_string(evidence).expect("evidence references serialize"),
         scope: candidate.scope,
     }
 }
