@@ -328,6 +328,12 @@ enum Ungrounded {
     Refused(store::Refusal),
     #[error("the bundle is refused: {0}")]
     Bundle(String),
+    #[error("the session's copy is not the confirmed position plus the refused request: {0}")]
+    Copy(store::RefusedCopyFault),
+    #[error("the copy is the confirmed one: the run resumes it in place as the next member")]
+    ResumesInPlace,
+    #[error("the position the refused attempt was checked against is not the one the record holds")]
+    BaselineIsNotTheRecords,
 }
 
 /// The record a role-chain member switch may summarize, with no live session: the run's last
@@ -350,7 +356,7 @@ fn refused_attempt_ground(
         .read()
         .map_err(Ungrounded::Refused)?
         .ok_or(Ungrounded::NoRecord)?;
-    if binding.session_id != noted {
+    if binding.session_id != noted.session_id {
         return Err(Ungrounded::OtherSession);
     }
     if binding.awaiting.is_some()
@@ -368,7 +374,30 @@ fn refused_attempt_ground(
     {
         return Err(Ungrounded::SameSettings);
     }
-    let confirmed = binding.sdk.clone().unwrap_or_default();
+    // The copy itself, not the record's own claim about it: the confirmed position must still be
+    // the copy's first part, and what follows it only what the refusal leaves. A copy that is
+    // still exactly the confirmed one is resumed in place (P1) instead of replaced, except while
+    // a batch is open: the SDK holds those calls without their results and cannot take them.
+    let home = run_dir.home_of(&binding);
+    let copy = store::check_refused_copy(
+        &home.config_dir(),
+        &binding.session_id,
+        &noted.baseline,
+        &noted.open_batch,
+    )
+    .map_err(Ungrounded::Copy)?;
+    if copy == store::RefusedCopy::Unchanged && noted.open_batch.is_empty() {
+        return Err(Ungrounded::ResumesInPlace);
+    }
+    let recorded_position_matches = if noted.open_batch.is_empty() {
+        binding.sdk.as_ref() == Some(&noted.baseline)
+    } else {
+        binding.sdk.is_none() && binding.pending == noted.open_batch
+    };
+    if !recorded_position_matches {
+        return Err(Ungrounded::BaselineIsNotTheRecords);
+    }
+    let verified = noted.baseline;
     match judge_record_with(
         step,
         &binding,
@@ -376,7 +405,7 @@ fn refused_attempt_ground(
         system_digest,
         catalog_digest,
         true,
-        || store::Transcript::Found(confirmed),
+        || store::Transcript::Found(verified),
     ) {
         Ok(_) => Ok(binding),
         Err(Judged::Refused(refusal))
@@ -766,10 +795,13 @@ fn persist(session: &mut RunSession, reread: bool) -> std::io::Result<()> {
 /// The SDK position to record for the step the host has just confirmed. A position is
 /// confirmed only at the end of a turn, once the transcript copy holds the whole of the
 /// response the SDK reported; while a tool batch is open, or if the copy is behind, there is
-/// none, and the record written says so (a resume of it is refused).
+/// none, and the record written says so (a resume of it is refused). The copy's position at an
+/// open batch is not recorded, only remembered in memory (`RunSession::open_message`).
 fn confirm_position(session: &mut RunSession) -> Option<store::SdkPosition> {
     let confirmed = session.confirmed.take();
+    session.open_message = None;
     if !session.pending.is_empty() {
+        session.open_message = confirmed;
         return None;
     }
     let (message_id, blocks) = confirmed?;
@@ -899,6 +931,7 @@ async fn run_step(
         }
     };
     let first_request = unsent.is_some();
+    let mut ground = RefusalGround::of(&session, &plan.input);
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
     let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
@@ -935,6 +968,7 @@ async fn run_step(
         &session_id,
         outstanding,
         awaiting_input,
+        ground.open.as_mut(),
         &mut images,
         observer,
         tx,
@@ -942,7 +976,7 @@ async fn run_step(
     .await
     {
         Ok(done) => done,
-        Err(failure) => return Err(after_refusal(step, session, unsent, failure).await),
+        Err(failure) => return Err(after_refusal(step, session, unsent, ground, failure).await),
     };
     let start = session.history.len();
     session.history.extend(plan.consumed);
@@ -1039,11 +1073,95 @@ fn reclaimable(
     unsent.filter(|_| rejection.is_some())
 }
 
-/// A step that failed after its first write. If it was the boundary's first request (B) and
-/// was refused for certain, the session is reclaimed and the boundary stays open (see
-/// [`RunSession::reclaim_unsent`]): the request can be made again on a session started for the
-/// target it then has. Anything else leaves the outcome unknown and the session is dropped; the
-/// request is never made again.
+/// What a refused request is checked against later: the position the session's copy was
+/// confirmed at before it, and the calls of the open batch it carried the results of. A new
+/// input needs the position of the last completed turn; results need the position the copy held
+/// when the SDK asked for them (see [`OpenBatch`]). A session that has neither has nothing to
+/// check against and is never a ground for a summary.
+struct RefusalGround {
+    /// The position of the last completed turn, for a new input.
+    turn: Option<store::SdkPosition>,
+    /// The open batch the request carries the results of.
+    open: Option<OpenBatch>,
+    /// The calls of that batch.
+    calls: Vec<String>,
+}
+
+impl RefusalGround {
+    fn of(session: &RunSession, input: &Input) -> Self {
+        match input {
+            Input::Results { .. } => Self {
+                turn: None,
+                open: session.open_message.clone().map(|message| OpenBatch {
+                    copy_dir: session.run_dir.config_dir(),
+                    session_id: session.identity.session_id.clone(),
+                    message,
+                    position: None,
+                }),
+                calls: session.pending.clone(),
+            },
+            Input::Turn { .. } => Self {
+                turn: session
+                    .pending
+                    .is_empty()
+                    .then(|| session.sdk.clone())
+                    .flatten(),
+                open: None,
+                calls: Vec::new(),
+            },
+        }
+    }
+
+    fn into_refused(self, session_id: String) -> Option<hub::Refused> {
+        let baseline = match self.open {
+            Some(open) => open.position?,
+            None => self.turn?,
+        };
+        Some(hub::Refused {
+            session_id,
+            baseline,
+            open_batch: self.calls,
+        })
+    }
+}
+
+/// The copy of a session whose tool batch is open, looked at when the SDK asks for the results:
+/// the CLI has the whole assistant message of the batch by then and nothing of the answer, so
+/// what the copy holds is the position the host and the SDK agree on. The transcript is written
+/// a moment after the message is complete, so it is looked at again for a bounded time; a copy
+/// that never shows the message is no ground for anything.
+struct OpenBatch {
+    copy_dir: PathBuf,
+    session_id: String,
+    message: (String, Vec<String>),
+    position: Option<store::SdkPosition>,
+}
+
+impl OpenBatch {
+    const LOOKS: u32 = 40;
+    const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(25);
+
+    async fn observe(&mut self) {
+        if self.position.is_some() {
+            return;
+        }
+        for look in 0..Self::LOOKS {
+            if let Ok(position) = store::confirmed_position(
+                &self.copy_dir,
+                &self.session_id,
+                &self.message.0,
+                &self.message.1,
+            ) {
+                self.position = Some(position);
+                return;
+            }
+            if look + 1 < Self::LOOKS {
+                tokio::time::sleep(Self::LOOK_EVERY).await;
+            }
+        }
+    }
+}
+
 /// Whether the session of a failed step is stopped kill-first and noted as refused: an ordinary
 /// request (not the first request of a summary boundary, which is reclaimed instead) that was
 /// confirmed refused. A failure of unknown outcome never is.
@@ -1054,10 +1172,16 @@ fn retires_refused_session(
     unsent.is_none() && rejection.is_some()
 }
 
+/// A step that failed after its first write. If it was the boundary's first request (B) and
+/// was refused for certain, the session is reclaimed and the boundary stays open (see
+/// [`RunSession::reclaim_unsent`]): the request can be made again on a session started for the
+/// target it then has. Anything else leaves the outcome unknown and the session is dropped; the
+/// request is never made again.
 async fn after_refusal(
     step: &Step,
     session: Box<RunSession>,
     unsent: Option<intent::IntentKey>,
+    ground: RefusalGround,
     failure: StepFailure,
 ) -> StepFailure {
     let Some(key) = reclaimable(unsent.clone(), failure.rejection) else {
@@ -1070,7 +1194,11 @@ async fn after_refusal(
         if retires_refused_session(unsent.as_ref(), failure.rejection) {
             let session_id = session.identity.session_id.clone();
             match session.retire_for_member_switch().await {
-                Ok(()) => hub::note_refused_attempt(&step.run_id, &session_id),
+                Ok(()) => {
+                    if let Some(refused) = ground.into_refused(session_id) {
+                        hub::note_refused_attempt(&step.run_id, refused);
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(run = %step.run_id, %error, "a refused request's session could not be confirmed stopped");
                 }
@@ -2212,19 +2340,21 @@ fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io:
 struct Done {
     response: ChatResponse,
     calls: Vec<String>,
-    /// The SDK message ID and block keys of the response that ends a turn: what the transcript
-    /// copy must hold in full before the position is confirmed. `None` while a tool batch is
-    /// open, when no position is confirmed.
+    /// The SDK message ID and block keys of the response that ends the step: what the transcript
+    /// copy must hold in full before the position is confirmed (while a tool batch is open the
+    /// position is only held in memory, see `RunSession::open_sdk`).
     confirmed: Option<(String, Vec<String>)>,
 }
 
 /// Reads frames until the host has what it asked for: the finished assistant
 /// message of a tool batch, or of a turn once the SDK reported the turn over.
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     bridge: &mut BridgeSession,
     session_id: &str,
     mut outstanding: Vec<HostResult>,
     mut awaiting_input: Option<String>,
+    mut open: Option<&mut OpenBatch>,
     images: &mut ImageWatch,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
@@ -2277,7 +2407,10 @@ async fn pump(
                     return Ok(Done {
                         response: step.response,
                         calls: step.calls,
-                        confirmed: None,
+                        confirmed: Some((
+                            message_id,
+                            content.iter().filter_map(convert::block_key).collect(),
+                        )),
                     });
                 }
                 finished_message = Some((
@@ -2297,6 +2430,9 @@ async fn pump(
                     .into());
                 };
                 let result = outstanding.remove(index);
+                if let Some(open) = open.as_mut() {
+                    open.observe().await;
+                }
                 bridge
                     .reply_tool(&result.call_id, result.content, result.is_error)
                     .await

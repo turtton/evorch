@@ -8,7 +8,8 @@
 //! a request the SDK sent.
 use super::boundary::OPUS;
 use super::boundary_member::{
-    OPUS_ENTRY, OPUS_PRESET, SONNET_ENTRY, SONNET_PRESET, configure, prefix_broken, preset_blocks,
+    Broken, McpSeen, OPUS_ENTRY, OPUS_PRESET, SONNET_ENTRY, SONNET_PRESET, all_mutations_judged,
+    configure, history_broken, mutations, owned_messages, prefix_broken, preset_blocks,
 };
 use super::mock::{BYTES_PER_TOKEN, Recorded};
 use super::{
@@ -28,10 +29,30 @@ const NOTICE: &str = "以下の欄は host が引用した記録（tool の出�
 const TOLERANCE_TOKENS: usize = 32;
 const THIRD: &str = "claude-haiku-4-5";
 
-/// The rig of the member-switch scenarios: a worker chain of two members of one SDK profile,
-/// each with its own frozen instruction preset, the MCP-observing bundle, storage on. The
-/// presets directory lives as long as the returned guard.
-async fn member_rig(third: bool) -> (Rig, tempfile::TempDir) {
+/// The members of the worker chain a scenario runs: the routes `worker` (Sonnet), `opus` and
+/// `third` (Haiku, no preset of its own) of one SDK profile, in the order given, and the role's
+/// output limit when it sets one.
+struct Members<'a> {
+    chain: &'a [&'a str],
+    max_tokens: Option<u32>,
+}
+
+/// A role limit that is not the default (valid for both members), carried to every request.
+const ROLE_LIMIT: u32 = 70_000;
+
+const TWO: Members<'static> = Members {
+    chain: &["worker", "opus"],
+    max_tokens: Some(ROLE_LIMIT),
+};
+const THREE: Members<'static> = Members {
+    chain: &["worker", "opus", "third"],
+    max_tokens: None,
+};
+
+/// The rig of the member-switch scenarios: a worker chain of members of one SDK profile, each
+/// with its own frozen instruction preset where it has one, the MCP-observing bundle, storage
+/// on. The presets directory lives as long as the returned guard.
+async fn member_rig(members: Members<'_>) -> (Rig, tempfile::TempDir) {
     let mock = super::mock::Mock::start().await;
     let dir = test_socket_dir::SplitDir::new();
     let ca = dir.sockets().join("mock-ca.pem");
@@ -54,23 +75,29 @@ async fn member_rig(third: bool) -> (Rig, tempfile::TempDir) {
         &mut started,
         &[("worker", SONNET_ENTRY), ("opus", OPUS_ENTRY)],
     );
-    if third {
-        started
-            .providers
-            .get_mut(PROFILE)
-            .unwrap()
-            .models
-            .push(config::ModelEntryConfig::enabled(THIRD));
-        let mut route = started.routing.routes["worker"][0].clone();
-        route.model = Some(THIRD.into());
-        started.routing.routes.insert("third".into(), vec![route]);
-        started
-            .agents
-            .worker
-            .base
-            .models
-            .push(config::ChainEntryConfig::route("third"));
-    }
+    started
+        .providers
+        .get_mut(PROFILE)
+        .unwrap()
+        .models
+        .push(config::ModelEntryConfig::enabled(THIRD));
+    let mut route = started.routing.routes["worker"][0].clone();
+    route.model = Some(THIRD.into());
+    started.routing.routes.insert("third".into(), vec![route]);
+    started.agents.worker.base.models = members
+        .chain
+        .iter()
+        .map(|route| {
+            let mut entry = config::ChainEntryConfig::route(*route);
+            entry.preset = match *route {
+                "worker" => Some(SONNET_ENTRY.to_owned()),
+                "opus" => Some(OPUS_ENTRY.to_owned()),
+                _ => None,
+            };
+            entry
+        })
+        .collect();
+    started.agents.worker.base.generation.max_tokens = members.max_tokens;
     let live = Arc::new(SwitchableModel::new(
         compose_model(&started, &bus).expect("the SDK profile composes"),
     ));
@@ -237,7 +264,7 @@ pub enum Refused {
 }
 
 pub async fn product_member_summary_after_429(refused: Refused) {
-    let (rig, _presets) = member_rig(false).await;
+    let (rig, _presets) = member_rig(TWO).await;
     let mut events = rig.bus.subscribe();
     let mut audit = rig.bus.subscribe();
     let neighbour = chain_chat(&rig, "sdk-neighbour");
@@ -290,6 +317,10 @@ pub async fn product_member_summary_after_429(refused: Refused) {
         b.message_count, 1,
         "B is the one input of a session that holds nothing"
     );
+    // The role's effective settings are B's too: the candidate was prepared for them, not for
+    // the member's defaults.
+    assert_eq!(refused_request.body["max_tokens"], ROLE_LIMIT);
+    assert_eq!(b.body["max_tokens"], ROLE_LIMIT);
 
     // B is the host summary the fixture writes: the goal, the checkpoint with the completed
     // result, the latest input. Not the old copy's history.
@@ -318,6 +349,46 @@ pub async fn product_member_summary_after_429(refused: Refused) {
         [preset_blocks(refused_request, SONNET_PRESET)[0].replace(SONNET_PRESET, OPUS_PRESET)],
         "the frozen member preset changed, nothing else of the instructions"
     );
+
+    // The call and its result as the fixture has them, on each side of the switch. The old
+    // member's refused request carries the call the run made (its ID and arguments from the
+    // host's own record) and its result; B carries none, and on the next member the call B asks
+    // for (a new ID) is answered by its own result and by nothing of the old call.
+    assert_eq!(tool_pairs(refused_request), [fixture_pair(&call_id)]);
+    assert!(tool_pairs(b).is_empty(), "B holds no call of the old copy");
+    let new_pairs = match refused {
+        Refused::FirstRequest => Vec::new(),
+        Refused::ResultsStep => {
+            let pairs = tool_pairs(&requests[b_ordinal]);
+            assert_eq!(pairs, [fixture_pair(&call_ids[1])]);
+            assert_ne!(
+                call_ids[1], call_id,
+                "the next member's call has its own ID"
+            );
+            pairs
+        }
+    };
+    // What the MCP server of each session received: the old one, the one call and its one
+    // result and nothing after the refusal; the new one, only the call it was asked for.
+    let old_mcp = McpSeen::read_config(&copy.join("config"));
+    assert_eq!(
+        mcp_calls(&old_mcp),
+        [(call_id.clone(), json!({"path": "a.txt"}))],
+        "{:#?}",
+        old_mcp.calls
+    );
+    assert_eq!(mcp_results(&old_mcp), 1, "{:#?}", old_mcp.responses);
+    let new_dir = copy
+        .join("stage")
+        .join(binding_of(&copy)["session_id"].as_str().unwrap())
+        .join("config");
+    let new_mcp = McpSeen::read_config(&new_dir);
+    let expected_new: Vec<_> = call_ids[1..]
+        .iter()
+        .map(|id| (id.clone(), json!({"path": "a.txt"})))
+        .collect();
+    assert_eq!(mcp_calls(&new_mcp), expected_new, "{:#?}", new_mcp.calls);
+    assert_eq!(mcp_results(&new_mcp), expected_new.len());
 
     // One summary, the raw history only grew, and the result was not run again.
     let checkpoints = stored_checkpoints(&rig, run);
@@ -450,6 +521,22 @@ pub async fn product_member_summary_after_429(refused: Refused) {
     assert_eq!((f.model.as_str(), n.model.as_str()), (OPUS, OPUS));
     assert_eq!(prefix_broken(b, f), None);
     assert_eq!(prefix_broken(f, n), None);
+    let b_input = expected_b(&checkpoint_id, &call_id, position, latest);
+    let b_call = (after_b == 1).then(|| call_ids[1].as_str());
+    assert_eq!(
+        owned_messages(f),
+        expected_after_b(&b_input, b_call, &["F follow-up on the next member"])
+    );
+    assert_eq!(
+        owned_messages(n),
+        expected_after_b(
+            &b_input,
+            b_call,
+            &["F follow-up on the next member", "N the next normal turn"]
+        )
+    );
+    assert_eq!(tool_pairs(f), new_pairs);
+    assert_eq!(tool_pairs(n), new_pairs);
     assert!(
         n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= f.prompt_bytes,
         "N reused {} of F's {} bytes",
@@ -486,7 +573,7 @@ pub use Refused::{FirstRequest, ResultsStep};
 /// its first request, so the next member takes the same host checkpoint and the same input on a
 /// new session, and nothing is summarized again.
 pub async fn product_member_summary_b_refused_again() {
-    let (rig, _presets) = member_rig(true).await;
+    let (rig, _presets) = member_rig(THREE).await;
     let mut events = rig.bus.subscribe();
     let mut audit = rig.bus.subscribe();
     let run = chain_chat(&rig, "sdk-member-summary-b429");
@@ -591,6 +678,46 @@ pub async fn product_member_summary_b_refused_again() {
     let requests = rig.mock.requests();
     let (f, n) = (&requests[f_ordinal], &requests[f_ordinal + 1]);
     assert_eq!((f.model.as_str(), n.model.as_str()), (THIRD, THIRD));
+    assert_eq!(prefix_broken(resent, f), None);
+    assert_eq!(prefix_broken(f, n), None);
+    let sent_b = expected_b(
+        &checkpoint_id,
+        &call_ids[0],
+        result_position(&raw),
+        "third question",
+    );
+    assert_eq!(
+        owned_messages(f),
+        expected_after_b(&sent_b, None, &["F follow-up"])
+    );
+    assert_eq!(
+        owned_messages(n),
+        expected_after_b(&sent_b, None, &["F follow-up", "N the next normal turn"])
+    );
+    assert!(tool_pairs(f).is_empty() && tool_pairs(n).is_empty());
+    // The comparisons are not vacuous: every leaf, key, block and message of N is changed one at a
+    // time, against F -> N and against the fixture, and each change is caught for its own reason
+    // (except what the comparison leaves out).
+    let fixture_n = expected_after_b(&sent_b, None, &["F follow-up", "N the next normal turn"]);
+    let f_len = owned_messages(f).len();
+    let against_f = mutations(n, f_len, true, (f_len, Broken::NotLonger), None);
+    let (caught, _) = all_mutations_judged(n, &against_f, |request| prefix_broken(f, request));
+    let against_fixture = mutations(
+        n,
+        fixture_n.len(),
+        false,
+        (fixture_n.len() - 1, Broken::Message(fixture_n.len() - 1)),
+        Some(Broken::Length),
+    );
+    let (caught_fixture, _) = all_mutations_judged(n, &against_fixture, |request| {
+        history_broken(&fixture_n, &owned_messages(request), true)
+    });
+    assert!(
+        caught > 10 && caught_fixture > 10,
+        "{caught} {caught_fixture}"
+    );
+    assert_eq!(tool_pairs(refused), [fixture_pair(&call_ids[0])]);
+    assert!(tool_pairs(b).is_empty() && tool_pairs(resent).is_empty());
     assert!(
         n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= f.prompt_bytes,
         "N reused {} of F's {} bytes",
@@ -600,6 +727,322 @@ pub async fn product_member_summary_b_refused_again() {
     assert_eq!(stored_checkpoints(&rig, run).len(), 1);
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// The member the run is moved to cannot be sent the role's effective settings (an output limit
+/// of 70,000 tokens, which the first member takes and Haiku caps at 64,000), so the switch is refused when the
+/// candidate is prepared, before the host commits any checkpoint: the history and the record
+/// stay as they were and nothing reaches the next member.
+pub async fn product_member_summary_refused_before_commit_for_unsendable_settings() {
+    let (rig, _presets) = member_rig(Members {
+        chain: &["worker", "third"],
+        max_tokens: Some(70_000),
+    })
+    .await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-member-summary-limit");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let before = rig.mock.requests();
+    assert!(
+        before
+            .iter()
+            .all(|request| request.body["max_tokens"] == 70_000),
+        "the role's limit reaches the first member's requests"
+    );
+    let raw_before = stored_messages(&rig, run);
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    rig.mock.rate_limit_response(before.len() + 1);
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let reason = seen
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason: Some(reason),
+                ..
+            }) if run_id == &run.to_string() => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("the run ended with a reason");
+    assert!(
+        reason.contains("70000") && reason.contains("64000"),
+        "the reason names the limit and the member's upper limit: {reason}"
+    );
+    // Nothing was committed: no checkpoint, no summary event, the history as it was. Nothing was sent to the next member.
+    assert_eq!(stored_checkpoints(&rig, run).len(), 0);
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        0
+    );
+    assert_eq!(
+        stored_messages(&rig, run)[..raw_before.len()],
+        raw_before[..]
+    );
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), before.len() + 1, "only the refused request");
+    assert!(requests.iter().all(|request| request.model == MODEL));
+    assert!(boundary_notices(&seen).is_empty());
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+const WIRE_READ: &str = "mcp__evorch__read";
+
+fn text_result() -> Value {
+    json!([{"type": "text", "text": "contents of a.txt\n"}])
+}
+
+/// One call and its result as the fixture writes them: the ID the host's history names, the
+/// tool and arguments the test asked for, the output the host's tool gives (and the newline
+/// Claude Code adds to it).
+fn fixture_pair(id: &str) -> (String, String, Value, Value) {
+    (
+        id.to_owned(),
+        WIRE_READ.to_owned(),
+        json!({"path": "a.txt"}),
+        text_result(),
+    )
+}
+
+/// Every call a request carries, in order, with the result that answers the same ID. A call
+/// without its result, or a result of another ID, is a failure of the test.
+fn tool_pairs(request: &Recorded) -> Vec<(String, String, Value, Value)> {
+    let messages = owned_messages(request);
+    let blocks = |kind: &'static str| -> Vec<Value> {
+        messages
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .filter(move |block| block["type"] == kind)
+            .collect()
+    };
+    let (uses, results) = (blocks("tool_use"), blocks("tool_result"));
+    assert_eq!(uses.len(), results.len(), "{messages:#?}");
+    uses.iter()
+        .zip(&results)
+        .map(|(call, result)| {
+            assert_eq!(call["id"], result["tool_use_id"], "{messages:#?}");
+            (
+                call["id"].as_str().unwrap().to_owned(),
+                call["name"].as_str().unwrap().to_owned(),
+                call["input"].clone(),
+                result["content"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The `tools/call`s a session's MCP server received: the call's ID and arguments.
+fn mcp_calls(seen: &McpSeen) -> Vec<(String, Value)> {
+    seen.calls
+        .iter()
+        .map(|call| {
+            assert_eq!(call["name"], READ);
+            (
+                call["tool_use_id"].as_str().unwrap().to_owned(),
+                call["input"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// How many tool results the server answered, each one for a call it received, with the
+/// output the host's tool gave.
+fn mcp_results(seen: &McpSeen) -> usize {
+    let answers: Vec<_> = seen
+        .responses
+        .iter()
+        .filter(|response| response["result"].get("content").is_some())
+        .collect();
+    for answer in &answers {
+        assert!(seen.calls.iter().any(|call| call["id"] == answer["id"]));
+        assert_eq!(
+            answer["result"]["content"],
+            json!([{"type": "text", "text": "contents of a.txt"}])
+        );
+        assert!(!answer["result"]["isError"].as_bool().unwrap_or(false));
+    }
+    answers.len()
+}
+
+/// What the host owns of a request on the next member's session, written from the fixture: B's
+/// input (and the call B asks for and its result, when it asks for one), then each later input
+/// with the mock's reply to the request before it (a reply names the number of messages the
+/// request had).
+fn expected_after_b(b_input: &str, call: Option<&str>, inputs: &[&str]) -> Vec<Value> {
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let assistant =
+        |text: String| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
+    let mut out = vec![user(b_input)];
+    if let Some(id) = call {
+        let (id, name, input, result) = fixture_pair(id);
+        out.push(json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": id, "name": name, "input": input}]}));
+        out.push(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": result}]}));
+        out.push(assistant("Mock done after tool results".to_owned()));
+    } else {
+        out.push(assistant("Mock reply to message 1".to_owned()));
+    }
+    for (index, input) in inputs.iter().enumerate() {
+        out.push(user(input));
+        if index + 1 < inputs.len() {
+            out.push(assistant(format!("Mock reply to message {}", out.len())));
+        }
+    }
+    out
+}
+
+/// What is done to the SDK's copy of the session before its next request is refused.
+#[derive(Clone, Copy)]
+pub enum Tamper {
+    /// An answer of the confirmed part is changed.
+    ConfirmedPart,
+    /// A line is not JSON.
+    Unreadable,
+    /// An answer of the model the host never confirmed follows the confirmed part.
+    Unexplained,
+}
+
+fn transcript_of(copy: &std::path::Path, session: &str) -> std::path::PathBuf {
+    let projects = copy.join("config/projects");
+    std::fs::read_dir(&projects)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(format!("{session}.jsonl")))
+        .find(|path| path.exists())
+        .expect("the session's transcript copy exists")
+}
+
+/// The next request of the run is refused with a 429 after its copy was changed in a way the
+/// refusal does not explain. The host does not take the copy for the confirmed position and
+/// does not replace the history on it: nothing is summarized, nothing reaches the next member,
+/// and the run is stopped with its reason. (The copy itself is the one thing changed; the host's
+/// record is what it was.)
+pub async fn product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+    tamper: Tamper,
+) {
+    let (rig, _presets) = member_rig(TWO).await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-member-summary-tampered");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let copy = rig.copy_of(run).unwrap();
+    let session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let path = transcript_of(&copy, &session);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let last_answer = text
+        .lines()
+        .rev()
+        .find(|line| line.contains("\"type\":\"assistant\""))
+        .expect("the copy holds an answer")
+        .to_owned();
+    let changed = match tamper {
+        Tamper::ConfirmedPart => {
+            assert!(text.contains("Mock reply to message 1"));
+            text.replacen(
+                "Mock reply to message 1",
+                "Mock reply to message 1 (altered)",
+                1,
+            )
+        }
+        Tamper::Unreadable => format!("{text}\n{{\"type\":\"user\", not json"),
+        Tamper::Unexplained => {
+            let mut entry: Value = serde_json::from_str(&last_answer).unwrap();
+            entry["uuid"] = json!("unconfirmed-answer");
+            entry["message"]["id"] = json!("msg_unconfirmed");
+            entry["message"]["content"] =
+                json!([{"type": "text", "text": "an answer nobody confirmed"}]);
+            format!("{text}\n{entry}\n")
+        }
+    };
+    std::fs::write(&path, changed).unwrap();
+    let before = rig.mock.requests();
+    let raw_before = stored_messages(&rig, run);
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    rig.mock.rate_limit_response(before.len() + 1);
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let reason = seen
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason: Some(reason),
+                ..
+            }) if run_id == &run.to_string() => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("the run ended with a reason");
+    let needle = match tamper {
+        Tamper::Unreadable => "cannot be read",
+        Tamper::ConfirmedPart | Tamper::Unexplained => "is not the one the host confirmed",
+    };
+    assert!(reason.contains(needle), "{reason}");
+    assert!(reason.contains("Recovery:"), "{reason}");
+    assert_eq!(stored_checkpoints(&rig, run).len(), 0, "no summary");
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        0
+    );
+    assert!(boundary_notices(&seen).is_empty());
+    let conversation = |messages: Vec<Value>| -> Vec<Value> {
+        messages
+            .into_iter()
+            .filter(|message| message["role"] != "system")
+            .collect()
+    };
+    let raw_before = conversation(raw_before);
+    assert_eq!(
+        conversation(stored_messages(&rig, run))[..raw_before.len()],
+        raw_before[..]
+    );
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), before.len() + 1, "only the refused request");
+    assert!(requests.iter().all(|request| request.model == MODEL));
+    assert_eq!(tool_started(&seen), Vec::<String>::new());
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());

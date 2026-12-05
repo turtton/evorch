@@ -94,21 +94,31 @@ static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// confirmed: this process saw that the model did nothing for it. It is held in memory only, so
 /// a restart in between leaves the outcome unknown and the copy refused; a use or the end of
 /// the run removes it.
-static REFUSED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static REFUSED: Mutex<Option<HashMap<String, Refused>>> = Mutex::new(None);
 
-fn refused_attempts() -> MutexGuard<'static, Option<HashMap<String, String>>> {
+/// What a refused attempt leaves to be checked against the session's copy: the session, the
+/// position the copy was confirmed at before the request (what the copy must still hold), and
+/// the calls of the open batch whose results the request carried (empty for a new input).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Refused {
+    pub session_id: String,
+    pub baseline: SdkPosition,
+    pub open_batch: Vec<String>,
+}
+
+fn refused_attempts() -> MutexGuard<'static, Option<HashMap<String, Refused>>> {
     REFUSED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Notes that `session_id`, the session of `run_id`, was refused for certain and is gone.
-pub(super) fn note_refused_attempt(run_id: &str, session_id: &str) {
+/// Notes that the session of `run_id` was refused for certain and is gone.
+pub(super) fn note_refused_attempt(run_id: &str, refused: Refused) {
     refused_attempts()
         .get_or_insert_with(HashMap::new)
-        .insert(run_id.to_owned(), session_id.to_owned());
+        .insert(run_id.to_owned(), refused);
 }
 
 /// The session of `run_id` whose attempt was refused for certain, if one is noted.
-pub(super) fn refused_attempt(run_id: &str) -> Option<String> {
+pub(super) fn refused_attempt(run_id: &str) -> Option<Refused> {
     refused_attempts()
         .as_ref()
         .and_then(|noted| noted.get(run_id).cloned())
@@ -240,6 +250,10 @@ pub(super) struct RunSession {
     pub turns: u64,
     /// The SDK's own position, confirmed at the end of the last turn (see `Binding::sdk`).
     pub sdk: Option<SdkPosition>,
+    /// The SDK message ID and block keys of the response whose tool batch is open, in memory
+    /// only (the record holds no position while calls are open): what the copy must hold when
+    /// the SDK asks for the results, before a refused results request is checked against it.
+    pub open_message: Option<(String, Vec<String>)>,
     /// The response ending the last step, until its position is confirmed.
     pub confirmed: Option<(String, Vec<String>)>,
     /// The latest boundary the session was continued through; every save of the binding keeps it.
@@ -273,6 +287,7 @@ impl RunSession {
             pending: Vec::new(),
             turns: 0,
             sdk: None,
+            open_message: None,
             confirmed: None,
             transition: None,
             unsent: None,
@@ -1154,16 +1169,21 @@ mod tests {
     // Then: it is per run, the later session wins and a clear removes only that run's
     #[test]
     fn a_refused_attempt_is_noted_per_run_and_cleared() {
+        let refused = |session: &str, batch: &[&str]| Refused {
+            session_id: session.to_owned(),
+            baseline: SdkPosition::default(),
+            open_batch: batch.iter().map(|call| (*call).to_owned()).collect(),
+        };
         let (a, b) = ("refused-run-a", "refused-run-b");
         assert_eq!(refused_attempt(a), None);
-        note_refused_attempt(a, "s1");
-        note_refused_attempt(b, "t1");
-        assert_eq!(refused_attempt(a).as_deref(), Some("s1"));
-        note_refused_attempt(a, "s2");
-        assert_eq!(refused_attempt(a).as_deref(), Some("s2"));
+        note_refused_attempt(a, refused("s1", &[]));
+        note_refused_attempt(b, refused("t1", &["c1"]));
+        assert_eq!(refused_attempt(a), Some(refused("s1", &[])));
+        note_refused_attempt(a, refused("s2", &["c2"]));
+        assert_eq!(refused_attempt(a), Some(refused("s2", &["c2"])));
         clear_refused_attempt(a);
         assert_eq!(refused_attempt(a), None);
-        assert_eq!(refused_attempt(b).as_deref(), Some("t1"));
+        assert_eq!(refused_attempt(b), Some(refused("t1", &["c1"])));
         clear_refused_attempt(b);
     }
 
@@ -1173,7 +1193,14 @@ mod tests {
     #[test]
     fn the_end_of_a_run_removes_its_refused_attempt() {
         let run = "refused-run-ended";
-        note_refused_attempt(run, "s1");
+        note_refused_attempt(
+            run,
+            Refused {
+                session_id: "s1".to_owned(),
+                baseline: SdkPosition::default(),
+                open_batch: Vec::new(),
+            },
+        );
         end_run(run, End::Terminal);
         assert_eq!(refused_attempt(run), None);
     }

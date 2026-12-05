@@ -1102,24 +1102,43 @@ pub(crate) async fn prepare_model_switch(
         .prepare(scope, candidate.messages.len());
     if marks.role_chain
         && let Some(member) = marks.role_chain_destination.clone()
-        && member_summary_grounded(state, &invocation, &candidate, &member).await
     {
-        return prepare_member_summary(state, selected, candidate, marks, &invocation, member)
+        // The request the run makes next, as routing resolves it once the pin has moved: the
+        // member and its effective settings (role and category generation, reasoning effort), not
+        // the bare model the switch names. The candidate is prepared and checked for exactly
+        // what the first request after the switch will be.
+        let next_request = crate::AgentInvocationContext {
+            model_system_destination: candidate
+                .model_system
+                .as_ref()
+                .map(|frozen| frozen.destination()),
+            ..agent_invocation(state)
+        };
+        if member_summary_grounded(state, &next_request, &candidate, &member).await? {
+            return prepare_member_summary(
+                state,
+                selected,
+                candidate,
+                marks,
+                &next_request,
+                member,
+            )
             .await;
+        }
     }
     prepare_candidate(state, selected, resummarize, candidate, marks).await
 }
 
 /// Whether the switch to `member` is one the SDK backend follows with a host summary (b2 plan,
 /// 7b): the run's last ordinary request there was refused for certain and its session is gone,
-/// so its copy cannot move to the member in place. A failure to ask is not a ground: the switch
-/// goes on as it did.
+/// so its copy cannot move to the member in place. A request the member cannot be sent (its
+/// limits, the role's settings) is refused here, before anything of the history changes.
 async fn member_summary_grounded(
     state: &LoopState,
     invocation: &crate::AgentInvocationContext,
     candidate: &crate::AgentContext,
     member: &str,
-) -> bool {
+) -> Result<bool, CompactionError> {
     let boundary = match providers::sdk_boundary::SdkBoundary::new(
         uuid::Uuid::new_v4().to_string(),
         state.task.run_id.to_string(),
@@ -1128,10 +1147,7 @@ async fn member_summary_grounded(
         }],
     ) {
         Ok(boundary) => boundary,
-        Err(error) => {
-            tracing::warn!(%error, "the member switch could not be described as a boundary");
-            return false;
-        }
+        Err(error) => return Err(CompactionError::SdkBoundary(error)),
     };
     let before = state.context.visible_messages();
     let after = candidate.visible_messages();
@@ -1148,11 +1164,8 @@ async fn member_summary_grounded(
         })
         .await
     {
-        Ok(grounded) => grounded,
-        Err(refusal) => {
-            tracing::warn!(reason = %refusal.0, "no host summary follows this member switch");
-            false
-        }
+        Ok(grounded) => Ok(grounded),
+        Err(refusal) => Err(CompactionError::PrepareFailed(refusal.0)),
     }
 }
 

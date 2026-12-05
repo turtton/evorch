@@ -1285,3 +1285,34 @@ async fn process_tree_check_reports_a_surviving_descendant_that_never_names_the_
 async fn host_role_chain_member_summary_refused_by_a_429_is_sent_again_to_the_next_member() {
     boundary_member_summary::product_member_summary_b_refused_again().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_before_commit_when_the_member_cannot_take_the_roles_settings()
+ {
+    boundary_member_summary::product_member_summary_refused_before_commit_for_unsendable_settings()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_copys_confirmed_part_was_changed() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::ConfirmedPart,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_copy_cannot_be_read() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::Unreadable,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_copy_holds_an_unconfirmed_answer() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::Unexplained,
+    )
+    .await;
+}

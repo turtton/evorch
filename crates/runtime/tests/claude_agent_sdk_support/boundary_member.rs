@@ -62,18 +62,24 @@ pub fn preset_blocks(request: &mock::Recorded, marker: &str) -> Vec<String> {
 
 /// What the bridge's MCP server recorded in the run's copy (observing bundle): every
 /// `tools/list` reply, every `tools/call` received and every response sent, oldest first.
-struct McpSeen {
-    lists: Vec<Value>,
-    calls: Vec<Value>,
-    responses: Vec<Value>,
+pub struct McpSeen {
+    pub lists: Vec<Value>,
+    pub calls: Vec<Value>,
+    pub responses: Vec<Value>,
 }
 
 impl McpSeen {
     fn read(rig: &Rig, run: runtime::RunId) -> Self {
-        let dir = rig
-            .copy_of(run)
-            .expect("the run's copy exists")
-            .join("config/evorch-observer");
+        Self::read_config(
+            &rig.copy_of(run)
+                .expect("the run's copy exists")
+                .join("config"),
+        )
+    }
+
+    /// What the session whose config directory this is recorded.
+    pub fn read_config(config: &std::path::Path) -> Self {
+        let dir = config.join("evorch-observer");
         let lines = |file: &str| -> Vec<Value> {
             std::fs::read_to_string(dir.join(file))
                 .unwrap_or_default()
@@ -147,7 +153,7 @@ fn catalog(request: &mock::Recorded) -> Vec<Value> {
 
 /// `after` has every one of `before` as its first messages, as structure. With `exact` it has
 /// nothing more either.
-fn history_broken(before: &[Value], after: &[Value], exact: bool) -> Option<Broken> {
+pub fn history_broken(before: &[Value], after: &[Value], exact: bool) -> Option<Broken> {
     for (index, message) in before.iter().enumerate() {
         if after.get(index) != Some(message) {
             return Some(Broken::Message(index));
@@ -188,10 +194,10 @@ pub fn prefix_broken(previous: &mock::Recorded, next: &mock::Recorded) -> Option
 
 /// One change to a copy of a request's body, and what the comparison must say of it: the
 /// reason it is caught, or `None` when it is one of the three things left out.
-struct Mutation {
-    label: String,
-    body: Value,
-    want: Option<Broken>,
+pub struct Mutation {
+    pub label: String,
+    pub body: Value,
+    pub want: Option<Broken>,
 }
 
 #[derive(Clone, Debug)]
@@ -260,7 +266,7 @@ fn changed(leaf: &Value) -> Value {
 /// each block, each message), and to its instructions and catalog when `whole`. A change to a
 /// message is caught as that message; `truncate_to`/`appended` give what cutting or extending
 /// the list means to the comparison being tried.
-fn mutations(
+pub fn mutations(
     request: &mock::Recorded,
     limit: usize,
     whole: bool,
@@ -470,7 +476,7 @@ fn collect_objects(value: &Value, path: &mut Vec<Step>, out: &mut Vec<Vec<Step>>
 
 /// Runs every mutation of `request` through `check` and returns how many were caught and how
 /// many were let through as they must be.
-fn all_mutations_judged(
+pub fn all_mutations_judged(
     request: &mock::Recorded,
     mutations: &[Mutation],
     check: impl Fn(&mock::Recorded) -> Option<Broken>,
@@ -1097,7 +1103,7 @@ fn left_out_block(block: &Value) -> bool {
 
 /// The host's messages of a request: `continuity::host_messages`, and any key of a message
 /// other than its role and content kept as it is (the helper builds a message from those two).
-fn owned_messages(request: &mock::Recorded) -> Vec<Value> {
+pub fn owned_messages(request: &mock::Recorded) -> Vec<Value> {
     let raw = request.body["messages"].as_array().unwrap();
     continuity::host_messages(request)
         .into_iter()
