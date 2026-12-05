@@ -546,6 +546,75 @@ fn a_running_rows_command_does_not_move_with_the_observed_time() {
     assert!(moved.is_empty(), "the command moved:\n{}", moved.join("\n"));
 }
 
+// Given: running rows in panels narrower than the 220 pt one, down to a floating window's
+//        smallest, with a short and a long time, in the fonts egui brings and the app's
+// Then: the time is aligned to the right edge where it fits beside the status and starts after
+//       the status where it does not: it never starts inside the status
+#[test]
+fn in_a_very_narrow_panel_the_time_never_overlaps_the_status() {
+    for product in [false, true] {
+        let (clock, now) = fake_clock();
+        let start = *now.lock().unwrap();
+        let mut catalog = JobCatalog::with_clock(clock);
+        let mut live = job("run", "live", ShellJobState::Running);
+        live.command = Some("cargo build --workspace --all-targets --release".into());
+        catalog.insert(live.clone());
+        let key = key("run", "live");
+        let thread = ThreadId::new("thread").unwrap();
+        let catalog = std::sync::Arc::new(catalog);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(220.0, 120.0))
+            .build_ui_state(
+                {
+                    let catalog = catalog.clone();
+                    move |ui, panel: &mut ShellJobsPanel| {
+                        if product {
+                            crate::theme::install(ui.ctx());
+                        }
+                        panel.render(ui, Some(&thread), &catalog)
+                    }
+                },
+                ShellJobsPanel::default(),
+            );
+        harness.run_steps(3);
+        let ctx = harness.ctx.clone();
+        let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+        let palette = crate::theme::style::ThemePreset::Graphite.palette();
+        let visuals = crate::theme::style::visuals_for(crate::theme::style::ThemePreset::Graphite);
+        for width in [200.0, 160.0, 130.0, 110.0, 90.0, 60.0] {
+            for ms in [400, 10_000, 3_599_000, 863_999_000] {
+                *now.lock().unwrap() = start + Duration::from_millis(ms);
+                let row = Row::layout(
+                    &ctx,
+                    &font,
+                    &|tone| tone_color(&palette, &visuals, tone),
+                    egui::Color32::WHITE,
+                    &live,
+                    catalog.duration(&key),
+                    width,
+                );
+                let status_right = ROW_PAD + row.status.size().x;
+                let seen_at = row.seen_offset(width);
+                let case = format!("app fonts {product}, width {width}, {ms} ms");
+                assert!(
+                    seen_at >= status_right,
+                    "{case}: the time starts inside the status"
+                );
+                let right_aligned = width - ROW_PAD - row.seen.size().x;
+                if right_aligned >= status_right + row.gap {
+                    assert_eq!(seen_at, right_aligned, "{case}: not at the right edge");
+                } else {
+                    assert_eq!(
+                        seen_at,
+                        status_right + row.gap,
+                        "{case}: not right after the status"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // Given: the 220 pt panel, in the fonts the app installs and in egui's, and two running jobs
 //        with the same long command whose handles differ in their last digit
 // Then: the handle of each is whole and tells the jobs apart in what the row draws (the

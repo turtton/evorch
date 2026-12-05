@@ -273,16 +273,25 @@ impl Row {
     fn height(&self) -> f32 {
         self.status.size().y
     }
+    /// Where the observed time starts, from the left edge of a row `width` wide. A running
+    /// row's time is aligned to the right edge while it fits beside the status, and starts after
+    /// the status where it does not: it is the status that is never drawn over.
+    fn seen_offset(&self, width: f32) -> f32 {
+        let after_status = ROW_PAD + self.status.size().x + self.gap;
+        if self.running {
+            (width - ROW_PAD - self.seen.size().x).max(after_status)
+        } else {
+            after_status
+        }
+    }
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let painter = painter.with_clip_rect(rect);
-        let seen_at = if self.running {
-            rect.right() - ROW_PAD - self.seen.size().x
-        } else {
-            rect.left() + ROW_PAD + self.status.size().x + self.gap
-        };
         let galleys = [
             (rect.left() + ROW_PAD, Some(&self.status)),
-            (seen_at, Some(&self.seen)),
+            (
+                rect.left() + self.seen_offset(rect.width()),
+                Some(&self.seen),
+            ),
             (rect.left() + self.tail_offset(), self.tail.as_ref()),
         ];
         for (x, galley) in galleys {
