@@ -15,6 +15,7 @@ use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tai
 use super::{
     Availability, Feature, FeatureContext, FeatureId, FeatureReply, Navigation, Visibility,
 };
+use crate::core_client::cache::Cache;
 use crate::core_client::tool_activity::Clock;
 use crate::panes::usage_widgets::{SortColumn, segment};
 use crate::theme::text::{h3, muted};
@@ -28,7 +29,7 @@ use workbench_protocol::{
     ids::{OperationId, PageCursor, RunId, ThreadId},
     namespaces::diagnostics::{
         ContextMessage, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage,
-        GetRunContext, GetRunUsage, GetUsageAnalysis, GetUsageSummary, LiveUsage,
+        GetRunContext, GetRunUsage, GetUsageAnalysis, GetUsageRequests, GetUsageSummary, LiveUsage,
         RunContextOverview, RunUsage, SystemStats, ThreadUsage, UsageFilter, UsageRange,
         UsageTotals,
     },
@@ -45,12 +46,20 @@ pub(crate) mod metrics;
 pub mod quota;
 pub(crate) mod read;
 mod request_events;
+mod run_trend;
 mod run_usage;
 mod thread_usage;
 mod usage;
 
 pub(crate) use metrics::WallSample;
 pub(crate) use thread_usage::{cost_hint, cost_text, total_cost};
+
+/// What the Context view is to show: a thread's latest run, whatever kind it is, or one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextTarget {
+    LatestOf(ThreadId),
+    Run(RunId),
+}
 
 pub const TODAY_REFRESH: Duration = Duration::from_secs(60);
 
@@ -115,6 +124,7 @@ enum Pending {
     Choices { generation: u64 },
     Requests { generation: u64 },
     Context { generation: u64, append: bool },
+    Trend { generation: u64 },
 }
 
 pub struct DiagnosticsFeature {
@@ -153,6 +163,10 @@ pub struct DiagnosticsFeature {
     /// A thread link of the request log was followed: the shell brings the conversation to the front.
     open_conversation: bool,
     run: Option<RunId>,
+    /// The newest requests of `run`, for the size the provider measured and the chart of it.
+    trend: run_trend::RunTrend,
+    /// A request's Open context was pressed: the shell brings the Context tab to the front.
+    open_context: bool,
     context_read: Read,
     context_request: Option<GetRunContext>,
     context_missing: bool,
@@ -210,6 +224,8 @@ impl Default for DiagnosticsFeature {
             requests: request_events::RequestLog::default(),
             open_conversation: false,
             run: None,
+            trend: run_trend::RunTrend::default(),
+            open_context: false,
             context_read: Read::default(),
             context_request: None,
             context_missing: false,
@@ -561,6 +577,7 @@ impl DiagnosticsFeature {
     }
 
     fn forget_context(&mut self) {
+        self.trend.forget();
         self.context_read.forget();
         self.context_request = None;
         self.context_missing = false;
@@ -578,7 +595,7 @@ impl DiagnosticsFeature {
         let operation_id: OperationId = self.context_read.begin("diagnostics-context");
         let request = GetRunContext {
             operation_id,
-            run,
+            run: run.clone(),
             page: PageRequest::default(),
         };
         let tag = self.tag(Pending::Context {
@@ -590,6 +607,18 @@ impl DiagnosticsFeature {
             Query::Diagnostics(DiagnosticsQuery::GetRunContext(request.clone())),
         );
         self.context_request = Some(request);
+        let trend = self.trend.begin(run);
+        self.send_trend(ctx, trend);
+    }
+
+    fn send_trend(&mut self, ctx: &mut FeatureContext<'_>, request: GetUsageRequests) {
+        let tag = self.tag(Pending::Trend {
+            generation: self.trend.generation(),
+        });
+        ctx.query(
+            tag,
+            Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(request)),
+        );
     }
 
     fn ask_context(&mut self, ctx: &mut FeatureContext<'_>, cursor: Option<PageCursor>) {
@@ -817,12 +846,72 @@ impl DiagnosticsFeature {
             ctx.navigate(Navigation::SelectThread { project, thread });
             self.open_conversation = true;
         }
+        if let Some(run) = outcome.open_context {
+            self.open_run_context(ctx, run);
+        }
+    }
+
+    /// Open context of a request: the selection moves to the run's thread when it is another
+    /// one, so that the Context view follows it (a run of another thread is dropped by the
+    /// selection), and the Context tab shows the run.
+    fn open_run_context(&mut self, ctx: &mut FeatureContext<'_>, run: RunId) {
+        let cache = ctx.cache();
+        let Some(summary) = cache.runs.get(run.as_str()) else {
+            return;
+        };
+        let thread = summary.thread.clone();
+        let project = cache
+            .threads
+            .get(thread.as_str())
+            .map(|thread| thread.project.clone());
+        if ctx.selection().thread.as_ref() != Some(&thread)
+            && let Some(project) = project
+        {
+            ctx.navigate(Navigation::SelectThread { project, thread });
+        }
+        self.open_context(ctx.cache(), ContextTarget::Run(run));
+        self.open_context = true;
     }
 
     /// Whether a thread link of the request log was followed since the last call: the
     /// selection has moved to that thread and its conversation is to be shown.
     pub fn take_open_conversation(&mut self) -> bool {
         std::mem::take(&mut self.open_conversation)
+    }
+
+    /// Whether Open context of a request was pressed since the last call: the Context tab is
+    /// to be brought to the front on that run.
+    pub fn take_open_context(&mut self) -> bool {
+        std::mem::take(&mut self.open_context)
+    }
+
+    /// The Context view shows `target`: a run is read (the thread's latest one, a root or one it
+    /// started, whatever the picker showed before), and a thread without a run shows none. Reading
+    /// it creates no run and asks nothing of a model.
+    pub fn open_context(&mut self, cache: &Cache, target: ContextTarget) {
+        self.forget_context();
+        self.run = match target {
+            ContextTarget::LatestOf(thread) => context::latest_run(cache, &thread),
+            ContextTarget::Run(run) => Some(run),
+        };
+        self.context_due = self.run.is_some();
+    }
+
+    /// The Context tab's body: the view of the run that the Usage tab's Context view draws, from
+    /// the same state, so that showing both asks the core once.
+    pub(super) fn render_context_tab(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
+        let waiting = *self.context_read.phase() == Phase::Waiting;
+        let refresh = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(h3("Context"));
+                let refresh = ui.button("Refresh").clicked();
+                if waiting {
+                    crate::theme::widgets::spinner(ui);
+                }
+                refresh
+            })
+            .inner;
+        self.context_view(ui, ctx, refresh);
     }
 
     fn live_body(&mut self, ui: &mut egui::Ui) {
@@ -865,7 +954,7 @@ impl DiagnosticsFeature {
             return;
         }
         if self.run.is_none() {
-            self.run = Some(choices[0].run.clone());
+            self.run = context::latest_run(ctx.cache(), &thread);
             self.context_due = true;
         }
         if let Some(run) = context::run_picker(ui, &choices, self.run.as_ref()) {
@@ -899,6 +988,13 @@ impl DiagnosticsFeature {
             first_page = true;
             self.ask_context(ctx, None);
         }
+        if let Some(request) = self.trend.ask_again() {
+            self.send_trend(ctx, request);
+        }
+        if let Some(run) = self.trend.take_retry() {
+            let request = self.trend.begin(run);
+            self.send_trend(ctx, request);
+        }
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the context again from its first page.
         if std::mem::take(&mut self.more_requested)
@@ -914,27 +1010,40 @@ impl DiagnosticsFeature {
     fn context_body(&mut self, ui: &mut egui::Ui) {
         if self.context_missing {
             ui.label(context::NO_CHECKPOINT);
-            return;
         }
         match self.context_read.phase() {
-            Phase::Failed(text) => {
+            // Only the run's own saved context failed: its requests, and what they measured,
+            // are read apart, so a failure of one is not the other's.
+            Phase::Failed(text) if !self.context_missing => {
                 crate::theme::widgets::reason_label(
                     ui,
                     crate::theme::tokens::palette().ERROR_FG,
                     text,
                 );
-                return;
             }
             Phase::Waiting if self.overview.is_none() => {
                 crate::theme::widgets::spinner(ui);
-                return;
             }
             _ => {}
+        }
+        if let Some(overview) = &self.overview {
+            context::summary(ui, overview);
+        }
+        let trend = self.trend.summary();
+        let sizes = context::Sizes {
+            measured: trend.measured.as_ref(),
+            trend: self.trend.phase(),
+            requests_read: trend.read,
+            overview: self.overview.as_ref(),
+        };
+        context::size_panel(ui, &sizes);
+        if context::trend_section(ui, &trend, self.trend.phase(), self.trend.stale(), &sizes) {
+            self.trend.retry();
         }
         let Some(overview) = &self.overview else {
             return;
         };
-        context::overview_body(ui, overview, &self.messages);
+        context::saved_history(ui, overview, &self.messages);
         let pitch = row_pitch(ui, 1);
         let listed = self
             .messages
@@ -1067,6 +1176,7 @@ impl Feature for DiagnosticsFeature {
                 self.run_usage.event(view);
                 self.live_read.event(view);
                 self.requests.event(view);
+                self.trend.event(view);
                 self.choices.read().event(view);
             }
             DiagnosticsEvent::UsageChanged { change } => {
@@ -1074,6 +1184,7 @@ impl Feature for DiagnosticsFeature {
                 // when the notice names it, which needs the cache and is decided when asking.
                 self.live_due = true;
                 self.requests.notice();
+                self.trend.notice(change);
                 self.thread_usage.notice(change);
                 self.run_usage.notice(change);
             }
@@ -1138,6 +1249,9 @@ impl Feature for DiagnosticsFeature {
                     Pending::Context { generation, .. } => {
                         self.context_read.fail(generation, error.message);
                     }
+                    Pending::Trend { generation } => {
+                        self.trend.fail(generation, error.message);
+                    }
                 }
                 return;
             }
@@ -1161,6 +1275,10 @@ impl Feature for DiagnosticsFeature {
                     self.choices.observe_day(&analysis.to_day);
                     self.analysis = Some(AnalysisData::new(analysis, self.basis));
                 }
+            }
+            (Pending::Trend { generation }, DiagnosticsReply::UsageRequests(outcome)) => {
+                self.trend
+                    .adopt(generation, &outcome.operation, outcome.data);
             }
             (Pending::Requests { generation }, DiagnosticsReply::UsageRequests(outcome)) => {
                 self.requests

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use egui::{Align, CornerRadius, Layout, Rect, Sense, TextWrapMode, Ui, UiBuilder, WidgetInfo};
 use workbench_protocol::{
     errors::ErrorCode,
-    ids::{PageCursor, ProjectId, ThreadId},
+    ids::{PageCursor, ProjectId, RunId, ThreadId},
     namespaces::diagnostics::{
         GetUsageRequests, UsageContextSource, UsageFilter, UsageRange, UsageRequestEvent,
         UsageRequestPage, UsageRequestStatus, UsageTotals,
@@ -490,6 +490,8 @@ fn detail_fields(event: &UsageRequestEvent) -> Vec<(&'static str, String)> {
 pub(super) struct Outcome {
     /// An existing thread whose link was clicked.
     pub open: Option<(ProjectId, ThreadId)>,
+    /// The run whose Context a request's Open context asked for.
+    pub open_context: Option<RunId>,
 }
 
 /// A question the feature is to send.
@@ -837,7 +839,7 @@ impl RequestLog {
                             toggled = Some(event.request_id.clone());
                         }
                         if open {
-                            detail(ui, event, cache, pane_width.min(width), &mut outcome.open);
+                            detail(ui, event, cache, pane_width.min(width), outcome);
                         }
                     }
                     action = list_tail_sideways(ui, &tail, width);
@@ -984,8 +986,9 @@ fn detail(
     event: &UsageRequestEvent,
     cache: &Cache,
     width: f32,
-    open_thread: &mut Option<(ProjectId, ThreadId)>,
+    outcome: &mut Outcome,
 ) {
+    let open_thread = &mut outcome.open;
     let fields = detail_fields(event);
     ui.scope(|ui| {
         ui.set_max_width(width);
@@ -1020,8 +1023,40 @@ fn detail(
                     line(ui, label, value);
                 }
             }
+            open_context_button(ui, event, cache, &mut outcome.open_context);
         });
     });
+}
+
+/// Open context: the Context tab on the run that made the request. Only a run this client
+/// knows can be opened, as a thread link opens only a thread it knows.
+fn open_context_button(
+    ui: &mut Ui,
+    event: &UsageRequestEvent,
+    cache: &Cache,
+    open_context: &mut Option<RunId>,
+) {
+    let known = event
+        .run
+        .as_ref()
+        .filter(|run| cache.runs.contains_key(run.as_str()));
+    let button = ui.add_enabled(
+        known.is_some(),
+        egui::Button::new(icons::with_icon(icons::STACK, "Open context")),
+    );
+    let reason = match (&event.run, known) {
+        (_, Some(_)) => "Show what this run's context holds",
+        (Some(_), None) => "This run is not open in this client (it may have been deleted)",
+        (None, None) => "The ledger records no run for this request",
+    };
+    if known.is_some() {
+        button.clone().on_hover_text(reason);
+    } else {
+        button.clone().on_disabled_hover_text(reason);
+    }
+    if button.clicked() {
+        *open_context = known.cloned();
+    }
 }
 
 #[cfg(test)]

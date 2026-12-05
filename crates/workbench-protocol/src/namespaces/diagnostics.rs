@@ -348,6 +348,47 @@ pub struct ContextSegment {
     pub tokens: u64,
 }
 
+/// Where the context window of a run comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextWindowSource {
+    /// The window the run's last request used, in the execution that is running now.
+    Observed,
+    /// Resolved now from the current settings: a model override or a value the configuration
+    /// gives the model.
+    Override,
+    /// Resolved now from the current settings: the model catalog or the provider's own limit.
+    Catalog,
+    /// Resolved now from the current settings: neither of the above, the default window.
+    Default,
+}
+
+impl ContextWindowSource {
+    /// Whether the window was read from the settings now in force rather than observed on the
+    /// run: what the run's own requests used earlier is not known to be the same.
+    pub const fn resolved_from_settings(self) -> bool {
+        !matches!(self, Self::Observed)
+    }
+}
+
+/// The context window of a run, in tokens, and where it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextWindow {
+    pub tokens: u64,
+    pub source: ContextWindowSource,
+}
+
+/// When compaction starts, by the settings now in force (not necessarily the ones the run
+/// started with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCompaction {
+    pub enabled: bool,
+    /// The share of the window at which it starts, as a whole percent, 1 to 100.
+    pub threshold_percent: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunContextOverview {
@@ -366,6 +407,11 @@ pub struct RunContextOverview {
     pub compaction_checkpoints: u32,
     /// The saved history's tokens by message role, largest first.
     pub segments: Vec<ContextSegment>,
+    /// The run's context window; absent when it cannot be stated without a lookup the core has
+    /// not made (the model catalog not loaded yet, or a checkpoint that names no model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<ContextWindow>,
+    pub compaction: ContextCompaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +428,18 @@ impl RunContext {
         check_line("phase", &overview.phase, MAX_NAME_BYTES, true)?;
         check_count("tools", overview.tools.len(), MAX_CONTEXT_TOOLS)?;
         check_count("segments", overview.segments.len(), MAX_CONTEXT_SEGMENTS)?;
+        if overview.window.is_some_and(|window| window.tokens == 0) {
+            return Err(ValidationError::OutOfRange {
+                field: "window",
+                reason: "a window of zero tokens is not a window",
+            });
+        }
+        if !(1..=100).contains(&overview.compaction.threshold_percent) {
+            return Err(ValidationError::OutOfRange {
+                field: "threshold_percent",
+                reason: "must be 1..=100",
+            });
+        }
         for tool in &overview.tools {
             check_line("tool", tool, MAX_NAME_BYTES, false)?;
         }

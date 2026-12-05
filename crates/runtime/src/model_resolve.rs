@@ -450,6 +450,19 @@ impl ModelResolution {
         apply_model_windows(&self.config, catalog.as_ref(), provider_windows, settings);
     }
 
+    /// [`Self::apply`] when the lookups it finishes with were already made, and `false` when
+    /// they were not. Never starts one: no catalog is loaded, no provider asked, no credential
+    /// read, so a screen can state the windows without costing anything.
+    pub(crate) fn apply_if_resolved(&self, settings: &mut CompactionSettings) -> bool {
+        let (Some(catalog), Some(provider_windows)) =
+            (self.catalog.get(), self.provider_windows.get())
+        else {
+            return false;
+        };
+        apply_model_windows(&self.config, catalog.as_ref(), provider_windows, settings);
+        true
+    }
+
     pub(crate) fn reconfigured(&self, config: &Config) -> Self {
         Self::new(
             config,

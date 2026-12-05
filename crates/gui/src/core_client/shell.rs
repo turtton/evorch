@@ -40,6 +40,10 @@ pub enum CoreTab {
     Questions,
     /// The selected thread's plan, opened from the composer band.
     Plan,
+    /// What the selected thread's run holds of context, opened from the conversation's header
+    /// or from a request of the Usage tab. One tab, which follows the selected thread; it is
+    /// not saved with the layout.
+    Context,
     Feature(FeatureId),
     /// One run's transcript, opened from an Execution row.
     Run(RunTabId),
@@ -77,6 +81,8 @@ pub enum Effect {
     RefreshSkills(ProjectId),
     Reveal(FeatureId),
     Open(CoreTab),
+    /// The Context tab is to show a thread's latest run, or one run, and come to the front.
+    OpenContext(super::features::diagnostics::ContextTarget),
     /// Open pane pressed on an Execution row.
     OpenRun(RunPane),
     /// Open pressed on an artifact of a conversation's card: an image goes to the artifacts
@@ -416,6 +422,7 @@ impl Viewer<'_, '_> {
             CoreTab::Notifications => (icons::BELL, "Notifications"),
             CoreTab::Questions => (icons::QUESTION, "Questions"),
             CoreTab::Plan => (icons::LIST_CHECKS, "Plan"),
+            CoreTab::Context => (icons::STACK, "Context"),
             CoreTab::Diff => (icons::GIT_DIFF, "Diff"),
             CoreTab::Terminal => (icons::TERMINAL_WINDOW, "Terminal"),
             CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
@@ -548,6 +555,13 @@ impl Viewer<'_, '_> {
         }
         if repaint {
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// The Context tab: the Context view of the diagnostics feature, whatever tab of it is in front.
+    fn context(&mut self, ui: &mut Ui) {
+        if !self.pass.render_context_tab(ui) {
+            self.unavailable(ui, "Context");
         }
     }
 
@@ -715,6 +729,7 @@ impl TabViewer for Viewer<'_, '_> {
                 }
             }
             CoreTab::Plan => self.plan(ui),
+            CoreTab::Context => self.context(ui),
             CoreTab::ShellJobs => self.shell_jobs(ui),
             CoreTab::WorkingNote => self.working_note(ui),
             CoreTab::Diff => self.local.diff_tab(ui),
@@ -748,6 +763,14 @@ impl TabViewer for Viewer<'_, '_> {
                         .is_some_and(|usage| usage.take_open_conversation())
                 {
                     self.effects.push(Effect::Open(CoreTab::Conversation));
+                }
+                if feature == FeatureId::Diagnostics
+                    && self
+                        .pass
+                        .diagnostics_mut()
+                        .is_some_and(|usage| usage.take_open_context())
+                {
+                    self.effects.push(Effect::Open(CoreTab::Context));
                 }
             }
         }
@@ -793,6 +816,7 @@ fn is_movable(tab: &CoreTab) -> bool {
         tab,
         CoreTab::Feature(_)
             | CoreTab::Plan
+            | CoreTab::Context
             | CoreTab::ShellJobs
             | CoreTab::WorkingNote
             | CoreTab::Run(_)

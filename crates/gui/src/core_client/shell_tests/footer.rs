@@ -10,10 +10,10 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::diagnostics::{
-        ByteUsage, ContextMessage, ContextMessageRole, ContextSegment, DiagnosticsEvent,
-        DiagnosticsQuery, DiagnosticsReply, GetRunContext, ReadOutcome, RunContext,
-        RunContextOverview, SystemStats, UsageDay, UsageModel, UsageRange, UsageSummary,
-        UsageTotals,
+        ByteUsage, ContextCompaction, ContextMessage, ContextMessageRole, ContextSegment,
+        ContextWindow, ContextWindowSource, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply,
+        GetRunContext, ReadOutcome, RunContext, RunContextOverview, SystemStats, UsageDay,
+        UsageModel, UsageRange, UsageSummary, UsageTotals,
     },
     operation::{OperationState, OperationView},
 };
@@ -188,6 +188,14 @@ fn run_context(get: &GetRunContext) -> FeatureReply {
                             tokens: 340,
                         },
                     ],
+                    window: Some(ContextWindow {
+                        tokens: 200_000,
+                        source: ContextWindowSource::Catalog,
+                    }),
+                    compaction: ContextCompaction {
+                        enabled: true,
+                        threshold_percent: 75,
+                    },
                 },
                 messages: Page {
                     items: vec![

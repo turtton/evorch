@@ -252,7 +252,8 @@ impl SavedTab {
             CoreTab::File(id) => Self::File {
                 path: files.get(id)?.path.clone(),
             },
-            CoreTab::Run(_) => return None,
+            // A run tab and the Context tab hold what the person was reading, not a layout.
+            CoreTab::Run(_) | CoreTab::Context => return None,
         })
     }
 

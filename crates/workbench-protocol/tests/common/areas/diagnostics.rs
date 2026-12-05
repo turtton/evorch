@@ -134,7 +134,9 @@ pub fn samples() -> AreaSamples {
                                  "selected_model": "openai/gpt", "updated_at_ms": 1700000000000u64,
                                  "tools": ["read"], "tools_omitted": 0, "message_count": 2,
                                  "compaction_checkpoints": 0,
-                                 "segments": [{"label": "user", "tokens": 20}]},
+                                 "segments": [{"label": "user", "tokens": 20}],
+                                 "window": {"tokens": 200000, "source": "catalog"},
+                                 "compaction": {"enabled": true, "threshold_percent": 75}},
                     "messages": {"items": [
                         {"index": 0, "role": "user", "summary": "hello", "tokens": 20, "listed": true}],
                         "snapshot_revision": "3"}}}),

@@ -276,3 +276,84 @@ fn measure_usage_reads() {
         measure_empty(&w, "nobody", &nobody)
     );
 }
+
+fn run_trend(w: &World, id: &str, run: &str) -> usize {
+    let outcome = w.read(|| {
+        w.query(Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(
+            GetUsageRequests {
+                operation_id: operation(id),
+                range: UsageRange::AllTime,
+                filter: UsageFilter::default(),
+                run: Some(workbench_protocol::ids::RunId::new(run).unwrap()),
+                status: UsageRequestStatus::All,
+                page: PageRequest {
+                    cursor: None,
+                    limit: 200,
+                },
+            },
+        )))
+    });
+    match outcome {
+        QueryReply::Diagnostics(DiagnosticsReply::UsageRequests(outcome)) => outcome
+            .data
+            .expect("the run's requests are read")
+            .items
+            .len(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn run_context(w: &World, id: &str, run: &str) {
+    let outcome = w.read(|| {
+        w.query(Query::Diagnostics(DiagnosticsQuery::GetRunContext(
+            workbench_protocol::namespaces::diagnostics::GetRunContext {
+                operation_id: operation(id),
+                run: workbench_protocol::ids::RunId::new(run).unwrap(),
+                page: PageRequest {
+                    cursor: None,
+                    limit: 50,
+                },
+            },
+        )))
+    });
+    match outcome {
+        QueryReply::Diagnostics(DiagnosticsReply::Context(outcome)) => {
+            assert!(outcome.data.is_some(), "the run's context is read");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What the Context tab reads of one run: its saved context and the newest page of its
+/// requests, each read once before it is timed.
+#[test]
+#[ignore = "manual performance measurement"]
+fn measure_run_context_reads() {
+    let rows = std::env::var("USAGE_MEASURE_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(100_000);
+    let w = measured_world();
+    seed(&w, rows);
+    // A live run, whose context the core can state (the ledger's own runs have none saved).
+    let _enter = w.rt.enter();
+    let live = w.runtime.delegate_background(
+        runtime::Role::Worker,
+        "measure".into(),
+        runtime::RunConfig::default(),
+    );
+    w.rt.block_on(w.reached.notified());
+    let live = live.to_string();
+    run_context(&w, "context-warm", &live);
+    let at = Instant::now();
+    run_context(&w, "context", &live);
+    let context_ms = ms(at);
+    run_trend(&w, "trend-warm", "run-0");
+    let at = Instant::now();
+    let read = run_trend(&w, "trend", "run-0");
+    let trend_ms = ms(at);
+    assert!(read > 0);
+    println!(
+        "RESULT rows={rows} run_requests={read} run_context_ms={context_ms:.1} run_trend_ms={trend_ms:.1}"
+    );
+}

@@ -1829,6 +1829,16 @@ fn apply_effect(
                 shell::CoreTab::Plan,
                 shell::CoreTab::Feature(features::FeatureId::Execution),
             ),
+            // The tab opens beside the conversation, where the person pressed the header's button.
+            shell::Effect::Open(shell::CoreTab::Context) => {
+                shell::focus_beside(dock, shell::CoreTab::Context, shell::CoreTab::Conversation)
+            }
+            shell::Effect::OpenContext(target) => {
+                if let Some(diagnostics) = shared.features.diagnostics_mut() {
+                    diagnostics.open_context(&shared.cache, target);
+                }
+                shell::focus_beside(dock, shell::CoreTab::Context, shell::CoreTab::Conversation);
+            }
             shell::Effect::Open(tab @ (shell::CoreTab::Diff | shell::CoreTab::Terminal)) => {
                 shell::open_local(dock, tab);
             }
