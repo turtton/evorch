@@ -259,11 +259,14 @@ fn only_user_input_after(context: &crate::AgentContext) -> Result<(), Compaction
 
 /// Starts the session that will take the run over, before the host commits the checkpoint. A
 /// refusal changes nothing the run holds; a session that was stopped for it is the old one's
-/// copy, which the run's record still names.
+/// copy, which the run's record still names. `member` is the role-chain member the boundary
+/// moves the run to, when a member switch is what requires the checkpoint.
 async fn prepare_sdk_session(
     state: &mut LoopState,
     candidate: &crate::AgentContext,
     checkpoint: &str,
+    invocation: &crate::AgentInvocationContext,
+    member: Option<&str>,
 ) -> Result<(crate::PreparedSdkBoundary, String), CompactionError> {
     only_user_input_after(candidate)?;
     if state.interrupted().is_some() {
@@ -273,21 +276,19 @@ async fn prepare_sdk_session(
     }
     let run = state.task.run_id.to_string();
     let id = state.sdk_boundary.reserve_id();
-    let boundary = providers::sdk_boundary::SdkBoundary::new(
-        id.clone(),
-        run,
-        vec![providers::sdk_boundary::BoundaryFact::Compaction {
-            checkpoint: checkpoint.to_owned(),
-        }],
-    )?;
+    let facts = std::iter::once(providers::sdk_boundary::BoundaryFact::Compaction {
+        checkpoint: checkpoint.to_owned(),
+    })
+    .chain(member.map(|to| providers::sdk_boundary::BoundaryFact::Member { to: to.to_owned() }))
+    .collect();
+    let boundary = providers::sdk_boundary::SdkBoundary::new(id.clone(), run, facts)?;
     let before = state.context.visible_messages();
     let after = candidate.visible_messages();
-    let invocation = agent_invocation(state);
     let prepared = state
         .shared
         .model
         .prepare_sdk_boundary(crate::SdkBoundaryRequest {
-            invocation: &invocation,
+            invocation,
             role: state.run_role(),
             boundary: &boundary,
             before: &before,
@@ -376,7 +377,9 @@ async fn compact_now_inner(
     // The session that takes the run over is ready (and holds nothing) before the history is
     // replaced; the host's commit is the switch, and the session is adopted only after it.
     let staged = if sdk_summary {
-        match prepare_sdk_session(state, &candidate, &result.checkpoint_id).await {
+        let invocation = agent_invocation(state);
+        match prepare_sdk_session(state, &candidate, &result.checkpoint_id, &invocation, None).await
+        {
             Ok(staged) => Some(staged),
             Err(error) => {
                 failure_diagnostic(state, reason, &error.to_string());
@@ -1097,7 +1100,152 @@ pub(crate) async fn prepare_model_switch(
     candidate
         .responses_replay
         .prepare(scope, candidate.messages.len());
+    if marks.role_chain
+        && let Some(member) = marks.role_chain_destination.clone()
+        && member_summary_grounded(state, &invocation, &candidate, &member).await
+    {
+        return prepare_member_summary(state, selected, candidate, marks, &invocation, member)
+            .await;
+    }
     prepare_candidate(state, selected, resummarize, candidate, marks).await
+}
+
+/// Whether the switch to `member` is one the SDK backend follows with a host summary (b2 plan,
+/// 7b): the run's last ordinary request there was refused for certain and its session is gone,
+/// so its copy cannot move to the member in place. A failure to ask is not a ground: the switch
+/// goes on as it did.
+async fn member_summary_grounded(
+    state: &LoopState,
+    invocation: &crate::AgentInvocationContext,
+    candidate: &crate::AgentContext,
+    member: &str,
+) -> bool {
+    let boundary = match providers::sdk_boundary::SdkBoundary::new(
+        uuid::Uuid::new_v4().to_string(),
+        state.task.run_id.to_string(),
+        vec![providers::sdk_boundary::BoundaryFact::Member {
+            to: member.to_owned(),
+        }],
+    ) {
+        Ok(boundary) => boundary,
+        Err(error) => {
+            tracing::warn!(%error, "the member switch could not be described as a boundary");
+            return false;
+        }
+    };
+    let before = state.context.visible_messages();
+    let after = candidate.visible_messages();
+    match state
+        .shared
+        .model
+        .sdk_member_summary_grounded(crate::SdkBoundaryRequest {
+            invocation,
+            role: state.run_role(),
+            boundary: &boundary,
+            before: &before,
+            after: &after,
+            tools: &state.tool_specs,
+        })
+        .await
+    {
+        Ok(grounded) => grounded,
+        Err(refusal) => {
+            tracing::warn!(reason = %refusal.0, "no host summary follows this member switch");
+            false
+        }
+    }
+}
+
+/// The switch to `member` after a refused request on the SDK backend (b2 plan, 7b): the history
+/// is replaced once by a host checkpoint, and a new session of the member takes the run over
+/// from it, so the first request after the switch carries the checkpoint and the latest input to
+/// a session that holds nothing. No compaction guard applies (a member switch is not a
+/// compaction decision), no model summarizes (the SDK projection is structural), and the
+/// refused attempt's session is already gone. The commit is the switch; a refusal before it
+/// leaves the run's history and record as they were.
+async fn prepare_member_summary(
+    state: &mut LoopState,
+    selected: &str,
+    mut candidate: crate::AgentContext,
+    mut marks: providers::cache_observation::CacheMarks,
+    invocation: &crate::AgentInvocationContext,
+    member: String,
+) -> Result<(), CompactionError> {
+    state.release_initial_provider_reservation();
+    let mut operation =
+        progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
+    let previous_compaction = state.compaction.clone();
+    let mut cancel = state.channels.cancel_rx.clone();
+    cancel.borrow_and_update();
+    state.compaction.sdk_projection = true;
+    marks.compaction = true;
+    let result = tokio::select! {
+        biased;
+        _ = preparation_interrupted(&mut cancel) => Err(CompactionError::PrepareFailed("context preparation interrupted".into())),
+        result = member_summary_steps(state, selected, &mut candidate, &marks, invocation, &member, &mut operation) => result,
+    };
+    state.compaction.in_flight = false;
+    state
+        .channels
+        .compaction_busy
+        .store(false, Ordering::SeqCst);
+    state.compaction.sdk_projection = previous_compaction.sdk_projection;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            state.compaction = previous_compaction;
+            Err(error)
+        }
+    }
+}
+
+async fn member_summary_steps(
+    state: &mut LoopState,
+    selected: &str,
+    candidate: &mut crate::AgentContext,
+    marks: &providers::cache_observation::CacheMarks,
+    invocation: &crate::AgentInvocationContext,
+    member: &str,
+    operation: &mut progress::Operation,
+) -> Result<(), CompactionError> {
+    let original = candidate.checkpoints().len();
+    let mut events = Vec::new();
+    resummarize_history(state, candidate, &mut events, operation).await?;
+    let checkpoint = candidate
+        .checkpoints()
+        .last()
+        .filter(|_| candidate.checkpoints().len() > original)
+        .map(|checkpoint| checkpoint.id.clone())
+        .ok_or_else(|| {
+            CompactionError::PrepareFailed(
+                "the history holds nothing a host summary could replace".into(),
+            )
+        })?;
+    let settings = state.shared.compaction.clone();
+    let (window, _) = policy::resolve_window(
+        &settings,
+        selected,
+        state.shared.model.catalog_context_window(selected),
+    );
+    if estimate_tokens(&candidate.visible_messages()).saturating_add(state.estimated_tool_tokens())
+        >= window
+    {
+        return Err(CompactionError::PrepareFailed(
+            "protected history does not fit the target context window".into(),
+        ));
+    }
+    let (prepared, boundary_id) =
+        prepare_sdk_session(state, candidate, &checkpoint, invocation, Some(member)).await?;
+    install_prepared_context(state, candidate.clone(), true, marks.clone())?;
+    if committed_context(state, events).contains(&operation.id) {
+        operation.committed();
+    }
+    prepared.adopt(&boundary_id, &checkpoint).map_err(|refusal| {
+        CompactionError::PrepareFailed(format!(
+            "checkpoint {checkpoint} is committed but the SDK session could not take the run over: {}",
+            refusal.0
+        ))
+    })
 }
 
 /// The switch of a run whose summary boundary has not been sent its first request (B) to

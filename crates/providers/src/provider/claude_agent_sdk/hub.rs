@@ -88,6 +88,37 @@ static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The session of a run whose ordinary request was refused for certain (a 429 with nothing of an
+/// answer seen) and that was then stopped kill-first with its tree seen gone, by run. It is what
+/// lets a role-chain member switch summarize a copy that holds an entry the host never
+/// confirmed: this process saw that the model did nothing for it. It is held in memory only, so
+/// a restart in between leaves the outcome unknown and the copy refused; a use or the end of
+/// the run removes it.
+static REFUSED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn refused_attempts() -> MutexGuard<'static, Option<HashMap<String, String>>> {
+    REFUSED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes that `session_id`, the session of `run_id`, was refused for certain and is gone.
+pub(super) fn note_refused_attempt(run_id: &str, session_id: &str) {
+    refused_attempts()
+        .get_or_insert_with(HashMap::new)
+        .insert(run_id.to_owned(), session_id.to_owned());
+}
+
+/// The session of `run_id` whose attempt was refused for certain, if one is noted.
+pub(super) fn refused_attempt(run_id: &str) -> Option<String> {
+    refused_attempts()
+        .as_ref()
+        .and_then(|noted| noted.get(run_id).cloned())
+}
+
+pub(super) fn clear_refused_attempt(run_id: &str) {
+    if let Some(noted) = refused_attempts().as_mut() {
+        noted.remove(run_id);
+    }
+}
 
 fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
     ENDED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -628,6 +659,18 @@ pub(super) struct Replaced {
     pub session_id: Option<String>,
     pub catalog_digest: Option<String>,
     pub event_bus: Option<std::sync::Arc<event_bus::EventBus>>,
+    /// The role-chain member the boundary moves the run to, with what it replaced, when the
+    /// boundary is a member switch as well as a compaction.
+    pub member: Option<MemberMove>,
+}
+
+/// What a role-chain member switch replaced at a summary boundary.
+pub(super) struct MemberMove {
+    /// The member the boundary was staged for; none when the boundary was sent again to the
+    /// request's own target after a refusal of B (the target is not named then).
+    pub member: Option<String>,
+    pub old_model: String,
+    pub old_system_digest: String,
 }
 
 /// Why a staged candidate could not take the run over.
@@ -679,10 +722,15 @@ pub(super) fn take_over(
     } = takeover;
     let run_id = session.identity.run_id.clone();
     let session_id = session.identity.session_id.clone();
+    let moved = replaced.member.as_ref();
     session.transition = Some(super::store::Transition {
         boundary_id: boundary_id.to_owned(),
         method: super::store::Method::HostSummary,
-        reasons: vec!["compaction".to_owned()],
+        reasons: ["compaction"]
+            .into_iter()
+            .chain(moved.map(|_| "member"))
+            .map(str::to_owned)
+            .collect(),
         old_build: None,
         new_build: None,
         old_catalog: None,
@@ -692,11 +740,11 @@ pub(super) fn take_over(
         session_id: session_id.clone(),
         host_messages: 0,
         sdk_entries: None,
-        member: None,
-        old_model: None,
-        new_model: None,
-        old_system_digest: None,
-        new_system_digest: None,
+        member: moved.and_then(|moved| moved.member.clone()),
+        old_model: moved.map(|moved| moved.old_model.clone()),
+        new_model: moved.map(|_| session.identity.model.clone()),
+        old_system_digest: moved.map(|moved| moved.old_system_digest.clone()),
+        new_system_digest: moved.map(|_| session.identity.system_digest.clone()),
         replaced: replaced.session_id.clone(),
         checkpoint: Some(checkpoint.to_owned()),
     });
@@ -748,7 +796,22 @@ pub(super) fn take_over(
     if let Some(intent) = intent {
         intent.settle_adopted();
     }
+    clear_refused_attempt(&run_id);
     if let Some(bus) = replaced.event_bus.as_ref() {
+        let carried = match moved {
+            None => "instructions, tool catalog and settings are unchanged".to_owned(),
+            Some(moved) => format!(
+                "the run moved to {} (model {} -> {}, instructions {} -> {}); the tool catalog is unchanged",
+                moved.member.as_ref().map_or_else(
+                    || "the next member".to_owned(),
+                    |member| format!("member {member}")
+                ),
+                moved.old_model,
+                session.identity.model,
+                moved.old_system_digest,
+                session.identity.system_digest
+            ),
+        };
         let how = match reclaimed {
             None => format!(
                 "session {} replaced by {session_id}; the history was replaced once by host checkpoint {checkpoint}",
@@ -764,7 +827,8 @@ pub(super) fn take_over(
             severity: event_bus::DiagnosticSeverity::Info,
             code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
             detail: format!(
-                "boundary {boundary_id} of {run_id} (compaction): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                "boundary {boundary_id} of {run_id} ({}): {how}; {carried}; the new session's copy is {}",
+                session.transition.as_ref().map_or_else(String::new, |t| t.reasons.join("+")),
                 session.run_dir.0.display(),
             ),
             run_id: Some(run_id.clone()),
@@ -884,6 +948,7 @@ pub fn forget_run(run_id: &str) {
 }
 
 fn end_run(run_id: &str, end: End) {
+    clear_refused_attempt(run_id);
     // Marked before the slot is taken, so that a request that finishes in between and
     // finds no slot retires its session with the copy. A deletion is never weakened by a
     // terminal mark that came first.
@@ -1083,6 +1148,35 @@ fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: a run whose refused attempt was noted, and another run
+    // When: the note is read, replaced by a later one, and cleared
+    // Then: it is per run, the later session wins and a clear removes only that run's
+    #[test]
+    fn a_refused_attempt_is_noted_per_run_and_cleared() {
+        let (a, b) = ("refused-run-a", "refused-run-b");
+        assert_eq!(refused_attempt(a), None);
+        note_refused_attempt(a, "s1");
+        note_refused_attempt(b, "t1");
+        assert_eq!(refused_attempt(a).as_deref(), Some("s1"));
+        note_refused_attempt(a, "s2");
+        assert_eq!(refused_attempt(a).as_deref(), Some("s2"));
+        clear_refused_attempt(a);
+        assert_eq!(refused_attempt(a), None);
+        assert_eq!(refused_attempt(b).as_deref(), Some("t1"));
+        clear_refused_attempt(b);
+    }
+
+    // Given: a noted refused attempt
+    // When: the run ends
+    // Then: the note is gone with it
+    #[test]
+    fn the_end_of_a_run_removes_its_refused_attempt() {
+        let run = "refused-run-ended";
+        note_refused_attempt(run, "s1");
+        end_run(run, End::Terminal);
+        assert_eq!(refused_attempt(run), None);
+    }
 
     #[test]
     fn a_dead_cores_session_copies_are_removed_and_a_live_one_is_left() {

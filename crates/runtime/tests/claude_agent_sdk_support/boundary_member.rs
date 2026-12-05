@@ -23,12 +23,12 @@ use tools::ToolExecutor;
 use super::boundary::OPUS;
 use super::continuity;
 
-const SONNET_PRESET: &str = "MEMBER-SONNET-INSTRUCTIONS: the first member answers tersely.";
-const OPUS_PRESET: &str = "MEMBER-OPUS-INSTRUCTIONS: the second member answers in full.";
-const SONNET_ENTRY: &str = "member-sonnet";
-const OPUS_ENTRY: &str = "member-opus";
+pub const SONNET_PRESET: &str = "MEMBER-SONNET-INSTRUCTIONS: the first member answers tersely.";
+pub const OPUS_PRESET: &str = "MEMBER-OPUS-INSTRUCTIONS: the second member answers in full.";
+pub const SONNET_ENTRY: &str = "member-sonnet";
+pub const OPUS_ENTRY: &str = "member-opus";
 
-fn configure(config: &mut config::Config, chain: &[(&str, &str)]) {
+pub fn configure(config: &mut config::Config, chain: &[(&str, &str)]) {
     config
         .providers
         .get_mut(PROFILE)
@@ -49,7 +49,7 @@ fn configure(config: &mut config::Config, chain: &[(&str, &str)]) {
 }
 
 /// The system blocks of a request that carry a member's instruction preset.
-fn preset_blocks(request: &mock::Recorded, marker: &str) -> Vec<String> {
+pub fn preset_blocks(request: &mock::Recorded, marker: &str) -> Vec<String> {
     request.body["system"]
         .as_array()
         .into_iter()
@@ -98,7 +98,7 @@ impl McpSeen {
 /// content is one string or an array (all in `continuity::host_blocks`); the instructions and
 /// the catalog leave out `cache_control`, and the instructions the billing header besides.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Broken {
+pub enum Broken {
     NoInstructions,
     NoTools,
     Instructions,
@@ -160,7 +160,7 @@ fn history_broken(before: &[Value], after: &[Value], exact: bool) -> Option<Brok
     }
 }
 
-fn prefix_broken(previous: &mock::Recorded, next: &mock::Recorded) -> Option<Broken> {
+pub fn prefix_broken(previous: &mock::Recorded, next: &mock::Recorded) -> Option<Broken> {
     for request in [previous, next] {
         let dropped = continuity::dropped_texts(request);
         if dropped
