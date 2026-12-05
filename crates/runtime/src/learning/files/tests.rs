@@ -188,6 +188,7 @@ fn an_edit_that_leaves_no_guidance_is_refused_and_points_to_an_advisory() {
         "Usage\n=====\n\n# Notes",
         "Usage\r\n=====\r\n\r\n# Notes\r\n",
         "Usage\r\n=====\r\n\r\n\r\nNotes\r\n-----\r\n",
+        "<h1>Usage</h1>",
         "# Usage\n\n<div>\n<!-- keep short -->\n</div>",
     ] {
         let error = validate_edit(&doc, &[edit(0, all, left)], Vec::new())
@@ -198,6 +199,7 @@ fn an_edit_that_leaves_no_guidance_is_refused_and_points_to_an_advisory() {
     for left in [
         "Usage\n=====\n\nRun the formatter.",
         "Usage\r\n=====\r\n\r\n# Notes\r\n\r\nRun the formatter.\r\n",
+        "<h1>Usage</h1>\n\nRun the formatter.",
         "Run the formatter.\n---\nAsk first.",
         "# Usage\n\nRun the formatter.",
         "# Usage\n\n```sh\ncargo fmt\n```",

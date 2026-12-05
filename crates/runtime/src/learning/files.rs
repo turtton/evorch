@@ -219,10 +219,10 @@ fn byte_ranges(file: &SnapshotFile, edits: &[ParagraphEdit]) -> Result<Vec<FileE
     Ok(ranges)
 }
 
-/// Whether `text` still tells a reader something to do: Markdown content that is not a heading
-/// (of either form), a comment, a rule or a fence marker and has a letter or digit. The blocks
-/// are read as Markdown reads them, so a line over `=====` and a `# Notes` line are two headings
-/// whatever lies between them.
+/// Whether `text` still tells a reader something to do: content outside Markdown or raw HTML
+/// headings, comments, rules or fence markers that has a letter or digit. The blocks are read as
+/// Markdown reads them, so a line over `=====` and a `# Notes` line are two headings whatever
+/// lies between them.
 fn has_guidance(text: &str) -> bool {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let has_text = |text: &str| text.chars().any(char::is_alphanumeric);
@@ -259,16 +259,52 @@ fn has_guidance(text: &str) -> bool {
 fn without_markup(html: &str) -> String {
     let mut kept = String::new();
     let mut rest = html;
+    let mut heading_depth = 0usize;
     while let Some(open) = rest.find('<') {
-        kept.push_str(&rest[..open]);
+        if heading_depth == 0 {
+            kept.push_str(&rest[..open]);
+        }
         let tail = &rest[open..];
         let close = if tail.starts_with("<!--") { "-->" } else { ">" };
-        rest = tail
-            .find(close)
-            .map_or("", |end| &tail[end + close.len()..]);
+        let Some(end) = tail.find(close) else {
+            rest = "";
+            break;
+        };
+        if close == ">" {
+            let tag = tail[1..end].trim();
+            if let Some(closing) = html_heading_tag(tag) {
+                if closing {
+                    heading_depth = heading_depth.saturating_sub(1);
+                } else if !tag.ends_with('/') {
+                    heading_depth += 1;
+                }
+            }
+        }
+        rest = &tail[end + close.len()..];
     }
-    kept.push_str(rest);
+    if heading_depth == 0 {
+        kept.push_str(rest);
+    }
     kept
+}
+
+fn html_heading_tag(tag: &str) -> Option<bool> {
+    let (closing, name) = tag
+        .strip_prefix('/')
+        .map_or((false, tag), |name| (true, name.trim_start()));
+    let mut chars = name.chars();
+    let h = chars.next()?;
+    let level = chars.next()?;
+    if !h.eq_ignore_ascii_case(&'h') || !matches!(level, '1'..='6') {
+        return None;
+    }
+    if chars
+        .next()
+        .is_some_and(|c| !c.is_ascii_whitespace() && c != '/')
+    {
+        return None;
+    }
+    Some(closing)
 }
 
 /// Turns the edits of a `file_edit` candidate into the draft a proposal stores.
