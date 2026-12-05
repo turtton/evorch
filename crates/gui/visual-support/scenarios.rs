@@ -942,6 +942,19 @@ impl Built {
                     }
                     (
                         _,
+                        FeatureRequest::Query(Query::Settings(
+                            SettingsQuery::GetProjectDiscordStatus { project },
+                        )),
+                    ) => QueryReply::Settings(SettingsReply::ProjectDiscordStatus(
+                        workbench_protocol::namespaces::settings::ProjectDiscordStatus {
+                            project,
+                            revision: 1,
+                            binding_status:
+                                workbench_protocol::namespaces::settings::DiscordBindingStatus::NotConfigured,
+                        },
+                    )),
+                    (
+                        _,
                         FeatureRequest::Query(Query::Execution(
                             ExecutionQuery::GetThreadExecution(target),
                         )),

@@ -883,6 +883,16 @@ pub struct ProjectRowView<'a> {
     pub search: bool,
     /// Offer "Project settings".
     pub settings: bool,
+    /// The project's Discord binding, when it has one the core could read.
+    pub discord: Option<DiscordMark<'a>>,
+}
+
+/// The Discord icon of a project row: a tooltip that is also its accessible name, and a dot
+/// when something asks for attention.
+#[derive(Clone, Copy, Debug)]
+pub struct DiscordMark<'a> {
+    pub tooltip: &'a str,
+    pub dot: Option<Color32>,
 }
 
 /// Which part of a project row was clicked this frame.
@@ -894,6 +904,43 @@ pub struct ProjectRowClicks {
     pub search: bool,
     pub new_thread: bool,
     pub settings: bool,
+    /// The Discord icon: open the project's settings, where its card is.
+    pub discord: bool,
+}
+
+/// A pill on a thread row in `color`, named `text`.
+pub fn row_chip(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(FONT_SMALL),
+        color,
+    );
+    let size = egui::vec2(galley.size().x + SP_2 * 2.0, galley.size().y + SP_1);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.add_space(SP_1);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same((size.y / 2.0) as u8),
+        Stroke::new(1.0, color),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    response.on_hover_text(hover);
+}
+
+/// The Discord icon button of a project row, with the state dot at its corner.
+fn discord_icon(ui: &mut Ui, mark: DiscordMark<'_>) -> Response {
+    let response = icon_button(ui, icons::CHAT_CIRCLE_DOTS, mark.tooltip);
+    if let Some(color) = mark.dot {
+        ui.painter().circle_filled(
+            response.rect.right_top() + egui::vec2(-SP_1, SP_1 + 1.0),
+            3.0,
+            color,
+        );
+    }
+    response
 }
 
 /// A project's row: caret, folder, title, live-thread count and its buttons.
@@ -906,6 +953,7 @@ pub fn project_row(ui: &mut Ui, view: ProjectRowView<'_>) -> ProjectRowClicks {
         count,
         search,
         settings,
+        discord,
     } = view;
     let mut clicks = ProjectRowClicks::default();
     compact_row(ui, selected, |ui| {
@@ -951,6 +999,9 @@ pub fn project_row(ui: &mut Ui, view: ProjectRowView<'_>) -> ProjectRowClicks {
             }
             let new_thread = format!("New thread in {name}");
             clicks.new_thread = icon_button(ui, icons::PLUS, &new_thread).clicked();
+            if let Some(mark) = discord {
+                clicks.discord = discord_icon(ui, mark).clicked();
+            }
             if count > 0 {
                 ui.label(muted(count.to_string()));
             }
