@@ -744,12 +744,14 @@ impl Inner {
                     None => {}
                 }
                 let store = self.credentials.clone();
+                let forgotten = account.clone();
                 Self::blocking(move || store.set(&account, &value))
                     .await?
                     .map_err(|_| Failure {
                         code: ErrorCode::StorageUnavailable,
                         message: "the credential could not be saved",
                     })?;
+                routing::factory::forget_claude_credential_cache(&self.credentials, &forgotten);
             }
             Work::Delete {
                 profile,
@@ -778,12 +780,14 @@ impl Inner {
                     });
                 }
                 let store = self.credentials.clone();
+                let forgotten = account.clone();
                 Self::blocking(move || store.delete(&account))
                     .await?
                     .map_err(|_| Failure {
                         code: ErrorCode::StorageUnavailable,
                         message: "the credential could not be deleted",
                     })?;
+                routing::factory::forget_claude_credential_cache(&self.credentials, &forgotten);
             }
         }
         self.reread().await

@@ -4,6 +4,7 @@ mod affinity;
 mod chain;
 pub mod compose;
 mod credential;
+mod credential_cache;
 pub mod env;
 mod error;
 pub mod factory;

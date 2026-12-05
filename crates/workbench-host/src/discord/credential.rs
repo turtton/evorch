@@ -46,7 +46,8 @@ impl From<&CredentialError> for CredentialFailure {
             CredentialError::KeychainCancelled => Self::Denied,
             CredentialError::Io { .. }
             | CredentialError::Malformed { .. }
-            | CredentialError::KeychainUnavailable { .. } => Self::Unavailable,
+            | CredentialError::KeychainUnavailable { .. }
+            | CredentialError::KeychainSessionUnavailable { .. } => Self::Unavailable,
         }
     }
 }

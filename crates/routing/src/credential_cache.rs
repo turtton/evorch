@@ -1,0 +1,460 @@
+//! Process-local copy of one stored credential, used only while the OS credential
+//! service's session is gone (Secret Service `NoSession` and friends).
+//!
+//! Reads always try the backing store first and remember what they got, so a live store
+//! is never shadowed by an outdated copy. The copy is served only for a confirmed
+//! session-absent failure; locks, cancelled prompts and every other failure pass through.
+//! Nothing is retried: without a copy the failure is reported at once (user decision on #1422).
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use sandbox::CredentialError;
+use sandbox::credential::{CredentialStore, Secret};
+
+#[derive(Default)]
+struct State {
+    value: Option<Secret>,
+    /// Fingerprint of a value the server rejected. It is never cached again until a
+    /// different value is read or a write succeeds.
+    rejected: Option<u64>,
+    /// Advanced on every write or drop so an older in-flight read cannot restore a value.
+    generation: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct SecretCache {
+    state: Mutex<State>,
+}
+
+fn fingerprint(secret: &Secret) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    secret.expose().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn session_unavailable() -> CredentialError {
+    CredentialError::KeychainSessionUnavailable {
+        detail: "keychain session unavailable".to_owned(),
+    }
+}
+
+impl SecretCache {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn read(
+        &self,
+        store: &dyn CredentialStore,
+        key: &str,
+    ) -> Result<Option<Secret>, CredentialError> {
+        let observed = self.state().generation;
+        match store.get(key) {
+            Ok(value) => {
+                self.remember(value.as_ref(), observed);
+                Ok(value)
+            }
+            Err(CredentialError::KeychainSessionUnavailable { .. }) => {
+                let cached = self.state().value.clone();
+                tracing::warn!(
+                    class = "session_unavailable",
+                    cached = cached.is_some(),
+                    "credential store session unavailable"
+                );
+                // The backend's own detail is dropped: only the classification is kept.
+                cached.map(Some).ok_or_else(session_unavailable)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn write(
+        &self,
+        store: &dyn CredentialStore,
+        key: &str,
+        value: &Secret,
+    ) -> Result<(), CredentialError> {
+        let started = self.forget();
+        store.set(key, value)?;
+        let mut state = self.state();
+        // A rejection or replacement that raced with this write is newer than the value.
+        if state.generation == started {
+            state.generation += 1;
+            state.rejected = None;
+            state.value = Some(value.clone());
+        }
+        Ok(())
+    }
+
+    /// The server rejected the credentials a request used. Only if the cache still holds
+    /// exactly those (`is_rejected`) stop serving them and never re-cache the same value;
+    /// a newer value stays.
+    pub(crate) fn reject_matching(&self, is_rejected: impl Fn(&Secret) -> bool) {
+        let mut state = self.state();
+        if state.value.as_ref().is_some_and(is_rejected) {
+            state.generation += 1;
+            let value = state.value.take().expect("checked above");
+            state.rejected = Some(fingerprint(&value));
+        }
+    }
+
+    /// The stored credential was replaced or removed by someone else.
+    pub(crate) fn forget(&self) -> u64 {
+        let mut state = self.state();
+        state.generation += 1;
+        state.value = None;
+        state.rejected = None;
+        state.generation
+    }
+
+    fn remember(&self, value: Option<&Secret>, observed: u64) {
+        let mut state = self.state();
+        if state.generation != observed {
+            return;
+        }
+        match value {
+            Some(value) if state.rejected == Some(fingerprint(value)) => state.value = None,
+            Some(value) => {
+                state.rejected = None;
+                state.value = Some(value.clone());
+            }
+            None => {
+                state.rejected = None;
+                state.value = None;
+            }
+        }
+    }
+}
+
+type Registry = Vec<(Weak<dyn CredentialStore>, String, Arc<SecretCache>)>;
+
+/// One cache per (store, key), shared by every adapter built over the same store.
+pub(crate) fn shared_cache(store: &Arc<dyn CredentialStore>, key: &str) -> Arc<SecretCache> {
+    use std::sync::OnceLock;
+    static CACHES: OnceLock<Mutex<Registry>> = OnceLock::new();
+    let mut caches = CACHES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    caches.retain(|(owner, ..)| owner.strong_count() > 0);
+    let identity = Arc::as_ptr(store).cast::<()>();
+    if let Some((_, _, cache)) = caches
+        .iter()
+        .find(|(owner, name, _)| owner.as_ptr().cast::<()>() == identity && name == key)
+    {
+        return cache.clone();
+    }
+    let cache = Arc::new(SecretCache::default());
+    caches.push((Arc::downgrade(store), key.to_owned(), cache.clone()));
+    cache
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::io;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct ScriptedStore {
+        values: Mutex<HashMap<String, Secret>>,
+        get_script: Mutex<VecDeque<CredentialError>>,
+        set_error: Mutex<Option<CredentialError>>,
+    }
+
+    impl ScriptedStore {
+        fn put(&self, key: &str, value: &str) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.into(), Secret::from(value.to_owned()));
+        }
+        fn fail_gets_with(&self, count: usize, error: impl Fn() -> CredentialError) {
+            let mut script = self.get_script.lock().unwrap();
+            for _ in 0..count {
+                script.push_back(error());
+            }
+        }
+        fn outage(&self, count: usize) {
+            self.fail_gets_with(count, no_session);
+        }
+    }
+
+    impl CredentialStore for ScriptedStore {
+        fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
+            if let Some(error) = self.get_script.lock().unwrap().pop_front() {
+                return Err(error);
+            }
+            Ok(self.values.lock().unwrap().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
+            if let Some(error) = self.set_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.into(), value.clone());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), CredentialError> {
+            self.values.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    fn no_session() -> CredentialError {
+        CredentialError::KeychainSessionUnavailable {
+            detail: "SENTINEL-backend-detail".into(),
+        }
+    }
+
+    fn read(cache: &SecretCache, store: &ScriptedStore) -> Option<String> {
+        cache
+            .read(store, "claude")
+            .expect("読み取りに成功するはず")
+            .map(|secret| secret.expose().to_owned())
+    }
+
+    fn primed(value: &str) -> (ScriptedStore, SecretCache) {
+        let store = ScriptedStore::default();
+        store.put("claude", value);
+        let cache = SecretCache::default();
+        assert_eq!(read(&cache, &store).as_deref(), Some(value));
+        (store, cache)
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    // Given: 一度読めた認証情報 / When: セッション不在で読めない / Then: キャッシュ済みの値を返す
+    #[test]
+    fn cached_value_survives_a_missing_session() {
+        let (store, cache) = primed("v1");
+        store.outage(1);
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("v1"));
+    }
+
+    // Given: キャッシュのない状態 / When: セッション不在 / Then: 一時障害として分類したエラーを返し、
+    // バックエンドの詳細はエラーにもログにも残らない
+    #[test]
+    fn uncached_outage_is_reported_without_backend_detail_in_error_or_log() {
+        let store = ScriptedStore::default();
+        store.outage(1);
+        let cache = SecretCache::default();
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+
+        let (without_cache, with_cache) = tracing::subscriber::with_default(subscriber, || {
+            let without_cache = cache.read(&store, "claude").unwrap_err();
+            store.put("claude", "SENTINEL-secret-value");
+            let _ = read(&cache, &store);
+            store.outage(1);
+            let with_cache = read(&cache, &store);
+            (without_cache, with_cache)
+        });
+
+        assert!(matches!(
+            without_cache,
+            CredentialError::KeychainSessionUnavailable { .. }
+        ));
+        assert_eq!(with_cache.as_deref(), Some("SENTINEL-secret-value"));
+        let rendered = format!("{without_cache:?} {without_cache}");
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("credential store session unavailable"));
+        for text in [rendered, logs] {
+            assert!(!text.contains("SENTINEL"), "{text}");
+        }
+    }
+
+    // Given: キャッシュ済みの値 / When: ロック・承認取消・その他の利用不可を受ける
+    // Then: キャッシュへ迂回せず、そのままのエラーを返す
+    #[test]
+    fn locks_cancellations_and_other_failures_are_never_bypassed() {
+        let (store, cache) = primed("v1");
+        type Make = fn() -> CredentialError;
+        let makers: [Make; 4] = [
+            || CredentialError::KeychainLocked,
+            || CredentialError::KeychainCancelled,
+            || CredentialError::KeychainUnavailable {
+                detail: "worker timeout".into(),
+            },
+            || CredentialError::Io {
+                detail: "io".into(),
+            },
+        ];
+        for make in makers {
+            store.fail_gets_with(1, make);
+            let error = cache.read(&store, "claude").unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&make())
+            );
+        }
+    }
+
+    // Given: キャッシュ済みの値 / When: set で更新した後にセッション不在
+    // Then: 更新後の値を返す。保存に失敗したときは未確定の値を残さない
+    #[test]
+    fn writes_replace_the_cache_and_failed_writes_drop_it() {
+        let (store, cache) = primed("old");
+        cache
+            .write(&store, "claude", &Secret::from("new".to_owned()))
+            .unwrap();
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("new"));
+
+        *store.set_error.lock().unwrap() = Some(no_session());
+        cache
+            .write(&store, "claude", &Secret::from("newer".to_owned()))
+            .unwrap_err();
+        store.outage(1);
+        assert!(cache.read(&store, "claude").is_err());
+    }
+
+    // Given: キャッシュ済みの値 / When: 外部の更新・削除を forget する / Then: 破棄済みの値は使われない
+    #[test]
+    fn forget_drops_the_cached_value() {
+        let (store, cache) = primed("v1");
+        cache.forget();
+        store.outage(1);
+
+        assert!(cache.read(&store, "claude").is_err());
+    }
+
+    // Given: 認証エラーで拒否された値 / When: keyring が同じ値を返し続け、その後セッション不在
+    // Then: 同じ値はフォールバックに使われない。別の値が読めた・書けた後は再び使える
+    #[test]
+    fn a_rejected_value_is_not_served_again_until_it_changes() {
+        let (store, cache) = primed("rejected");
+        cache.reject_matching(|_| true);
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("rejected"));
+        store.outage(1);
+        assert!(cache.read(&store, "claude").is_err());
+
+        store.put("claude", "rotated");
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+
+        cache.reject_matching(|_| true);
+        cache
+            .write(&store, "claude", &Secret::from("rejected".to_owned()))
+            .unwrap();
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("rejected"));
+    }
+
+    // Given: キャッシュ済みの値 / When: keyring が生きていて外部で値が変わった
+    // Then: キャッシュより keyring の最新値を返す
+    #[test]
+    fn live_store_value_wins_over_the_cache() {
+        let (store, cache) = primed("v1");
+        store.put("claude", "v2");
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("v2"));
+    }
+
+    // Given: 読み取り中に書き込み・削除・拒否が起きた / When: 古い読み取り結果を反映する
+    // Then: 新しい状態を上書きしない（削除済みの値が復活しない）
+    #[test]
+    fn an_older_read_never_overwrites_newer_state() {
+        let cache = SecretCache::default();
+        let stale = Secret::from("old".to_owned());
+        let store = ScriptedStore::default();
+
+        let observed = cache.state().generation;
+        cache
+            .write(&store, "claude", &Secret::from("new".to_owned()))
+            .unwrap();
+        cache.remember(Some(&stale), observed);
+        assert_eq!(cache.state().value.as_ref().unwrap().expose(), "new");
+
+        let observed = cache.state().generation;
+        cache.forget();
+        cache.remember(Some(&stale), observed);
+        assert!(cache.state().value.is_none());
+    }
+
+    // Given: キャッシュ済みの値と、別の（すでに置き換わった）値に対する拒否 / When: 拒否を通知する
+    // Then: 一致しない場合は新しい値を捨てない
+    #[test]
+    fn a_rejection_of_an_older_value_keeps_the_newer_cached_value() {
+        let (store, cache) = primed("current");
+
+        cache.reject_matching(|secret| secret.expose() == "outdated");
+        store.outage(1);
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("current"));
+    }
+
+    struct ForgetsDuringSet<'a>(&'a SecretCache);
+
+    impl CredentialStore for ForgetsDuringSet<'_> {
+        fn get(&self, _key: &str) -> Result<Option<Secret>, CredentialError> {
+            unreachable!("only writes are exercised")
+        }
+        fn set(&self, _key: &str, _value: &Secret) -> Result<(), CredentialError> {
+            self.0.forget();
+            Ok(())
+        }
+        fn delete(&self, _key: &str) -> Result<(), CredentialError> {
+            unreachable!("only writes are exercised")
+        }
+    }
+
+    // Given: 書き込み中に別の経路が値を破棄した / When: 書き込みが成功する
+    // Then: その書き込みはキャッシュへ反映されない
+    #[test]
+    fn a_write_that_raced_with_an_invalidation_is_not_cached() {
+        let cache = SecretCache::default();
+
+        cache
+            .write(
+                &ForgetsDuringSet(&cache),
+                "claude",
+                &Secret::from("new".to_owned()),
+            )
+            .unwrap();
+
+        assert!(cache.state().value.is_none());
+    }
+
+    // Given: 同じ store と key / When: キャッシュを取得する
+    // Then: 同じキャッシュを共有し、別の store や key とは共有しない
+    #[test]
+    fn caches_are_shared_per_store_and_key() {
+        let first: Arc<dyn CredentialStore> = Arc::new(ScriptedStore::default());
+        let second: Arc<dyn CredentialStore> = Arc::new(ScriptedStore::default());
+
+        let a = shared_cache(&first, "claude");
+        assert!(Arc::ptr_eq(&a, &shared_cache(&first, "claude")));
+        assert!(!Arc::ptr_eq(&a, &shared_cache(&first, "other")));
+        assert!(!Arc::ptr_eq(&a, &shared_cache(&second, "claude")));
+    }
+}
