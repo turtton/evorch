@@ -34,6 +34,9 @@ struct Ingress {
     events: event_bus::EventReceiver,
     client: ClaudeAgentSdkClient,
     auth: ProviderAuth,
+    /// The product's event store on its default policy, fed from the same bus.
+    store: recorder::storage_bridge::OwnedStorageBridge,
+    store_config: storage::StorageConfig,
 }
 
 impl Ingress {
@@ -45,6 +48,17 @@ impl Ingress {
         let ledger = SpawnLedger::new();
         let bus = Arc::new(EventBus::new(64));
         let events = bus.subscribe();
+        let store_config = storage::StorageConfig {
+            db_path: dir.path().join("ingress-events.db"),
+            ..Default::default()
+        };
+        let store = recorder::storage_bridge::OwnedStorageBridge::spawn(
+            bus.clone(),
+            storage::Storage::open(store_config.clone()).unwrap(),
+            |handle| recorder::storage_bridge::StorageBridge::new(handle, "ingress"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
         install_host_services(ledger.clone(), &dir.sockets().join("sdk")).unwrap();
         let client = ClaudeAgentSdkClient::new(
             SdkSettings {
@@ -64,7 +78,29 @@ impl Ingress {
             events,
             client,
             auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
+            store,
+            store_config,
         }
+    }
+
+    /// The delivery records of `run` as the event store holds them, read back from the
+    /// database after the writer has flushed: severity and detail. The store runs on the
+    /// product's default diagnostic policy.
+    fn stored_image_records(&mut self, run: &str) -> Vec<(event_bus::DiagnosticSeverity, String)> {
+        self.store.flush().unwrap();
+        storage::Database::open(&self.store_config)
+            .unwrap()
+            .events_all_ordered()
+            .unwrap()
+            .into_iter()
+            .filter_map(|stored| match stored.event.kind {
+                EventKind::Diagnostic(diagnostic) if diagnostic.is_user_image_delivery() => {
+                    assert_eq!(diagnostic.run_id.as_deref(), Some(run));
+                    Some((diagnostic.severity, diagnostic.detail))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn request(&self, run_id: &str, messages: Vec<Message>) -> ChatRequest {
@@ -216,6 +252,7 @@ pub async fn product_user_images() {
             .contains("the bridge got the host's blocks exactly")
     );
     let first_uuid = uuid_of(&records[0].1).to_owned();
+    let first_detail = records[0].1.clone();
 
     // Resident: text, image, text.
     conversation.messages.extend([
@@ -256,6 +293,7 @@ pub async fn product_user_images() {
         "{}",
         records[0].1
     );
+    let second_detail = records[0].1.clone();
 
     // The same conversation, a tool's image: only inside the result it answers.
     conversation.messages.extend([
@@ -263,6 +301,32 @@ pub async fn product_user_images() {
         user(vec![words(r#"go [call-tool:read:{"path":"fixture"}]"#)]),
     ]);
     let called = t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 3);
+    // The resident turn's request is the prefix of the next one: its text, its image and their
+    // order are still in the history, and the mock's input-derived cache covers it.
+    super::assert_normal_prefix(&wire[1], &wire[2]);
+    let history = wire[2].body["messages"].as_array().unwrap();
+    let ordered = history
+        .iter()
+        .find_map(|message| {
+            let blocks = message["content"].as_array()?;
+            blocks
+                .iter()
+                .any(|b| b["text"] == "ORD-left")
+                .then_some(blocks)
+        })
+        .expect("the resident turn's user message is still in the history");
+    let at = ordered
+        .iter()
+        .position(|block| block["type"] == "image")
+        .unwrap();
+    super::assert_wire_image(&ordered[at], PNG);
+    assert_eq!(ordered[at - 1]["text"], "ORD-left");
+    assert_eq!(
+        ordered[at + 1]["text"].as_str().unwrap().trim_end(),
+        "ORD-right"
+    );
     let id = called
         .message
         .content
@@ -313,6 +377,20 @@ pub async fn product_user_images() {
         t.image_records("ingress-small").is_empty(),
         "a tool image is not a user image and has no delivery record"
     );
+    // The record outlives the process on the default policy though nothing was changed (Info):
+    // the database holds both, with their message UUIDs, positions, MIME types and bytes.
+    let stored = t.stored_image_records("ingress-small");
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .all(|(severity, _)| *severity == event_bus::DiagnosticSeverity::Info)
+    );
+    assert_eq!(stored[0].1, first_detail);
+    assert_eq!(stored[1].1, second_detail);
+    assert_eq!(uuid_of(&stored[0].1), first_uuid);
+    assert!(stored[0].1.contains(&format!("#0 {same} -> {same}")));
+    assert!(stored[1].1.contains(&format!("#1 {same} -> {same}")));
     t.finish(&["ingress-small"]).await;
 }
 
@@ -327,7 +405,7 @@ pub async fn product_large_user_png() {
     let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
     assert!(data.len() > providers::provider::claude_agent_sdk::MAX_FRAME_BYTES);
     let system = text(Role::System, "G1: product host large image input");
-    let request = t.request(
+    let mut request = t.request(
         "ingress-large",
         vec![
             system,
@@ -338,7 +416,7 @@ pub async fn product_large_user_png() {
             ]),
         ],
     );
-    t.client.send(&t.auth, &request).await.unwrap();
+    let first = t.client.send(&t.auth, &request).await.unwrap();
     let wire = t.mock.requests();
     assert_eq!(wire.len(), 1);
     let blocks = super::last_user(&wire[0]);
@@ -376,6 +454,51 @@ pub async fn product_large_user_png() {
             .1
             .contains("the bridge got the host's blocks exactly")
     );
+    let detail = records[0].1.clone();
+
+    // The next ordinary turn of the same session: the re-encoded image and the text around it
+    // are the prefix of its request (the JPEG of the first request, byte for byte), and the
+    // mock's input-derived cache covers the first request's whole input.
+    request
+        .messages
+        .extend([first.message, user(vec![words("LARGE-follow-up")])]);
+    t.client.send(&t.auth, &request).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 2);
+    super::assert_normal_prefix(&wire[0], &wire[1]);
+    assert!(
+        wire[0].prompt_bytes > sent.len(),
+        "the first input carries the image"
+    );
+    let history = wire[1].body["messages"].as_array().unwrap();
+    let original = history[0]["content"].as_array().unwrap();
+    let at = original
+        .iter()
+        .position(|block| block["type"] == "image")
+        .unwrap();
+    assert_eq!(original[at - 1]["text"], "LARGE-left");
+    assert_eq!(
+        original[at + 1]["text"].as_str().unwrap().trim_end(),
+        "LARGE-right"
+    );
+    assert_eq!(original[at]["source"]["media_type"], "image/jpeg");
+    let carried = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        original[at]["source"]["data"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(carried, sent, "the same JPEG, not converted again");
+    assert!(wire[1].last_user_text.contains("LARGE-follow-up"));
+    assert!(
+        t.image_records("ingress-large").is_empty(),
+        "a text turn leaves no image record"
+    );
+
+    // The conversion is in the event store as a warning, with the same detail.
+    let stored = t.stored_image_records("ingress-large");
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].0, event_bus::DiagnosticSeverity::Warning);
+    assert_eq!(stored[0].1, detail);
     t.finish(&["ingress-large"]).await;
 }
 
