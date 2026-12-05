@@ -41,6 +41,15 @@ pub(crate) struct Read {
 }
 
 impl Read {
+    /// A read whose generations all come after `generation`: a read that replaces one that was
+    /// dropped, so that an answer to the dropped one is not taken for an answer to this one.
+    pub(super) fn after(generation: u64) -> Self {
+        Self {
+            generation,
+            ..Self::default()
+        }
+    }
+
     pub fn phase(&self) -> &Phase {
         &self.phase
     }

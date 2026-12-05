@@ -126,6 +126,9 @@ pub(super) struct Bodies {
     /// The opened messages, oldest first.
     order: Vec<u32>,
     slots: BTreeMap<u32, Slot>,
+    /// The latest generation of any message that was closed: a message opened again starts after
+    /// it, so a late answer or refusal of its earlier opening is not taken for the new one.
+    closed_generation: u64,
 }
 
 impl Bodies {
@@ -151,25 +154,34 @@ impl Bodies {
     /// Opens a closed message and closes an open one. Opening one past [`MAX_OPEN`] closes the
     /// oldest open one.
     pub(super) fn toggle(&mut self, index: u32) {
-        if self.slots.remove(&index).is_some() {
+        if self.close(index) {
             self.order.retain(|open| *open != index);
             return;
         }
         if self.order.len() >= MAX_OPEN {
             let oldest = self.order.remove(0);
-            self.slots.remove(&oldest);
+            self.close(oldest);
         }
         self.order.push(index);
         self.slots.insert(
             index,
             Slot {
-                read: Read::default(),
+                read: Read::after(self.closed_generation),
                 request: None,
                 wanted: true,
                 body: None,
                 failure: None,
             },
         );
+    }
+
+    /// Drops the slot of `index`; false when it was not open.
+    fn close(&mut self, index: u32) -> bool {
+        let Some(slot) = self.slots.remove(&index) else {
+            return false;
+        };
+        self.closed_generation = self.closed_generation.max(slot.read.generation());
+        true
     }
 
     fn retry(&mut self, index: u32) {
@@ -367,8 +379,8 @@ fn body_text(ui: &mut egui::Ui, message: &ContextMessage, body: &ContextMessageB
 pub(super) fn message_row(ui: &mut egui::Ui, label: &str, open: bool) -> bool {
     let mut clicked = false;
     crate::theme::widgets::compact_row(ui, open, |ui| {
-        let (slot, _) =
-            ui.allocate_exact_size(vec2(16.0, crate::theme::tokens::ROW_DENSE), Sense::hover());
+        let (slot, caret_response) =
+            ui.allocate_exact_size(vec2(16.0, crate::theme::tokens::ROW_DENSE), Sense::click());
         let caret = if open {
             crate::theme::icons::CARET_DOWN
         } else {
@@ -391,7 +403,7 @@ pub(super) fn message_row(ui: &mut egui::Ui, label: &str, open: bool) -> bool {
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, label)
         });
-        clicked = response.clicked();
+        clicked = response.clicked() || caret_response.clicked();
     });
     clicked
 }

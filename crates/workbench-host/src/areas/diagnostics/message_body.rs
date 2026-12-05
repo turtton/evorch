@@ -54,8 +54,13 @@ impl SnapshotDigest {
 fn block_text(block: &ContentBlock) -> Option<String> {
     Some(match block {
         ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text.clone(),
-        ContentBlock::ResponsesReasoning { .. } => return None,
-        ContentBlock::Anthropic { .. } => block.reasoning_text().unwrap_or_default().to_owned(),
+        // Opaque provider state (redacted or signature-only reasoning, encrypted items) has no text
+        // of its own; a label standing in for it is not a body.
+        ContentBlock::ResponsesReasoning { .. } | ContentBlock::Compaction { .. } => return None,
+        ContentBlock::Anthropic { .. } => match block.reasoning_text() {
+            Some(text) if !text.is_empty() => text.to_owned(),
+            _ => return None,
+        },
         ContentBlock::Image { media_type, .. } => format!("[image {media_type}]"),
         ContentBlock::ToolUse { name, input, .. } => format!("→ {name} {input}"),
         ContentBlock::ToolResult { content, .. } => content
@@ -63,7 +68,6 @@ fn block_text(block: &ContentBlock) -> Option<String> {
             .map(providers::ToolResultContent::text_or_image_note)
             .collect::<Vec<_>>()
             .join("\n"),
-        ContentBlock::Compaction { .. } => "[compaction summary]".into(),
     })
 }
 
@@ -79,13 +83,14 @@ pub(super) fn message_text(message: &Message) -> String {
 }
 
 /// Whether a message holds only state replayed to the provider: it is counted in the budget and
-/// has nothing to show.
+/// has nothing to show. The list and the body read both ask this, so a message is never counted
+/// as readable when its body would be refused.
 pub(super) fn is_state_only(message: &Message, text: &str) -> bool {
     text.is_empty()
         && message
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlock::ResponsesReasoning { .. }))
+            .any(|block| block_text(block).is_none())
 }
 
 /// The reference of the checkpoint `view` was read from, the same one `get_run_context` names.
@@ -155,10 +160,11 @@ mod tests {
         }
     }
 
-    // Given: messages of replay-only state, of opaque Anthropic state and of text
-    // Then: only the first is state-only, and none of the opaque state is part of any text
+    // Given: messages of replay-only state, of opaque Anthropic and compaction state and of text
+    // Then: the opaque ones are state-only, a signed reasoning is not, and none of the opaque
+    //       state is part of any text
     #[test]
-    fn only_a_message_of_responses_state_has_nothing_to_show() {
+    fn a_message_of_opaque_provider_state_has_nothing_to_show() {
         let responses = message(vec![ContentBlock::ResponsesReasoning {
             item: serde_json::json!({"encrypted_content": "opaque-state-fixture"}),
             origin: providers::ResolvedResponsesScope {
@@ -186,9 +192,9 @@ mod tests {
         }]);
         for (message, state_only, text) in [
             (&responses, true, ""),
-            (&redacted, false, ""),
+            (&redacted, true, ""),
             (&signed, false, "visible reasoning"),
-            (&compaction, false, "[compaction summary]"),
+            (&compaction, true, ""),
         ] {
             let shown = message_text(message);
             assert_eq!(shown, text);

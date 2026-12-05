@@ -436,3 +436,80 @@ fn a_failed_body_is_read_again_only_on_retry() {
     assert_eq!(body_of(&retry[0]).index, get.index);
     assert_eq!(body_of(&retry[0]).snapshot_ref, get.snapshot_ref);
 }
+
+/// A press of the primary button at `pos`, in two frames as a real click is.
+fn press_at(screen: &mut Harness<'_, Screen>, pos: egui::Pos2) {
+    screen.hover_at(pos);
+    screen.step();
+    for pressed in [true, false] {
+        screen.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.step();
+    }
+}
+
+// Given: a row whose caret is left of its label
+// When: the caret is pressed, and pressed again / Then: the body opens and closes as with the label
+#[test]
+fn pressing_the_caret_of_a_row_opens_and_closes_its_body() {
+    let (mut screen, _) = opened(two_messages(), None);
+    let label = screen.get_by_label(FIRST).rect();
+    let caret = egui::pos2(label.left() - 12.0, label.center().y);
+
+    press_at(&mut screen, caret);
+    let asks = asked_body(&mut screen);
+    assert_eq!(asks.len(), 1, "the caret opens the row");
+    let get = body_of(&asks[0]).clone();
+    answer(
+        &mut screen,
+        asks[0].tag,
+        ready_body(&get, ContextMessageRole::User, "fix the build"),
+    );
+    screen.get_by_label("Message 0");
+
+    press_at(&mut screen, caret);
+    steps(&mut screen);
+    assert!(
+        screen.query_by_label("Message 0").is_none(),
+        "the caret closes the row"
+    );
+    assert!(asked_body(&mut screen).is_empty());
+}
+
+// Given: a row that was opened, closed and opened again while its first ask was in flight
+// When: the answer and the refusal of the first ask arrive / Then: neither is applied to the second
+#[test]
+fn a_late_answer_of_an_earlier_opening_is_not_applied_to_the_row_opened_again() {
+    let (mut screen, _) = opened(two_messages(), None);
+    screen.get_by_label(FIRST).click();
+    let first = asked_body(&mut screen);
+    let early = body_of(&first[0]).clone();
+    screen.get_by_label(FIRST).click();
+    steps(&mut screen);
+    screen.get_by_label(FIRST).click();
+    let second = asked_body(&mut screen);
+    assert_eq!(second.len(), 1);
+    assert_ne!(body_of(&second[0]).operation_id, early.operation_id);
+
+    answer(
+        &mut screen,
+        first[0].tag,
+        FeatureReply::Query(Err(FeatureError::new("the first ask was lost"))),
+    );
+    answer(
+        &mut screen,
+        first[0].tag,
+        ready_body(
+            &early,
+            ContextMessageRole::User,
+            "text of the first opening",
+        ),
+    );
+    assert!(screen.query_by_label("the first ask was lost").is_none());
+    assert!(screen.query_by_label("text of the first opening").is_none());
+    screen.get_by_label("Reading the message…");
+}

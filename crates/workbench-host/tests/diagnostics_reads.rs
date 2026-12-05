@@ -2538,6 +2538,37 @@ mod message_bodies {
         cut.validate().unwrap();
     }
 
+    // Given: a credential-shaped string that straddles the reply bound
+    // When: the body is read / Then: it is masked before it is cut, so the size is the masked whole
+    //       and the kept prefix holds nothing of the credential
+    #[test]
+    fn a_credential_across_the_reply_bound_is_masked_before_the_cut() {
+        let w = diagnostics_world();
+        let secret = format!("ghp_{}", "D".repeat(36));
+        let head = format!("{} ", "a".repeat(MAX_TEXT_BYTES - 10));
+        let run = save(
+            &w,
+            105,
+            &[
+                text(Role::User, &secret),
+                text(Role::User, &format!("{head}{secret} tail")),
+            ],
+        );
+        let snapshot_ref = overview(&w, "o", &run).snapshot_ref;
+
+        let masked_secret = body(&w, "alone", &run, &snapshot_ref, 0).text;
+        assert!(!masked_secret.text.contains("DDDD"), "{masked_secret:?}");
+        let cut = body(&w, "straddling", &run, &snapshot_ref, 1).text;
+        assert_eq!(
+            cut.total_bytes,
+            (head.len() + masked_secret.text.len() + " tail".len()) as u64,
+            "the size is that of the masked text"
+        );
+        assert!(cut.truncated && cut.text.len() <= MAX_TEXT_BYTES);
+        assert!(cut.text.starts_with(&head));
+        assert!(!cut.text.contains("ghp_") && !cut.text.contains("DDDD"));
+    }
+
     // Given: a message that holds a credential-shaped string, a tool call, an image and a tool result with an image
     // When: the bodies are read / Then: no secret and no image payload is in any reply
     #[test]
@@ -2611,8 +2642,8 @@ mod message_bodies {
         assert_eq!(bodies[3].text.text, "file contents\n[image image/jpeg]");
     }
 
-    // Given: a message with text between two others / When: a body past the end is asked
-    // Then: it is refused as a bad request, and the messages that exist are still read
+    // Given: opaque state between two messages of text / When: a body past the end and its body are asked
+    // Then: both are refused as a bad request, the opaque message is not listed, and the others are read
     #[test]
     fn an_index_the_checkpoint_does_not_have_has_no_body() {
         let w = diagnostics_world();
@@ -2638,13 +2669,21 @@ mod message_bodies {
         );
         assert_eq!(body(&w, "first", &run, &snapshot_ref, 0).text.text, "first");
         assert_eq!(body(&w, "last", &run, &snapshot_ref, 2).text.text, "last");
-        // Opaque provider state shows no text, and none of it reaches the reply.
-        let opaque = body(&w, "opaque", &run, &snapshot_ref, 1);
-        assert_eq!(opaque.text.text, "");
-        assert!(
-            !serde_json::to_string(&opaque)
-                .unwrap()
-                .contains("opaque-fixture")
+        // Opaque provider state is not a message to read: the list does not count it as listed and
+        // its body is refused, so nothing of it reaches a reply.
+        let listed: Vec<bool> = w
+            .read(|| context(&w, "list", &run, PageRequest::default()))
+            .data
+            .expect("the context is read")
+            .messages
+            .items
+            .iter()
+            .map(|message| message.listed)
+            .collect();
+        assert_eq!(listed, [true, false, true]);
+        assert_eq!(
+            failure(&w, "opaque", &run, &snapshot_ref, 1),
+            ErrorCode::InvalidRequest
         );
     }
 
