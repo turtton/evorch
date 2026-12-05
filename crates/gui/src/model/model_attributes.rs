@@ -75,6 +75,12 @@ impl<T: Copy + PartialEq> Axis<T> {
         choices
     }
 
+    /// Whether there is a value to choose between: one besides `kept` that may be chosen
+    /// anew, or a `kept` that is not the one every model has (a saved value is never hidden).
+    pub fn has_choice(&self, kept: T) -> bool {
+        self.choices(kept).len() > 1
+    }
+
     /// The values that may be chosen, with `kept` added (with its offer, which may be none when
     /// the adapter cannot carry it) when it is not one of them: a saved value is never dropped.
     pub fn choices(&self, kept: T) -> Vec<(T, Option<Offer>)> {
@@ -128,11 +134,6 @@ impl AttributeOptions {
             speed: Axis { values: speed },
             daybreak: Axis { values: daybreak },
         }
-    }
-
-    /// Whether the model has nothing but the defaults to list.
-    pub fn is_fixed(&self) -> bool {
-        self.speed.values.len() <= 1 && self.daybreak.values.len() <= 1
     }
 }
 
@@ -193,7 +194,9 @@ mod tests {
     #[test]
     fn options_follow_the_adapter_and_the_model_list() {
         let none = AttributeOptions::of(AttributeReach::default(), None);
-        assert!(none.is_fixed());
+        assert!(!none.speed.has_choice(ModelSpeed::Standard));
+        assert!(!none.daybreak.has_choice(DaybreakAccess::Off));
+        assert!(none.speed.has_choice(ModelSpeed::Fast));
         let tier = AttributeOptions::of(
             AttributeReach {
                 fast: true,
