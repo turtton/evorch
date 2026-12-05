@@ -134,18 +134,19 @@ pub(crate) struct ResultSection {
     pub(crate) entries: Vec<ResultEntry>,
 }
 
-struct Call<'a> {
-    id: &'a str,
-    name: &'a str,
-    input: &'a Value,
+pub(super) struct Call<'a> {
+    pub(super) id: &'a str,
+    pub(super) name: &'a str,
+    pub(super) input: &'a Value,
 }
 
-struct Matched<'a> {
-    call: Call<'a>,
+/// One call paired with its result, as `match_batch` found them in the canonical history.
+pub(super) struct Matched<'a> {
+    pub(super) call: Call<'a>,
     message: usize,
     block: usize,
-    is_error: bool,
-    content: &'a [ToolResultContent],
+    pub(super) is_error: bool,
+    pub(super) content: &'a [ToolResultContent],
 }
 
 /// One call's page content. `rest` is the body without its trailing references and the
@@ -409,7 +410,7 @@ fn grow_into_leftover(pieces: &[Piece], kept: &mut [usize], fixed: usize, budget
     }
 }
 
-fn match_batch(
+pub(super) fn match_batch(
     messages: &[Message],
     assistant_index: usize,
 ) -> Result<Vec<Matched<'_>>, ResultSectionError> {
