@@ -665,8 +665,9 @@ impl CoreClientScreen {
                 execution.want_model(thread, run, live);
             }
         }
-        // The runs the Agents tab stacks or has open, not each finished one it offers. Only
-        // the open run's heading names a model: a stacked pane's does not.
+        // The runs the Agents tab stacks or has open, and those it lists of its lanes' threads,
+        // not each finished one of this thread it offers. Only the open run's heading names a
+        // model: a stacked pane's does not.
         for (thread, run) in subagents.shown_runs() {
             if execution.run_name(run).is_none() {
                 execution.want_name(thread.clone(), run.clone());

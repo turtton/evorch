@@ -1,0 +1,619 @@
+//! The lead's Agents tab over many open lanes with many subagents each, grandchildren and
+//! finished ones among them: the same runs in the list, the panes and the Finished band, named
+//! by their own names once the core gave them, and read no more than each needs. The core is
+//! scripted, and holds the name reads when a test says so.
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::*;
+use crate::core_client::features::execution::NAME_READS_IN_FLIGHT;
+use crate::core_client::subagent_panes::{Entry, Scope};
+
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// The runs of a world of many lanes, by what the lead's tab shows of them.
+struct Many {
+    lanes: Vec<Lane>,
+    subs: Vec<Sub>,
+    /// The runs of the open lanes that work or wait, with the lane thread that owns each.
+    running: BTreeMap<&'static str, &'static str>,
+    /// The runs of the open lanes that ended.
+    finished: BTreeMap<&'static str, &'static str>,
+    /// Runs of a closed lane, of another lead's lane, across threads or of no known parent.
+    hidden: BTreeSet<&'static str>,
+    roots: Vec<&'static str>,
+}
+
+impl Many {
+    fn shown(&self) -> BTreeMap<&'static str, &'static str> {
+        self.running
+            .iter()
+            .chain(&self.finished)
+            .map(|(run, thread)| (*run, *thread))
+            .collect()
+    }
+
+    fn name_of(&self, run: &str) -> String {
+        format!("Name {run}")
+    }
+}
+
+const KID_PHASES: [&str; 4] = ["running", "waiting_for_user", "done", "running"];
+
+/// `open` open lanes of thr-1, each with `kids` subagents of its root, two subagents under
+/// each of them and one more a level further down; a lane whose close stands and one of
+/// another lead, with subagents of their own; and, in the first lane's thread, a run whose
+/// parent is the root of the second's and one whose parent no run holds.
+fn many(open: usize, kids: usize) -> Many {
+    let mut world = Many {
+        lanes: Vec::new(),
+        subs: Vec::new(),
+        running: BTreeMap::new(),
+        finished: BTreeMap::new(),
+        hidden: BTreeSet::new(),
+        roots: Vec::new(),
+    };
+    let lane_of = |thread: String, root: String, closed: bool, lead: &'static str| Lane {
+        thread: leak(thread.clone()),
+        title: leak(format!("Many lane {thread}")),
+        root: leak(root),
+        phase: "running",
+        waiting_kind: None,
+        closed,
+        lead,
+    };
+    let mut lanes = Vec::new();
+    for index in 0..open {
+        lanes.push((
+            lane_of(
+                format!("thr-ag-m{index}"),
+                format!("mr{index}"),
+                false,
+                "thr-1",
+            ),
+            true,
+        ));
+    }
+    lanes.push((
+        lane_of("thr-ag-mc".into(), "mrc".into(), true, "thr-1"),
+        false,
+    ));
+    lanes.push((
+        lane_of("thr-olane-9".into(), "mrf".into(), false, "thr-7"),
+        false,
+    ));
+    for (lane, open) in lanes {
+        world.roots.push(lane.root);
+        let prefix = lane.root.trim_start_matches("mr");
+        let mut add = |id: String, parent: &'static str, phase: &'static str| {
+            let id = leak(id);
+            world.subs.push(sub(id, lane.thread, parent, "", phase));
+            if !open {
+                world.hidden.insert(id);
+            } else if matches!(phase, "done" | "failed" | "cancelled") {
+                world.finished.insert(id, lane.thread);
+            } else {
+                world.running.insert(id, lane.thread);
+            }
+            id
+        };
+        for kid in 0..kids {
+            let phase = KID_PHASES[kid % KID_PHASES.len()];
+            let kid_id = add(format!("m{prefix}-{kid}"), lane.root, phase);
+            for (grand, phase) in ["running", "done"].into_iter().enumerate() {
+                let grand_id = add(format!("m{prefix}-{kid}-{grand}"), kid_id, phase);
+                if kid == 0 && grand == 0 {
+                    add(format!("m{prefix}-0-0-0"), grand_id, "running");
+                }
+            }
+        }
+        world.lanes.push(lane);
+    }
+    if open >= 2 {
+        let thread = world.lanes[0].thread;
+        for (id, parent) in [("mx", world.lanes[1].root), ("mu", "ghost")] {
+            world.subs.push(sub(id, thread, parent, "", "running"));
+            world.hidden.insert(id);
+        }
+    }
+    for sub in &mut world.subs {
+        sub.name = leak(format!("Name {}", sub.id));
+    }
+    world
+}
+
+impl Screen {
+    fn many_screen(world: &Many) -> Screen {
+        world_screen(vec2(1440.0, 2400.0), &world.lanes, &world.subs)
+    }
+
+    fn state_runs(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let panes = &self.harness.state().subagents;
+        let owned = |entries: &[Entry]| {
+            entries
+                .iter()
+                .map(|entry| (entry.run.to_string(), entry.thread.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        (owned(panes.running()), owned(panes.finished()))
+    }
+
+    fn row_runs(&self) -> Vec<String> {
+        self.harness
+            .state()
+            .subagents
+            .list_view()
+            .rows
+            .iter()
+            .map(|row| row.run.to_string())
+            .collect()
+    }
+
+    /// The panes' headings the tab drew: the run named in `Transcript of …`.
+    fn pane_titles(&self) -> Vec<String> {
+        self.harness
+            .query_all_by_label_contains("Transcript of ")
+            .filter_map(|node| {
+                node.accesskit_node()
+                    .label()
+                    .and_then(|label| label.strip_prefix("Transcript of ").map(str::to_owned))
+            })
+            .collect()
+    }
+
+    fn holds(&self, run: &str) -> bool {
+        self.harness
+            .state()
+            .subagents
+            .holds(&RunId::new(run).unwrap())
+    }
+
+    /// The name reads asked of lane threads, in order.
+    fn lane_name_reads(&self) -> Vec<String> {
+        NAME_READS.with_borrow(|reads| {
+            reads
+                .iter()
+                .filter(|(_, target)| target.thread.as_str().starts_with("thr-ag-m"))
+                .map(|(_, target)| target.run.to_string())
+                .collect()
+        })
+    }
+
+    /// Answers every name read the scripted core held, with the names it gives.
+    fn answer_held_names(&mut self) -> usize {
+        let held = HELD_READS.take();
+        for (tag, target) in &held {
+            let reply = FeatureReply::Query(Ok(run_reply(target)));
+            self.shared
+                .lock()
+                .unwrap()
+                .features
+                .reply(FeatureId::Execution, *tag, reply);
+        }
+        held.len()
+    }
+
+    /// Settles until nothing is asked, keeping the history reads the tab sent.
+    fn settle_collecting_history(&mut self, world: &[Lane]) -> BTreeSet<(String, String)> {
+        let mut history = BTreeSet::new();
+        for _ in 0..6 {
+            let (_, others) = self.settle_agents_sending(world);
+            let before = history.len();
+            for action in others {
+                if let Action::History(thread, Some((run, _)), _) = action {
+                    history.insert((thread.to_string(), run.to_string()));
+                }
+            }
+            if history.len() == before {
+                break;
+            }
+        }
+        history
+    }
+
+    /// Opens the Finished dropdown of `count` candidates, all unread.
+    fn open_band(&mut self, count: usize) {
+        self.harness.get_by_label(&band_label(count, count)).click();
+        self.harness.run_steps(3);
+    }
+
+    /// What the band offers: the candidates' accessible names, with how each ended.
+    fn candidate_label(&self, name: &str) -> bool {
+        [", unread", ""].into_iter().any(|unread| {
+            self.harness
+                .query_by_label(&format!(
+                    "{name}, {}{unread}",
+                    phase_hint(ThreadRunPhase::Done)
+                ))
+                .is_some()
+        })
+    }
+}
+
+fn strings(runs: impl IntoIterator<Item = &'static str>) -> BTreeSet<String> {
+    runs.into_iter().map(str::to_owned).collect()
+}
+
+// Given: three open lanes of thr-1 with thirteen subagents each (grandchildren and a third
+//        level among them, some ended), a lane whose close stands, another lead's lane, a run
+//        whose parent is another lane's root and one whose parent nothing holds
+// When: the Agents tab is drawn on All, This thread and Lanes
+// Then: the rows, the stacked panes and the Finished candidates are the same runs: every
+//       subagent under a current root at any depth, once, placed by its own phase and read
+//       through the lane thread that owns it; no root and none of the others is in any of the
+//       three; Lanes lists them without the lead's own, This thread none of them
+#[test]
+fn many_lanes_show_every_descendant_once_in_the_list_the_panes_and_the_band() {
+    let world = many(3, 4);
+    assert!(world.shown().len() > 3 * NAME_READS_IN_FLIGHT);
+    let mut screen = Screen::many_screen(&world);
+    screen.settle_agents(&world.lanes);
+
+    for scope in [Scope::All, Scope::Lanes] {
+        screen.pick_scope(scope.label());
+        screen.settle_agents(&world.lanes);
+        let (running, finished) = screen.state_runs();
+        let owned = |expected: &BTreeMap<&'static str, &'static str>| -> BTreeMap<String, String> {
+            expected
+                .iter()
+                .map(|(run, thread)| ((*run).to_owned(), (*thread).to_owned()))
+                .collect()
+        };
+        assert_eq!(running, owned(&world.running), "{scope:?}: the panes");
+        assert_eq!(
+            finished,
+            owned(&world.finished),
+            "{scope:?}: the candidates"
+        );
+        let mut rows = screen.row_runs();
+        assert_eq!(
+            rows.len(),
+            world.shown().len(),
+            "{scope:?}: each run is one row"
+        );
+        rows.sort();
+        assert_eq!(
+            rows.into_iter().collect::<BTreeSet<_>>(),
+            strings(world.shown().keys().copied()),
+            "{scope:?}: the rows"
+        );
+        for hidden in world.hidden.iter().chain(&world.roots) {
+            assert!(
+                !running.contains_key(*hidden)
+                    && !finished.contains_key(*hidden)
+                    && !screen.row_runs().iter().any(|run| run == hidden),
+                "{scope:?}: {hidden} is shown"
+            );
+        }
+        assert_eq!(
+            screen.harness.state().subagents.finished().len(),
+            world.finished.len()
+        );
+        for lane in world
+            .lanes
+            .iter()
+            .filter(|lane| !lane.closed && lane.lead == "thr-1")
+        {
+            let count = world
+                .shown()
+                .values()
+                .filter(|thread| **thread == lane.thread)
+                .count();
+            assert_eq!(
+                screen.count(&format!("Lane · {}", lane.title)),
+                count,
+                "{scope:?}: each row says which lane it belongs to"
+            );
+        }
+        screen.open_band(world.finished.len());
+        for name in world.finished.keys().map(|run| world.name_of(run)) {
+            assert!(
+                screen.candidate_label(&name),
+                "{scope:?}: {name} is offered"
+            );
+        }
+        screen.harness.key_press(egui::Key::Escape);
+    }
+    let sample = "m0-0-0-0";
+    assert_eq!(world.running.get(sample), Some(&"thr-ag-m0"));
+
+    screen.pick_scope("This thread");
+    screen.settle_agents(&world.lanes);
+    let (running, finished) = screen.state_runs();
+    assert!(running.is_empty() && finished.is_empty());
+    assert!(screen.row_runs().is_empty());
+}
+
+// Given: the same world, and a core that holds the name reads
+// When: the tab is drawn, frames pass, and then the names are answered a few at a time
+// Then: while they are held, the list rows, the pane headings and the Finished candidates all
+//       say the run's id, never a lane's title, and no more than NAME_READS_IN_FLIGHT reads
+//       are out however many frames pass; each run is asked once, none of the roots or of the
+//       runs that are not shown is asked, and once answered the three places say the run's own
+//       name
+#[test]
+fn a_run_is_named_by_its_id_until_the_core_answers_and_asked_once() {
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    HOLD_NAMES.set(true);
+    screen.settle_agents(&world.lanes);
+    screen.harness.run_steps(6);
+    screen.settle_agents(&world.lanes);
+
+    assert_eq!(
+        NAME_READS.with_borrow(Vec::len),
+        NAME_READS_IN_FLIGHT,
+        "a full window of reads is out and no more"
+    );
+    for run in world.shown().keys() {
+        assert!(
+            screen.count(run) > 0,
+            "{run} is a row under its id before it is named"
+        );
+        assert_eq!(screen.count(&world.name_of(run)), 0, "{run}");
+    }
+    let titles = screen.pane_titles();
+    assert!(!titles.is_empty(), "panes are drawn");
+    assert!(
+        titles
+            .iter()
+            .all(|title| world.running.contains_key(title.as_str())),
+        "a pane's heading is the run's id: {titles:?}"
+    );
+    screen.open_band(world.finished.len());
+    for run in world.finished.keys() {
+        assert!(
+            screen.candidate_label(run),
+            "{run} is offered under its id before it is named"
+        );
+    }
+    screen.harness.key_press(egui::Key::Escape);
+    for lane in &world.lanes {
+        assert_eq!(screen.count(lane.title), 0, "a lane's title names no run");
+    }
+
+    let mut most = 0;
+    for _ in 0..40 {
+        let answered = screen.answer_held_names();
+        screen.settle_agents(&world.lanes);
+        most = most.max(HELD_READS.with_borrow(Vec::len));
+        if answered == 0 {
+            break;
+        }
+    }
+    assert!(
+        most <= NAME_READS_IN_FLIGHT,
+        "{most} reads were out at once"
+    );
+    let reads = screen.lane_name_reads();
+    assert_eq!(
+        reads.len(),
+        reads.iter().collect::<BTreeSet<_>>().len(),
+        "no run is asked twice"
+    );
+    assert_eq!(
+        reads.iter().cloned().collect::<BTreeSet<_>>(),
+        strings(world.shown().keys().copied()),
+        "exactly the shown runs are asked: no root, no hidden one"
+    );
+
+    for run in world.shown().keys() {
+        assert!(screen.count(&world.name_of(run)) > 0, "{run} is named");
+        assert_eq!(
+            screen.count(run),
+            0,
+            "{run} is not shown by its id any more"
+        );
+    }
+    let titles = screen.pane_titles();
+    assert!(
+        titles
+            .iter()
+            .all(|title| title.starts_with("Name ") && world.running.contains_key(&title[5..])),
+        "a pane's heading is the run's name: {titles:?}"
+    );
+    screen.open_band(world.finished.len());
+    for run in world.finished.keys() {
+        assert!(screen.candidate_label(&world.name_of(run)), "{run}");
+    }
+    screen.harness.key_press(egui::Key::Escape);
+
+    screen.pick_scope("This thread");
+    screen.settle_agents(&world.lanes);
+    screen.pick_scope("All");
+    screen.settle_agents(&world.lanes);
+    assert_eq!(
+        screen.lane_name_reads().len(),
+        reads.len(),
+        "a filter that comes back asks nothing again"
+    );
+}
+
+// Given: the same world, with the Agents tab behind the Working note tab
+// When: frames pass and the cache gains a subagent of an open lane, and then the Agents tab is
+//       brought to the front, and sent behind again with one more run
+// Then: nothing of the lanes' subagents is named or read while it is hidden; shown, it names
+//       each of them once; hidden again, the new run is not asked
+#[test]
+fn a_hidden_agents_tab_asks_for_no_names_and_no_history() {
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    screen.harness.get_by_label("Working note tab").click();
+    screen.harness.run_steps(3);
+    let history = screen.settle_collecting_history(&world.lanes);
+    let late = child("m0-late", "thr-ag-m0", "mr0", "", "running")["summary"].clone();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("m0-late".into(), view(late));
+    let more = screen.settle_collecting_history(&world.lanes);
+    assert!(screen.lane_name_reads().is_empty());
+    assert!(
+        history
+            .iter()
+            .chain(&more)
+            .all(|(thread, _)| thread == "thr-1"),
+        "{history:?}"
+    );
+
+    screen.harness.get_by_label("Agents tab").click();
+    screen.harness.run_steps(3);
+    let shown = screen.settle_collecting_history(&world.lanes);
+    let reads = screen.lane_name_reads();
+    assert_eq!(
+        reads.iter().cloned().collect::<BTreeSet<_>>(),
+        strings(world.shown().keys().copied().chain(["m0-late"]))
+    );
+    assert_eq!(reads.len(), world.shown().len() + 1);
+    assert!(shown.iter().any(|(thread, _)| thread == "thr-ag-m0"));
+
+    screen.harness.get_by_label("Working note tab").click();
+    screen.harness.run_steps(3);
+    let later = child("m1-late", "thr-ag-m1", "mr1", "", "running")["summary"].clone();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("m1-late".into(), view(later));
+    screen.settle_collecting_history(&world.lanes);
+    assert_eq!(
+        screen.lane_name_reads().len(),
+        reads.len(),
+        "hidden again, the new run is not asked"
+    );
+}
+
+// Given: the same world, drawn on All
+// When: history is read, a finished candidate is opened, and then the filter, a lane's close and
+//       a lane's root change take runs out of the scope
+// Then: history is read for the stacked panes' runs and the one open candidate only, each
+//       through its lane thread; a candidate that is only offered is not read; a run that left
+//       the scope is no longer held
+#[test]
+fn history_is_read_for_the_panes_and_the_one_open_candidate_and_let_go_with_the_scope() {
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    let history = screen.settle_collecting_history(&world.lanes);
+    let expected: BTreeSet<(String, String)> = world
+        .running
+        .iter()
+        .map(|(run, thread)| ((*thread).to_owned(), (*run).to_owned()))
+        .collect();
+    let lanes: BTreeSet<_> = history
+        .iter()
+        .filter(|(thread, _)| thread.starts_with("thr-ag-m"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        lanes, expected,
+        "the panes' runs, and no finished candidate"
+    );
+
+    let open = *world.finished.keys().next_back().unwrap();
+    let name = world.name_of(open);
+    let band = band_label(world.finished.len(), world.finished.len());
+    screen.harness.get_by_label(&band).click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label(&format!(
+            "{name}, {}, unread",
+            phase_hint(ThreadRunPhase::Done)
+        ))
+        .click();
+    screen.harness.run_steps(3);
+    let opened = screen.settle_collecting_history(&world.lanes);
+    assert_eq!(
+        opened
+            .iter()
+            .filter(|(thread, _)| thread.starts_with("thr-ag-m"))
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([(world.finished[open].to_owned(), open.to_owned())]),
+        "the open candidate is read alone"
+    );
+    assert!(screen.holds(open));
+    let other = world.finished.keys().find(|run| **run != open).unwrap();
+    assert!(!screen.holds(other), "an offered candidate is not held");
+
+    screen.pick_scope("This thread");
+    screen.settle_agents(&world.lanes);
+    for run in world.shown().keys() {
+        assert!(!screen.holds(run), "{run} left the scope with the filter");
+    }
+    screen.pick_scope("All");
+    screen.settle_agents(&world.lanes);
+    assert!(screen.holds("m0-0") && screen.holds("m2-0"));
+
+    let closed = Lane {
+        closed: true,
+        ..world.lanes[0]
+    };
+    announce(&mut screen, &closed);
+    let mut lanes = world.lanes.clone();
+    lanes[0] = closed;
+    screen.settle_agents(&lanes);
+    for (run, thread) in &world.running {
+        assert_eq!(
+            screen.holds(run),
+            *thread != "thr-ag-m0",
+            "{run}: a closed lane's runs are let go, the others kept"
+        );
+    }
+
+    let successor = Lane {
+        root: "mr1b",
+        ..world.lanes[1]
+    };
+    let mut root = child("mr1b", "thr-ag-m1", "x", "", "running")["summary"].clone();
+    root.as_object_mut().unwrap().remove("parent_run");
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("mr1b".into(), view(root));
+    lanes[1] = successor;
+    screen.settle_agents(&lanes);
+    for (run, thread) in &world.running {
+        assert_eq!(
+            screen.holds(run),
+            *thread == "thr-ag-m2",
+            "{run}: the old root's runs are let go when the root changes"
+        );
+    }
+}
+
+// Given: worlds of two lanes with two subagents each and of five lanes with six each
+// When: the tab is drawn
+// Then: the lead asks for the listing of its own thread only, the same listings in both: none
+//       is asked to find a lane's subagents, however many lanes and subagents there are
+#[test]
+fn no_listing_is_asked_to_find_a_lanes_subagents() {
+    let mut asked = Vec::new();
+    for (open, kids) in [(2, 2), (5, 6)] {
+        let world = many(open, kids);
+        let mut screen = Screen::many_screen(&world);
+        HOLD_NAMES.set(true);
+        screen.settle_agents(&world.lanes);
+        screen.harness.run_steps(4);
+        assert!(screen.row_runs().len() >= open * (kids + 2 * kids));
+        let listings = LIST_DETAILS.with_borrow(Clone::clone);
+        assert!(
+            listings.iter().all(|(thread, _)| thread == "thr-1"),
+            "{open} lanes: {listings:?}"
+        );
+        asked.push(listings);
+    }
+    assert_eq!(
+        asked[0], asked[1],
+        "the listings do not grow with the lanes"
+    );
+}

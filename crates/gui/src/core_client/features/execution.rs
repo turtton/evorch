@@ -66,7 +66,7 @@ use workbench_protocol::{
 /// How many name reads are in flight at once. One frame may run several passes, and each
 /// read is answered from the thread's whole run list, so the bound is on what is still
 /// unanswered rather than on what one pass asks.
-const NAME_READS_IN_FLIGHT: usize = 8;
+pub(crate) const NAME_READS_IN_FLIGHT: usize = 8;
 
 /// How many times one session asks for a run's name the core refused for a while (busy,
 /// draining, its storage away): a refusal that lasts leaves the tab untitled instead of
@@ -791,7 +791,7 @@ impl ExecutionFeature {
                     }
                 }
                 if show_lanes {
-                    lane_action = lane_rows::draw(ui, view);
+                    lane_action = lane_rows::draw(ui, view, &self.names);
                 }
                 tail_action = list_tail(ui, &tail);
             },
@@ -1272,7 +1272,7 @@ impl ExecutionFeature {
             }
             None if view.lanes => {
                 list_area(ui, "execution-lanes", &[], None, |ui| {
-                    if let Some(action) = lane_rows::draw(ui, view) {
+                    if let Some(action) = lane_rows::draw(ui, view, &self.names) {
                         self.agent_actions.push(action);
                     }
                 });

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::scope::{LaneSource, Placement, lane_root_placement};
+use super::scope::LaneSource;
 use super::*;
 use crate::core_client::features::lanes::LaneState;
 use workbench_protocol::lane_management::LaneManagementPolicy;
@@ -18,6 +18,12 @@ fn run(id: &str, thread: &str, parent: Option<&str>, phase: &str) -> RunSummary 
 fn waiting(id: &str, thread: &str, kind: Option<&str>) -> RunSummary {
     let mut summary = run(id, thread, None, "waiting_for_user");
     summary.waiting_kind = kind.map(|kind| serde_json::from_value(kind.into()).unwrap());
+    summary
+}
+
+fn waiting_child(id: &str, thread: &str, parent: &str, kind: &str) -> RunSummary {
+    let mut summary = run(id, thread, Some(parent), "waiting_for_user");
+    summary.waiting_kind = Some(serde_json::from_value(kind.into()).unwrap());
     summary
 }
 
@@ -68,6 +74,11 @@ fn closed(mut summary: LaneSummary) -> LaneSummary {
     summary
 }
 
+fn detached(mut summary: LaneSummary) -> LaneSummary {
+    summary.policy = LaneManagementPolicy::Detached;
+    summary
+}
+
 /// What the lanes directory holds, by lane thread.
 #[derive(Default)]
 struct Directory {
@@ -115,13 +126,18 @@ fn drawn_panes() -> SubagentPanes {
     panes
 }
 
-/// A lead `t1` with one subagent of its own, and lanes of every kind:
-/// - `l1`: working root `lr1` with a working subagent `lc1` and a finished one `lc1x`
-/// - `l2`: root `lr2` that waits for its next input
-/// - `l3`: root `lr3` that waits with no reason given
-/// - `l4`: root `lr4` that works, but whose close stands
-/// - `l5`: a lane of another lead, with a working root `lr5`
-/// - `l6`: a lane whose root `lr6` is done
+/// A lead `t1` with one subagent of its own, and lanes of every kind, each root with
+/// subagents under it:
+/// - `l1`: working root `lr1` with a working subagent `lc1` and a finished one `lc1x`; `lc1`
+///   holds a working subagent `lc1g`, which holds a finished one `lc1gx`
+/// - `l2`: root `lr2` that waits for its next input, with a working subagent `lc2`
+/// - `l3`: root `lr3` that waits with no reason, with a subagent `lc3` that waits for its
+///   next input; a run `lu3` whose parent is in no thread
+/// - `l4`: root `lr4` that works with a working subagent `lc4`, but whose close stands
+/// - `l5`: a lane of another lead, with a working root `lr5` and subagent `lc5`
+/// - `l6`: a lane whose root `lr6` is done, with a finished subagent `lc6`
+/// - `l7`: a lane that `t1` detached, with root `lr7` and a working subagent `lc7`
+/// - `lx`: a run of `l2` whose parent is `lr1`, a root of another thread
 fn fixture() -> (Cache, Directory) {
     let mut cache = cache(&[
         run("run-1", "t1", None, "running"),
@@ -129,11 +145,22 @@ fn fixture() -> (Cache, Directory) {
         run("lr1", "l1", None, "running"),
         run("lc1", "l1", Some("lr1"), "running"),
         run("lc1x", "l1", Some("lr1"), "done"),
+        run("lc1g", "l1", Some("lc1"), "running"),
+        run("lc1gx", "l1", Some("lc1g"), "done"),
         waiting("lr2", "l2", Some("turn_completed")),
+        run("lc2", "l2", Some("lr2"), "running"),
+        run("lx", "l2", Some("lr1"), "running"),
         waiting("lr3", "l3", None),
+        waiting_child("lc3", "l3", "lr3", "turn_completed"),
+        run("lu3", "l3", Some("ghost"), "running"),
         run("lr4", "l4", None, "running"),
+        run("lc4", "l4", Some("lr4"), "running"),
         run("lr5", "l5", None, "running"),
+        run("lc5", "l5", Some("lr5"), "running"),
         run("lr6", "l6", None, "done"),
+        run("lc6", "l6", Some("lr6"), "done"),
+        run("lr7", "l7", None, "running"),
+        run("lc7", "l7", Some("lr7"), "running"),
     ]);
     cache
         .threads
@@ -145,6 +172,7 @@ fn fixture() -> (Cache, Directory) {
         ("l4", "t1"),
         ("l5", "other"),
         ("l6", "t1"),
+        ("l7", "t1"),
     ] {
         cache.threads.insert(
             id.into(),
@@ -158,6 +186,7 @@ fn fixture() -> (Cache, Directory) {
         closed(lane("l4", "t1", Some("lr4"), 1)),
         lane("l5", "other", Some("lr5"), 1),
         lane("l6", "t1", Some("lr6"), 1),
+        detached(lane("l7", "t1", Some("lr7"), 1)),
     ]);
     (cache, directory)
 }
@@ -273,26 +302,30 @@ fn history_is_wanted_only_while_the_tab_is_drawn() {
 }
 
 // Given: a lead with its own subagent and lanes that are working, waiting for input, waiting
-//        with no reason, closed, another lead's and done
+//        with no reason, closed, another lead's, done and detached, every root with subagents
 // When: the tab is on All, then This thread, then Lanes
-// Then: All is the union; This thread has the lead's own subagent only; Lanes has the current
-//       roots of the lanes that are open and its lead's, never a lane's subagent, and the
-//       close and the other lead's lane hide their roots from every part
+// Then: All is the union; This thread has the lead's own subagent only; Lanes has the
+//       subagents of the open lanes of the lead at every depth, never a root, and the close,
+//       the other lead's lane and the detach hide theirs from every part; the runs of another
+//       thread's edge and of no known parent are in none
 #[test]
 fn the_filter_chooses_what_the_list_the_band_and_the_panes_show() {
     let (cache, directory) = fixture();
     let mut panes = drawn_panes();
     sync(&mut panes, "t1", &cache, &directory);
     assert_eq!(panes.scope(), Scope::All);
-    assert_eq!(entries(panes.running()), ["lr1", "lr3", "run-1a"]);
-    assert_eq!(entries(panes.finished()), ["lr6"]);
+    assert_eq!(
+        entries(panes.running()),
+        ["lc1", "lc1g", "lc2", "lc3", "run-1a"]
+    );
+    assert_eq!(entries(panes.finished()), ["lc6", "lc1x", "lc1gx"]);
     let rows: Vec<_> = panes
         .list_view()
         .rows
         .iter()
         .map(|row| row.run.as_str())
         .collect();
-    assert_eq!(rows, ["lr1", "lr2", "lr3", "lr6"]);
+    assert_eq!(rows, ["lc1", "lc1g", "lc1gx", "lc1x", "lc2", "lc3", "lc6"]);
     assert!(panes.list_view().local && panes.list_view().lanes);
 
     panes.set_scope(Scope::ThisThread);
@@ -302,15 +335,37 @@ fn the_filter_chooses_what_the_list_the_band_and_the_panes_show() {
 
     panes.set_scope(Scope::Lanes);
     sync(&mut panes, "t1", &cache, &directory);
-    assert_eq!(entries(panes.running()), ["lr1", "lr3"]);
-    assert_eq!(entries(panes.finished()), ["lr6"]);
+    assert_eq!(entries(panes.running()), ["lc1", "lc1g", "lc2", "lc3"]);
+    assert_eq!(entries(panes.finished()), ["lc6", "lc1x", "lc1gx"]);
     assert!(!panes.list_view().local && panes.list_view().lanes);
-    assert!(panes.running().iter().all(|entry| entry.external));
-    assert_eq!(
-        panes.owner(&RunId::new("lr1").unwrap()).unwrap().as_str(),
-        "l1"
+    assert!(
+        panes
+            .running()
+            .iter()
+            .chain(panes.finished())
+            .all(|entry| entry.external)
     );
-    assert_eq!(panes.title(&RunId::new("lr1").unwrap()), Some("Lane l1"));
+    for (run, owner) in [
+        ("lc1", "l1"),
+        ("lc1g", "l1"),
+        ("lc1gx", "l1"),
+        ("lc6", "l6"),
+    ] {
+        assert_eq!(
+            panes.owner(&RunId::new(run).unwrap()).unwrap().as_str(),
+            owner,
+            "{run} is read through the lane thread that owns it"
+        );
+    }
+    let lane_of = |run: &str| {
+        panes
+            .list_view()
+            .rows
+            .iter()
+            .find(|row| row.run.as_str() == run)
+            .map(|row| (row.thread.as_str(), row.lane.as_str()))
+    };
+    assert_eq!(lane_of("lc1g"), Some(("l1", "Lane l1")));
 }
 
 // Given: a lane thread opened directly, one whose close stands among them
@@ -325,8 +380,8 @@ fn a_lane_thread_shows_its_own_subagents_whatever_the_filter_and_its_close() {
         let mut panes = drawn_panes();
         panes.set_scope(scope);
         sync(&mut panes, "l1", &cache, &directory);
-        assert_eq!(entries(panes.running()), ["lc1"], "{scope:?}");
-        assert_eq!(entries(panes.finished()), ["lc1x"], "{scope:?}");
+        assert_eq!(entries(panes.running()), ["lc1", "lc1g"], "{scope:?}");
+        assert_eq!(entries(panes.finished()), ["lc1x", "lc1gx"], "{scope:?}");
         assert!(!panes.list_view().filter && !panes.list_view().lanes);
         assert!(
             panes
@@ -337,100 +392,160 @@ fn a_lane_thread_shows_its_own_subagents_whatever_the_filter_and_its_close() {
         );
     }
 
-    let mut cache = cache;
-    cache
-        .runs
-        .insert("lc4".into(), run("lc4", "l4", Some("lr4"), "running"));
-    cache
-        .runs
-        .insert("lc4x".into(), run("lc4x", "l4", Some("lr4"), "done"));
     let mut panes = drawn_panes();
     sync(&mut panes, "l4", &cache, &directory);
     assert_eq!(entries(panes.running()), ["lc4"]);
-    assert_eq!(entries(panes.finished()), ["lc4x"]);
 }
 
-// Given: a lane's root that runs, waits with no reason, waits for its next input, waits for
-//        an answer, runs again and ends
-// When: its phase and reason change under the lead's view
-// Then: it is a pane, a pane, in the list only, in the list only, a pane and finished; a
-//       change of the reason with the phase unchanged is followed
+// Given: a lane's subagents under a root that runs, waits with no reason, waits for its next
+//        input, waits for an answer and ends
+// When: the root's phase and reason change under the lead's view
+// Then: the subagents stay panes whatever the root waits for, and stay as they are when the
+//       root ends: each is placed by its own phase, and the root is never shown
 #[test]
-fn a_lane_root_is_in_the_list_only_while_it_waits_for_the_person() {
-    let mut run_of = run("lr1", "l1", None, "running");
-    assert_eq!(lane_root_placement(&run_of), Placement::Pane);
-    run_of = waiting("lr1", "l1", None);
-    assert_eq!(lane_root_placement(&run_of), Placement::Pane);
-    run_of = waiting("lr1", "l1", Some("turn_completed"));
-    assert_eq!(lane_root_placement(&run_of), Placement::ListOnly);
-    run_of = waiting("lr1", "l1", Some("blocking_questions"));
-    assert_eq!(lane_root_placement(&run_of), Placement::ListOnly);
-    run_of = run("lr1", "l1", None, "waiting_for_approval");
-    assert_eq!(lane_root_placement(&run_of), Placement::Pane);
-    run_of = run("lr1", "l1", None, "done");
-    assert_eq!(lane_root_placement(&run_of), Placement::Finished);
-
+fn a_subagent_is_placed_by_its_own_phase_not_its_roots_wait() {
     let (mut cache, directory) = fixture();
     let mut panes = drawn_panes();
-    sync(&mut panes, "t1", &cache, &directory);
-    assert!(!entries(panes.running()).contains(&"lr2"));
-    assert!(!entries(panes.finished()).contains(&"lr2"));
-    assert!(
-        panes
-            .list_view()
-            .rows
-            .iter()
-            .any(|row| row.run.as_str() == "lr2")
-    );
+    for (phase, kind) in [
+        ("running", None),
+        ("waiting_for_user", None),
+        ("waiting_for_user", Some("turn_completed")),
+        ("waiting_for_user", Some("blocking_questions")),
+        ("waiting_for_approval", None),
+        ("done", None),
+    ] {
+        let mut root = run("lr1", "l1", None, phase);
+        root.waiting_kind = kind.map(|kind| serde_json::from_value(kind.into()).unwrap());
+        cache.runs.insert("lr1".into(), root);
+        sync(&mut panes, "t1", &cache, &directory);
+        assert!(
+            entries(panes.running()).contains(&"lc1"),
+            "{phase} {kind:?}: the working subagent stays a pane"
+        );
+        assert!(entries(panes.finished()).contains(&"lc1x"));
+        assert!(
+            !entries(panes.running())
+                .iter()
+                .chain(&entries(panes.finished()))
+                .any(|run| *run == "lr1"),
+            "{phase} {kind:?}: the root is not shown"
+        );
+    }
 
-    cache.runs.get_mut("lr2").unwrap().waiting_kind = None;
-    sync(&mut panes, "t1", &cache, &directory);
-    assert!(entries(panes.running()).contains(&"lr2"));
-
-    cache.runs.insert(
-        "lr2".into(),
-        waiting("lr2", "l2", Some("blocking_questions")),
-    );
-    sync(&mut panes, "t1", &cache, &directory);
-    assert!(!entries(panes.running()).contains(&"lr2"));
+    // `lc3` waits for its next input under a root that waits with no reason: a pane, as its own
+    // phase says.
+    assert!(entries(panes.running()).contains(&"lc3"));
 
     cache
         .runs
-        .insert("lr2".into(), run("lr2", "l2", None, "done"));
+        .insert("lc1".into(), run("lc1", "l1", Some("lr1"), "done"));
     sync(&mut panes, "t1", &cache, &directory);
-    assert!(entries(panes.finished()).contains(&"lr2"));
+    assert!(entries(panes.finished()).contains(&"lc1"));
+    assert!(!entries(panes.running()).contains(&"lc1"));
+    assert!(
+        entries(panes.running()).contains(&"lc1g"),
+        "a grandchild is placed by its own phase, not its parent's"
+    );
 }
 
 // Given: the lead's view of a lane that the lead closes, and the close lifted again
 // When: the directory entry changes under the tab
-// Then: the root leaves the list, the band and the panes, and comes back with the state its run
-//       has then
+// Then: the lane's subagents leave the list, the band and the panes, and come back with the
+//       state their runs have then
 #[test]
-fn a_close_hides_a_lane_root_until_it_is_lifted() {
+fn a_close_hides_a_lanes_subagents_until_it_is_lifted() {
     let (cache, mut directory) = fixture();
     let mut panes = drawn_panes();
     sync(&mut panes, "t1", &cache, &directory);
-    assert!(entries(panes.running()).contains(&"lr1"));
+    assert!(entries(panes.running()).contains(&"lc1"));
 
     let lifted = directory.lanes.get(&thread("l1")).unwrap().clone();
     directory.lanes.insert(thread("l1"), closed(lifted.clone()));
     let released = sync(&mut panes, "t1", &cache, &directory);
-    assert!(!entries(panes.running()).contains(&"lr1"));
+    for run in ["lc1", "lc1g"] {
+        assert!(!entries(panes.running()).contains(&run));
+        assert!(
+            ids(&released).contains(&run),
+            "{run}: its pane's history is let go"
+        );
+    }
     assert!(
         panes
             .list_view()
             .rows
             .iter()
-            .all(|row| row.run.as_str() != "lr1")
+            .all(|row| row.thread.as_str() != "l1")
     );
-    assert!(
-        ids(&released).contains(&"lr1"),
-        "its pane's history is let go"
-    );
+    assert!(!entries(panes.finished()).contains(&"lc1x"));
 
     directory.lanes.insert(thread("l1"), lifted);
     sync(&mut panes, "t1", &cache, &directory);
-    assert!(entries(panes.running()).contains(&"lr1"));
+    assert!(entries(panes.running()).contains(&"lc1g"));
+    assert!(entries(panes.finished()).contains(&"lc1x"));
+}
+
+// Given: a lane whose root the directory names `lr1`, and the lane read again after it changed
+//        its root to `lr1b`, which holds subagents of its own
+// When: the directory names the new root
+// Then: the subagents of the old root, which the cache still holds, are in no part, and those
+//       of the new root are; a root the projection does not hold for that lane shows nothing
+//       until it does
+#[test]
+fn only_the_current_roots_subagents_are_shown() {
+    let (mut cache, mut directory) = fixture();
+    cache
+        .runs
+        .insert("lr1b".into(), run("lr1b", "l1", None, "running"));
+    cache
+        .runs
+        .insert("lc1b".into(), run("lc1b", "l1", Some("lr1b"), "running"));
+    let mut panes = drawn_panes();
+    directory
+        .lanes
+        .insert(thread("l1"), lane("l1", "t1", Some("lr1b"), 2));
+    sync(&mut panes, "t1", &cache, &directory);
+    assert!(entries(panes.running()).contains(&"lc1b"));
+    for old in ["lc1", "lc1g"] {
+        assert!(!entries(panes.running()).contains(&old), "{old}");
+    }
+    assert!(!entries(panes.finished()).contains(&"lc1x"));
+    assert!(!entries(panes.finished()).contains(&"lc1gx"));
+
+    // The directory names a root the projection does not hold yet: nothing is guessed.
+    directory
+        .lanes
+        .insert(thread("l1"), lane("l1", "t1", Some("lr1c"), 3));
+    sync(&mut panes, "t1", &cache, &directory);
+    assert!(
+        panes
+            .list_view()
+            .rows
+            .iter()
+            .all(|row| row.thread.as_str() != "l1")
+    );
+    assert!(!entries(panes.running()).contains(&"lc1b"));
+}
+
+// Given: a root that the directory names, which the projection holds with a parent
+// When: the tab follows the lead
+// Then: nothing under it is shown: a root is confirmed as the lane thread's parentless run
+//       before anything is read under it
+#[test]
+fn a_root_that_is_not_parentless_in_its_lane_shows_nothing_under_it() {
+    let (mut cache, directory) = fixture();
+    cache
+        .runs
+        .insert("lr6".into(), run("lr6", "l6", Some("elsewhere"), "done"));
+    let mut panes = drawn_panes();
+    sync(&mut panes, "t1", &cache, &directory);
+    assert!(!entries(panes.finished()).contains(&"lc6"));
+
+    let (mut cache, directory) = fixture();
+    cache
+        .runs
+        .insert("lr6".into(), run("lr6", "other", None, "done"));
+    sync(&mut panes, "t1", &cache, &directory);
+    assert!(!entries(panes.finished()).contains(&"lc6"));
 }
 
 // Given: lanes the directory has not read yet, one the core refused, and one read before
@@ -448,7 +563,7 @@ fn unread_lanes_are_asked_for_and_a_failed_one_is_kept_apart() {
     let view = panes.list_view();
     assert_eq!(view.reading, 1);
     assert_eq!(view.failed, [thread("l3")]);
-    assert!(view.rows.iter().any(|row| row.run.as_str() == "lr1"));
+    assert!(view.rows.iter().any(|row| row.run.as_str() == "lc1"));
     let intents = panes.take_intents();
     assert_eq!(intents.len(), 1);
     assert!(matches!(&intents[0], LaneIntent::Lookup { thread: t, .. } if t.as_str() == "l2"));

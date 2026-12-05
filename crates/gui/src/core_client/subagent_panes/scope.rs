@@ -1,17 +1,17 @@
 //! Which runs the Agents tab shows, decided once a frame from the projection and the lanes
 //! directory, and handed to the list, the Finished band and the stacked panes alike.
 //!
-//! A lead thread shows its own subagents (this thread) and the current root run of each lane
-//! it manages that was not closed (lanes), as the filter at the top of the tab chooses. A lane
-//! thread opened directly shows its own subagents whatever the filter says and whether or not
-//! its close stands: the close hides a lane's root from its lead's view only.
+//! A lead thread shows its own subagents (this thread) and the subagents, at any depth, of the
+//! current root run of each lane it manages that was not closed (lanes), as the filter at the
+//! top of the tab chooses. The root itself is not shown, nor is anything under a root the lane
+//! left behind. A lane thread opened directly shows its own subagents whatever the filter says
+//! and whether or not its close stands: the close hides a lane's subagents from its lead's
+//! view only.
 use std::collections::{BTreeMap, BTreeSet};
 
 use workbench_protocol::ids::{ProjectId, RunId, ThreadId};
 use workbench_protocol::namespaces::lanes::LaneSummary;
-use workbench_protocol::views::{
-    RunPhase, RunRole, RunSummary, RunWaitingKind, ThreadPlanProgress,
-};
+use workbench_protocol::views::{RunPhase, RunRole, RunSummary, RunWaitingKind};
 
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::{LaneIntent, LaneState, LanesFeature};
@@ -21,12 +21,12 @@ use crate::theme::tokens::ThreadRunPhase;
 /// Which of a lead thread's runs the tab shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
-    /// This thread's subagents and the lanes' current roots.
+    /// This thread's subagents and those under the lanes' current roots.
     #[default]
     All,
     /// This thread's own subagents.
     ThisThread,
-    /// The current root of each open lane the thread manages.
+    /// The subagents under the current root of each open lane the thread manages.
     Lanes,
 }
 
@@ -48,17 +48,18 @@ impl Scope {
 pub struct Entry {
     pub run: RunId,
     pub thread: ThreadId,
-    /// The current root of a lane, seen from the lead that manages it.
+    /// A run of a lane thread, seen from the lead that manages it.
     pub external: bool,
 }
 
-/// The current root run of a lane, as a row of the list.
+/// A subagent under the current root of an open lane, as a row of the list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaneRow {
+    /// The lane thread that owns the run.
     pub thread: ThreadId,
     pub project: ProjectId,
-    /// The lane thread's title; the run's id while that is empty.
-    pub title: String,
+    /// The lane thread's title; its id while that is empty.
+    pub lane: String,
     pub run: RunId,
     pub role: RunRole,
     pub phase: RunPhase,
@@ -66,9 +67,6 @@ pub struct LaneRow {
     /// The phase as the GUI tells it apart: a run that asks a question is told from one that
     /// waits.
     pub shown: ThreadRunPhase,
-    /// The direct subagents of the root that the projection holds.
-    pub children: usize,
-    pub plan: Option<ThreadPlanProgress>,
 }
 
 /// What was pressed on the lanes' part of the list.
@@ -90,7 +88,7 @@ pub struct ListView {
     pub filter: bool,
     /// The thread's own subagents (and learning jobs) are listed.
     pub local: bool,
-    /// The lanes' roots are listed.
+    /// The subagents under the lanes' roots are listed.
     pub lanes: bool,
     pub rows: Vec<LaneRow>,
     /// Lanes of the thread not read yet.
@@ -136,17 +134,6 @@ pub const fn role_name(role: RunRole) -> &'static str {
     }
 }
 
-/// Where a run is shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
-    /// A stacked pane.
-    Pane,
-    /// The list only: it waits for its next input, or for an answer.
-    ListOnly,
-    /// The Finished band.
-    Finished,
-}
-
 /// Whether `phase` is one of a run that works or waits: it is stacked as a pane. The
 /// others ended, and are offered in the band.
 pub const fn is_running(phase: RunPhase) -> bool {
@@ -159,22 +146,6 @@ pub const fn is_running(phase: RunPhase) -> bool {
     )
 }
 
-/// Where the current root of a lane is shown, from its phase and the reason the core gave for
-/// a wait. A wait with no reason (a root that waits for its subagents) keeps its pane; the
-/// reasons that mean the root only waits for the person leave it in the list.
-pub const fn lane_root_placement(run: &RunSummary) -> Placement {
-    match run.phase {
-        RunPhase::Pending | RunPhase::Running | RunPhase::WaitingForApproval => Placement::Pane,
-        RunPhase::WaitingForUser => match run.waiting_kind {
-            None | Some(RunWaitingKind::ProviderCapacity) => Placement::Pane,
-            Some(RunWaitingKind::TurnCompleted | RunWaitingKind::BlockingQuestions) => {
-                Placement::ListOnly
-            }
-        },
-        RunPhase::Done | RunPhase::Failed | RunPhase::Cancelled => Placement::Finished,
-    }
-}
-
 /// The frame's decision.
 #[derive(Debug, Default)]
 pub struct Resolved {
@@ -183,8 +154,6 @@ pub struct Resolved {
     pub list: ListView,
     /// The lanes to look up again, as intents for the lanes feature.
     pub intents: Vec<LaneIntent>,
-    /// The title of each lane root shown, in the place of a run's own name.
-    pub titles: BTreeMap<RunId, String>,
 }
 
 /// Decides what `selected` shows under `scope`.
@@ -246,13 +215,9 @@ pub fn resolve(
         }
     }
 
-    let mut open_roots: BTreeMap<&RunId, &ThreadId> = BTreeMap::new();
-    for (thread, (_, _, summary)) in &managed {
-        if let (None, Some(root)) = (&summary.current_close, &summary.root_run) {
-            open_roots.insert(root, thread);
-        }
-    }
-    let mut children: BTreeMap<&RunId, usize> = BTreeMap::new();
+    // Only the runs of the lanes the lead manages are indexed, so the cost of following the
+    // roots grows with those lanes, not with every run the projection holds.
+    let mut children: BTreeMap<(&ThreadId, &RunId), Vec<&RunSummary>> = BTreeMap::new();
     let mut parentless: BTreeMap<&ThreadId, Vec<&RunSummary>> = BTreeMap::new();
     for run in cache.runs.values() {
         match &run.parent_run {
@@ -268,10 +233,8 @@ pub fn resolve(
                     out.finished.push(entry);
                 }
             }
-            Some(parent) if remote => {
-                if open_roots.get(parent) == Some(&&run.thread) {
-                    *children.entry(parent).or_default() += 1;
-                }
+            Some(parent) if remote && managed.contains_key(&run.thread) => {
+                children.entry((&run.thread, parent)).or_default().push(run);
             }
             None if remote && managed.contains_key(&run.thread) => {
                 parentless.entry(&run.thread).or_default().push(run);
@@ -304,47 +267,68 @@ pub fn resolve(
         let (None, Some(root)) = (&summary.current_close, &summary.root_run) else {
             continue;
         };
-        let Some(run) = cache
+        // A root the projection does not confirm as this lane's parentless run is not guessed
+        // at: nothing is shown under it until the directory and the projection agree.
+        if !cache
             .runs
             .get(root.as_str())
-            .filter(|run| &run.thread == *thread && run.parent_run.is_none())
-        else {
+            .is_some_and(|run| &run.thread == *thread && run.parent_run.is_none())
+        {
             continue;
-        };
-        let title = if title.is_empty() {
-            run.id.as_str().to_owned()
+        }
+        let lane = if title.is_empty() {
+            thread.as_str().to_owned()
         } else {
             (*title).to_owned()
         };
-        out.titles.insert(run.id.clone(), title.clone());
-        out.list.rows.push(LaneRow {
-            thread: (*thread).clone(),
-            project: (*project).clone(),
-            title,
-            run: run.id.clone(),
-            role: run.role,
-            phase: run.phase,
-            waiting_kind: run.waiting_kind,
-            shown: run_phase(run),
-            children: children.get(&run.id).copied().unwrap_or(0),
-            plan: cache
-                .threads
-                .get(thread.as_str())
-                .and_then(|thread| thread.plan_progress),
-        });
-        let entry = Entry {
-            run: run.id.clone(),
-            thread: (*thread).clone(),
-            external: true,
-        };
-        match lane_root_placement(run) {
-            Placement::Pane => out.running.push(entry),
-            Placement::Finished => out.finished.push(entry),
-            Placement::ListOnly => {}
+        for run in descendants(&children, thread, root) {
+            out.list.rows.push(LaneRow {
+                thread: (*thread).clone(),
+                project: (*project).clone(),
+                lane: lane.clone(),
+                run: run.id.clone(),
+                role: run.role,
+                phase: run.phase,
+                waiting_kind: run.waiting_kind,
+                shown: run_phase(run),
+            });
+            let entry = Entry {
+                run: run.id.clone(),
+                thread: (*thread).clone(),
+                external: true,
+            };
+            if is_running(run.phase) {
+                out.running.push(entry);
+            } else {
+                out.finished.push(entry);
+            }
         }
     }
 
     out.running.sort_by(|a, b| a.run.cmp(&b.run));
     out.finished.sort_by(|a, b| b.run.cmp(&a.run));
     out
+}
+
+/// Every run under `root` in `thread`, at any depth and each once, by run id. `root` itself is
+/// not among them. Only the edges inside the thread are followed, and a run met again (a cycle
+/// the projection should not hold) is not followed twice.
+fn descendants<'a>(
+    children: &BTreeMap<(&'a ThreadId, &'a RunId), Vec<&'a RunSummary>>,
+    thread: &'a ThreadId,
+    root: &'a RunId,
+) -> Vec<&'a RunSummary> {
+    let mut seen = BTreeSet::from([root]);
+    let mut found = Vec::new();
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        for run in children.get(&(thread, parent)).into_iter().flatten() {
+            if seen.insert(&run.id) {
+                found.push(*run);
+                pending.push(&run.id);
+            }
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
 }
