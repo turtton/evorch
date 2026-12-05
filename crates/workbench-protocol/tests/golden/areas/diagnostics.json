@@ -1,4 +1,16 @@
 {
+  "query/diagnostics/get_context_message": {
+    "payload": {
+      "payload": {
+        "index": 1,
+        "operation_id": "op-8",
+        "run": "run-1",
+        "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "type": "get_context_message"
+    },
+    "type": "diagnostics"
+  },
   "query/diagnostics/get_diagnostics_operation": {
     "payload": {
       "payload": {
@@ -176,6 +188,7 @@
               }
             ],
             "selected_model": "openai/gpt",
+            "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "tools": [
               "read"
             ],
@@ -196,6 +209,31 @@
         }
       },
       "type": "context"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/context_message": {
+    "payload": {
+      "payload": {
+        "data": {
+          "index": 1,
+          "role": "tool_result",
+          "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "text": {
+            "text": "[image image/png]",
+            "total_bytes": 17,
+            "truncated": false
+          }
+        },
+        "operation": {
+          "operation_id": "op-1",
+          "revision": "2",
+          "state": {
+            "type": "ready"
+          }
+        }
+      },
+      "type": "context_message"
     },
     "type": "diagnostics"
   },

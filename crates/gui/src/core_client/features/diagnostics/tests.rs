@@ -545,6 +545,9 @@ fn add_run(screen: &mut Harness<'_, Screen>, id: &str, parent: Option<&str>, rol
     screen.state_mut().cache.runs.insert(id.into(), run);
 }
 
+/// The checkpoint the context fixture names.
+const SNAPSHOT_REF: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 fn context_reply(
     get: &GetRunContext,
     messages: Vec<ContextMessage>,
@@ -580,6 +583,7 @@ fn context_reply(
                 enabled: true,
                 threshold_percent: 75,
             },
+            snapshot_ref: SNAPSHOT_REF.into(),
         },
         messages: Page {
             items: messages,
@@ -1234,6 +1238,8 @@ fn the_cost_of_today_in_the_footer_stays_recorded() {
 }
 
 mod analysis_tests;
+
+mod context_body_tests;
 
 mod filter_tests;
 

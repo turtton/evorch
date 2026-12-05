@@ -2430,3 +2430,323 @@ mod measured_size {
         assert_eq!(measured_of(rows, "m").measured.unwrap().tokens, 1);
     }
 }
+
+mod message_bodies {
+    use super::*;
+    use providers::{ContentBlock, Message, Role, ToolResultContent};
+    use workbench_protocol::namespaces::diagnostics::{
+        ContextMessageBody, GetContextMessage, MAX_TEXT_BYTES, RunContextOverview,
+    };
+
+    fn message(role: Role, content: Vec<ContentBlock>) -> Message {
+        Message { role, content }
+    }
+
+    fn text(role: Role, text: &str) -> Message {
+        message(role, vec![ContentBlock::Text { text: text.into() }])
+    }
+
+    /// Saves `messages` as the checkpoint of run `id` and returns the run id.
+    fn save(w: &World, id: u64, messages: &[Message]) -> String {
+        let run = runtime::RunId::new(id).to_string();
+        let mut record = run_row(&run, None, "fixture-thread");
+        record.config_json = serde_json::json!({
+            "role": "Worker", "interactive": false, "keep_alive": false,
+            "load_skills": [], "restorable": false,
+        })
+        .to_string();
+        record.messages_json = serde_json::to_string(messages).unwrap();
+        record.updated_at_ns = i64::try_from(messages.len()).unwrap();
+        w.store.handle().upsert_run_context(&record).unwrap();
+        run
+    }
+
+    fn overview(w: &World, id: &str, run: &str) -> RunContextOverview {
+        w.read(|| context(w, id, run, PageRequest::default()))
+            .data
+            .expect("the context is read")
+            .overview
+    }
+
+    fn ask(
+        w: &World,
+        id: &str,
+        run: &str,
+        snapshot_ref: &str,
+        index: u32,
+    ) -> Result<ReadOutcome<ContextMessageBody>, WorkbenchError> {
+        match w.query(Query::Diagnostics(DiagnosticsQuery::GetContextMessage(
+            GetContextMessage {
+                operation_id: operation(id),
+                run: RunId::new(run).unwrap(),
+                snapshot_ref: snapshot_ref.into(),
+                index,
+            },
+        )))? {
+            QueryReply::Diagnostics(DiagnosticsReply::ContextMessage(outcome)) => Ok(*outcome),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn body(w: &World, id: &str, run: &str, snapshot_ref: &str, index: u32) -> ContextMessageBody {
+        w.read(|| ask(w, id, run, snapshot_ref, index))
+            .data
+            .expect("the body is read")
+    }
+
+    fn failure(w: &World, id: &str, run: &str, snapshot_ref: &str, index: u32) -> ErrorCode {
+        let outcome = w.read(|| ask(w, id, run, snapshot_ref, index));
+        assert!(outcome.data.is_none(), "{outcome:?}");
+        match outcome.operation.state {
+            OperationState::Failed { code } => code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Given: a text of three-byte characters longer than the reply bound, so the bound falls inside a character
+    // When: its body is read / Then: the cut is on a character boundary and the whole size is told
+    #[test]
+    fn a_body_is_cut_at_the_reply_bound_on_a_character_boundary() {
+        let w = diagnostics_world();
+        let long = "あ".repeat(30_000);
+        let run = save(
+            &w,
+            101,
+            &[text(Role::User, "short"), text(Role::Assistant, &long)],
+        );
+        let snapshot_ref = overview(&w, "o", &run).snapshot_ref;
+
+        let short = body(&w, "b0", &run, &snapshot_ref, 0);
+        assert_eq!(
+            (short.text.text.as_str(), short.text.truncated),
+            ("short", false)
+        );
+        assert_eq!((short.index, short.role), (0, ContextMessageRole::User));
+
+        let cut = body(&w, "b1", &run, &snapshot_ref, 1);
+        assert_eq!(cut.role, ContextMessageRole::Assistant);
+        assert!(cut.text.truncated);
+        assert_eq!(cut.text.total_bytes, 90_000);
+        assert!(cut.text.text.len() <= MAX_TEXT_BYTES);
+        assert_eq!(
+            cut.text.text.len() % 3,
+            0,
+            "no character is split: {} bytes",
+            cut.text.text.len()
+        );
+        assert!(long.starts_with(&cut.text.text));
+        cut.validate().unwrap();
+    }
+
+    // Given: a message that holds a credential-shaped string, a tool call, an image and a tool result with an image
+    // When: the bodies are read / Then: no secret and no image payload is in any reply
+    #[test]
+    fn a_body_carries_no_secret_and_no_image_payload() {
+        let w = diagnostics_world();
+        let secret = format!("ghp_{}", "D".repeat(36));
+        let payload = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+        let run = save(
+            &w,
+            102,
+            &[
+                text(Role::User, &format!("my token is {secret} please keep it")),
+                message(
+                    Role::Assistant,
+                    vec![ContentBlock::ToolUse {
+                        id: "call-1".into(),
+                        name: "read".into(),
+                        input: serde_json::json!({"path": "src/lib.rs"}),
+                    }],
+                ),
+                message(
+                    Role::User,
+                    vec![ContentBlock::Image {
+                        media_type: "image/png".into(),
+                        data: payload.into(),
+                    }],
+                ),
+                message(
+                    Role::User,
+                    vec![ContentBlock::ToolResult {
+                        tool_call_id: "call-1".into(),
+                        content: vec![
+                            ToolResultContent::Text {
+                                text: "file contents".into(),
+                            },
+                            ToolResultContent::Image {
+                                media_type: "image/jpeg".into(),
+                                data: payload.into(),
+                                source: None,
+                            },
+                        ],
+                        is_error: false,
+                    }],
+                ),
+            ],
+        );
+        let snapshot_ref = overview(&w, "o", &run).snapshot_ref;
+        let mut wire = String::new();
+        let mut bodies = vec![];
+        for index in 0..4 {
+            let one = body(&w, &format!("b{index}"), &run, &snapshot_ref, index);
+            wire.push_str(&serde_json::to_string(&one).unwrap());
+            bodies.push(one);
+        }
+        assert!(
+            bodies[0].text.text.starts_with("my token is "),
+            "{:?}",
+            bodies[0]
+        );
+        assert!(bodies[0].text.text.ends_with(" please keep it"));
+        assert!(!wire.contains(&secret), "{wire}");
+        assert!(!wire.contains(payload), "{wire}");
+        assert!(
+            bodies[1].text.text.starts_with("→ read "),
+            "{:?}",
+            bodies[1]
+        );
+        assert!(bodies[1].text.text.contains("src/lib.rs"));
+        assert_eq!(bodies[2].text.text, "[image image/png]");
+        assert_eq!(bodies[3].role, ContextMessageRole::ToolResult);
+        assert_eq!(bodies[3].text.text, "file contents\n[image image/jpeg]");
+    }
+
+    // Given: a message with text between two others / When: a body past the end is asked
+    // Then: it is refused as a bad request, and the messages that exist are still read
+    #[test]
+    fn an_index_the_checkpoint_does_not_have_has_no_body() {
+        let w = diagnostics_world();
+        let run = save(
+            &w,
+            103,
+            &[
+                text(Role::User, "first"),
+                message(
+                    Role::Assistant,
+                    vec![ContentBlock::Anthropic {
+                        block: serde_json::json!({"type": "redacted_thinking", "data": "opaque-fixture"}),
+                        prefix_hash: None,
+                    }],
+                ),
+                text(Role::Assistant, "last"),
+            ],
+        );
+        let snapshot_ref = overview(&w, "o", &run).snapshot_ref;
+        assert_eq!(
+            failure(&w, "past", &run, &snapshot_ref, 3),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(body(&w, "first", &run, &snapshot_ref, 0).text.text, "first");
+        assert_eq!(body(&w, "last", &run, &snapshot_ref, 2).text.text, "last");
+        // Opaque provider state shows no text, and none of it reaches the reply.
+        let opaque = body(&w, "opaque", &run, &snapshot_ref, 1);
+        assert_eq!(opaque.text.text, "");
+        assert!(
+            !serde_json::to_string(&opaque)
+                .unwrap()
+                .contains("opaque-fixture")
+        );
+    }
+
+    // Given: a list read from one checkpoint, and the run then saves another one
+    // When: a body is asked with the old reference / Then: it is a Conflict, never another message's text,
+    //       and the new list names the new reference
+    #[test]
+    fn a_body_asked_after_the_checkpoint_changed_is_a_conflict() {
+        let w = diagnostics_world();
+        let run = save(
+            &w,
+            104,
+            &[
+                text(Role::User, "question"),
+                text(Role::Assistant, "answer one"),
+            ],
+        );
+        let before = overview(&w, "o1", &run).snapshot_ref;
+        assert_eq!(body(&w, "ok", &run, &before, 1).text.text, "answer one");
+
+        // A compaction replaced the history: index 1 now holds other text.
+        save(
+            &w,
+            104,
+            &[
+                text(Role::User, "summary of the work"),
+                text(Role::Assistant, "answer two"),
+            ],
+        );
+        assert_eq!(failure(&w, "old", &run, &before, 1), ErrorCode::Conflict);
+        let after = overview(&w, "o2", &run).snapshot_ref;
+        assert_ne!(before, after);
+        assert_eq!(body(&w, "new", &run, &after, 1).text.text, "answer two");
+
+        // The same messages saved later are a different checkpoint too.
+        let mut record = run_row(&run, None, "fixture-thread");
+        record.config_json = serde_json::json!({
+            "role": "Worker", "interactive": false, "keep_alive": false,
+            "load_skills": [], "restorable": false,
+        })
+        .to_string();
+        record.messages_json = serde_json::to_string(&[
+            text(Role::User, "summary of the work"),
+            text(Role::Assistant, "answer two"),
+        ])
+        .unwrap();
+        record.updated_at_ns = 99;
+        w.store.handle().upsert_run_context(&record).unwrap();
+        assert_eq!(failure(&w, "later", &run, &after, 1), ErrorCode::Conflict);
+    }
+
+    // Given: a body read under an id / When: the same request is sent again, and another request under that id
+    // Then: the first is answered from the operation, the second is a Conflict
+    #[test]
+    fn the_same_body_request_joins_its_operation_and_another_one_under_the_id_conflicts() {
+        let w = diagnostics_world();
+        let run = save(&w, 105, &[text(Role::User, "a"), text(Role::User, "b")]);
+        let snapshot_ref = overview(&w, "o", &run).snapshot_ref;
+        let first = body(&w, "same", &run, &snapshot_ref, 0);
+        let again = ask(&w, "same", &run, &snapshot_ref, 0).unwrap();
+        assert_eq!(again.data, Some(first));
+        assert_eq!(
+            ask(&w, "same", &run, &snapshot_ref, 1).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+
+    // Given: a run that has no saved context, one whose saved context cannot be read, and a good one
+    // When: bodies are asked / Then: the first is NotFound, the broken one fails by itself and the good one is still read
+    #[test]
+    fn a_run_without_a_context_or_with_a_broken_one_does_not_stop_another_run() {
+        let w = diagnostics_world();
+        let good = save(&w, 106, &[text(Role::User, "readable")]);
+        let snapshot_ref = overview(&w, "o", &good).snapshot_ref;
+
+        let broken = runtime::RunId::new(107).to_string();
+        let mut record = run_row(&broken, None, "fixture-thread");
+        record.config_json = serde_json::json!({"role": "Worker", "interactive": false, "keep_alive": false, "load_skills": [], "restorable": false}).to_string();
+        record.messages_json = r#"[{"role": "wizard", "content": []}]"#.into();
+        w.store.handle().upsert_run_context(&record).unwrap();
+
+        assert_eq!(
+            failure(&w, "none", "run-9999", &snapshot_ref, 0),
+            ErrorCode::NotFound
+        );
+        let broken_failure = failure(&w, "broken", &broken, &snapshot_ref, 0);
+        assert!(
+            matches!(
+                broken_failure,
+                ErrorCode::StorageUnavailable | ErrorCode::NotFound
+            ),
+            "{broken_failure:?}"
+        );
+        assert_eq!(
+            body(&w, "good", &good, &snapshot_ref, 0).text.text,
+            "readable"
+        );
+        assert_eq!(
+            ask(&w, "bad-run", "not-a-run", &snapshot_ref, 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+}

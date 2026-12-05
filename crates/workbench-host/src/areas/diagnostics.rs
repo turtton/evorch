@@ -7,7 +7,8 @@
 //!   no recorded price are counted as unpriced, never priced here.
 //! * *Run context*: the last persisted checkpoint of a run (secret-redacted by
 //!   the runtime), reduced to an overview, the token budget by role and one
-//!   summary line per message. No message body is carried.
+//!   summary line per message. No message body is carried; one is read apart
+//!   (`get_context_message`), bound to the checkpoint the list came from.
 //!
 //! * *Scoped and live usage* (ADR 0045 E4): the usage of one thread or one run,
 //!   read from the ledger rows of its runs, and the live window (three hours by
@@ -37,19 +38,21 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::diagnostics::{
-        ContextCompaction, ContextMessage, ContextMessageRole, ContextSegment, ContextWindow,
-        ContextWindowSource, CurrentCost, DiagnosticsEvent, GetLiveUsage, GetRunContext,
-        GetRunUsage, GetThreadUsage, GetUsageAnalysis, GetUsageRequests, GetUsageSummary,
-        LiveUsage, MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS,
-        MAX_USAGE_DAYS, MAX_USAGE_MODELS, ReadOutcome, RunContext, RunContextOverview, RunUsage,
-        ThreadUsage, UsageAnalysis, UsageDay, UsageFilter, UsageModel, UsageRange,
-        UsageRequestPage, UsageSummary, UsageTotals, day_label, day_number,
+        ContextCompaction, ContextMessage, ContextMessageBody, ContextMessageRole, ContextSegment,
+        ContextWindow, ContextWindowSource, CurrentCost, DiagnosticsEvent, GetContextMessage,
+        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageAnalysis,
+        GetUsageRequests, GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS,
+        MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS,
+        ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage, UsageAnalysis,
+        UsageDay, UsageFilter, UsageModel, UsageRange, UsageRequestPage, UsageSummary, UsageTotals,
+        day_label, day_number,
     },
     operation::OperationView,
 };
 
 mod current_price;
 mod live;
+mod message_body;
 pub mod quota;
 pub mod read_ops;
 pub mod system_stats;
@@ -69,6 +72,7 @@ pub enum DiagnosticsRead {
         overview: Box<RunContextOverview>,
         messages: Vec<ContextMessage>,
     },
+    ContextMessage(Box<ContextMessageBody>),
     ThreadUsage(Box<ThreadUsage>),
     RunUsage(Box<RunUsage>),
     LiveUsage(Box<LiveUsage>),
@@ -497,6 +501,41 @@ impl DiagnosticsArea {
         })
     }
 
+    /// Start or join the read of one message's body of a run's saved context.
+    ///
+    /// # Errors
+    /// See [`ReadOps::submit`]; the read itself fails as `Conflict` when the run's checkpoint is
+    /// no longer the one `request` names (see [`message_body::read`]).
+    pub fn context_message(
+        &self,
+        request: &GetContextMessage,
+    ) -> Result<ReadOutcome<ContextMessageBody>, WorkbenchError> {
+        let wired = self.wired()?.clone();
+        let run = request
+            .run
+            .as_str()
+            .parse::<runtime::RunId>()
+            .map_err(|_| error(ErrorCode::InvalidRequest, "not a run id"))?;
+        let (snapshot_ref, index) = (request.snapshot_ref.clone(), request.index);
+        let snapshot = self.reads.submit(
+            &request.operation_id,
+            digest_of(&(
+                "context-message",
+                &request.run,
+                &request.snapshot_ref,
+                index,
+            )),
+            move || message_body::read(&wired.runtime, run, &snapshot_ref, index),
+        )?;
+        Ok(ReadOutcome {
+            operation: snapshot.view,
+            data: match snapshot.data {
+                Some(DiagnosticsRead::ContextMessage(body)) => Some(*body),
+                _ => None,
+            },
+        })
+    }
+
     /// The view of an operation of this area.
     ///
     /// # Errors
@@ -809,44 +848,20 @@ fn role_label(role: ContextMessageRole) -> &'static str {
     }
 }
 
-/// The text a person would read in a block; `None` for state that is replayed
-/// to the provider and never shown.
-fn block_text(block: &ContentBlock) -> Option<String> {
-    Some(match block {
-        ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text.clone(),
-        ContentBlock::ResponsesReasoning { .. } => return None,
-        ContentBlock::Anthropic { .. } => block.reasoning_text().unwrap_or_default().to_owned(),
-        ContentBlock::Image { media_type, .. } => format!("[image {media_type}]"),
-        ContentBlock::ToolUse { name, input, .. } => format!("→ {name} {input}"),
-        ContentBlock::ToolResult { content, .. } => content
-            .iter()
-            .map(providers::ToolResultContent::text_or_image_note)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        ContentBlock::Compaction { .. } => "[compaction summary]".into(),
-    })
-}
-
-fn context_message(index: usize, message: &Message) -> ContextMessage {
-    let text = message
-        .content
-        .iter()
-        .filter_map(block_text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let native_only = text.is_empty()
-        && message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ResponsesReasoning { .. }));
+fn context_message(
+    index: usize,
+    message: &Message,
+    digest: &mut message_body::SnapshotDigest,
+) -> ContextMessage {
+    let text = message_body::message_text(message);
+    let serialized = serde_json::to_string(message).unwrap_or_default();
+    digest.message(&serialized);
     ContextMessage {
         index: u32::try_from(index).unwrap_or(u32::MAX),
         role: role_of(message),
         summary: first_line(&text, MAX_CONTEXT_SUMMARY_BYTES.min(120)),
-        tokens: runtime::base_context::estimate_text_tokens(
-            &serde_json::to_string(message).unwrap_or_default(),
-        ),
-        listed: !native_only,
+        tokens: runtime::base_context::estimate_text_tokens(&serialized),
+        listed: !message_body::is_state_only(message, &text),
     }
 }
 
@@ -874,11 +889,12 @@ fn context_read(
     view: &runtime::base_context::RunContextView,
     window: runtime::base_context::RunContextWindow,
 ) -> DiagnosticsRead {
+    let mut digest = message_body::SnapshotDigest::new(view.updated_at_ns);
     let messages: Vec<ContextMessage> = view
         .messages
         .iter()
         .enumerate()
-        .map(|(index, message)| context_message(index, message))
+        .map(|(index, message)| context_message(index, message, &mut digest))
         .collect();
     let mut segments: Vec<ContextSegment> = [
         ContextMessageRole::System,
@@ -927,6 +943,7 @@ fn context_read(
                 enabled: window.compaction_enabled,
                 threshold_percent: threshold_percent(window.threshold),
             },
+            snapshot_ref: digest.finish(),
         }),
         messages,
     }

@@ -1,0 +1,438 @@
+//! The messages of the Context view: the role filter and the body of one message read when its
+//! row is opened. A body belongs to the list it was chosen from: the checkpoint reference travels
+//! with the ask, and nothing of an earlier list is shown after the list is read again.
+use super::*;
+use workbench_protocol::errors::ErrorCode;
+use workbench_protocol::namespaces::diagnostics::{
+    BoundedText, ContextMessage, ContextMessageBody, GetContextMessage,
+};
+
+fn is_body(action: &FeatureAction) -> bool {
+    matches!(
+        query_of(action),
+        Query::Diagnostics(DiagnosticsQuery::GetContextMessage(_))
+    )
+}
+
+/// What the Context view asked of one message's body.
+fn asked_body(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
+    asked(screen).into_iter().filter(is_body).collect()
+}
+
+/// What the Context view asked of the run's list, bodies and side reads left out.
+fn asked_list(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
+    asked_context(screen)
+        .into_iter()
+        .filter(|action| !is_body(action))
+        .collect()
+}
+
+fn body_of(action: &FeatureAction) -> &GetContextMessage {
+    let Query::Diagnostics(DiagnosticsQuery::GetContextMessage(get)) = query_of(action) else {
+        panic!("a message body was expected");
+    };
+    get
+}
+
+fn body(get: &GetContextMessage, role: ContextMessageRole, text: &str) -> ContextMessageBody {
+    ContextMessageBody {
+        snapshot_ref: get.snapshot_ref.clone(),
+        index: get.index,
+        role,
+        text: BoundedText {
+            text: text.into(),
+            total_bytes: text.len() as u64,
+            truncated: false,
+        },
+    }
+}
+
+fn body_reply(
+    get: &GetContextMessage,
+    state: OperationState,
+    data: Option<ContextMessageBody>,
+) -> FeatureReply {
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(
+        DiagnosticsReply::ContextMessage(Box::new(ReadOutcome {
+            operation: view(&get.operation_id, state),
+            data,
+        })),
+    )))
+}
+
+fn ready_body(get: &GetContextMessage, role: ContextMessageRole, text: &str) -> FeatureReply {
+    body_reply(get, OperationState::Ready, Some(body(get, role, text)))
+}
+
+/// The Context view of run-1 with the messages of its first page read.
+fn opened(
+    messages: Vec<ContextMessage>,
+    next: Option<&str>,
+) -> (Harness<'static, Screen>, GetRunContext) {
+    let mut screen = answered(Some("t1"));
+    add_run(&mut screen, "run-1", None, "orchestrator");
+    screen
+        .get_by_role_and_label(Role::Button, "Context")
+        .click();
+    let first = asked_context(&mut screen);
+    let get = context_of(&first[0]).clone();
+    answer(
+        &mut screen,
+        first[0].tag,
+        context_reply(&get, messages, next),
+    );
+    (screen, get)
+}
+
+fn two_messages() -> Vec<ContextMessage> {
+    vec![
+        message(0, ContextMessageRole::User, "fix the build", 120),
+        message(1, ContextMessageRole::Assistant, "looking at it", 40),
+    ]
+}
+
+const FIRST: &str = "user · 120 · fix the build";
+const SECOND: &str = "assistant · 40 · looking at it";
+
+// Given: a list of two messages
+// When: the first row is opened, answered Pending, settled by the area's event, then closed
+// Then: the ask names the run, the list's checkpoint and the message; the text shows once it
+//       is read, and closing the row drops it and asks nothing
+#[test]
+fn opening_a_row_asks_for_its_body_with_the_checkpoint_and_shows_the_text() {
+    let (mut screen, context) = opened(two_messages(), None);
+    assert!(
+        asked_body(&mut screen).is_empty(),
+        "nothing is read until a row is opened"
+    );
+
+    screen.get_by_label(FIRST).click();
+    let asks = asked_body(&mut screen);
+    assert_eq!(asks.len(), 1);
+    let get = body_of(&asks[0]).clone();
+    assert_eq!(get.run, context.run);
+    assert_eq!(get.snapshot_ref, SNAPSHOT_REF);
+    assert_eq!(get.index, 0);
+    screen.get_by_label("Reading the message…");
+
+    answer(
+        &mut screen,
+        asks[0].tag,
+        body_reply(&get, OperationState::Pending, None),
+    );
+    screen.state_mut().feature.event(&UiEvent::Diagnostics(
+        DiagnosticsEvent::DiagnosticsOperationChanged {
+            view: view(&get.operation_id, OperationState::Ready),
+        },
+    ));
+    let again = asked_body(&mut screen);
+    assert_eq!(again.len(), 1, "a settled operation is asked again, once");
+    assert_eq!(body_of(&again[0]), &get);
+    answer(
+        &mut screen,
+        again[0].tag,
+        ready_body(
+            &get,
+            ContextMessageRole::User,
+            "fix the build\nand run the tests",
+        ),
+    );
+    screen.get_by_label("Message 0");
+    screen.get_by_label("31 bytes");
+    screen.get_by_label("fix the build\nand run the tests");
+    assert!(
+        screen.query_by_label("Reading the message…").is_none(),
+        "the read is over"
+    );
+    assert!(
+        asked_body(&mut screen).is_empty(),
+        "a body that was read is not asked again"
+    );
+    assert_english(&screen);
+
+    screen.get_by_label(FIRST).click();
+    steps(&mut screen);
+    assert!(
+        screen
+            .query_by_label("fix the build\nand run the tests")
+            .is_none()
+    );
+    assert!(asked_body(&mut screen).is_empty());
+}
+
+// Given: a body longer than the reply bound
+// When: it is read / Then: the text is the cut one and the screen says how much of how many bytes
+#[test]
+fn a_body_the_core_cut_says_how_much_of_it_is_shown() {
+    let (mut screen, _) = opened(two_messages(), None);
+    screen.get_by_label(SECOND).click();
+    let asks = asked_body(&mut screen);
+    let get = body_of(&asks[0]).clone();
+    let mut cut = body(&get, ContextMessageRole::Assistant, "あいうえお");
+    cut.text.total_bytes = 90_000;
+    cut.text.truncated = true;
+    answer(
+        &mut screen,
+        asks[0].tag,
+        body_reply(&get, OperationState::Ready, Some(cut)),
+    );
+    screen.get_by_label("あいうえお");
+    screen.get_by_label("Showing the first 15 of 90000 bytes.");
+    screen.get_by_label("90000 bytes");
+}
+
+// Given: a body read for another message or another checkpoint than the one asked
+// When: the core answers it / Then: it is not shown as the row's text
+#[test]
+fn an_answer_for_another_message_or_checkpoint_is_never_shown() {
+    let other = "f".repeat(64);
+    for (index, snapshot) in [(1, SNAPSHOT_REF), (0, other.as_str())] {
+        let (mut screen, _) = opened(two_messages(), None);
+        screen.get_by_label(FIRST).click();
+        let asks = asked_body(&mut screen);
+        let get = body_of(&asks[0]).clone();
+        let mut wrong = body(&get, ContextMessageRole::User, "somebody else's text");
+        wrong.index = index;
+        wrong.snapshot_ref = snapshot.into();
+        answer(
+            &mut screen,
+            asks[0].tag,
+            body_reply(&get, OperationState::Ready, Some(wrong)),
+        );
+        assert!(screen.query_by_label("somebody else's text").is_none());
+        screen.get_by_label("The core answered another message than the one asked for.");
+        screen.get_by_role_and_label(Role::Button, "Retry");
+    }
+}
+
+// Given: a body asked after the run saved another checkpoint
+// When: the core answers it as a conflict / Then: the row says the list is out of date, shows no
+//       text, and Refresh reads the context again and drops the open row of the old list
+#[test]
+fn a_changed_checkpoint_is_told_and_refresh_reads_the_context_again() {
+    let (mut screen, context) = opened(two_messages(), None);
+    screen.get_by_label(SECOND).click();
+    let asks = asked_body(&mut screen);
+    let get = body_of(&asks[0]).clone();
+    answer(
+        &mut screen,
+        asks[0].tag,
+        body_reply(
+            &get,
+            OperationState::Failed {
+                code: ErrorCode::Conflict,
+            },
+            None,
+        ),
+    );
+    screen.get_by_label(context_body::CHANGED);
+    assert!(
+        asked_body(&mut screen).is_empty(),
+        "a conflict is not asked again by itself"
+    );
+
+    // The row's own Refresh and the toolbar's both read the context again.
+    screen
+        .get_all_by_role_and_label(Role::Button, "Refresh")
+        .last()
+        .expect("the row has a Refresh")
+        .click();
+    let reread = asked_list(&mut screen);
+    assert_eq!(
+        reread.len(),
+        1,
+        "the context is read again from its first page"
+    );
+    let fresh = context_of(&reread[0]);
+    assert_eq!(fresh.run, context.run);
+    assert_ne!(fresh.operation_id, context.operation_id);
+    assert!(screen.query_by_label(context_body::CHANGED).is_none());
+    assert!(
+        asked_body(&mut screen).is_empty(),
+        "no row of the old list is read again"
+    );
+}
+
+// Given: a body that is being read
+// When: the context is read again (the toolbar's Refresh), the new list arrives, and then the old answer
+// Then: the answer is dropped: nothing of the old list is shown, and the row is closed
+#[test]
+fn an_answer_that_arrives_after_the_list_was_read_again_is_not_applied() {
+    let (mut screen, _) = opened(two_messages(), None);
+    screen.get_by_label(FIRST).click();
+    let asks = asked_body(&mut screen);
+    let get = body_of(&asks[0]).clone();
+
+    screen
+        .get_by_role_and_label(Role::Button, "Refresh")
+        .click();
+    let reread = asked_list(&mut screen);
+    assert_eq!(reread.len(), 1);
+    let fresh = context_of(&reread[0]).clone();
+    answer(
+        &mut screen,
+        reread[0].tag,
+        context_reply(&fresh, two_messages(), None),
+    );
+    answer(
+        &mut screen,
+        asks[0].tag,
+        ready_body(&get, ContextMessageRole::User, "text of the old list"),
+    );
+    assert!(screen.query_by_label("text of the old list").is_none());
+    screen.get_by_label(FIRST);
+    assert!(
+        asked_body(&mut screen).is_empty(),
+        "the row of the old list is closed"
+    );
+}
+
+// Given: a body that is being read for a run of the selected thread
+// When: another thread is selected / Then: the old text is gone and its late answer is dropped
+#[test]
+fn a_body_of_a_thread_that_is_no_longer_selected_is_not_shown() {
+    let (mut screen, _) = opened(two_messages(), None);
+    screen.get_by_label(FIRST).click();
+    let asks = asked_body(&mut screen);
+    let get = body_of(&asks[0]).clone();
+
+    {
+        let state = screen.state_mut();
+        state.selection.thread = Some(ThreadId::new("t2").unwrap());
+        let view = FeatureView {
+            connected: true,
+            capabilities: &[Capability::Queries],
+            cache: &state.cache,
+            selection: &state.selection,
+        };
+        let mut ctx = FeatureContext {
+            data: &mut super::super::super::data::DataInbox::default(),
+            feature: FeatureId::Diagnostics,
+            view,
+            frame: &mut state.frame,
+        };
+        state.feature.selection_changed(&mut ctx);
+    }
+    steps(&mut screen);
+    answer(
+        &mut screen,
+        asks[0].tag,
+        ready_body(&get, ContextMessageRole::User, "text of the old thread"),
+    );
+    assert!(screen.query_by_label("text of the old thread").is_none());
+    assert!(screen.query_by_label(FIRST).is_none());
+}
+
+// Given: a list of two pages where the first holds no system message
+// When: System is chosen / Then: the next page is read by itself, the message of it is listed,
+//       and the others are not; a role with no message at all says so once everything was read
+#[test]
+fn the_role_filter_follows_the_pages_and_says_when_nothing_matches() {
+    let (mut screen, context) = opened(two_messages(), Some("next"));
+    screen.get_by_label(FIRST);
+    screen.get_by_label(SECOND);
+
+    screen.get_by_role_and_label(Role::Button, "System").click();
+    steps(&mut screen);
+    assert!(screen.query_by_label(FIRST).is_none());
+    assert!(screen.query_by_label(SECOND).is_none());
+    let more = asked_list(&mut screen);
+    assert_eq!(more.len(), 1, "an empty filtered list reads the next page");
+    assert_eq!(
+        context_of(&more[0])
+            .page
+            .cursor
+            .as_ref()
+            .map(PageCursor::as_str),
+        Some("next")
+    );
+    answer(
+        &mut screen,
+        more[0].tag,
+        context_reply(
+            &context,
+            vec![message(
+                2,
+                ContextMessageRole::System,
+                "you are a worker",
+                900,
+            )],
+            None,
+        ),
+    );
+    screen.get_by_label("system · 900 · you are a worker");
+    screen.get_by_label("1 system message among the 3 read so far");
+    assert!(screen.query_by_label(FIRST).is_none());
+
+    screen
+        .get_by_role_and_label(Role::Button, "Tool result")
+        .click();
+    steps(&mut screen);
+    screen.get_by_label("No tool result message in this run's saved context.");
+    screen.get_by_label("0 tool result messages among the 3 read so far");
+    assert!(
+        asked_list(&mut screen).is_empty(),
+        "everything was read: nothing more is asked"
+    );
+
+    screen.get_by_role_and_label(Role::Button, "All").click();
+    steps(&mut screen);
+    screen.get_by_label(FIRST);
+    screen.get_by_label(SECOND);
+    screen.get_by_label("system · 900 · you are a worker");
+    assert_english(&screen);
+}
+
+// Given: nine opened rows
+// Then: the first is closed when the ninth is opened, so at most eight bodies are held
+#[test]
+fn at_most_eight_bodies_are_held_and_the_oldest_is_closed_first() {
+    let mut bodies = context_body::Bodies::default();
+    for index in 0..=8 {
+        bodies.toggle(index);
+    }
+    assert!(!bodies.is_open(0), "the oldest was closed");
+    assert!((1..=8).all(|index| bodies.is_open(index)));
+    let run = RunId::new("run-1").unwrap();
+    let asks = bodies.due(&run, SNAPSHOT_REF);
+    assert_eq!(asks.len(), context_body::MAX_OPEN);
+    assert!(
+        bodies.due(&run, SNAPSHOT_REF).is_empty(),
+        "each is asked once"
+    );
+    bodies.reset();
+    assert!((0..=8).all(|index| !bodies.is_open(index)));
+}
+
+// Given: a row that failed to read / When: Retry is pressed
+// Then: it is asked again as a new operation, and only then
+#[test]
+fn a_failed_body_is_read_again_only_on_retry() {
+    let (mut screen, _) = opened(two_messages(), None);
+    screen.get_by_label(FIRST).click();
+    let asks = asked_body(&mut screen);
+    let get = body_of(&asks[0]).clone();
+    answer(
+        &mut screen,
+        asks[0].tag,
+        body_reply(
+            &get,
+            OperationState::Failed {
+                code: ErrorCode::StorageUnavailable,
+            },
+            None,
+        ),
+    );
+    screen.get_by_label("The run's saved context could not be read.");
+    assert!(
+        asked_body(&mut screen).is_empty(),
+        "a failure is not asked again by drawing"
+    );
+
+    screen.get_by_role_and_label(Role::Button, "Retry").click();
+    let retry = asked_body(&mut screen);
+    assert_eq!(retry.len(), 1);
+    assert_ne!(body_of(&retry[0]).operation_id, get.operation_id);
+    assert_eq!(body_of(&retry[0]).index, get.index);
+    assert_eq!(body_of(&retry[0]).snapshot_ref, get.snapshot_ref);
+}

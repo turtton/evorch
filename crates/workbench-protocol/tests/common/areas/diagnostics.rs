@@ -7,6 +7,9 @@ use workbench_protocol::{
     queries::{Query, QueryReply},
 };
 
+/// A checkpoint reference: a SHA-256 digest in lowercase hex.
+const SNAPSHOT_REF: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 fn de<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).expect("sample")
 }
@@ -61,6 +64,10 @@ pub fn samples() -> AreaSamples {
             query(
                 "get_run_context",
                 json!({"operation_id": "op-2", "run": "run-1"}),
+            ),
+            query(
+                "get_context_message",
+                json!({"operation_id": "op-8", "run": "run-1", "snapshot_ref": SNAPSHOT_REF, "index": 1}),
             ),
             query("get_diagnostics_operation", json!({"operation_id": "op-1"})),
             query(
@@ -136,10 +143,17 @@ pub fn samples() -> AreaSamples {
                                  "compaction_checkpoints": 0,
                                  "segments": [{"label": "user", "tokens": 20}],
                                  "window": {"tokens": 200000, "source": "catalog"},
-                                 "compaction": {"enabled": true, "threshold_percent": 75}},
+                                 "compaction": {"enabled": true, "threshold_percent": 75},
+                                 "snapshot_ref": SNAPSHOT_REF},
                     "messages": {"items": [
                         {"index": 0, "role": "user", "summary": "hello", "tokens": 20, "listed": true}],
                         "snapshot_revision": "3"}}}),
+            ),
+            reply(
+                "context_message",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "snapshot_ref": SNAPSHOT_REF, "index": 1, "role": "tool_result",
+                    "text": {"text": "[image image/png]", "total_bytes": 17, "truncated": false}}}),
             ),
             reply("operation", view(json!({"type": "pending"}))),
             reply(

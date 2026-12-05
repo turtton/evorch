@@ -62,6 +62,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "get_usage_summary",
     "get_run_context",
+    "get_context_message",
     "get_diagnostics_operation",
     "get_thread_usage",
     "get_run_usage",
@@ -93,6 +94,8 @@ pub const MAX_CONTEXT_TOOLS: usize = 256;
 pub const MAX_CONTEXT_SEGMENTS: usize = 16;
 /// Longest [`ContextMessage::summary`], in bytes.
 pub const MAX_CONTEXT_SUMMARY_BYTES: usize = 256;
+/// Length of a [`RunContextOverview::snapshot_ref`]: a SHA-256 digest in lowercase hex.
+pub const CONTEXT_SNAPSHOT_REF_LEN: usize = 64;
 
 no_commands!(DiagnosticsCommand);
 no_results!(DiagnosticsResult);
@@ -412,6 +415,47 @@ pub struct RunContextOverview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<ContextWindow>,
     pub compaction: ContextCompaction,
+    /// Names the saved checkpoint this overview and its messages were read from: the digest of
+    /// the checkpoint's time and of every message it holds, so it changes whenever a message
+    /// the list shows would. A message body is asked for with it ([`GetContextMessage`]); the
+    /// core answers `Conflict` when the run has a different checkpoint by then, never the text
+    /// of another message.
+    pub snapshot_ref: String,
+}
+
+/// The body of one saved message, as [`GetContextMessage`] answers: cut to the reply bound, with
+/// the checkpoint and the message it is the body of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextMessageBody {
+    /// The checkpoint asked for ([`RunContextOverview::snapshot_ref`]).
+    pub snapshot_ref: String,
+    pub index: u32,
+    pub role: ContextMessageRole,
+    /// What a person reads of the message: its text, a tool call as `→ name input`, an image as
+    /// a note, never an image payload or state that is only replayed to the provider. Masked
+    /// of secrets, then cut on a character boundary.
+    pub text: BoundedText,
+}
+
+impl ContextMessageBody {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_snapshot_ref(&self.snapshot_ref)?;
+        self.text.validate()
+    }
+}
+
+fn check_snapshot_ref(value: &str) -> Result<(), ValidationError> {
+    if value.len() != CONTEXT_SNAPSHOT_REF_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ValidationError::InvalidChars {
+            field: "snapshot_ref",
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +468,7 @@ pub struct RunContext {
 impl RunContext {
     pub fn validate(&self) -> Result<(), ValidationError> {
         let overview = &self.overview;
+        check_snapshot_ref(&overview.snapshot_ref)?;
         check_line("role", &overview.role, MAX_NAME_BYTES, true)?;
         check_line("phase", &overview.phase, MAX_NAME_BYTES, true)?;
         check_count("tools", overview.tools.len(), MAX_CONTEXT_TOOLS)?;
@@ -460,6 +505,20 @@ pub struct GetUsageSummary {
     pub filter: UsageFilter,
 }
 
+/// The body of one message of a run's saved context. Like every read of this namespace it is an
+/// operation the client names; the core reads the run's checkpoint again and answers only when
+/// it is still the one named by `snapshot_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetContextMessage {
+    pub operation_id: OperationId,
+    pub run: RunId,
+    /// [`RunContextOverview::snapshot_ref`] of the list the message was chosen from.
+    pub snapshot_ref: String,
+    /// [`ContextMessage::index`] in that list.
+    pub index: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetRunContext {
@@ -483,6 +542,7 @@ pub enum DiagnosticsQuery {
     GetSetupSummary(GetSetupSummary),
     GetUsageSummary(GetUsageSummary),
     GetRunContext(GetRunContext),
+    GetContextMessage(GetContextMessage),
     GetDiagnosticsOperation(OperationTarget),
     GetThreadUsage(GetThreadUsage),
     GetRunUsage(GetRunUsage),
@@ -512,6 +572,7 @@ impl DiagnosticsQuery {
             | Self::GetRunUsage(_)
             | Self::GetProviderQuotas(_) => Ok(()),
             Self::GetRunContext(query) => query.page.validate(),
+            Self::GetContextMessage(query) => check_snapshot_ref(&query.snapshot_ref),
         }
     }
 }
@@ -528,6 +589,7 @@ pub enum DiagnosticsReply {
     SetupSummary(SetupSummaryView),
     Usage(Box<ReadOutcome<UsageSummary>>),
     Context(Box<ReadOutcome<RunContext>>),
+    ContextMessage(Box<ReadOutcome<ContextMessageBody>>),
     Operation(OperationView),
     ThreadUsage(Box<ReadOutcome<ThreadUsage>>),
     RunUsage(Box<ReadOutcome<RunUsage>>),
@@ -544,6 +606,7 @@ impl DiagnosticsReply {
             Self::SetupSummary(summary) => summary.validate(),
             Self::Usage(outcome) => outcome.validate_with(UsageSummary::validate),
             Self::Context(outcome) => outcome.validate_with(RunContext::validate),
+            Self::ContextMessage(outcome) => outcome.validate_with(ContextMessageBody::validate),
             Self::Operation(view) => view.validate(),
             Self::ThreadUsage(outcome) => outcome.validate_with(|_| Ok(())),
             Self::RunUsage(outcome) => outcome.validate_with(RunUsage::validate),
