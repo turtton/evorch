@@ -12,7 +12,7 @@ use workbench_protocol::{
     namespaces::{ExecutionEvent, WorkspaceEvent, projection::ProjectionQuery},
     queries::SnapshotPage,
     views::{Page, RunPhase, ThreadState, ThreadSummary},
-    wire::{InstanceEpoch, Revision, Sequence, UnixMillis},
+    wire::{InstanceEpoch, Nonce, Revision, Sequence, UnixMillis},
 };
 
 const CUT: u64 = 40;
@@ -408,21 +408,72 @@ async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_aga
     assert_eq!(again(&OpenFailed::Resync(Cause::BufferEvents)), None);
 }
 
+fn stop_command(thread: &str) -> Command {
+    Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
+        workbench_protocol::commands::ThreadTarget {
+            thread: ThreadId::new(thread).unwrap(),
+        },
+    ))
+}
+
 fn stop_chat(thread: &str) -> Action {
     Action::Command {
-        command: workbench_protocol::commands::Command::Execution(
-            workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                workbench_protocol::commands::ThreadTarget {
-                    thread: ThreadId::new(thread).unwrap(),
-                },
-            ),
-        ),
+        command: stop_command(thread),
         draft: Some((thread.into(), 1)),
     }
 }
 
+/// The Ping comes after the actor finishes handling the action. By then the
+/// fake core has recorded and answered every command that action could send.
+async fn commands_sent_by_stop(
+    client: &WorkbenchClient,
+    core: &mut FakeServer,
+    stream: &Subscription,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: &str,
+) -> Vec<Command> {
+    let handling = async {
+        dispatch_live_action(
+            client,
+            stream,
+            shared,
+            ctx,
+            &mut Vec::new(),
+            Action::Command {
+                command: stop_command(thread),
+                draft: None,
+            },
+        )
+        .await;
+        client.ping(Nonce(1)).await.unwrap();
+    };
+    let recording = async {
+        let mut commands = Vec::new();
+        loop {
+            let request = core.recv_request().await.unwrap();
+            let payload = match request.body {
+                RequestBody::Command(command) => {
+                    commands.push(command);
+                    ReplyPayload::Command(CommandReply::accepted())
+                }
+                RequestBody::Control(Control::Ping { nonce }) => {
+                    core.reply(
+                        &request.request_id,
+                        ReplyResult::Success(ReplyPayload::Pong { nonce }),
+                    );
+                    return commands;
+                }
+                other => panic!("expected the stop command or the fence, got {other:?}"),
+            };
+            core.reply(&request.request_id, ReplyResult::Success(payload));
+        }
+    };
+    tokio::join!(handling, recording).1
+}
+
 #[tokio::test]
-async fn a_stop_from_the_backlog_of_an_ended_subscription_cannot_reach_dispatch() {
+async fn a_stop_from_the_backlog_of_an_ended_subscription_is_not_sent() {
     let (client, mut core) = tests::connect_with_limits(
         7,
         WireLimits {
@@ -482,7 +533,12 @@ async fn a_stop_from_the_backlog_of_an_ended_subscription_cannot_reach_dispatch(
         shared.lock().unwrap().cache.runs["r"].phase,
         RunPhase::Running
     );
-    assert!(admit_live_action(&stream, &shared, &ctx, stop_chat("first-0")).is_none());
+    let stale_commands =
+        commands_sent_by_stop(&client, &mut core, &stream, &shared, &ctx, "first-0").await;
+    assert!(
+        stale_commands.is_empty(),
+        "a stop on the old cut reached the core: {stale_commands:?}"
+    );
     let second = stream.next().await.unwrap();
     assert_eq!(second.cursor, cursor(CUT + 2));
     assert!(matches!(
@@ -498,7 +554,9 @@ async fn a_stop_from_the_backlog_of_an_ended_subscription_cannot_reach_dispatch(
         .lock()
         .unwrap()
         .begin_session(cache, caps, &delivered, Vec::new());
-    assert!(admit_live_action(&fresh, &shared, &ctx, stop_chat("first-0")).is_some());
+    let fresh_commands =
+        commands_sent_by_stop(&client, &mut core, &fresh, &shared, &ctx, "first-0").await;
+    assert_eq!(fresh_commands, [stop_command("first-0")]);
 }
 
 fn new_cut() -> (

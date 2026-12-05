@@ -806,7 +806,7 @@ pub async fn serve(
                         let Some(action) = action else { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return };
                         if matches!(action, Action::Reconnect) { reconnect_requested = true; break 'session; }
                         if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return; }
-                        let Some(action) = admit_live_action(&stream, &shared, &ctx, action) else { continue };
+                        let Some(action) = dispatch_live_action(&client, &stream, &shared, &ctx, &mut uncertain, action).await else { continue };
                         match action {
                             Action::CleanStop { projection, observation } => {
                                 let followup = observation.is_some();
@@ -820,13 +820,6 @@ pub async fn serve(
                                     Ok(()) => s.clean_stop.waiting(),
                                     Err(error) => s.clean_stop.refuse(error, followup),
                                 });
-                            }
-                            Action::Command { command, draft } => {
-                                let pending = Pending::command(&command, draft);
-                                send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
-                            }
-                            Action::Feature(action) => {
-                                send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                             }
                             Action::Html(action) => match action {
                                 html_artifact::HtmlAction::Read(scope, artifact) => {
@@ -890,7 +883,7 @@ pub async fn serve(
                                     if draft.reference.is_none() && !draft.uncertain { draft.uploading = true; }
                                 });
                             }
-                            Action::Reconnect | Action::Shutdown => unreachable!(),
+                            Action::Command { .. } | Action::Feature(_) | Action::Reconnect | Action::Shutdown => unreachable!(),
                         }
                     }
                 }
@@ -1950,6 +1943,28 @@ pub(super) fn refuse_while_disconnected(
     action: Action,
 ) {
     update(shared, ctx, |s| refuse_in(s, action));
+}
+
+/// Dispatch regular command and feature actions. Admitted actions that need
+/// session-local resources are returned for the connection loop to handle.
+async fn dispatch_live_action(
+    client: &WorkbenchClient,
+    stream: &Subscription,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    uncertain: &mut Vec<(RequestId, Pending)>,
+    action: Action,
+) -> Option<Action> {
+    let action = admit_live_action(stream, shared, ctx, action)?;
+    match action {
+        Action::Command { command, draft } => {
+            let pending = Pending::command(&command, draft);
+            send_command(client, shared, ctx, uncertain, command, pending).await;
+        }
+        Action::Feature(action) => send_feature(client, shared, ctx, uncertain, action).await,
+        action => return Some(action),
+    }
+    None
 }
 
 /// The reader can already know the subscription is over while `next` still
