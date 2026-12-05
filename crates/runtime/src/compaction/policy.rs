@@ -179,6 +179,9 @@ pub(crate) struct CompactionLoopState {
     pub nothing_to_compact_reported: bool,
     pub consecutive_failures: u32,
     pub retry_after_turn: u64,
+    /// Build checkpoints with the SDK projection (1B-b2 H-2). Off by default; no product
+    /// path turns it on until the destination is resolved (S2-A), so only tests do.
+    pub sdk_projection: bool,
 }
 
 impl CompactionLoopState {
@@ -304,6 +307,7 @@ mod tests {
             nothing_to_compact_reported: false,
             consecutive_failures: 0,
             retry_after_turn: 0,
+            sdk_projection: false,
         }
     }
 

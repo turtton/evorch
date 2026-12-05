@@ -131,26 +131,33 @@ fn digits(text: &str) -> bool {
 }
 
 /// `[Output artifact: <path>; captured <n> of <m> bytes; <status>; redacted spans: <k>. Use
-/// read with offset/limit or grep. Temporary logs can expire.]`, each part present.
+/// read with offset/limit or grep. Temporary logs can expire.]`, each part present. The
+/// fixed tail is read from the right: a path may itself contain `; captured `, and the
+/// status is one of the two the output layer writes.
 fn issued_artifact_token(token: &str) -> bool {
+    const STATUSES: [&str; 2] = [
+        "; complete",
+        "; prefix only: capture limit reached; preview is the end of the captured prefix",
+    ];
     let Some(body) = token.strip_prefix("[Output artifact: ").and_then(|body| {
         body.strip_suffix(". Use read with offset/limit or grep. Temporary logs can expire.]")
     }) else {
         return false;
     };
-    let Some((path, rest)) = body.split_once("; captured ") else {
+    let Some((rest, spans)) = body.rsplit_once("; redacted spans: ") else {
         return false;
     };
-    let Some((counts, rest)) = rest.split_once(" bytes; ") else {
+    let Some(rest) = STATUSES.iter().find_map(|status| rest.strip_suffix(status)) else {
         return false;
     };
-    let Some((status, spans)) = rest.rsplit_once("; redacted spans: ") else {
+    let Some((path, counts)) = rest.rsplit_once("; captured ") else {
         return false;
     };
     let counted = counts
-        .split_once(" of ")
+        .strip_suffix(" bytes")
+        .and_then(|counts| counts.split_once(" of "))
         .is_some_and(|(captured, original)| digits(captured) && digits(original));
-    !blank(path) && counted && !blank(status) && digits(spans)
+    !blank(path) && counted && digits(spans)
 }
 
 /// `\n[Output truncated; <n> bytes produced. Artifact unavailable: <error>]`: the cut body
@@ -240,16 +247,13 @@ fn id_at<'a>(object: &'a Map<String, Value>, key: &str, at: &str) -> Result<&'a 
     }
 }
 
-/// A non-empty string at `key`, or nothing when the key is absent or `null`.
-fn optional_id_at<'a>(
-    object: &'a Map<String, Value>,
-    key: &str,
-    at: &str,
-) -> Result<Option<&'a str>, String> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if !blank(value) => Ok(Some(value)),
-        _ => Err(format!("{at}.{key} is empty or not a string")),
+/// A `reply_to` the host accepts: a reply must name what it answers; any other kind keeps
+/// whatever non-empty text was sent (the producer drops an empty one), blank text included.
+fn names_a_target(kind: &str, reply_to: &str) -> bool {
+    if kind == "reply" {
+        !blank(reply_to)
+    } else {
+        !reply_to.is_empty()
     }
 }
 
@@ -729,15 +733,23 @@ struct Envelope<'a> {
 impl<'a> Envelope<'a> {
     fn read(value: &'a Value, at: &str) -> Result<Self, String> {
         let object = object_at(value, at)?;
+        let kind = match id_at(object, "kind", at)? {
+            kind @ ("send" | "reply" | "steering") => kind,
+            other => return Err(format!("{at}.kind {other:?} is not a message kind")),
+        };
+        // A reply must name what it answers. A `reply_to` of any other kind is not a
+        // correlation the host reads: it is kept as written, even when it is blank.
+        let reply_to = match object.get("reply_to") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if names_a_target(kind, value) => Some(value.as_str()),
+            _ => return Err(format!("{at}.reply_to is empty or not a string")),
+        };
         let envelope = Self {
             message_id: id_at(object, "message_id", at)?,
-            kind: match id_at(object, "kind", at)? {
-                kind @ ("send" | "reply" | "steering") => kind,
-                other => return Err(format!("{at}.kind {other:?} is not a message kind")),
-            },
+            kind,
             sender_run_id: id_at(object, "sender_run_id", at)?,
             recipient_run_id: id_at(object, "recipient_run_id", at)?,
-            reply_to: optional_id_at(object, "reply_to", at)?,
+            reply_to,
         };
         // Only the direction the producer guarantees: a reply names what it answers. Any
         // other kind may carry a `reply_to` as well, and keeps it.
@@ -804,7 +816,7 @@ fn send(input: &Value, payload: &str) -> Result<Fields, String> {
     };
     let reply_to = match args.get("reply_to") {
         None => None,
-        Some(Value::String(reply_to)) if !blank(reply_to) => Some(reply_to.as_str()),
+        Some(Value::String(reply_to)) if names_a_target(kind, reply_to) => Some(reply_to.as_str()),
         Some(_) => return Err("args.reply_to is empty or not a string".into()),
     };
     if kind == "reply" && reply_to.is_none() {

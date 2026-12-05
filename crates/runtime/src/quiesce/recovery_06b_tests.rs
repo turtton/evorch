@@ -627,6 +627,7 @@ async fn paused_stop_cancel_and_subtree_cancel_fence_the_old_incarnation() {
         },
         range: (0, 1),
         protects_history: false,
+        sdk_projection: None,
     };
     for mode in 0..3 {
         let f = Fixture::new(0);

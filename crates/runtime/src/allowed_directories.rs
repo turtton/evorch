@@ -1260,6 +1260,7 @@ mod tests {
             },
             range: (2, 4),
             protects_history: false,
+            sdk_projection: None,
         });
         assert!(!updated.visible_messages().iter().any(|message| {
             message.content.iter().any(|block| {

@@ -347,6 +347,7 @@ mod tests {
             summary: summary("SUMMARY"),
             range,
             protects_history,
+            sdk_projection: None,
         }
     }
 

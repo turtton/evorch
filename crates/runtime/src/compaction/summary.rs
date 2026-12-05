@@ -38,6 +38,8 @@ pub(crate) enum SummarizeError {
     IdleTimeout { seconds: u64 },
     #[error("summary exceeded its {seconds}-second deadline")]
     Deadline { seconds: u64 },
+    #[error("sdk projection failed: {0}")]
+    SdkProjection(#[from] super::sdk_projection::ProjectionError),
     #[error("protected summary body needs {required} bytes, exceeding the {limit}-byte limit")]
     ProtectedContent { required: usize, limit: u64 },
 }
@@ -429,7 +431,7 @@ fn assistant_lines(messages: &[Message], predicate: impl Fn(&str) -> bool) -> Ve
         .collect()
 }
 
-fn is_unfinished_task_line(line: &str) -> bool {
+pub(super) fn is_unfinished_task_line(line: &str) -> bool {
     let normalized = line.to_ascii_lowercase();
     normalized.contains("unresolved")
         || normalized.contains("todo")

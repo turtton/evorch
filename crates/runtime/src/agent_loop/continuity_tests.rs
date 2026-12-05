@@ -1167,6 +1167,7 @@ async fn assert_readable_d3_recovery(model_switch: bool, structural: bool) {
         },
         range: (1, d3_end),
         protects_history: true,
+        sdk_projection: None,
     });
     state.context.push_assistant(Message {
         role: MessageRole::Assistant,
@@ -1748,6 +1749,7 @@ async fn protected_long_tail_fixture() -> (
         id: "trusted-text-source".into(),
         range: (1, state.context.messages.len()),
         protects_history: true,
+        sdk_projection: None,
         summary: Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Text {
@@ -1769,6 +1771,7 @@ async fn protected_long_tail_fixture() -> (
         id: "native-after-text".into(),
         range: (1, state.context.messages.len()),
         protects_history: true,
+        sdk_projection: None,
         summary: Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Compaction {

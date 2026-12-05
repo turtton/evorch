@@ -143,7 +143,7 @@ pub(super) struct Call<'a> {
 /// One call paired with its result, as `match_batch` found them in the canonical history.
 pub(super) struct Matched<'a> {
     pub(super) call: Call<'a>,
-    message: usize,
+    pub(super) message: usize,
     block: usize,
     pub(super) is_error: bool,
     pub(super) content: &'a [ToolResultContent],
@@ -709,7 +709,7 @@ fn head_rows(
 }
 
 /// Marker row of a cut body: only the two byte counts, nothing read from the body.
-fn marker_row(shown: usize, original: usize) -> String {
+pub(super) fn marker_row(shown: usize, original: usize) -> String {
     format!("抜粋: {shown}/{original} bytes\n")
 }
 
@@ -718,7 +718,7 @@ fn marker_row(shown: usize, original: usize) -> String {
 /// are kept; `\r` is written `\r` and every other control character, U+2028 and U+2029
 /// as `\u{…}`, so every displayed line carries the quote marker. A cut body ends with a
 /// line break so the next host row starts on its own line.
-fn quote_encode(text: &str, max: usize) -> (String, usize) {
+pub(super) fn quote_encode(text: &str, max: usize) -> (String, usize) {
     let mut out = String::new();
     let mut consumed = 0;
     let mut at_line_start = true;

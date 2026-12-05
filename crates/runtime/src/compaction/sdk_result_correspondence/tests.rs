@@ -1853,3 +1853,58 @@ fn a_delegate_needs_its_recorded_target() {
         );
     }
 }
+
+// Given: a non-reply message whose reply_to is only blank, and a body the output layer cut
+//        whose artifact path itself contains "; captured "
+// When: the values are extracted
+// Then: neither is refused: the blank reply_to of a non-reply is kept as written (inbox,
+//       wait and send alike), and the real cut gets no values and no error, while a reply
+//       with a blank reply_to and an unknown status are still refused
+#[test]
+fn a_blank_reply_to_of_a_non_reply_and_a_path_with_the_separator_are_not_refused() {
+    let blank = " \t";
+    let inbox = json!([envelope("msg-1", "send", "run-2", "run-1", Some(blank))]);
+    let values = call_values("inbox", &json!({}), false, &[text(inbox.to_string())])
+        .unwrap()
+        .unwrap();
+    assert!(format!("{values:?}").contains(&format!("{blank:?}")));
+
+    let wait_args = json!({});
+    let mut wait = rich_wait();
+    wait["messages"][1]["reply_to"] = json!(blank);
+    assert!(
+        call_values("wait", &wait_args, false, &[text(wait.to_string())]).is_ok(),
+        "a blank reply_to of a non-reply in wait.messages[]"
+    );
+
+    let send = json!({"run_id": "run-3", "message": "m", "kind": "send", "reply_to": blank});
+    assert!(call_values("send", &send, false, &[text("msg-9")]).is_ok());
+    let reply = json!({"run_id": "run-3", "message": "m", "kind": "reply", "reply_to": blank});
+    assert!(call_values("send", &reply, false, &[text("msg-9")]).is_err());
+
+    let args = json!({"run_id": "run-7"});
+    let token = |path: &str, status: &str| {
+        format!(
+            "[Output artifact: {path}; captured 8 of 9999 bytes; {status}; redacted spans: 0. Use read with offset/limit or grep. Temporary logs can expire.]"
+        )
+    };
+    for path in [
+        "/var/tmp/odd; captured 1 of 2 bytes; x/1.txt",
+        "/var/tmp/a; captured /1.txt",
+    ] {
+        let cut = format!(
+            "{{\"run_id\":\"run-8\",\"output\":\"half\n{}",
+            token(path, "complete")
+        );
+        assert_eq!(
+            call_values("run_output", &args, false, &[text(cut)]).unwrap(),
+            None,
+            "{path}"
+        );
+    }
+    let unknown = format!(
+        "{{\"run_id\":\"run-8\",\"output\":\"half\n{}",
+        token("/var/tmp/a/1.txt", "whatever")
+    );
+    assert!(call_values("run_output", &args, false, &[text(unknown)]).is_err());
+}
