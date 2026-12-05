@@ -412,6 +412,16 @@ impl DiagnosticEvent {
             && (self.code == diagnostic_codes::ESCALATION_REVIEW
                 || self.code == diagnostic_codes::ESCALATION_REVIEW_MANIFEST)
     }
+
+    /// Whether this is the delivery record of a user input's images (see
+    /// [`diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY`]). The record is the only durable trace
+    /// of what the backend did to an image the user sent, so the default `warnings` policy
+    /// keeps it even when nothing was changed (its severity stays `Info`). An explicit `off`
+    /// still drops it.
+    #[must_use]
+    pub fn is_user_image_delivery(&self) -> bool {
+        self.code == diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY
+    }
 }
 
 /// A `DiagnosticEvent::detail` line starting with this names the fault site (for
@@ -453,6 +463,12 @@ pub mod diagnostic_codes {
     /// A provider completed a response without reporting token usage. No usage was
     /// recorded for it; context size falls back to the serialized estimate.
     pub const PROVIDER_USAGE_MISSING: &str = "ProviderUsageMissing";
+    /// What became of the images of a user input a provider handed to its backend: per image,
+    /// the MIME type and bytes the host sent and the ones the backend recorded. Warning when
+    /// the backend changed an image (re-encoded it) or the two sides did not agree, info when
+    /// every image arrived as sent. The detail names positions, MIME types and sizes, never
+    /// image data or paths.
+    pub const PROVIDER_USER_IMAGE_DELIVERY: &str = "ProviderUserImageDelivery";
     /// Unchanged wire prefix but reduced provider cache retention.
     pub const CACHE_REGRESSION: &str = "CacheRegression";
     /// A streamed tool call's arguments were not valid JSON; the call was not run.
@@ -595,6 +611,7 @@ pub mod diagnostic_codes {
         CURSOR_TOOL_OBSERVATION,
         PROVIDER_CATALOG_FETCH,
         PROVIDER_USAGE_MISSING,
+        PROVIDER_USER_IMAGE_DELIVERY,
         CACHE_REGRESSION,
         TOOL_ARGUMENTS_MALFORMED,
         COMPACTION_FAILED,

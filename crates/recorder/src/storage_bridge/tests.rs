@@ -150,6 +150,58 @@ fn composing_tool_call_drafts_and_retry_markers_are_not_persisted() {
 }
 
 #[test]
+fn the_user_image_delivery_record_is_kept_by_default_and_dropped_by_off() {
+    use event_bus::{DiagnosticEvent, DiagnosticSeverity, event::diagnostic_codes};
+    let record = |severity| {
+        Event::new(DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity,
+            code: diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY.into(),
+            detail: "user input t1 (message u): #0 image/png 70 B -> image/png 70 B".into(),
+            run_id: Some("run".into()),
+            thread_id: None,
+            call_id: None,
+        })
+    };
+    for (policy, expected) in [
+        (DiagnosticPersistence::Off, 0),
+        (DiagnosticPersistence::Warnings, 2),
+        (DiagnosticPersistence::All, 2),
+    ] {
+        let (_dir, storage, db) = fixture();
+        let mut bridge =
+            StorageBridge::new(storage.handle(), "session").with_diagnostic_persistence(policy);
+        for severity in [DiagnosticSeverity::Info, DiagnosticSeverity::Warning] {
+            bridge.handle_event(&record(severity)).unwrap();
+        }
+        // An ordinary Info diagnostic of the same source is still not kept by default.
+        bridge
+            .handle_event(&Event::new(DiagnosticEvent {
+                source: "providers.claude_agent_sdk".into(),
+                severity: DiagnosticSeverity::Info,
+                code: diagnostic_codes::PROVIDER_UNAVAILABLE.into(),
+                detail: "observation".into(),
+                run_id: Some("run".into()),
+                thread_id: None,
+                call_id: None,
+            }))
+            .unwrap();
+        let kept = db.events_all_ordered().unwrap();
+        let delivery = kept
+            .iter()
+            .filter(|stored| matches!(&stored.event.kind, event_bus::EventKind::Diagnostic(d) if d.is_user_image_delivery()))
+            .count();
+        assert_eq!(delivery, expected, "{policy:?}");
+        let other = kept.len() - delivery;
+        assert_eq!(
+            other,
+            usize::from(policy == DiagnosticPersistence::All),
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
 fn diagnostics_policy_preserves_warnings_errors_and_sandbox_audit() {
     use event_bus::{DiagnosticEvent, DiagnosticSeverity};
     for (policy, expected) in [

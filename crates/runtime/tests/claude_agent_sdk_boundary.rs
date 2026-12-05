@@ -12,10 +12,21 @@ mod boundary_swap;
 mod claude_agent_sdk_support;
 use claude_agent_sdk_support::*;
 
-// TODO(b2-replan): Assign the host image PR that replaces these refusals with delivery.
 #[tokio::test(flavor = "multi_thread")]
-async fn host_provider_refuses_user_images_before_dispatch() {
-    boundary_host::product_image_refusals().await;
+async fn host_ingress_delivers_small_user_images_in_order_beside_a_tool_image() {
+    boundary_host::product_user_images().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_ingress_large_user_png_reaches_the_bridge_unchanged_and_the_replay_matches_the_wire()
+{
+    boundary_host::product_large_user_png().await;
+}
+
+// TODO(b2-replan): 1b-Q replaces this refusal with delivery (queue images).
+#[tokio::test(flavor = "multi_thread")]
+async fn host_provider_refuses_a_queued_user_image_before_releasing_the_result() {
+    boundary_host::product_queued_image_refusal().await;
 }
 
 // TODO(b2-replan): Assign the compaction PR that replaces the failed boundary with B and N.
@@ -405,7 +416,7 @@ fn assert_paired_tool(observation: &Observation, ordinal: usize) -> &Value {
     result
 }
 
-// TODO(b2-replan): Assign the host image PR that adds ingress coverage; retain the SDK control.
+// The raw SDK control; the host ingress is `host_ingress_delivers_small_user_images_in_order_beside_a_tool_image`.
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_user_images_preserve_small_png_and_order() {
     let o = observe("ordinary-image", 2).await;
@@ -480,7 +491,8 @@ async fn next_queue_echo_does_not_prove_image_order_on_wire() {
     assert!(!wire_text(&o.wire[0]).contains("QUEUE-"));
 }
 
-// TODO(b2-replan): Assign the image PR that keeps this positive control alongside user images.
+// The raw SDK control; the host ingress puts a user image and a tool image in one conversation
+// (`host_ingress_delivers_small_user_images_in_order_beside_a_tool_image`).
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_image_comparison_is_nested_in_the_matching_result() {
     let o = observe("tool-image", 2).await;
@@ -491,7 +503,8 @@ async fn tool_image_comparison_is_nested_in_the_matching_result() {
     assert!(!last_user(&o.wire[1]).iter().any(|b| b["type"] == "image"));
 }
 
-// TODO(b2-replan): Assign the image PR that tests the chosen host size/encoding policy.
+// The raw SDK control; the host ingress is
+// `host_ingress_large_user_png_reaches_the_bridge_unchanged_and_the_replay_matches_the_wire`.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_user_png_is_reencoded_at_the_cli() {
     let o = observe("large-image", 1).await;

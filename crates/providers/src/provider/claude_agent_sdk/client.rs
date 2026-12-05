@@ -23,6 +23,7 @@ use super::{
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, WindowSeen},
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
+    input_report::ImageWatch,
     limits,
     protocol::BridgeFrame,
     session::{BridgeConfig, BridgeError, BridgeSession, LoopbackUpstream, Retired},
@@ -499,15 +500,17 @@ async fn run_step(
     let plan = convert::plan(&conversation, &session.history, &session.pending)?;
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
+    let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
     match plan.input {
-        Input::Turn(text) => {
+        Input::Turn { content, sent } => {
             session.turns += 1;
             let turn_id = format!("t{}", session.turns);
             session
                 .bridge()
-                .send_turn(&turn_id, &text)
+                .send_turn_blocks(&turn_id, &content)
                 .await
                 .map_err(bridge_error)?;
+            images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
             if let Some(text) = queued {
@@ -530,6 +533,7 @@ async fn run_step(
         &session_id,
         outstanding,
         awaiting_input,
+        &mut images,
         observer,
         tx,
     )
@@ -901,6 +905,7 @@ async fn pump(
     session_id: &str,
     mut outstanding: Vec<HostResult>,
     mut awaiting_input: Option<String>,
+    images: &mut ImageWatch,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, ProviderError> {
@@ -983,6 +988,7 @@ async fn pump(
                         "the turn ended without taking the user input queued for it; the input would be lost",
                     ));
                 }
+                images.finish();
                 return finished
                     .map(|step| Done {
                         response: step.response,
@@ -1007,6 +1013,12 @@ async fn pump(
                 }
                 awaiting_input = None;
             }
+            BridgeFrame::InputObserved {
+                input_id,
+                uuid,
+                sent,
+                replayed,
+            } => images.observed(&input_id, &uuid, &sent, &replayed),
             BridgeFrame::SessionInit {
                 session_id: reported,
                 ..
@@ -1134,11 +1146,11 @@ mod tests {
         let error = refusal(with_boundary(
             &offered,
             Some("m"),
-            json!([{"type": "image", "media_type": "image/png", "data": "AA"}]),
+            json!([{"type": "image", "media_type": "image/png", "data": "not base64!"}]),
         ))
         .await;
         assert!(
-            error.contains("text only"),
+            error.contains("not valid base64"),
             "an existing refusal still stands: {error}"
         );
         let error = refusal(with_boundary(&offered, Some("m"), text)).await;
@@ -1317,10 +1329,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_image_the_user_attached_is_a_visible_refusal_before_anything_starts() {
+    async fn an_image_that_cannot_be_carried_is_a_visible_refusal_before_anything_starts() {
         let image = json!([{"type": "image", "media_type": "image/png", "data": "AA"}]);
         let error = refusal(request("agent", image)).await;
-        assert!(error.contains("text only"), "{error}");
+        assert!(error.contains("not valid base64"), "{error}");
         assert_eq!(hub::live_sessions(), 0);
     }
 

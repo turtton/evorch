@@ -56,7 +56,8 @@ impl PersistencePolicy {
                 if !event.is_escalation_audit()
                     && (self.diagnostics == DiagnosticPersistence::Off
                         || (self.diagnostics == DiagnosticPersistence::Warnings
-                            && event.severity == DiagnosticSeverity::Info)) =>
+                            && event.severity == DiagnosticSeverity::Info
+                            && !event.is_user_image_delivery())) =>
             {
                 monitor.skipped_diagnostic();
                 true

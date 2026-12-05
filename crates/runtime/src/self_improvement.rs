@@ -180,6 +180,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         PROVIDER_CATALOG_FETCH => TransientOrExternal,
         // providers/stream: the backend omitted terminal usage (Codex allows it); provider dependent.
         PROVIDER_USAGE_MISSING => TransientOrExternal,
+        // providers/claude_agent_sdk: a record of what the backend did to a user's image
+        // (re-encoded or kept); the user's input as such, not a harness fault.
+        PROVIDER_USER_IMAGE_DELIVERY => Ignored,
         // budget_tracker: user-configured execution limits, not harness defects.
         BUDGET_WARNING | BUDGET_EXHAUSTED => TransientOrExternal,
         // providers/cache: unchanged wire prefix but reduced provider cache retention.
