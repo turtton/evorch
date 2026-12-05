@@ -889,6 +889,13 @@ async fn open_session(
     Ok(session)
 }
 
+/// Which directory under a run's `stage/` is the copy of the session that holds the run.
+/// What is not known is never removed.
+enum ActiveHome {
+    Known(Option<String>),
+    Unknown,
+}
+
 enum Launch<'a> {
     Fresh,
     /// The run's own session under its own ID. `current_system` hands the CLI this start's
@@ -906,6 +913,8 @@ enum Launch<'a> {
         #[expect(dead_code, reason = "a witness: only its presence is required")] Stopped,
         /// The scratch directory of the session being replaced, which the candidate must not take.
         Option<PathBuf>,
+        /// The directory under `stage/` that holds the run now, as far as it is known.
+        ActiveHome,
     ),
 }
 
@@ -979,6 +988,7 @@ async fn stage(
         event_bus: step.event_bus.clone(),
     };
     let mut avoid = None;
+    let active;
     let stopped = match taken {
         Taken::Session(mut old) => {
             if let Some(before) = before
@@ -991,6 +1001,7 @@ async fn stage(
             replaced.session_id = Some(old.identity.session_id.clone());
             replaced.catalog_digest = Some(old.identity.catalog_digest.clone());
             avoid = old.scratch_path().map(std::path::Path::to_path_buf);
+            active = ActiveHome::Known(old.home_name());
             let retired = old.retire_for_boundary().await.map_err(|error| {
                 unavailable(format!(
                     "{} has a session that could not be confirmed stopped, so no new session is started: {error}",
@@ -1000,6 +1011,10 @@ async fn stage(
             Stopped::Confirmed(retired)
         }
         Taken::Absent => {
+            active = match hub::host_services().map(|host| host.run_dir(&step.run_id).read()) {
+                Some(Ok(record)) => ActiveHome::Known(record.and_then(|binding| binding.home)),
+                _ => ActiveHome::Unknown,
+            };
             if let Some(before) = before {
                 let (id, digest) = verify_record(step, before, &system_digest, &catalog_digest)?;
                 replaced.session_id = id;
@@ -1014,7 +1029,7 @@ async fn stage(
         catalog,
         &catalog_digest,
         &system_digest,
-        Launch::Candidate(stopped, avoid),
+        Launch::Candidate(stopped, avoid, active),
     )
     .await?;
     Ok(StagedCandidate::new(session, reservation, replaced))
@@ -1212,19 +1227,16 @@ async fn launch_session(
             }
             (id.to_owned(), true)
         }
-        Launch::Candidate(_, ref avoid) => {
+        Launch::Candidate(_, ref avoid, ref active) => {
             // What an earlier stage of this run left behind (a crash before it could be
             // collected) belongs to no live candidate: this run's slot is ours.
-            let active = own_dir
-                .read()
-                .ok()
-                .flatten()
-                .and_then(|binding| binding.home);
-            clear_stage_root(&own_dir, active.as_deref()).map_err(|error| {
-                unavailable(format!(
-                    "an earlier candidate's directory cannot be removed: {error}"
-                ))
-            })?;
+            if let ActiveHome::Known(active) = active {
+                clear_stage_root(&own_dir, active.as_deref()).map_err(|error| {
+                    unavailable(format!(
+                        "an earlier candidate's directory cannot be removed: {error}"
+                    ))
+                })?;
+            }
             let id = uuid::Uuid::new_v4().to_string();
             run_dir = own_dir.candidate(&id);
             scratch = host.candidate_scratch_dir(&step.run_id, avoid.as_deref());

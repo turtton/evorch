@@ -240,6 +240,18 @@ impl RunSession {
         self.staged_for.as_ref().unwrap_or(&self.run_dir)
     }
 
+    /// The name of the directory under the run's `stage/` this session's copy lives in, for a
+    /// session that took the run over at a summary boundary.
+    pub(super) fn home_name(&self) -> Option<String> {
+        if !self.adopted {
+            return None;
+        }
+        self.run_dir
+            .0
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
     /// The session's scratch directory (its relay socket).
     pub(super) fn scratch_path(&self) -> Option<&Path> {
         self.work.as_ref().map(|work| work.0.as_path())

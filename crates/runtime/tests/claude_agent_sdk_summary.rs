@@ -82,12 +82,89 @@ struct Summarized {
     run: RunId,
     old_session: String,
     raw_before: Vec<Value>,
+    /// The call the old session made, as its own wire carried it (not as the host wrote it).
+    call_id: String,
+    /// What the MCP server listed to the old session's CLI.
+    old_list: Vec<Value>,
+    /// The host's own tool specs before the boundary.
+    host_tools: Vec<providers::ToolSpec>,
+}
+
+fn tool_started(events: &[event_bus::Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) => {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn sorted(mut list: Vec<Value>) -> Vec<Value> {
+    list.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    list
+}
+
+/// The tools as the MCP server lists them to the CLI, from the host's own tool specs.
+fn mcp_tools(tools: &[providers::ToolSpec]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            })
+        })
+        .collect()
+}
+
+/// The host's tool specs of the run's last request, as its runtime holds them.
+fn host_tools_of_run(rig: &Rig, run: RunId) -> Vec<providers::ToolSpec> {
+    rig.runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .and_then(|intent| intent.provider_input)
+        .expect("the run's last provider input is held")
+        .request
+        .tools
+}
+
+/// The host tools as the request's own catalog carries them.
+fn wire_catalog(request: &Recorded) -> Vec<Value> {
+    sorted(
+        request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| {
+                let name = tool["name"].as_str()?.strip_prefix("mcp__evorch__")?;
+                Some(json!({
+                    "name": name,
+                    "description": tool["description"],
+                    "inputSchema": tool["input_schema"],
+                }))
+            })
+            .collect(),
+    )
+}
+
+/// The texts of a request's user input that the host wrote (the CLI's own reminders left out).
+fn host_texts(request: &Recorded) -> Vec<String> {
+    texts(request)
+        .into_iter()
+        .filter(|text| !text.starts_with("<system-reminder>"))
+        .collect()
 }
 
 async fn summarized() -> Summarized {
-    let rig = Rig::start().await.with_storage();
+    let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
-    let audit = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
     let run = rig.chat("sdk-summary", GOAL);
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     turn(
@@ -104,6 +181,20 @@ async fn summarized() -> Summarized {
         .to_owned();
     let raw_before = stored_messages(&rig, run);
     assert_eq!(rig.mock.requests().len(), 3);
+    let calls: Vec<String> = rig.mock.requests()[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .collect();
+    let [call_id] = calls.try_into().expect("the old session made one call");
+    let old_list = mcp_lists(&rig.copy_of(run).unwrap());
+    let host_tools = host_tools_of_run(&rig, run);
+    let (before, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&before), std::slice::from_ref(&call_id));
 
     rig.runtime.compact(run).unwrap();
     turn(&rig, &mut events, run, "third question").await;
@@ -114,6 +205,9 @@ async fn summarized() -> Summarized {
         run,
         old_session,
         raw_before,
+        call_id,
+        old_list,
+        host_tools,
     }
 }
 
@@ -136,9 +230,14 @@ async fn a_manual_compaction_replaces_the_session_once_and_the_new_prefix_is_reu
         run,
         old_session,
         raw_before,
+        call_id,
+        old_list,
+        host_tools,
     } = summarized().await;
     let run_text = run.to_string();
-    let seen = audit.drain_pending_snapshot();
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let mut started_after = tool_started(&seen);
 
     // One compaction, one checkpoint; the raw history is what it was and only grew.
     let compacted: Vec<_> = seen
@@ -168,24 +267,67 @@ async fn a_manual_compaction_replaces_the_session_once_and_the_new_prefix_is_reu
     let b = &requests[3];
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
     assert_eq!(b.body["messages"][0]["role"], "user");
+
+    // B's input, written out from the fixture alone: the goal, the checkpoint heading, the fixed
+    // notice, one result row for the call as the OLD session's wire named it (its target from
+    // the arguments the fixture sent, its original position among the host's records), the
+    // result text, and the latest input. A row for another call ID, a changed target or a moved
+    // block is not this text.
+    let position = raw_before
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        })
+        .unwrap();
+    let expected_b = format!(
+        "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
+         対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n\n\nthird question"
+    );
+    assert_eq!(host_texts(b), [expected_b]);
     let b_texts = texts(b).join("\n");
-    let at = |needle: &str| {
-        b_texts
-            .find(needle)
-            .unwrap_or_else(|| panic!("{needle:?} is not in {b_texts:?}"))
-    };
-    assert!(at(GOAL) < at(&format!("[COMPACTION CHECKPOINT {checkpoint_id}]")));
-    assert!(at(&format!("[COMPACTION CHECKPOINT {checkpoint_id}]")) < at(NOTICE));
-    assert!(at(NOTICE) < at("contents of a.txt"));
-    assert!(at("contents of a.txt") < at("third question"));
-    assert_eq!(b_texts.matches(GOAL).count(), 1);
-    assert_eq!(b_texts.matches("third question").count(), 1);
     assert!(
         !b_texts.contains("closing")
             && !b_texts.contains(&old_session)
             && !b_texts.contains("host_summary"),
         "no diagnostic reaches the model: {b_texts}"
     );
+
+    // The tool catalog: what the MCP server listed to the old session's CLI and to the new
+    // one's, and what each wire carried, each against the catalog the host's tools give.
+    let listed = mcp_tools(&host_tools);
+    let expected = sorted(listed.clone());
+    assert!(listed.len() > 4, "the host tools and the runtime's own");
+    assert_eq!(old_list.last(), Some(&Value::Array(listed.clone())));
+    let names = |list: &[Value]| -> Vec<String> {
+        list.iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let fixture_tools = |list: Vec<Value>| -> Vec<Value> {
+        list.into_iter()
+            .filter(|tool| [READ, SHOT, BIG, FAIL].contains(&tool["name"].as_str().unwrap()))
+            .collect()
+    };
+    for request in [&requests[2], b] {
+        let wire = wire_catalog(request);
+        assert_eq!(names(&wire), names(&expected), "the same tools");
+        assert_eq!(
+            fixture_tools(wire),
+            fixture_tools(expected.clone()),
+            "the host's own tools reach the wire as the host specified them"
+        );
+    }
+    assert_eq!(
+        wire_catalog(&requests[2]),
+        wire_catalog(b),
+        "the CLI sends the same catalog on both sides of the boundary"
+    );
+    assert_eq!(mcp_tools(&host_tools_of_run(&rig, run)), listed);
 
     // The binding names the new session, the one it replaced and the checkpoint.
     let copy = rig.copy_of(run).unwrap();
@@ -282,15 +424,37 @@ async fn a_manual_compaction_replaces_the_session_once_and_the_new_prefix_is_reu
     );
     assert_eq!(binding_of(&copy)["session_id"], new_session);
     assert_eq!(stored_checkpoints(&rig, run).len(), 1);
-    let later = audit.drain_pending_snapshot();
+    let later = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(later.1, 0, "no event was missed");
     assert!(
-        !later.iter().any(|event| matches!(
+        !later.0.iter().any(|event| matches!(
             &event.kind,
             EventKind::Compaction(CompactionEvent::Compacted { .. })
         )),
         "no second summary"
     );
+    started_after.extend(tool_started(&later.0));
+    assert_eq!(
+        started_after,
+        Vec::<String>::new(),
+        "the call of {call_id} was not dispatched again, before B, after it or after the resume"
+    );
     assert_eq!(rig.executed.count(), 1, "no call was run again");
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(
+            list,
+            &Value::Array(listed.clone()),
+            "the same tools in the same order"
+        );
+    }
+    for request in &requests[3..] {
+        assert_eq!(wire_catalog(request), wire_catalog(b));
+    }
 
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
