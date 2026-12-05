@@ -22,7 +22,7 @@ import { HISTORY_PAGE_SIZE, HistoryWindow, messageKey } from "./history.js";
 import { renderMarkdown } from "./markdown.js";
 import { RereadScheduler } from "./reread.js";
 import { fetchAllPages } from "./paging.js";
-import { composerRoleFor } from "./store.js";
+import { composerRoleFor, stopTargetOf } from "./store.js";
 import { command, describeError, formatBytes, pageRequest, randomUuid } from "./wire.js";
 
 const LIST_PAGE_SIZE = 50;
@@ -36,6 +36,7 @@ const REREAD_DEBOUNCE_MS = 300;
  */
 const MAX_REREADS = 10;
 const REREAD_WINDOW_MS = 20_000;
+const STOP_TARGET_CHANGED = "停止対象が変わったため、停止しませんでした。最新の状態を表示しています。";
 
 function badges(attention) {
   const out = [];
@@ -398,7 +399,8 @@ export function threadView(ctx, threadId) {
     confirmText: "もう一度押して停止",
     className: "button danger small",
     ariaLabel: "このスレッドの実行を停止",
-    onConfirm: () => stopChat(),
+    onArm: () => stopTarget(),
+    onConfirm: (shown) => stopChat(shown),
   });
   const questionBox = h("div", { class: "cards", attrs: { "aria-label": "このスレッドの未回答の質問" } });
   const approvalBox = h("div", { class: "cards", attrs: { "aria-label": "このスレッドの承認待ち" } });
@@ -503,6 +505,9 @@ export function threadView(ctx, threadId) {
   /** Reading this thread's runs: "loading", "complete" or a failure. */
   let runsLoad = { state: "loading" };
   let runsGeneration = 0;
+  // Set while the thread view is read again because a root run of another identity started.
+  let rootReread = false;
+  let rootRereadFor = null;
   /** The role was chosen by the person or determined from the root run. */
   let roleTouched = false;
   let roleDetermined = false;
@@ -541,6 +546,12 @@ export function threadView(ctx, threadId) {
     const active = ctx.store.activeRuns(threadId);
     const running = active.length > 0 || (t && t.state !== "idle" && t.state !== "failed");
     stop.hidden = !running;
+    const target = stopTarget();
+    stop.disabled = target === null;
+    stop.title = target === null ? "停止の対象を特定できないため、停止できません（run の一覧を読み込み中か、対象が見つかりません）。" : "";
+    // A press that armed the button was for the target it showed; another one is not confirmed by it.
+    const shown = stop.shown();
+    if (shown !== undefined && JSON.stringify(shown) !== JSON.stringify(target)) stop.disarm();
     // Keep the run list open across live updates if the user opened it, and
     // rebuild it only when the runs change so an armed stop button survives.
     // Until every page of the thread's runs is read, the list may miss runs
@@ -616,10 +627,31 @@ export function threadView(ctx, threadId) {
     renderAttention(ctx, questionBox, approvalBox, threadId);
   }
 
-  async function stopChat() {
+  /** What the stop button stops now: the thread's root and live subagents, as the page shows them. */
+  function stopTarget() {
+    const view = ctx.store.state.threadViews.get(threadId);
+    // Until every run of the thread was read, the list may miss live subagents.
+    if (!view?.root_run || runsLoad.state !== "complete") return null;
+    return stopTargetOf(view.root_run, ctx.store.state.runs);
+  }
+
+  /** Sends the Stop the person confirmed: `shown` is what the first press showed. Never sent again. */
+  async function stopChat(shown) {
+    const target = stopTarget();
+    if (!shown || !target || JSON.stringify(shown) !== JSON.stringify(target)) {
+      composerStatus.textContent = STOP_TARGET_CHANGED;
+      return;
+    }
     composerStatus.textContent = "停止を要求しています…";
-    const result = await ctx.api.sendCommand(command("stop_chat", { thread: threadId }));
-    composerStatus.textContent = result.ok ? "停止を要求しました。" : describeError(result.error);
+    const result = await ctx.api.sendCommand(command("stop_chat", { thread: threadId, ...target }));
+    if (result.ok) {
+      composerStatus.textContent = "停止を要求しました。";
+    } else if (result.error?.details?.type === "stop_target_changed") {
+      composerStatus.textContent = STOP_TARGET_CHANGED;
+      loadThread();
+    } else {
+      composerStatus.textContent = describeError(result.error);
+    }
   }
 
   async function stopRun(runId) {
@@ -1164,6 +1196,31 @@ export function threadView(ctx, threadId) {
     if (history) requestReread();
   }
 
+  /**
+   * A root run of this thread that is not the one the thread view names has started (the first
+   * root, or a new one in place of the old): the view is read again, since neither a thread nor
+   * a run event says which root the core now means. A Stop armed for the old root is not
+   * confirmed by a press made after this.
+   */
+  function followRoot(runId) {
+    const run = ctx.store.state.runs.get(runId);
+    const known = ctx.store.state.threadViews.get(threadId);
+    if (!run || run.parent_run || !known || known.root_run === runId) return;
+    stop.disarm();
+    // One read at a time; a root that starts while it is in flight is looked at when it ends.
+    if (rootReread) {
+      rootRereadFor = runId;
+      return;
+    }
+    rootReread = true;
+    loadThread().finally(() => {
+      rootReread = false;
+      const next = rootRereadFor;
+      rootRereadFor = null;
+      if (next) followRoot(next);
+    });
+  }
+
   async function loadThread() {
     const issued = ctx.store.mark();
     const result = await ctx.api.query("get_thread", { thread: threadId });
@@ -1221,6 +1278,9 @@ export function threadView(ctx, threadId) {
           break;
         case "receipt":
           if (change.receipt.thread === threadId) renderOutbox();
+          break;
+        case "run":
+          if (change.thread === threadId) followRoot(change.run);
           break;
         default:
           break;

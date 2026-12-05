@@ -16,7 +16,9 @@ use gui::core_client::{
     features::{FeatureAction, FeatureRequest, FeatureView, Selection},
 };
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
-use workbench_protocol::commands::{Command, ComposerRole, ContinueChat, SendChat, ThreadTarget};
+use workbench_protocol::commands::{
+    Command, ComposerRole, ContinueChat, ObservedStop, SendChat, StopChat, ThreadTarget,
+};
 use workbench_protocol::namespaces::{
     ConversationCommand, ExecutionCommand, ExecutionQuery, ExecutionReply, LanesQuery, LanesReply,
     WorkspaceQuery, WorkspaceReply,
@@ -652,6 +654,9 @@ struct Desktop {
     sent: Vec<String>,
     page_to_hold: Option<Paging>,
     held_page: Option<FeatureAction>,
+    /// Whether a Stop the page asked for reaches the actor; otherwise it is kept in `held_stops`.
+    forward_stops: bool,
+    held_stops: Vec<Action>,
 }
 
 impl Desktop {
@@ -685,6 +690,8 @@ impl Desktop {
             sent: Vec::new(),
             page_to_hold: None,
             held_page: None,
+            forward_stops: false,
+            held_stops: Vec::new(),
         }
     }
 
@@ -732,6 +739,8 @@ impl Desktop {
             sent: Vec::new(),
             page_to_hold: None,
             held_page: None,
+            forward_stops: false,
+            held_stops: Vec::new(),
         }
     }
 
@@ -770,7 +779,14 @@ impl Desktop {
                     Action::Command {
                         command: Command::Execution(ExecutionCommand::StopChat(_)),
                         ..
-                    } => self.commands.push("stop"),
+                    } => {
+                        self.commands.push("stop");
+                        if self.forward_stops {
+                            self.actions.send(action).await.unwrap();
+                        } else {
+                            self.held_stops.push(action);
+                        }
+                    }
                     Action::Command {
                         command:
                             Command::Conversation(
@@ -2702,4 +2718,329 @@ async fn scheduled_reminder_wire_and_desktop_history_deliver_once_across_reconne
         .await
         .unwrap();
     assert_eq!(received(&rejoined, &scheduled.id).await, live);
+}
+
+/// The lead's thread with the lead waiting, a child of it and a grandchild of that running (the
+/// model holds their turns), and another conversation's run that no Stop of the lead may touch.
+struct Tree {
+    child: runtime::RunId,
+    grandchild: runtime::RunId,
+    other: runtime::RunId,
+}
+
+/// Until `run` is in `phase`: the phase it holds now, or the event that brings it (the
+/// subscription precedes the read, so no transition falls between them).
+async fn reached(runtime: &runtime::AgentRuntime, run: runtime::RunId, phase: AgentRunPhase) {
+    let mut events = runtime.event_bus().subscribe();
+    if runtime
+        .inspect_agent(run)
+        .is_ok_and(|agent| agent.phase == phase)
+    {
+        return;
+    }
+    let id = run.to_string();
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == id
+            && to == phase
+        {
+            return;
+        }
+    }
+}
+
+async fn running_tree(world: &World) -> Tree {
+    world.model.1.send_replace(false);
+    let other = start_chat(&world.backend, &world.project, "other");
+    reached(&world.boot.runtime, other, AgentRunPhase::Running).await;
+    let config = || runtime::RunConfig {
+        project_root: Some(world._dir.path().canonicalize().unwrap()),
+        ..Default::default()
+    };
+    let child = world
+        .boot
+        .runtime
+        .delegate_background_as_child(world.lead, runtime::Role::Worker, "child", config())
+        .unwrap();
+    let grandchild = world
+        .boot
+        .runtime
+        .delegate_background_as_child(child, runtime::Role::Worker, "grandchild", config())
+        .unwrap();
+    reached(&world.boot.runtime, child, AgentRunPhase::Running).await;
+    reached(&world.boot.runtime, grandchild, AgentRunPhase::Running).await;
+    cached(&world.shared, &[child, grandchild, other]).await;
+    Tree {
+        child,
+        grandchild,
+        other,
+    }
+}
+
+fn phase_of(world: &World, run: runtime::RunId) -> AgentRunPhase {
+    world.boot.runtime.inspect_agent(run).unwrap().phase
+}
+
+/// The page's Stop (the header's or the composer's), pressed on the screen as it is drawn now.
+async fn press_stop(desktop: &mut Desktop, label: &str) {
+    desktop.until(|d| d.shows(label)).await;
+    desktop
+        .harness
+        .get_all_by_label(label)
+        .next()
+        .unwrap_or_else(|| panic!("a {label} control"))
+        .click();
+    desktop.flush().await;
+}
+
+fn shown_stop(action: &Action) -> &StopChat {
+    let Action::Command {
+        command: Command::Execution(ExecutionCommand::StopChat(stop)),
+        ..
+    } = action
+    else {
+        panic!("a StopChat was expected");
+    };
+    stop
+}
+
+fn status_is(desktop: &Desktop, status: &str) -> bool {
+    let state = desktop.shared.lock().unwrap();
+    state.connected && state.status == status
+}
+
+// Given: the real core with the lead waiting and a child and a grandchild running, and the
+//        window showing the lead's Stop
+// When: the window's Stop for the lead is pressed and another client stops the lead before it
+//       reaches the core, then it is sent
+// Then: the core refuses it and stops nothing, the window says so and shows the Stop for the
+//       subagents now, nothing is sent again by itself, and that Stop (the person's next
+//       press) stops the child and the grandchild but not another conversation's run
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_for_a_root_another_client_stopped_is_refused_and_the_next_press_stops_the_subagents()
+ {
+    let world = start().await;
+    let tree = running_tree(&world).await;
+    let mut desktop = Desktop::page(
+        world.shared.clone(),
+        world.actions.clone(),
+        world.project.clone(),
+        LEAD,
+    );
+    press_stop(&mut desktop, "Stop").await;
+    let stale = desktop
+        .held_stops
+        .pop()
+        .expect("the window asked for a Stop");
+    let shown = shown_stop(&stale);
+    assert_eq!(shown.expected_root.as_str(), world.lead.to_string());
+    assert_eq!(shown.expected, ObservedStop::RootOnly);
+
+    // Another client stops the root first: its press matches what it showed.
+    let ReplyPayload::Command(_) = request(
+        &world.backend,
+        "other-client-stop",
+        RequestBody::Command(Command::Execution(ExecutionCommand::StopChat(
+            StopChat::root_only(
+                ThreadId::new(LEAD).unwrap(),
+                RunId::new(world.lead.to_string()).unwrap(),
+            ),
+        ))),
+    ) else {
+        panic!("a command reply was expected");
+    };
+    assert_eq!(
+        world.boot.runtime.wait(world.lead).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+
+    // The window's press, made on the root as it was, reaches the core now.
+    world.actions.send(stale).await.unwrap();
+    let reason = gui::core_client::connection::STOP_TARGET_CHANGED;
+    desktop.until(|d| status_is(d, reason)).await;
+    // The window reads the session again, so it offers the Stop of what is left.
+    desktop.until(|d| d.shows("Stop subagents")).await;
+    assert_eq!(desktop.commands, ["stop"], "no Stop is sent by itself");
+    assert!(desktop.held_stops.is_empty());
+    for run in [tree.child, tree.grandchild, tree.other] {
+        assert_eq!(phase_of(&world, run), AgentRunPhase::Running, "{run}");
+    }
+
+    // The person presses again, on what is shown now: it matches and takes the subtree.
+    desktop.forward_stops = true;
+    press_stop(&mut desktop, "Stop subagents").await;
+    for run in [tree.child, tree.grandchild] {
+        assert_eq!(
+            world.boot.runtime.wait(run).await.unwrap(),
+            AgentRunPhase::Stopped
+        );
+    }
+    assert_eq!(phase_of(&world, tree.other), AgentRunPhase::Running);
+    let _ = world.boot.runtime.cancel(tree.other);
+}
+
+// Given: the real core with the lead waiting and a child and a grandchild running
+// When: the window's Stop is pressed, and once the screen shows the Stop for the subagents,
+//       that is pressed (both reach the core)
+// Then: the first stops the lead alone; the second, built from what the core then held, stops
+//       the child and the grandchild and leaves another conversation's run running
+#[tokio::test(flavor = "multi_thread")]
+async fn the_windows_stop_stops_the_root_and_then_the_subagents_it_then_shows() {
+    let world = start().await;
+    let tree = running_tree(&world).await;
+    let mut desktop = Desktop::page(
+        world.shared.clone(),
+        world.actions.clone(),
+        world.project.clone(),
+        LEAD,
+    );
+    desktop.forward_stops = true;
+    press_stop(&mut desktop, "Stop").await;
+    assert_eq!(
+        world.boot.runtime.wait(world.lead).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    desktop.until(|d| d.shows("Stop subagents")).await;
+    for run in [tree.child, tree.grandchild, tree.other] {
+        assert_eq!(phase_of(&world, run), AgentRunPhase::Running, "{run}");
+    }
+    press_stop(&mut desktop, "Stop subagents").await;
+    for run in [tree.child, tree.grandchild] {
+        assert_eq!(
+            world.boot.runtime.wait(run).await.unwrap(),
+            AgentRunPhase::Stopped
+        );
+    }
+    assert_eq!(phase_of(&world, tree.other), AgentRunPhase::Running);
+    assert_eq!(desktop.commands, ["stop", "stop"]);
+    let _ = world.boot.runtime.cancel(tree.other);
+}
+
+fn stop_reply(world: &World, id: &str, stop: StopChat) -> ReplyResult {
+    world
+        .backend
+        .request(
+            RequestEnvelope {
+                request_id: RequestId::new(id).unwrap(),
+                session_id: SessionId::new("session").unwrap(),
+                body: RequestBody::Command(Command::Execution(ExecutionCommand::StopChat(stop))),
+            },
+            Provenance::human(Surface::Cli, ClientId::new("client").unwrap()),
+        )
+        .result
+}
+
+fn stop_of(root: runtime::RunId, expected: ObservedStop) -> StopChat {
+    StopChat {
+        thread: ThreadId::new(LEAD).unwrap(),
+        expected_root: RunId::new(root.to_string()).unwrap(),
+        expected,
+    }
+}
+
+fn subagents(runs: &[runtime::RunId]) -> ObservedStop {
+    ObservedStop::Subagents {
+        live_descendants: runs
+            .iter()
+            .map(|run| RunId::new(run.to_string()).unwrap())
+            .collect(),
+    }
+}
+
+/// The core refused the Stop as a changed target: the typed conflict a client resyncs on.
+fn refused(result: ReplyResult) {
+    let ReplyResult::Error(error) = result else {
+        panic!("the Stop must be refused: {result:?}");
+    };
+    assert_eq!(error.code, workbench_protocol::errors::ErrorCode::Conflict);
+    assert_eq!(
+        error.retry,
+        workbench_protocol::errors::RetryAdvice::AfterResync
+    );
+    assert_eq!(
+        error.details,
+        Some(workbench_protocol::errors::ErrorDetails::StopTargetChanged)
+    );
+}
+
+// Given: the real core with the lead waiting and a child and a grandchild running
+// When: Stops that name a root or a scope other than the core's are sent, before and after the
+//       lead is stopped
+// Then: each is refused as a changed target and nothing is stopped (the lead's own stale
+//       marker included); the one that matches then goes through
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_names_a_root_or_scope_the_core_does_not_hold_changes_nothing() {
+    let world = start().await;
+    let tree = running_tree(&world).await;
+    let all = [tree.child, tree.grandchild, tree.other];
+    let unchanged = |lead: AgentRunPhase| {
+        assert_eq!(phase_of(&world, world.lead), lead);
+        for run in all {
+            assert_eq!(phase_of(&world, run), AgentRunPhase::Running, "{run}");
+        }
+    };
+    let live = phase_of(&world, world.lead);
+    // The root is live, so it is not the subagents-only Stop; and another run is no root of it.
+    refused(stop_reply(
+        &world,
+        "live-root",
+        stop_of(world.lead, subagents(&[tree.child, tree.grandchild])),
+    ));
+    refused(stop_reply(
+        &world,
+        "other-root",
+        stop_of(tree.child, ObservedStop::RootOnly),
+    ));
+    refused(stop_reply(
+        &world,
+        "unrelated-root",
+        stop_of(tree.other, ObservedStop::RootOnly),
+    ));
+    unchanged(live);
+
+    let matching = stop_reply(&world, "root", stop_of(world.lead, ObservedStop::RootOnly));
+    assert!(matches!(matching, ReplyResult::Success(_)), "{matching:?}");
+    assert_eq!(
+        world.boot.runtime.wait(world.lead).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    // A second root-only Stop is a stale one now; a scope that misses a live descendant, adds
+    // one the root does not own, or swaps one for another of the same count is not the core's.
+    refused(stop_reply(
+        &world,
+        "again",
+        stop_of(world.lead, ObservedStop::RootOnly),
+    ));
+    for (id, shown) in [
+        ("missing", subagents(&[tree.child])),
+        (
+            "extra",
+            subagents(&[tree.child, tree.grandchild, tree.other]),
+        ),
+        ("swapped", subagents(&[tree.child, tree.other])),
+    ] {
+        refused(stop_reply(&world, id, stop_of(world.lead, shown)));
+    }
+    unchanged(AgentRunPhase::Stopped);
+
+    let malformed = stop_reply(&world, "empty", stop_of(world.lead, subagents(&[])));
+    assert!(
+        matches!(&malformed, ReplyResult::Error(e) if e.code == workbench_protocol::errors::ErrorCode::InvalidRequest),
+        "{malformed:?}"
+    );
+    let matching = stop_reply(
+        &world,
+        "subtree",
+        stop_of(world.lead, subagents(&[tree.child, tree.grandchild])),
+    );
+    assert!(matches!(matching, ReplyResult::Success(_)), "{matching:?}");
+    for run in [tree.child, tree.grandchild] {
+        assert_eq!(
+            world.boot.runtime.wait(run).await.unwrap(),
+            AgentRunPhase::Stopped
+        );
+    }
+    assert_eq!(phase_of(&world, tree.other), AgentRunPhase::Running);
+    let _ = world.boot.runtime.cancel(tree.other);
 }

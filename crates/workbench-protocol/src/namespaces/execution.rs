@@ -2,7 +2,7 @@
 //! the read models of runs, goals and ledgers (ADR 0045).
 use crate::{
     commands::{
-        SetAgentWebToolsEnabled, SetGoalChecksPaused, SetGoalReview, StopRun, SubmitGoal,
+        SetAgentWebToolsEnabled, SetGoalChecksPaused, SetGoalReview, StopChat, StopRun, SubmitGoal,
         ThreadTarget,
     },
     handshake::{Capability, WireLimits},
@@ -309,7 +309,7 @@ impl ThreadExecution {
     deny_unknown_fields
 )]
 pub enum ExecutionCommand {
-    StopChat(ThreadTarget),
+    StopChat(StopChat),
     StopRun(StopRun),
     SubmitGoal(SubmitGoal),
     SetGoalReview(SetGoalReview),
@@ -331,8 +331,8 @@ impl ExecutionCommand {
             Self::SubmitGoal(goal) => goal.validate(),
             Self::StartInvocation(start) => start.validate(),
             Self::AskBtw(ask) => ask.validate(),
-            Self::StopChat(_)
-            | Self::CancelBtw(_)
+            Self::StopChat(stop) => stop.validate(),
+            Self::CancelBtw(_)
             | Self::StopRun(_)
             | Self::EndInvocation(_)
             | Self::SetGoalReview(_)

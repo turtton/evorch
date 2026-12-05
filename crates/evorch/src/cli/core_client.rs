@@ -1295,9 +1295,10 @@ mod tests {
         let (client, mut server) = connected().await;
         let command =
             Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                workbench_protocol::commands::ThreadTarget {
-                    thread: workbench_protocol::ids::ThreadId::new("thr-1").unwrap(),
-                },
+                workbench_protocol::commands::StopChat::root_only(
+                    workbench_protocol::ids::ThreadId::new("thr-1").unwrap(),
+                    workbench_protocol::ids::RunId::new("run-1").unwrap(),
+                ),
             ));
         let sending = send(&client, command);
         let core = async {
@@ -1326,9 +1327,10 @@ mod tests {
         };
         let (client, mut server) = connected().await;
         let command = Command::Execution(ExecutionCommand::StopChat(
-            workbench_protocol::commands::ThreadTarget {
-                thread: workbench_protocol::ids::ThreadId::new("thr-1").unwrap(),
-            },
+            workbench_protocol::commands::StopChat::root_only(
+                workbench_protocol::ids::ThreadId::new("thr-1").unwrap(),
+                workbench_protocol::ids::RunId::new("run-1").unwrap(),
+            ),
         ));
         let generic = WorkbenchError::new(ErrorCode::Busy, "busy", RetryAdvice::UserActionRequired);
         let error = generic.clone().with_details(ErrorDetails::RestartRefusal {

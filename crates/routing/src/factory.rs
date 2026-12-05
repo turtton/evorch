@@ -20,6 +20,7 @@ use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use sandbox::credential::{CredentialStore, Secret};
 
+use crate::credential_cache::{SecretCache, shared_cache};
 use crate::{CredentialRef, ProviderProfile, RoutingError};
 
 /// codex の OAuth refresh endpoint の既定ベース URL。
@@ -80,11 +81,13 @@ impl CodexTokenStore for CredentialStoreTokenStore {
 pub struct CredentialStoreClaudeTokenStore {
     store: Arc<dyn CredentialStore>,
     key: String,
+    cache: Arc<SecretCache>,
 }
 
 impl CredentialStoreClaudeTokenStore {
     pub fn new(store: Arc<dyn CredentialStore>, key: String) -> Self {
-        Self { store, key }
+        let cache = shared_cache(&store, &key);
+        Self { store, key, cache }
     }
 }
 
@@ -94,8 +97,8 @@ impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
     }
     fn load(&self) -> Result<Option<ClaudeTokenBundle>, ProviderError> {
         let Some(secret) = self
-            .store
-            .get(&self.key)
+            .cache
+            .read(self.store.as_ref(), &self.key)
             .map_err(credential_store_failure)?
         else {
             return Ok(None);
@@ -111,9 +114,16 @@ impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
         let json = serde_json::to_string(bundle).map_err(|_| ProviderError::InvalidJson {
             detail: "Could not encode Claude credentials".into(),
         })?;
-        self.store
-            .set(&self.key, &Secret::from(json))
+        self.cache
+            .write(self.store.as_ref(), &self.key, &Secret::from(json))
             .map_err(credential_store_failure)
+    }
+
+    fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
+        self.cache.reject_matching(|secret| {
+            serde_json::from_str::<ClaudeTokenBundle>(secret.expose())
+                .is_ok_and(|cached| cached == *rejected)
+        });
     }
 }
 
@@ -533,8 +543,25 @@ fn v1_base_url(base_url: &str, default: &str) -> String {
     }
 }
 
+/// Drops the in-memory copy of a Claude login after someone else replaced or removed the
+/// stored credential (GUI key edits, logout), so a later outage cannot revive it.
+pub fn forget_claude_credential_cache(store: &Arc<dyn CredentialStore>, key: &str) {
+    shared_cache(store, key).forget();
+}
+
 /// [`CredentialError`] を provider 契約のエラーへ写像する。
 fn credential_store_failure(error: sandbox::error::CredentialError) -> ProviderError {
+    // Deliberately not retryable (user decision on #1422): without a cached login the run
+    // fails at once with a message that names the cause.
+    if matches!(
+        error,
+        sandbox::error::CredentialError::KeychainSessionUnavailable { .. }
+    ) {
+        return ProviderError::Request(
+            "OS の資格情報サービスに接続できません（Secret Service のセッションがありません）"
+                .into(),
+        );
+    }
     ProviderError::Request(format!("credential store 操作に失敗しました: {error}"))
 }
 

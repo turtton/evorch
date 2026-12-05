@@ -81,6 +81,15 @@ pub struct GroupAnswerInput {
     pub expected_routing_revision: Option<u64>,
 }
 
+/// What a client showed as the scope of a Stop (the wire `ObservedStop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopExpectation {
+    /// The root is active and only it is stopped.
+    RootOnly,
+    /// The root is stopped; these are every live descendant (IDs as the client wrote them).
+    Subagents(Vec<String>),
+}
+
 /// Every state-changing request the command services execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
@@ -96,6 +105,9 @@ pub enum HostCommand {
     },
     StopChat {
         thread_id: String,
+        /// The conversation root the client showed; compared with the core's own choice.
+        expected_root: String,
+        expected: StopExpectation,
     },
     StopRun {
         thread_id: String,
@@ -141,7 +153,7 @@ impl HostCommand {
             Self::SetGoalReview { thread_id, .. }
             | Self::SetGoalChecksPaused { thread_id, .. }
             | Self::CompactChat { thread_id }
-            | Self::StopChat { thread_id }
+            | Self::StopChat { thread_id, .. }
             | Self::StopRun { thread_id, .. }
             | Self::DeliverFollowUpsNextTurn { thread_id }
             | Self::ResumeLaneDeliveries { thread_id }
@@ -167,6 +179,9 @@ pub enum RejectKind {
     /// A Stop that could not be confirmed because a restart is being prepared.
     /// An applied part stays in effect, so nothing here asks to send it again.
     StopUnconfirmed,
+    /// A Stop whose shown root or live subagents are not what the core holds now. Nothing
+    /// was stopped; the client reads the state again.
+    StopTargetChanged,
     /// The host cannot do this with its current configuration.
     Unsupported,
     Invalid,

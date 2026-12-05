@@ -357,6 +357,7 @@ pub fn show(
             return;
         }
         let activity = activity(io.cache, &thread, root);
+        let stop = stop_chat(io.cache, &thread, root);
         pane.btw_asking = btw.as_ref().is_some_and(BtwCardView::asking);
         ui.add_enabled_ui(io.connected, |ui| {
             header(
@@ -366,6 +367,7 @@ pub fn show(
                 &thread,
                 root,
                 activity,
+                stop.as_ref(),
                 pane.composer_role,
                 effects,
             );
@@ -408,7 +410,7 @@ pub fn show(
                         io,
                         &project,
                         &thread,
-                        (activity, reminders),
+                        (activity, reminders, stop.as_ref()),
                         effects,
                     );
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
@@ -705,13 +707,7 @@ pub(super) fn activity(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -
     let runs = || cache.runs.values().filter(|run| &run.thread == thread);
     let root_active = runs().any(|run| run.parent_run.is_none() && is_active(run.phase));
     let current = current_root(cache, thread, root);
-    let running_children = current.map_or(0, |current| {
-        cache
-            .runs
-            .values()
-            .filter(|run| is_active(run.phase) && descends_from(cache, run, &current.id))
-            .count()
-    });
+    let running_children = current.map_or(0, |current| live_descendants(cache, current).len());
     Activity {
         root_active,
         stopped: !root_active
@@ -720,6 +716,46 @@ pub(super) fn activity(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -
         running_children,
         ..Activity::roots_of(cache, thread, root)
     }
+}
+
+/// Every live descendant of `current` the cache holds, grandchildren included: what the core
+/// stops as the live descendants of the thread's bound root.
+fn live_descendants(cache: &Cache, current: &RunSummary) -> Vec<RunId> {
+    cache
+        .runs
+        .values()
+        .filter(|run| is_active(run.phase) && descends_from(cache, run, &current.id))
+        .map(|run| run.id.clone())
+        .collect()
+}
+
+/// The Stop the person is shown: the current root and what that Stop stops. Only the current
+/// root decides (another root of the thread that is active does not), and a root the cache
+/// cannot name, or a set too large to send whole, offers no Stop at all. The buttons, Escape
+/// and their label and count are all derived from this one value, in the frame they are drawn.
+pub(super) fn stop_chat(
+    cache: &Cache,
+    thread: &ThreadId,
+    root: Option<&RunId>,
+) -> Option<StopChat> {
+    let current = current_root(cache, thread, root).filter(|run| &run.thread == thread)?;
+    let expected = if is_active(current.phase) {
+        ObservedStop::RootOnly
+    } else if current.phase == RunPhase::Cancelled {
+        let mut live_descendants = live_descendants(cache, current);
+        if live_descendants.is_empty() || live_descendants.len() > MAX_STOP_DESCENDANTS {
+            return None;
+        }
+        live_descendants.sort();
+        ObservedStop::Subagents { live_descendants }
+    } else {
+        return None;
+    };
+    Some(StopChat {
+        thread: thread.clone(),
+        expected_root: current.id.clone(),
+        expected,
+    })
 }
 
 /// The thread's current root run: `root`, the one its detail names, or without it the
@@ -772,6 +808,7 @@ fn header(
     thread: &ThreadId,
     root: Option<&RunId>,
     activity: Activity,
+    stop: Option<&StopChat>,
     role: ComposerRole,
     effects: &mut Vec<Effect>,
 ) {
@@ -823,13 +860,13 @@ fn header(
                     if room_for_context
                         && icon_button(ui, icons::STACK, "Agent context")
                             .on_hover_text("Context this thread's run received")
-                        .clicked()
+                            .clicked()
                     {
                         effects.push(Effect::OpenContext(ContextTarget::LatestOf(
                             thread.clone(),
                         )));
                     }
-                    if activity.root_active {
+                    if let Some(stop) = stop.filter(|stop| stop.expected == ObservedStop::RootOnly) {
                         if ui
                             .add(stop_button())
                             .on_hover_text(
@@ -837,9 +874,10 @@ fn header(
                             )
                             .clicked()
                         {
-                            effects.push(Effect::send(stop(thread)));
+                            effects.push(Effect::send(stop_action(stop)));
                         }
-                    } else if io.cache.threads.contains_key(thread.as_str())
+                    } else if !activity.root_active
+                        && io.cache.threads.contains_key(thread.as_str())
                         && ui
                             .add(ghost(icons::with_icon(icons::PLAY, "Continue")))
                             .on_hover_text("Resume the conversation without a new message")
@@ -960,12 +998,9 @@ fn stop_button() -> egui::Button<'static> {
     egui::Button::new(RichText::new("Stop").color(palette().ERROR_FG)).fill(palette().ERROR_SURFACE)
 }
 
-fn stop(thread: &ThreadId) -> Action {
-    command(Command::Execution(ExecutionCommand::StopChat(
-        ThreadTarget {
-            thread: thread.clone(),
-        },
-    )))
+/// The click carries what was shown, built in the frame the button was drawn.
+pub(super) fn stop_action(stop: &StopChat) -> Action {
+    command(Command::Execution(ExecutionCommand::StopChat(stop.clone())))
 }
 
 fn command(command: Command) -> Action {
@@ -1545,6 +1580,86 @@ mod tests {
         assert_eq!((own.stopped, own.running_children), (true, 1));
     }
 
+    fn stop_of(cache: &Cache, root: Option<&str>) -> Option<StopChat> {
+        let root = root.map(|root| RunId::new(root).unwrap());
+        stop_chat(cache, &ThreadId::new("thr").unwrap(), root.as_ref())
+    }
+
+    fn subagents(ids: &[&str]) -> ObservedStop {
+        ObservedStop::Subagents {
+            live_descendants: ids.iter().map(|id| RunId::new(*id).unwrap()).collect(),
+        }
+    }
+
+    // Given: the current root is active, with a child and a grandchild running
+    // Then: the Stop shown names that root and stops it alone; a stopped root with the same
+    //       descendants names every live one, grandchildren included, and not the root
+    #[test]
+    fn the_stop_shown_names_the_root_and_the_scope_it_stops() {
+        let mut runs = cache(&[
+            ("root", None, "running"),
+            ("child", Some("root"), "running"),
+            ("grandchild", Some("child"), "waiting_for_user"),
+            ("finished", Some("root"), "done"),
+        ]);
+        let shown = stop_of(&runs, None).unwrap();
+        assert_eq!(shown.expected_root.as_str(), "root");
+        assert_eq!(shown.expected, ObservedStop::RootOnly);
+        runs.runs.get_mut("root").unwrap().phase = RunPhase::Cancelled;
+        let shown = stop_of(&runs, None).unwrap();
+        assert_eq!(shown.expected, subagents(&["child", "grandchild"]));
+        assert!(shown.validate().is_ok());
+        assert_eq!(of(&runs, None).running_children, 2);
+    }
+
+    // Given: another root of the thread is active while the current root finished, or a root
+    //        the cache cannot name, or a stopped root without live subagents
+    // Then: no Stop is offered, so neither the buttons nor Escape send one
+    #[test]
+    fn no_stop_is_shown_for_a_root_that_cannot_be_named_or_has_nothing_to_stop() {
+        let finished = cache(&[("old", None, "running"), ("new", None, "done")]);
+        assert!(stop_of(&finished, Some("new")).is_none());
+        let unnamed = cache(&[("a", None, "running"), ("b", None, "running")]);
+        assert!(stop_of(&unnamed, None).is_none());
+        assert!(stop_of(&unnamed, Some("b")).is_some());
+        let alone = cache(&[("root", None, "cancelled"), ("child", Some("root"), "done")]);
+        assert!(stop_of(&alone, None).is_none());
+        assert!(stop_of(&Cache::default(), None).is_none());
+    }
+
+    // Given: the current root was stopped; an earlier root's subagent runs too
+    // Then: the shown set holds only the current root's descendants, whatever the cache order
+    #[test]
+    fn the_shown_set_is_the_current_roots_alone_and_sorted() {
+        let runs = cache(&[
+            ("old", None, "cancelled"),
+            ("old-child", Some("old"), "running"),
+            ("new", None, "cancelled"),
+            ("z", Some("new"), "running"),
+            ("a", Some("new"), "running"),
+        ]);
+        assert_eq!(
+            stop_of(&runs, Some("new")).unwrap().expected,
+            subagents(&["a", "z"])
+        );
+    }
+
+    // Given: more live subagents than one Stop can name
+    // Then: nothing is truncated; no Stop is shown
+    #[test]
+    fn a_set_too_large_to_send_whole_offers_no_stop() {
+        let names: Vec<String> = (0..=MAX_STOP_DESCENDANTS)
+            .map(|n| format!("child-{n}"))
+            .collect();
+        let mut runs = vec![("root", None, "cancelled")];
+        runs.extend(
+            names
+                .iter()
+                .map(|name| (name.as_str(), Some("root"), "running")),
+        );
+        assert!(stop_of(&cache(&runs), None).is_none());
+    }
+
     fn strip(
         cache: &Cache,
         width: f32,
@@ -1926,6 +2041,7 @@ mod tests {
                         &thread,
                         Some(&root),
                         activity,
+                        stop_chat(&cache, &thread, Some(&root)).as_ref(),
                         ComposerRole::Orchestrator,
                         &mut effects,
                     );

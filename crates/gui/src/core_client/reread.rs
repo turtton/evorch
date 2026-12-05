@@ -28,6 +28,8 @@ pub(super) enum Cause {
     BufferBytes,
     /// A snapshot page query answered with the structured `ResyncRequired`.
     ReadSnapshot,
+    /// A Stop was refused because the target it was shown changed.
+    StopTargetChanged,
 }
 
 impl Cause {
@@ -40,6 +42,7 @@ impl Cause {
             Self::BufferEvents => "buffer_events",
             Self::BufferBytes => "buffer_bytes",
             Self::ReadSnapshot => "read_snapshot",
+            Self::StopTargetChanged => "stop_target_changed",
         }
     }
 }

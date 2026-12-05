@@ -982,7 +982,7 @@ async fn setup_guide_gate_fixture() {
     use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, WaitingCause};
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
     use workbench_protocol::{
-        commands::{CommandResult, ThreadTarget},
+        commands::CommandResult,
         conversation::{ConversationCommand, ConversationResult, StartSetup},
         ids::{SubmissionId, ThreadId},
         namespaces::ExecutionCommand,
@@ -1113,9 +1113,12 @@ default_model = "{MODEL}"
         .lock()
         .unwrap()
         .handle_command(
-            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-                thread: stopped_thread,
-            })),
+            Command::Execution(ExecutionCommand::StopChat(
+                workbench_protocol::commands::StopChat::root_only(
+                    stopped_thread,
+                    workbench_protocol::ids::RunId::new(stopped.to_string()).unwrap(),
+                ),
+            )),
             crate::provenance::local_desktop(),
         )
         .unwrap();
@@ -1147,7 +1150,7 @@ async fn verify_setup_reuse(
 ) {
     use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, WaitingCause};
     use workbench_protocol::{
-        commands::{CommandReply, CommandResult, ContinueChat, SendChat, ThreadTarget},
+        commands::{CommandReply, CommandResult, ContinueChat, SendChat},
         conversation::{ConversationCommand as C, ConversationResult, StartSetup},
         errors::{ErrorCode, RetryAdvice},
         ids::{SubmissionId, ThreadId},
@@ -1263,9 +1266,12 @@ async fn verify_setup_reuse(
     let mut setup_usage = turn(&core, &mut events, run).await;
     assert_eq!(setup_usage.len(), 1);
     assert!(root.read_dir().unwrap().next().is_none());
-    let stop = Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-        thread: thread.clone(),
-    }));
+    let stop = Command::Execution(ExecutionCommand::StopChat(
+        workbench_protocol::commands::StopChat::root_only(
+            thread.clone(),
+            workbench_protocol::ids::RunId::new(run.to_string()).unwrap(),
+        ),
+    ));
     let resume = Command::Conversation(C::ContinueChat(ContinueChat {
         project: project.clone(),
         thread: thread.clone(),

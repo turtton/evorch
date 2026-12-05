@@ -78,7 +78,7 @@ async fn known_operations_in_their_namespace_reach_the_backend_once_each() {
     for (kind, payload) in [
         (
             "command",
-            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1"}}}),
+            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1", "expected_root": "run-1", "expected": {"type": "root_only"}}}}),
         ),
         (
             "query",
@@ -97,8 +97,9 @@ async fn defects_inside_a_known_operation_are_invalid_requests() {
     let backend = Arc::new(FakeBackend::new());
     for payload in [
         json!({"type": "execution", "payload": {"type": "stop_run", "payload": {"thread": "thr-1"}}}),
-        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": 3}}}),
-        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1", "x": 1}}}),
+        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": 3, "expected_root": "run-1", "expected": {"type": "root_only"}}}}),
+        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1", "expected_root": "run-1", "expected": {"type": "root_only"}, "x": 1}}}),
+        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1"}}}),
     ] {
         let (status, body) = post(&backend, request("command", payload)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

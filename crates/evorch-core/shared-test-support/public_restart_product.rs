@@ -340,9 +340,10 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
             // a person restores it from. The wait is for the core's own events.
             desktop
                 .command(Command::Execution(ExecutionCommand::StopChat(
-                    ThreadTarget {
-                        thread: ThreadId::new("restart-thread").unwrap(),
-                    },
+                    workbench_protocol::commands::StopChat::root_only(
+                        ThreadId::new("restart-thread").unwrap(),
+                        workbench_protocol::ids::RunId::new(run.clone()).unwrap(),
+                    ),
                 )))
                 .await
                 .expect("the core stops the run");

@@ -2,15 +2,24 @@
 
 use runtime::RunId;
 
-use super::{CommandService, HostEvent, NoticeOutcome, RejectKind};
+use super::{CommandService, HostEvent, NoticeOutcome, RejectKind, StopExpectation};
 
 /// A Stop that failed while a restart is being prepared may be half applied, so
 /// the text says neither that nothing changed nor that the run stopped, and does
 /// not suggest sending it again by itself.
 const STOP_UNCONFIRMED: &str = "Stop could not be confirmed while a restart is being prepared. A stop that was already applied remains in effect. Check the target run and the restart status before stopping again.";
 
+/// A Stop refused before it did anything: the root or the live subagents it was shown differ.
+const STOP_TARGET_CHANGED: &str =
+    "The run to stop changed since it was shown; nothing was stopped.";
+
 fn stop_rejection(error: &runtime::RuntimeError) -> (RejectKind, String) {
-    if cfg!(target_os = "linux") && matches!(error, runtime::RuntimeError::RestartBusy) {
+    if matches!(error, runtime::RuntimeError::StopTargetChanged { .. }) {
+        (
+            RejectKind::StopTargetChanged,
+            STOP_TARGET_CHANGED.to_owned(),
+        )
+    } else if cfg!(target_os = "linux") && matches!(error, runtime::RuntimeError::RestartBusy) {
         (RejectKind::StopUnconfirmed, STOP_UNCONFIRMED.to_owned())
     } else {
         (
@@ -55,15 +64,89 @@ impl CommandService {
         }
     }
 
-    pub(super) fn stop_chat(&mut self, thread_id: String) -> Vec<HostEvent> {
+    /// The operator's Stop of a conversation. The root and the scope the client showed must be
+    /// what the core holds now (see `StopExpectation`); otherwise nothing is done.
+    pub(super) fn stop_chat(
+        &mut self,
+        thread_id: String,
+        expected_root: String,
+        expected: StopExpectation,
+    ) -> Vec<HostEvent> {
         let Some(run_id) = self
-            .bindings
-            .chat_runs
-            .get(&thread_id)
-            .or_else(|| self.bindings.goal_runs.get(&thread_id))
-            .copied()
-            .or_else(|| self.runtime.retained_chat_root(&thread_id))
+            .chat_root(&thread_id)
+            .filter(|root| root.to_string() == expected_root)
         else {
+            return Self::stop_target_changed(thread_id);
+        };
+        let stop_marked = self.bindings.stop_marked.contains(&thread_id);
+        let inspected = self.runtime.inspect_agent(run_id);
+        let result = match expected {
+            StopExpectation::RootOnly => {
+                let active = match &inspected {
+                    Ok(run) => matches!(
+                        run.phase,
+                        event_bus::AgentRunPhase::Pending
+                            | event_bus::AgentRunPhase::Running
+                            | event_bus::AgentRunPhase::Waiting
+                    ),
+                    // Admission-pending runs have no inspection yet. stop validates
+                    // the ID against admissions before accepting this first press.
+                    Err(runtime::RuntimeError::UnknownRun { .. }) => true,
+                    Err(error) => {
+                        return vec![HostEvent::ChatRejected {
+                            kind: RejectKind::Failed,
+                            thread_id,
+                            reason: error.to_string(),
+                        }];
+                    }
+                };
+                if stop_marked || !active {
+                    return Self::stop_target_changed(thread_id);
+                }
+                self.stop_for_host(run_id, runtime::StopScope::SelfOnly)
+                    .map(|()| runtime::StopScope::SelfOnly)
+            }
+            StopExpectation::Subagents(shown) => {
+                let Ok(mut shown) = shown
+                    .iter()
+                    .map(|run| run.parse::<RunId>())
+                    .collect::<Result<Vec<_>, _>>()
+                else {
+                    return Self::stop_target_changed(thread_id);
+                };
+                shown.sort_unstable();
+                let subtree = stop_marked
+                    || matches!(
+                        &inspected,
+                        Ok(run) if run.phase == event_bus::AgentRunPhase::Stopped
+                            && !self.runtime.live_descendants(run_id).is_empty()
+                    );
+                if !subtree {
+                    return Self::stop_target_changed(thread_id);
+                }
+                // The runtime compares the set on the enumeration this Stop acts on.
+                self.runtime
+                    .stop_subtree_observed(run_id, &shown)
+                    .map(|()| runtime::StopScope::Subtree)
+            }
+        };
+        match result {
+            Ok(scope) => self.chat_stopped(thread_id, run_id, scope),
+            Err(error) => {
+                let (kind, reason) = stop_rejection(&error);
+                vec![HostEvent::ChatRejected {
+                    kind,
+                    thread_id,
+                    reason,
+                }]
+            }
+        }
+    }
+
+    /// The setup protection's Stop of a thread whose setup authority was lost. It is not a
+    /// screen action, so it states no shown target and cannot be reached from the wire.
+    pub(super) fn stop_chat_for_setup(&mut self, thread_id: String) -> Vec<HostEvent> {
+        let Some(run_id) = self.chat_root(&thread_id) else {
             return vec![HostEvent::ChatNotice {
                 outcome: NoticeOutcome::NotApplied,
                 thread_id,
@@ -115,6 +198,33 @@ impl CommandService {
                 reason,
             }];
         }
+        self.chat_stopped(thread_id, run_id, scope)
+    }
+
+    fn chat_root(&self, thread_id: &str) -> Option<RunId> {
+        self.bindings
+            .chat_runs
+            .get(thread_id)
+            .or_else(|| self.bindings.goal_runs.get(thread_id))
+            .copied()
+            .or_else(|| self.runtime.retained_chat_root(thread_id))
+    }
+
+    fn stop_target_changed(thread_id: String) -> Vec<HostEvent> {
+        vec![HostEvent::ChatRejected {
+            kind: RejectKind::StopTargetChanged,
+            thread_id,
+            reason: STOP_TARGET_CHANGED.into(),
+        }]
+    }
+
+    /// The bookkeeping of a Stop the runtime accepted.
+    fn chat_stopped(
+        &mut self,
+        thread_id: String,
+        run_id: RunId,
+        scope: runtime::StopScope,
+    ) -> Vec<HostEvent> {
         match scope {
             runtime::StopScope::SelfOnly => {
                 self.bindings.stop_marked.insert(thread_id.clone());

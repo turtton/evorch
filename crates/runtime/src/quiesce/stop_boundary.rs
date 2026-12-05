@@ -15,6 +15,7 @@ pub struct StopDelivery<'a> {
     run: RunId,
     scope: StopScope,
     expected_incarnation: Option<String>,
+    expected_live: Option<Vec<RunId>>,
     between_turns_only: bool,
 }
 impl<'a> StopDelivery<'a> {
@@ -24,12 +25,19 @@ impl<'a> StopDelivery<'a> {
             run,
             scope,
             expected_incarnation: None,
+            expected_live: None,
             between_turns_only: false,
         }
     }
     /// Deliver only while the run's execution is still this incarnation.
     pub(crate) fn expecting_incarnation(mut self, incarnation: String) -> Self {
         self.expected_incarnation = Some(incarnation);
+        self
+    }
+    /// Deliver only if the enumerated targets hold no live run but exactly these.
+    pub(crate) fn expecting_live_descendants(mut self, mut live: Vec<RunId>) -> Self {
+        live.sort_unstable();
+        self.expected_live = Some(live);
         self
     }
     pub(crate) fn between_turns_only(mut self) -> Self {
@@ -55,6 +63,13 @@ impl<'a> StopDelivery<'a> {
         // terminal admission can cancel the restart. Never wait here under a
         // host/coordinator lock. Shutdown waits outside those locks instead.
         let targets = self.runtime.stop_targets(self.run, self.scope);
+        // Once, on this very enumeration and before any gate or terminal dispatch: a refusal
+        // must not touch the targets or a restart preparation. Nothing is enumerated again.
+        if let Some(expected) = &self.expected_live
+            && self.runtime.live_among(targets.iter().copied()) != *expected
+        {
+            return Err(RuntimeError::StopTargetChanged { run_id: self.run });
+        }
         let gates = targets
             .iter()
             .map(|run| self.runtime.stop_restore_gate(*run))

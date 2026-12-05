@@ -8,6 +8,7 @@ mod client;
 mod convert;
 mod hub;
 mod input_report;
+mod intent;
 mod limits;
 mod protocol;
 mod session;

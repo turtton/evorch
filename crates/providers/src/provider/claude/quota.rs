@@ -108,7 +108,11 @@ impl ClaudeQuotaClient {
                     crate::ProviderError::Transport { .. } => QuotaError::HttpTransport,
                     _ => QuotaError::Credentials,
                 })?;
-        self.fetch_quota(&bundle).await
+        let snapshot = self.fetch_quota(&bundle).await;
+        if matches!(snapshot, Err(QuotaError::ReauthenticationRequired)) {
+            store.invalidate_cache(&bundle);
+        }
+        snapshot
     }
 }
 fn quota_error(error: super::ClaudeOAuthError) -> QuotaError {

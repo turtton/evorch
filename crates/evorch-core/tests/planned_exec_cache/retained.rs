@@ -131,9 +131,7 @@ pub(super) async fn competing_commands(
         .await
         .unwrap();
     side.command(Command::Execution(ExecutionCommand::StopChat(
-        ThreadTarget {
-            thread: thread.clone(),
-        },
+        StopChat::root_only(thread.clone(), side_run.clone()),
     )))
     .await
     .unwrap();
@@ -299,12 +297,13 @@ pub(super) fn continue_chat() -> Command {
     }))
 }
 
-pub(super) async fn stop_chat(client: &WorkbenchClient) {
+pub(super) async fn stop_chat(client: &WorkbenchClient, run: &str) {
     client
         .command(Command::Execution(ExecutionCommand::StopChat(
-            ThreadTarget {
-                thread: ThreadId::new("cache-thread").unwrap(),
-            },
+            StopChat::root_only(
+                ThreadId::new("cache-thread").unwrap(),
+                RunId::new(run).unwrap(),
+            ),
         )))
         .await
         .unwrap();

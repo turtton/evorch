@@ -68,7 +68,7 @@ pub(super) fn new_chat(
                                 io,
                                 project,
                                 thread,
-                                (activity, None),
+                                (activity, None, None),
                                 effects,
                             );
                         })

@@ -26,6 +26,41 @@ export function composerRoleFor(view, runs) {
   return root.role === "orchestrator" ? "orchestrator" : "worker";
 }
 
+/** Most live subagents one Stop names (the protocol's `MAX_STOP_DESCENDANTS`). */
+export const MAX_STOP_DESCENDANTS = 256;
+
+function descendsFrom(run, rootId, runs) {
+  let parent = run.parent_run;
+  // A parent chain is at most as long as the runs known; this also ends a cycle.
+  for (let steps = 0; parent && steps <= runs.size; steps += 1) {
+    if (parent === rootId) return true;
+    parent = runs.get(parent)?.parent_run;
+  }
+  return false;
+}
+
+/**
+ * What a Stop of the thread whose current root is `rootId` stops, from the runs the page
+ * holds, in the shape the core compares: `root_only` while the root is active, `subagents`
+ * (every live descendant, grandchildren included) once the root is stopped. `null` when the
+ * page cannot tell: the root is unknown, nothing is left to stop, or the set is too large
+ * to send whole. The caller makes sure the runs of the thread were read to the end.
+ */
+export function stopTargetOf(rootId, runs) {
+  const root = rootId ? runs.get(rootId) : undefined;
+  if (!root) return null;
+  if (ACTIVE_PHASES.has(root.phase)) {
+    return { expected_root: rootId, expected: { type: "root_only" } };
+  }
+  if (root.phase !== "cancelled") return null;
+  const live = [...runs.values()]
+    .filter((run) => ACTIVE_PHASES.has(run.phase) && descendsFrom(run, rootId, runs))
+    .map((run) => run.id)
+    .sort();
+  if (live.length === 0 || live.length > MAX_STOP_DESCENDANTS) return null;
+  return { expected_root: rootId, expected: { type: "subagents", payload: { live_descendants: live } } };
+}
+
 export function createStore() {
   const state = {
     coreStatus: null,
@@ -178,7 +213,7 @@ export function createStore() {
         case "run_changed":
           clock += 1;
           write("runs", p.run.id, p.run, clock);
-          change = { type: "run", thread: p.run.thread };
+          change = { type: "run", thread: p.run.thread, run: p.run.id };
           break;
         case "question_changed":
           clock += 1;

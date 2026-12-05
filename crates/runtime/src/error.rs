@@ -23,6 +23,10 @@ pub enum RuntimeError {
     },
     #[error("runtime is busy preparing restart; retry the manual continuation after cancellation")]
     RestartBusy,
+    /// An operator Stop named live descendants that are not what the run's subtree holds now.
+    /// Nothing was stopped.
+    #[error("the live descendants of {run_id} are not the ones the Stop was shown")]
+    StopTargetChanged { run_id: RunId },
     #[error(
         "restart refused: {running} CLI invocation(s) are running and a restart cannot carry them over yet; wait for them to finish or stop them, then retry"
     )]

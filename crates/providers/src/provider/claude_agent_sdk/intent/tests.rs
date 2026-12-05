@@ -1,0 +1,712 @@
+//! The boundary record: what it keeps, and when a launch of the run may go on. Every look at
+//! the process table is scripted, so that "gone", "a reused PID" and "cannot be observed" are
+//! told apart without any real process.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::{ContentBlock, Message, Role, provider::claude_agent_sdk::session::ProcStat};
+
+#[derive(Default)]
+struct Table {
+    procs: BTreeMap<u32, ProcStat>,
+    /// Every listing of the table fails.
+    unlistable: Option<String>,
+    /// A look at one of these fails (permission, I/O).
+    unreadable: Vec<u32>,
+    /// This very process is missing from the listing, as when `/proc` is not the host's.
+    own_missing: bool,
+    /// Another user's process by a general look (not ours to consider), but refused to a look
+    /// at a recorded PID, as `hidepid` does.
+    foreign: Vec<u32>,
+}
+
+fn proc(state: char, start: u64) -> ProcStat {
+    ProcStat {
+        state,
+        ppid: 1,
+        pgid: 1,
+        sid: 1,
+        start,
+    }
+}
+
+impl Table {
+    fn running(mut self, pid: u32, start: u64) -> Self {
+        self.procs.insert(pid, proc('S', start));
+        self
+    }
+
+    fn zombie(mut self, pid: u32, start: u64) -> Self {
+        self.procs.insert(pid, proc('Z', start));
+        self
+    }
+}
+
+impl ProcSource for Table {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        if let Some(error) = &self.unlistable {
+            return Err(error.clone());
+        }
+        let mut pids: Vec<u32> = self.procs.keys().copied().collect();
+        if !self.own_missing {
+            pids.push(std::process::id());
+        }
+        Ok(pids)
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        if self.unreadable.contains(&pid) {
+            return Err(format!("pid {pid}: permission denied"));
+        }
+        if self.foreign.contains(&pid) {
+            return Ok(None);
+        }
+        Ok(self.procs.get(&pid).copied())
+    }
+
+    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        if self.foreign.contains(&pid) {
+            return Err(format!("pid {pid}: permission denied"));
+        }
+        self.stat(pid)
+    }
+
+    fn ns_pids(&self, _pid: u32) -> Result<Option<Vec<u32>>, String> {
+        Ok(None)
+    }
+}
+
+const ROOT: Proc = Proc {
+    pid: 400,
+    start: 40,
+};
+const INIT: Proc = Proc {
+    pid: 401,
+    start: 41,
+};
+const INNER: Proc = Proc {
+    pid: 402,
+    start: 42,
+};
+
+fn tree() -> TreeRecord {
+    TreeRecord {
+        root: Some(ROOT),
+        init: Some(INIT),
+        members: vec![ROOT, INIT, INNER],
+    }
+}
+
+fn text(role: Role, text: &str) -> Message {
+    Message {
+        role,
+        content: vec![ContentBlock::Text { text: text.into() }],
+    }
+}
+
+fn key_over(before: &[Message], after: &[Message]) -> IntentKey {
+    let before: Vec<&Message> = before.iter().collect();
+    let after: Vec<&Message> = after.iter().collect();
+    IntentKey::of("checkpoint-1", &before, &after)
+}
+
+fn conversations() -> (Vec<Message>, Vec<Message>) {
+    (
+        vec![text(Role::User, "goal"), text(Role::Assistant, "answer")],
+        vec![text(Role::User, "checkpoint and the latest input")],
+    )
+}
+
+fn intent(resumable: bool, tree: TreeRecord) -> Intent {
+    let (before, after) = conversations();
+    Intent::new(
+        "run-1",
+        "boundary-1",
+        key_over(&before, &after),
+        Some(("old-session", &["call-1".to_owned()], resumable)),
+        tree,
+    )
+}
+
+fn dir() -> (tempfile::TempDir, RunDir) {
+    let temp = tempfile::tempdir().unwrap();
+    let run = RunDir(temp.path().join("run"));
+    std::fs::create_dir_all(&run.0).unwrap();
+    (temp, run)
+}
+
+fn binding(session: &str, pending: &[&str]) -> Binding {
+    Binding {
+        format: store::BINDING_FORMAT,
+        run_id: "run-1".into(),
+        profile: "sdk".into(),
+        account: "acct".into(),
+        session_id: session.into(),
+        versions: store::Versions {
+            protocol: 1,
+            sdk: "sdk".into(),
+            claude_code: "cc".into(),
+            node: "node".into(),
+        },
+        model: "m".into(),
+        system_digest: "sys".into(),
+        catalog_digest: "cat".into(),
+        max_output_tokens: None,
+        effort: None,
+        host: store::HostPosition {
+            messages: 2,
+            fingerprint: "fp".into(),
+        },
+        sdk: None,
+        pending: pending.iter().map(|call| (*call).to_owned()).collect(),
+        turns: 1,
+        holder: 0,
+        transition: None,
+        home: None,
+    }
+}
+
+fn restage<'a>(
+    before: &'a [&'a Message],
+    after: &'a [&'a Message],
+    checkpoint: &'a str,
+) -> Purpose<'a> {
+    Purpose::Restage {
+        checkpoint,
+        before,
+        after,
+    }
+}
+
+// Given: a record whose processes are all absent, one whose PID is another process now (its
+//        start time differs), and one whose process is a zombie
+// When: the tree is confirmed gone
+// Then: each of them counts as not running
+#[test]
+fn an_absent_a_reused_and_a_zombie_process_are_not_running() {
+    let reused = Table::default()
+        .running(ROOT.pid, ROOT.start + 1000)
+        .running(INIT.pid, INIT.start + 1000)
+        .running(INNER.pid, INNER.start + 1000);
+    let zombies = Table::default()
+        .zombie(ROOT.pid, ROOT.start)
+        .zombie(INIT.pid, INIT.start)
+        .zombie(INNER.pid, INNER.start);
+    for table in [Table::default(), reused, zombies] {
+        assert_eq!(confirm_gone(&table, &tree()), Ok(()));
+    }
+}
+
+// Given: a recorded tree of which exactly one process still runs, at the same start time
+// When: the tree is confirmed gone
+// Then: it is refused, naming that process, whichever of root, init or an inner member runs
+#[test]
+fn any_recorded_process_that_still_runs_refuses_the_launch() {
+    for survivor in [ROOT, INIT, INNER] {
+        let table = Table::default().running(survivor.pid, survivor.start);
+        assert_eq!(
+            confirm_gone(&table, &tree()),
+            Err(IntentRefusal::TreeStillRunning(vec![survivor])),
+            "{survivor:?} survives"
+        );
+    }
+}
+
+// Given: a process table that cannot be listed, one whose entry cannot be read, and one that
+//        does not even list this process
+// When: the tree is confirmed gone
+// Then: each is "cannot be observed", which is not "gone" and is not "runs" either
+#[test]
+fn a_table_that_cannot_be_observed_is_never_read_as_gone() {
+    let unlistable = Table {
+        unlistable: Some("cannot list /proc".into()),
+        ..Table::default()
+    };
+    let unreadable = Table {
+        unreadable: vec![INNER.pid],
+        ..Table::default()
+    };
+    let foreign = Table {
+        own_missing: true,
+        ..Table::default()
+    };
+    // A recorded PID that cannot be opened is not shown to be another process.
+    let refused = Table {
+        foreign: vec![INNER.pid],
+        ..Table::default()
+    };
+    for table in [unlistable, unreadable, foreign, refused] {
+        assert!(
+            matches!(
+                confirm_gone(&table, &tree()),
+                Err(IntentRefusal::TreeUnobservable(_))
+            ),
+            "{:?}",
+            confirm_gone(&table, &tree())
+        );
+    }
+    // A process that runs is certain, even next to one that cannot be seen.
+    let both = Table {
+        unreadable: vec![INNER.pid],
+        ..Table::default().running(ROOT.pid, ROOT.start)
+    };
+    assert_eq!(
+        confirm_gone(&both, &tree()),
+        Err(IntentRefusal::TreeStillRunning(vec![ROOT]))
+    );
+}
+
+// Given: a record with no init (the namespace was never pinned), one with no root (the bridge's
+//        own process) though the init and the members are there, or no tree at all
+// When: the tree is confirmed gone against an empty table
+// Then: nothing proves the end, so it is refused
+#[test]
+fn a_record_without_a_pinned_init_or_a_root_proves_nothing() {
+    for tree in [
+        TreeRecord::default(),
+        TreeRecord {
+            init: None,
+            ..tree()
+        },
+        TreeRecord {
+            root: None,
+            members: vec![INIT, INNER],
+            ..tree()
+        },
+        TreeRecord {
+            root: None,
+            members: Vec::new(),
+            ..tree()
+        },
+    ] {
+        assert_eq!(
+            confirm_gone(&Table::default(), &tree),
+            Err(IntentRefusal::TreeUnrecorded)
+        );
+    }
+}
+
+// Given: a record that is unreadable, one that is not JSON and one of another format, next to a
+//        neighbouring run with a sound one
+// When: each run's record is settled
+// Then: each broken one refuses its own run with its own typed error, and the neighbour's is
+//       read as usual
+#[test]
+fn a_broken_record_refuses_its_own_run_alone() {
+    let (_a, unparsable) = dir();
+    std::fs::write(unparsable.0.join(INTENT_FILE), b"{not json").unwrap();
+    let (_b, other_format) = dir();
+    let mut stale = intent(true, tree());
+    stale.format = INTENT_FORMAT + 1;
+    std::fs::write(
+        other_format.0.join(INTENT_FILE),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+    let (_c, unreadable) = dir();
+    std::fs::create_dir(unreadable.0.join(INTENT_FILE)).unwrap();
+    let (_d, neighbour) = dir();
+    neighbour.write_intent(&intent(false, tree())).unwrap();
+
+    let table = Table::default();
+    let settle_request = |run: &RunDir| {
+        settle(run, None, &table, &Purpose::Request).map(|settled| format!("{settled:?}"))
+    };
+    assert!(matches!(
+        settle_request(&unparsable),
+        Err(IntentRefusal::Unparsable { .. })
+    ));
+    assert!(matches!(
+        settle_request(&other_format),
+        Err(IntentRefusal::OtherFormat {
+            found: 2,
+            expected: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        settle_request(&unreadable),
+        Err(IntentRefusal::Unreadable { .. })
+    ));
+    assert!(matches!(
+        settle_request(&neighbour),
+        Err(IntentRefusal::Held { .. })
+    ));
+    // The broken records are left as they are.
+    assert!(unparsable.0.join(INTENT_FILE).exists());
+    assert!(other_format.0.join(INTENT_FILE).exists());
+}
+
+// Given: a run that was killed with its copy completed (it resumes under its own ID)
+// When: the next request settles the record
+// Then: with the old tree gone the record is dropped and the request goes on; while a recorded
+//       process runs, or cannot be seen, the record is kept and nothing launches
+#[test]
+fn a_completed_copy_resumes_once_the_old_tree_is_seen_gone() {
+    let (_temp, run) = dir();
+    run.write_intent(&intent(true, tree())).unwrap();
+    let running = Table::default().running(INNER.pid, INNER.start);
+    assert!(matches!(
+        settle(&run, None, &running, &Purpose::Request),
+        Err(IntentRefusal::TreeStillRunning(_))
+    ));
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    assert!(matches!(
+        settle(&run, None, &blind, &Purpose::Request),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
+    assert!(
+        run.read_intent().unwrap().is_some(),
+        "kept while not proven"
+    );
+
+    let settled = settle(&run, None, &Table::default(), &Purpose::Request).unwrap();
+    assert!(matches!(settled, Settled::Dropped));
+    assert_eq!(run.read_intent().unwrap(), None);
+}
+
+// Given: a run killed with a tool call waiting (its copy cannot resume)
+// When: an ordinary request settles the record
+// Then: it is refused with the held boundary named, however long ago the tree ended, and the
+//       record stays
+#[test]
+fn a_session_killed_with_a_call_waiting_is_never_resumed_by_a_request() {
+    let (_temp, run) = dir();
+    run.write_intent(&intent(false, tree())).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            settle(&run, None, &Table::default(), &Purpose::Request).map(drop),
+            Err(IntentRefusal::Held {
+                boundary_id: "boundary-1".into(),
+                checkpoint: "checkpoint-1".into(),
+            })
+        );
+    }
+    assert!(run.read_intent().unwrap().is_some());
+}
+
+// Given: a held boundary and the run's record of the session it stopped
+// When: a restage names the same checkpoint over the same cut and projection, with input
+//       confirmed after both
+// Then: it is the held boundary; and changing any one of the checkpoint, a cut message, the
+//       projection, the session or the calls it waited on makes it another
+#[test]
+fn only_the_same_boundary_completes_a_held_one() {
+    let (_temp, run) = dir();
+    run.write_intent(&intent(false, tree())).unwrap();
+    let (before, after) = conversations();
+    let recorded = binding("old-session", &["call-1"]);
+    let table = Table::default();
+    let settle_with =
+        |before: &[Message], after: &[Message], checkpoint: &str, record: &Binding| {
+            let before: Vec<&Message> = before.iter().collect();
+            let after: Vec<&Message> = after.iter().collect();
+            settle(
+                &run,
+                Some(record),
+                &table,
+                &restage(&before, &after, checkpoint),
+            )
+            .map(drop)
+        };
+    // Input confirmed since: after both, once.
+    let mut before_later = before.clone();
+    before_later.push(text(Role::User, "typed while the run was stopped"));
+    let mut after_later = after.clone();
+    after_later.push(text(Role::User, "typed while the run was stopped"));
+    assert_eq!(
+        settle_with(&before_later, &after_later, "checkpoint-1", &recorded),
+        Ok(())
+    );
+
+    let mut cut_changed = before.clone();
+    cut_changed[1] = text(Role::Assistant, "another answer");
+    let mut shorter = before.clone();
+    shorter.pop();
+    let mut projection_changed = after.clone();
+    projection_changed[0] = text(Role::User, "checkpoint and another input");
+    let mut empty_projection = after.clone();
+    empty_projection.clear();
+    let mut cases: Vec<(&str, Result<(), IntentRefusal>)> = vec![
+        (
+            "checkpoint",
+            settle_with(&before, &after, "checkpoint-2", &recorded),
+        ),
+        (
+            "cut message",
+            settle_with(&cut_changed, &after, "checkpoint-1", &recorded),
+        ),
+        (
+            "cut shorter",
+            settle_with(&shorter, &after, "checkpoint-1", &recorded),
+        ),
+        (
+            "projection",
+            settle_with(&before, &projection_changed, "checkpoint-1", &recorded),
+        ),
+        (
+            "projection emptied",
+            settle_with(&before, &empty_projection, "checkpoint-1", &recorded),
+        ),
+        (
+            "session",
+            settle_with(
+                &before,
+                &after,
+                "checkpoint-1",
+                &binding("other", &["call-1"]),
+            ),
+        ),
+        (
+            "calls",
+            settle_with(
+                &before,
+                &after,
+                "checkpoint-1",
+                &binding("old-session", &["call-2"]),
+            ),
+        ),
+    ];
+    for (changed, result) in cases.drain(..) {
+        assert!(
+            matches!(result, Err(IntentRefusal::Mismatch { .. })),
+            "{changed}: {result:?}"
+        );
+    }
+    // No record of the run at all is not the stopped session either.
+    let before_refs: Vec<&Message> = before.iter().collect();
+    let after_refs: Vec<&Message> = after.iter().collect();
+    assert!(matches!(
+        settle(
+            &run,
+            None,
+            &table,
+            &restage(&before_refs, &after_refs, "checkpoint-1")
+        ),
+        Err(IntentRefusal::Mismatch { .. })
+    ));
+}
+
+// Given: a record left over after the run's binding already names its boundary (the removal
+//        was lost to a crash)
+// When: the next request settles it, with the recorded tree gone; and again with the tree
+//       missing from the record (no root, no init, nothing), alive, or not observable
+// Then: with the tree seen gone it is complete: the record goes and the launch is judged as
+//       before; in every other case the binding's agreement spares nothing: the launch is
+//       refused with its own typed reason and the record stays
+#[test]
+fn a_record_of_a_boundary_the_binding_already_names_is_removed_only_over_a_tree_seen_gone() {
+    let adopted = {
+        let mut adopted = binding("new-session", &[]);
+        adopted.transition = Some(store::Transition {
+            boundary_id: "boundary-1".into(),
+            method: store::Method::HostSummary,
+            reasons: vec!["compaction".into()],
+            old_build: None,
+            new_build: None,
+            old_catalog: None,
+            new_catalog: None,
+            old_catalog_digest: "cat".into(),
+            new_catalog_digest: "cat".into(),
+            session_id: "new-session".into(),
+            host_messages: 0,
+            sdk_entries: None,
+            member: None,
+            old_model: None,
+            new_model: None,
+            old_system_digest: None,
+            new_system_digest: None,
+            replaced: Some("old-session".into()),
+            checkpoint: Some("checkpoint-1".into()),
+        });
+        adopted
+    };
+    let refused = |tree: TreeRecord, table: &Table| {
+        let (_temp, run) = dir();
+        run.write_intent(&intent(false, tree)).unwrap();
+        let result = settle(&run, Some(&adopted), table, &Purpose::Request).map(drop);
+        assert!(run.read_intent().unwrap().is_some(), "the record stays");
+        result
+    };
+    for tree in [
+        TreeRecord::default(),
+        TreeRecord {
+            root: None,
+            ..tree()
+        },
+        TreeRecord {
+            init: None,
+            ..tree()
+        },
+    ] {
+        assert_eq!(
+            refused(tree.clone(), &Table::default()),
+            Err(IntentRefusal::TreeUnrecorded),
+            "{tree:?}"
+        );
+    }
+    for survivor in [ROOT, INIT, INNER] {
+        assert_eq!(
+            refused(
+                tree(),
+                &Table::default().running(survivor.pid, survivor.start)
+            ),
+            Err(IntentRefusal::TreeStillRunning(vec![survivor])),
+        );
+    }
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    assert!(matches!(
+        refused(tree(), &blind),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
+    let denied = Table {
+        foreign: vec![ROOT.pid],
+        ..Table::default()
+    };
+    assert!(matches!(
+        refused(tree(), &denied),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
+
+    let (_temp, run) = dir();
+    run.write_intent(&intent(false, tree())).unwrap();
+    let settled = settle(&run, Some(&adopted), &Table::default(), &Purpose::Request).unwrap();
+    assert!(matches!(settled, Settled::Clear));
+    assert_eq!(run.read_intent().unwrap(), None);
+}
+
+// Given: a record whose stored key is over nothing: no checkpoint, no replaced host messages,
+//        or an empty projection (the digest of an empty list is one value like any other)
+// When: it is read, and settled by an ordinary request and by a restage whose own conversations
+//       are empty on that side too
+// Then: it is refused with its own typed reason each time, never taken to be the boundary asked
+//       for, and it stays on disk
+#[test]
+fn a_record_whose_key_covers_nothing_is_never_the_boundary_asked_for() {
+    let (before, after) = conversations();
+    let none: Vec<Message> = Vec::new();
+    let key_of = |checkpoint: &str, before: &[Message], after: &[Message]| {
+        let before: Vec<&Message> = before.iter().collect();
+        let after: Vec<&Message> = after.iter().collect();
+        IntentKey::of(checkpoint, &before, &after)
+    };
+    let cases = [
+        ("checkpoint", key_of("", &before, &after)),
+        ("cut", key_of("checkpoint-1", &none, &after)),
+        ("projection", key_of("checkpoint-1", &before, &none)),
+    ];
+    for (what, key) in cases {
+        let mut broken = intent(false, tree());
+        broken.key = key.clone();
+        let (_temp, run) = dir();
+        run.write_intent(&broken).unwrap();
+        let named = |result: Result<Option<Intent>, IntentRefusal>| match result {
+            Err(IntentRefusal::Incomplete { what: found, .. }) => found.to_owned(),
+            other => panic!("{what}: {other:?}"),
+        };
+        assert!(named(run.read_intent()).starts_with(what), "{what}");
+        let table = Table::default();
+        let before_refs: Vec<&Message> = if what == "cut" {
+            Vec::new()
+        } else {
+            before.iter().collect()
+        };
+        let after_refs: Vec<&Message> = if what == "projection" {
+            Vec::new()
+        } else {
+            after.iter().collect()
+        };
+        let checkpoint = if what == "checkpoint" {
+            ""
+        } else {
+            "checkpoint-1"
+        };
+        let held = binding("old-session", &["call-1"]);
+        for purpose in [
+            Purpose::Request,
+            restage(&before_refs, &after_refs, checkpoint),
+        ] {
+            let result = settle(&run, Some(&held), &table, &purpose).map(drop);
+            assert!(
+                matches!(result, Err(IntentRefusal::Incomplete { .. })),
+                "{what}: {result:?}"
+            );
+        }
+        assert!(run.0.join(INTENT_FILE).exists(), "{what}: the record stays");
+        assert!(!key.covers(checkpoint, &before_refs, &after_refs), "{what}");
+    }
+}
+
+// Given: a guard over a record
+// When: it is dropped without the candidate having taken the run over
+// Then: the record goes only when the old tree is confirmed gone and its copy is a completed
+//       one; adoption removes it in every case
+#[test]
+fn the_guard_keeps_the_record_unless_the_old_copy_resumes_and_its_tree_is_gone() {
+    let cases = [
+        // (resumable, gone, kept after a drop)
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+        (false, false, true),
+    ];
+    for (resumable, gone, kept) in cases {
+        let (_temp, run) = dir();
+        let record = intent(resumable, tree());
+        run.write_intent(&record).unwrap();
+        let mut guard = IntentGuard::new(run.clone(), record, false);
+        if gone {
+            guard.old_tree_gone();
+        }
+        drop(guard);
+        assert_eq!(
+            run.read_intent().unwrap().is_some(),
+            kept,
+            "resumable {resumable}, gone {gone}"
+        );
+    }
+    let (_temp, run) = dir();
+    let record = intent(false, tree());
+    run.write_intent(&record).unwrap();
+    IntentGuard::new(run.clone(), record, true).settle_adopted();
+    assert_eq!(run.read_intent().unwrap(), None);
+}
+
+// Given: a kill that could not be confirmed, so the tree is seen again
+// When: the guard refreshes the record
+// Then: the freshest members are on disk, and a refresh that saw no init does not erase the
+//       init recorded before the kill
+#[test]
+fn a_refresh_keeps_the_pinned_init() {
+    let (_temp, run) = dir();
+    let record = intent(true, tree());
+    run.write_intent(&record).unwrap();
+    let mut guard = IntentGuard::new(run.clone(), record, false);
+    let extended = TreeRecord {
+        members: vec![
+            ROOT,
+            INIT,
+            INNER,
+            Proc {
+                pid: 403,
+                start: 43,
+            },
+        ],
+        ..tree()
+    };
+    guard.refresh_tree(extended.clone());
+    assert_eq!(run.read_intent().unwrap().unwrap().tree, extended);
+    guard.refresh_tree(TreeRecord::default());
+    assert_eq!(
+        run.read_intent().unwrap().unwrap().tree,
+        extended,
+        "a look that found nothing does not erase what was pinned"
+    );
+}

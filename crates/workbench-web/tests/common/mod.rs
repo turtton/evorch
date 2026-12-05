@@ -295,7 +295,7 @@ pub fn command_request(request_id: &str) -> serde_json::Value {
         "request_id": request_id,
         "session_id": "sess-1",
         "kind": "command",
-        "payload": {"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1"}}}
+        "payload": {"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "thr-1", "expected_root": "run-1", "expected": {"type": "root_only"}}}}
     })
 }
 

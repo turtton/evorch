@@ -1002,3 +1002,119 @@ async fn request_started_records_the_effort_actually_sent() {
         [Some("high".to_owned()), Some("high".to_owned()), None]
     );
 }
+
+/// Records how often the client told the store its cached credentials were rejected.
+#[derive(Default)]
+struct InvalidationSpy {
+    inner: InMemoryClaudeTokenStore,
+    invalidations: std::sync::atomic::AtomicUsize,
+    rejected_access_tokens: std::sync::Mutex<Vec<String>>,
+}
+impl InvalidationSpy {
+    fn count(&self) -> usize {
+        self.invalidations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl ClaudeTokenStore for InvalidationSpy {
+    fn load(&self) -> Result<Option<ClaudeTokenBundle>, providers::ProviderError> {
+        self.inner.load()
+    }
+    fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), providers::ProviderError> {
+        self.inner.save(bundle)
+    }
+    fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
+        self.rejected_access_tokens
+            .lock()
+            .unwrap()
+            .push(rejected.access_token.clone());
+        self.invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn claude_auth_rejection_invalidates_the_store_cache_but_other_failures_do_not() {
+    let auth = ProviderAuth::new("unused");
+    let oauth_config = |server: &MockServer| ClaudeOAuthConfig {
+        token_url: format!("{}/token", server.uri()),
+        ..Default::default()
+    };
+
+    // Refresh endpoint rejects the stored refresh token.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(0)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone())
+        .unwrap()
+        .with_oauth_config(oauth_config(&server))
+        .unwrap();
+    client.send(&auth, &request()).await.unwrap_err();
+    assert_eq!(store.count(), 1);
+
+    // Messages endpoint rejects a not-yet-expired access token.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(u64::MAX)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone())
+        .unwrap()
+        .with_oauth_config(oauth_config(&server))
+        .unwrap();
+    client.send(&auth, &request()).await.unwrap_err();
+    assert_eq!(store.count(), 1);
+    // The rejected credentials are exactly the ones the request carried.
+    assert_eq!(
+        *store.rejected_access_tokens.lock().unwrap(),
+        ["access-secret"]
+    );
+
+    // A server error is not an authentication failure.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(u64::MAX)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone())
+        .unwrap()
+        .with_oauth_config(oauth_config(&server))
+        .unwrap();
+    client.send(&auth, &request()).await.unwrap_err();
+    assert_eq!(store.count(), 0);
+}
+
+#[tokio::test]
+async fn claude_model_list_and_quota_auth_rejections_invalidate_the_store_cache() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(u64::MAX)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone()).unwrap();
+    client
+        .list_models(&ProviderAuth::new("unused"))
+        .await
+        .unwrap_err();
+    assert_eq!(store.count(), 1);
+
+    let quota =
+        ClaudeQuotaClient::new(&format!("{}/v1", server.uri()), Duration::from_secs(30)).unwrap();
+    quota
+        .fetch_quota_for_store(store.as_ref(), &oauth(&server))
+        .await
+        .unwrap_err();
+    assert_eq!(store.count(), 2);
+}

@@ -156,6 +156,85 @@ pub struct StopRun {
     pub run: RunId,
 }
 
+/// Most live descendants one [`ObservedStop::Subagents`] names. A client never truncates
+/// a larger set: it does not send the Stop.
+pub const MAX_STOP_DESCENDANTS: usize = 256;
+
+/// Stop what a thread shows as running, but only if the core still sees the same thing.
+///
+/// The core finds the thread's root run itself; `expected_root` and `expected` are only
+/// compared with that. A different root or a different live set is refused with
+/// `ErrorDetails::StopTargetChanged` before anything is stopped, so a click on a stale
+/// screen never stops more (or other) runs than the person saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopChat {
+    pub thread: ThreadId,
+    /// The conversation root the client showed.
+    pub expected_root: RunId,
+    pub expected: ObservedStop,
+}
+
+/// What the client showed as the scope of a Stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "payload",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ObservedStop {
+    /// The root is active and the Stop stops the root only; its children are not compared.
+    RootOnly,
+    /// The root is already stopped and the Stop stops the subagents. `live_descendants` is every
+    /// live descendant of the root (grandchildren included, the root excluded) the client counted.
+    /// The order carries no meaning; it is never empty and has no duplicates.
+    Subagents { live_descendants: Vec<RunId> },
+}
+
+impl StopChat {
+    /// A Stop of an active root, as a client that showed it running sends it.
+    pub fn root_only(thread: ThreadId, root: RunId) -> Self {
+        Self {
+            thread,
+            expected_root: root,
+            expected: ObservedStop::RootOnly,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let ObservedStop::Subagents { live_descendants } = &self.expected else {
+            return Ok(());
+        };
+        if live_descendants.is_empty() {
+            return Err(ValidationError::Empty {
+                field: "expected.live_descendants",
+            });
+        }
+        check_count(
+            "expected.live_descendants",
+            live_descendants.len(),
+            MAX_STOP_DESCENDANTS,
+        )?;
+        let mut seen = std::collections::HashSet::with_capacity(live_descendants.len());
+        for run in live_descendants {
+            if *run == self.expected_root {
+                return Err(ValidationError::Inconsistent {
+                    field: "expected.live_descendants",
+                    reason: "must not contain the root",
+                });
+            }
+            if !seen.insert(run) {
+                return Err(ValidationError::Inconsistent {
+                    field: "expected.live_descendants",
+                    reason: "must not repeat a run",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Take back a queued follow-up that the agent has not adopted yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

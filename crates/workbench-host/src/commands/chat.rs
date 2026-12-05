@@ -187,7 +187,7 @@ impl CommandService {
                 Ok(authority) => initial = authority,
                 Err(error) => {
                     if error.code == workbench_protocol::errors::ErrorCode::Conflict {
-                        let _ = self.stop_chat(thread_id.clone());
+                        let _ = self.stop_chat_for_setup(thread_id.clone());
                     }
                     return vec![HostEvent::chat_rejected(
                         &thread_id,

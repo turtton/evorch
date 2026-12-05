@@ -293,7 +293,7 @@ fn unknown_namespaces_and_operations_are_unsupported_and_defects_are_invalid() {
         // A real operation in the wrong namespace is not that namespace's.
         request(
             "command",
-            json!({"type": "conversation", "payload": {"type": "stop_chat", "payload": {"thread": "t"}}}),
+            json!({"type": "conversation", "payload": {"type": "stop_chat", "payload": {"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}}}}),
         ),
         // A query name sent as a command, and the other way round.
         request(
@@ -302,7 +302,7 @@ fn unknown_namespaces_and_operations_are_unsupported_and_defects_are_invalid() {
         ),
         request(
             "query",
-            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t"}}}),
+            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}}}}),
         ),
         // The flat shape of protocol version 1 has no alias.
         request(
@@ -461,9 +461,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 23 replaced the question answer command, which a version 22 core cannot parse.
 // Version 25 added the settings command `save_provider_request_limit`, which a version 24 core
 // cannot parse, so a version 25 client refuses to talk to it at the handshake.
+// Version 26 made `stop_chat` carry the root and the live subagents the client showed, which a
+// version 25 core (it reads only `thread`) would drop silently, so a version 26 client refuses it.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(25));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(26));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

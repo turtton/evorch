@@ -18,7 +18,7 @@ use workbench_client::{
         session::RestartAdmin,
     },
 };
-use workbench_protocol::commands::{ContinueChat, ThreadTarget};
+use workbench_protocol::commands::{ContinueChat, StopChat};
 use workbench_protocol::{
     commands::{Command, CommandResult},
     events::{Subscribe, SubscriptionScope},
@@ -338,9 +338,7 @@ pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
             .await;
             let reply = client
                 .command(Command::Execution(ExecutionCommand::StopChat(
-                    ThreadTarget {
-                        thread: ThreadId::new("restart-thread").unwrap(),
-                    },
+                    StopChat::root_only(ThreadId::new("restart-thread").unwrap(), run.clone()),
                 )))
                 .await;
             if let Some(before) = &before_failure {

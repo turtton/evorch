@@ -307,6 +307,35 @@ impl RunSession {
         bridge.retire().await
     }
 
+    /// Takes the old tree before anything is signalled, for the boundary record to hold across
+    /// a kill (and a restart). A record without the bridge's own process and the namespace init
+    /// would prove nothing afterwards, so a tree that cannot be taken whole is refused here, while
+    /// the session still runs; a failed look is not remembered, and the next preparation looks
+    /// again.
+    pub(super) fn take_tree(
+        &mut self,
+        source: &dyn super::session::ProcSource,
+    ) -> Result<super::intent::TreeRecord, super::intent::IntentRefusal> {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err(super::intent::IntentRefusal::TreeUnobservable(
+                "the session's bridge was already taken".to_owned(),
+            ));
+        };
+        let (root, init, members) = bridge
+            .observe_tree(source)
+            .map_err(super::intent::IntentRefusal::TreeUnobservable)?;
+        Ok(super::intent::TreeRecord::of(Some((
+            root,
+            Some(init),
+            members,
+        ))))
+    }
+
+    /// What of the session's tree has been seen so far.
+    pub(super) fn tree_record(&self) -> super::intent::TreeRecord {
+        super::intent::TreeRecord::of(self.bridge.as_ref().and_then(BridgeSession::tree_taken))
+    }
+
     /// Retires the session so that the run's own copy can resume as another role-chain member
     /// (b2 plan P1). Kill-first like [`Self::retire_for_boundary`]; then everything the session
     /// held on disk goes before the next session reuses the run's names: the bridge is dropped
@@ -467,10 +496,14 @@ impl Reservation {
 /// thread was deleted) retires its process tree, then removes its directories; the run's
 /// own copy and binding are never touched.
 pub struct StagedCandidate {
-    // The session goes first, so that it is already retiring when the slot is freed.
+    // Dropped in this order: the session is already retiring and the record of the boundary is
+    // settled before the slot is freed, so that no later request of the run can take the slot
+    // while the old record is still being removed.
     session: Box<RunSession>,
-    slot: Reservation,
+    /// The record of the boundary this candidate completes, if it has one.
+    intent: Option<super::intent::IntentGuard>,
     replaced: Replaced,
+    slot: Reservation,
 }
 
 /// What the staging stopped: the session whose place the candidate takes, as far as it is known.
@@ -489,11 +522,17 @@ pub struct AdoptError {
 }
 
 impl StagedCandidate {
-    pub(super) fn new(session: Box<RunSession>, slot: Reservation, replaced: Replaced) -> Self {
+    pub(super) fn new(
+        session: Box<RunSession>,
+        slot: Reservation,
+        replaced: Replaced,
+        intent: Option<super::intent::IntentGuard>,
+    ) -> Self {
         Self {
             session,
             slot,
             replaced,
+            intent,
         }
     }
 
@@ -512,6 +551,7 @@ impl StagedCandidate {
             mut session,
             slot,
             replaced,
+            intent,
         } = self;
         let run_id = session.identity.run_id.clone();
         let session_id = session.identity.session_id.clone();
@@ -550,6 +590,11 @@ impl StagedCandidate {
             && let Err(error) = super::client::clear_stage_root(own, Some(&session_id))
         {
             tracing::warn!(%error, run = %run_id, "a retired session's directory could not be removed");
+        }
+        // The binding names the candidate: the boundary is complete, and its record is not
+        // needed to keep the run from a launch on the old session.
+        if let Some(intent) = intent {
+            intent.settle_adopted();
         }
         if let Some(bus) = replaced.event_bus.as_ref() {
             bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {

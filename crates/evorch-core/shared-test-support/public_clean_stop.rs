@@ -343,7 +343,7 @@ pub(super) fn explicit_stop_survives_cold(artifact: &ProductArtifact) {
     use super::public_restart_product::{chat, until_waiting};
     use mock_openai::ScriptedResponse;
     use workbench_protocol::{
-        commands::{Command, CommandDisposition, ThreadTarget},
+        commands::{Command, CommandDisposition, StopChat},
         ids::ThreadId,
         namespaces::ExecutionCommand,
     };
@@ -372,9 +372,7 @@ pub(super) fn explicit_stop_survives_cold(artifact: &ProductArtifact) {
         until_waiting(&desktop, &mut stream, run.as_str()).await;
         let reply = desktop
             .command(Command::Execution(ExecutionCommand::StopChat(
-                ThreadTarget {
-                    thread: ThreadId::new("restart-thread").unwrap(),
-                },
+                StopChat::root_only(ThreadId::new("restart-thread").unwrap(), run.clone()),
             )))
             .await
             .unwrap();

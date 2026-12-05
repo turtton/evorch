@@ -806,7 +806,22 @@ pub async fn serve(
                         let Some(action) = action else { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return };
                         if matches!(action, Action::Reconnect) { reconnect_requested = true; break 'session; }
                         if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return; }
-                        let Some(action) = dispatch_live_action(&client, &stream, &shared, &ctx, &mut uncertain, action).await else { continue };
+                        let action = match dispatch_live_action(&client, &stream, &shared, &ctx, &mut uncertain, action).await {
+                            Dispatched::Done => continue,
+                            Dispatched::StopTargetChanged => {
+                                // Nothing was stopped and nothing is sent again: the session is
+                                // read again on this connection, so what is shown (and the target
+                                // of the next Stop) is what the core holds now.
+                                resync_pace = resyncs.session_ended(
+                                    std::time::Instant::now(),
+                                    Cause::StopTargetChanged,
+                                );
+                                update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
+                                resync = true;
+                                break;
+                            }
+                            Dispatched::Forward(action) => *action,
+                        };
                         match action {
                             Action::CleanStop { projection, observation } => {
                                 let followup = observation.is_some();
@@ -1545,8 +1560,22 @@ async fn send_feature(
     }
 }
 
+/// What the window says when the core refused a Stop for what it was shown.
+pub const STOP_TARGET_CHANGED: &str =
+    "The run changed, so nothing was stopped. The latest state is shown.";
+
+/// Whether the core refused the command as a Stop of a target that is not the one shown.
+fn stop_target_changed(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Server(server)
+            if server.details == Some(workbench_protocol::errors::ErrorDetails::StopTargetChanged)
+    )
+}
+
 /// Send one command. A lost reply is reconciled after the next connect through
-/// its receipt, never replayed.
+/// its receipt, never replayed. Returns whether the core refused it as a Stop of a target that
+/// changed: nothing was stopped, and the caller reads the session again.
 async fn send_command(
     client: &WorkbenchClient,
     shared: &Arc<Mutex<Shared>>,
@@ -1554,7 +1583,7 @@ async fn send_command(
     uncertain: &mut Vec<(RequestId, Pending)>,
     command: Command,
     pending: Pending,
-) {
+) -> bool {
     match client.command(command).await {
         Ok(reply) => accepted(client, shared, ctx, reply, pending).await,
         Err(ClientError::Transport(TransportError::OutcomeUnknown { request_id })) => {
@@ -1585,12 +1614,21 @@ async fn send_command(
                 }
             });
         }
-        Err(e) => update(shared, ctx, |s| {
-            let failure = feature_error(&e);
-            s.status = pending.rejection_status(&failure.message);
-            pending.rejected_with(s, failure);
-        }),
+        Err(e) => {
+            let changed = stop_target_changed(&e);
+            update(shared, ctx, |s| {
+                let failure = feature_error(&e);
+                s.status = pending.rejection_status(&failure.message);
+                if changed {
+                    s.status = STOP_TARGET_CHANGED.into();
+                    s.refusal_notice = Some(STOP_TARGET_CHANGED.into());
+                }
+                pending.rejected_with(s, failure);
+            });
+            return changed;
+        }
     }
+    false
 }
 
 /// A clean exit lets go of what only this client holds in the core (its preview tabs, and
@@ -1954,17 +1992,30 @@ async fn dispatch_live_action(
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
     action: Action,
-) -> Option<Action> {
-    let action = admit_live_action(stream, shared, ctx, action)?;
+) -> Dispatched {
+    let Some(action) = admit_live_action(stream, shared, ctx, action) else {
+        return Dispatched::Done;
+    };
     match action {
         Action::Command { command, draft } => {
             let pending = Pending::command(&command, draft);
-            send_command(client, shared, ctx, uncertain, command, pending).await;
+            if send_command(client, shared, ctx, uncertain, command, pending).await {
+                return Dispatched::StopTargetChanged;
+            }
         }
         Action::Feature(action) => send_feature(client, shared, ctx, uncertain, action).await,
-        action => return Some(action),
+        action => return Dispatched::Forward(Box::new(action)),
     }
-    None
+    Dispatched::Done
+}
+
+/// What the connection loop does after [`dispatch_live_action`].
+enum Dispatched {
+    Done,
+    /// A Stop was refused because its target changed: read the session again.
+    StopTargetChanged,
+    /// An admitted action that needs session-local resources.
+    Forward(Box<Action>),
 }
 
 /// The reader can already know the subscription is over while `next` still
@@ -2337,9 +2388,10 @@ pub(super) mod tests {
         tx.send(Action::Command {
             command: Command::Execution(
                 workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                    workbench_protocol::commands::ThreadTarget {
-                        thread: ThreadId::new("t").unwrap(),
-                    },
+                    workbench_protocol::commands::StopChat::root_only(
+                        ThreadId::new("t").unwrap(),
+                        RunId::new("run-1").unwrap(),
+                    ),
                 ),
             ),
             draft: Some(("t".into(), 1)),
@@ -2562,9 +2614,10 @@ pub(super) mod tests {
         tx.send(Action::Command {
             command: Command::Execution(
                 workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                    workbench_protocol::commands::ThreadTarget {
-                        thread: ThreadId::new("t").unwrap(),
-                    },
+                    workbench_protocol::commands::StopChat::root_only(
+                        ThreadId::new("t").unwrap(),
+                        RunId::new("run-1").unwrap(),
+                    ),
                 ),
             ),
             draft: Some(("t".into(), 3)),
@@ -2947,9 +3000,10 @@ pub(super) mod tests {
         let (client, mut core) = connect().await;
         let command =
             Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                workbench_protocol::commands::ThreadTarget {
-                    thread: ThreadId::new("t").unwrap(),
-                },
+                workbench_protocol::commands::StopChat::root_only(
+                    ThreadId::new("t").unwrap(),
+                    RunId::new("run-1").unwrap(),
+                ),
             ));
         let (_, request_id) = tokio::join!(
             send_command(

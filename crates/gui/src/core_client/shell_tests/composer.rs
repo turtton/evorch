@@ -406,7 +406,10 @@ fn esc_hides_the_completions_before_it_stops_the_run() {
     assert!(
         matches!(
             commands.as_slice(),
-            [Command::Execution(ExecutionCommand::StopChat(target))] if target.thread.as_str() == "thr-1"
+            [Command::Execution(ExecutionCommand::StopChat(target))]
+                if target.thread.as_str() == "thr-1"
+                    && target.expected_root.as_str() == "run-1"
+                    && target.expected == workbench_protocol::commands::ObservedStop::RootOnly
         ),
         "{commands:?}"
     );
