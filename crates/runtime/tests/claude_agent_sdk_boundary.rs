@@ -23,10 +23,20 @@ async fn host_ingress_large_user_png_reaches_the_bridge_unchanged_and_the_replay
     boundary_host::product_large_user_png().await;
 }
 
-// TODO(b2-replan): 1b-Q replaces this refusal with delivery (queue images).
 #[tokio::test(flavor = "multi_thread")]
-async fn host_provider_refuses_a_queued_user_image_before_releasing_the_result() {
-    boundary_host::product_queued_image_refusal().await;
+async fn host_ingress_delivers_queued_user_images_at_once_in_the_host_order() {
+    boundary_host::product_queued_user_images().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_ingress_queued_large_png_reaches_the_bridge_unchanged_and_the_replay_matches_the_wire()
+ {
+    boundary_host::product_queued_large_png().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_provider_refuses_an_invalid_queued_image_before_releasing_the_result() {
+    boundary_host::product_queued_invalid_image_refusal().await;
 }
 
 // TODO(b2-replan): Assign the compaction PR that replaces the failed boundary with B and N.
@@ -452,7 +462,8 @@ async fn ordinary_user_images_preserve_small_png_and_order() {
     assert_normal_prefix(&o.wire[0], &o.wire[1]);
 }
 
-// TODO(b2-replan): Assign the queue image PR that proves ordering despite this SDK baseline.
+// The raw SDK control; the host ingress is
+// `host_ingress_delivers_queued_user_images_at_once_in_the_host_order`.
 #[tokio::test(flavor = "multi_thread")]
 async fn next_queue_echo_does_not_prove_image_order_on_wire() {
     let o = observe("queue-image", 2).await;

@@ -172,13 +172,21 @@ pub(super) enum Input {
         /// received, and the host's side of the record of any conversion.
         sent: Vec<BlockSummary>,
     },
-    /// Answers for the waiting batch, and the user-side text that came with them in
-    /// the host's order. The text is handed to the SDK before the results are
+    /// Answers for the waiting batch, and the user-side text and images that came with them
+    /// in the host's order. The input is handed to the SDK before the results are
     /// returned, so that it attaches to the same inference as the results.
     Results {
         results: Vec<HostResult>,
-        queued: Option<String>,
+        queued: Option<Queued>,
     },
+}
+
+/// The user-side input that came with tool results: ordered text and image blocks, and what
+/// they come to as the host hands them over (see [`BlockSummary`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Queued {
+    pub content: Vec<ToolContent>,
+    pub sent: Vec<BlockSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,7 +234,7 @@ pub(super) fn plan(
     let consumed = tail.iter().map(|message| shape(message)).collect();
     let input = if pending.is_empty() {
         let content = turn_blocks(tail)?;
-        protocol::check_content(&content).map_err(refuse)?;
+        protocol::check_user_input(&content).map_err(refuse)?;
         let sent = protocol::summarize(&content).map_err(refuse)?;
         Input::Turn { content, sent }
     } else {
@@ -236,21 +244,50 @@ pub(super) fn plan(
     Ok(Plan { input, consumed })
 }
 
-/// The blocks of the new user messages, in the host's order: the text between two images stays
+/// The user-side blocks of new messages, in the host's order: the text between two images stays
 /// one block with the images where the user put them, and adjacent text (of one message or of
 /// several) is joined by a blank line as it always has been. Text that is only whitespace
-/// carries nothing and the API refuses it as a block, so it is dropped; an input with nothing
-/// else is empty and refused.
-fn turn_blocks(tail: &[&Message]) -> Result<Vec<ToolContent>, ProviderError> {
-    fn flush(run: &mut Vec<&str>, blocks: &mut Vec<ToolContent>) {
-        let text = run.join("\n\n");
-        run.clear();
+/// carries nothing and the API refuses it as a block, so it is dropped. A turn and the input
+/// that comes with tool results are put together by this one rule.
+#[derive(Default)]
+struct UserBlocks<'a> {
+    blocks: Vec<ToolContent>,
+    run: Vec<&'a str>,
+    /// Whether any block was added, even one that carries nothing.
+    any: bool,
+}
+
+impl<'a> UserBlocks<'a> {
+    fn text(&mut self, text: &'a str) {
+        self.any = true;
+        self.run.push(text);
+    }
+
+    fn image(&mut self, media_type: &str, data: &str) {
+        self.any = true;
+        self.flush();
+        self.blocks.push(ToolContent::Image {
+            data: data.to_owned(),
+            mime_type: media_type.to_owned(),
+        });
+    }
+
+    fn flush(&mut self) {
+        let text = self.run.join("\n\n");
+        self.run.clear();
         if !text.trim().is_empty() {
-            blocks.push(ToolContent::Text { text });
+            self.blocks.push(ToolContent::Text { text });
         }
     }
-    let mut blocks = Vec::new();
-    let mut run: Vec<&str> = Vec::new();
+
+    fn finish(mut self) -> Vec<ToolContent> {
+        self.flush();
+        self.blocks
+    }
+}
+
+fn turn_blocks(tail: &[&Message]) -> Result<Vec<ToolContent>, ProviderError> {
+    let mut input = UserBlocks::default();
     for message in tail {
         if message.role != Role::User {
             return Err(refuse(
@@ -259,14 +296,8 @@ fn turn_blocks(tail: &[&Message]) -> Result<Vec<ToolContent>, ProviderError> {
         }
         for block in &message.content {
             match block {
-                ContentBlock::Text { text } => run.push(text.as_str()),
-                ContentBlock::Image { media_type, data } => {
-                    flush(&mut run, &mut blocks);
-                    blocks.push(ToolContent::Image {
-                        data: data.clone(),
-                        mime_type: media_type.clone(),
-                    });
-                }
+                ContentBlock::Text { text } => input.text(text),
+                ContentBlock::Image { media_type, data } => input.image(media_type, data),
                 ContentBlock::ToolResult { tool_call_id, .. } => {
                     return Err(refuse(format!(
                         "a result for {tool_call_id} arrived but no call is waiting for one"
@@ -276,18 +307,18 @@ fn turn_blocks(tail: &[&Message]) -> Result<Vec<ToolContent>, ProviderError> {
             }
         }
     }
-    flush(&mut run, &mut blocks);
+    let blocks = input.finish();
     if blocks.is_empty() {
         return Err(refuse("the new user input is empty"));
     }
     Ok(blocks)
 }
 
-type Answered = (Vec<HostResult>, Option<String>);
+type Answered = (Vec<HostResult>, Option<Queued>);
 
 fn results(tail: &[&Message], pending: &[String]) -> Result<Answered, ProviderError> {
     let mut answered: Vec<HostResult> = Vec::new();
-    let mut texts: Vec<&str> = Vec::new();
+    let mut input = UserBlocks::default();
     for message in tail {
         for block in &message.content {
             let ContentBlock::ToolResult {
@@ -302,18 +333,13 @@ fn results(tail: &[&Message], pending: &[String]) -> Result<Answered, ProviderEr
                     ));
                 }
                 match block {
-                    ContentBlock::Text { text } => texts.push(text),
-                    ContentBlock::Image { .. } => {
-                        return Err(refuse(
-                            "an image that comes with tool results cannot be delivered yet (queued \
-                             input takes text only in this build)",
-                        ));
-                    }
+                    ContentBlock::Text { text } => input.text(text),
+                    ContentBlock::Image { media_type, data } => input.image(media_type, data),
                     _ => return Err(refuse("a user message carries a block it cannot deliver")),
                 }
                 continue;
             };
-            if !texts.is_empty() {
+            if input.any {
                 return Err(refuse(
                     "user input arrived before a tool result; the order cannot be kept",
                 ));
@@ -341,14 +367,18 @@ fn results(tail: &[&Message], pending: &[String]) -> Result<Answered, ProviderEr
             "the batch is not complete: {missing} has no result yet"
         )));
     }
-    let queued = if texts.is_empty() {
-        None
-    } else {
-        let text = texts.join("\n\n");
-        if text.trim().is_empty() {
+    let queued = if input.any {
+        let content = input.finish();
+        if content.is_empty() {
             return Err(refuse("the user input that came with the results is empty"));
         }
-        Some(text)
+        // Refused here, before anything is released: a result is never let go ahead of an
+        // input that cannot be delivered.
+        protocol::check_user_input(&content).map_err(refuse)?;
+        let sent = protocol::summarize(&content).map_err(refuse)?;
+        Some(Queued { content, sent })
+    } else {
+        None
     };
     Ok((answered, queued))
 }
@@ -656,8 +686,8 @@ mod tests {
         };
         assert_eq!(results.len(), 1);
         assert_eq!(
-            queued.as_deref(),
-            Some("first follow-up\n\nsecond follow-up")
+            queued,
+            Some(queued_of(vec![text("first follow-up\n\nsecond follow-up")]))
         );
         assert_eq!(
             plan.consumed,
@@ -671,20 +701,103 @@ mod tests {
             result("a", false),
         ];
         assert!(detail(plan_of(&before, &history, &pending)).contains("order"));
-        let image = Message {
-            role: Role::User,
-            content: vec![ContentBlock::Image {
-                media_type: "image/png".into(),
-                data: "AA".into(),
-            }],
+    }
+
+    fn queued_of(content: Vec<ToolContent>) -> Queued {
+        let sent = protocol::summarize(&content).unwrap();
+        Queued { content, sent }
+    }
+
+    fn queued_by(all: &[Message], history: &[Message], pending: &[String]) -> Queued {
+        let Input::Results { queued, .. } =
+            plan(&refs(all), &shapes(history), pending).unwrap().input
+        else {
+            panic!("expected results")
         };
-        let with_image = [
+        queued.expect("input came with the results")
+    }
+
+    #[test]
+    fn images_that_come_with_the_results_are_queued_in_the_users_order() {
+        let history = [user("go"), assistant_calling(&["a"])];
+        let pending = ["a".to_owned()];
+        let tail = |follow_up: Vec<Message>| {
+            let mut all = vec![user("go"), assistant_calling(&["a"]), result("a", false)];
+            all.extend(follow_up);
+            all
+        };
+        // The same blocks, joined and split by the rule a turn follows.
+        let ordered = tail(vec![
+            with_blocks(vec![words("a"), words("b"), png()]),
+            with_blocks(vec![png(), words("c")]),
+            with_blocks(vec![words("d")]),
+        ]);
+        let queued = queued_by(&ordered, &history, &pending);
+        assert_eq!(
+            queued.content,
+            vec![
+                text("a\n\nb"),
+                picture(PNG, "image/png"),
+                picture(PNG, "image/png"),
+                text("c\n\nd"),
+            ]
+        );
+        assert_eq!(queued.sent, protocol::summarize(&queued.content).unwrap());
+        assert_eq!(
+            queued.sent[1].bytes, 70,
+            "what the host hands over, decoded"
+        );
+        // An image alone is input; the whole tail is consumed with the results.
+        let alone = tail(vec![with_blocks(vec![png()])]);
+        assert_eq!(
+            queued_by(&alone, &history, &pending).content,
+            vec![picture(PNG, "image/png")]
+        );
+        let planned = plan(&refs(&alone), &shapes(&history), &pending).unwrap();
+        assert_eq!(planned.consumed, shapes(&alone[2..]));
+        // Input before a result still cannot keep its order.
+        let early = [
+            user("go"),
+            assistant_calling(&["a"]),
+            with_blocks(vec![png()]),
+            result("a", false),
+        ];
+        assert!(detail(plan_of(&early, &history, &pending)).contains("order"));
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_queued_is_refused_before_a_result_is_released() {
+        let history = [user("go"), assistant_calling(&["a"])];
+        let pending = ["a".to_owned()];
+        let refused = |block: ContentBlock| {
+            let all = [
+                user("go"),
+                assistant_calling(&["a"]),
+                result("a", false),
+                with_blocks(vec![words("x"), block]),
+            ];
+            detail(plan_of(&all, &history, &pending))
+        };
+        let image = |media_type: &str, data: &str| ContentBlock::Image {
+            media_type: media_type.into(),
+            data: data.into(),
+        };
+        assert!(refused(image("image/png", "not base64!")).contains("not valid base64"));
+        assert!(refused(image("image/png", "")).contains("needs data and a MIME type"));
+        assert!(refused(image("", PNG)).contains("needs data and a MIME type"));
+        let not_an_image = "dGhpcyBpcyBub3QgYW4gaW1hZ2U="; // valid base64 of text
+        assert!(
+            refused(image("image/png", not_an_image)).contains("is not a valid image/png image")
+        );
+        assert!(refused(image(" ", PNG)).contains("which is not one of"));
+        assert!(refused(image("image/jpeg", PNG)).contains("is not a valid image/jpeg image"));
+        let blank = [
             user("go"),
             assistant_calling(&["a"]),
             result("a", false),
-            image,
+            user(" \n"),
         ];
-        assert!(detail(plan_of(&with_image, &history, &pending)).contains("text only"));
+        assert!(detail(plan_of(&blank, &history, &pending)).contains("empty"));
     }
 
     fn plan_of(all: &[Message], history: &[Message], pending: &[String]) -> ProviderError {
@@ -843,6 +956,16 @@ mod tests {
             data: PNG.into(),
         };
         assert!(refused(no_mime).contains("needs data and a MIME type"));
+        let text_as_image = ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: "dGhpcyBpcyBub3QgYW4gaW1hZ2U=".into(),
+        };
+        assert!(refused(text_as_image).contains("is not a valid image/png image"));
+        let blank_mime = ContentBlock::Image {
+            media_type: "  ".into(),
+            data: PNG.into(),
+        };
+        assert!(refused(blank_mime).contains("which is not one of"));
         let too_many: Vec<ContentBlock> = std::iter::repeat_with(png)
             .take(protocol::MAX_RESULT_BLOCKS + 1)
             .collect();

@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use super::{
     bundle::BridgeBundle,
-    convert::{self, HostResult, Input, WindowSeen},
+    convert::{self, HostResult, Input, Queued, WindowSeen},
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
     input_report::ImageWatch,
     limits,
@@ -542,14 +542,15 @@ async fn run_step(
             images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
-            if let Some(text) = queued {
+            if let Some(Queued { content, sent }) = queued {
                 session.turns += 1;
                 let input_id = format!("q{}", session.turns);
                 session
                     .bridge()
-                    .queue_input(&input_id, &text)
+                    .queue_input_blocks(&input_id, &content)
                     .await
                     .map_err(bridge_error)?;
+                images.expect(&input_id, &sent);
                 awaiting_input = Some(input_id);
             }
             outstanding = results;
@@ -1022,6 +1023,8 @@ async fn pump(
                 }
                 let step = convert::step_from_completed(&content, stop_reason.as_deref(), &usage)?;
                 if !step.calls.is_empty() {
+                    // The replay of the input this inference took came before it.
+                    images.finish();
                     return Ok(Done {
                         response: step.response,
                         calls: step.calls,
@@ -1408,7 +1411,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_image_that_cannot_be_carried_is_a_visible_refusal_before_anything_starts() {
-        let image = json!([{"type": "image", "media_type": "image/png", "data": "AA"}]);
+        let image = json!([{"type": "image", "media_type": "image/png", "data": "!!!!"}]);
         let error = refusal(request("agent", image)).await;
         assert!(error.contains("not valid base64"), "{error}");
         assert_eq!(hub::live_sessions(), 0);

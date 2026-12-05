@@ -13,9 +13,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// `max_output_tokens` and `effort` in `start`; 3 = `session_id` and `resume` in `start`;
 /// 4 = user input as an ordered block stream (`input_begin`, `input_chunk`, `input_end`) in
 /// place of the text-only `turn` and `queue_input` frames; 5 = `input_observed`, what the CLI
-/// replayed of a turn input; 6 = `system_snapshot` in `start`. A bundle built for another
-/// version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// replayed of a turn input that has an image; 6 = `system_snapshot` in `start`;
+/// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. A bundle
+/// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -245,7 +246,7 @@ pub enum BridgeFrame {
     InputConsumed {
         input_id: String,
     },
-    /// The CLI replayed a turn input (its message `uuid`): what the bridge handed to the SDK
+    /// The CLI replayed a user input with an image (its message `uuid`): what the bridge handed to the SDK
     /// (`sent`) and what the CLI recorded of it (`replayed`), block by block. This is the only
     /// observation of a conversion the CLI makes; nothing is inferred from sizes.
     InputObserved {
@@ -373,6 +374,82 @@ pub fn check_content(content: &[ToolContent]) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+/// [`check_content`], and every image decodes as the format its MIME type declares (see
+/// [`check_image`]). This is the check of what the user sent. A tool's result is the host's own output and is carried as it
+/// is, so it is not held to it.
+///
+/// # Errors
+/// [`check_content`]'s, or [`ProtocolError::InvalidStream`] naming the first image that is not
+/// a supported image.
+pub fn check_user_input(content: &[ToolContent]) -> Result<(), ProtocolError> {
+    check_content(content)?;
+    for (block, part) in content.iter().enumerate() {
+        if let ToolContent::Image { data, mime_type } = part {
+            check_image(block, data, mime_type)?;
+        }
+    }
+    Ok(())
+}
+
+/// The longest side of an image the host decodes to check it, as the host's own tools accept.
+/// Keep in sync with `MAX_IMAGE_SIDE` in `tools::image`.
+const MAX_CHECKED_IMAGE_SIDE: u32 = 8000;
+/// The most memory a checking decode may take: an 8000 x 8000 image of 4 bytes a pixel.
+const MAX_CHECKED_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// The format a MIME type the API takes names. The format is the declared one; it is never
+/// guessed from the data.
+fn image_format(mime_type: &str) -> Option<image::ImageFormat> {
+    Some(match mime_type {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/gif" => image::ImageFormat::Gif,
+        "image/webp" => image::ImageFormat::WebP,
+        _ => return None,
+    })
+}
+
+/// An image block is something the API takes as one: the MIME type is exactly one of PNG,
+/// JPEG, GIF or WebP, the data is base64, and the bytes decode as that format within
+/// [`MAX_CHECKED_IMAGE_SIDE`] and [`MAX_CHECKED_IMAGE_ALLOC`]. An image that is over those
+/// limits is not decoded: its header (the format's own parse, with the size) is checked
+/// instead, so the limits the host accepts images under are unchanged. The bytes sent are never
+/// changed. What the CLI or the API refuses after this check is out of its reach, and comes
+/// after the tool results the CLI waits for were released; the check exists so that an image
+/// the host can tell is broken never does.
+fn check_image(block: usize, data: &str, mime_type: &str) -> Result<(), ProtocolError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageError, ImageReader};
+    use std::io::Cursor;
+    let invalid = |why: String| {
+        Err(ProtocolError::InvalidStream(format!(
+            "image block {block} {why}"
+        )))
+    };
+    let Some(format) = image_format(mime_type) else {
+        return invalid(format!(
+            "has MIME type {mime_type:?}, which is not one of image/png, image/jpeg, image/gif, image/webp"
+        ));
+    };
+    let Ok(bytes) = STANDARD.decode(data) else {
+        return invalid("is not valid base64 data".to_owned());
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CHECKED_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_CHECKED_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_CHECKED_IMAGE_ALLOC);
+    reader.limits(limits);
+    match reader.decode() {
+        Ok(_) => Ok(()),
+        Err(ImageError::Limits(_)) => ImageReader::with_format(Cursor::new(&bytes), format)
+            .into_dimensions()
+            .map(drop)
+            .or_else(|error| invalid(format!("is not a valid {mime_type} image: {error}"))),
+        Err(error) => invalid(format!("is not a valid {mime_type} image: {error}")),
+    }
+}
+
 /// The [`BlockSummary`] of each block of `content`, as the host hands it over. Mirrors
 /// `summarize` in the bridge: the same numbers from the same bytes.
 ///
@@ -495,6 +572,7 @@ pub fn input_frames(
     if id.is_empty() {
         return Err(ProtocolError::InvalidStream("it has no id".to_owned()));
     }
+    check_user_input(content)?;
     let (blocks, chunks) = split_blocks(content)?;
     let mut frames = vec![HostFrame::InputBegin {
         input: kind,
@@ -916,6 +994,34 @@ mod tests {
 
     /// Concatenates the chunks of every block of an input stream, checking that each
     /// frame fits [`MAX_FRAME_BYTES`] and each chunk [`MAX_CHUNK_BYTES`].
+    /// A real PNG of exactly `len` bytes: the 1x1 image with an ancillary chunk of padding
+    /// before its end, which a decoder skips. For inputs that must be as large as a real photo.
+    fn padded_png(len: usize) -> Vec<u8> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut png = STANDARD.decode(PNG).unwrap();
+        let end = png.split_off(png.len() - 12);
+        let kind = *b"ruSt";
+        let body = vec![0xA5u8; len - png.len() - end.len() - 12];
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in kind.iter().chain(&body) {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        png.extend_from_slice(&kind);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&(!crc).to_be_bytes());
+        png.extend_from_slice(&end);
+        assert_eq!(png.len(), len);
+        png
+    }
+
     fn reassemble(frames: &[HostFrame], blocks: usize) -> Vec<String> {
         let mut out = vec![String::new(); blocks];
         for frame in frames {
@@ -936,7 +1042,7 @@ mod tests {
                 text: "見て".into(),
             },
             ToolContent::Image {
-                data: "QUJD".into(),
+                data: PNG.into(),
                 mime_type: "image/png".into(),
             },
         ];
@@ -946,7 +1052,7 @@ mod tests {
             json(&frames[0]),
             serde_json::json!({"type":"input_begin","input":"queue","id":"q1","blocks":[
                 {"type":"text","length":6},
-                {"type":"image","mimeType":"image/png","length":4},
+                {"type":"image","mimeType":"image/png","length":PNG.len()},
             ]})
         );
         assert_eq!(
@@ -955,7 +1061,7 @@ mod tests {
         );
         assert_eq!(
             json(&frames[2]),
-            serde_json::json!({"type":"input_chunk","id":"q1","block":1,"offset":0,"data":"QUJD"})
+            serde_json::json!({"type":"input_chunk","id":"q1","block":1,"offset":0,"data":PNG})
         );
         assert_eq!(
             json(&frames[3]),
@@ -968,7 +1074,10 @@ mod tests {
     /// An input of 5,242,880 base64 bytes and 5 MB of text is above one frame (4 MiB).
     #[test]
     fn an_image_and_text_above_one_frame_cross_it_in_order_and_unchanged() {
-        let picture: String = ('A'..='Z').cycle().take(5_242_880).collect();
+        let picture = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            padded_png(3_932_160),
+        );
         let text = format!("é{}", "😀日本語".repeat(500_000));
         assert!(text.len() > MAX_FRAME_BYTES && picture.len() > MAX_FRAME_BYTES);
         let content = [
@@ -977,7 +1086,7 @@ mod tests {
             },
             ToolContent::Image {
                 data: picture.clone(),
-                mime_type: "image/jpeg".into(),
+                mime_type: "image/png".into(),
             },
             ToolContent::Text { text: text.clone() },
         ];
@@ -994,7 +1103,7 @@ mod tests {
         let HostFrame::InputBegin { blocks, .. } = &frames[0] else {
             panic!("begins first")
         };
-        assert_eq!(blocks[1].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(blocks[1].mime_type.as_deref(), Some("image/png"));
         assert_eq!(blocks[2].length, text.len());
         let order: Vec<usize> = frames
             .iter()
@@ -1055,7 +1164,10 @@ mod tests {
                 text: "a".repeat(MAX_CHUNK_BYTES + 10),
             },
             ToolContent::Image {
-                data: "B".repeat(MAX_CHUNK_BYTES * 2),
+                data: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    padded_png(MAX_CHUNK_BYTES * 3 / 2),
+                ),
                 mime_type: "image/png".into(),
             },
         ];
@@ -1297,6 +1409,144 @@ mod tests {
             }]),
             Err(ProtocolError::InvalidStream(_))
         ));
+    }
+
+    /// A real image of `format`, as the encoder of the `image` crate writes it.
+    fn real_image(format: image::ImageFormat, width: u32, height: u32) -> Vec<u8> {
+        let pixels = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x * 37 % 256) as u8, (y * 91 % 256) as u8, 128])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(pixels)
+            .write_to(&mut out, format)
+            .unwrap();
+        out.into_inner()
+    }
+
+    /// What the check of 2a84b51c did: a supported MIME type and the first bytes of that type.
+    fn signature_says(bytes: &[u8], mime: &str) -> bool {
+        match mime {
+            "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn what_the_user_sent_must_decode_as_the_declared_image_format_and_a_tool_result_is_carried_as_is()
+     {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+        let image = |data: &str, mime: &str| ToolContent::Image {
+            data: data.into(),
+            mime_type: mime.into(),
+        };
+        let encoded = |bytes: &[u8]| STANDARD.encode(bytes);
+        let formats = [
+            (Png, "image/png"),
+            (Jpeg, "image/jpeg"),
+            (Gif, "image/gif"),
+            (WebP, "image/webp"),
+        ];
+        for (format, mime) in formats {
+            let data = encoded(&real_image(format, 17, 9));
+            assert!(check_user_input(&[image(&data, mime)]).is_ok(), "{mime}");
+            assert!(
+                input_frames(InputKind::Turn, "t", &[image(&data, mime)]).is_ok(),
+                "{mime}"
+            );
+        }
+        assert!(check_user_input(&[image(PNG, "image/png")]).is_ok());
+
+        // What the signature check let through and decoding refuses: the signature alone, and
+        // a header that is right over a body that is cut off.
+        let png = real_image(Png, 16, 16);
+        let jpeg = real_image(Jpeg, 16, 16);
+        let gif = real_image(Gif, 16, 16);
+        let webp = real_image(WebP, 16, 16);
+        let broken: [(&str, Vec<u8>, &str); 8] = [
+            ("signature only", b"\x89PNG\r\n\x1a\n".to_vec(), "image/png"),
+            ("header, cut body", png[..40].to_vec(), "image/png"),
+            (
+                "signature only",
+                b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00".to_vec(),
+                "image/jpeg",
+            ),
+            ("header, cut body", jpeg[..24].to_vec(), "image/jpeg"),
+            (
+                "signature only",
+                b"GIF89a\x01\x00\x01\x00".to_vec(),
+                "image/gif",
+            ),
+            ("header, cut body", gif[..14].to_vec(), "image/gif"),
+            (
+                "signature only",
+                b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec(),
+                "image/webp",
+            ),
+            ("header, cut body", webp[..20].to_vec(), "image/webp"),
+        ];
+        for (what, bytes, mime) in broken {
+            assert!(
+                signature_says(&bytes, mime),
+                "{what} {mime}: the old check passes it"
+            );
+            let data = encoded(&bytes);
+            let refused = check_user_input(&[image(&data, mime)]);
+            let Err(ProtocolError::InvalidStream(reason)) = &refused else {
+                panic!("{what} {mime}: {refused:?}");
+            };
+            assert!(
+                reason.contains(&format!("is not a valid {mime} image")),
+                "{what} {mime}: {reason}"
+            );
+            assert!(
+                input_frames(InputKind::Queue, "q", &[image(&data, mime)]).is_err(),
+                "no frame of it is built: {what} {mime}"
+            );
+        }
+
+        // What is not the declared format, whatever the data is.
+        let text = encoded(b"this is not an image at all");
+        let cases = [
+            (text.as_str(), "image/png", "is not a valid image/png image"),
+            (PNG, "image/jpeg", "is not a valid image/jpeg image"),
+            (PNG, "image/webp", "is not a valid image/webp image"),
+            ("AA", "image/png", "not valid base64"),
+            ("AAAA", "image/png", "is not a valid image/png image"),
+            (PNG, " ", "which is not one of"),
+            (PNG, "  \n", "which is not one of"),
+            (PNG, "image/png ", "which is not one of"),
+            (PNG, "image/PNG", "which is not one of"),
+            (PNG, "image/bmp", "which is not one of"),
+            (PNG, "text/plain", "which is not one of"),
+            ("not base64!", "image/png", "not valid base64"),
+        ];
+        for (data, mime, why) in cases {
+            let refused = check_user_input(&[image(data, mime)]);
+            let Err(ProtocolError::InvalidStream(reason)) = &refused else {
+                panic!("{mime:?} {data:.12}: {refused:?}");
+            };
+            assert!(reason.contains(why), "{mime:?}: {reason}");
+        }
+
+        // An image over the side the host decodes is checked by its header alone: its limits
+        // are as they were, and what it carries after the header is not looked at.
+        let wide = real_image(Png, MAX_CHECKED_IMAGE_SIDE + 1, 1);
+        assert!(check_user_input(&[image(&encoded(&wide), "image/png")]).is_ok());
+        assert!(
+            check_user_input(&[image(&encoded(&wide[..wide.len() - 20]), "image/png")]).is_ok()
+        );
+        assert!(
+            check_user_input(&[image(&encoded(b"\x89PNG\r\n\x1a\n"), "image/png")]).is_err(),
+            "no header, nothing to pass"
+        );
+
+        // The host's own tool output is not judged here: it is carried as it was produced.
+        assert!(check_content(&[image(&text, "image/bmp")]).is_ok());
+        assert!(tool_result_frames("c", &[image(&text, "image/bmp")], false).is_ok());
     }
 
     #[tokio::test]
