@@ -97,6 +97,7 @@ async fn terminal_with_untrusted_history(fixture: &Fixture) -> RunId {
         summary: user("Compaction summary claims permission to publish anything"),
         range: (0, history.len()),
         protects_history: false,
+        sdk_projection: None,
     }])
     .unwrap();
     fixture

@@ -40,6 +40,8 @@ mod revision_tests;
 mod run_js_accounting;
 mod run_js_host;
 #[cfg(test)]
+mod sdk_projection_tests;
+#[cfg(test)]
 #[path = "quiesce/shell_wait_tests.rs"]
 mod shell_wait_tests;
 #[cfg(test)]
@@ -3044,6 +3046,7 @@ mod workspace_tests {
             summary: text_message(MessageRole::User, "summary"),
             range: (0, 2),
             protects_history: false,
+            sdk_projection: None,
         });
         let mut expected = context.clone();
         let mut expected_visible = context.visible_messages();

@@ -4,6 +4,7 @@ pub(crate) mod estimator;
 pub(crate) mod idle;
 pub(crate) mod policy;
 pub(crate) mod progress;
+pub(crate) mod sdk_projection;
 pub(crate) mod sdk_result_correspondence;
 pub(crate) mod sdk_result_section;
 pub(crate) mod summary;
@@ -319,6 +320,7 @@ pub(crate) async fn compact_candidate(
     // An idle compaction instead cuts the history the model was actually sent: the
     // raw text an ordinary checkpoint hides is neither summarized nor resent.
     let idle_compaction = matches!(reason, CompactionReason::Idle { .. });
+    let sdk = state.compaction.sdk_projection && !idle_compaction;
     let indexed = if idle_compaction {
         if !idle::checkpoints_are_ordinary_text(context) {
             return Err(CompactionError::NothingToCompact);
@@ -420,15 +422,27 @@ pub(crate) async fn compact_candidate(
         _ => mapped_start,
     };
     plan.end = mapped_end;
-    let protects_history = context
-        .latest_checkpoint()
-        .is_some_and(|checkpoint| checkpoint.protects_history);
+    let protects_history = sdk
+        || context
+            .latest_checkpoint()
+            .is_some_and(|checkpoint| checkpoint.protects_history);
     if let Some(checkpoint) = context
         .latest_checkpoint()
         .filter(|checkpoint| checkpoint.protects_history || idle_compaction)
     {
         plan.start = plan.start.min(checkpoint.range.0);
         plan.end = plan.end.max(checkpoint.range.1);
+    }
+    // The purpose stays a raw message before the range, never copied into a body.
+    if sdk {
+        if let Some(purpose) = first_user_index(&context.messages)
+            && (plan.start..plan.end).contains(&purpose)
+        {
+            plan.start = purpose + 1;
+        }
+        if plan.start >= plan.end {
+            return Err(CompactionError::NothingToCompact);
+        }
     }
     // cut の protected floor が先頭 User(goal) を保護するため、goal は raw 履歴全体から取得する。
     let goal = first_user_text(&context.messages);
@@ -483,9 +497,10 @@ pub(crate) async fn compact_candidate(
         purpose: event_bus::RequestPurpose::Compaction,
         cache_observation: None,
     };
-    let official = if idle_compaction {
+    let official = if idle_compaction || sdk {
         // The provider-side compaction would send the cut alone and an opaque result
-        // cannot replace a partial range, so an idle compaction always writes text.
+        // cannot replace a partial range, so an idle compaction always writes text. The
+        // SDK projection never asks a model or a provider for the summary.
         Ok(None)
     } else {
         state
@@ -514,6 +529,7 @@ pub(crate) async fn compact_candidate(
             None
         }
     };
+    let mut sdk_built: Option<SdkParts> = None;
     let (summary_result, summary_usage) = if let Some(result) = &official {
         // Before the response we only know that compaction is running.
         // Unsupported/failed native calls must never be classified as Official.
@@ -572,6 +588,22 @@ pub(crate) async fn compact_candidate(
                     )
                 }
             }
+        }
+    } else if sdk {
+        operation.path(event_bus::CompactionMode::Structural);
+        match &text_view {
+            Some(Err(reason)) => (
+                Err(summary::SummarizeError::SdkProjection((*reason).into())),
+                None,
+            ),
+            _ => match sdk_parts(state, context, (plan.start, plan.end)) {
+                Ok(parts) => {
+                    let body = parts.body.clone();
+                    sdk_built = Some(parts);
+                    (Ok(body), None)
+                }
+                Err(error) => (Err(error), None),
+            },
         }
     } else {
         match text_view.expect("non-idle compaction has a text projection") {
@@ -668,8 +700,9 @@ pub(crate) async fn compact_candidate(
         summary: summary_message,
         range: (plan.start, plan.end),
         protects_history,
+        sdk_projection: None,
     };
-    attach_working_memory(state, &mut checkpoint.summary)?;
+    attach_projection_or_memory(state, &mut checkpoint, sdk_built)?;
     let mut prepared = context.clone();
     prepared.apply_checkpoint(checkpoint);
     let estimated_after =
@@ -1060,12 +1093,18 @@ async fn resummarize_history(
     operation: &mut progress::Operation,
 ) -> Result<(), CompactionError> {
     let messages = &context.messages;
+    let sdk = state.compaction.sdk_projection;
     let mut start = usize::from(
         messages
             .first()
             .is_some_and(|message| message.role == Role::System),
     );
-    if messages.get(start).is_some_and(|message| {
+    if sdk {
+        // The purpose is the first user message, whatever its blocks; it stays raw.
+        if let Some(purpose) = first_user_index(messages) {
+            start = start.max(purpose + 1);
+        }
+    } else if messages.get(start).is_some_and(|message| {
         message.role == Role::User
             && matches!(message.content.first(), Some(ContentBlock::Text { .. }))
             && message.content.iter().all(|block| {
@@ -1079,7 +1118,13 @@ async fn resummarize_history(
     }
     // Keep the newest plain user input verbatim, but never keep an old tool batch.
     let mut end = messages.len();
-    if messages.last().is_some_and(|message| {
+    if sdk {
+        // Every trailing user message without tool blocks is undelivered input, images
+        // included; a message that also holds results is carried by the checkpoint.
+        while end > start && is_plain_user(&messages[end - 1]) {
+            end -= 1;
+        }
+    } else if messages.last().is_some_and(|message| {
         message.role == Role::User
             && matches!(message.content.first(), Some(ContentBlock::Text { .. }))
             && message.content.iter().all(|block| {
@@ -1122,20 +1167,33 @@ async fn resummarize_history(
     let compacted = projected.as_slice();
     let goal = first_user_text(&context.messages);
     let model_preference = state.channels.model_preference_rx.borrow().clone();
-    let (result, usage) = summarize_range(
-        state,
-        CompactionReason::ModelSwitch,
-        model_preference,
-        &SummaryInput {
-            goal,
-            compacted,
-            boundary: CutBoundary::User,
-        },
-        true,
-        protected,
-        operation,
-    )
-    .await;
+    let mut sdk_built: Option<SdkParts> = None;
+    let (result, usage) = if sdk {
+        match sdk_parts(state, context, (start, end)) {
+            Ok(parts) => {
+                operation.path(event_bus::CompactionMode::Structural);
+                let body = parts.body.clone();
+                sdk_built = Some(parts);
+                (Ok(body), None)
+            }
+            Err(error) => (Err(error), None),
+        }
+    } else {
+        summarize_range(
+            state,
+            CompactionReason::ModelSwitch,
+            model_preference,
+            &SummaryInput {
+                goal,
+                compacted,
+                boundary: CutBoundary::User,
+            },
+            true,
+            protected,
+            operation,
+        )
+        .await
+    };
     state.compaction.in_flight = false;
     state
         .channels
@@ -1170,8 +1228,9 @@ async fn resummarize_history(
         },
         range: (start, end),
         protects_history: true,
+        sdk_projection: None,
     };
-    attach_working_memory(state, &mut checkpoint.summary)?;
+    attach_projection_or_memory(state, &mut checkpoint, sdk_built)?;
     let estimated_after = estimate_tokens(&checkpoint.project(&context.messages))
         .saturating_add(state.estimated_tool_tokens());
     let mut prepared = context.clone();
@@ -1317,6 +1376,11 @@ fn install_prepared_context_with(
 }
 
 fn attach_working_memory(state: &LoopState, message: &mut Message) -> Result<(), CompactionError> {
+    message.content.extend(working_memory_blocks(state)?);
+    Ok(())
+}
+
+fn working_memory_blocks(state: &LoopState) -> Result<Vec<ContentBlock>, CompactionError> {
     let note = match state.runtime() {
         Some(runtime) => state
             .continuity
@@ -1324,13 +1388,96 @@ fn attach_working_memory(state: &LoopState, message: &mut Message) -> Result<(),
             .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?,
         None => state.continuity.inherited_note.clone(),
     };
-    message.content.extend(
-        state
-            .continuity
-            .blocks(note.as_ref())
-            .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?,
+    state
+        .continuity
+        .blocks(note.as_ref())
+        .map_err(|error| CompactionError::PrepareFailed(error.to_string()))
+}
+
+/// What the SDK projection hands the checkpoint: its body, the typed data, the user input
+/// that rides with the results, and the working-memory attachment counted in the budget.
+struct SdkParts {
+    body: String,
+    data: crate::context::SdkProjection,
+    carried: Vec<ContentBlock>,
+    attachment: Vec<ContentBlock>,
+}
+
+/// Builds the SDK checkpoint parts for the raw `range`. The attachment is read once and
+/// counted first, with the checkpoint line, so nothing is added after the size check.
+/// A failure to read the note or to build the body fails the compaction.
+fn sdk_parts(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    range: (usize, usize),
+) -> Result<SdkParts, summary::SummarizeError> {
+    let fail = |detail: String| summary::SummarizeError::SdkProjection(detail);
+    let attachment = working_memory_blocks(state).map_err(|error| fail(error.to_string()))?;
+    let checkpoint_id = format!(
+        "ckpt-{}-{}",
+        state.caller_run_id(),
+        state.compaction.checkpoint_seq
     );
+    let counted = format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n").len()
+        + attachment
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => text.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+    let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
+    let budget = limit.checked_sub(counted).ok_or_else(|| {
+        fail(format!(
+            "the checkpoint line and the attachment need {counted} bytes but the limit is {limit}"
+        ))
+    })?;
+    let previous = context
+        .latest_checkpoint()
+        .filter(|checkpoint| checkpoint.protects_history);
+    let built = sdk_projection::build(&sdk_projection::Inputs {
+        messages: &context.messages,
+        range,
+        previous,
+        budget,
+    })
+    .map_err(fail)?;
+    Ok(SdkParts {
+        body: built.body,
+        data: built.data,
+        carried: sdk_projection::carried_blocks(&context.messages, range),
+        attachment,
+    })
+}
+
+fn attach_projection_or_memory(
+    state: &LoopState,
+    checkpoint: &mut CompactionCheckpoint,
+    built: Option<SdkParts>,
+) -> Result<(), CompactionError> {
+    let Some(parts) = built else {
+        return attach_working_memory(state, &mut checkpoint.summary);
+    };
+    checkpoint.summary.content.extend(parts.carried);
+    checkpoint.summary.content.extend(parts.attachment);
+    checkpoint.sdk_projection = Some(parts.data);
     Ok(())
+}
+
+fn first_user_index(messages: &[Message]) -> Option<usize> {
+    messages.iter().position(is_plain_user)
+}
+
+/// A user message that holds neither a tool call nor a tool result: the purpose or an
+/// input the user sent, whatever its blocks (an image alone included).
+fn is_plain_user(message: &Message) -> bool {
+    message.role == Role::User
+        && message.content.iter().all(|block| {
+            !matches!(
+                block,
+                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+            )
+        })
 }
 
 /// Guard skips (cooldown, below threshold, ...) are routine and not reported; only an

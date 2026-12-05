@@ -21,10 +21,59 @@ pub struct CompactionCheckpoint {
     /// A model-switch replacement must never be undone by a later compaction cut.
     #[serde(default, skip_serializing_if = "is_false")]
     pub protects_history: bool,
+    /// Typed fields of a checkpoint built by the SDK projection (1B-b2 H-2). Absent on
+    /// every other checkpoint, which reads and serializes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_projection: Option<SdkProjection>,
 }
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// What the SDK projection keeps beside a checkpoint's text, so the next boundary builds
+/// from typed data instead of from the previous checkpoint's rendered body. Every position
+/// is a raw message index of the run's canonical history. Nothing here is a confirmed
+/// value of a tool result: the results column is drawn from the canonical batch each time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkProjection {
+    /// Raw index of the assistant message whose completed batch the results column drew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results_batch: Option<usize>,
+    /// Short fields about older progress, newest source first, each with its source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<ProgressField>,
+    /// One raw range `[start, end)` that folds all older progress no field keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressField {
+    pub kind: ProgressKind,
+    /// Raw index of the message the text was read from.
+    pub source: usize,
+    /// The kept prefix of the line (at most [`ProgressField::MAX_TEXT_BYTES`]).
+    pub text: String,
+    /// UTF-8 bytes of the line before it was cut.
+    pub original_bytes: usize,
+}
+
+impl ProgressField {
+    pub const MAX_TEXT_BYTES: usize = 512;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressKind {
+    Unfinished,
+    Decision,
+    Unresolved,
+    Verification,
+    /// A bounded excerpt of the readable body of a checkpoint that has no typed data.
+    Earlier,
 }
 
 impl CompactionCheckpoint {
@@ -473,6 +522,7 @@ mod tests {
             },
             range,
             protects_history: false,
+            sdk_projection: None,
         }
     }
 
@@ -489,6 +539,33 @@ mod tests {
             serde_json::from_str::<CompactionCheckpoint>(&saved).unwrap(),
             checkpoint
         );
+    }
+
+    #[test]
+    fn sdk_projection_data_is_optional_in_storage_and_round_trips() {
+        let plain = r#"{"id":"c","summary":{"role":"user","content":[{"type":"text","text":"s"}]},"range":[1,3],"protects_history":true}"#;
+        let mut checkpoint: CompactionCheckpoint = serde_json::from_str(plain).unwrap();
+        assert_eq!(checkpoint.sdk_projection, None);
+        assert_eq!(serde_json::to_string(&checkpoint).unwrap(), plain);
+
+        let data = SdkProjection {
+            results_batch: Some(2),
+            progress: vec![ProgressField {
+                kind: ProgressKind::Unresolved,
+                source: 4,
+                text: "unresolved: x".into(),
+                original_bytes: 13,
+            }],
+            folded: Some((3, 9)),
+        };
+        checkpoint.sdk_projection = Some(data);
+        let saved = serde_json::to_string(&checkpoint).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CompactionCheckpoint>(&saved).unwrap(),
+            checkpoint
+        );
+        let empty = SdkProjection::default();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
     }
 
     #[test]
@@ -912,6 +989,7 @@ pub(crate) mod responses_replay_tests {
             summary: opaque("R1", scope("A")),
             range: (0, 1),
             protects_history: true,
+            sdk_projection: None,
         };
         assert!(
             ResponsesReplayState::default()
@@ -953,6 +1031,7 @@ pub(crate) mod responses_replay_tests {
             },
             range: (1, 2),
             protects_history: true,
+            sdk_projection: None,
         });
         assert!(context.text_compaction_view().is_err());
         assert_eq!(

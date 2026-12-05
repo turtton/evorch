@@ -157,6 +157,7 @@ async fn latest_terminal_chat_preserves_checkpoints_and_ignores_other_threads() 
         summary: user("summary"),
         range: (0, 2),
         protects_history: false,
+        sdk_projection: None,
     };
     record.checkpoints_json = serde_json::to_string(&vec![checkpoint.clone()]).unwrap();
     storage.handle().upsert_run_context(&record).unwrap();
