@@ -816,7 +816,7 @@ implementation:
 ### 2. core stop（CLI・GUI）・`SIGTERM` / service-manager による停止
 
 - **個別の Stop / idle exit と clean stop の違い**:
-  - **個別の Stop**（`stop_chat` / `stop_run` / `evorch run` 終了）は対象 run/subtree のみを停止し、コアは稼働を続ける（Stop された run は次回起動で自動再開しない）。
+  - **個別の Stop**（`stop_chat` / `stop_run` / `evorch run` 終了）は対象 run/subtree のみを停止し、コアは稼働を続ける（Stop された run は次回起動で自動再開しない）。`stop_chat` は画面で見た root と停止範囲（root のみ / 活動中の全子孫の ID 集合）を必須で運び、コアの現状と一致しなければ何も止めず `Conflict`（`StopTargetChanged`、`AfterResync`）で拒否する（#1468）。
   - **idle exit** は接続 0 かつ作業なしが `idle_grace_secs` 継続した際の自動終了。
   - **operator による clean stop**（Linux）は `CleanStop` 所有者が新規受付を閉じ、実行中作業を安全点で捕捉・barrier・seal してコアプロセス自体を終了する（次回 cold 起動で対象 run を自動再開できる）。
 - **停止操作**:

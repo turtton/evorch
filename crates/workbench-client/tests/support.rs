@@ -87,9 +87,10 @@ pub fn thread() -> ThreadId {
 }
 
 pub fn stop_chat(thread: &str) -> Command {
-    Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-        thread: ThreadId::new(thread).unwrap(),
-    }))
+    Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+        ThreadId::new(thread).unwrap(),
+        RunId::new("run-1").unwrap(),
+    )))
 }
 
 pub fn command_reply() -> CommandReply {

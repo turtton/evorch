@@ -190,7 +190,7 @@ fn a_deleted_questions_answer_provenance_is_gone() {
     assert_eq!(host.answer_provenance(&question.id), None);
 }
 
-use workbench_protocol::commands::ThreadTarget;
+use workbench_protocol::commands::StopChat;
 use workbench_protocol::ids::{RequestId, SessionId};
 use workbench_protocol::queries::{CommandReceiptState, Query, QueryReply};
 
@@ -236,9 +236,10 @@ fn a_command_receipt_of_a_deleted_conversation_reads_as_unknown_before_and_after
     host.handle_request(
         &session,
         &stop,
-        Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-            thread: ThreadId::new("thread-1").unwrap(),
-        })),
+        Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+            ThreadId::new("thread-1").unwrap(),
+            accepted.run_id.clone().unwrap(),
+        ))),
         web(),
     )
     .unwrap();

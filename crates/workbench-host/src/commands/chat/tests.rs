@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::{ContinueInput, HostCommand};
+use crate::commands::{ContinueInput, HostCommand, StopExpectation};
 use event_bus::{AgentRunPhase, EventBus, EventKind, EventReceiver, LifecycleEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, RunStore, RuntimeError};
@@ -128,6 +128,8 @@ async fn stop_pending_continue_reaches_runtime_but_ordinary_live_continue_is_not
     ));
     service.submit_authorized(HostCommand::StopChat {
         thread_id: "stop-pending".into(),
+        expected_root: run.to_string(),
+        expected: StopExpectation::RootOnly,
     });
     // No await: Stop is recorded, but this executor cannot retire the old run yet.
     assert_eq!(

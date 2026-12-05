@@ -133,7 +133,7 @@ mod tests {
     use super::*;
     use workbench_protocol::commands::{
         AnswerUserQuestionGroup, ApprovalDecision, ComposerRole, DecideToolApproval,
-        QuestionGroupAnswer, SendChat, StopRun, ThreadTarget, WithdrawFollowUp,
+        QuestionGroupAnswer, SendChat, StopChat, StopRun, ThreadTarget, WithdrawFollowUp,
     };
     use workbench_protocol::ids::{
         ApprovalId, OperationId, ProjectId, QuestionGroupId, QuestionId, RunId, SubmissionId,
@@ -177,7 +177,10 @@ mod tests {
         let not_chat = |_: &str| -> CommandAccess { panic!("not a chat message") };
         assert_eq!(
             name(command_access(
-                &Command::Execution(ExecutionCommand::StopChat(thread())),
+                &Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+                    ThreadId::new("t").unwrap(),
+                    RunId::new("r").unwrap(),
+                ))),
                 not_chat
             )),
             "stop"

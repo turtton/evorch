@@ -396,6 +396,10 @@ fn errors_golden_covers_every_code_and_retry() {
         "new_thread_review_default_changed".into(),
         WorkbenchError::new_thread_review_default_changed(),
     ));
+    samples.push((
+        "stop_target_changed".into(),
+        WorkbenchError::stop_target_changed(),
+    ));
     check("errors", samples);
 }
 

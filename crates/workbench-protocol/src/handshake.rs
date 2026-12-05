@@ -56,8 +56,10 @@ impl ProtocolVersion {
     /// created with (`SendChat::thread_review`, `SubmitGoal::thread_review`). Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
     /// Version 25 adds the settings command `save_provider_request_limit` and `max_concurrent_requests` on
-    /// `ProviderView` and `ProviderInput`.
-    pub const CURRENT: Self = Self(25);
+    /// `ProviderView` and `ProviderInput`. Version 26 makes `StopChat` carry the root and the live
+    /// subagents the client showed (`StopChat::expected_root`, `StopChat::expected`) and adds the
+    /// refusal `ErrorDetails::StopTargetChanged`.
+    pub const CURRENT: Self = Self(26);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

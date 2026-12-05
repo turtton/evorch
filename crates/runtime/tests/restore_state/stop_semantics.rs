@@ -208,6 +208,64 @@ async fn stage2_after_stage1_stops_remaining_descendants() {
 }
 
 #[tokio::test]
+async fn observed_subtree_stop_refuses_any_other_live_set_and_stops_nothing() {
+    let fixture = Fixture::new().await;
+    let (parent, child) = fixture.start().await;
+    // An unrelated live run of the same count as the shown set (one).
+    fixture
+        .model
+        .add_keyed("OTHER", [Ok(text_response("ready", FinishReason::Stop))])
+        .await;
+    let other = fixture.runtime.delegate_background(
+        Role::Worker,
+        "OTHER".into(),
+        RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    );
+    let refused = |result: Result<(), runtime::RuntimeError>| {
+        assert!(
+            matches!(
+                result,
+                Err(runtime::RuntimeError::StopTargetChanged { run_id }) if run_id == parent
+            ),
+            "{result:?}"
+        );
+    };
+    // The root is still live: a Stop shown as "subagents only" is not this one.
+    refused(fixture.runtime.stop_subtree_observed(parent, &[child]));
+    fixture.runtime.stop(parent, StopScope::SelfOnly).unwrap();
+    fixture.wait(parent, AgentRunPhase::Stopped).await;
+    // Same count, another run; empty; and a superset of the live set.
+    refused(fixture.runtime.stop_subtree_observed(parent, &[other]));
+    refused(fixture.runtime.stop_subtree_observed(parent, &[]));
+    refused(
+        fixture
+            .runtime
+            .stop_subtree_observed(parent, &[child, other]),
+    );
+    assert_eq!(
+        fixture.runtime.inspect_agent(child).unwrap().phase,
+        AgentRunPhase::Running
+    );
+    assert_eq!(fixture.runtime.live_descendants(parent), vec![child]);
+    // The shown set is the live set: now the subtree stops, and `other` is not in it.
+    fixture
+        .runtime
+        .stop_subtree_observed(parent, &[child])
+        .unwrap();
+    fixture.wait(child, AgentRunPhase::Stopped).await;
+    assert_ne!(
+        fixture.runtime.inspect_agent(other).unwrap().phase,
+        AgentRunPhase::Stopped
+    );
+    fixture.runtime.stop(other, StopScope::SelfOnly).unwrap();
+    fixture.wait(other, AgentRunPhase::Stopped).await;
+}
+
+#[tokio::test]
 async fn cancel_regression() {
     let mut fixture = Fixture::new().await;
     let (parent, child) = fixture.start().await;

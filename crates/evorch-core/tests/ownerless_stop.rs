@@ -173,6 +173,8 @@ fn submit_stop(host: &BootstrappedHost, lane: &runtime::lanes::LaneOpened) -> Ve
     command.submit_local(
         HostCommand::StopChat {
             thread_id: lane.thread_id.clone(),
+            expected_root: lane.root_run_id.to_string(),
+            expected: workbench_host::commands::StopExpectation::RootOnly,
         },
         &workbench_host::provenance::local_desktop(),
     )
@@ -332,11 +334,38 @@ async fn failed_stop_then_retry(start_write: bool) {
         );
     }
     connection.execute_batch("DROP TRIGGER fail_stop").unwrap();
-    let retried = submit_stop(&host, &lane);
-    assert!(
-        matches!(retried.as_slice(), [HostEvent::ChatStopped { .. }]),
-        "retry must finish durability even after memory execution stopped: {retried:?}"
-    );
+    if start_write {
+        let retried = submit_stop(&host, &lane);
+        assert!(
+            matches!(retried.as_slice(), [HostEvent::ChatStopped { .. }]),
+            "retry must finish durability even after memory execution stopped: {retried:?}"
+        );
+    } else {
+        // The root already stopped in memory, so the root-only Stop the screen showed for it is
+        // stale and is refused. The retry that finishes the durable half is the stop of the run.
+        let stale = submit_stop(&host, &lane);
+        assert!(
+            matches!(
+                stale.as_slice(),
+                [HostEvent::ChatRejected {
+                    kind: workbench_host::commands::RejectKind::StopTargetChanged,
+                    ..
+                }]
+            ),
+            "a stale root-only Stop must be refused: {stale:?}"
+        );
+        let retried = host.host.lock().unwrap().submit_local(
+            HostCommand::StopRun {
+                thread_id: lane.thread_id.clone(),
+                run_id: lane.root_run_id.to_string(),
+            },
+            &workbench_host::provenance::local_desktop(),
+        );
+        assert!(
+            retried.is_empty(),
+            "retry must finish durability even after memory execution stopped: {retried:?}"
+        );
+    }
     if start_write {
         assert!(
             host.composition

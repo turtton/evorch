@@ -105,6 +105,9 @@ pub struct Shared {
     pub outcome_unknown: std::collections::BTreeSet<String>,
     pub connected: bool,
     pub status: String,
+    /// The reason the core refused a Stop, kept across the session read that follows it so the
+    /// window still says it once that session replaces the status (see `begin_session`).
+    pub refusal_notice: Option<String>,
     /// The last connection/session failure, shown only on hover until recovery.
     pub status_detail: Option<String>,
     pub changed: Arc<tokio::sync::Notify>,
@@ -165,6 +168,7 @@ impl Shared {
     /// A control-session transition, not a render-time observation. Call once so
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
+        self.refusal_notice = None;
         self.cache.composing.clear();
         self.cache.card_snapshots.clear();
         if self.connected {
@@ -213,7 +217,10 @@ impl Shared {
         self.capabilities = capabilities;
         self.features.begin_session(delivered, held);
         self.connected = true;
-        self.status = CONNECTED.into();
+        self.status = self
+            .refusal_notice
+            .take()
+            .unwrap_or_else(|| CONNECTED.into());
         self.status_detail = None;
     }
 
@@ -2010,9 +2017,10 @@ mod upload_regressions {
     }
     fn send() -> Action {
         Action::Command {
-            command: Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-                thread: ThreadId::new("t").unwrap(),
-            })),
+            command: Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+                ThreadId::new("t").unwrap(),
+                RunId::new("run-1").unwrap(),
+            ))),
             draft: Some(("t".into(), 0)),
         }
     }

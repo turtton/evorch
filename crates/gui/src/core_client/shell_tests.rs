@@ -2899,6 +2899,14 @@ mod run_tabs {
             panic!("one StopChat was expected, got {} commands", commands.len());
         };
         assert_eq!(target.thread.as_str(), "thr-1");
+        // The click carries the root and the live subagents it was shown.
+        assert_eq!(target.expected_root.as_str(), "run-1");
+        assert_eq!(
+            target.expected,
+            workbench_protocol::commands::ObservedStop::Subagents {
+                live_descendants: vec![RunId::new("run-1a").unwrap()],
+            }
+        );
 
         set_root(&mut screen, RunPhase::Done);
         screen.settle_runs();

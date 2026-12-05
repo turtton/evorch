@@ -11,7 +11,7 @@ use workbench_protocol::namespaces::{
 use common::{cli, host_with_project, runtime, runtime_on_store, runtime_with_store, send, web};
 use workbench_protocol::commands::{
     ApprovalDecision, Command, CommandDisposition, DecideToolApproval, Delegation,
-    SetAgentWebToolsEnabled, StopRun, SubmitGoal, ThreadTarget,
+    SetAgentWebToolsEnabled, StopChat, StopRun, SubmitGoal, ThreadTarget,
 };
 use workbench_protocol::envelope::{Actor, Provenance, Surface};
 use workbench_protocol::errors::ErrorCode;
@@ -183,9 +183,10 @@ fn stopping_a_thread_with_nothing_running_is_a_conflict_not_a_success() {
 
     let stop_chat = host
         .handle_command(
-            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-                thread: thread("missing"),
-            })),
+            Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+                thread("missing"),
+                RunId::new("run-1").unwrap(),
+            ))),
             web(),
         )
         .unwrap_err();
@@ -232,9 +233,10 @@ fn stopping_a_running_thread_names_the_stopped_run() {
 
     let stopped = host
         .handle_command(
-            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-                thread: thread("thread-1"),
-            })),
+            Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+                thread("thread-1"),
+                started.run_id.clone().unwrap(),
+            ))),
             web(),
         )
         .unwrap();

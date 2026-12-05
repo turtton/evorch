@@ -368,6 +368,41 @@ async fn stop_before_sealing_cancels_attempt_and_resumes_queued_work() {
     }
 }
 #[tokio::test]
+async fn a_stop_refused_for_a_changed_target_leaves_the_restart_preparation_alone() {
+    let model = Arc::new(Model::default());
+    let (_dir, mut host) = boot_with_model(model.clone()).await;
+    let core = RestartCoordinator::new(&host);
+    let target = idle_run(&host.runtime, runtime::Role::Worker, "Stop target").await;
+    let producer = host.runtime.producer_gate().try_enter().unwrap();
+    let (id, queued) = request_with_queued_run(&core).await;
+    assert_eq!(core.snapshot().phase, RestartPhase::WaitingSafePoint);
+    // The shown set says `queued` lives under `target`; it does not, and `target` itself lives.
+    let refused = host.runtime.stop_subtree_observed(target, &[queued]);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::StopTargetChanged { run_id }) if run_id == target
+    ));
+    // Nothing of the preparation was cancelled or replaced by the refused Stop.
+    assert_eq!(core.snapshot().phase, RestartPhase::WaitingSafePoint);
+    assert_eq!(core.snapshot().id, Some(id));
+    assert_eq!(
+        host.runtime.inspect_agent(target).unwrap().phase,
+        event_bus::AgentRunPhase::Waiting
+    );
+    core.cancel(id).unwrap();
+    drop(producer);
+    host.runtime.stop(target, StopScope::SelfOnly).unwrap();
+    assert_eq!(
+        host.runtime.wait(target).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    assert_eq!(
+        host.runtime.wait(queued).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    host.shutdown().await.unwrap();
+}
+#[tokio::test]
 async fn checkpoint_write_failure_remains_failed_closed_even_after_stop() {
     let (_dir, mut host) = boot().await;
     let core = RestartCoordinator::new(&host);

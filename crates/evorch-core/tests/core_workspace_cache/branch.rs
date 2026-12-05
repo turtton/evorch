@@ -679,7 +679,7 @@ async fn rejected_first_fork_role_leaves_attachment_discardable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_chat_can_start_the_root_of_an_unopened_branch() {
     use workbench_protocol::{
-        commands::{CommandResult, SubmitGoal, ThreadTarget},
+        commands::{CommandResult, StopChat, SubmitGoal},
         ids::{ClientId, InvocationId},
         namespaces::{
             ExecutionCommand, ExecutionResult,
@@ -791,9 +791,10 @@ async fn only_chat_can_start_the_root_of_an_unopened_branch() {
         .lock()
         .unwrap()
         .handle_command(
-            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-                thread: thread.clone(),
-            })),
+            Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+                thread.clone(),
+                child.clone(),
+            ))),
             local_desktop(),
         )
         .unwrap();

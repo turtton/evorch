@@ -10,7 +10,7 @@ use workbench_protocol::{commands::*, ids::*};
 
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
-use super::{Activity, ConversationIo, ConversationPane, stop};
+use super::{Activity, ConversationIo, ConversationPane, stop_action};
 use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
@@ -170,7 +170,11 @@ pub(super) fn composer(
     io: &mut ConversationIo<'_>,
     project: &ProjectId,
     thread: &ThreadId,
-    (activity, reminders): (Activity, Option<&crate::core_client::reminders::Model>),
+    (activity, reminders, stop): (
+        Activity,
+        Option<&crate::core_client::reminders::Model>,
+        Option<&StopChat>,
+    ),
     effects: &mut Vec<Effect>,
 ) {
     if pane.completion_thread.as_ref() != Some(thread) {
@@ -227,7 +231,8 @@ pub(super) fn composer(
                 // As in the embedded workbench, open completions hide the working
                 // root's Stop and Queue; Stop subagents stays.
                 let completing = !items.is_empty();
-                let can_stop = (activity.root_active && !completing) || activity.stopped;
+                let stops_subagents = stop.is_some_and(|stop| stop.expected != ObservedStop::RootOnly);
+                let can_stop = stop.is_some() && (stops_subagents || !completing);
                 let picker = PickerAvailability {
                     enabled: !pane.model_saving
                         && !io.sending.contains(thread.as_str())
@@ -303,11 +308,11 @@ pub(super) fn composer(
                         let can_send = !pane.model_saving && io.can_send(thread.as_str())
                             && (!draft_text.trim().is_empty() || has_attachments);
                         let mut send = false;
-                        if can_stop
-                            && shared_stop_button(ui, activity.stopped, activity.running_children)
+                        if let Some(stop) = stop.filter(|_| can_stop)
+                            && shared_stop_button(ui, stops_subagents, activity.running_children)
                                 .clicked()
                         {
-                            effects.push(Effect::send(stop(thread)));
+                            effects.push(Effect::send(stop_action(stop)));
                         }
                         // A slash command is carried out at once, even while the root works.
                         let queues = activity.root_active
@@ -412,8 +417,8 @@ pub(super) fn composer(
                         if was_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             if !items.is_empty() {
                                 pane.completion.dismiss(&draft.text);
-                            } else if can_stop {
-                                effects.push(Effect::send(stop(thread)));
+                            } else if let Some(stop) = stop.filter(|_| can_stop) {
+                                effects.push(Effect::send(stop_action(stop)));
                             }
                             input.request_focus();
                         } else if (send || enter) && can_send {

@@ -707,14 +707,14 @@ pub(super) async fn check(scenario: Scenario) {
             unarchive: restore, ..
         } = scenario
         {
-            stop_chat(&client).await;
+            stop_chat(&client, run).await;
             assert_eq!(provider_requests(&mock).len(), 3);
             if restore {
                 unarchive(&client).await;
                 assert_eq!(provider_requests(&mock).len(), 3);
             }
         } else if matches!(scenario, Scenario::RetiredIdleCatalog) {
-            stop_chat(&client).await;
+            stop_chat(&client, run).await;
             unarchive(&client).await;
             assert_eq!(provider_requests(&mock).len(), 2);
         } else {
