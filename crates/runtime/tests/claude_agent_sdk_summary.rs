@@ -1901,3 +1901,413 @@ async fn refused_move_after_a_429(
     assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
+
+// ---- S2-F2b: a run that ends between a boundary's commit and the answer to B ----
+
+/// A chat with one tool call in its history, a neighbour chat, and a bus subscribed before
+/// anything; what the scenarios below compare B with comes from this fixture alone.
+struct Ready {
+    rig: Rig,
+    events: event_bus::EventReceiver,
+    audit: event_bus::EventReceiver,
+    /// Every event the audit receiver delivered so far.
+    seen: Vec<event_bus::Event>,
+    neighbour: RunId,
+    run: RunId,
+    copy: std::path::PathBuf,
+    call_id: String,
+    position: usize,
+    checkpoint_id: String,
+    old_session: String,
+    host_tools: Vec<providers::ToolSpec>,
+    before: Vec<Recorded>,
+}
+
+async fn ready() -> Ready {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let neighbour = rig.chat("sdk-f2b-neighbour", "neighbour opening");
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let run = rig.chat("sdk-f2b-run", GOAL);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.executed.count(), 1);
+    let copy = rig.copy_of(run).unwrap();
+    let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let raw_before = stored_messages(&rig, run);
+    let before = rig.mock.requests();
+    let call_id = before.last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .find(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .expect("the old session made a call");
+    let position = raw_before
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        })
+        .unwrap();
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&seen), std::slice::from_ref(&call_id));
+    let host_tools = host_tools_of_run(&rig, run);
+    Ready {
+        checkpoint_id: format!("ckpt-{run}-0"),
+        rig,
+        events,
+        audit,
+        seen,
+        neighbour,
+        run,
+        copy,
+        call_id,
+        position,
+        old_session,
+        host_tools,
+        before,
+    }
+}
+
+impl Ready {
+    fn drain(&mut self) {
+        let (events, lag) = self.audit.drain_pending_snapshot_counting_lag();
+        assert_eq!(lag, 0, "no event was missed");
+        self.seen.extend(events);
+    }
+
+    fn b_ordinal(&self) -> usize {
+        self.before.len() + 1
+    }
+
+    fn expected_b(&self) -> String {
+        expected_b_of(
+            &self.checkpoint_id,
+            &self.call_id,
+            self.position,
+            "third question",
+        )
+    }
+
+    /// The user's Continue: the chat is restored from its saved history and takes a step.
+    fn continue_run(&self) {
+        self.rig
+            .runtime
+            .resume_chat(self.run, run_config())
+            .expect("the run is restored from its saved history");
+    }
+
+    /// The manual compaction commits its checkpoint, the new session cannot take the run over
+    /// (a directory stands where its record's temporary file goes), B is refused before anything
+    /// reaches the model and the run ends in the error phase; the blocker is then gone. What the
+    /// run's directory holds is what a Continue will find.
+    async fn end_between_commit_and_b(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let blocker = self.copy.join("binding.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        self.rig.runtime.compact(self.run).unwrap();
+        self.rig
+            .runtime
+            .send_message(self.run, "third question".into())
+            .unwrap();
+        let ended = until_step_ended(&mut self.events, self.run).await;
+        assert_eq!(ended, AgentRunPhase::Error);
+        let _ = std::fs::remove_dir(&blocker);
+        sdk::wait_retired().await;
+        assert_eq!(
+            self.rig.mock.requests().len(),
+            self.before.len(),
+            "nothing reached the model"
+        );
+        assert_eq!(
+            stored_checkpoints(&self.rig, self.run).len(),
+            1,
+            "committed once"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&self.copy)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["binding.json", "intent.json"],
+            "the two records only"
+        );
+        assert_eq!(binding_of(&self.copy)["session_id"], self.old_session);
+        assert_eq!(
+            sdk::live_sessions(),
+            1,
+            "only the neighbour holds a session"
+        );
+        (
+            std::fs::read(self.copy.join("binding.json")).unwrap(),
+            std::fs::read(self.copy.join("intent.json")).unwrap(),
+        )
+    }
+
+    /// B reached the model once more, as the fixture writes it, N reused it (the mock's
+    /// input-derived cache within the tolerance and, independently, the host's own prefix of the
+    /// two wires), the catalogs equal the host's tool specs, the new session's CLI listed them,
+    /// one checkpoint and one summary were made, no call was dispatched again, and the notice
+    /// names the boundary while no wire carries it.
+    async fn assert_b_then_n(&mut self, b_index: usize) {
+        let requests = self.rig.mock.requests();
+        let b = &requests[b_index];
+        assert_eq!(b.message_count, 1, "B opened the session");
+        assert_eq!(host_texts(b), [self.expected_b()], "B, from the fixture");
+        turn(
+            &self.rig,
+            &mut self.events,
+            self.run,
+            "the next normal turn",
+        )
+        .await;
+        let requests = self.rig.mock.requests();
+        assert_eq!(requests.len(), b_index + 2, "N is one request");
+        let (b, n) = (&requests[b_index], &requests[b_index + 1]);
+        assert_eq!(host_continuity_broken(b, n), None, "the host prefix holds");
+        assert!(
+            reuses_previous_input(b, n),
+            "N reused {} of {} bytes of B",
+            n.cached_bytes,
+            b.prompt_bytes
+        );
+        let listed = mcp_tools(&self.host_tools);
+        let before_wire = wire_catalog(self.before.last().unwrap());
+        assert_eq!(
+            wire_catalog(b),
+            before_wire,
+            "B carries the catalog as before"
+        );
+        assert_eq!(wire_catalog(n), before_wire, "and N does");
+        let record = binding_of(&self.copy);
+        let new_session = record["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(new_session, self.old_session);
+        assert_eq!(record["transition"]["checkpoint"], self.checkpoint_id);
+        assert!(record.get("awaiting").is_none(), "{record}");
+        assert!(
+            !self.copy.join("intent.json").exists(),
+            "no record of the boundary is left"
+        );
+        let lists = mcp_lists(&self.copy.join("stage").join(&new_session));
+        assert!(!lists.is_empty(), "the new session's CLI listed the tools");
+        for list in &lists {
+            assert_eq!(
+                list,
+                &Value::Array(listed.clone()),
+                "same tools, same order"
+            );
+        }
+        self.drain();
+        assert_eq!(
+            self.seen
+                .iter()
+                .filter(|event| matches!(
+                    &event.kind,
+                    EventKind::Compaction(CompactionEvent::Compacted { .. })
+                ))
+                .count(),
+            1,
+            "one summary"
+        );
+        assert_eq!(stored_checkpoints(&self.rig, self.run).len(), 1);
+        assert_eq!(
+            tool_started(&self.seen),
+            std::slice::from_ref(&self.call_id),
+            "no call was dispatched again"
+        );
+        assert_eq!(self.rig.executed.count(), 1);
+        let notices = boundary_notices(&self.seen);
+        let boundary_id = record["transition"]["boundary_id"].as_str().unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains(boundary_id) && notice.contains(&self.checkpoint_id)),
+            "{notices:?}"
+        );
+        for request in &requests {
+            let wire = serde_json::to_string(&request.body).unwrap();
+            for needle in [boundary_id, "host_summary"] {
+                assert!(!wire.contains(needle), "{needle} reached the model");
+            }
+        }
+    }
+
+    async fn finish(mut self) {
+        turn(
+            &self.rig,
+            &mut self.events,
+            self.neighbour,
+            "neighbour goes on",
+        )
+        .await;
+        sdk::forget_run(&self.run.to_string());
+        sdk::wait_retired().await;
+        assert!(
+            self.rig.copy_of(self.run).is_none(),
+            "a deleted run keeps nothing"
+        );
+        self.rig
+            .runtime
+            .stop(self.neighbour, runtime::StopScope::SelfOnly)
+            .unwrap();
+        until_phase(&mut self.events, self.neighbour, AgentRunPhase::Stopped).await;
+        self.rig.settle().await;
+        assert!(self.rig.children().is_empty(), "{:?}", self.rig.children());
+    }
+}
+
+// Given: a run whose manual compaction committed its checkpoint and whose new session could not
+//        take the run over, so that B was refused before it reached the model and the run ended
+//        in the error phase, and a neighbour run
+// When: the user continues the run, and B is answered, and then a normal turn follows
+// Then: the run's end kept `binding.json` and `intent.json` and nothing else, and the Continue
+//       left them as they were until it started; B reached a new session once from the same
+//       checkpoint, as the fixture writes it, N reused it (see `assert_b_then_n`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ended_after_the_commit_and_before_b_is_sent_b_once_when_continued() {
+    let mut s = ready().await;
+    let (binding_kept, intent_kept) = s.end_between_commit_and_b().await;
+    assert_eq!(
+        std::fs::read(s.copy.join("binding.json")).unwrap(),
+        binding_kept
+    );
+    assert_eq!(
+        std::fs::read(s.copy.join("intent.json")).unwrap(),
+        intent_kept
+    );
+    s.continue_run();
+    let ended = until_step_ended(&mut s.events, s.run).await;
+    assert_eq!(ended, AgentRunPhase::Waiting);
+    let b_index = s.before.len();
+    assert_eq!(
+        s.rig.mock.requests().len(),
+        b_index + 1,
+        "B reached the model once"
+    );
+    s.assert_b_then_n(b_index).await;
+    s.finish().await;
+}
+
+// Given: the same run that ended between the commit and B
+// When: it is continued and B is sent but not answered, the run is stopped, and continued again
+// Then: B reached a new session once and the record said so before the model had it; the stop
+//       kept that record and nothing else; the second Continue is refused and nothing reaches
+//       the model, on the old session or on a new one; no call was dispatched again (lag 0,
+//       `ToolStarted` only for the first call); the neighbour goes on; deleting the thread leaves
+//       nothing
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_continued_after_the_commit_is_not_sent_b_again_when_stopped_while_b_is_open() {
+    let mut s = ready().await;
+    s.end_between_commit_and_b().await;
+    let b_ordinal = s.b_ordinal();
+    s.rig.mock.hold_response(b_ordinal);
+    s.continue_run();
+    s.rig.mock.wait_requests(b_ordinal).await;
+    assert_eq!(s.rig.mock.requests().len(), b_ordinal, "B was sent once");
+    assert_eq!(
+        host_texts(&s.rig.mock.requests()[b_ordinal - 1]),
+        [s.expected_b()]
+    );
+    let record = binding_of(&s.copy);
+    assert_eq!(
+        record["awaiting"]["sent"], true,
+        "recorded before the model had B"
+    );
+    assert_ne!(
+        record["session_id"], s.old_session,
+        "a new session was started for B"
+    );
+
+    s.rig
+        .runtime
+        .stop(s.run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut s.events, s.run, AgentRunPhase::Stopped).await;
+    s.rig.mock.release();
+    sdk::wait_retired().await;
+    let kept: Vec<String> = std::fs::read_dir(&s.copy)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept, ["binding.json"], "nothing but the record stays");
+    assert_eq!(binding_of(&s.copy)["awaiting"]["sent"], true);
+
+    s.continue_run();
+    let ended = until_step_ended(&mut s.events, s.run).await;
+    assert_eq!(ended, AgentRunPhase::Error);
+    sdk::wait_retired().await;
+    assert_eq!(
+        s.rig.mock.requests().len(),
+        b_ordinal,
+        "nothing was sent again"
+    );
+    assert_eq!(
+        sdk::live_sessions(),
+        1,
+        "only the neighbour holds a session"
+    );
+    assert_eq!(
+        binding_of(&s.copy)["awaiting"]["sent"],
+        true,
+        "left as it was"
+    );
+    s.drain();
+    assert_eq!(
+        tool_started(&s.seen),
+        std::slice::from_ref(&s.call_id),
+        "no call was dispatched again"
+    );
+    s.finish().await;
+}
+
+// Given: a run on one member whose manual compaction committed its checkpoint and whose B was
+//        refused with a 429 (rejected for certain), so that the run ended in the error phase
+// When: the user continues the run, and B is answered, and then a normal turn follows
+// Then: B reached a new session from the same checkpoint with the input the refused one carried,
+//       one checkpoint and one summary only, and N reused it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ended_after_a_confirmed_429_on_b_is_sent_b_again_when_continued() {
+    let mut s = ready().await;
+    let b_ordinal = s.b_ordinal();
+    s.rig.mock.rate_limit_response(b_ordinal);
+    s.rig.runtime.compact(s.run).unwrap();
+    s.rig
+        .runtime
+        .send_message(s.run, "third question".into())
+        .unwrap();
+    let ended = until_step_ended(&mut s.events, s.run).await;
+    assert_eq!(ended, AgentRunPhase::Error);
+    sdk::wait_retired().await;
+    assert_eq!(
+        s.rig.mock.requests().len(),
+        b_ordinal,
+        "B reached the model once, refused"
+    );
+    assert_eq!(
+        host_texts(&s.rig.mock.requests()[b_ordinal - 1]),
+        [s.expected_b()]
+    );
+    s.continue_run();
+    let ended = until_step_ended(&mut s.events, s.run).await;
+    assert_eq!(ended, AgentRunPhase::Waiting);
+    assert_eq!(
+        s.rig.mock.requests().len(),
+        b_ordinal + 1,
+        "B was sent again, once"
+    );
+    s.assert_b_then_n(b_ordinal).await;
+    s.finish().await;
+}

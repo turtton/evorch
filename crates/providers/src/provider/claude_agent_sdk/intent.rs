@@ -24,7 +24,7 @@ use super::{
 };
 
 const INTENT_FORMAT: u32 = 2;
-const INTENT_FILE: &str = "intent.json";
+pub(super) const INTENT_FILE: &str = "intent.json";
 
 /// A process of the host: PID and start time, so that a reused PID is another process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

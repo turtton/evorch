@@ -14,8 +14,8 @@
 //! copy and the binding, see [`super::store`]). Dropping a session kills its
 //! processes and keeps that directory, so a run that was only stopped for a restart
 //! can be resumed. Only the end of the run ([`release_run`]) and the deletion of its
-//! thread ([`forget_run`]) remove it; a run that only ended keeps the record of a first request
-//! whose outcome is unknown.
+//! thread ([`forget_run`]) remove it; a run that only ended keeps the two records of a summary
+//! boundary that is not finished, so that its next request settles it as a restart does.
 
 use std::{
     collections::HashMap,
@@ -112,8 +112,9 @@ pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Resul
 }
 
 /// Where `run_id`'s SDK transcript copy and binding live, once the core has installed its
-/// services. Nothing is created there until the run's first session starts; the path is
-/// what a deletion or a terminal end has to leave empty.
+/// services. Nothing is created there until the run's first session starts. A deletion leaves it
+/// empty; a terminal end leaves it empty too, unless a summary boundary of the run is not
+/// finished, and then only `binding.json` and `intent.json` stay (see [`release_run`]).
 pub fn run_copy_dir(run_id: &str) -> Option<PathBuf> {
     host_services().map(|host| host.run_dir(run_id).0)
 }
@@ -867,9 +868,10 @@ fn end_run_dir(run_id: &str, end: End) {
 }
 
 /// The run reached a terminal phase: end its session and Claude Code process group, and remove
-/// its transcript copy and binding, except the record of a first request of a summary
-/// boundary that had started and was not confirmed answered (see [`RunDir::reclaim`]): the run
-/// can be continued under the same ID, and what may have reached the model is not sent again.
+/// its transcript copy and binding, except the records of a summary boundary that is not
+/// finished (see [`RunDir::reclaim`]): the run can be continued under the same ID, and its
+/// next request settles that boundary from them as a restart would: completes it, or, when a
+/// first request had started and its outcome is unknown, is refused and sends nothing again.
 /// Safe for a run that never used the SDK. For a run that only stopped for a restart, nothing
 /// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {

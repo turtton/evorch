@@ -1062,6 +1062,23 @@ async fn open_session(
     })?;
     let run_dir = host.run_dir(&step.run_id);
     let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
+    // A boundary's record without the session record it belongs to cannot be settled or
+    // completed: the run is refused, never started afresh (a boundary's first request has no
+    // history in it, so a fresh session would send it as if nothing had happened).
+    if record.is_none()
+        && let Some(orphan) = run_dir
+            .read_intent()
+            .map_err(|refusal| intent_error(step, &refusal))?
+    {
+        return Err(intent_error(
+            step,
+            &intent::IntentRefusal::Mismatch {
+                held: orphan.key.checkpoint,
+                detail: "the run's session record is gone while its boundary record remains"
+                    .to_owned(),
+            },
+        ));
+    }
     // A boundary that began to replace this run's session and did not finish: no new launch
     // (this resume included) goes on before what it recorded of the old tree is seen gone, and
     // a session that was stopped with calls waiting is not resumed at all. The one record that
