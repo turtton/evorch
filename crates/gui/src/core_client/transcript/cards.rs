@@ -82,11 +82,35 @@ pub(super) fn rows(
 /// A row drawn from `top` to `bottom`. A call's row answers to the key of the live card it
 /// replaces, so a view anchored on that card stays on the call when it is committed.
 fn visit_row(view: &mut ViewAnchor, row: &CommittedMessage, top: f32, bottom: f32) {
-    let live = row
+    let live: Vec<_> = row
         .tool
         .as_ref()
-        .map(|tool| live_key_of(&row.run, &tool.call_id));
-    view.visit_replacing(message_key(row), live, top, bottom, true);
+        .map(|tool| live_key_of(&row.run, &tool.call_id))
+        .into_iter()
+        .collect();
+    view.visit_replacing(message_key(row), &live, top, bottom, true);
+}
+
+/// The header of a closed group of calls, which takes the place of an anchor that was on one of
+/// the calls (their cards are not drawn any more): the view then stays on the group.
+pub(super) fn visit_group(
+    view: &mut ViewAnchor,
+    header: String,
+    rows: &[&CommittedMessage],
+    top: f32,
+    bottom: f32,
+) {
+    let replaced: Vec<_> = rows
+        .iter()
+        .flat_map(|row| {
+            let live = row
+                .tool
+                .as_ref()
+                .map(|tool| live_key_of(&row.run, &tool.call_id));
+            [Some(message_key(row)), live].into_iter().flatten()
+        })
+        .collect();
+    view.visit_replacing(header, &replaced, top, bottom, true);
 }
 
 /// Which calls of a group a call made, by position.
@@ -223,11 +247,11 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
 }
 
 /// The time of a running call, right-aligned in a space as wide as its widest form (`59.9s`,
-/// `59m 59s`, `23h 59m`), so the text left of it does not move as it gains a digit or a unit.
+/// `59m 59s`, `999h 59m`), so the text left of it does not move as it gains a digit or a unit.
 /// It takes no more than what is left of the header.
 fn running_time(ui: &mut Ui, time: RichText) {
     let font = egui::FontId::proportional(FONT_SMALL);
-    let widest = widest_number_width(ui.ctx(), &font, &["##.#s", "##m ##s", "##h ##m"]);
+    let widest = widest_number_width(ui.ctx(), &font, &["##.#s", "##m ##s", "###h ##m"]);
     let width = widest.min(ui.available_width());
     ui.scope_builder(
         UiBuilder::new().layout(Layout::right_to_left(Align::Center)),

@@ -5,9 +5,9 @@
 //! the same output while it runs, and it is then the card open by default instead of the
 //! call that started the job. Nothing is shown for a call that is merely waiting, since a
 //! wait does not name its job.
-use std::collections::HashMap;
-
 use egui::{Align, Frame, Label, Layout, RichText, ScrollArea, Ui};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use workbench_protocol::{
     ids::RunId,
     namespaces::execution::shell::{ShellJobState, ShellJobView},
@@ -62,25 +62,39 @@ pub(super) fn job_of_live<'a>(cache: &'a Cache, live: &LiveTool) -> Option<&'a S
 /// each job a running `shell poll` names (and names alone: the job is the one its handle
 /// resolves to within the call's thread and run), the poll that stands for it. While one does,
 /// the poll shows the job's output and the call that started the job does not, so the output
-/// is not drawn twice. With several polls on one job, the newest running one stands for it.
+/// is not drawn twice. With several polls on one job, the newest running one stands for it:
+/// the one that has run for the shortest time, as the order the calls were received in is not
+/// the order they began in (a reconnect lists them by id).
 #[derive(Default)]
 pub(super) struct Polls {
     owners: HashMap<TailKey, (RunId, String)>,
 }
 
 impl Polls {
-    /// The polls among `live` (the calls shown, oldest first).
-    pub(super) fn of(cache: &Cache, live: &[&LiveTool]) -> Self {
-        let mut owners = HashMap::new();
+    /// The polls among `live` (the calls shown, oldest received first), at the time `now`.
+    pub(super) fn of(cache: &Cache, live: &[&LiveTool], now: Instant) -> Self {
+        let mut owners: HashMap<TailKey, (Duration, RunId, String)> = HashMap::new();
         for live in live.iter().filter(|live| live.running()) {
             let tool = &live.tool;
             let Some(handle) = tool.shell_poll_handle.as_deref() else {
                 continue;
             };
-            if let Some(job) = job_of_handle(&cache.shell_jobs, &tool.thread, &tool.run, handle) {
-                owners.insert(key_of(job), (tool.run.clone(), tool.call_id.clone()));
+            let Some(job) = job_of_handle(&cache.shell_jobs, &tool.thread, &tool.run, handle)
+            else {
+                continue;
+            };
+            let age = live.time(now).unwrap_or(Duration::MAX);
+            let newer = owners
+                .get(&key_of(job))
+                .is_none_or(|(best, _, _)| age <= *best);
+            if newer {
+                owners.insert(key_of(job), (age, tool.run.clone(), tool.call_id.clone()));
             }
         }
+        let owners = owners
+            .into_iter()
+            .map(|(key, (_, run, call_id))| (key, (run, call_id)))
+            .collect();
         Self { owners }
     }
 
@@ -123,6 +137,12 @@ pub(super) fn live_keeps_open(
 /// running poll stands for the job: then the poll is the card to open.
 pub(super) fn row_keeps_open(cache: &Cache, polls: &Polls, message: &CommittedMessage) -> bool {
     job_of_row(cache, message).is_some_and(|job| running(job) && !polls.covers(job))
+}
+
+/// Whether the call this row records started a job still running whose output a poll now
+/// shows instead (so the call's card and its group are no longer open by default).
+pub(super) fn row_handed_to_poll(cache: &Cache, polls: &Polls, message: &CommittedMessage) -> bool {
+    job_of_row(cache, message).is_some_and(|job| running(job) && polls.covers(job))
 }
 
 /// What makes the card of a call taller or shorter without a body arriving: whether it has

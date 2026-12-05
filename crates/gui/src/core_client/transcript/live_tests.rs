@@ -14,10 +14,11 @@ use super::*;
 use crate::core_client::tool_activity::{Clock, LiveTools};
 
 fn harness(cache: Cache) -> Harness<'static, State> {
-    harness_wide(cache, 800.0)
+    harness_in(cache, 800.0, false)
 }
 
-fn harness_wide(cache: Cache, width: f32) -> Harness<'static, State> {
+/// `product`: with the theme and the fonts the app installs, as against egui's own.
+fn harness_in(cache: Cache, width: f32, product: bool) -> Harness<'static, State> {
     let state = State {
         cache,
         requested: BTreeSet::new(),
@@ -26,7 +27,10 @@ fn harness_wide(cache: Cache, width: f32) -> Harness<'static, State> {
     Harness::builder()
         .with_size(egui::vec2(width, 600.0))
         .build_ui_state(
-            |ui, state: &mut State| {
+            move |ui, state: &mut State| {
+                if product {
+                    crate::theme::install(ui.ctx());
+                }
                 let thread = ThreadId::new("thr").unwrap();
                 transcript(
                     ui,
@@ -233,9 +237,16 @@ fn a_running_commands_place_does_not_move_with_its_time() {
         (60_000, "1m 00s"),
         (3_599_000, "59m 59s"),
         (3_600_000, "1h 00m"),
+        (359_999_000, "99h 59m"),
+        (360_000_000, "100h 00m"),
     ];
     let mut moved = Vec::new();
-    for (width, summary) in [(800.0, "summary 0"), (260.0, LONG)] {
+    for (width, summary, product) in [
+        (800.0, "summary 0", false),
+        (260.0, LONG, false),
+        (260.0, LONG, true),
+        (420.0, LONG, true),
+    ] {
         let (mut cache, clock) = clocked(Cache::default());
         let mut tool = serde_json::json!({
             "thread": "thr", "run": "r", "call_id": "call-0", "tool_name": "shell",
@@ -245,19 +256,23 @@ fn a_running_commands_place_does_not_move_with_its_time() {
         cache
             .live_tools
             .start(serde_json::from_value(tool).unwrap());
-        let mut harness = harness_wide(cache, width);
+        let mut harness = harness_in(cache, width, product);
         harness.run_steps(3);
         let mut seen = Vec::new();
         for (ms, text) in times {
             clock.store(ms, Ordering::SeqCst);
             harness.run_steps(3);
-            capture(&mut harness, &format!("running_shell_{width}_{text}"));
+            if !product {
+                capture(&mut harness, &format!("running_shell_{width}_{text}"));
+            }
             harness.get_by_label("Running");
             let time = harness.get_by_label(text).rect();
             let command = harness.get_by_label(summary).rect();
             let after = harness.get_by_label("after the cards").rect().min.y;
             if command.right() > time.left() {
-                moved.push(format!("width {width}: the time {text} is cut off"));
+                moved.push(format!(
+                    "width {width} (app fonts: {product}): the time {text} is cut off"
+                ));
             }
             seen.push((text, command.min, command.max, after));
         }
@@ -265,7 +280,7 @@ fn a_running_commands_place_does_not_move_with_its_time() {
         for next in &seen {
             if (next.1, next.2, next.3) != (first.1, first.2, first.3) {
                 moved.push(format!(
-                    "width {width}: at {} the command is at {:?}..{:?} and the line below at {}, at {} {:?}..{:?} and {}",
+                    "width {width} (app fonts: {product}): at {} the command is at {:?}..{:?} and the line below at {}, at {} {:?}..{:?} and {}",
                     next.0, next.1, next.2, next.3, first.0, first.1, first.2, first.3
                 ));
             }

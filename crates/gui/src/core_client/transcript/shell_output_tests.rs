@@ -163,13 +163,20 @@ fn poll(cache: &mut Cache, call: u64, handle: Option<&str>) {
 }
 
 fn poll_as(cache: &mut Cache, call: u64, handle: Option<&str>, summary: &str) {
-    poll_in(cache, "s", call, handle, summary);
+    poll_in(cache, "s", call, handle, summary, 0);
 }
 
-fn poll_in(cache: &mut Cache, run: &str, call: u64, handle: Option<&str>, summary: &str) {
+fn poll_in(
+    cache: &mut Cache,
+    run: &str,
+    call: u64,
+    handle: Option<&str>,
+    summary: &str,
+    elapsed_ms: u64,
+) {
     let mut tool = serde_json::json!({
         "thread": "thr", "run": run, "call_id": format!("call-{call}"),
-        "tool_name": "shell", "input_summary": summary, "elapsed_ms": 0,
+        "tool_name": "shell", "input_summary": summary, "elapsed_ms": elapsed_ms,
     });
     if let Some(handle) = handle {
         tool["shell_poll_handle"] = handle.into();
@@ -313,6 +320,115 @@ fn the_newest_running_poll_of_a_job_is_the_card_that_opens() {
     assert_eq!(previews(&harness), 1, "pressed by hand: closed");
 }
 
+// Given: a job still running whose started call is committed, the call's card closed and
+//        opened again by the person, and then a poll of the job
+// Then: the group stays open and the call's card stays as the person left it (open), the poll's
+//       card opens too; a group the person closed stays closed whatever the card says
+#[test]
+fn a_card_the_person_opened_keeps_its_group_open_when_a_poll_takes_over() {
+    let rows = vec![started(0), committed("s", 1, "assistant", "building")];
+    let running = job("uid", "job-1", Some("call-0"), ShellJobState::Running);
+    let mut harness = open(shell_cache(rows, vec![running]));
+    harness.run_steps(3);
+    serve(&mut harness, "A\n");
+    harness.run_steps(3);
+    harness.get_by_label("make all").click();
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 0, "the card closed by hand");
+    harness.get_by_label("make all").click();
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 1, "opened again by hand");
+
+    poll(&mut harness.state_mut().cache, 3, Some("job-1"));
+    harness.run_steps(3);
+    harness.get_by_label("make all");
+    harness.get_by_label_contains("Process running: job-1");
+    assert_eq!(previews(&harness), 2, "the opened card and the poll");
+
+    harness.get_by_label_contains("1 tool call").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("make all").is_none());
+    assert_eq!(
+        previews(&harness),
+        1,
+        "the group closed by hand stays closed"
+    );
+}
+
+// Given: a view whose top is on the card of a running job's started call, inside its group
+// When: a poll of the job starts, which closes the group and takes the output over
+// Then: the group's header takes the card's place on the screen: the view is not left with the
+//       group above its top
+#[test]
+fn a_group_closing_over_the_card_the_view_is_on_takes_its_place() {
+    let mut rows: Vec<_> = (0..15)
+        .map(|n| committed("s", n, "user", &format!("Early {n}")))
+        .collect();
+    rows.push(started(15));
+    rows.push(committed("s", 16, "assistant", "building"));
+    rows.extend((0..60).map(|n| committed("s", 17 + n, "user", &format!("Question {n}"))));
+    let running = job("uid", "job-1", Some("call-15"), ShellJobState::Running);
+    let mut harness = open(shell_cache(rows, vec![running]));
+    harness.set_size(egui::vec2(700.0, 400.0));
+    harness.run_steps(3);
+    serve(&mut harness, "A\n");
+    harness.run_steps(3);
+    harness.get_by_label("make all").scroll_to_me();
+    harness.run_steps(4);
+    harness.hover_at(egui::pos2(300.0, 200.0));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -160.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(15);
+    let card = harness.get_by_label("make all").rect();
+    let header = harness.get_by_label_contains("tool call").rect();
+    assert!(
+        header.min.y < card.min.y - 20.0,
+        "the group's header is above the card, out of the view: {header:?} {card:?}"
+    );
+
+    poll(&mut harness.state_mut().cache, 100, Some("job-1"));
+    harness.run_steps(4);
+    assert!(
+        harness.query_by_label("make all").is_none(),
+        "the group is closed"
+    );
+    let header = harness.get_by_label_contains("tool call").rect();
+    assert!(
+        (header.min.y - card.min.y).abs() < 15.0,
+        "the header is at {} where the card was at {}",
+        header.min.y,
+        card.min.y
+    );
+}
+
+// Given: two running polls of one job that were received in the opposite order to the one
+//        they began in (a reconnect lists calls by id): the one begun last was received first
+// Then: the output is on the one that has run the shorter time, not on the one received last
+#[test]
+fn the_poll_begun_last_is_the_newest_whatever_the_order_it_was_received_in() {
+    let rows = vec![started(0), committed("s", 1, "assistant", "building")];
+    let running = job("uid", "job-1", Some("call-0"), ShellJobState::Running);
+    let mut cache = shell_cache(rows, vec![running]);
+    poll_in(&mut cache, "s", 4, Some("job-1"), "begun last", 100);
+    poll_in(&mut cache, "s", 3, Some("job-1"), "begun first", 5_000);
+    let mut harness = open(cache);
+    harness.run_steps(3);
+    serve(&mut harness, "A\n");
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 1);
+    let last = harness.get_by_label("begun last").rect();
+    let first = harness.get_by_label("begun first").rect();
+    let output = harness.get_by_label_contains("Shell output").rect();
+    assert!(
+        last.max.y <= output.min.y && output.max.y <= first.min.y,
+        "the output is on the poll begun last: {last:?} {output:?} {first:?}"
+    );
+}
+
 // Given: a poll of a job in another run, one whose handle two jobs of its run carry, and one
 //        that names no job, each while the call that started the job is committed and open
 // Then: none of them takes the output from the started call
@@ -331,7 +447,7 @@ fn a_poll_that_does_not_name_exactly_this_job_leaves_the_started_call_open() {
             job("twin-2", "job-2", None, ShellJobState::Running),
         ];
         let mut cache = shell_cache(rows, jobs);
-        poll_in(&mut cache, run, 3, handle, "stray poll");
+        poll_in(&mut cache, run, 3, handle, "stray poll", 0);
         let mut harness = open(cache);
         harness.run_steps(3);
         serve(&mut harness, "A\n");

@@ -429,6 +429,9 @@ fn a_running_rows_command_does_not_move_with_the_observed_time() {
         (3_599_000, "seen 59m 59s"),
         (3_600_000, "seen 1h"),
         (86_399_000, "seen 23h 59m"),
+        (86_400_000, "seen 1d"),
+        (90_000_000, "seen 1d 1h"),
+        (863_999_000, "seen 9d 23h 59m"),
     ];
     let thread = ThreadId::new("thread").unwrap();
     let catalog = std::sync::Arc::new(catalog);

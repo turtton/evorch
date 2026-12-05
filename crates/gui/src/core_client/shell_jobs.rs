@@ -208,12 +208,17 @@ impl Row {
         let status = layout(status, status_color(tone));
         let seen = layout(seen, text_color);
         // A running job's time keeps growing: it is given room for the widest form it has
-        // before a day, so the command beside it stays where it is.
+        // before ten days, so the command beside it stays where it is.
         let seen_slot = if job.state == ShellJobState::Running {
             let widest = crate::theme::text::widest_number_width(
                 ctx,
                 font,
-                &["seen ###ms", "seen ##.#s", "seen ##m ##s", "seen ##h ##m"],
+                &[
+                    "seen ###ms",
+                    "seen ##.#s",
+                    "seen ##m ##s",
+                    "seen #d ##h ##m",
+                ],
             );
             widest.max(seen.size().x)
         } else {
