@@ -1,0 +1,380 @@
+#![cfg(target_os = "linux")]
+//! 1B-b2 S2-F2: a summary boundary whose new session holds the run and was not sent its first
+//! request (B), met by a request for another target. The SDK client runs against the pinned
+//! (MCP-observing) bundle in the product sandbox and the offline loopback mock; nothing leaves
+//! the machine. The run is driven through the client's own public seams (stage, adopt, send),
+//! because the product only reaches this state between an adoption and B of one turn, where no
+//! test can stand without a clock; the product paths that do reach a refused B are in
+//! `claude_agent_sdk_summary`.
+//!
+//! No test here waits on a clock.
+mod claude_agent_sdk_support;
+
+use claude_agent_sdk_support::continuity::{REMINDER_OPEN, host_continuity_broken};
+use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Mock, Recorded};
+use claude_agent_sdk_support::{mcp_lists, observed_bundle_dir, tree};
+use providers::{
+    ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
+    SummaryBoundaryHost, ToolSpec,
+    provider::claude_agent_sdk::{
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary,
+        install_host_services, live_sessions, release_run, run_copy_dir, unsent_boundary,
+        wait_retired,
+    },
+    sdk_boundary::{BoundaryFact, SdkBoundary},
+};
+use sandbox::SpawnLedger;
+use serde_json::{Value, json};
+
+const MODEL: &str = "claude-sonnet-4-6";
+const OTHER_MODEL: &str = "claude-opus-4-6";
+const SYSTEM: &str = claude_agent_sdk_support::continuity::HOST_INSTRUCTIONS;
+const RUN: &str = "f2-unsent";
+const CHECKPOINT_TEXT: &str = "a summary stands here";
+const LATEST: &str = "the latest input of the run";
+const TOLERANCE_TOKENS: usize = 32;
+
+struct Rig {
+    mock: Mock,
+    client: ClaudeAgentSdkClient,
+    ledger: SpawnLedger,
+    auth: ProviderAuth,
+    _dir: test_socket_dir::SplitDir,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let mock = Mock::start().await;
+        let dir = test_socket_dir::SplitDir::new();
+        let ca = dir.sockets().join("mock-ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
+        let ledger = SpawnLedger::new();
+        install_host_services(ledger.clone(), &dir.sockets().join("sdk")).unwrap();
+        let client = ClaudeAgentSdkClient::new(
+            SdkSettings {
+                profile: "claude".into(),
+                account_id: OFFLINE_ACCOUNT_ID.into(),
+                models: vec![MODEL.into(), OTHER_MODEL.into()],
+                bundle_dir: observed_bundle_dir(),
+                upstream_addr: mock.addr,
+                upstream_ca: ca,
+            },
+            None,
+        );
+        Self {
+            mock,
+            client,
+            ledger,
+            auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
+            _dir: dir,
+        }
+    }
+
+    /// Waits for every ended session to be confirmed stopped, then for the ledger to account for
+    /// every child it registered.
+    async fn settle(&self) {
+        wait_retired().await;
+        self.ledger
+            .reap_all_children()
+            .await
+            .expect("every registered child reaped");
+        let stats = self.ledger.child_stats();
+        assert_eq!(stats.unconfirmed, 0);
+        assert_eq!(stats.registered, stats.reaped);
+    }
+
+    /// Every live member of every tree the ledger has a leader for.
+    fn live_members(&self) -> Vec<u32> {
+        self.ledger
+            .children()
+            .iter()
+            .filter_map(|child| child.leader)
+            .flat_map(|leader| tree::tree(u32::try_from(leader).unwrap()))
+            .map(|proc| proc.pid)
+            .collect()
+    }
+}
+
+fn message(role: Role, text: &str) -> Message {
+    Message {
+        role,
+        content: vec![ContentBlock::Text { text: text.into() }],
+    }
+}
+
+/// The host's tool specs: the catalog every request carries, in this order.
+fn host_tools() -> Vec<ToolSpec> {
+    ["read", "grep"]
+        .into_iter()
+        .map(|name| ToolSpec {
+            name: name.into(),
+            description: format!("A host tool of the unsent-boundary test: {name}"),
+            description_overridden: false,
+            codex_nullable_closed_v1: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": format!("for {name}")}},
+                "required": ["path"],
+            }),
+        })
+        .collect()
+}
+
+fn request(model: &str, messages: Vec<Message>) -> ChatRequest {
+    ChatRequest {
+        sdk_boundary: None,
+        responses_replay: None,
+        model: model.into(),
+        messages,
+        tools: host_tools(),
+        temperature: None,
+        max_tokens: None,
+        reasoning_effort: None,
+        service_tier: None,
+        access_program: None,
+        output_schema: None,
+        tool_choice: None,
+        observation: Some(ObservationContext {
+            run_id: RUN.into(),
+            ..Default::default()
+        }),
+    }
+}
+
+/// What the run's next inference would be right after the checkpoint: the checkpoint and the
+/// latest input as user inputs.
+fn after_checkpoint(model: &str) -> ChatRequest {
+    request(
+        model,
+        vec![
+            message(Role::System, SYSTEM),
+            message(Role::User, CHECKPOINT_TEXT),
+            message(Role::User, LATEST),
+        ],
+    )
+}
+
+fn boundary() -> SdkBoundary {
+    SdkBoundary::new(
+        "boundary-1",
+        RUN,
+        vec![BoundaryFact::Compaction {
+            checkpoint: "ckpt-1".into(),
+        }],
+    )
+    .unwrap()
+}
+
+fn binding(run_dir: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(run_dir.join("binding.json")).unwrap()).unwrap()
+}
+
+/// The tools as the MCP server lists them to the CLI, from the host's own tool specs.
+fn expected_listing() -> Vec<Value> {
+    host_tools()
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            })
+        })
+        .collect()
+}
+
+/// The host's tools as a request's own catalog carries them (the CLI's built-ins left out).
+fn wire_catalog(request: &Recorded) -> Vec<Value> {
+    request.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?.strip_prefix("mcp__evorch__")?;
+            Some(json!({
+                "name": name,
+                "description": tool["description"],
+                "inputSchema": tool["input_schema"],
+            }))
+        })
+        .collect()
+}
+
+/// The texts of a request's user input that the host wrote (the CLI's own reminders left out).
+fn host_texts(request: &Recorded) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = map.get("text").and_then(Value::as_str)
+                    && !text.trim_start().starts_with(REMINDER_OPEN)
+                {
+                    out.push(text.to_owned());
+                }
+                map.values().for_each(|inner| walk(inner, out));
+            }
+            Value::Array(items) => items.iter().for_each(|inner| walk(inner, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&request.body["messages"], &mut out);
+    out
+}
+
+// Given: a run whose boundary was adopted (its new session holds the run, was sent nothing and
+//        holds no history) and whose next request is for another model
+// When: that request (B) is made, and then the next normal turn (N)
+// Then: B reached a new session of the other model, once, with the host's input written out
+//       from the fixture (the checkpoint and the latest input, in order, once each); nothing
+//       reached the reclaimed session and its CLI made no tool call; the tool catalog is the
+//       host's own on B's wire and in the new session's MCP listing, and the same one on N; the
+//       run's record names the same boundary and checkpoint on a third session and no record
+//       of the boundary is left; N reuses B's whole input; and every process is reclaimed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_another_model_moves_an_unsent_boundary_and_the_next_turn_reuses_b() {
+    let rig = Rig::new().await;
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let old_session = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let before = [message(Role::User, "hello"), answered.message];
+
+    let staged = rig
+        .client
+        .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
+        .await
+        .unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(adopted, old_session);
+    let sent = rig.mock.requests().len();
+    assert_eq!(sent, 1, "staging and adopting sent nothing");
+
+    let b_request = after_checkpoint(OTHER_MODEL);
+    let b_answer = rig.client.send(&rig.auth, &b_request).await.unwrap();
+
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 1, "B reached one session, once");
+    let b = &requests[sent];
+    assert_eq!((b.model.as_str(), b.message_count), (OTHER_MODEL, 1));
+    assert_eq!(
+        host_texts(b),
+        [format!("{CHECKPOINT_TEXT}\n\n{LATEST}")],
+        "the host's user inputs, in order, once each, as one message"
+    );
+    let record = binding(&run_dir);
+    let new_session = record["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, adopted, "another session holds the run");
+    assert_ne!(new_session, old_session);
+    assert_eq!(record["transition"]["boundary_id"], "boundary-1");
+    assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
+    assert_eq!(record["model"], OTHER_MODEL);
+    assert!(
+        !run_dir.join("intent.json").exists(),
+        "no record of the boundary is left"
+    );
+
+    // The tool catalog, against the host's own specs: B's wire, the new session's MCP listing,
+    // and the first request of the old session (the same catalog on both sides of the move).
+    let listing = expected_listing();
+    let mut expected_wire = listing.clone();
+    expected_wire.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    let mut seen = wire_catalog(b);
+    seen.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    assert_eq!(seen, expected_wire, "B carries the host's catalog");
+    let mut first_wire = wire_catalog(&requests[0]);
+    first_wire.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    assert_eq!(first_wire, expected_wire);
+    let new_dir = run_dir.join("stage").join(&new_session);
+    let lists = mcp_lists(&new_dir);
+    assert!(!lists.is_empty(), "the new session's CLI listed the tools");
+    for list in &lists {
+        assert_eq!(
+            list,
+            &Value::Array(listing.clone()),
+            "same tools, same order"
+        );
+    }
+    let calls = std::fs::read_to_string(new_dir.join("config/evorch-observer/mcp-calls.jsonl"))
+        .unwrap_or_default();
+    assert!(calls.trim().is_empty(), "no tool was called: {calls}");
+
+    // N: the next normal turn on the same session reuses B's whole input.
+    let mut next = after_checkpoint(OTHER_MODEL);
+    next.messages.push(b_answer.message);
+    next.messages.push(message(Role::User, "and the next turn"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 2);
+    let (b, n) = (&requests[sent], &requests[sent + 1]);
+    assert_eq!(host_continuity_broken(b, n), None);
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= b.prompt_bytes,
+        "N reused {} of {} bytes of B",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert!(n.message_count > b.message_count);
+    assert_eq!(wire_catalog(n), wire_catalog(b), "the catalog did not move");
+    assert_eq!(binding(&run_dir)["session_id"], new_session);
+    assert_eq!(live_sessions(), 1);
+
+    release_run(RUN);
+    rig.settle().await;
+    assert_eq!(live_sessions(), 0);
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose boundary was adopted (its new session holds the run and was sent nothing)
+// When: the run is asked what boundary it holds, and its next request goes to a destination that
+//       is not the SDK backend, which closes the boundary
+// Then: the run holds the boundary the fixture names, and nothing was sent; closing it reclaims
+//       the live session unsent and removes the run's copy and records, once its processes are
+//       seen gone; the run then holds no boundary; and no request reached the model
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_an_adopted_unsent_boundary_reclaims_its_live_session_and_leaves_no_record() {
+    let rig = Rig::new().await;
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let before = [message(Role::User, "hello"), answered.message];
+    let staged = rig
+        .client
+        .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
+        .await
+        .unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let sent = rig.mock.requests().len();
+    assert_eq!(sent, 1, "staging and adopting sent nothing");
+    assert_eq!(live_sessions(), 1);
+    let held = unsent_boundary(RUN).unwrap().expect("the run holds it");
+    assert_eq!(
+        (held.boundary_id.as_str(), held.checkpoint.as_str()),
+        ("boundary-1", "ckpt-1")
+    );
+
+    let closed = close_unsent_boundary(RUN)
+        .await
+        .unwrap()
+        .expect("a boundary was closed");
+    assert_eq!(
+        (closed.boundary_id.as_str(), closed.checkpoint.as_str()),
+        ("boundary-1", "ckpt-1")
+    );
+    assert_eq!(closed.reclaimed.as_deref(), Some(adopted.as_str()));
+    rig.settle().await;
+    assert!(!run_dir.exists(), "the run's copy and records are gone");
+    assert_eq!(unsent_boundary(RUN).unwrap(), None);
+    assert_eq!(live_sessions(), 0);
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(close_unsent_boundary(RUN).await.unwrap(), None);
+}

@@ -1095,3 +1095,165 @@ async fn an_adopted_boundarys_record_is_removed_only_over_a_tree_seen_gone() {
     release_run("f1-adopted");
     wait_retired().await;
 }
+
+// ---- S2-F2: a boundary whose session was not sent its first request ----
+
+const OTHER_MODEL: &str = "claude-opus-4-6";
+
+/// A client for the same upstream that lists both models.
+fn client_with_both_models(rig: &Rig) -> ClaudeAgentSdkClient {
+    ClaudeAgentSdkClient::new(
+        SdkSettings {
+            models: vec![MODEL.into(), OTHER_MODEL.into()],
+            ..rig.settings.clone()
+        },
+        None,
+    )
+}
+
+fn intent_unsent_flag(run_dir: &Path) -> Option<bool> {
+    intent_of(run_dir).map(|record| record["unsent"].as_bool().unwrap())
+}
+
+// Given: a run whose boundary was adopted (its new session holds the run and was sent nothing),
+//        and a neighbour run
+// When: the run's next request is for another model
+// Then: the session was reclaimed unsent (its tree gone, its directory removed) and a session of
+//       the new model took the run over under the same boundary and checkpoint: the request
+//       (B) reached it once, as the only first request; the record of the boundary is gone;
+//       nothing was sent to the reclaimed session; the neighbour goes on; nothing is left
+//       running after a release
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_another_model_moves_an_unsent_boundary_to_a_new_session() {
+    let rig = Rig::new().await;
+    let client = client_with_both_models(&rig);
+    let before = open_plain(&rig, "f2-retarget").await;
+    let neighbour = open_plain(&rig, "f2-neighbour").await;
+    let run_dir = Rig::run_dir("f2-retarget");
+    let old_id = binding_session_id(&run_dir);
+    let staged = client
+        .stage_summary_boundary(
+            &after_request("f2-retarget", "a summary stands here", &[]),
+            &before,
+            &boundary_of("f2-retarget", "boundary-1", "ckpt-1"),
+        )
+        .await
+        .unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted_id = binding_session_id(&run_dir);
+    assert_ne!(adopted_id, old_id);
+    assert_eq!(intent_of(&run_dir), None, "adoption removes the record");
+    let sent = rig.mock.requests().len();
+
+    let mut b = after_request(
+        "f2-retarget",
+        "a summary stands here",
+        &["the latest input"],
+    );
+    b.model = OTHER_MODEL.into();
+    client.send(&rig.auth, &b).await.unwrap();
+
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 1, "B reached one session, once");
+    let wire = &requests[sent];
+    assert_eq!((wire.model.as_str(), wire.message_count), (OTHER_MODEL, 1));
+    assert_eq!(
+        wire_count(&rig, "a summary stands here"),
+        1,
+        "the checkpoint reached the model once"
+    );
+    let new_id = binding_session_id(&run_dir);
+    assert_ne!(new_id, adopted_id, "another session holds the run");
+    assert_ne!(new_id, old_id);
+    let binding: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("binding.json")).unwrap()).unwrap();
+    assert_eq!(binding["transition"]["boundary_id"], "boundary-1");
+    assert_eq!(binding["transition"]["checkpoint"], "ckpt-1");
+    assert_eq!(binding["model"], OTHER_MODEL);
+    assert_eq!(
+        intent_unsent_flag(&run_dir),
+        None,
+        "the boundary is complete"
+    );
+    let staged_dirs = entries(&run_dir.join("stage"));
+    assert_eq!(
+        staged_dirs,
+        std::slice::from_ref(&new_id),
+        "only the new session's directory is left"
+    );
+    neighbour_goes_on_as(&rig, "f2-neighbour", &neighbour).await;
+    release_run("f2-retarget");
+    release_run("f2-neighbour");
+    wait_retired().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+async fn neighbour_goes_on_as(rig: &Rig, run_id: &str, before: &[Message]) {
+    let mut next = Rig::request(run_id, "run system", "hello");
+    next.messages.push(before[1].clone());
+    next.messages.push(user("still here"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+}
+
+// Given: a run whose boundary was adopted (its new session holds the run and was sent nothing)
+// When: the run's next request is for another model but its conversation no longer starts from
+//       the checkpoint the session was started from
+// Then: the request is refused and nothing was stopped or started: the same session still holds
+//       the run (the binding is as it was, its processes run), no record was left, and nothing
+//       was sent
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_does_not_start_from_the_checkpoint_never_moves_an_unsent_boundary() {
+    let rig = Rig::new().await;
+    let client = client_with_both_models(&rig);
+    let before = open_plain(&rig, "f2-other-start").await;
+    let run_dir = Rig::run_dir("f2-other-start");
+    let staged = client
+        .stage_summary_boundary(
+            &after_request("f2-other-start", "a summary stands here", &[]),
+            &before,
+            &boundary_of("f2-other-start", "boundary-1", "ckpt-1"),
+        )
+        .await
+        .unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted = std::fs::read(run_dir.join("binding.json")).unwrap();
+    let members = rig.live_members();
+    assert!(!members.is_empty());
+    let sent = rig.mock.requests().len();
+
+    let mut other = after_request("f2-other-start", "another summary altogether", &["input"]);
+    other.model = OTHER_MODEL.into();
+    let error = client
+        .send(&rig.auth, &other)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer starts from the checkpoint"),
+        "{error}"
+    );
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        adopted,
+        "the binding is as it was"
+    );
+    assert_eq!(intent_of(&run_dir), None);
+    assert_eq!(
+        rig.live_members(),
+        members,
+        "nothing was stopped or started"
+    );
+
+    // The request that does start from the checkpoint still moves it afterwards.
+    let mut again = after_request("f2-other-start", "a summary stands here", &["input"]);
+    again.model = OTHER_MODEL.into();
+    client.send(&rig.auth, &again).await.unwrap();
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+    release_run("f2-other-start");
+    wait_retired().await;
+}

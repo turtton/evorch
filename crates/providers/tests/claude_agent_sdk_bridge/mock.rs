@@ -57,6 +57,8 @@ pub const BYTES_PER_TOKEN: usize = 4;
 struct State {
     requests: Vec<Recorded>,
     held_ordinal: Option<usize>,
+    /// The requests (by ordinal) that are answered with a 429 whatever they carry.
+    rate_limited_ordinals: Vec<usize>,
     other_paths: Vec<String>,
     prompts: Vec<Vec<u8>>,
     count: tokio::sync::watch::Sender<usize>,
@@ -67,6 +69,7 @@ impl Default for State {
         Self {
             requests: Vec::new(),
             held_ordinal: None,
+            rate_limited_ordinals: Vec::new(),
             other_paths: Vec::new(),
             prompts: Vec::new(),
             count: tokio::sync::watch::channel(0).0,
@@ -166,6 +169,14 @@ impl Mock {
         assert!(state.held_ordinal.replace(ordinal).is_none());
     }
 
+    /// Answers the request with this ordinal with an HTTP 429, whatever it carries. The request
+    /// is recorded like any other.
+    pub fn rate_limit_response(&self, ordinal: usize) {
+        let mut state = self.state.lock().unwrap();
+        assert!(ordinal > state.requests.len());
+        state.rate_limited_ordinals.push(ordinal);
+    }
+
     /// Lets every held request, now and later, answer.
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -261,12 +272,14 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     } else {
         plan_reply(&recorded)
     };
-    let rate_limited = recorded.last_user_text.contains("[http-429]");
+    let rate_limited_by_text = recorded.last_user_text.contains("[http-429]");
     let hold;
+    let rate_limited;
     let usage;
     {
         let mut state = state.lock().unwrap();
         hold = state.held_ordinal == Some(ordinal) || recorded.last_user_text.contains("[hold]");
+        rate_limited = rate_limited_by_text || state.rate_limited_ordinals.contains(&ordinal);
         // The cache is derived from what this request carries: the longest prefix
         // an earlier request of the mock already carried.
         let cached = state

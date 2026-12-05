@@ -25,7 +25,8 @@ use std::{
 use sandbox::SpawnLedger;
 
 use super::{
-    session::{BridgeSession, LinuxProc, RetireError, Retired},
+    intent::{self, IntentKey},
+    session::{BridgeSession, LinuxProc, ProcSource, RetireError, Retired},
     store::{RunDir, SdkPosition, Transition, Versions},
 };
 
@@ -194,6 +195,10 @@ pub(super) struct RunSession {
     pub confirmed: Option<(String, Vec<String>)>,
     /// The latest boundary the session was continued through; every save of the binding keeps it.
     pub transition: Option<Transition>,
+    /// Set for a session that took the run over at a summary boundary and has not been sent
+    /// its first request (B): the boundary's identity, which is all that a reclaim needs to
+    /// keep the same boundary on another session. Cleared when B begins to be written.
+    pub unsent: Option<IntentKey>,
 }
 
 impl RunSession {
@@ -217,6 +222,7 @@ impl RunSession {
             sdk: None,
             confirmed: None,
             transition: None,
+            unsent: None,
         }
     }
 
@@ -347,10 +353,65 @@ impl RunSession {
     /// See [`RetireError`]; the session is then dropped and reaped by its own drop.
     pub(super) async fn retire_for_member_switch(mut self: Box<Self>) -> Result<(), RetireError> {
         self.retire_for_boundary().await?;
+        self.finish_retirement().await;
+        Ok(())
+    }
+
+    /// What follows a confirmed retirement: the bridge is dropped (its relay unlinks its socket)
+    /// and the scratch directory removed, here and not on the drop task, so that the old relay
+    /// cannot unlink the socket of a session that reuses the names. The run's copy and binding
+    /// stay.
+    async fn finish_retirement(mut self: Box<Self>) {
         drop(self.bridge.take());
         if let Some(work) = self.work.take() {
             remove_with_retries(&work.0).await;
         }
+    }
+
+    /// Reclaims a session that took the run over at a summary boundary and holds no history: it
+    /// was not sent its first request (B), or was refused it for certain. The boundary stays
+    /// the same: a record of it (`unsent`, with the old tree) is written before anything is
+    /// signalled, the tree is killed and observed gone, and the record stays until a new session
+    /// of the same boundary takes the run over (see [`intent::settle`]). The binding is not
+    /// touched: it names the reclaimed session until then, and nothing resumes from it.
+    ///
+    /// # Errors
+    /// The session is not a boundary's, the record cannot be read or written, the tree cannot be
+    /// taken whole, or the tree is not confirmed gone. Nothing is then removed; the session is
+    /// dropped and reaped by its own drop, and the record (if written) names what was seen.
+    pub(super) async fn reclaim_unsent(
+        mut self: Box<Self>,
+        key: IntentKey,
+        source: &dyn ProcSource,
+    ) -> Result<(), ReclaimError> {
+        let Some(transition) = self
+            .transition
+            .clone()
+            .filter(|transition| transition.method == super::store::Method::HostSummary)
+        else {
+            return Err(ReclaimError::NotUnsent);
+        };
+        let run_dir = self.record_dir().clone();
+        run_dir.read_intent()?;
+        let tree = self.take_tree(source)?;
+        let intent = intent::Intent::new(
+            &self.identity.run_id,
+            &transition.boundary_id,
+            key,
+            Some((&self.identity.session_id, &[], false)),
+            tree,
+            true,
+        );
+        run_dir.write_intent(&intent)?;
+        let mut guard = intent::IntentGuard::new(run_dir, intent, false);
+        match self.retire_for_boundary().await {
+            Ok(_) => guard.old_tree_gone(),
+            Err(error) => {
+                guard.refresh_tree(self.tree_record());
+                return Err(error.into());
+            }
+        }
+        self.finish_retirement().await;
         Ok(())
     }
 
@@ -502,6 +563,8 @@ pub struct StagedCandidate {
     session: Box<RunSession>,
     /// The record of the boundary this candidate completes, if it has one.
     intent: Option<super::intent::IntentGuard>,
+    /// The boundary's identity for a reclaim, kept on the session once it is adopted.
+    key: Option<IntentKey>,
     replaced: Replaced,
     slot: Reservation,
 }
@@ -521,18 +584,130 @@ pub struct AdoptError {
     pub detail: String,
 }
 
+/// Why an unsent candidate could not be reclaimed.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ReclaimError {
+    #[error("the session is not one that took the run over at a summary boundary")]
+    NotUnsent,
+    #[error("the boundary record: {0}")]
+    Record(#[from] intent::IntentRefusal),
+    #[error("the session could not be confirmed stopped: {0}")]
+    Stop(#[from] RetireError),
+}
+
+/// The boundary a session takes the run over at, and whether another session of it was
+/// reclaimed unsent (the ID of that one).
+pub(super) struct Takeover<'a> {
+    pub boundary_id: &'a str,
+    pub checkpoint: &'a str,
+    pub key: Option<IntentKey>,
+    pub reclaimed: Option<&'a str>,
+}
+
+/// Makes `session` the one that holds the run: its binding is written (naming its own
+/// directory as the copy), the directories of sessions it retired are removed, and the record of
+/// the boundary, if there is one, is settled. The session holds no history, so the first request
+/// it is given carries the whole host conversation.
+///
+/// # Errors
+/// The binding could not be saved. The session is then disposable again.
+pub(super) fn take_over(
+    session: &mut RunSession,
+    replaced: &Replaced,
+    takeover: Takeover<'_>,
+    intent: Option<intent::IntentGuard>,
+) -> Result<(), AdoptError> {
+    let Takeover {
+        boundary_id,
+        checkpoint,
+        key,
+        reclaimed,
+    } = takeover;
+    let run_id = session.identity.run_id.clone();
+    let session_id = session.identity.session_id.clone();
+    session.transition = Some(super::store::Transition {
+        boundary_id: boundary_id.to_owned(),
+        method: super::store::Method::HostSummary,
+        reasons: vec!["compaction".to_owned()],
+        old_build: None,
+        new_build: None,
+        old_catalog: None,
+        new_catalog: None,
+        old_catalog_digest: replaced.catalog_digest.clone().unwrap_or_default(),
+        new_catalog_digest: session.identity.catalog_digest.clone(),
+        session_id: session_id.clone(),
+        host_messages: 0,
+        sdk_entries: None,
+        member: None,
+        old_model: None,
+        new_model: None,
+        old_system_digest: None,
+        new_system_digest: None,
+        replaced: replaced.session_id.clone(),
+        checkpoint: Some(checkpoint.to_owned()),
+    });
+    session.adopted = true;
+    let binding = session.binding(std::process::id());
+    if let Err(error) = session.record_dir().write(&binding) {
+        // Disposable again: it never held the run.
+        session.adopted = false;
+        return Err(AdoptError {
+            run_id,
+            detail: format!("the session record could not be saved: {error}"),
+        });
+    }
+    session.unsent = key;
+    if let Some(own) = session.staged_for.as_ref()
+        && let Err(error) = super::client::clear_stage_root(own, Some(&session_id))
+    {
+        tracing::warn!(%error, run = %run_id, "a retired session's directory could not be removed");
+    }
+    // The binding names the session: the boundary is complete, and its record is not needed to
+    // keep the run from a launch on the old session.
+    if let Some(intent) = intent {
+        intent.settle_adopted();
+    }
+    if let Some(bus) = replaced.event_bus.as_ref() {
+        let how = match reclaimed {
+            None => format!(
+                "session {} replaced by {session_id}; the history was replaced once by host checkpoint {checkpoint}",
+                replaced.session_id.as_deref().unwrap_or("none"),
+            ),
+            Some(reclaimed) => format!(
+                "session {reclaimed} was reclaimed before it received its first request, and session {session_id} took the run over from the same host checkpoint {checkpoint} (nothing was summarized again; it replaced {})",
+                replaced.session_id.as_deref().unwrap_or("none"),
+            ),
+        };
+        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity: event_bus::DiagnosticSeverity::Info,
+            code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+            detail: format!(
+                "boundary {boundary_id} of {run_id} (compaction): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                session.run_dir.0.display(),
+            ),
+            run_id: Some(run_id.clone()),
+            thread_id: None,
+            call_id: None,
+        }));
+    }
+    Ok(())
+}
+
 impl StagedCandidate {
     pub(super) fn new(
         session: Box<RunSession>,
         slot: Reservation,
         replaced: Replaced,
         intent: Option<super::intent::IntentGuard>,
+        key: Option<IntentKey>,
     ) -> Self {
         Self {
             session,
             slot,
             replaced,
             intent,
+            key,
         }
     }
 
@@ -552,67 +727,19 @@ impl StagedCandidate {
             slot,
             replaced,
             intent,
+            key,
         } = self;
-        let run_id = session.identity.run_id.clone();
-        let session_id = session.identity.session_id.clone();
-        session.transition = Some(super::store::Transition {
-            boundary_id: boundary_id.to_owned(),
-            method: super::store::Method::HostSummary,
-            reasons: vec!["compaction".to_owned()],
-            old_build: None,
-            new_build: None,
-            old_catalog: None,
-            new_catalog: None,
-            old_catalog_digest: replaced.catalog_digest.clone().unwrap_or_default(),
-            new_catalog_digest: session.identity.catalog_digest.clone(),
-            session_id: session_id.clone(),
-            host_messages: 0,
-            sdk_entries: None,
-            member: None,
-            old_model: None,
-            new_model: None,
-            old_system_digest: None,
-            new_system_digest: None,
-            replaced: replaced.session_id.clone(),
-            checkpoint: Some(checkpoint.to_owned()),
-        });
-        session.adopted = true;
-        let binding = session.binding(std::process::id());
-        if let Err(error) = session.record_dir().write(&binding) {
-            // Disposable again: it never held the run.
-            session.adopted = false;
-            return Err(AdoptError {
-                run_id,
-                detail: format!("the session record could not be saved: {error}"),
-            });
-        }
-        if let Some(own) = session.staged_for.as_ref()
-            && let Err(error) = super::client::clear_stage_root(own, Some(&session_id))
-        {
-            tracing::warn!(%error, run = %run_id, "a retired session's directory could not be removed");
-        }
-        // The binding names the candidate: the boundary is complete, and its record is not
-        // needed to keep the run from a launch on the old session.
-        if let Some(intent) = intent {
-            intent.settle_adopted();
-        }
-        if let Some(bus) = replaced.event_bus.as_ref() {
-            bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
-                source: "providers.claude_agent_sdk".into(),
-                severity: event_bus::DiagnosticSeverity::Info,
-                code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
-                detail: format!(
-                    "boundary {boundary_id} of {run_id} (compaction): session {} replaced by {session_id}; \
-                     the history was replaced once by host checkpoint {checkpoint}; instructions, tool \
-                     catalog and settings are unchanged; the new session's copy is {}",
-                    replaced.session_id.as_deref().unwrap_or("none"),
-                    session.run_dir.0.display(),
-                ),
-                run_id: Some(run_id.clone()),
-                thread_id: None,
-                call_id: None,
-            }));
-        }
+        take_over(
+            &mut session,
+            &replaced,
+            Takeover {
+                boundary_id,
+                checkpoint,
+                key,
+                reclaimed: None,
+            },
+            intent,
+        )?;
         slot.put(session);
         Ok(())
     }
@@ -676,6 +803,69 @@ pub fn release_run(run_id: &str) {
         }
         remove_run_dir(run_id);
     }
+}
+
+/// What [`close_unsent_boundary`] closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedBoundary {
+    pub boundary_id: String,
+    pub checkpoint: String,
+    /// The session that was reclaimed unsent, when a live one was.
+    pub reclaimed: Option<String>,
+}
+
+/// Why a run's unsent boundary could not be closed. Nothing is removed in either case.
+#[derive(Debug, thiserror::Error)]
+pub enum CloseError {
+    #[error("{run_id} has a request in flight on its SDK session")]
+    Busy { run_id: String },
+    #[error("the SDK boundary of {run_id} could not be closed: {source}")]
+    Failed {
+        run_id: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// The next request of the run goes to a destination that is not the SDK backend (summary
+/// boundaries of ADR 0048 b2): a session that took the run over at a boundary and has not been
+/// sent its first request is reclaimed, and the boundary's record is closed with the run's SDK
+/// session record, so nothing of the SDK stays that could later be mistaken for the run's own
+/// copy. `None` when the run holds no such boundary. A session that holds history is not touched.
+///
+/// # Errors
+/// See [`CloseError`].
+pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary>, CloseError> {
+    let Some(host) = host_services() else {
+        return Ok(None);
+    };
+    let failed = |source: Box<dyn std::error::Error + Send + Sync>| CloseError::Failed {
+        run_id: run_id.to_owned(),
+        source,
+    };
+    let (reservation, taken) = take(run_id).map_err(|_| CloseError::Busy {
+        run_id: run_id.to_owned(),
+    })?;
+    let mut reclaimed = None;
+    if let Taken::Session(session) = taken {
+        let Some(key) = session.unsent.clone() else {
+            reservation.put(session);
+            return Ok(None);
+        };
+        reclaimed = Some(session.identity.session_id.clone());
+        session
+            .reclaim_unsent(key, &LinuxProc)
+            .await
+            .map_err(|error| failed(Box::new(error)))?;
+    }
+    let closed = intent::close_unsent(&host.run_dir(run_id), &LinuxProc)
+        .map_err(|error| failed(Box::new(error)))?;
+    drop(reservation);
+    Ok(closed.map(|intent| ClosedBoundary {
+        boundary_id: intent.boundary_id,
+        checkpoint: intent.key.checkpoint,
+        reclaimed,
+    }))
 }
 
 /// A planned stop of the whole core: every idle session's processes end gracefully,
@@ -808,4 +998,91 @@ mod tests {
             0
         );
     }
+}
+
+/// The summary boundary a run holds whose session was not sent its first request (B), or was
+/// refused it for certain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentBoundary {
+    pub boundary_id: String,
+    pub checkpoint: String,
+}
+
+/// Why a run's boundary state could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum UnsentError {
+    #[error("{run_id} has a request in flight on its SDK session")]
+    Busy { run_id: String },
+    #[error("the SDK boundary record of {run_id} could not be read: {source}")]
+    Unreadable {
+        run_id: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// Two errors are equal when they name the same run and the same cause, which is all a comparison
+/// of the errors a compaction may end in needs.
+impl PartialEq for UnsentError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Busy { run_id: left }, Self::Busy { run_id: right }) => left == right,
+            (
+                Self::Unreadable {
+                    run_id: left,
+                    source: left_source,
+                },
+                Self::Unreadable {
+                    run_id: right,
+                    source: right_source,
+                },
+            ) => left == right && left_source.to_string() == right_source.to_string(),
+            _ => false,
+        }
+    }
+}
+
+/// The boundary of `run_id` that has not been sent its first request: held by an idle session
+/// that took the run over, or recorded after such a session was reclaimed. `None` when the run
+/// holds none. Nothing is changed; what cannot be read is an error, never "none".
+///
+/// # Errors
+/// See [`UnsentError`].
+pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentError> {
+    {
+        let guard = table();
+        match guard.as_ref().and_then(|slots| slots.get(run_id)) {
+            Some(Slot::Busy) => {
+                return Err(UnsentError::Busy {
+                    run_id: run_id.to_owned(),
+                });
+            }
+            Some(Slot::Idle(session)) => {
+                return Ok(session.unsent.as_ref().map(|key| UnsentBoundary {
+                    boundary_id: session
+                        .transition
+                        .as_ref()
+                        .map(|transition| transition.boundary_id.clone())
+                        .unwrap_or_default(),
+                    checkpoint: key.checkpoint.clone(),
+                }));
+            }
+            None => {}
+        }
+    }
+    let Some(host) = host_services() else {
+        return Ok(None);
+    };
+    let run_dir = host.run_dir(run_id);
+    if !run_dir.0.exists() {
+        return Ok(None);
+    }
+    let record = intent::pending_unsent(&run_dir).map_err(|error| UnsentError::Unreadable {
+        run_id: run_id.to_owned(),
+        source: Box::new(error),
+    })?;
+    Ok(record.map(|intent| UnsentBoundary {
+        boundary_id: intent.boundary_id,
+        checkpoint: intent.key.checkpoint,
+    }))
 }

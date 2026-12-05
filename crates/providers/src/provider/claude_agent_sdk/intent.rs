@@ -23,7 +23,7 @@ use super::{
     store::{self, Binding, RunDir},
 };
 
-const INTENT_FORMAT: u32 = 1;
+const INTENT_FORMAT: u32 = 2;
 const INTENT_FILE: &str = "intent.json";
 
 /// A process of the host: PID and start time, so that a reused PID is another process.
@@ -129,10 +129,17 @@ impl IntentKey {
     ) -> bool {
         !self.checkpoint.is_empty()
             && self.cut > 0
-            && self.after_len > 0
             && self.checkpoint == checkpoint
             && before.len() >= self.cut
             && digest_of(&before[..self.cut]) == self.before_digest
+            && self.covers_projection(after)
+    }
+
+    /// Whether `after` starts with the projection this boundary's new session starts from. It
+    /// is the check for a request that holds no `before` (the checkpoint's commit already
+    /// replaced it): the projection's first message is the checkpoint itself.
+    pub(super) fn covers_projection(&self, after: &[&crate::Message]) -> bool {
+        self.after_len > 0
             && after.len() >= self.after_len
             && digest_of(&after[..self.after_len]) == self.after_digest
     }
@@ -151,6 +158,12 @@ pub(super) struct Intent {
     /// (no call waited, and an SDK position was confirmed).
     pub resumable: bool,
     pub tree: TreeRecord,
+    /// The boundary's checkpoint is committed and its session took the run over, but that
+    /// session never received its first request (B), or was refused it for certain: the session
+    /// `old_session` names held no history and is reclaimed. The boundary is the same one (its
+    /// ID, checkpoint and projection), and the next request of the run completes it on a session
+    /// started for the target that request has.
+    pub unsent: bool,
 }
 
 impl Intent {
@@ -160,11 +173,13 @@ impl Intent {
         key: IntentKey,
         old: Option<(&str, &[String], bool)>,
         tree: TreeRecord,
+        unsent: bool,
     ) -> Self {
         Self {
             format: INTENT_FORMAT,
             run_id: run_id.to_owned(),
             boundary_id: boundary_id.to_owned(),
+            unsent,
             key,
             old_session: old.map(|(session, _, _)| session.to_owned()),
             old_pending: old
@@ -225,6 +240,10 @@ pub(super) enum IntentRefusal {
     },
     #[error("the boundary record could not be saved: {0}")]
     NotSaved(#[source] Cause),
+    #[error("the run's session record could not be removed: {0}")]
+    NotRemoved(#[source] Cause),
+    #[error("the run's session record could not be read: {0}")]
+    BindingUnreadable(#[source] Cause),
     #[error(
         "the boundary record {path} names no {what}, so it cannot be told which boundary it is"
     )]
@@ -276,18 +295,25 @@ impl RunDir {
                 });
             }
         };
-        let intent: Intent =
-            serde_json::from_slice(&bytes).map_err(|error| IntentRefusal::Unparsable {
-                path: shown.clone(),
-                source: Cause::new(error),
-            })?;
-        if intent.format != INTENT_FORMAT {
+        let unparsable = |error: serde_json::Error| IntentRefusal::Unparsable {
+            path: shown.clone(),
+            source: Cause::new(error),
+        };
+        // The format is read before anything else: a record of another format is told apart
+        // from a broken one even when its fields differ from this format's.
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(unparsable)?;
+        let found = raw
+            .get("format")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|format| u32::try_from(format).ok());
+        if let Some(found) = found.filter(|found| *found != INTENT_FORMAT) {
             return Err(IntentRefusal::OtherFormat {
                 path: shown,
-                found: intent.format,
+                found,
                 expected: INTENT_FORMAT,
             });
         }
+        let intent: Intent = serde_json::from_value(raw).map_err(unparsable)?;
         // A key over nothing would match any conversation (the digest of an empty list is
         // one value like any other): such a record is not the record of a boundary.
         let empty = |what| IntentRefusal::Incomplete {
@@ -387,8 +413,11 @@ fn confirm_gone(source: &dyn ProcSource, tree: &TreeRecord) -> Result<(), Intent
 
 /// What a launch is for, when it meets an unsettled boundary.
 pub(super) enum Purpose<'a> {
-    /// An ordinary request of the run: it resumes the run's own copy.
-    Request,
+    /// An ordinary request of the run, whose conversation is `after`: it resumes the run's own
+    /// copy. Only a record of an unsent boundary (see [`Intent::unsent`]) lets it go on, and
+    /// only if `after` still starts from the projection that boundary's session was started
+    /// from; it then completes that boundary.
+    Request { after: &'a [&'a crate::Message] },
     /// The completion of the boundary that was held: the conversations as they are now.
     Restage {
         checkpoint: &'a str,
@@ -430,10 +459,7 @@ pub(super) fn settle(
     confirm_gone(source, &intent.tree)?;
     // The run's binding already names this boundary: it took the run over, and only the
     // removal of its record was lost.
-    if binding
-        .and_then(|binding| binding.transition.as_ref())
-        .is_some_and(|transition| transition.boundary_id == intent.boundary_id)
-    {
+    if binding.is_some_and(|binding| took_over(binding, &intent)) {
         // The tree is proven gone and the binding is the boundary's: a record that cannot be
         // removed now is only left for the next look, which finds the same.
         if let Err(error) = run_dir.clear_intent() {
@@ -448,10 +474,33 @@ pub(super) fn settle(
         return Ok(Settled::Dropped);
     }
     match purpose {
-        Purpose::Request => Err(IntentRefusal::Held {
-            boundary_id: intent.boundary_id,
-            checkpoint: intent.key.checkpoint,
-        }),
+        Purpose::Request { after } => {
+            if !intent.unsent {
+                return Err(IntentRefusal::Held {
+                    boundary_id: intent.boundary_id,
+                    checkpoint: intent.key.checkpoint,
+                });
+            }
+            let reclaimed = intent.key.checkpoint.clone();
+            let mismatch = |detail: &str| IntentRefusal::Mismatch {
+                held: reclaimed.clone(),
+                detail: detail.to_owned(),
+            };
+            if !intent.key.covers_projection(after) {
+                return Err(mismatch(
+                    "the conversation no longer starts from the projection the boundary's session was started from",
+                ));
+            }
+            let record = binding.ok_or_else(|| mismatch("the run's session record is gone"))?;
+            if intent.old_session.as_deref() != Some(record.session_id.as_str())
+                || !record.pending.is_empty()
+            {
+                return Err(mismatch(
+                    "the run's session record is not the one the boundary reclaimed",
+                ));
+            }
+            Ok(Settled::Held(Box::new(intent)))
+        }
         Purpose::Restage {
             checkpoint,
             before,
@@ -462,6 +511,11 @@ pub(super) fn settle(
                 held: held.clone(),
                 detail: detail.to_owned(),
             };
+            if intent.unsent {
+                return Err(mismatch(
+                    "the boundary's session was reclaimed unsent: it is completed by the run's next request, not staged again",
+                ));
+            }
             if !intent.key.covers(checkpoint, before, after) {
                 return Err(mismatch(
                     "the checkpoint, the cut or the projection differ from the ones recorded",
@@ -478,6 +532,87 @@ pub(super) fn settle(
             Ok(Settled::Held(Box::new(intent)))
         }
     }
+}
+
+/// Whether the run's binding is of a session that took the run over from the boundary the record
+/// is of: it names the same boundary, and its session is not the one the record reclaimed. An
+/// unsent boundary's own binding names the same boundary until a new session takes over, so it is
+/// told apart by the session.
+fn took_over(binding: &Binding, intent: &Intent) -> bool {
+    binding
+        .transition
+        .as_ref()
+        .is_some_and(|transition| transition.boundary_id == intent.boundary_id)
+        && intent.old_session.as_deref() != Some(binding.session_id.as_str())
+}
+
+/// The run's session record, read for a decision about a record of an unsent boundary: what
+/// cannot be read, is gone or is another run's is a refusal.
+fn binding_of_unsent(run_dir: &RunDir, intent: &Intent) -> Result<Binding, IntentRefusal> {
+    let mismatch = |detail: &str| IntentRefusal::Mismatch {
+        held: intent.key.checkpoint.clone(),
+        detail: detail.to_owned(),
+    };
+    let binding = run_dir
+        .read()
+        .map_err(|error| {
+            IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+        })?
+        .ok_or_else(|| mismatch("the run's session record is gone"))?;
+    if binding.run_id != intent.run_id {
+        return Err(mismatch("the session record belongs to another run"));
+    }
+    let same_boundary = binding.transition.as_ref().is_some_and(|transition| {
+        transition.boundary_id == intent.boundary_id
+            && transition.checkpoint.as_deref() == Some(intent.key.checkpoint.as_str())
+    });
+    if !same_boundary {
+        return Err(mismatch(
+            "the session record names another boundary than the one reclaimed",
+        ));
+    }
+    Ok(binding)
+}
+
+/// The record of the boundary the run holds that was not sent its first request, if the run's
+/// session record is still the one that boundary reclaimed. A record of a boundary another
+/// session already took over is stale, and is none. Nothing is changed.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn pending_unsent(run_dir: &RunDir) -> Result<Option<Intent>, IntentRefusal> {
+    let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
+        return Ok(None);
+    };
+    let binding = binding_of_unsent(run_dir, &intent)?;
+    Ok((!took_over(&binding, &intent)).then_some(intent))
+}
+
+/// Removes the run's own copy when its unsent boundary was reclaimed and its old tree is seen
+/// gone; the copy of a run that went on is kept, and only the stale record goes. Returns the
+/// record when the copy was removed.
+///
+/// # Errors
+/// See [`IntentRefusal`]; nothing is removed then.
+pub(super) fn close_unsent(
+    run_dir: &RunDir,
+    source: &dyn ProcSource,
+) -> Result<Option<Intent>, IntentRefusal> {
+    let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
+        return Ok(None);
+    };
+    confirm_gone(source, &intent.tree)?;
+    let binding = binding_of_unsent(run_dir, &intent)?;
+    if took_over(&binding, &intent) {
+        run_dir
+            .clear_intent()
+            .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
+        return Ok(None);
+    }
+    run_dir
+        .remove()
+        .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
+    Ok(Some(intent))
 }
 
 /// Who removes or keeps the record of a boundary as its candidate's fate is decided. Dropped
