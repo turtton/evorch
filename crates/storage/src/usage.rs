@@ -89,6 +89,30 @@ pub struct UsageRequestRow {
     pub project_id: Option<String>,
 }
 
+/// One page of the request log, newest first: the retained requests on the inclusive local
+/// days `[from_day, to_day]` that every set condition matches, the ones strictly older than
+/// `before` (an exclusive keyset on `(at_ns, request_id)`, so a page never depends on how many
+/// rows were read before it), at most `limit` of them.
+#[derive(Debug, Clone, Default)]
+pub struct UsageRequestPageQuery<'a> {
+    pub from_day: &'a str,
+    pub to_day: &'a str,
+    /// The project of the owner the ledger joins in.
+    pub project_id: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub purpose: Option<&'a str>,
+    /// Exactly this run.
+    pub run_id: Option<&'a str>,
+    /// Any of these runs (the runs of a thread).
+    pub run_ids: Option<&'a [String]>,
+    pub failed_only: bool,
+    /// The last row of the page before: `(at_ns, request_id)`.
+    pub before: Option<(i64, &'a str)>,
+    pub limit: usize,
+}
+
 /// Today's local day and its bounds, on the ledger's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalClock {

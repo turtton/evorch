@@ -111,7 +111,7 @@ impl<'a> Timing<'a> {
 /// output tokens may include reasoning produced then. `None` when the provider reported no
 /// usage or the request has no duration (nothing to divide by). Whether a first output was
 /// observed does not matter.
-fn request_ms(row: &UsageRequestRecord) -> Option<u64> {
+pub(super) fn request_ms(row: &UsageRequestRecord) -> Option<u64> {
     (row.usage_reported && row.duration_ms > 0).then_some(row.duration_ms)
 }
 
@@ -120,7 +120,7 @@ fn rounded_ratio(numerator: u128, denominator: u128) -> Option<u64> {
         .then(|| u64::try_from((numerator + denominator / 2) / denominator).unwrap_or(u64::MAX))
 }
 
-fn rate(output: u128, duration_ms: u128) -> Option<u64> {
+pub(super) fn rate(output: u128, duration_ms: u128) -> Option<u64> {
     rounded_ratio(output * 10_000, duration_ms)
 }
 

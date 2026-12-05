@@ -233,3 +233,62 @@ fn a_usage_filter_is_omitted_when_empty_and_its_words_are_bounded_lines() {
     facets(MAX_USAGE_FACETS).validate().unwrap();
     assert!(facets(MAX_USAGE_FACETS + 1).validate().is_err());
 }
+
+#[test]
+fn a_request_page_is_bounded_and_its_ask_defaults_to_the_first_page_of_every_request() {
+    use serde_json::json;
+    use workbench_protocol::{
+        limits::MAX_PAGE_SIZE,
+        namespaces::diagnostics::{
+            GetUsageRequests, UsageRequestEvent, UsageRequestPage, UsageRequestStatus,
+        },
+    };
+
+    let decoded: GetUsageRequests = serde_json::from_value(json!({
+        "operation_id": "op-1", "range": "today"}))
+    .unwrap();
+    assert_eq!(decoded.status, UsageRequestStatus::All);
+    assert!(decoded.run.is_none() && decoded.filter.is_empty());
+    assert!(decoded.page.cursor.is_none());
+    let wire = serde_json::to_value(&decoded).unwrap();
+    assert!(wire.get("filter").is_none() && wire.get("run").is_none());
+
+    let ask = |page: serde_json::Value| {
+        let get: GetUsageRequests = serde_json::from_value(json!({
+            "operation_id": "op-1", "range": "today", "page": page}))
+        .unwrap();
+        DiagnosticsQuery::ListUsageRequests(get).validate(&WireLimits::default())
+    };
+    ask(json!({"limit": MAX_PAGE_SIZE})).unwrap();
+    assert!(ask(json!({"limit": 0})).is_err());
+    assert!(ask(json!({"limit": MAX_PAGE_SIZE + 1})).is_err());
+
+    let event = || -> UsageRequestEvent {
+        serde_json::from_value(json!({
+            "request_id": "req-1", "at_ms": 1, "local_time": "2026-01-07 12:00:00",
+            "provider": "openai", "model": "gpt", "failed": false, "usage_reported": true,
+            "duration_ms": 10,
+            "usage": {"requests": 1, "failed": 0, "input_tokens": 1, "output_tokens": 1,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+                "recorded_cost_micro_usd": 0, "unpriced_tokens": 0, "unreported_requests": 0}}))
+        .unwrap()
+    };
+    let page = |items: Vec<UsageRequestEvent>| UsageRequestPage {
+        items,
+        next_cursor: None,
+    };
+    page(vec![event(); MAX_PAGE_SIZE as usize])
+        .validate()
+        .unwrap();
+    assert!(
+        page(vec![event(); MAX_PAGE_SIZE as usize + 1])
+            .validate()
+            .is_err()
+    );
+    let mut long = event();
+    long.model = "m".repeat(10_000);
+    assert!(page(vec![long]).validate().is_err());
+    let mut multiline = event();
+    multiline.failure = Some("two\nlines".into());
+    assert!(page(vec![multiline]).validate().is_err());
+}

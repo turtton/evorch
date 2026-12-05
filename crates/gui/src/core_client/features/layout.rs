@@ -299,25 +299,52 @@ pub(super) enum TailAction {
 /// more of the held rows while there are any, then the next page, once, while the core has
 /// one and nothing is being read; a failure waits for the button.
 pub(super) fn list_tail(ui: &mut egui::Ui, tail: &Tail<'_>) -> TailAction {
+    list_tail_in(ui, tail, None)
+}
+
+/// [`list_tail`] of a list in an area that scrolls sideways and is `width` wide. Its end is then
+/// as wide as the list, so that it counts as in view whichever way the area is scrolled, and
+/// what it says stays at the left edge of the view.
+pub(super) fn list_tail_sideways(ui: &mut egui::Ui, tail: &Tail<'_>, width: f32) -> TailAction {
+    list_tail_in(ui, tail, Some(width))
+}
+
+fn list_tail_in(ui: &mut egui::Ui, tail: &Tail<'_>, sideways: Option<f32>) -> TailAction {
     let mut action = TailAction::None;
+    let mut say = |ui: &mut egui::Ui| {
+        if let Some(failure) = tail.failure {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted(failure));
+                if ui.add(ghost(tail.retry)).clicked() {
+                    action = TailAction::Retry;
+                }
+            });
+        } else if tail.reading {
+            ui.horizontal(|ui| {
+                spinner(ui);
+                ui.label(muted("Loading…"));
+            });
+        } else if !tail.unshown && !tail.more && tail.finished {
+            ui.label(muted(tail.end_note.unwrap_or("End of list")));
+        }
+    };
     let rect = ui
         .scope(|ui| {
             ui.set_min_height(ui.spacing().interact_size.y);
-            if let Some(failure) = tail.failure {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(muted(failure));
-                    if ui.add(ghost(tail.retry)).clicked() {
-                        action = TailAction::Retry;
-                    }
+            let Some(width) = sideways else {
+                say(ui);
+                return;
+            };
+            ui.set_min_width(width);
+            let view = ui.clip_rect();
+            let indent = (view.left() - ui.max_rect().left()).max(0.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.vertical(|ui| {
+                    ui.set_max_width(view.width().max(1.0));
+                    say(ui);
                 });
-            } else if tail.reading {
-                ui.horizontal(|ui| {
-                    spinner(ui);
-                    ui.label(muted("Loading…"));
-                });
-            } else if !tail.unshown && !tail.more && tail.finished {
-                ui.label(muted(tail.end_note.unwrap_or("End of list")));
-            }
+            });
         })
         .response
         .rect;

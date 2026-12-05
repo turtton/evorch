@@ -1155,6 +1155,19 @@ impl Database {
         crate::repo::usage::list_requests_in_days(&self.conn, from_day, to_day)
     }
 
+    /// ローカル日付範囲の usage ledger 行の 1 ページを、新しい順に返します。
+    /// `before` より古い行だけを、`(at_ns, request_id)` の排他的な keyset で `limit` 行まで
+    /// 読み、続きがあるかも返します。全行を読み込んだり offset を進めたりしません。
+    ///
+    /// # Errors
+    /// SQLite 操作または保存値の変換に失敗した場合にエラーを返します。
+    pub fn usage_requests_page(
+        &self,
+        query: &crate::usage::UsageRequestPageQuery<'_>,
+    ) -> Result<(Vec<crate::usage::UsageRequestRow>, bool), StorageError> {
+        crate::repo::usage::list_requests_page(&self.conn, query)
+    }
+
     /// usage ledger と同じ時計での今日のローカル日付と、その開始・終了時刻を返します。
     ///
     /// # Errors

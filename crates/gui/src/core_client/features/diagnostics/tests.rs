@@ -1279,3 +1279,5 @@ fn the_cost_of_today_in_the_footer_stays_recorded() {
 }
 
 mod filter_tests;
+
+mod request_events_tests;

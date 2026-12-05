@@ -407,3 +407,107 @@ fn the_usage_tab_draws_the_live_view_and_offers_no_refresh_in_it() {
     assert!(screen.harness.query_by_label("Refresh").is_none());
     screen.capture("usage-live");
 }
+
+fn requested(
+    actions: Vec<Action>,
+) -> Vec<(
+    u64,
+    workbench_protocol::namespaces::diagnostics::GetUsageRequests,
+)> {
+    diagnostics_asked(actions)
+        .into_iter()
+        .filter_map(|(tag, query)| match query {
+            DiagnosticsQuery::ListUsageRequests(get) => Some((tag, get)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn logged(
+    id: &str,
+    thread: &str,
+) -> workbench_protocol::namespaces::diagnostics::UsageRequestEvent {
+    serde_json::from_value(json!({
+        "request_id": id, "at_ms": 1_700_000_000_000u64,
+        "local_time": "2026-01-07 12:00:00", "thread": thread,
+        "provider": "openai", "model": format!("model-of-{id}"), "failed": false,
+        "finish_reason": "stop", "usage_reported": true, "duration_ms": 4_000,
+        "usage": {"requests": 1, "failed": 0, "input_tokens": 100, "output_tokens": 10,
+            "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+            "recorded_cost_micro_usd": 1_000, "unpriced_tokens": 0, "unreported_requests": 0}}))
+    .unwrap()
+}
+
+// Given: the Usage tab in front of the conversation, on Request events, with a row of a thread
+//        that is open in this client and a row of one that is not
+// When: the thread of the first row is followed, and then the one that is not open
+// Then: the selection moves to the thread, its history is read, and the Conversation tab is in
+//       front; the thread that is not open changes nothing
+#[test]
+fn following_the_thread_of_a_request_brings_its_conversation_to_the_front() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let thr_4 = ThreadId::new("thr-4").unwrap();
+    let title = screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .threads
+        .get("thr-4")
+        .expect("thr-4 is known")
+        .title
+        .clone();
+    screen.harness.get_by_label("Usage").click();
+    drain(&mut screen);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Request events")
+        .click();
+    let asks = requested(drain(&mut screen));
+    let [(tag, get)] = asks.as_slice() else {
+        panic!("one page was expected, got {}", asks.len());
+    };
+    reply(
+        &mut screen,
+        *tag,
+        DiagnosticsReply::UsageRequests(Box::new(ReadOutcome {
+            operation: ready(get.operation_id.clone()),
+            data: Some(
+                workbench_protocol::namespaces::diagnostics::UsageRequestPage {
+                    items: vec![logged("known", "thr-4"), logged("gone", "thr-gone")],
+                    next_cursor: None,
+                },
+            ),
+        })),
+    );
+    assert_ne!(
+        front_of_conversation_leaf(&screen),
+        CoreTab::Conversation,
+        "the Usage tab is in front"
+    );
+    let before = screen.harness.state().selected.clone();
+
+    screen.harness.get_by_label("thr-gone");
+    screen.harness.get_by_label("thr-gone").click();
+    let actions = screen.settle();
+    assert_ne!(front_of_conversation_leaf(&screen), CoreTab::Conversation);
+    assert_eq!(screen.harness.state().selected, before);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::History(..))),
+        "a thread that is not open reads no history"
+    );
+
+    screen.harness.get_by_label(&title).click();
+    let actions = screen.settle();
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::History(thread, None, _) if *thread == thr_4)),
+        "the history of thr-4 is read"
+    );
+    assert_eq!(screen.harness.state().selected, Some(thr_4));
+    assert_eq!(front_of_conversation_leaf(&screen), CoreTab::Conversation);
+}

@@ -38,10 +38,11 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::diagnostics::{
         ContextMessage, ContextMessageRole, ContextSegment, CurrentCost, DiagnosticsEvent,
-        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageSummary, LiveUsage,
-        MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS,
-        MAX_USAGE_MODELS, ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage,
-        UsageDay, UsageFilter, UsageModel, UsageRange, UsageSummary, UsageTotals,
+        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageRequests,
+        GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES,
+        MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS, ReadOutcome, RunContext,
+        RunContextOverview, RunUsage, ThreadUsage, UsageDay, UsageFilter, UsageModel, UsageRange,
+        UsageRequestPage, UsageSummary, UsageTotals,
     },
     operation::OperationView,
 };
@@ -56,6 +57,7 @@ mod usage_filter;
 #[cfg(test)]
 mod usage_measure;
 mod usage_notice;
+mod usage_requests;
 
 /// What a finished read holds, before the messages are cut into pages.
 #[derive(Clone)]
@@ -68,6 +70,7 @@ pub enum DiagnosticsRead {
     ThreadUsage(Box<ThreadUsage>),
     RunUsage(Box<RunUsage>),
     LiveUsage(Box<LiveUsage>),
+    UsageRequests(Box<UsageRequestPage>),
 }
 
 /// The `diagnostics` service, reached from `ingress/namespaces/diagnostics.rs` as
@@ -76,6 +79,8 @@ pub enum DiagnosticsRead {
 pub struct DiagnosticsArea {
     reads: ReadOps<DiagnosticsRead>,
     pager: Pager,
+    /// The cursors of the request log's pages.
+    request_cursors: Arc<usage_requests::Cursors>,
     quotas: quota::Quotas,
     wired: Option<Wired>,
     /// Keeps the ledger's commit notices flowing to the task that announces them.
@@ -161,6 +166,7 @@ impl DiagnosticsArea {
                 ));
             }),
             pager: Pager::default(),
+            request_cursors: Arc::default(),
             quotas: quota::Quotas::default(),
             wired: Some(Wired {
                 runtime,
@@ -349,6 +355,62 @@ impl DiagnosticsArea {
             operation: snapshot.view,
             data: match snapshot.data {
                 Some(DiagnosticsRead::LiveUsage(usage)) => Some(*usage),
+                _ => None,
+            },
+        })
+    }
+
+    /// Start or join the read of one page of the request log.
+    ///
+    /// # Errors
+    /// See [`ReadOps::submit`]; `Conflict` also for a cursor that was not issued for these
+    /// conditions (or is no longer held), and `InvalidRequest` for a bad page size.
+    pub fn usage_requests(
+        &self,
+        request: &GetUsageRequests,
+    ) -> Result<ReadOutcome<UsageRequestPage>, WorkbenchError> {
+        let wired = self.wired()?.clone();
+        request.page.validate()?;
+        let conditions = digest_of(&(
+            "usage_requests",
+            request.range,
+            &request.filter,
+            &request.run,
+            request.status,
+        ));
+        let before = request
+            .page
+            .cursor
+            .as_ref()
+            .map(|cursor| self.request_cursors.resolve(cursor, &conditions))
+            .transpose()?;
+        let ask = usage_requests::Ask {
+            range: request.range,
+            filter: request.filter.clone(),
+            run: request.run.clone(),
+            status: request.status,
+            limit: request.page.limit as usize,
+            before,
+            conditions,
+        };
+        let cursors = Arc::clone(&self.request_cursors);
+        let snapshot = self.reads.submit(
+            &request.operation_id,
+            digest_of(&(&conditions, &request.page)),
+            move || {
+                let pricing = wired
+                    .pricing
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
+                usage_requests::read(&database, &ask, &pricing, &cursors)
+            },
+        )?;
+        Ok(ReadOutcome {
+            operation: snapshot.view,
+            data: match snapshot.data {
+                Some(DiagnosticsRead::UsageRequests(page)) => Some(*page),
                 _ => None,
             },
         })

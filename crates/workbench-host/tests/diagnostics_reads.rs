@@ -1410,3 +1410,468 @@ fn the_live_usage_is_asked_for_a_period_and_a_period_is_part_of_the_question() {
     let clash = live_in(&w, "p", UsageRange::Last30Days, UsageFilter::default());
     assert_eq!(clash.unwrap_err().code, ErrorCode::Conflict);
 }
+
+// ---- the request log ----------------------------------------------------------------
+
+use workbench_protocol::ids::PageCursor;
+use workbench_protocol::namespaces::diagnostics::{
+    GetUsageRequests, UsageContextSource, UsageRequestPage, UsageRequestStatus,
+};
+
+struct Log<'a> {
+    w: &'a World,
+    range: UsageRange,
+    filter: UsageFilter,
+    run: Option<&'a str>,
+    status: UsageRequestStatus,
+}
+
+impl<'a> Log<'a> {
+    fn new(w: &'a World) -> Self {
+        Self {
+            w,
+            range: UsageRange::AllTime,
+            filter: UsageFilter::default(),
+            run: None,
+            status: UsageRequestStatus::All,
+        }
+    }
+
+    fn ask(
+        &self,
+        id: &str,
+        cursor: Option<&PageCursor>,
+        limit: u32,
+    ) -> Result<ReadOutcome<UsageRequestPage>, WorkbenchError> {
+        match self
+            .w
+            .query(Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(
+                GetUsageRequests {
+                    operation_id: operation(id),
+                    range: self.range,
+                    filter: self.filter.clone(),
+                    run: self.run.map(|run| RunId::new(run).unwrap()),
+                    status: self.status,
+                    page: PageRequest {
+                        cursor: cursor.cloned(),
+                        limit,
+                    },
+                },
+            )))? {
+            QueryReply::Diagnostics(DiagnosticsReply::UsageRequests(outcome)) => Ok(*outcome),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn page(&self, id: &str, cursor: Option<&PageCursor>, limit: u32) -> UsageRequestPage {
+        self.w
+            .read(|| self.ask(id, cursor, limit))
+            .data
+            .expect("the page is read")
+    }
+
+    /// Every request id of the log, newest first, read `limit` at a time.
+    fn ids(&self, name: &str, limit: u32) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        for n in 0.. {
+            let page = self.page(&format!("{name}-{n}"), cursor.as_ref(), limit);
+            ids.extend(page.items.iter().map(|item| item.request_id.clone()));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        ids
+    }
+}
+
+// Given: six retained requests, four of them in the same instant / When: the log is read
+//        two (and then four) at a time / Then: it is newest first, ties go by id, no page
+//        repeats or skips a row and the end has no cursor
+#[test]
+fn the_request_log_is_newest_first_and_a_page_never_repeats_or_skips_a_row() {
+    let w = filtered_world_keeping(365);
+    let log = Log::new(&w);
+    let expected = [
+        "recent-4", "recent-3", "recent-2", "recent-1", "old-2", "old-1",
+    ];
+    assert_eq!(log.ids("two", 2), expected);
+    assert_eq!(log.ids("four", 4), expected);
+    assert_eq!(log.ids("all", 200), expected);
+    let first = log.page("first", None, 4);
+    assert!(first.next_cursor.is_some());
+    assert!(log.page("whole", None, 6).next_cursor.is_none());
+}
+
+// Given: the same ledger on a host that rolled the two old requests up
+// Then: the log lists the retained requests only
+#[test]
+fn a_rolled_up_day_is_not_listed_as_a_request() {
+    let w = filtered_world_keeping(90);
+    assert_eq!(
+        Log::new(&w).ids("log", 50),
+        ["recent-4", "recent-3", "recent-2", "recent-1"]
+    );
+}
+
+// Given: a ledger with a thread, a project, a model, a role, a purpose and a run
+// When: the log is read under each condition / Then: it lists exactly the requests the
+//       summary counts for that condition (the thread's last 90 days included)
+#[test]
+fn the_log_applies_the_conditions_of_the_summary() {
+    let w = filtered_world_keeping(365);
+    let conditions: Vec<(&str, UsageFilter)> = vec![
+        (
+            "thread",
+            only(|f| f.thread = Some(ThreadId::new("t").unwrap())),
+        ),
+        (
+            "other-thread",
+            only(|f| f.thread = Some(ThreadId::new("other").unwrap())),
+        ),
+        (
+            "project",
+            only(|f| f.project = Some(ProjectId::new("p1").unwrap())),
+        ),
+        ("model", only(|f| f.model = Some("model-b".into()))),
+        ("role", only(|f| f.role = Some("Reviewer".into()))),
+        ("purpose", only(|f| f.purpose = Some("title".into()))),
+        (
+            "thread and project",
+            only(|f| {
+                f.thread = Some(ThreadId::new("t").unwrap());
+                f.project = Some(ProjectId::new("p2").unwrap());
+            }),
+        ),
+        (
+            "nothing matches",
+            only(|f| f.model = Some("model-z".into())),
+        ),
+    ];
+    for (name, filter) in conditions {
+        let counted = w
+            .read(|| usage_filtered(&w, name, filter.clone()))
+            .data
+            .unwrap()
+            .totals
+            .requests;
+        let mut log = Log::new(&w);
+        log.filter = filter;
+        let listed = log.ids(name, 2);
+        assert_eq!(listed.len() as u64, counted, "{name}: {listed:?}");
+    }
+    let mut log = Log::new(&w);
+    log.filter = only(|f| f.thread = Some(ThreadId::new("t").unwrap()));
+    assert_eq!(
+        log.ids("t", 50),
+        ["recent-2", "recent-1"],
+        "old-1 is older than a thread's 90 days"
+    );
+    let mut log = Log::new(&w);
+    log.run = Some("child-1");
+    assert_eq!(log.ids("run", 50), ["recent-2"], "the run alone");
+    log.filter = only(|f| f.model = Some("model-a".into()));
+    assert!(log.ids("run-and-model", 50).is_empty());
+    let mut today = Log::new(&w);
+    today.range = UsageRange::Today;
+    assert_eq!(
+        today.ids("today", 50),
+        ["recent-4", "recent-3", "recent-2", "recent-1"]
+    );
+}
+
+// Given: a failed attempt, one with a context the provider reported and one that reported
+//        no usage / Then: Failed lists the failed attempt only, with its reason, and the
+//        context says where it comes from
+#[test]
+fn a_request_carries_its_outcome_its_costs_and_the_source_of_its_context() {
+    let pricing = std::sync::Arc::new(std::sync::RwLock::new(priced(1.0)));
+    let w = world(|parts| Areas {
+        diagnostics: DiagnosticsArea::from_parts(
+            parts.tasks,
+            parts.projection.source("diagnostics").unwrap(),
+            parts.database,
+            parts.runtime,
+            &parts.storage,
+            90,
+            pricing.clone(),
+        ),
+        ..Default::default()
+    });
+    let at = now_ns();
+    let mut failed = request_of("failed", Some("run-a"), None, at - 4);
+    failed.status = UsageStatus::Failed;
+    failed.failure = Some("Timeout".into());
+    // As the recorder writes a failed attempt: flagged as reported, zero tokens, no cost.
+    failed.input_tokens = 0;
+    failed.output_tokens = 0;
+    let mut reported = request_of("reported", Some("run-a"), Some(0.0005), at - 3);
+    reported.context_tokens = Some(12_345);
+    reported.reasoning_tokens = Some(4);
+    reported.ttft_ms = Some(200);
+    reported.duration_ms = 1_000;
+    let ok = request_of("ok", Some("run-a"), Some(0.0005), at - 2);
+    let mut silent = request_of("silent", Some("run-a"), None, at - 1);
+    silent.usage_reported = false;
+    silent.input_tokens = 0;
+    silent.output_tokens = 0;
+    let mut failed_with_context = request_of("failed-context", Some("run-a"), None, at);
+    failed_with_context.status = UsageStatus::Failed;
+    failed_with_context.context_tokens = Some(777);
+    failed_with_context.input_tokens = 0;
+    failed_with_context.output_tokens = 0;
+    let mut zero = request_of("zero", Some("run-a"), Some(0.0), at - 5);
+    zero.input_tokens = 0;
+    zero.output_tokens = 0;
+    let writer = w.store.handle();
+    writer
+        .record_usage_requests(vec![
+            failed,
+            reported,
+            ok,
+            silent,
+            failed_with_context,
+            zero,
+        ])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+
+    let mut log = Log::new(&w);
+    let page = log.page("all", None, 50);
+    let by = |id: &str| {
+        page.items
+            .iter()
+            .find(|item| item.request_id == id)
+            .unwrap()
+    };
+    let reported = by("reported");
+    assert_eq!(reported.usage.recorded_cost_micro_usd, 500);
+    // 100 × $1 + 10 × $10 per million.
+    assert_eq!(reported.usage.current.as_ref().unwrap().cost_micro_usd, 200);
+    assert_eq!(reported.tokens_per_second_x10, Some(100));
+    assert_eq!((reported.ttft_ms, reported.duration_ms), (Some(200), 1_000));
+    assert_eq!(reported.reasoning_tokens, Some(4));
+    let context = reported.context.unwrap();
+    assert_eq!(
+        (context.tokens, context.source),
+        (12_345, UsageContextSource::ProviderContext)
+    );
+    let context = by("ok").context.unwrap();
+    assert_eq!(
+        (context.tokens, context.source),
+        (100, UsageContextSource::ReportedInput),
+        "no report of the context: the input the provider reported, cache included"
+    );
+    assert!(
+        by("silent").context.is_none(),
+        "a placeholder zero is not a measurement"
+    );
+    assert!(!by("silent").usage_reported);
+    assert_eq!(by("silent").usage.unreported_requests, 1);
+    assert!(by("failed").context.is_none());
+    assert_eq!(by("failed").failure.as_deref(), Some("Timeout"));
+    assert_eq!(
+        by("failed-context").context.map(|context| context.tokens),
+        Some(777),
+        "a failed attempt shows the context it reported"
+    );
+    assert_eq!(by("failed").run.as_ref().map(RunId::as_str), Some("run-a"));
+
+    // A failed attempt reported nothing: its zeros are not a measured zero, which a request
+    // that did report zero tokens is.
+    for id in ["failed", "failed-context"] {
+        let item = by(id);
+        assert!(!item.usage_reported, "{id}");
+        assert_eq!(item.usage.unreported_requests, 1, "{id}");
+        assert_eq!(item.usage.unpriced_tokens, 0, "{id}");
+        assert_eq!(
+            item.usage.current.as_ref().unwrap().priced_requests,
+            0,
+            "{id}"
+        );
+        assert_eq!(item.tokens_per_second_x10, None, "{id}");
+    }
+    let zero = by("zero");
+    assert!(zero.usage_reported);
+    assert_eq!(zero.usage.unreported_requests, 0);
+    assert_eq!(zero.usage.recorded_cost_micro_usd, 0);
+    assert_eq!(zero.usage.current.as_ref().unwrap().priced_requests, 1);
+
+    log.status = UsageRequestStatus::Failed;
+    let failed = log.page("failed", None, 50);
+    assert_eq!(
+        failed
+            .items
+            .iter()
+            .map(|item| (item.request_id.as_str(), item.failed))
+            .collect::<Vec<_>>(),
+        [("failed-context", true), ("failed", true)]
+    );
+}
+
+// Given: the first page and its cursor / When: the cursor is used for other conditions,
+//        is made up, or the same page is asked for again / Then: another condition or a
+//        cursor never issued is a Conflict, and the same id asks the same page
+#[test]
+fn a_cursor_belongs_to_its_conditions_and_the_same_page_is_answered_again() {
+    let w = filtered_world_keeping(365);
+    let log = Log::new(&w);
+    let first = log.page("first", None, 2);
+    let cursor = first.next_cursor.clone().unwrap();
+
+    let mut failed = Log::new(&w);
+    failed.status = UsageRequestStatus::Failed;
+    assert_eq!(
+        failed
+            .ask("other-status", Some(&cursor), 2)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    let mut narrowed = Log::new(&w);
+    narrowed.filter = only(|f| f.model = Some("model-a".into()));
+    assert_eq!(
+        narrowed
+            .ask("other-filter", Some(&cursor), 2)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    let mut range = Log::new(&w);
+    range.range = UsageRange::Today;
+    assert_eq!(
+        range.ask("other-range", Some(&cursor), 2).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let made_up = PageCursor::new("never-issued").unwrap();
+    assert_eq!(
+        log.ask("made-up", Some(&made_up), 2).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    let second = log.page("second", Some(&cursor), 2);
+    assert_eq!(
+        log.page("second", Some(&cursor), 2),
+        second,
+        "the same id and request is the same page"
+    );
+    assert_eq!(
+        log.ask("second", Some(&cursor), 3).unwrap_err().code,
+        ErrorCode::Conflict,
+        "the same id with another page size is another request"
+    );
+    assert_ne!(first.items, second.items);
+    assert_eq!(
+        log.ask("bad-size", None, 0).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
+// Given: a first page and its cursor / When: a newer request is recorded before the next
+//        page is read / Then: the next page continues below the cursor, with no repeat
+#[test]
+fn a_request_recorded_between_two_pages_does_not_move_the_next_page() {
+    let w = filtered_world_keeping(365);
+    let log = Log::new(&w);
+    let first = log.page("first", None, 2);
+    let writer = w.store.handle();
+    writer
+        .record_usage_requests(vec![request_of(
+            "newer",
+            Some("root-1"),
+            Some(1.0),
+            now_ns(),
+        )])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+    let second = log.page("second", first.next_cursor.as_ref(), 2);
+    let ids: Vec<&str> = first
+        .items
+        .iter()
+        .chain(&second.items)
+        .map(|item| item.request_id.as_str())
+        .collect();
+    assert_eq!(ids, ["recent-4", "recent-3", "recent-2", "recent-1"]);
+    assert_eq!(log.page("fresh", None, 1).items[0].request_id, "newer");
+}
+
+// Given: a ledger whose runs belong to threads by the runs' own records, with the ledger's
+//        attribution table left empty (the runtime does not write it)
+// When: the log is read unfiltered and under a thread / Then: every row names the thread its
+//       run belongs to, a request without a run names none, and the thread filter lists the
+//       same rows the rows name
+#[test]
+fn a_row_names_the_thread_its_run_belongs_to_without_the_attribution_table() {
+    let w = diagnostics_world_stored(365, |config| config.usage_retention_days = 365);
+    let writer = w.store.handle();
+    let created = now_ns();
+    for thread in ["t", "other"] {
+        writer
+            .upsert_thread_runtime(&thread_row(thread, created))
+            .unwrap();
+    }
+    for run in [
+        run_row("root-1", None, "t"),
+        run_row("child-1", Some("root-1"), "t"),
+        run_row("root-o", None, "other"),
+    ] {
+        writer.upsert_run_context(&run).unwrap();
+    }
+    let at = now_ns();
+    writer
+        .record_usage_requests(vec![
+            request_of("loose", None, Some(1.0), at),
+            request_of("of-other", Some("root-o"), Some(1.0), at - 1),
+            request_of("of-child", Some("child-1"), Some(1.0), at - 2),
+            request_of("of-root", Some("root-1"), Some(1.0), at - 3),
+            request_of("unknown-run", Some("run-nowhere"), Some(1.0), at - 4),
+        ])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+
+    let log = Log::new(&w);
+    let threads: Vec<(String, Option<String>)> = log
+        .page("all", None, 50)
+        .items
+        .into_iter()
+        .map(|item| {
+            (
+                item.request_id,
+                item.thread.map(|thread| thread.to_string()),
+            )
+        })
+        .collect();
+    let named = |id: &str, thread: Option<&str>| (id.to_owned(), thread.map(str::to_owned));
+    assert_eq!(
+        threads,
+        [
+            named("loose", None),
+            named("of-other", Some("other")),
+            named("of-child", Some("t")),
+            named("of-root", Some("t")),
+            named("unknown-run", None),
+        ]
+    );
+
+    let mut under_t = Log::new(&w);
+    under_t.filter = only(|f| f.thread = Some(ThreadId::new("t").unwrap()));
+    let page = under_t.page("t", None, 50);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|item| (
+                item.request_id.as_str(),
+                item.thread.as_ref().unwrap().as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [("of-child", "t"), ("of-root", "t")]
+    );
+    let counted = w
+        .read(|| usage_filtered(&w, "summary-t", under_t.filter.clone()))
+        .data
+        .unwrap()
+        .totals
+        .requests;
+    assert_eq!(counted, 2, "the summary counts what the log lists");
+}

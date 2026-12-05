@@ -3,7 +3,8 @@ use rusqlite::{Connection, Row, params};
 
 use crate::StorageError;
 use crate::usage::{
-    RunAttribution, UsageDailyRow, UsageRequestRecord, UsageRequestRow, UsageStatus,
+    RunAttribution, UsageDailyRow, UsageRequestPageQuery, UsageRequestRecord, UsageRequestRow,
+    UsageStatus,
 };
 
 /// Rows rolled up per maintenance tick, so retention never blocks the writer.
@@ -225,6 +226,91 @@ pub fn list_requests_in_days(
         ),
         params![from_day, to_day],
     )
+}
+
+/// One page of the request log, newest first (see [`UsageRequestPageQuery`]), and whether
+/// rows older than the page exist. It reads `limit + 1` rows and keeps `limit`.
+pub fn list_requests_page(
+    conn: &Connection,
+    query: &UsageRequestPageQuery<'_>,
+) -> Result<(Vec<UsageRequestRow>, bool), StorageError> {
+    use rusqlite::types::Value;
+    // Only the conditions that are set are written, so that the time range can still be
+    // answered from the index on the time.
+    let mut conditions = vec![
+        "r.at_ns >= unixepoch(?1, 'utc') * 1000000000".to_owned(),
+        "r.at_ns < unixepoch(?2, '+1 day', 'utc') * 1000000000".to_owned(),
+    ];
+    let mut values: Vec<Value> = vec![
+        Value::Text(query.from_day.to_owned()),
+        Value::Text(query.to_day.to_owned()),
+    ];
+    for (condition, wanted) in [
+        ("t.project_id = ?", query.project_id),
+        ("r.provider = ?", query.provider),
+        ("r.model = ?", query.model),
+        ("r.role = ?", query.role),
+        ("r.purpose = ?", query.purpose),
+        ("r.run_id = ?", query.run_id),
+    ] {
+        if let Some(wanted) = wanted {
+            bind(
+                &mut conditions,
+                &mut values,
+                condition,
+                Value::Text(wanted.to_owned()),
+            );
+        }
+    }
+    if let Some(run_ids) = query.run_ids {
+        let ids = serde_json::Value::from(run_ids.to_vec()).to_string();
+        bind(
+            &mut conditions,
+            &mut values,
+            "r.run_id IN (SELECT value FROM json_each(?))",
+            Value::Text(ids),
+        );
+    }
+    if query.failed_only {
+        conditions.push("r.status = 'failed'".to_owned());
+    }
+    if let Some((at_ns, request_id)) = query.before {
+        // `<=` on its own lets the index bound the scan; the tie on the time is then broken
+        // by the id.
+        bind(
+            &mut conditions,
+            &mut values,
+            "r.at_ns <= ?",
+            Value::Integer(at_ns),
+        );
+        values.push(Value::Text(request_id.to_owned()));
+        let (at, id) = (values.len() - 1, values.len());
+        conditions.push(format!("(r.at_ns < ?{at} OR r.request_id < ?{id})"));
+    }
+    let fetch = i64::try_from(query.limit)
+        .unwrap_or(i64::MAX - 1)
+        .saturating_add(1);
+    values.push(Value::Integer(fetch));
+    let sql = format!(
+        "{REQUEST_COLUMNS} WHERE {} ORDER BY r.at_ns DESC, r.request_id DESC LIMIT ?{}",
+        conditions.join(" AND "),
+        values.len()
+    );
+    let mut rows = query_requests(conn, &sql, rusqlite::params_from_iter(values))?;
+    let more = rows.len() > query.limit;
+    rows.truncate(query.limit);
+    Ok((rows, more))
+}
+
+/// Adds `condition` (written with one `?`) and its value as the next numbered parameter.
+fn bind(
+    conditions: &mut Vec<String>,
+    values: &mut Vec<rusqlite::types::Value>,
+    condition: &str,
+    value: rusqlite::types::Value,
+) {
+    values.push(value);
+    conditions.push(condition.replace('?', &format!("?{}", values.len())));
 }
 
 /// Requests made by `run_ids` ordered by time, joined with their owner.
