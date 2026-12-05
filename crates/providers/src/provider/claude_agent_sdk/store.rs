@@ -360,10 +360,10 @@ pub(super) struct Evidence<'a> {
     pub conversation: &'a [&'a Message],
     /// The calls of the request boundary's seal fact, when the restart declared one.
     pub seal: Option<&'a [String]>,
-    /// The request's boundary carries a planned restart's consumed tool evidence: another build
-    /// ran the run's last step, and the evidence names the effective catalog of that step and the
-    /// one this request is to send. Only a record and a request that are those two catalogs have
-    /// their difference explained (see [`Resume::catalog_changed`]).
+    /// The request's boundary carries a restart's (planned or cold) consumed tool evidence:
+    /// another build ran the run's last step, and the evidence names the effective catalog of
+    /// that step and the one this request is to send. Only a record and a request that are
+    /// those two catalogs have their difference explained (see [`Resume::catalog_changed`]).
     pub catalog_change: Option<CatalogChange<'a>>,
 }
 

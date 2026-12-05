@@ -650,7 +650,7 @@ async fn open_session(
     let restart_tool_change = step
         .boundary
         .as_ref()
-        .and_then(ClaimedBoundary::planned_tool_change);
+        .and_then(ClaimedBoundary::restart_tool_change);
     let evidence = store::Evidence {
         conversation,
         seal: seal.as_deref(),

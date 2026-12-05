@@ -469,13 +469,17 @@ impl ClaimedBoundary {
         self.boundary.diagnosis()
     }
 
-    /// The planned restart's consumed tool evidence, when the boundary carries one that names a
-    /// change of build and the old and new effective catalogs. A cold restart's fact is never
-    /// this: no handoff proof stands behind it.
+    /// The restart's consumed tool evidence, when the boundary carries one that names a change
+    /// of build and the old and new effective catalogs. A planned handoff consumes it against
+    /// its handoff proof and a cold restart against the clean stop's seal and cold boot proof;
+    /// the fact only carries what that consumption recorded, so a restart that consumed nothing
+    /// (a default fact) proves no change, planned or cold.
     #[must_use]
-    pub fn planned_tool_change(&self) -> Option<&RestartFact> {
+    pub fn restart_tool_change(&self) -> Option<&RestartFact> {
         self.facts().iter().find_map(|fact| match fact {
-            BoundaryFact::Planned(restart) if restart.effective_catalogs().is_some() => {
+            BoundaryFact::Planned(restart) | BoundaryFact::Cold(restart)
+                if restart.effective_catalogs().is_some() =>
+            {
                 Some(restart)
             }
             _ => None,
@@ -628,12 +632,14 @@ mod tests {
         );
     }
 
-    // Given: restart facts: the consumed evidence of a change of build, one of a run that
-    // stayed on its build, one with nothing named, and a cold restart carrying the same names
-    // When: the boundary is claimed and asked for the planned tool change
-    // Then: only the planned fact that names both builds (different) and both catalogs proves it
+    // Given: restart facts (planned and cold): the consumed evidence of a change of build, one of
+    // a run that stayed on its build, and ones with something unnamed or empty
+    // When: the boundary is claimed and asked for the restart tool change
+    // Then: only a restart fact that names both builds (different), both catalogs and both
+    // effective digests proves it, planned or cold alike; a fact that consumed nothing and a
+    // seal prove nothing
     #[test]
-    fn only_a_planned_fact_of_another_build_proves_a_tool_change() {
+    fn only_a_restart_fact_of_another_build_proves_a_tool_change() {
         let evidence = |old: &str, new: &str| RestartFact {
             old_build: Some(old.into()),
             new_build: Some(new.into()),
@@ -649,18 +655,28 @@ mod tests {
                 .claim("run-1", Some("m"))
                 .unwrap()
         };
-        let proven = claimed(BoundaryFact::Planned(evidence("a", "b")));
-        assert_eq!(
-            proven.planned_tool_change(),
-            Some(&evidence("a", "b")),
-            "another build, both catalogs named"
-        );
+        for fact in [
+            BoundaryFact::Planned(evidence("a", "b")),
+            BoundaryFact::Cold(evidence("a", "b")),
+        ] {
+            assert_eq!(
+                claimed(fact.clone()).restart_tool_change(),
+                Some(&evidence("a", "b")),
+                "another build, both catalogs named: {fact:?}"
+            );
+        }
         assert_eq!(
             evidence("a", "b").effective_catalogs(),
             Some(("eff-old", "eff-new"))
         );
         for fact in [
             BoundaryFact::Planned(evidence("a", "a")),
+            BoundaryFact::Cold(evidence("a", "a")),
+            BoundaryFact::Cold(RestartFact::default()),
+            BoundaryFact::Cold(RestartFact {
+                new_effective: None,
+                ..evidence("a", "b")
+            }),
             BoundaryFact::Planned(RestartFact::default()),
             BoundaryFact::Planned(RestartFact {
                 old_catalog: None,
@@ -686,13 +702,12 @@ mod tests {
                 old_build: Some(String::new()),
                 ..evidence("a", "b")
             }),
-            BoundaryFact::Cold(evidence("a", "b")),
             BoundaryFact::Seal {
                 calls: vec!["call-1".into()],
             },
         ] {
             assert_eq!(
-                claimed(fact.clone()).planned_tool_change(),
+                claimed(fact.clone()).restart_tool_change(),
                 None,
                 "{fact:?}"
             );
