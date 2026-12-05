@@ -5,10 +5,14 @@ use crate::areas::diagnostics::{UsageSummary, reduce};
 use config::{ModelEntryConfig, ProviderProfileConfig};
 use storage::usage::{UsageRequestRecord, UsageStatus};
 use workbench_protocol::namespaces::diagnostics::{
-    CurrentCost, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_LATENCY_POINTS, UsageDayLatency,
+    CurrentCost, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_LATENCY_MONTHS, MAX_LATENCY_POINTS,
+    MAX_LATENCY_WEEKS, UsageDayLatency, UsageSpanLatency,
 };
 
 const TODAY: &str = "2026-01-07";
+/// The longest name the wire accepts: the widest answer uses names of exactly this length.
+const MAX_NAME_BYTES: usize = workbench_protocol::limits::MAX_NAME_BYTES;
+const FILLER: &str = "x";
 
 /// `m-a` costs $1 / $10 per million tokens of input / output, `m-b` $5 / $50, so a request
 /// is worth five times as much on `m-b` at current prices whatever was recorded.
@@ -408,7 +412,9 @@ fn what_is_outside_the_matrix_is_folded_not_dropped() {
 }
 
 fn long(prefix: &str, n: usize) -> String {
-    format!("{prefix}{n:04}{}", "x".repeat(240))
+    let head = format!("{prefix}{n:04}");
+    let filler = FILLER.repeat(MAX_NAME_BYTES - head.len());
+    format!("{head}{filler}")
 }
 
 /// The largest question the reduction can answer: the longest period of days, many more
@@ -418,8 +424,9 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
     let models: Vec<String> = (0..60).map(|n| long("model", n)).collect();
     let mut requests = Vec::new();
     for back in 0..400_u32 {
-        // 400 different days, as many as the wire lists.
-        let day = day_label(day_number("2026-01-07").unwrap() - i64::from(back));
+        // 400 different days, as many as the wire lists, a week apart so that they fall in
+        // 400 different weeks and about 90 months: more than the weeks and months listed.
+        let day = day_label(day_number("2026-01-07").unwrap() - 7 * i64::from(back));
         for (index, model) in models.iter().enumerate() {
             let n = (back as usize * 7 + index) % 100;
             let mut one = request(&Row {
@@ -449,7 +456,7 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
             } else {
                 "m-b".into()
             };
-            one.record.model.push_str(&model[..200]);
+            one.record.model.push_str(&model[..MAX_NAME_BYTES - 3]);
             requests.push(one);
         }
     }
@@ -458,8 +465,9 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
 
 // Given: the widest question / When: its answer is framed as the core sends it
 // Then: it fits the default frame, so no client is disconnected by a large ledger. It has the
-//       full scatter (2,000 points), a percentile entry for each of 400 days and for every
-//       listed group, and durations as long as the first-token times.
+//       full scatter (2,000 points), a percentile entry for each of 400 days, the most weeks and
+//       months and every listed group, names at their longest, and durations as long as the
+//       first-token times.
 #[test]
 fn the_widest_answer_fits_one_wire_frame() {
     use workbench_protocol::{
@@ -485,6 +493,8 @@ fn the_widest_answer_fits_one_wire_frame() {
     assert_eq!(analysis.latency.scatter.len(), MAX_LATENCY_POINTS);
     assert_eq!(analysis.days.len(), 400);
     assert_eq!(analysis.latency.days.len(), 400);
+    assert_eq!(analysis.latency.weeks.len(), MAX_LATENCY_WEEKS);
+    assert_eq!(analysis.latency.months.len(), MAX_LATENCY_MONTHS);
     assert!(analysis.latency.period.is_some());
     for dimension in [
         &analysis.providers,
@@ -510,7 +520,9 @@ fn the_widest_answer_fits_one_wire_frame() {
             })),
         ))),
     });
-    encode_frame(&frame, DEFAULT_FRAME_BYTES).expect("the widest analysis fits one frame");
+    let framed =
+        encode_frame(&frame, DEFAULT_FRAME_BYTES).expect("the widest analysis fits one frame");
+    eprintln!("WIDEST_FRAME_BYTES {}", framed.len());
 }
 
 fn analysed_all(requests: &[UsageRequestRow]) -> UsageAnalysis {
@@ -676,6 +688,62 @@ fn the_period_percentile_is_ranked_over_all_requests_not_averaged_from_the_days(
     analysis.validate().unwrap();
 }
 
+// Given: requests over two weeks that share a month (the first week starts on a Monday, the last
+//        day of the second is a Sunday of the next month), 100 calm and 10 slow ones in the first
+// When: it is analysed
+// Then: a week (from Monday) and a month have the nearest-rank percentiles of all their own
+//       requests, which differ from the daily percentiles (never a mean of them), a span's start is
+//       the Monday or the 1st, and a single request is its own percentile
+#[test]
+fn a_week_and_a_month_are_ranked_over_their_own_requests() {
+    let mut requests: Vec<UsageRequestRow> = (1..=100)
+        .map(|n| timed(&format!("calm-{n}"), "2026-01-06", "m-a", Some(n), 1_000))
+        .collect();
+    requests.extend((0..10).map(|n| {
+        timed(
+            &format!("bad-{n}"),
+            "2026-01-07",
+            "m-a",
+            Some(10_000 + n),
+            20_000,
+        )
+    }));
+    requests.push(timed("monday", "2026-01-12", "m-a", Some(7), 100));
+    requests.push(timed("saturday", "2026-01-31", "m-a", Some(9), 100));
+    requests.push(timed("sunday", "2026-02-01", "m-a", Some(11), 100));
+    let (analysis, _) = read(&requests, &[]);
+    let latency = &analysis.latency;
+    let span = |start: &str, ttft| UsageSpanLatency {
+        start: start.into(),
+        ttft,
+    };
+    // Rank 105 of the first week's 110 values is the 5th slow request, whatever the days say.
+    assert_eq!(
+        latency.weeks,
+        vec![
+            span("2026-01-05", quantiles_of(110, 55, 10_004)),
+            span("2026-01-12", quantiles_of(1, 7, 7)),
+            span("2026-01-26", quantiles_of(2, 9, 11)),
+        ]
+    );
+    // January: 112 values, rank 107 is again the 5th slow request; February is one request.
+    assert_eq!(
+        latency.months,
+        vec![
+            span("2026-01-01", quantiles_of(112, 54, 10_004)),
+            span("2026-02-01", quantiles_of(1, 11, 11)),
+        ]
+    );
+    let days: Vec<(&str, u32)> = latency
+        .days
+        .iter()
+        .map(|day| (day.day.as_str(), day.ttft.p95_ms))
+        .collect();
+    assert_eq!(days[..2], [("2026-01-06", 95), ("2026-01-07", 10_009)]);
+    assert_ne!(latency.weeks[0].ttft.p95_ms, (95 + 10_009) / 2);
+    analysis.validate().unwrap();
+}
+
 // Given: requests that observed no first-token time, and one that did
 // Then: without an observation there is no percentile (not zero), and with one that single
 //       observation is every percentile
@@ -687,6 +755,7 @@ fn no_observation_has_no_percentile_and_one_is_all_of_them() {
     ]);
     assert_eq!(none.latency.period, None);
     assert!(none.latency.days.is_empty());
+    assert!(none.latency.weeks.is_empty() && none.latency.months.is_empty());
     assert!(
         none.providers.ttft.is_empty() && none.models.ttft.is_empty(),
         "no list of nones when nothing was observed"

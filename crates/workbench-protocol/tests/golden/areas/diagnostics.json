@@ -645,6 +645,16 @@
                 }
               }
             ],
+            "months": [
+              {
+                "start": "2026-01-01",
+                "ttft": {
+                  "p50_ms": 800,
+                  "p95_ms": 1600,
+                  "samples": 2
+                }
+              }
+            ],
             "period": {
               "p50_ms": 800,
               "p95_ms": 1600,
@@ -660,7 +670,17 @@
                 9000
               ]
             ],
-            "scatter_population": 2
+            "scatter_population": 2,
+            "weeks": [
+              {
+                "start": "2026-01-05",
+                "ttft": {
+                  "p50_ms": 800,
+                  "p95_ms": 1600,
+                  "samples": 2
+                }
+              }
+            ]
           },
           "matrix": {
             "cells": [

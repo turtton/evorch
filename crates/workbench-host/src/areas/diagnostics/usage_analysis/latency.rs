@@ -14,7 +14,8 @@ use std::{
     hash::Hash,
 };
 use workbench_protocol::namespaces::diagnostics::{
-    LatencyPoint, MAX_LATENCY_POINTS, MAX_USAGE_DAYS, TtftQuantiles, UsageDayLatency, UsageLatency,
+    LatencyPoint, MAX_LATENCY_MONTHS, MAX_LATENCY_POINTS, MAX_LATENCY_WEEKS, MAX_USAGE_DAYS,
+    TtftQuantiles, UsageDayLatency, UsageLatency, UsageSpanLatency,
 };
 
 fn millis(value: u64) -> u32 {
@@ -117,18 +118,39 @@ impl<'a> Latency<'a> {
         }
     }
 
-    /// The period, the days (the newest [`MAX_USAGE_DAYS`]) and the scatter. The dimensions
-    /// are taken from the public maps by [`ttft_of`].
-    pub(super) fn summary(&mut self) -> UsageLatency {
-        let mut days: Vec<UsageDayLatency> = std::mem::take(&mut self.days)
-            .into_iter()
-            .filter_map(|(day, mut values)| {
-                Some(UsageDayLatency {
+    /// The period, the days (the newest [`MAX_USAGE_DAYS`]), the weeks and the months, and the
+    /// scatter. The weeks and months rank the requests of their days together (a percentile
+    /// of daily percentiles is not one), and only the days from `oldest` on, which are the days
+    /// the analysis lists: the totals beside them cover the same requests. The dimensions are
+    /// taken from the public maps by [`ttft_of`].
+    pub(super) fn summary(&mut self, oldest: &str) -> UsageLatency {
+        let mut days: Vec<UsageDayLatency> = Vec::new();
+        let mut weeks: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut months: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (day, mut values) in std::mem::take(&mut self.days) {
+            if day < oldest {
+                continue;
+            }
+            if let Some(number) = super::super::day_number(day)
+                && let Some(month) = day.get(..7)
+            {
+                let monday = number - (number + 3).rem_euclid(7);
+                weeks
+                    .entry(super::super::day_label(monday))
+                    .or_default()
+                    .extend_from_slice(&values);
+                months
+                    .entry(format!("{month}-01"))
+                    .or_default()
+                    .extend_from_slice(&values);
+            }
+            if let Some(ttft) = quantiles(&mut values) {
+                days.push(UsageDayLatency {
                     day: super::first_line(day, 16),
-                    ttft: quantiles(&mut values)?,
-                })
-            })
-            .collect();
+                    ttft,
+                });
+            }
+        }
         days.drain(..days.len().saturating_sub(MAX_USAGE_DAYS));
         let mut scatter: Vec<LatencyPoint> = std::mem::take(&mut self.scatter.kept)
             .into_iter()
@@ -138,10 +160,27 @@ impl<'a> Latency<'a> {
         UsageLatency {
             period: quantiles(&mut self.all),
             days,
+            weeks: spans(weeks, MAX_LATENCY_WEEKS),
+            months: spans(months, MAX_LATENCY_MONTHS),
             scatter_population: u32::try_from(self.scatter.population).unwrap_or(u32::MAX),
             scatter,
         }
     }
+}
+
+/// The newest `most` spans that have an observation, oldest first.
+fn spans(by_start: BTreeMap<String, Vec<u32>>, most: usize) -> Vec<UsageSpanLatency> {
+    let mut spans: Vec<UsageSpanLatency> = by_start
+        .into_iter()
+        .filter_map(|(start, mut values)| {
+            Some(UsageSpanLatency {
+                start,
+                ttft: quantiles(&mut values)?,
+            })
+        })
+        .collect();
+    spans.drain(..spans.len().saturating_sub(most));
+    spans
 }
 
 /// The percentiles of one group, none when none of its requests observed a first-token time.

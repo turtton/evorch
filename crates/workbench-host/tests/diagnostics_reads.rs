@@ -2174,6 +2174,14 @@ fn the_analysis_ranks_the_retained_requests_the_filter_counts() {
     assert!(all.latency.scatter.iter().all(|p| p.1 == p.0 * 10));
     assert_eq!(all.latency.days.len(), 1);
     assert_eq!(all.latency.days[0].ttft, quantiles(5, 500, 900));
+    assert_eq!(
+        (all.latency.weeks.len(), all.latency.months.len()),
+        (1, 1),
+        "the one day is in one week and one month"
+    );
+    assert_eq!(all.latency.weeks[0].ttft, quantiles(5, 500, 900));
+    assert_eq!(all.latency.months[0].ttft, quantiles(5, 500, 900));
+    assert!(all.latency.months[0].start.ends_with("-01"));
     let thread = |name: &str| {
         let index = all
             .threads

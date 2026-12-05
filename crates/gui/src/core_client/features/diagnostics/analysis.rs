@@ -136,6 +136,8 @@ struct Entry {
     kind: Kind,
     totals: UsageTotals,
     ttft: Option<TtftQuantiles>,
+    /// The folded rest of a dimension: its percentiles cannot be combined.
+    folded: bool,
 }
 
 /// A dimension as the core listed it.
@@ -350,18 +352,21 @@ impl AnalysisData {
                         kind: Kind::Named,
                         totals: group.totals.clone(),
                         ttft: ttft_of(index),
+                        folded: false,
                     },
                     UsageGroupKey::Unknown => Entry {
                         label: "Unknown".to_owned(),
                         kind: Kind::Unknown,
                         totals: group.totals.clone(),
                         ttft: ttft_of(index),
+                        folded: false,
                     },
                     UsageGroupKey::RolledUp => Entry {
                         label: "Rolled up".to_owned(),
                         kind: Kind::RolledUp,
                         totals: group.totals.clone(),
                         ttft: ttft_of(index),
+                        folded: false,
                     },
                 })
                 .collect(),
@@ -387,6 +392,7 @@ impl AnalysisData {
                         kind: Kind::Named,
                         totals: model.totals.clone(),
                         ttft: analysis.models.ttft.get(index).copied().flatten(),
+                        folded: false,
                     })
                     .collect(),
                 omitted: analysis.models.omitted,
@@ -423,6 +429,7 @@ impl AnalysisData {
                 kind: Kind::Named,
                 totals: omitted_totals,
                 ttft: None,
+                folded: true,
             });
         }
         let mut special = special;
@@ -475,6 +482,7 @@ impl AnalysisData {
                 kind: Kind::Named,
                 totals: rest,
                 ttft: None,
+                folded: true,
             };
             rows.push(row(
                 other,
@@ -508,34 +516,52 @@ impl AnalysisData {
     /// The rows of the table grouped by `dimension`.
     pub(super) fn rows(&self, dimension: Dimension, names: &Names<'_>) -> Vec<TableRow> {
         if dimension.is_time() {
-            let mut groups: BTreeMap<String, UsageTotals> = BTreeMap::new();
-            for (day, totals) in &self.listed {
-                let key = match dimension {
-                    Dimension::Week => format!("Week of {}", day.week_start()),
-                    Dimension::Month => day.month_label(),
-                    _ => day.to_string(),
-                };
-                add(groups.entry(key).or_default(), totals);
-            }
-            // A day has its own percentile; a week or a month would have to combine them, which
-            // is not a percentile, so only a day row has one.
-            let by_day: BTreeMap<&str, TtftQuantiles> = self
-                .analysis
-                .latency
-                .days
+            // Each row has the percentile of the requests of its own span, which the host ranked
+            // together: a week or a month is not the combination of its days' percentiles.
+            let latency = &self.analysis.latency;
+            let no_spans = Vec::new();
+            let ranked = match dimension {
+                Dimension::Week => &latency.weeks,
+                Dimension::Month => &latency.months,
+                _ => &no_spans,
+            };
+            let by_start: BTreeMap<&str, TtftQuantiles> = ranked
                 .iter()
-                .map(|day| (day.day.as_str(), day.ttft))
+                .map(|span| (span.start.as_str(), span.ttft))
+                .chain(
+                    latency
+                        .days
+                        .iter()
+                        .filter(|_| dimension == Dimension::Day)
+                        .map(|day| (day.day.as_str(), day.ttft)),
+                )
                 .collect();
+            // Label -> (the span's starting day, its totals).
+            let mut groups: BTreeMap<String, (String, UsageTotals)> = BTreeMap::new();
+            for (day, totals) in &self.listed {
+                let (key, start) = match dimension {
+                    Dimension::Week => (
+                        format!("Week of {}", day.week_start()),
+                        day.week_start().to_string(),
+                    ),
+                    Dimension::Month => (day.month_label(), day.month_start().to_string()),
+                    _ => (day.to_string(), day.to_string()),
+                };
+                add(
+                    &mut groups
+                        .entry(key)
+                        .or_insert_with(|| (start, UsageTotals::default()))
+                        .1,
+                    totals,
+                );
+            }
             return groups
                 .into_iter()
                 .rev()
-                .map(|(label, totals)| TableRow {
+                .map(|(label, (start, totals))| TableRow {
                     cells: with_p95(
                         cells_on(&totals, self.basis),
-                        by_day
-                            .get(label.as_str())
-                            .copied()
-                            .filter(|_| dimension == Dimension::Day),
+                        by_start.get(start.as_str()).copied(),
                     ),
                     label,
                     children: Vec::new(),
@@ -559,7 +585,10 @@ impl AnalysisData {
                 let mut children = models.remove(entry.label.as_str()).unwrap_or_default();
                 children.sort_by(|a, b| cost_order(self.basis, (&a.0, &a.1), (&b.0, &b.1)));
                 TableRow {
-                    cells: with_p95(cells_on(&entry.totals, self.basis), entry.ttft),
+                    cells: UsageCells {
+                        p95_folded: entry.folded,
+                        ..with_p95(cells_on(&entry.totals, self.basis), entry.ttft)
+                    },
                     children: children
                         .iter()
                         .filter(|_| providers)
@@ -609,7 +638,7 @@ impl AnalysisData {
         let mut notes = Vec::new();
         if matches!(dimension, Dimension::Week | Dimension::Month) {
             notes.push(
-                "p95 TTFT is not shown for weeks and months: percentiles of days cannot be combined, only the Total row ranks the whole period."
+                "A week or a month ranks its own retained requests together; a span with none is blank."
                     .to_owned(),
             );
         }

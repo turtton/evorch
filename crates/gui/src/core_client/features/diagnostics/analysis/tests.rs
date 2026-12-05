@@ -1,7 +1,7 @@
 use super::*;
 use workbench_protocol::namespaces::diagnostics::{
     CurrentCost, LatencyPoint, TtftQuantiles, UsageDay, UsageDayLatency, UsageGroup, UsageLatency,
-    UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups, UsageRange,
+    UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups, UsageRange, UsageSpanLatency,
 };
 
 fn totals(requests: u64, recorded: u64, current: u64) -> UsageTotals {
@@ -157,9 +157,18 @@ fn analysis() -> UsageAnalysis {
             }],
             scatter_population: 2,
             scatter: vec![LatencyPoint(100, 900), LatencyPoint(2_000, 7_000)],
+            weeks: vec![span("2026-10-12", quantiles(5, 350, 1_200))],
+            months: vec![span("2026-10-01", quantiles(5, 350, 1_200))],
         },
         rolled_up_requests_excluded: 0,
         older_requests_excluded: 0,
+    }
+}
+
+fn span(start: &str, ttft: TtftQuantiles) -> UsageSpanLatency {
+    UsageSpanLatency {
+        start: start.into(),
+        ttft,
     }
 }
 
@@ -494,8 +503,8 @@ fn p95s(rows: &[TableRow]) -> Vec<(String, Option<u64>)> {
 
 // Given: days where only some have a ranked request, and groups with and without one
 // Then: a day row, a group row and the Total row carry the p95 of their own requests and how many
-//       were ranked; a week or a month is blank (daily percentiles cannot be combined) and so is a
-//       group nothing was observed in; the Total is the period's, not the days' average
+//       were ranked; a group nothing was observed in is blank; the Total is the period's, not the
+//       days' average
 #[test]
 fn the_table_reads_the_p95_of_a_day_a_group_and_the_period_and_blanks_what_cannot_be_ranked() {
     let cache = Cache::default();
@@ -521,15 +530,6 @@ fn the_table_reads_the_p95_of_a_day_a_group_and_the_period_and_blanks_what_canno
         "a day nothing ranked is blank, not zero"
     );
     assert_eq!(days[0].cells.ttft_ranked, 3);
-    for dimension in [Dimension::Week, Dimension::Month] {
-        assert!(
-            data.rows(dimension, &names)
-                .iter()
-                .all(|row| row.cells.ttft_p95_ms.is_none()),
-            "{dimension:?} would have to combine daily percentiles"
-        );
-    }
-
     let providers = data.rows(Dimension::Provider, &names);
     assert_eq!(p95s(&providers), [("p".into(), Some(2_000))]);
     let models = data.rows(Dimension::Model, &names);
@@ -558,8 +558,56 @@ fn the_table_reads_the_p95_of_a_day_a_group_and_the_period_and_blanks_what_canno
     assert_ne!(total.ttft_p95_ms, Some(average_of_days));
 }
 
+// Given: two days of one week and one month whose requests, ranked together, have a p95 that is not
+//        the mean of the two daily p95s, and an older week and month nothing was ranked in
+// Then: the week and the month rows carry the p95 the host ranked over their own requests and how
+//       many, the older ones are blank (not zero, not a mean of days)
+#[test]
+fn a_week_and_a_month_read_the_p95_of_their_own_requests_not_the_mean_of_their_days() {
+    let cache = Cache::default();
+    let names = Names(&cache);
+    let mut spread = analysis();
+    spread.days = vec![
+        day("2026-09-30", totals(1, 0, 0)),
+        day("2026-10-13", totals(1, 0, 0)),
+        day("2026-10-14", totals(2, 0, 0)),
+    ];
+    spread.latency.days = vec![
+        UsageDayLatency {
+            day: "2026-10-13".into(),
+            ttft: quantiles(4, 50, 100),
+        },
+        UsageDayLatency {
+            day: "2026-10-14".into(),
+            ttft: quantiles(3, 300, 900),
+        },
+    ];
+    spread.latency.weeks = vec![span("2026-10-12", quantiles(7, 300, 1_200))];
+    spread.latency.months = vec![span("2026-10-01", quantiles(7, 300, 1_200))];
+    let data = AnalysisData::new(spread, CostBasis::Recorded);
+
+    let mean_of_days = (100 + 900) / 2;
+    for (dimension, ranked_label, blank_label) in [
+        (Dimension::Week, "Week of 2026-10-12", "Week of 2026-09-28"),
+        (Dimension::Month, "2026-10", "2026-09"),
+    ] {
+        let rows = data.rows(dimension, &names);
+        assert_eq!(
+            p95s(&rows),
+            [
+                (ranked_label.into(), Some(1_200)),
+                (blank_label.into(), None)
+            ],
+            "{dimension:?}"
+        );
+        assert_ne!(rows[0].cells.ttft_p95_ms, Some(mean_of_days));
+        assert_eq!(rows[0].cells.ttft_ranked, 7);
+        assert_eq!(rows[1].cells.ttft_ranked, 0);
+    }
+}
+
 // Given: more first-token observations than the percentiles rank, and a week grouping
-// Then: the notes say that the rest are in rolled-up days and that a week has no p95
+// Then: the notes say that the rest are in rolled-up days and what a week or a month ranks
 #[test]
 fn the_p95_notes_say_what_is_not_ranked() {
     let mut data = analysis();
@@ -569,7 +617,7 @@ fn the_p95_notes_say_what_is_not_ranked() {
     assert_eq!(data.p95_note(Dimension::Day), None);
     assert!(
         data.p95_note(Dimension::Week)
-            .is_some_and(|note| note.contains("weeks and months"))
+            .is_some_and(|note| note.contains("A week or a month ranks"))
     );
 
     let mut older = analysis();

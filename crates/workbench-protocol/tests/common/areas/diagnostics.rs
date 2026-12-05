@@ -199,6 +199,8 @@ pub fn samples() -> AreaSamples {
                         "days": [{"day": "2026-01-07", "totals": priced_totals()}]}],
                     "latency": {"period": {"samples": 2, "p50_ms": 800, "p95_ms": 1600},
                         "days": [{"day": "2026-01-07", "ttft": {"samples": 2, "p50_ms": 800, "p95_ms": 1600}}],
+                        "weeks": [{"start": "2026-01-05", "ttft": {"samples": 2, "p50_ms": 800, "p95_ms": 1600}}],
+                        "months": [{"start": "2026-01-01", "ttft": {"samples": 2, "p50_ms": 800, "p95_ms": 1600}}],
                         "scatter_population": 2, "scatter": [[800, 4000], [1600, 9000]]},
                     "matrix": {"projects": [{"value": "project-1"}, "unknown"],
                         "models": [{"provider": "openai", "model": "gpt"}],

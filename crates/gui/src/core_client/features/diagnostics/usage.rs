@@ -98,6 +98,7 @@ pub(super) fn cells_on(totals: &UsageTotals, basis: CostBasis) -> UsageCells {
             .filter(|_| totals.duration_sum_ms > 0),
         ttft_p95_ms: None,
         ttft_ranked: 0,
+        p95_folded: false,
     }
 }
 

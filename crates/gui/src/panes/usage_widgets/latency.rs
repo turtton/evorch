@@ -63,6 +63,9 @@ pub fn percentile_chart(ui: &mut Ui, id: &str, first: LocalDay, days: &[Option<Q
     });
     let plot = day_plot(id, first, 190.0)
         .include_y(0.0)
+        // Both ends of the period, so that a gap at either end keeps the span of the other charts.
+        .include_x(0.0)
+        .include_x(days.len().saturating_sub(1) as f64)
         .show_x(false)
         .show_y(false)
         .label_formatter(|_| None)

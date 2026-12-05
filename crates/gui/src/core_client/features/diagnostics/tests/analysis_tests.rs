@@ -2,9 +2,11 @@
 //! drawn, shows the distribution, the trend and the Project x Model cells of that one answer,
 //! and keeps the old Breakdown as its Table with the dimensions the summary does not carry.
 use super::*;
+use crate::model::local_day::LocalDay;
 use workbench_protocol::namespaces::diagnostics::{
     LatencyPoint, TtftQuantiles, UsageAnalysis, UsageDayLatency, UsageGroup, UsageGroupKey,
     UsageGroups, UsageLatency, UsageMatrix, UsageModelDays, UsageModelGroups, UsageModelRef,
+    UsageSpanLatency,
 };
 
 /// A label that the ranking, the chart legends and the matrix may each draw.
@@ -69,6 +71,7 @@ fn latency_of(summary: &UsageSummary) -> UsageLatency {
             LatencyPoint(500, 4_000),
             LatencyPoint(2_300, 9_000),
         ],
+        ..UsageLatency::default()
     }
 }
 
@@ -655,22 +658,43 @@ fn ranked_latency(analysis: &mut UsageAnalysis) {
         })
         .collect::<Vec<_>>();
     points.sort_by_key(|point| (point.0, point.1));
+    let days: Vec<UsageDayLatency> = analysis
+        .days
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 3)
+        .map(|(index, day)| UsageDayLatency {
+            day: day.day.clone(),
+            ttft: quantiles(
+                700 + index as u32 * 90,
+                430 + index as u32 * 35,
+                1_700 + index as u32 * 240,
+            ),
+        })
+        .collect();
+    // A week or a month ranks its own requests together; here it is only made to look like one.
+    let spans = |start: fn(LocalDay) -> LocalDay| -> Vec<UsageSpanLatency> {
+        let mut spans: Vec<UsageSpanLatency> = Vec::new();
+        for day in &days {
+            let begins = start(LocalDay::parse(&day.day).unwrap()).to_string();
+            match spans.last_mut() {
+                Some(span) if span.start == begins => {
+                    span.ttft.samples += day.ttft.samples;
+                    span.ttft.p95_ms = span.ttft.p95_ms.max(day.ttft.p95_ms);
+                }
+                _ => spans.push(UsageSpanLatency {
+                    start: begins,
+                    ttft: day.ttft,
+                }),
+            }
+        }
+        spans
+    };
     analysis.latency = UsageLatency {
         period: Some(quantiles(5_816, 520, 2_480)),
-        days: analysis
-            .days
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != 3)
-            .map(|(index, day)| UsageDayLatency {
-                day: day.day.clone(),
-                ttft: quantiles(
-                    700 + index as u32 * 90,
-                    430 + index as u32 * 35,
-                    1_700 + index as u32 * 240,
-                ),
-            })
-            .collect(),
+        weeks: spans(LocalDay::week_start),
+        months: spans(LocalDay::month_start),
+        days,
         scatter_population: 5_816,
         scatter: points,
     };
@@ -745,6 +769,13 @@ fn the_latency_section_the_scatter_hover_and_the_ttft_columns_are_drawn_at_both_
         screen.get_by_role_and_label(Role::Button, "Table").click();
         steps(&mut screen);
         capture(&mut screen, &format!("table-latency-{width}"));
+
+        pick(&mut screen, 1, "Week");
+        steps(&mut screen);
+        capture(&mut screen, &format!("table-latency-week-{width}"));
+        pick(&mut screen, 1, "Month");
+        steps(&mut screen);
+        capture(&mut screen, &format!("table-latency-month-{width}"));
         assert_english(&screen);
     }
 }

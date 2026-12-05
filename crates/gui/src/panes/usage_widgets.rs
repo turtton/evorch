@@ -417,6 +417,8 @@ pub struct UsageCells {
     /// many were ranked. Only the Analysis table fills them; rolled-up days are not ranked.
     pub ttft_p95_ms: Option<u64>,
     pub ttft_ranked: u64,
+    /// The row folds several groups together (Other), whose percentiles cannot be combined.
+    pub p95_folded: bool,
 }
 
 impl UsageCells {
@@ -732,8 +734,11 @@ fn p95_hint(cells: &UsageCells) -> String {
             "Nearest-rank p95 of {} retained requests; {} observed a first-token time in all.",
             cells.ttft_ranked, cells.ttft_count
         ),
+        None if cells.p95_folded => {
+            "Not shown: this row folds several groups together, and percentiles of groups cannot be combined.".to_owned()
+        }
         None if cells.ttft_count > 0 => format!(
-            "No percentile: the {} observations are in rolled-up days (or in a week or month, which do not combine daily percentiles).",
+            "No percentile: none of the {} observations has a retained request to rank (rolled-up days keep only a sum and a count).",
             cells.ttft_count
         ),
         None => "No request observed a first-token time.".to_owned(),
@@ -827,9 +832,15 @@ pub fn overview_tiles_over(
                 format!("{} of {} requests", total.ttft_count, total.requests),
                 format!(
                     "avg duration {} · {} requests",
-                    total
-                        .duration_ms
-                        .map_or_else(|| "—".into(), |ms| crate::format::latency(ms as f64)),
+                    total.duration_ms.map_or_else(
+                        || "—".into(),
+                        |ms| if ms == 0 {
+                            // A real sum under one request-millisecond: not the same as no duration.
+                            "<1ms".to_owned()
+                        } else {
+                            crate::format::latency(ms as f64)
+                        }
+                    ),
                     total.requests
                 ),
             ],
@@ -1075,6 +1086,7 @@ mod tests {
             duration_ms: None,
             ttft_p95_ms: None,
             ttft_ranked: 0,
+            p95_folded: false,
         }
     }
 
@@ -1405,6 +1417,23 @@ mod tests {
             tiles[3].extra,
             ["3 of 4 requests", "avg duration 3.2s · 4 requests"]
         );
+        // A real sum below one request-millisecond is not the same as no duration at all.
+        let tiny = UsageCells {
+            duration_ms: Some(0),
+            ..total
+        };
+        assert_eq!(
+            overview_tiles_over(&tiny, &[], 1, "Cost")[3].extra[1],
+            "avg duration <1ms · 4 requests"
+        );
+        let none = UsageCells {
+            duration_ms: None,
+            ..total
+        };
+        assert_eq!(
+            overview_tiles_over(&none, &[], 1, "Cost")[3].extra[1],
+            "avg duration — · 4 requests"
+        );
     }
 
     #[test]
@@ -1432,7 +1461,23 @@ mod tests {
             ttft_count: 9,
             ..none
         };
-        assert!(p95_hint(&in_rolled_up_days).contains("9 observations are in rolled-up days"));
+        assert!(
+            p95_hint(&in_rolled_up_days)
+                .contains("none of the 9 observations has a retained request"),
+            "{}",
+            p95_hint(&in_rolled_up_days)
+        );
+        let folded = UsageCells {
+            p95_folded: true,
+            ttft_count: 9,
+            ..none
+        };
+        let hint = p95_hint(&folded);
+        assert!(hint.contains("folds several groups"), "{hint}");
+        assert!(
+            !hint.contains("rolled-up"),
+            "a folded row is not a rolled-up one: {hint}"
+        );
         assert!(p95_hint(&none).contains("No request observed"));
     }
 }

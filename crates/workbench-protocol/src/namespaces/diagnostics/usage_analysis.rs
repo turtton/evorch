@@ -38,6 +38,12 @@ pub const MAX_ANALYSIS_MATRIX_COLUMNS: usize = 16;
 /// Most points of the TTFT-vs-duration scatter. When more requests qualify, the same
 /// requests are always drawn (see [`UsageLatency::scatter`]).
 pub const MAX_LATENCY_POINTS: usize = 2_000;
+/// Most weeks and months whose percentiles an analysis lists: the newest ones. The 400 days an
+/// analysis lists cover at most 58 weeks and 14 months when they are consecutive, so these leave
+/// room; only a ledger with long gaps has older spans without a figure. They are bounded because
+/// the largest answer must fit one wire frame.
+pub const MAX_LATENCY_WEEKS: usize = 64;
+pub const MAX_LATENCY_MONTHS: usize = 18;
 
 /// The analysis of a period. It is its own read operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +164,16 @@ pub struct UsageDayLatency {
     pub ttft: TtftQuantiles,
 }
 
+/// A week or a month of the latency: the percentiles over the requests of that span alone, ranked
+/// together (a percentile of the days could not be combined into one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSpanLatency {
+    /// The local `YYYY-MM-DD` the span starts on: the Monday of a week, the 1st of a month.
+    pub start: String,
+    pub ttft: TtftQuantiles,
+}
+
 /// A request: its first-token time and its whole duration, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyPoint(pub u32, pub u32);
@@ -178,6 +194,11 @@ pub struct UsageLatency {
     /// The days that have an observation, oldest first; at most [`super::MAX_USAGE_DAYS`] (the
     /// newest).
     pub days: Vec<UsageDayLatency>,
+    /// As `days`, for the weeks (starting on Monday) and the months of the retained requests
+    /// within the days the analysis lists; at most [`MAX_LATENCY_WEEKS`] and
+    /// [`MAX_LATENCY_MONTHS`] (the newest). A span without a retained observation is absent.
+    pub weeks: Vec<UsageSpanLatency>,
+    pub months: Vec<UsageSpanLatency>,
     /// How many requests qualify for the scatter: the retained ones with an observed
     /// first-token time and a duration.
     pub scatter_population: u32,
@@ -263,6 +284,12 @@ impl UsageLatency {
         for day in &self.days {
             check_line("day", &day.day, 16, false)?;
             day.ttft.validate()?;
+        }
+        check_count("latency weeks", self.weeks.len(), MAX_LATENCY_WEEKS)?;
+        check_count("latency months", self.months.len(), MAX_LATENCY_MONTHS)?;
+        for span in self.weeks.iter().chain(&self.months) {
+            check_line("span start", &span.start, 16, false)?;
+            span.ttft.validate()?;
         }
         check_count("scatter", self.scatter.len(), MAX_LATENCY_POINTS)?;
         if self.scatter.len() != (self.scatter_population as usize).min(MAX_LATENCY_POINTS) {

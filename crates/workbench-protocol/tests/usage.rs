@@ -331,7 +331,8 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
             "purposes": groups,
             "models": {"models": [], "omitted": 0, "omitted_totals": totals},
             "model_days": [], "model_days_from": "",
-            "latency": {"period": null, "days": [], "scatter_population": 0, "scatter": []},
+            "latency": {"period": null, "days": [], "weeks": [], "months": [],
+                "scatter_population": 0, "scatter": []},
             "matrix": {"projects": ["unknown"], "models": [],
                 "cells": [totals], "other_projects": [],
                 "projects_omitted": 0, "models_omitted": 0}}))
@@ -391,7 +392,8 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
 fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
     use serde_json::json;
     use workbench_protocol::namespaces::diagnostics::{
-        LatencyPoint, MAX_LATENCY_POINTS, TtftQuantiles, UsageAnalysis, UsageDayLatency,
+        LatencyPoint, MAX_LATENCY_MONTHS, MAX_LATENCY_POINTS, MAX_LATENCY_WEEKS, TtftQuantiles,
+        UsageAnalysis, UsageDayLatency, UsageSpanLatency,
     };
 
     let totals = json!({"requests": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0,
@@ -406,7 +408,8 @@ fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
             "purposes": groups,
             "models": {"models": [], "omitted": 0, "omitted_totals": totals},
             "model_days": [], "model_days_from": "",
-            "latency": {"period": null, "days": [], "scatter_population": 0, "scatter": []},
+            "latency": {"period": null, "days": [], "weeks": [], "months": [],
+                "scatter_population": 0, "scatter": []},
             "matrix": {"projects": [], "models": [], "cells": [], "other_projects": [],
                 "projects_omitted": 0, "models_omitted": 0}}))
         .unwrap()
@@ -426,11 +429,20 @@ fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
         day: "2026-01-07".into(),
         ttft: quantiles(3, 100, 900),
     }];
+    shaped.latency.weeks = vec![UsageSpanLatency {
+        start: "2026-01-05".into(),
+        ttft: quantiles(3, 100, 900),
+    }];
+    shaped.latency.months = shaped.latency.weeks.clone();
     shaped.latency.scatter_population = 2;
     shaped.latency.scatter = vec![LatencyPoint(120, 800), LatencyPoint(950, 4_000)];
     shaped.validate().unwrap();
     let wire = serde_json::to_value(&shaped.latency).unwrap();
     assert_eq!(wire["scatter"], json!([[120, 800], [950, 4000]]));
+    assert_eq!(
+        wire["weeks"],
+        json!([{"start": "2026-01-05", "ttft": {"samples": 3, "p50_ms": 100, "p95_ms": 900}}])
+    );
     assert_eq!(
         wire["period"],
         json!({"samples": 3, "p50_ms": 100, "p95_ms": 900})
@@ -442,6 +454,25 @@ fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
     let mut inverted = shaped.clone();
     inverted.latency.days[0].ttft = quantiles(3, 900, 100);
     assert!(inverted.validate().is_err(), "p50 does not exceed p95");
+
+    let mut span = shaped.clone();
+    span.latency.weeks[0].ttft = quantiles(3, 900, 100);
+    assert!(span.validate().is_err(), "a week ranks like a day");
+    let mut many = shaped.clone();
+    many.latency.weeks = vec![many.latency.weeks[0].clone(); MAX_LATENCY_WEEKS];
+    many.latency.months = vec![many.latency.months[0].clone(); MAX_LATENCY_MONTHS];
+    many.validate().unwrap();
+    many.latency.weeks.push(many.latency.weeks[0].clone());
+    assert!(
+        many.validate().is_err(),
+        "at most {MAX_LATENCY_WEEKS} weeks"
+    );
+    many.latency.weeks.pop();
+    many.latency.months.push(many.latency.months[0].clone());
+    assert!(
+        many.validate().is_err(),
+        "at most {MAX_LATENCY_MONTHS} months"
+    );
 
     let mut counted = shaped.clone();
     counted.latency.scatter_population = 5;
