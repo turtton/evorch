@@ -41,9 +41,8 @@ async fn host_provider_refuses_an_invalid_queued_image_before_releasing_the_resu
     boundary_host::product_queued_invalid_image_refusal().await;
 }
 
-// TODO(b2-replan): Assign the compaction PR that replaces the failed boundary with B and N.
 #[tokio::test(flavor = "multi_thread")]
-async fn host_manual_compaction_does_not_reach_the_sdk() {
+async fn host_manual_compaction_replaces_the_session_and_opens_the_new_one_with_b() {
     boundary_host::product_manual_compaction().await;
 }
 

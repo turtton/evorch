@@ -13,6 +13,28 @@ use crate::stream::DeltaStream;
 /// ならない (コンパイル時検証は本モジュール末尾の定数アサーションが担う)。
 /// 認証情報は各メソッドの引数としてリクエストごとに注入され、
 /// クライアントの状態として保持しない。
+/// Staging of a candidate session for a host-summary boundary (ADR 0048 b2), before the host commits
+/// the checkpoint it replaces the history with.
+#[async_trait]
+pub trait SummaryBoundaryHost: Send + Sync {
+    /// Verifies that the run's session holds exactly `before` (the host conversation before the
+    /// checkpoint, without its instructions) and that `request` (the next request, carrying the
+    /// conversation after the checkpoint) can be delivered to a session that holds nothing;
+    /// stops the old session kill-first and confirms it gone; and starts a candidate on a new ID
+    /// that holds the run's slot. Nothing is sent to the candidate. A refusal before the old
+    /// session is stopped leaves it as it was.
+    ///
+    /// # Errors
+    /// The boundary is not a compaction of this run, the old session or its record does not match
+    /// `before`, or the candidate could not be started.
+    async fn stage_summary_boundary(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &crate::sdk_boundary::SdkBoundary,
+    ) -> Result<crate::provider::claude_agent_sdk::StagedCandidate, ProviderError>;
+}
+
 #[async_trait]
 pub trait ProviderClient: Send + Sync {
     /// Resolve a candidate scope. Send validates again against its own auth lease.
@@ -72,6 +94,13 @@ pub trait ProviderClient: Send + Sync {
     /// それ以外の wire はこのブロックを捨てるかエラーにするため、送る前に要約し直す。
     fn replays_compaction(&self) -> bool {
         self.compactor().is_some()
+    }
+
+    /// The resident SDK backend's staging of a session for a host-summary boundary. `None` for every other
+    /// provider: only a request actually served by that backend can have its history replaced once
+    /// by a host checkpoint.
+    fn summary_boundary_host(&self) -> Option<&dyn SummaryBoundaryHost> {
+        None
     }
 
     /// このクライアントが対応する機能フラグを返す。

@@ -218,6 +218,33 @@ impl AgentModel for SwitchableModel {
         self.current().admit(invocation, role).await
     }
 
+    async fn sdk_summary_destination(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        tools: &[ToolSpec],
+    ) -> Result<bool, RuntimeError> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), tools);
+        current
+            .sdk_summary_destination(invocation, role, &tools)
+            .await
+    }
+
+    async fn prepare_sdk_boundary(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), request.tools);
+        current
+            .prepare_sdk_boundary(crate::SdkBoundaryRequest {
+                tools: &tools,
+                ..request
+            })
+            .await
+    }
+
     async fn compact_context(
         &self,
         invocation: &AgentInvocationContext,
