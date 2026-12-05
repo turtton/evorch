@@ -1,0 +1,542 @@
+//! The durable record of a summary boundary that has begun to replace a run's session (ADR
+//! 0048 b2, S2-F1): written before anything is stopped, removed only once what it protects is
+//! settled.
+//!
+//! It exists for what happens between the old session's kill and the host's commit. A session
+//! that was killed can be resumed only from a completed copy; one that was killed with a tool
+//! call waiting has none, and the run can go on only through the boundary it was killed for.
+//! The record therefore names that boundary (its checkpoint, the host messages it replaces and
+//! the digests of both sides), says whether the old copy could resume, and holds the identity
+//! of the old process tree: the core that reads it again after a restart has lost its pin on
+//! the namespace init (a pin lives in the process), so a new launch for the run goes on only
+//! if every recorded process is observed not to run.
+//!
+//! An unreadable record refuses its run alone, with a diagnostic; it never stops another run.
+
+use std::io::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    convert,
+    session::{ProcId, ProcSource},
+    store::{self, Binding, RunDir},
+};
+
+const INTENT_FORMAT: u32 = 1;
+const INTENT_FILE: &str = "intent.json";
+
+/// A process of the host: PID and start time, so that a reused PID is another process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Proc {
+    pub pid: u32,
+    pub start: u64,
+}
+
+impl From<ProcId> for Proc {
+    fn from(id: ProcId) -> Self {
+        Self {
+            pid: id.pid,
+            start: id.start,
+        }
+    }
+}
+
+impl From<Proc> for ProcId {
+    fn from(proc: Proc) -> Self {
+        Self {
+            pid: proc.pid,
+            start: proc.start,
+        }
+    }
+}
+
+/// The old session's processes, as recorded before the kill (and refreshed if the kill could
+/// not be confirmed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TreeRecord {
+    pub root: Option<Proc>,
+    /// The init of the bridge's PID namespace: when it is gone, so is everything in the namespace.
+    pub init: Option<Proc>,
+    pub members: Vec<Proc>,
+}
+
+impl TreeRecord {
+    pub(super) fn of(taken: Option<(ProcId, Option<ProcId>, Vec<ProcId>)>) -> Self {
+        taken.map_or_else(Self::default, |(root, init, members)| Self {
+            root: Some(root.into()),
+            init: init.map(Into::into),
+            members: members.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    fn all(&self) -> Vec<Proc> {
+        let mut all: Vec<Proc> = self.root.into_iter().chain(self.init).collect();
+        for member in &self.members {
+            if !all.contains(member) {
+                all.push(*member);
+            }
+        }
+        all
+    }
+}
+
+/// What makes two boundaries the same: the checkpoint, the host messages it replaced and the
+/// projection the new session starts from, each by digest. Input confirmed after the cut stays
+/// outside it: it follows both sides as a tail, and reaches the new session once, in its
+/// first request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct IntentKey {
+    pub checkpoint: String,
+    /// The number of host messages before the checkpoint, and their digest.
+    pub cut: usize,
+    pub before_digest: String,
+    /// The number of messages the new session starts from, and their digest.
+    pub after_len: usize,
+    pub after_digest: String,
+}
+
+fn digest_of(messages: &[&crate::Message]) -> String {
+    let contents: Vec<String> = messages
+        .iter()
+        .map(|message| convert::content_digest(message))
+        .collect();
+    store::fingerprint(&contents)
+}
+
+impl IntentKey {
+    pub(super) fn of(
+        checkpoint: &str,
+        before: &[&crate::Message],
+        after: &[&crate::Message],
+    ) -> Self {
+        Self {
+            checkpoint: checkpoint.to_owned(),
+            cut: before.len(),
+            before_digest: digest_of(before),
+            after_len: after.len(),
+            after_digest: digest_of(after),
+        }
+    }
+
+    /// Whether the conversations now are this boundary's, possibly followed by input confirmed
+    /// since: the same checkpoint over the same cut, and the same projection from it.
+    pub(super) fn covers(
+        &self,
+        checkpoint: &str,
+        before: &[&crate::Message],
+        after: &[&crate::Message],
+    ) -> bool {
+        !self.checkpoint.is_empty()
+            && self.cut > 0
+            && self.after_len > 0
+            && self.checkpoint == checkpoint
+            && before.len() >= self.cut
+            && digest_of(&before[..self.cut]) == self.before_digest
+            && after.len() >= self.after_len
+            && digest_of(&after[..self.after_len]) == self.after_digest
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Intent {
+    format: u32,
+    pub run_id: String,
+    pub boundary_id: String,
+    pub key: IntentKey,
+    /// The session that was replaced, and the calls it still waited on.
+    pub old_session: Option<String>,
+    pub old_pending: Vec<String>,
+    /// The old session's copy is a completed one: a resume of it under the same ID is possible
+    /// (no call waited, and an SDK position was confirmed).
+    pub resumable: bool,
+    pub tree: TreeRecord,
+}
+
+impl Intent {
+    pub(super) fn new(
+        run_id: &str,
+        boundary_id: &str,
+        key: IntentKey,
+        old: Option<(&str, &[String], bool)>,
+        tree: TreeRecord,
+    ) -> Self {
+        Self {
+            format: INTENT_FORMAT,
+            run_id: run_id.to_owned(),
+            boundary_id: boundary_id.to_owned(),
+            key,
+            old_session: old.map(|(session, _, _)| session.to_owned()),
+            old_pending: old
+                .map(|(_, pending, _)| pending.to_vec())
+                .unwrap_or_default(),
+            resumable: old.is_some_and(|(_, _, resumable)| resumable),
+            tree,
+        }
+    }
+}
+
+/// The error an I/O or a parse failure was, kept as the source of the refusal. Two causes are equal
+/// when they say the same, which is all a comparison of refusals needs.
+#[derive(Debug, Clone)]
+pub(super) struct Cause(std::sync::Arc<dyn std::error::Error + Send + Sync>);
+
+impl Cause {
+    fn new(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(error))
+    }
+}
+
+impl std::fmt::Display for Cause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Cause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl PartialEq for Cause {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{}", self.0) == format!("{}", other.0)
+    }
+}
+
+impl Eq for Cause {}
+
+/// Why a run cannot go on with a new launch while its boundary is unsettled. Each case is its
+/// own variant: what the host does next never depends on the wording.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(super) enum IntentRefusal {
+    #[error("the boundary record {path} cannot be read: {source}")]
+    Unreadable { path: String, source: Cause },
+    #[error("the boundary record {path} cannot be parsed: {source}")]
+    Unparsable { path: String, source: Cause },
+    #[error(
+        "the boundary record {path} is of another format ({found}, this build reads {expected})"
+    )]
+    OtherFormat {
+        path: String,
+        found: u32,
+        expected: u32,
+    },
+    #[error("the boundary record could not be saved: {0}")]
+    NotSaved(#[source] Cause),
+    #[error(
+        "the boundary record {path} names no {what}, so it cannot be told which boundary it is"
+    )]
+    Incomplete { path: String, what: &'static str },
+    #[error(
+        "nothing is recorded that proves the old session's processes ended (the bridge's own process or its namespace init is missing), so no new session is started"
+    )]
+    TreeUnrecorded,
+    #[error("{} process(es) of the old session still run ({}), so no new session is started", .0.len(), listed(.0))]
+    TreeStillRunning(Vec<Proc>),
+    #[error("the old session's processes cannot be observed ({0}), so no new session is started")]
+    TreeUnobservable(String),
+    #[error(
+        "the session of boundary {boundary_id} (checkpoint {checkpoint}) was stopped while it waited on tool calls, and its boundary is not complete: the run goes on only by completing that boundary"
+    )]
+    Held {
+        boundary_id: String,
+        checkpoint: String,
+    },
+    #[error("the boundary asked for is not the unfinished one (checkpoint {held}): {detail}")]
+    Mismatch { held: String, detail: String },
+}
+
+fn listed(procs: &[Proc]) -> String {
+    procs
+        .iter()
+        .map(|proc| format!("{}@{}", proc.pid, proc.start))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl RunDir {
+    fn intent_path(&self) -> std::path::PathBuf {
+        self.0.join(INTENT_FILE)
+    }
+
+    /// Reads the record. `Ok(None)` is "no record"; one that cannot be read or parsed refuses
+    /// this run alone.
+    pub(super) fn read_intent(&self) -> Result<Option<Intent>, IntentRefusal> {
+        let path = self.intent_path();
+        let shown = path.display().to_string();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(IntentRefusal::Unreadable {
+                    path: shown,
+                    source: Cause::new(error),
+                });
+            }
+        };
+        let intent: Intent =
+            serde_json::from_slice(&bytes).map_err(|error| IntentRefusal::Unparsable {
+                path: shown.clone(),
+                source: Cause::new(error),
+            })?;
+        if intent.format != INTENT_FORMAT {
+            return Err(IntentRefusal::OtherFormat {
+                path: shown,
+                found: intent.format,
+                expected: INTENT_FORMAT,
+            });
+        }
+        // A key over nothing would match any conversation (the digest of an empty list is
+        // one value like any other): such a record is not the record of a boundary.
+        let empty = |what| IntentRefusal::Incomplete {
+            path: shown.clone(),
+            what,
+        };
+        if intent.key.checkpoint.is_empty() {
+            return Err(empty("checkpoint"));
+        }
+        if intent.key.cut == 0 {
+            return Err(empty("cut (the host messages it replaces)"));
+        }
+        if intent.key.after_len == 0 {
+            return Err(empty(
+                "projection (the messages the new session starts from)",
+            ));
+        }
+        Ok(Some(intent))
+    }
+
+    /// Replaces the record atomically and durably: a reader sees the old one or the new one, and
+    /// a kill that follows this write finds it on disk.
+    pub(super) fn write_intent(&self, intent: &Intent) -> Result<(), IntentRefusal> {
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.0)?;
+            let tmp = self.0.join(format!("{INTENT_FILE}.tmp"));
+            let bytes = serde_json::to_vec_pretty(intent).map_err(std::io::Error::other)?;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, self.intent_path())?;
+            std::fs::File::open(&self.0)?.sync_all()
+        };
+        write().map_err(|error| IntentRefusal::NotSaved(Cause::new(error)))
+    }
+
+    pub(super) fn clear_intent(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.intent_path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What one look at a recorded process finds. Three outcomes, never two: it runs, it does not
+/// run (gone, a zombie, or its PID is another process now), or it cannot be observed.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Running,
+    NotRunning,
+    Unobservable(String),
+}
+
+fn look(source: &dyn ProcSource, proc: Proc) -> Seen {
+    match source.stat_recorded(proc.pid) {
+        Ok(None) => Seen::NotRunning,
+        Ok(Some(stat)) if stat.start != proc.start || stat.is_gone() => Seen::NotRunning,
+        Ok(Some(_)) => Seen::Running,
+        Err(error) => Seen::Unobservable(error),
+    }
+}
+
+/// Whether every process the record names has ended, from `/proc` alone. A table that cannot be
+/// listed, or that does not list this very process, proves nothing and is never read as
+/// "everything is gone".
+///
+/// # Errors
+/// The bridge's own process or the init was not recorded, a process runs, or the table cannot be
+/// observed.
+fn confirm_gone(source: &dyn ProcSource, tree: &TreeRecord) -> Result<(), IntentRefusal> {
+    if tree.root.is_none() || tree.init.is_none() {
+        return Err(IntentRefusal::TreeUnrecorded);
+    }
+    let listing = source.pids().map_err(IntentRefusal::TreeUnobservable)?;
+    if !listing.contains(&std::process::id()) {
+        return Err(IntentRefusal::TreeUnobservable(
+            "the process table does not list this process".to_owned(),
+        ));
+    }
+    let mut running = Vec::new();
+    let mut unobservable = Vec::new();
+    for proc in tree.all() {
+        match look(source, proc) {
+            Seen::NotRunning => {}
+            Seen::Running => running.push(proc),
+            Seen::Unobservable(error) => unobservable.push(format!("{}: {error}", proc.pid)),
+        }
+    }
+    if !running.is_empty() {
+        return Err(IntentRefusal::TreeStillRunning(running));
+    }
+    if !unobservable.is_empty() {
+        return Err(IntentRefusal::TreeUnobservable(unobservable.join("; ")));
+    }
+    Ok(())
+}
+
+/// What a launch is for, when it meets an unsettled boundary.
+pub(super) enum Purpose<'a> {
+    /// An ordinary request of the run: it resumes the run's own copy.
+    Request,
+    /// The completion of the boundary that was held: the conversations as they are now.
+    Restage {
+        checkpoint: &'a str,
+        before: &'a [&'a crate::Message],
+        after: &'a [&'a crate::Message],
+    },
+}
+
+/// How the run's record stands before a launch.
+#[derive(Debug)]
+pub(super) enum Settled {
+    /// No unsettled boundary: the launch is judged as before.
+    Clear,
+    /// A boundary that left the old copy resumable was dropped (its record removed): the
+    /// run's own copy resumes under its own ID as if the boundary had not begun.
+    Dropped,
+    /// The boundary is held: the old session was stopped with calls waiting, and only this
+    /// boundary completes the run.
+    Held(Box<Intent>),
+}
+
+/// Settles an unsettled boundary before the run is launched again, by a request or a restage.
+/// Nothing is launched on a tree that is not proven gone, and an unreadable record refuses
+/// the run.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn settle(
+    run_dir: &RunDir,
+    binding: Option<&Binding>,
+    source: &dyn ProcSource,
+    purpose: &Purpose<'_>,
+) -> Result<Settled, IntentRefusal> {
+    let Some(intent) = run_dir.read_intent()? else {
+        return Ok(Settled::Clear);
+    };
+    // Whichever way the record is settled, the old tree is seen again first: a record is
+    // removed, and the run launched, only on a tree observed not to run.
+    confirm_gone(source, &intent.tree)?;
+    // The run's binding already names this boundary: it took the run over, and only the
+    // removal of its record was lost.
+    if binding
+        .and_then(|binding| binding.transition.as_ref())
+        .is_some_and(|transition| transition.boundary_id == intent.boundary_id)
+    {
+        // The tree is proven gone and the binding is the boundary's: a record that cannot be
+        // removed now is only left for the next look, which finds the same.
+        if let Err(error) = run_dir.clear_intent() {
+            tracing::warn!(%error, "the record of a completed boundary could not be removed");
+        }
+        return Ok(Settled::Clear);
+    }
+    if intent.resumable {
+        run_dir
+            .clear_intent()
+            .map_err(|error| IntentRefusal::NotSaved(Cause::new(error)))?;
+        return Ok(Settled::Dropped);
+    }
+    match purpose {
+        Purpose::Request => Err(IntentRefusal::Held {
+            boundary_id: intent.boundary_id,
+            checkpoint: intent.key.checkpoint,
+        }),
+        Purpose::Restage {
+            checkpoint,
+            before,
+            after,
+        } => {
+            let held = intent.key.checkpoint.clone();
+            let mismatch = |detail: &str| IntentRefusal::Mismatch {
+                held: held.clone(),
+                detail: detail.to_owned(),
+            };
+            if !intent.key.covers(checkpoint, before, after) {
+                return Err(mismatch(
+                    "the checkpoint, the cut or the projection differ from the ones recorded",
+                ));
+            }
+            let record = binding.ok_or_else(|| mismatch("the run's session record is gone"))?;
+            if intent.old_session.as_deref() != Some(record.session_id.as_str())
+                || intent.old_pending != record.pending
+            {
+                return Err(mismatch(
+                    "the run's session record is not the one the boundary stopped",
+                ));
+            }
+            Ok(Settled::Held(Box::new(intent)))
+        }
+    }
+}
+
+/// Who removes or keeps the record of a boundary as its candidate's fate is decided. Dropped
+/// without [`Self::settle_adopted`], the candidate was not carried on: the record goes only if
+/// the old session is confirmed gone and its copy is a completed one; otherwise it stays, with
+/// the freshest account of the old tree, and keeps the run from being launched on it.
+pub(super) struct IntentGuard {
+    run_dir: RunDir,
+    intent: Intent,
+    gone: bool,
+    done: bool,
+}
+
+impl IntentGuard {
+    /// Takes the record that was just written (or the held one, whose old tree is already
+    /// proven gone).
+    pub(super) fn new(run_dir: RunDir, intent: Intent, gone: bool) -> Self {
+        Self {
+            run_dir,
+            intent,
+            gone,
+            done: false,
+        }
+    }
+
+    /// The old session's tree is confirmed gone.
+    pub(super) const fn old_tree_gone(&mut self) {
+        self.gone = true;
+    }
+
+    /// The old tree could not be confirmed: records what was seen of it, for the next look.
+    pub(super) fn refresh_tree(&mut self, tree: TreeRecord) {
+        if tree.init.is_some() || self.intent.tree.init.is_none() {
+            self.intent.tree = tree;
+        }
+        if let Err(error) = self.run_dir.write_intent(&self.intent) {
+            tracing::warn!(%error, "the boundary record could not be refreshed");
+        }
+    }
+
+    /// The candidate took the run over: the boundary is complete.
+    pub(super) fn settle_adopted(mut self) {
+        self.done = true;
+        if let Err(error) = self.run_dir.clear_intent() {
+            tracing::warn!(%error, "the record of a completed boundary could not be removed");
+        }
+    }
+}
+
+impl Drop for IntentGuard {
+    fn drop(&mut self) {
+        if self.done || !(self.gone && self.intent.resumable) {
+            return;
+        }
+        if let Err(error) = self.run_dir.clear_intent() {
+            tracing::warn!(%error, "the record of a dropped boundary could not be removed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
