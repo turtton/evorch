@@ -4,14 +4,15 @@
 use super::*;
 use workbench_client::fake::FakeServer;
 use workbench_protocol::{
-    envelope::{ReplyPayload, ReplyResult, RequestBody},
+    envelope::{Control, ReplyPayload, ReplyResult, RequestBody},
     errors::{RetryAdvice, WorkbenchError},
     events::{CloseReason, EventCursor, ResyncReason, SnapshotItem, SubscriptionStarted},
+    handshake::WireLimits,
     ids::{PageCursor, SnapshotId, SubscriptionId},
-    namespaces::{WorkspaceEvent, projection::ProjectionQuery},
+    namespaces::{ExecutionEvent, WorkspaceEvent, projection::ProjectionQuery},
     queries::SnapshotPage,
-    views::{Page, ThreadState, ThreadSummary},
-    wire::{InstanceEpoch, Revision, Sequence, UnixMillis},
+    views::{Page, RunPhase, ThreadState, ThreadSummary},
+    wire::{InstanceEpoch, Nonce, Revision, Sequence, UnixMillis},
 };
 
 const CUT: u64 = 40;
@@ -407,17 +408,155 @@ async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_aga
     assert_eq!(again(&OpenFailed::Resync(Cause::BufferEvents)), None);
 }
 
+fn stop_command(thread: &str) -> Command {
+    Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
+        workbench_protocol::commands::ThreadTarget {
+            thread: ThreadId::new(thread).unwrap(),
+        },
+    ))
+}
+
 fn stop_chat(thread: &str) -> Action {
     Action::Command {
-        command: workbench_protocol::commands::Command::Execution(
-            workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                workbench_protocol::commands::ThreadTarget {
-                    thread: ThreadId::new(thread).unwrap(),
-                },
-            ),
-        ),
+        command: stop_command(thread),
         draft: Some((thread.into(), 1)),
     }
+}
+
+/// The Ping comes after the actor finishes handling the action. By then the
+/// fake core has recorded and answered every command that action could send.
+async fn commands_sent_by_stop(
+    client: &WorkbenchClient,
+    core: &mut FakeServer,
+    stream: &Subscription,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: &str,
+) -> Vec<Command> {
+    let handling = async {
+        dispatch_live_action(
+            client,
+            stream,
+            shared,
+            ctx,
+            &mut Vec::new(),
+            Action::Command {
+                command: stop_command(thread),
+                draft: None,
+            },
+        )
+        .await;
+        client.ping(Nonce(1)).await.unwrap();
+    };
+    let recording = async {
+        let mut commands = Vec::new();
+        loop {
+            let request = core.recv_request().await.unwrap();
+            let payload = match request.body {
+                RequestBody::Command(command) => {
+                    commands.push(command);
+                    ReplyPayload::Command(CommandReply::accepted())
+                }
+                RequestBody::Control(Control::Ping { nonce }) => {
+                    core.reply(
+                        &request.request_id,
+                        ReplyResult::Success(ReplyPayload::Pong { nonce }),
+                    );
+                    return commands;
+                }
+                other => panic!("expected the stop command or the fence, got {other:?}"),
+            };
+            core.reply(&request.request_id, ReplyResult::Success(payload));
+        }
+    };
+    tokio::join!(handling, recording).1
+}
+
+#[tokio::test]
+async fn a_stop_from_the_backlog_of_an_ended_subscription_is_not_sent() {
+    let (client, mut core) = tests::connect_with_limits(
+        7,
+        WireLimits {
+            subscription_queue_events: 2,
+            ..WireLimits::default()
+        },
+    )
+    .await;
+    let mut stream = subscription(&client, &mut core, 1, None).await;
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    let (cache, caps, delivered) = new_cut();
+    shared
+        .lock()
+        .unwrap()
+        .begin_session(cache, caps, &delivered, Vec::new());
+
+    let run = |sequence, phase| EventEnvelope {
+        subscription_id: stream.id().clone(),
+        cursor: cursor(sequence),
+        caused_by_request_id: None,
+        event: UiEvent::Execution(ExecutionEvent::RunChanged {
+            run: serde_json::from_value(serde_json::json!({
+                "id": "r",
+                "thread": "first-0",
+                "role": "worker",
+                "phase": phase,
+                "revision": sequence.to_string(),
+            }))
+            .unwrap(),
+        }),
+    };
+    // The reader receives the stopped root before the GUI drains the active one.
+    for (offset, phase) in [(1, "running"), (2, "cancelled"), (3, "cancelled")] {
+        core.event(run(CUT + offset, phase));
+    }
+    let unsubscribe = core.recv_request().await.unwrap();
+    assert_eq!(
+        unsubscribe.body,
+        RequestBody::Control(Control::Unsubscribe {
+            subscription_id: stream.id().clone()
+        })
+    );
+    core.reply(
+        &unsubscribe.request_id,
+        ReplyResult::Success(ReplyPayload::Unsubscribed {
+            subscription_id: stream.id().clone(),
+        }),
+    );
+
+    // The oldest delta can still be on screen, and the resync marker is behind
+    // another delta. An action selected between these updates must not get through.
+    let first = stream.next().await.unwrap();
+    assert_eq!(first.cursor, cursor(CUT + 1));
+    assert!(shared.lock().unwrap().deliver_event(first));
+    assert_eq!(
+        shared.lock().unwrap().cache.runs["r"].phase,
+        RunPhase::Running
+    );
+    let stale_commands =
+        commands_sent_by_stop(&client, &mut core, &stream, &shared, &ctx, "first-0").await;
+    assert!(
+        stale_commands.is_empty(),
+        "a stop on the old cut reached the core: {stale_commands:?}"
+    );
+    let second = stream.next().await.unwrap();
+    assert_eq!(second.cursor, cursor(CUT + 2));
+    assert!(matches!(
+        stream.next().await.unwrap().event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::SlowSubscriber
+        })
+    ));
+
+    let fresh = subscription(&client, &mut core, 1, None).await;
+    let (cache, caps, delivered) = new_cut();
+    shared
+        .lock()
+        .unwrap()
+        .begin_session(cache, caps, &delivered, Vec::new());
+    let fresh_commands =
+        commands_sent_by_stop(&client, &mut core, &fresh, &shared, &ctx, "first-0").await;
+    assert_eq!(fresh_commands, [stop_command("first-0")]);
 }
 
 fn new_cut() -> (
