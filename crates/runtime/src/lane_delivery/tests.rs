@@ -244,10 +244,17 @@ impl Fixture {
         }
     }
     async fn lead(&mut self) -> (RunId, Arc<Host>) {
+        self.lead_with_memory(None).await
+    }
+    async fn lead_with_memory(
+        &mut self,
+        memory: Option<crate::memory::MemoryBoundary>,
+    ) -> (RunId, Arc<Host>) {
         let authority = RunConfig {
             interactive: true,
             keep_alive: true,
             conversation: true,
+            memory,
             ..Default::default()
         };
         let lead = self

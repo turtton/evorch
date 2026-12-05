@@ -52,8 +52,13 @@ struct Run {
 }
 impl Run {
     async fn new() -> Self {
+        Self::with_project_memory(false).await
+    }
+    async fn with_project_memory(with_memory: bool) -> Self {
         let mut f = Fixture::new();
-        let (run, lead) = f.lead().await;
+        let memory = with_memory
+            .then(|| crate::memory::MemoryBoundary::capture(&f.config, "project").unwrap());
+        let (run, lead) = f.lead_with_memory(memory).await;
         f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
         let host = Arc::new(ToolHost {
             owner: Mutex::new(lead.target.owner()),
@@ -242,6 +247,25 @@ async fn an_agent_registers_lists_and_cancels_its_own_reminders() {
 }
 
 #[tokio::test]
+async fn a_live_root_with_project_memory_can_manage_reminders() {
+    let mut r = Run::with_project_memory(true).await;
+    // An ordinary chat binding, rather than a lane-ledger generation.
+    r.host.owner.lock().unwrap().generation = 0;
+
+    let scheduled = r
+        .ok(SCHEDULE, json!({"body": "check the build", "after": "30m"}))
+        .await;
+    let id = &scheduled["id"];
+    assert_eq!(r.read(id).state, ReminderState::Scheduled);
+    assert_eq!(r.ok(LIST, json!({})).await["reminders"][0]["id"], *id);
+    assert_eq!(
+        r.ok(CANCEL, json!({"reminder_id": id})).await["state"],
+        "cancelled"
+    );
+    assert_eq!(r.read(id).state, ReminderState::Cancelled);
+}
+
+#[tokio::test]
 async fn the_range_is_checked_against_the_core_clock_at_both_ends() {
     let mut r = Run::new().await;
     let max = 180 * DAY;
@@ -383,7 +407,7 @@ async fn people_registered_reminders_count_against_the_active_limit() {
 
 #[tokio::test]
 async fn cancel_only_reaches_an_agents_undelivered_reminder_in_this_thread() {
-    let mut r = Run::new().await;
+    let mut r = Run::with_project_memory(true).await;
     r.f.sql("INSERT INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('elsewhere',0,1,1,'runtime')");
     let human = r.human("mine", START + MIN);
     let other = r
@@ -554,6 +578,50 @@ async fn a_worker_root_neither_sees_nor_can_call_the_tools() {
         .query_row("SELECT COUNT(*) FROM reminders", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn a_child_cannot_cancel_its_roots_reminder() {
+    let mut r = Run::new().await;
+    let reminder = r
+        .ok(SCHEDULE, json!({"body": "agent", "after": "10m"}))
+        .await;
+    let child =
+        r.f.runtime
+            .delegate_background_as_child_with(
+                r.run,
+                Role::Worker,
+                "work",
+                RunConfig::default(),
+                |child| {
+                    r.f.model.next_tools.lock().unwrap().insert(
+                        child.to_string(),
+                        ContentBlock::ToolUse {
+                            id: "child-cancel".into(),
+                            name: CANCEL.into(),
+                            input: json!({"reminder_id": reminder["id"]}),
+                        },
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+    r.f.phase(child, AgentRunPhase::Done).await;
+    assert!(
+        r.f.model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|m| {
+                m.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolResult { tool_call_id, is_error: true, .. }
+                if tool_call_id == "child-cancel")
+                })
+            })
+    );
+    assert_eq!(r.read(&reminder["id"]).state, ReminderState::Scheduled);
 }
 
 #[tokio::test]

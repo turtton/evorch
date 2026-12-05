@@ -159,12 +159,12 @@ fn authorize(
             _ => refuse("storage_failure", "Reminder storage is unavailable."),
         }
     })?;
-    // The thread's *current* root, never the run that happened to register earlier.
+    // Check ownership, not recovery eligibility: this call's pre-dispatch
+    // intent can itself make the saved snapshot ineligible for recovery.
     if observed.owner.root_run_id != run.to_string()
-        || !matches!(
-            runtime.reminder_general_root(&thread, &observed.owner),
-            Ok(true)
-        )
+        || runtime
+            .check_reminder_root_identity(&thread, &observed.owner)
+            .is_err()
     {
         return Err(denied());
     }

@@ -103,7 +103,7 @@ impl AgentRuntime {
             || descriptor.renewable_ownership_only())
     }
 
-    fn check_reminder_root_identity(
+    pub(crate) fn check_reminder_root_identity(
         &self,
         thread: &str,
         owner: &LaneDeliveryOwner,
