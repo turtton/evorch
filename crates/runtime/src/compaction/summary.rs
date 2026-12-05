@@ -39,7 +39,7 @@ pub(crate) enum SummarizeError {
     #[error("summary exceeded its {seconds}-second deadline")]
     Deadline { seconds: u64 },
     #[error("sdk projection failed: {0}")]
-    SdkProjection(String),
+    SdkProjection(#[from] super::sdk_projection::ProjectionError),
     #[error("protected summary body needs {required} bytes, exceeding the {limit}-byte limit")]
     ProtectedContent { required: usize, limit: u64 },
 }

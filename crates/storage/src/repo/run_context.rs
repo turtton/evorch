@@ -49,6 +49,9 @@ pub(crate) fn redact(record: &RunContextRecord) -> Result<Option<RedactedSnapsho
         for checkpoint in checkpoints {
             if let Some(summary) = checkpoint.get_mut("summary") {
                 count += redact_message(&redactor, summary)?;
+                if let Some(projection) = checkpoint.get_mut("sdk_projection") {
+                    count += redactor.redact_json(projection);
+                }
             } else {
                 count += redactor.redact_json(checkpoint);
             }
@@ -460,5 +463,55 @@ mod tests {
         for private in [SECRET, CIPHERTEXT, SUMMARY, "rs_log_capture"] {
             assert!(!logs.contains(private), "log leaked {private:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sdk_projection_redaction_tests {
+    use serde_json::json;
+
+    // Given: a checkpoint whose summary is clean but whose typed SDK projection fields hold
+    //        a credential shape
+    // When: the snapshot is redacted for storage
+    // Then: the credential is gone from the typed fields too, and nothing else changes
+    #[test]
+    fn typed_projection_fields_are_redacted_beside_the_summary() {
+        let secret = ["gh", "p_", &"G".repeat(36)].concat();
+        let checkpoints = json!([{
+            "id": "c", "range": [1, 3], "protects_history": true,
+            "summary": {"role": "user", "content": [{"type": "text", "text": "clean"}]},
+            "sdk_projection": {
+                "results_batch": 2,
+                "progress": [{"kind": "decision", "source": 4,
+                    "text": format!("Decision: token {secret}"), "original_bytes": 60}],
+                "folded": [3, 9]
+            }
+        }]);
+        let record = crate::RunContextRecord {
+            run_id: "run-proj".into(),
+            role: "worker".into(),
+            name: "n".into(),
+            parent_run_id: None,
+            config_json: "{}".into(),
+            messages_json: "[]".into(),
+            checkpoints_json: checkpoints.to_string(),
+            terminal_phase: "Checkpoint".into(),
+            restorable: true,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        };
+        let redacted = super::redact(&record).unwrap().unwrap();
+        assert!(!redacted.checkpoints_json.contains(&secret));
+        let saved: serde_json::Value = serde_json::from_str(&redacted.checkpoints_json).unwrap();
+        let text = saved[0]["sdk_projection"]["progress"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(text, "Decision: token [REDACTED:github-token]");
+        assert_eq!(saved[0]["sdk_projection"]["folded"], json!([3, 9]));
+        assert_eq!(
+            saved[0]["sdk_projection"]["progress"][0]["source"],
+            json!(4)
+        );
+        assert_eq!(saved[0]["summary"], checkpoints[0]["summary"]);
     }
 }

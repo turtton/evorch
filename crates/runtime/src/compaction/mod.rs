@@ -40,6 +40,7 @@ use self::estimator::estimate_tokens;
 use self::policy::{
     GuardDecision, SummarizerKindSel, ThresholdDecision, guard_decision, threshold_decision,
 };
+use self::sdk_projection::{first_user_index, is_plain_user};
 use self::summary::{
     ModelSummarizer, StructuralSummarizer, Summarizer, SummaryInput, enforce_max_bytes,
 };
@@ -428,7 +429,7 @@ pub(crate) async fn compact_candidate(
             .is_some_and(|checkpoint| checkpoint.protects_history);
     if let Some(checkpoint) = context
         .latest_checkpoint()
-        .filter(|checkpoint| checkpoint.protects_history || idle_compaction)
+        .filter(|checkpoint| checkpoint.protects_history || idle_compaction || sdk)
     {
         plan.start = plan.start.min(checkpoint.range.0);
         plan.end = plan.end.max(checkpoint.range.1);
@@ -591,20 +592,10 @@ pub(crate) async fn compact_candidate(
         }
     } else if sdk {
         operation.path(event_bus::CompactionMode::Structural);
-        match &text_view {
-            Some(Err(reason)) => (
-                Err(summary::SummarizeError::SdkProjection((*reason).into())),
-                None,
-            ),
-            _ => match sdk_parts(state, context, (plan.start, plan.end)) {
-                Ok(parts) => {
-                    let body = parts.body.clone();
-                    sdk_built = Some(parts);
-                    (Ok(body), None)
-                }
-                Err(error) => (Err(error), None),
-            },
-        }
+        split_sdk(
+            sdk_parts(state, context, (plan.start, plan.end), text_view.as_ref()),
+            &mut sdk_built,
+        )
     } else {
         match text_view.expect("non-idle compaction has a text projection") {
             Ok(view) => {
@@ -1169,15 +1160,11 @@ async fn resummarize_history(
     let model_preference = state.channels.model_preference_rx.borrow().clone();
     let mut sdk_built: Option<SdkParts> = None;
     let (result, usage) = if sdk {
-        match sdk_parts(state, context, (start, end)) {
-            Ok(parts) => {
-                operation.path(event_bus::CompactionMode::Structural);
-                let body = parts.body.clone();
-                sdk_built = Some(parts);
-                (Ok(body), None)
-            }
-            Err(error) => (Err(error), None),
-        }
+        operation.path(event_bus::CompactionMode::Structural);
+        split_sdk(
+            sdk_parts(state, context, (start, end), None),
+            &mut sdk_built,
+        )
     } else {
         summarize_range(
             state,
@@ -1376,11 +1363,6 @@ fn install_prepared_context_with(
 }
 
 fn attach_working_memory(state: &LoopState, message: &mut Message) -> Result<(), CompactionError> {
-    message.content.extend(working_memory_blocks(state)?);
-    Ok(())
-}
-
-fn working_memory_blocks(state: &LoopState) -> Result<Vec<ContentBlock>, CompactionError> {
     let note = match state.runtime() {
         Some(runtime) => state
             .continuity
@@ -1388,10 +1370,13 @@ fn working_memory_blocks(state: &LoopState) -> Result<Vec<ContentBlock>, Compact
             .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?,
         None => state.continuity.inherited_note.clone(),
     };
-    state
-        .continuity
-        .blocks(note.as_ref())
-        .map_err(|error| CompactionError::PrepareFailed(error.to_string()))
+    message.content.extend(
+        state
+            .continuity
+            .blocks(note.as_ref())
+            .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?,
+    );
+    Ok(())
 }
 
 /// What the SDK projection hands the checkpoint: its body, the typed data, the user input
@@ -1405,14 +1390,25 @@ struct SdkParts {
 
 /// Builds the SDK checkpoint parts for the raw `range`. The attachment is read once and
 /// counted first, with the checkpoint line, so nothing is added after the size check.
-/// A failure to read the note or to build the body fails the compaction.
+/// A failure to read the note or to build the body fails the compaction, and so does a
+/// latest checkpoint the projection cannot read: the projection never looks behind it.
+/// The raw messages it reads again from inside the previous range get the secret check
+/// that the visible projection of the compaction does not give them.
 fn sdk_parts(
     state: &LoopState,
     context: &crate::AgentContext,
     range: (usize, usize),
+    view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
 ) -> Result<SdkParts, summary::SummarizeError> {
-    let fail = |detail: String| summary::SummarizeError::SdkProjection(detail);
-    let attachment = working_memory_blocks(state).map_err(|error| fail(error.to_string()))?;
+    if let Some(Err(unreadable)) = view {
+        return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
+    }
+    let mut scratch = Message {
+        role: Role::User,
+        content: Vec::new(),
+    };
+    attach_working_memory(state, &mut scratch).map_err(sdk_projection::ProjectionError::Note)?;
+    let attachment = scratch.content;
     let checkpoint_id = format!(
         "ckpt-{}-{}",
         state.caller_run_id(),
@@ -1427,27 +1423,52 @@ fn sdk_parts(
             })
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
-    let budget = limit.checked_sub(counted).ok_or_else(|| {
-        fail(format!(
-            "the checkpoint line and the attachment need {counted} bytes but the limit is {limit}"
-        ))
-    })?;
-    let previous = context
-        .latest_checkpoint()
-        .filter(|checkpoint| checkpoint.protects_history);
+    let Some(budget) = limit.checked_sub(counted) else {
+        return Err(sdk_projection::ProjectionError::Overflow {
+            required: counted,
+            limit,
+        }
+        .into());
+    };
     let built = sdk_projection::build(&sdk_projection::Inputs {
         messages: &context.messages,
         range,
-        previous,
+        previous: context.latest_checkpoint(),
         budget,
-    })
-    .map_err(fail)?;
+        counted,
+    })?;
+    check_messages(
+        built
+            .hidden_reads
+            .iter()
+            .map(|index| (*index, &context.messages[*index])),
+        Boundary::Compaction,
+    )
+    .map_err(summary::SummarizeError::Model)?;
     Ok(SdkParts {
         body: built.body,
         data: built.data,
         carried: sdk_projection::carried_blocks(&context.messages, range),
         attachment,
     })
+}
+
+/// Hands the built parts to the caller's summary slot, in the shape of a summary result.
+fn split_sdk(
+    built: Result<SdkParts, summary::SummarizeError>,
+    slot: &mut Option<SdkParts>,
+) -> (
+    Result<String, summary::SummarizeError>,
+    Option<providers::Usage>,
+) {
+    match built {
+        Ok(parts) => {
+            let body = parts.body.clone();
+            *slot = Some(parts);
+            (Ok(body), None)
+        }
+        Err(failure) => (Err(failure), None),
+    }
 }
 
 fn attach_projection_or_memory(
@@ -1462,22 +1483,6 @@ fn attach_projection_or_memory(
     checkpoint.summary.content.extend(parts.attachment);
     checkpoint.sdk_projection = Some(parts.data);
     Ok(())
-}
-
-fn first_user_index(messages: &[Message]) -> Option<usize> {
-    messages.iter().position(is_plain_user)
-}
-
-/// A user message that holds neither a tool call nor a tool result: the purpose or an
-/// input the user sent, whatever its blocks (an image alone included).
-fn is_plain_user(message: &Message) -> bool {
-    message.role == Role::User
-        && message.content.iter().all(|block| {
-            !matches!(
-                block,
-                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
-            )
-        })
 }
 
 /// Guard skips (cooldown, below threshold, ...) are routine and not reported; only an

@@ -124,17 +124,36 @@ async fn append_note(storage: &storage::Storage, state: &LoopState, note: &str) 
         .unwrap();
 }
 
+/// The results column (from its heading) that the fixture alone determines, from the batch the
+/// tests push: the fixed notice, the heading, and per call its row (call ID, name, target
+/// as the model wrote it, result state and the position of its record for `history_read`)
+/// followed by the whole result text, quoted. A record's position counts the non-system
+/// text, call and result blocks before it: the goal is 0, each round adds three calls and
+/// three results.
+fn expected_results(round: usize) -> String {
+    let mut text = format!("## 完了済み結果（{CALLS} 件）\n");
+    for call in 1..=CALLS {
+        let offset = 1 + (round - 1) * 2 * CALLS + CALLS + (call - 1);
+        text.push_str(&format!(
+            "### {call}/{CALLS} 呼出し=\"tool-{round:02}-{call:02}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"measurement/{}.txt\"}} 原本=history_read(source=self, offset={offset})\n> {}\n",
+            marker(round, call),
+            result_line(round, call),
+        ));
+    }
+    text
+}
+
 /// What every boundary of the measurement must satisfy, whatever the round.
 fn assert_boundary(state: &LoopState, goal: &str, note: Option<&str>, round: usize) {
     let checkpoint = state.context.latest_checkpoint().unwrap();
     assert!(checkpoint.protects_history && checkpoint.sdk_projection.is_some());
     let body = body(state);
-    for call in 1..=CALLS {
-        assert!(
-            body.contains(&result_line(round, call)),
-            "round {round}: the full text of result {call} is missing:\n{body}"
-        );
-    }
+    assert_eq!(
+        results_column(&body),
+        expected_results(round),
+        "round {round}: the results column is not the latest batch, in order, whole"
+    );
+    assert_eq!(count(&body, QUOTED_RECORD_NOTICE), 1);
     assert!(
         summary_text_bytes(state) <= LIMIT,
         "round {round}: {} bytes",
@@ -180,18 +199,24 @@ async fn the_body_does_not_grow_with_the_number_of_boundaries() {
     let note = sized("working-note-8192-byte-", NOTE_BYTES, 'n');
     let (_dir, storage, runtime, mut state) = fixture(&goal).await;
     append_note(&storage, &state, &note).await;
-    let mut sizes = Vec::new();
+    let mut bodies = Vec::new();
     for round in 1..=24 {
         push_batch(&mut state, round);
         boundary(&mut state).await.unwrap();
         assert_boundary(&state, &goal, Some(&note), round);
-        sizes.push(body(&state).len());
+        bodies.push(body(&state));
     }
-    let settled = sizes[7];
-    assert!(
-        sizes[8..].iter().all(|size| *size <= settled + 64),
-        "{sizes:?}"
-    );
+    // Once the kept fields are full, a later boundary differs from the 8th only in the
+    // numbers (rounds, positions): one more byte per boundary would show as another letter.
+    let digitless = |text: &str| {
+        text.chars()
+            .filter(|ch| !ch.is_ascii_digit())
+            .collect::<String>()
+    };
+    let settled = digitless(&bodies[7]);
+    for (index, later) in bodies.iter().enumerate().skip(8) {
+        assert_eq!(digitless(later), settled, "round {}", index + 1);
+    }
     let progress = &state
         .context
         .latest_checkpoint()
@@ -214,6 +239,7 @@ async fn a_boundary_without_a_new_batch_draws_the_previous_batch_again() {
     boundary(&mut state).await.unwrap();
     let first = state.context.latest_checkpoint().unwrap().clone();
     let first_column = results_column(&body(&state)).to_owned();
+    assert_eq!(first_column, expected_results(1));
     for turn in 0..3 {
         state.context.push_assistant(Message {
             role: MessageRole::Assistant,
@@ -229,7 +255,12 @@ async fn a_boundary_without_a_new_batch_draws_the_previous_batch_again() {
             first.sdk_projection.as_ref().unwrap().results_batch
         );
         assert_eq!(results_column(&body(&state)), first_column);
-        assert!(visible_json(&state).contains(&format!("follow-up {turn}")));
+        // Only the current input is kept, once; the ones already answered do not pile up.
+        let visible = visible_json(&state);
+        assert_eq!(count(&visible, &format!("follow-up {turn}")), 1);
+        for older in 0..turn {
+            assert_eq!(count(&visible, &format!("follow-up {older}")), 0, "{older}");
+        }
     }
     runtime.cancel(state.caller_run_id()).unwrap();
 }
@@ -314,8 +345,9 @@ async fn the_latest_input_stays_exactly_once_as_the_user_sent_it() {
         );
     }
 
-    // Input that arrived with the results shares their message: the checkpoint carries
-    // its blocks in order, once, and promotes no image of a result.
+    // Input that arrived with the results shares their message. The latest instruction
+    // is now inside the range too (the batch completed after it), so the checkpoint carries
+    // it first and then those blocks, in order, once, and promotes no image of a result.
     push_batch(&mut state, 3);
     let last = state.context.messages.len() - 1;
     state.context.messages[last].content.extend([
@@ -332,21 +364,197 @@ async fn the_latest_input_stays_exactly_once_as_the_user_sent_it() {
     }
     boundary(&mut state).await.unwrap();
     let summary = &state.context.latest_checkpoint().unwrap().summary;
-    let carried: Vec<_> = summary.content[1..4].to_vec();
+    let carried: Vec<_> = summary.content[1..7].to_vec();
     assert_eq!(
         carried,
         vec![
+            text("before"),
+            image("IN-THE-MIDDLE"),
+            text("after"),
             text("WITH-RESULTS-A"),
             image("WITH-RESULTS-IMAGE"),
             text("WITH-RESULTS-B")
         ]
     );
     let visible = visible_json(&state);
-    for once in ["WITH-RESULTS-A", "WITH-RESULTS-IMAGE", "WITH-RESULTS-B"] {
+    for once in [
+        "IN-THE-MIDDLE",
+        "WITH-RESULTS-A",
+        "WITH-RESULTS-IMAGE",
+        "WITH-RESULTS-B",
+    ] {
         assert_eq!(count(&visible, once), 1, "{once}");
     }
+    assert_eq!(count(&visible, "IMAGE-ONLY"), 0);
     assert_eq!(count(&visible, "RESULT-IMAGE"), 0);
     runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: an older instruction, then the latest one, then a batch that completes after it
+// When: the boundary is passed, and again with no new batch and no new instruction
+// Then: the latest instruction is kept once, the older one is not, both times
+#[tokio::test]
+async fn an_instruction_before_a_completed_batch_is_kept_once_and_older_ones_are_not() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    state.context.push_user("OLD-INSTRUCTION");
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "answered".into(),
+        }],
+    });
+    state.context.push_user("LATEST-INSTRUCTION");
+    push_batch(&mut state, 1);
+    for _ in 0..2 {
+        boundary(&mut state).await.unwrap();
+        let visible = visible_json(&state);
+        assert_eq!(count(&visible, "LATEST-INSTRUCTION"), 1);
+        assert_eq!(count(&visible, "OLD-INSTRUCTION"), 0);
+        assert_eq!(count(&visible, "\"goal\""), 1);
+    }
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a protected checkpoint without typed data that replaced a raw batch
+// When: a boundary with no newer batch is passed
+// Then: the replaced batch's call and result stay hidden, and nothing is drawn as results
+#[tokio::test]
+async fn a_checkpoint_without_typed_data_and_no_new_batch_keeps_the_raw_batch_hidden() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_batch(&mut state, 1);
+    let end = state.context.messages.len();
+    state.context.apply_checkpoint(crate::CompactionCheckpoint {
+        id: "legacy".into(),
+        summary: Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "[COMPACTION CHECKPOINT legacy]\nLEGACY-LINE".into(),
+            }],
+        },
+        range: (2, end),
+        protects_history: true,
+        sdk_projection: None,
+    });
+    state.context.push_user("after the legacy checkpoint");
+    boundary(&mut state).await.unwrap();
+    let checkpoint = state.context.latest_checkpoint().unwrap();
+    let saved = serde_json::to_string(checkpoint).unwrap();
+    assert!(!saved.contains("latest-batch-01"), "{saved}");
+    assert!(!visible_json(&state).contains("latest-batch-01"));
+    assert!(!body(&state).contains("完了済み結果"));
+    assert!(body(&state).contains("LEGACY-LINE"));
+    assert_eq!(
+        checkpoint.sdk_projection.as_ref().unwrap().results_batch,
+        None
+    );
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a readable protected checkpoint followed by an opaque one over it
+// When: a boundary is passed
+// Then: it fails at the SDK side, without reading behind the opaque summary, and the
+//       context, the checkpoints and the compaction state are exactly as before
+#[tokio::test]
+async fn an_opaque_checkpoint_after_a_readable_one_is_refused_and_nothing_is_committed() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_batch(&mut state, 1);
+    let end = state.context.messages.len();
+    state.context.apply_checkpoint(crate::CompactionCheckpoint {
+        id: "readable".into(),
+        summary: Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "[COMPACTION CHECKPOINT readable]\nREADABLE-LINE".into(),
+            }],
+        },
+        range: (2, end),
+        protects_history: true,
+        sdk_projection: None,
+    });
+    push_batch(&mut state, 2);
+    let end = state.context.messages.len();
+    state.context.apply_checkpoint(crate::CompactionCheckpoint {
+        id: "opaque".into(),
+        summary: Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Compaction {
+                encrypted_content: "opaque".into(),
+            }],
+        },
+        range: (2, end),
+        protects_history: true,
+        sdk_projection: None,
+    });
+    push_batch(&mut state, 3);
+    let before = state.context.clone();
+    let compaction = state.compaction.clone();
+    let error = boundary(&mut state).await.unwrap_err();
+    assert!(error.to_string().contains("opaque"), "{error}");
+    assert_eq!(state.context.checkpoints(), before.checkpoints());
+    assert_eq!(state.context.messages, before.messages);
+    assert_eq!(state.compaction, compaction);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a checkpoint whose typed data names a batch, whose raw call later carries a
+//        credential shape (as hidden raw history may)
+// When: a boundary with no newer batch redraws that batch
+// Then: the compaction stops on the secret check and commits nothing
+#[tokio::test]
+async fn the_redrawn_batch_goes_through_the_secret_check_of_a_compaction() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_batch(&mut state, 1);
+    boundary(&mut state).await.unwrap();
+    let committed = state.context.checkpoints().to_vec();
+    let secret = ["gh", "p_", &"G".repeat(36)].concat();
+    state.context.messages[2].content[0] = ContentBlock::ToolUse {
+        id: "tool-01-01".into(),
+        name: "read".into(),
+        input: json!({"path": secret}),
+    };
+    state.context.push_user("next");
+    let error = boundary(&mut state).await.unwrap_err();
+    assert!(error.is_tool_input_secret(), "{error}");
+    assert_eq!(state.context.checkpoints(), committed.as_slice());
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: an assistant line with a credential shape that the projection copies as a field
+// When: the boundary commits and the run is restored from its store
+// Then: neither the checkpoint in memory nor the saved one holds the credential
+#[tokio::test]
+async fn a_credential_in_a_copied_line_reaches_neither_the_checkpoint_nor_the_store() {
+    let secret = ["gh", "p_", &"G".repeat(36)].concat();
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    let run = state.caller_run_id();
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: format!("Decision: use the token {secret}"),
+        }],
+    });
+    push_batch(&mut state, 1);
+    boundary(&mut state).await.unwrap();
+    let checkpoint = state.context.latest_checkpoint().unwrap();
+    let data = serde_json::to_string(&checkpoint.sdk_projection).unwrap();
+    assert!(data.contains("[REDACTED:github-token]"), "{data}");
+    assert!(!data.contains(&secret) && !body(&state).contains(&secret));
+    let bundle = runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_bundle(run)
+        .unwrap()
+        .unwrap();
+    assert!(!bundle.record.checkpoints_json.contains(&secret));
+    assert!(
+        bundle
+            .record
+            .checkpoints_json
+            .contains("[REDACTED:github-token]")
+    );
+    runtime.cancel(run).unwrap();
 }
 
 #[tokio::test]
@@ -476,17 +684,45 @@ async fn a_batch_that_does_not_pair_up_fails_the_boundary_and_changes_nothing() 
     runtime.cancel(state.caller_run_id()).unwrap();
 }
 
+// Given: one batch and no other material, so the least the checkpoint can show is the
+//        renderer's required rows (its own count, not the projection's)
+// When: the limit is exactly that plus the checkpoint line, and one byte less
+// Then: the exact limit commits a checkpoint of exactly that size; one byte less fails
+//       naming what the checkpoint needs and the limit, and commits nothing
 #[tokio::test]
-async fn a_projection_that_does_not_fit_fails_with_the_bytes_it_needs() {
+async fn the_exact_limit_commits_and_one_byte_less_names_the_need() {
     let (_dir, _storage, runtime, mut state) = fixture("goal").await;
-    state.shared.compaction.max_summary_bytes = 64;
     push_batch(&mut state, 1);
+    let required = match crate::compaction::sdk_result_section::render_result_section(
+        &state.context.messages,
+        2,
+        &crate::compaction::sdk_result_section::TypedValues::new(),
+        0,
+    ) {
+        Err(crate::compaction::sdk_result_section::ResultSectionError::RequiredOverflow {
+            required,
+            ..
+        }) => required,
+        other => panic!("expected the required bytes, got {other:?}"),
+    };
+    let line = format!("[COMPACTION CHECKPOINT ckpt-{}-0]\n", state.caller_run_id());
+    let exact = line.len() + required;
+
+    state.shared.compaction.max_summary_bytes = (exact - 1) as u64;
     let error = boundary(&mut state).await.unwrap_err();
     assert!(
-        error.to_string().contains("bytes but the budget is"),
+        error.to_string().contains(&format!(
+            "the checkpoint needs {exact} bytes but the limit is {}",
+            exact - 1
+        )),
         "{error}"
     );
     assert!(state.context.checkpoints().is_empty());
+
+    state.shared.compaction.max_summary_bytes = exact as u64;
+    boundary(&mut state).await.unwrap();
+    assert_eq!(summary_text_bytes(&state), exact);
+    assert_eq!(state.context.checkpoints().len(), 1);
     runtime.cancel(state.caller_run_id()).unwrap();
 }
 
