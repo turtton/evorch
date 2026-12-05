@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::panes::sidebar_widgets::ProjectSort;
 use workbench_protocol::{
+    ids::{RunId, ThreadId},
     namespaces::workspace::LineageType,
     views::{
         ApprovalState, ProjectSummary, QuestionTarget, RunPhase, RunSummary, ThreadState,
@@ -19,6 +20,7 @@ use workbench_protocol::{
 };
 
 use super::SidebarModel;
+use super::learning::Learning;
 use crate::core_client::cache::Cache;
 use crate::panes::sidebar_widgets::{Attention, BranchKind, Hidden, RowStatus, nest};
 use crate::panes::tab_attention::run_phase;
@@ -35,6 +37,8 @@ pub struct ThreadRow<'a> {
     /// Why it hangs under its parent; `None` for a root.
     pub kind: Option<BranchKind>,
     pub status: RowStatus,
+    /// The run whose phase the row shows (see [`root_run`]), when it is known.
+    pub root: Option<&'a RunId>,
     /// The thread runs: its root run works, or another run of it does (see [`RunState`]).
     pub running: bool,
     pub own: Attention,
@@ -52,6 +56,14 @@ pub struct ThreadRow<'a> {
 impl<'a> ThreadRow<'a> {
     pub fn id(&self) -> &'a str {
         self.summary.id.as_str()
+    }
+
+    /// The `(thread, root)` whose learning this row needs read: a Done row of a known root.
+    pub fn learning_source(&self) -> Option<(&'a ThreadId, &'a RunId)> {
+        let root = self
+            .root
+            .filter(|_| matches!(self.status, RowStatus::Done | RowStatus::DoneLearningFailed))?;
+        Some((&self.summary.id, root))
     }
 }
 
@@ -163,6 +175,7 @@ pub fn project_tree<'a>(
     model: &'a SidebarModel,
     project: &str,
     unread: &BTreeSet<String>,
+    learning: &Learning,
 ) -> ProjectTree<'a> {
     let threads: HashMap<&'a str, &'a ThreadSummary> = cache
         .threads
@@ -262,13 +275,22 @@ pub fn project_tree<'a>(
         let detail = detail(id);
         let parent = display_parent(id);
         let state = run_state(cache, model, id);
+        let root = root_run(cache, model, id);
         let running = state == RunState::Running;
         let status = if state == RunState::Failed || summary.state == ThreadState::Failed {
             RowStatus::Failed
         } else if running {
             RowStatus::Running
         } else {
-            settled_status(root_run(cache, model, id))
+            match settled_status(root) {
+                // Only a row that shows Done changes, and only for the learning from its own root.
+                RowStatus::Done
+                    if root.is_some_and(|run| learning.failed(&summary.id, &run.id)) =>
+                {
+                    RowStatus::DoneLearningFailed
+                }
+                settled => settled,
+            }
         };
         let family_running = match detail.and_then(|d| d.family.as_ref()) {
             Some(family) => running_families.contains(family.as_str()),
@@ -280,6 +302,7 @@ pub fn project_tree<'a>(
             display_root: parent.is_none(),
             kind: kind(id).filter(|_| parent.is_some()),
             status,
+            root: root.map(|run| &run.id),
             running,
             own: Attention {
                 question: questions.contains(id),
@@ -664,6 +687,8 @@ mod tests {
     struct World {
         cache: Cache,
         model: SidebarModel,
+        learning: Learning,
+        next_tag: u64,
     }
 
     impl World {
@@ -675,6 +700,8 @@ mod tests {
             Self {
                 cache,
                 model: SidebarModel::default(),
+                learning: Learning::default(),
+                next_tag: 0,
             }
         }
 
@@ -686,7 +713,13 @@ mod tests {
         }
 
         fn tree(&self) -> ProjectTree<'_> {
-            project_tree(&self.cache, &self.model, "p", &BTreeSet::new())
+            project_tree(
+                &self.cache,
+                &self.model,
+                "p",
+                &BTreeSet::new(),
+                &self.learning,
+            )
         }
     }
 
@@ -1156,5 +1189,170 @@ mod tests {
 
         let open = limit_lanes(&rows, |_| LaneView::Shown(usize::MAX));
         assert!(open.omitted_below.is_empty());
+    }
+
+    /// What the sidebar's learning model holds after the core answered with `jobs` (source run
+    /// and stage, newest first) for the row of `thread` whose root is `root`.
+    fn learned(
+        world: &mut World,
+        thread: &str,
+        root: &str,
+        jobs: &[(
+            &str,
+            workbench_protocol::namespaces::execution::LearningStage,
+        )],
+    ) {
+        use crate::core_client::features::FeatureReply;
+        use workbench_protocol::{
+            namespaces::{
+                ExecutionReply,
+                execution::{LearningStageView, ThreadExecution},
+            },
+            queries::QueryReply,
+        };
+        let (thread_id, root_id) = (ThreadId::new(thread).unwrap(), RunId::new(root).unwrap());
+        world.learning.want(&thread_id, &root_id);
+        let mut outbox = Vec::new();
+        world.learning.send(&mut world.next_tag, &mut outbox);
+        let tag = world.next_tag;
+        assert_eq!(outbox.len(), 1, "one read for {thread}");
+        let execution = ThreadExecution {
+            thread: thread_id,
+            root_run: Some(root_id),
+            goal: None,
+            ledger: None,
+            learning: jobs
+                .iter()
+                .map(|(source, stage)| LearningStageView {
+                    source_run: RunId::new(*source).unwrap(),
+                    stage: *stage,
+                })
+                .collect(),
+        };
+        world.learning.reply(
+            tag,
+            FeatureReply::Query(Ok(QueryReply::Execution(ExecutionReply::ThreadExecution(
+                Box::new(execution),
+            )))),
+        );
+    }
+
+    fn rooted(world: &mut World, id: &str, phase: RunPhase) -> String {
+        let root = format!("r-{id}");
+        world.cache.runs.insert(root.clone(), run(&root, id, phase));
+        world.detail(ThreadDetail {
+            root_run: Some(RunId::new(&root).unwrap()),
+            ..detail(id)
+        });
+        root
+    }
+
+    // Given: Done rows whose root's learning failed, finished and failed long ago (an older
+    //        job of the same root finished after it), and failed for another root of the
+    //        thread, beside rows that wait for the user, failed, run or were stopped, each of
+    //        whose learning also failed
+    // When: the tree is built
+    // Then: only the Done row whose newest job of its own root failed shows the learning
+    //       failure; every other status is what it was without the learning
+    #[test]
+    fn only_a_done_row_whose_own_roots_newest_job_failed_shows_the_learning_failure() {
+        use workbench_protocol::namespaces::execution::LearningStage::{Done, Failed};
+        let ids = [
+            "failed", "finished", "old", "newer", "other", "idle", "crashed", "running", "stopped",
+        ];
+        let mut world = World::new(&ids.map(|id| (id, 1)));
+        let phases = [
+            ("failed", RunPhase::Done),
+            ("finished", RunPhase::Done),
+            ("old", RunPhase::Done),
+            ("newer", RunPhase::Done),
+            ("other", RunPhase::Done),
+            ("idle", RunPhase::WaitingForUser),
+            ("crashed", RunPhase::Failed),
+            ("running", RunPhase::Running),
+            ("stopped", RunPhase::Cancelled),
+        ];
+        let mut roots = std::collections::BTreeMap::new();
+        for (id, phase) in phases {
+            roots.insert(id, rooted(&mut world, id, phase));
+        }
+        learned(&mut world, "failed", "r-failed", &[("r-failed", Failed)]);
+        learned(
+            &mut world,
+            "finished",
+            "r-finished",
+            &[("r-finished", Done)],
+        );
+        learned(
+            &mut world,
+            "old",
+            "r-old",
+            &[("r-old", Done), ("r-old", Failed)],
+        );
+        learned(
+            &mut world,
+            "newer",
+            "r-newer",
+            &[("r-newer", Failed), ("r-newer", Done)],
+        );
+        learned(&mut world, "other", "r-other", &[("r-before", Failed)]);
+        for id in ["idle", "crashed", "running", "stopped"] {
+            // Not Done rows never ask in the sidebar; a model that held the answer anyway
+            // must not change them.
+            learned(&mut world, id, &roots[id], &[(&roots[id], Failed)]);
+        }
+        let tree = world.tree();
+        let without = project_tree(
+            &world.cache,
+            &world.model,
+            "p",
+            &BTreeSet::new(),
+            &Learning::default(),
+        );
+        let status = |id: &str| find(&tree.main, id).status;
+        assert_eq!(status("failed"), RowStatus::DoneLearningFailed);
+        assert_eq!(status("newer"), RowStatus::DoneLearningFailed);
+        assert_eq!(status("finished"), RowStatus::Done);
+        assert_eq!(status("old"), RowStatus::Done);
+        assert_eq!(status("other"), RowStatus::Done);
+        for id in ["idle", "crashed", "running", "stopped"] {
+            assert_eq!(status(id), find(&without.main, id).status, "{id}");
+        }
+        assert_eq!(status("crashed"), RowStatus::Failed);
+        assert_eq!(status("running"), RowStatus::Running);
+        assert_eq!(status("stopped"), RowStatus::Stopped);
+    }
+
+    // Given: a Done row whose root's learning failed
+    // When: the thread gets a new root run (the answer was made for the old one), and later
+    //       the model is told the new root's learning failed too
+    // Then: the new root is not marked by the old one's failure, and is by its own
+    #[test]
+    fn a_new_root_does_not_inherit_the_failure_of_the_old_one() {
+        use workbench_protocol::namespaces::execution::LearningStage::Failed;
+        let mut world = World::new(&[("t", 1)]);
+        rooted(&mut world, "t", RunPhase::Done);
+        learned(&mut world, "t", "r-t", &[("r-t", Failed)]);
+        assert_eq!(
+            find(&world.tree().main, "t").status,
+            RowStatus::DoneLearningFailed
+        );
+
+        world.cache.runs.remove("r-t");
+        world
+            .cache
+            .runs
+            .insert("r-new".into(), run("r-new", "t", RunPhase::Done));
+        world.detail(ThreadDetail {
+            root_run: Some(RunId::new("r-new").unwrap()),
+            ..detail("t")
+        });
+        assert_eq!(find(&world.tree().main, "t").status, RowStatus::Done);
+
+        learned(&mut world, "t", "r-new", &[("r-new", Failed)]);
+        assert_eq!(
+            find(&world.tree().main, "t").status,
+            RowStatus::DoneLearningFailed
+        );
     }
 }
