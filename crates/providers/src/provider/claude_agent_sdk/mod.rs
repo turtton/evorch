@@ -7,6 +7,7 @@ mod bundle;
 mod client;
 mod convert;
 mod hub;
+mod input_report;
 mod limits;
 mod protocol;
 mod session;

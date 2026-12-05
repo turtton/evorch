@@ -1,6 +1,6 @@
 //! Observe where the current host refuses boundaries, independently of the raw SDK probes.
 use super::{
-    HOST_TOOL_DESCRIPTION, MODEL, PNG, PROFILE, Rig, bundle_dir, host_tool_schema, mock,
+    HOST_TOOL_DESCRIPTION, MODEL, PNG, PROFILE, Rig, bundle_dir, host_tool_schema, huge_png, mock,
     until_phase,
 };
 use event_bus::{
@@ -15,7 +15,7 @@ use providers::{
     ToolResultContent, ToolSpec,
 };
 use sandbox::SpawnLedger;
-use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 fn text(role: Role, text: &str) -> Message {
@@ -25,175 +25,423 @@ fn text(role: Role, text: &str) -> Message {
     }
 }
 
-fn user_image() -> Message {
-    Message {
-        role: Role::User,
-        content: vec![
-            ContentBlock::Text {
-                text: "before image".into(),
+/// The host's provider client over the real bundle and the offline mock: the ingress of a
+/// user input, without the agent loop around it.
+struct Ingress {
+    mock: mock::Mock,
+    _dir: test_socket_dir::SplitDir,
+    ledger: SpawnLedger,
+    events: event_bus::EventReceiver,
+    client: ClaudeAgentSdkClient,
+    auth: ProviderAuth,
+}
+
+impl Ingress {
+    async fn start() -> Self {
+        let mock = mock::Mock::start().await;
+        let dir = test_socket_dir::SplitDir::new();
+        let ca = dir.sockets().join("ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
+        let ledger = SpawnLedger::new();
+        let bus = Arc::new(EventBus::new(64));
+        let events = bus.subscribe();
+        install_host_services(ledger.clone(), &dir.sockets().join("sdk")).unwrap();
+        let client = ClaudeAgentSdkClient::new(
+            SdkSettings {
+                profile: PROFILE.into(),
+                account_id: OFFLINE_ACCOUNT_ID.into(),
+                models: vec![MODEL.into()],
+                bundle_dir: bundle_dir(),
+                upstream_addr: mock.addr,
+                upstream_ca: ca,
             },
-            ContentBlock::Image {
-                media_type: "image/png".into(),
-                data: PNG.into(),
-            },
-            ContentBlock::Text {
-                text: "after image".into(),
-            },
-        ],
+            Some(bus),
+        );
+        Self {
+            mock,
+            _dir: dir,
+            ledger,
+            events,
+            client,
+            auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
+        }
+    }
+
+    fn request(&self, run_id: &str, messages: Vec<Message>) -> ChatRequest {
+        ChatRequest {
+            sdk_boundary: None,
+            responses_replay: None,
+            model: MODEL.into(),
+            messages,
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: HOST_TOOL_DESCRIPTION.into(),
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                input_schema: host_tool_schema(),
+            }],
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            access_program: None,
+            output_schema: None,
+            tool_choice: None,
+            observation: Some(ObservationContext {
+                run_id: run_id.into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The events emitted since the last call, with none lost.
+    fn drain(&mut self) -> Vec<event_bus::Event> {
+        let (events, lag) = self.events.drain_pending_snapshot_counting_lag();
+        assert_eq!(lag, 0);
+        events
+    }
+
+    /// The image-delivery records among them: severity and detail.
+    fn image_records(&mut self, run: &str) -> Vec<(event_bus::DiagnosticSeverity, String)> {
+        self.drain()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Diagnostic(diagnostic)
+                    if diagnostic.code
+                        == event_bus::event::diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY =>
+                {
+                    assert_eq!(diagnostic.source, "providers.claude_agent_sdk");
+                    assert_eq!(diagnostic.run_id.as_deref(), Some(run));
+                    Some((diagnostic.severity, diagnostic.detail))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn finish(self, runs: &[&str]) {
+        for run in runs {
+            release_run(run);
+        }
+        wait_retired().await;
+        self.ledger.reap_all_children().await.unwrap();
+        let stats = self.ledger.child_stats();
+        assert_eq!(stats.unconfirmed, 0);
+        assert_eq!(stats.reaped, stats.registered);
     }
 }
 
-pub async fn product_image_refusals() {
-    let mock = mock::Mock::start().await;
-    let dir = test_socket_dir::SplitDir::new();
-    let ca = dir.sockets().join("ca.pem");
-    std::fs::write(&ca, &mock.ca_pem).unwrap();
-    let ledger = SpawnLedger::new();
-    let bus = Arc::new(EventBus::new(64));
-    let mut events = bus.subscribe();
-    install_host_services(ledger.clone(), &dir.sockets().join("sdk")).unwrap();
-    let client = ClaudeAgentSdkClient::new(
-        SdkSettings {
-            profile: PROFILE.into(),
-            account_id: OFFLINE_ACCOUNT_ID.into(),
-            models: vec![MODEL.into()],
-            bundle_dir: bundle_dir(),
-            upstream_addr: mock.addr,
-            upstream_ca: ca,
-        },
-        Some(bus),
-    );
-    let auth = ProviderAuth::new(OFFLINE_ACCOUNT_ID);
-    let request = |run_id: &str, messages| ChatRequest {
-        sdk_boundary: None,
-        responses_replay: None,
-        model: MODEL.into(),
-        messages,
-        tools: vec![ToolSpec {
-            name: "read".into(),
-            description: HOST_TOOL_DESCRIPTION.into(),
-            description_overridden: false,
-            codex_nullable_closed_v1: false,
-            input_schema: host_tool_schema(),
-        }],
-        temperature: None,
-        max_tokens: None,
-        reasoning_effort: None,
-        service_tier: None,
-        access_program: None,
-        output_schema: None,
-        tool_choice: None,
-        observation: Some(ObservationContext {
-            run_id: run_id.into(),
-            ..Default::default()
-        }),
-    };
+fn user(content: Vec<ContentBlock>) -> Message {
+    Message {
+        role: Role::User,
+        content,
+    }
+}
+
+fn words(value: &str) -> ContentBlock {
+    ContentBlock::Text { text: value.into() }
+}
+
+fn picture(data: &str) -> ContentBlock {
+    ContentBlock::Image {
+        media_type: "image/png".into(),
+        data: data.into(),
+    }
+}
+
+/// The first twelve hex digits of the SHA-256 of what `data` (base64) decodes to.
+fn sha12(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))[..12].to_owned()
+}
+
+fn wire_images(request: &mock::Recorded) -> Vec<&serde_json::Value> {
+    request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "image")
+        .collect()
+}
+
+/// The message UUID a record names.
+fn uuid_of(detail: &str) -> &str {
+    let uuid = detail
+        .split("(message ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .expect("the record names the message");
+    assert_eq!(uuid.len(), 36, "{detail}");
+    uuid
+}
+
+/// A user's small images through the host provider: an image alone as the first turn of a
+/// new session, text / image / text as a follow-up of the resident one, and in the same
+/// conversation an image the tool returned. Each reaches the wire as the host sent it, in its
+/// order and under its own role (the tool's image only inside its result), and each user image
+/// leaves a record of position, MIME type and bytes on both ends.
+pub async fn product_user_images() {
+    let mut t = Ingress::start().await;
     let system = text(Role::System, "G1: product host image input");
-    let fresh = request("fresh-image", vec![system.clone(), user_image()]);
-    let err = client.send(&auth, &fresh).await.unwrap_err();
+    let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG).unwrap();
+    let same = format!("image/png {} B sha256:{}", png.len(), sha12(&png));
+
+    // Fresh: an image alone.
+    let mut conversation = t.request("ingress-small", vec![system, user(vec![picture(PNG)])]);
+    let first = t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 1);
+    let images = wire_images(&wire[0]);
+    assert_eq!(images.len(), 1);
+    super::assert_wire_image(images[0], PNG);
+    let records = t.image_records("ingress-small");
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Info);
     assert!(
-        err.to_string()
-            .contains("an image in a user message cannot be delivered"),
-        "{err}"
+        records[0].1.starts_with("user input t1 (message "),
+        "{}",
+        records[0].1
     );
     assert!(
-        mock.requests().is_empty(),
-        "fresh image sent a partial turn"
+        records[0]
+            .1
+            .contains(&format!("#0 {same} -> {same} (unchanged)")),
+        "{}",
+        records[0].1
+    );
+    assert!(
+        records[0]
+            .1
+            .contains("the bridge got the host's blocks exactly")
+    );
+    let first_uuid = uuid_of(&records[0].1).to_owned();
+
+    // Resident: text, image, text.
+    conversation.messages.extend([
+        first.message,
+        user(vec![words("ORD-left"), picture(PNG), words("ORD-right")]),
+    ]);
+    let second = t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 2);
+    let blocks = super::last_user(&wire[1]);
+    let at = blocks
+        .iter()
+        .position(|block| block["type"] == "image")
+        .expect("the image");
+    super::assert_wire_image(&blocks[at], PNG);
+    assert_eq!(blocks[at - 1]["text"], "ORD-left");
+    assert_eq!(
+        blocks[at + 1]["text"].as_str().unwrap().trim_end(),
+        "ORD-right"
+    );
+    super::assert_normal_prefix(&wire[0], &wire[1]);
+    let records = t.image_records("ingress-small");
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(
+        records[0].1.starts_with("user input t2 (message "),
+        "{}",
+        records[0].1
+    );
+    assert_ne!(
+        uuid_of(&records[0].1),
+        first_uuid,
+        "one message UUID per input"
+    );
+    assert!(
+        records[0]
+            .1
+            .contains(&format!("#1 {same} -> {same} (unchanged)")),
+        "{}",
+        records[0].1
     );
 
-    let resident = request(
-        "resident-image",
-        vec![system.clone(), text(Role::User, "first ordinary turn")],
-    );
-    let reply = client.send(&auth, &resident).await.unwrap();
-    let mut follow = resident;
-    follow.messages.extend([reply.message, user_image()]);
-    let err = client.send(&auth, &follow).await.unwrap_err();
+    // The same conversation, a tool's image: only inside the result it answers.
+    conversation.messages.extend([
+        second.message,
+        user(vec![words(r#"go [call-tool:read:{"path":"fixture"}]"#)]),
+    ]);
+    let called = t.client.send(&t.auth, &conversation).await.unwrap();
+    let id = called
+        .message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } if name == "read" => Some(id.clone()),
+            _ => None,
+        })
+        .expect("one pending read call");
+    conversation.messages.extend([
+        called.message,
+        user(vec![ContentBlock::ToolResult {
+            tool_call_id: id.clone(),
+            content: vec![
+                ToolResultContent::Text {
+                    text: "tool-output:fixture".into(),
+                },
+                ToolResultContent::Image {
+                    media_type: "image/png".into(),
+                    data: PNG.into(),
+                    source: None,
+                },
+            ],
+            is_error: false,
+        }]),
+    ]);
+    t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 4);
+    let last = &wire[3];
+    let result = &super::last_user(last)[0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["tool_use_id"], id);
+    super::assert_wire_image(&result["content"][1], PNG);
     assert!(
-        err.to_string()
-            .contains("an image in a user message cannot be delivered"),
-        "{err}"
+        !super::last_user(last)
+            .iter()
+            .any(|block| block["type"] == "image"),
+        "the tool's image is not a user image"
     );
     assert_eq!(
-        mock.requests().len(),
-        1,
-        "resident image sent a partial turn"
+        wire_images(last).len(),
+        2,
+        "the two user images are still in the history, the tool's is not counted among them"
     );
+    super::assert_normal_prefix(&wire[2], last);
+    assert!(
+        t.image_records("ingress-small").is_empty(),
+        "a tool image is not a user image and has no delivery record"
+    );
+    t.finish(&["ingress-small"]).await;
+}
 
-    let opened = request(
+/// A user's large PNG (about 3.9 MB, 5.2 MB as base64: more than one frame) through the host
+/// provider. The bridge is told the host's bytes exactly (the record says so and names their
+/// hash); the Claude Code process replays a JPEG, and that replay is the very image the model's
+/// request carries. The record states the conversion from those two observations, not from the
+/// size.
+pub async fn product_large_user_png() {
+    let mut t = Ingress::start().await;
+    let png = huge_png();
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+    assert!(data.len() > providers::provider::claude_agent_sdk::MAX_FRAME_BYTES);
+    let system = text(Role::System, "G1: product host large image input");
+    let request = t.request(
+        "ingress-large",
+        vec![
+            system,
+            user(vec![
+                words("LARGE-left"),
+                picture(&data),
+                words("LARGE-right"),
+            ]),
+        ],
+    );
+    t.client.send(&t.auth, &request).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 1);
+    let blocks = super::last_user(&wire[0]);
+    let at = blocks
+        .iter()
+        .position(|block| block["type"] == "image")
+        .expect("the image");
+    assert_eq!(blocks[at - 1]["text"], "LARGE-left");
+    assert_eq!(
+        blocks[at + 1]["text"].as_str().unwrap().trim_end(),
+        "LARGE-right"
+    );
+    let source = &blocks[at]["source"];
+    assert_eq!(source["media_type"], "image/jpeg");
+    let sent = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        source["data"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_ne!(sent, png);
+    let records = t.image_records("ingress-large");
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Warning);
+    let before = format!("image/png {} B sha256:{}", png.len(), sha12(&png));
+    let after = format!("image/jpeg {} B sha256:{}", sent.len(), sha12(&sent));
+    assert!(
+        records[0]
+            .1
+            .contains(&format!("#1 {before} -> {after} (changed by the CLI)")),
+        "{}",
+        records[0].1
+    );
+    assert!(
+        records[0]
+            .1
+            .contains("the bridge got the host's blocks exactly")
+    );
+    t.finish(&["ingress-large"]).await;
+}
+
+/// A queued image (user input that comes with tool results) is not carried yet: it is refused
+/// before anything is released, so neither the queued text nor the result reaches the SDK.
+pub async fn product_queued_image_refusal() {
+    use event_bus::ProviderEvent;
+    let mut t = Ingress::start().await;
+    let system = text(Role::System, "G1: product host queued image input");
+    let opened = t.request(
         "queued-image",
         vec![
             system,
             text(Role::User, r#"go [call-tool:read:{"path":"fixture"}]"#),
         ],
     );
-    let reply = client.send(&auth, &opened).await.unwrap();
-    let (id, input) = reply
+    let reply = t.client.send(&t.auth, &opened).await.unwrap();
+    let id = reply
         .message
         .content
         .iter()
         .find_map(|block| match block {
-            ContentBlock::ToolUse { id, name, input } if name == "read" => {
-                Some((id.clone(), input))
-            }
+            ContentBlock::ToolUse { id, name, .. } if name == "read" => Some(id.clone()),
             _ => None,
         })
         .expect("one pending read call");
-    assert_eq!(input, &json!({"path": "fixture"}));
     let mut queued = opened;
     queued.messages.extend([
         reply.message,
-        Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_call_id: id,
-                content: vec![ToolResultContent::Text {
-                    text: "result only if the queue is valid".into(),
-                }],
-                is_error: false,
+        user(vec![ContentBlock::ToolResult {
+            tool_call_id: id,
+            content: vec![ToolResultContent::Text {
+                text: "result only if the queue is valid".into(),
             }],
-        },
-        user_image(),
+            is_error: false,
+        }]),
+        user(vec![
+            words("before image"),
+            picture(PNG),
+            words("after image"),
+        ]),
     ]);
-    let err = client.send(&auth, &queued).await.unwrap_err();
+    let error = t.client.send(&t.auth, &queued).await.unwrap_err();
     assert!(
-        err.to_string()
-            .contains("an image in a user message cannot be delivered"),
-        "{err}"
+        error
+            .to_string()
+            .contains("an image that comes with tool results cannot be delivered yet"),
+        "{error}"
     );
     assert_eq!(
-        mock.requests().len(),
-        2,
+        t.mock.requests().len(),
+        1,
         "neither queued text nor the result can be released"
     );
-    let (events, lag) = events.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0);
-    let failed: Vec<_> = events
-        .iter()
-        .filter_map(|e| match &e.kind {
+    let failed: Vec<_> = t
+        .drain()
+        .into_iter()
+        .filter_map(|event| match event.kind {
             EventKind::Provider(ProviderEvent::RequestFailed {
-                run_id: Some(run),
-                detail,
-                ..
-            }) => Some((run.as_str(), detail)),
+                run_id: Some(run), ..
+            }) => Some(run),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        failed.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
-        ["fresh-image", "resident-image", "queued-image"]
-    );
-    eprintln!(
-        "Host provider: {failed:?}; wire increments fresh=0, resident image=0, result + queue image=0"
-    );
-    for run in ["fresh-image", "resident-image", "queued-image"] {
-        release_run(run);
-    }
-    wait_retired().await;
-    ledger.reap_all_children().await.unwrap();
-    let stats = ledger.child_stats();
-    assert_eq!(stats.unconfirmed, 0);
-    assert_eq!(stats.reaped, stats.registered);
+    assert_eq!(failed, ["queued-image"]);
+    t.finish(&["queued-image"]).await;
 }
 
 pub async fn product_manual_compaction() {

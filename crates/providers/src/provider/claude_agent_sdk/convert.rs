@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::protocol::{CatalogTool, ToolContent};
+use super::protocol::{self, BlockSummary, CatalogTool, ToolContent};
 use crate::{
     ChatResponse, ContentBlock, FinishReason, Message, ProviderError, Role, StreamEvent,
     ToolResultContent, ToolSpec, Usage,
@@ -159,7 +159,13 @@ pub(super) struct HostResult {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Input {
-    Turn(String),
+    /// The user-side input that starts a turn: its text and images, in the host's order.
+    Turn {
+        content: Vec<ToolContent>,
+        /// What `content` comes to (see [`BlockSummary`]): what the bridge must report it
+        /// received, and the host's side of the record of any conversion.
+        sent: Vec<BlockSummary>,
+    },
     /// Answers for the waiting batch, and the user-side text that came with them in
     /// the host's order. The text is handed to the SDK before the results are
     /// returned, so that it attaches to the same inference as the results.
@@ -213,7 +219,10 @@ pub(super) fn plan(
     }
     let consumed = tail.iter().map(|message| shape(message)).collect();
     let input = if pending.is_empty() {
-        Input::Turn(turn_text(tail)?)
+        let content = turn_blocks(tail)?;
+        protocol::check_content(&content).map_err(refuse)?;
+        let sent = protocol::summarize(&content).map_err(refuse)?;
+        Input::Turn { content, sent }
     } else {
         let (results, queued) = results(tail, pending)?;
         Input::Results { results, queued }
@@ -221,8 +230,21 @@ pub(super) fn plan(
     Ok(Plan { input, consumed })
 }
 
-fn turn_text(tail: &[&Message]) -> Result<String, ProviderError> {
-    let mut texts = Vec::new();
+/// The blocks of the new user messages, in the host's order: the text between two images stays
+/// one block with the images where the user put them, and adjacent text (of one message or of
+/// several) is joined by a blank line as it always has been. Text that is only whitespace
+/// carries nothing and the API refuses it as a block, so it is dropped; an input with nothing
+/// else is empty and refused.
+fn turn_blocks(tail: &[&Message]) -> Result<Vec<ToolContent>, ProviderError> {
+    fn flush(run: &mut Vec<&str>, blocks: &mut Vec<ToolContent>) {
+        let text = run.join("\n\n");
+        run.clear();
+        if !text.trim().is_empty() {
+            blocks.push(ToolContent::Text { text });
+        }
+    }
+    let mut blocks = Vec::new();
+    let mut run: Vec<&str> = Vec::new();
     for message in tail {
         if message.role != Role::User {
             return Err(refuse(
@@ -231,11 +253,13 @@ fn turn_text(tail: &[&Message]) -> Result<String, ProviderError> {
         }
         for block in &message.content {
             match block {
-                ContentBlock::Text { text } => texts.push(text.as_str()),
-                ContentBlock::Image { .. } => {
-                    return Err(refuse(
-                        "an image in a user message cannot be delivered (this backend takes text only)",
-                    ));
+                ContentBlock::Text { text } => run.push(text.as_str()),
+                ContentBlock::Image { media_type, data } => {
+                    flush(&mut run, &mut blocks);
+                    blocks.push(ToolContent::Image {
+                        data: data.clone(),
+                        mime_type: media_type.clone(),
+                    });
                 }
                 ContentBlock::ToolResult { tool_call_id, .. } => {
                     return Err(refuse(format!(
@@ -246,11 +270,11 @@ fn turn_text(tail: &[&Message]) -> Result<String, ProviderError> {
             }
         }
     }
-    let text = texts.join("\n\n");
-    if text.trim().is_empty() {
+    flush(&mut run, &mut blocks);
+    if blocks.is_empty() {
         return Err(refuse("the new user input is empty"));
     }
-    Ok(text)
+    Ok(blocks)
 }
 
 type Answered = (Vec<HostResult>, Option<String>);
@@ -275,7 +299,8 @@ fn results(tail: &[&Message], pending: &[String]) -> Result<Answered, ProviderEr
                     ContentBlock::Text { text } => texts.push(text),
                     ContentBlock::Image { .. } => {
                         return Err(refuse(
-                            "an image in a user message cannot be delivered (this backend takes text only)",
+                            "an image that comes with tool results cannot be delivered yet (queued \
+                             input takes text only in this build)",
                         ));
                     }
                     _ => return Err(refuse("a user message carries a block it cannot deliver")),
@@ -580,7 +605,7 @@ mod tests {
             user("three"),
         ];
         let plan = plan(&refs(&all), &shapes(&history), &[]).unwrap();
-        assert_eq!(plan.input, Input::Turn("two\n\nthree".into()));
+        assert_eq!(plan.input, turn(vec![text("two\n\nthree")]));
         assert_eq!(plan.consumed, shapes(&all[2..]));
     }
 
@@ -700,16 +725,125 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_image_in_a_user_turn_is_a_visible_refusal() {
-        let all = [Message {
+    /// A 1x1 PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    fn text(text: &str) -> ToolContent {
+        ToolContent::Text { text: text.into() }
+    }
+
+    fn picture(data: &str, mime: &str) -> ToolContent {
+        ToolContent::Image {
+            data: data.into(),
+            mime_type: mime.into(),
+        }
+    }
+
+    fn turn(content: Vec<ToolContent>) -> Input {
+        let sent = protocol::summarize(&content).unwrap();
+        Input::Turn { content, sent }
+    }
+
+    fn with_blocks(content: Vec<ContentBlock>) -> Message {
+        Message {
             role: Role::User,
-            content: vec![ContentBlock::Image {
-                media_type: "image/png".into(),
-                data: "AA".into(),
-            }],
-        }];
-        assert!(detail(plan(&refs(&all), &[], &[]).unwrap_err()).contains("text only"));
+            content,
+        }
+    }
+
+    fn png() -> ContentBlock {
+        ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: PNG.into(),
+        }
+    }
+
+    fn words(text: &str) -> ContentBlock {
+        ContentBlock::Text { text: text.into() }
+    }
+
+    #[test]
+    fn a_turn_of_text_and_images_keeps_every_block_in_the_users_order() {
+        let alone = [with_blocks(vec![png()])];
+        assert_eq!(
+            plan(&refs(&alone), &[], &[]).unwrap().input,
+            turn(vec![picture(PNG, "image/png")]),
+            "an image alone is a turn"
+        );
+        let ordered = [with_blocks(vec![words("left"), png(), words("right")])];
+        assert_eq!(
+            plan(&refs(&ordered), &[], &[]).unwrap().input,
+            turn(vec![text("left"), picture(PNG, "image/png"), text("right")])
+        );
+        let two_images = [with_blocks(vec![png(), png(), words("after")])];
+        let Input::Turn { content, sent } = plan(&refs(&two_images), &[], &[]).unwrap().input
+        else {
+            panic!("expected a turn")
+        };
+        assert_eq!(content.len(), 3, "images are never merged");
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0], sent[1]);
+        assert_eq!(sent[0].kind, "image");
+        assert_eq!(sent[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(sent[0].bytes, 70);
+        assert_eq!(sent[2].bytes, "after".len());
+    }
+
+    #[test]
+    fn text_next_to_a_message_boundary_joins_as_it_always_did_and_an_image_splits_it() {
+        let all = [
+            with_blocks(vec![words("a"), words("b")]),
+            with_blocks(vec![png(), words("c")]),
+            with_blocks(vec![words("d")]),
+        ];
+        assert_eq!(
+            plan(&refs(&all), &[], &[]).unwrap().input,
+            turn(vec![
+                text("a\n\nb"),
+                picture(PNG, "image/png"),
+                text("c\n\nd")
+            ])
+        );
+    }
+
+    #[test]
+    fn whitespace_between_images_carries_nothing_and_is_not_a_block() {
+        let all = [with_blocks(vec![png(), words("  \n"), png()])];
+        let Input::Turn { content, .. } = plan(&refs(&all), &[], &[]).unwrap().input else {
+            panic!("expected a turn")
+        };
+        assert_eq!(content.len(), 2);
+        let blank = [with_blocks(vec![words(" \n")])];
+        assert!(detail(plan(&refs(&blank), &[], &[]).unwrap_err()).contains("empty"));
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_carried_is_refused_before_anything_starts() {
+        let refused = |block: ContentBlock| {
+            detail(plan(&refs(&[with_blocks(vec![words("x"), block])]), &[], &[]).unwrap_err())
+        };
+        let not_base64 = ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: "not base64!".into(),
+        };
+        assert!(refused(not_base64).contains("not valid base64"));
+        let no_data = ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: String::new(),
+        };
+        assert!(refused(no_data).contains("needs data and a MIME type"));
+        let no_mime = ContentBlock::Image {
+            media_type: String::new(),
+            data: PNG.into(),
+        };
+        assert!(refused(no_mime).contains("needs data and a MIME type"));
+        let too_many: Vec<ContentBlock> = std::iter::repeat_with(png)
+            .take(protocol::MAX_RESULT_BLOCKS + 1)
+            .collect();
+        assert!(
+            detail(plan(&refs(&[with_blocks(too_many)]), &[], &[]).unwrap_err())
+                .contains("exceeds the bridge limits")
+        );
     }
 
     #[test]

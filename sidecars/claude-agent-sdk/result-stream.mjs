@@ -17,6 +17,7 @@
 // one, arrives out of order or ends early is a ProtocolError, never partial content.
 // Keep the limits in sync with crates/providers/src/provider/claude_agent_sdk/protocol.rs.
 
+import { createHash } from "node:crypto";
 import { ProtocolError } from "./frames.mjs";
 
 export const MAX_CHUNK_BYTES = 1024 * 1024;
@@ -166,4 +167,31 @@ export function userContent(blocks) {
       ? { type: "text", text: block.text }
       : { type: "image", source: { type: "base64", media_type: block.mimeType, data: block.data } },
   );
+}
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// What each block comes to: kind, MIME type, bytes (an image's decoded bytes, not its base64
+// text) and an image's SHA-256. `blocks` are received blocks (`text`, or `data` and `mimeType`).
+// Keep the shape in sync with `BlockSummary` in protocol.rs.
+export function summarizeBlocks(blocks) {
+  return blocks.map((block) => {
+    if (block.type === "text") return { type: "text", bytes: Buffer.byteLength(block.text, "utf8") };
+    const bytes = Buffer.from(block.data, "base64");
+    return { type: "image", mimeType: block.mimeType, bytes: bytes.length, sha256: sha256(bytes) };
+  });
+}
+
+// The same summary of the content of a user message as the CLI replays it: a string, or blocks
+// in the Anthropic message shape. A block of another kind is reported by its type alone.
+export function summarizeReplay(content) {
+  const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+  return blocks.map((block) => {
+    if (block?.type === "text") return { type: "text", bytes: Buffer.byteLength(String(block.text ?? ""), "utf8") };
+    if (block?.type === "image" && block.source?.type === "base64") {
+      const bytes = Buffer.from(String(block.source.data ?? ""), "base64");
+      return { type: "image", mimeType: block.source.media_type, bytes: bytes.length, sha256: sha256(bytes) };
+    }
+    return { type: String(block?.type ?? "unknown"), bytes: 0 };
+  });
 }

@@ -20,7 +20,7 @@ import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
-import { InputAssembler, ToolResultAssembler, userContent } from "./result-stream.mjs";
+import { InputAssembler, ToolResultAssembler, summarizeBlocks, summarizeReplay, userContent } from "./result-stream.mjs";
 
 const BRIDGE_VERSION = "1";
 // The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
@@ -150,6 +150,7 @@ async function startSession(query, start) {
   const assembler = new ToolResultAssembler();
   const inputs = new InputAssembler();
   const queued = new Map(); // uuid of a queued user message -> the host's input_id
+  const observing = new Map(); // uuid of a turn input with an image -> { id, sent }, until the CLI replays it
   const seenCalls = new Set();
 
   const sameInput = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -344,6 +345,10 @@ async function startSession(query, start) {
         } else if (m.type === "user" && m.isReplay === true && queued.has(m.uuid)) {
           send({ type: "input_consumed", input_id: queued.get(m.uuid) });
           queued.delete(m.uuid);
+        } else if (m.type === "user" && m.isReplay === true && observing.has(m.uuid)) {
+          const { id, sent } = observing.get(m.uuid);
+          observing.delete(m.uuid);
+          send({ type: "input_observed", input_id: id, uuid: m.uuid, sent, replayed: summarizeReplay(m.message?.content) });
         } else if (m.type === "result") {
           const finished = turn;
           turn = null;
@@ -422,7 +427,13 @@ async function startSession(query, start) {
               return;
             }
             turn = { id: input.id };
-            inbox.push({ message: { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" } });
+            // The CLI replays the message under this uuid (`replay-user-messages`): what it
+            // recorded of an image is what the host is told it became.
+            const uuid = randomUUID();
+            if (input.content.some((block) => block.type === "image")) {
+              observing.set(uuid, { id: input.id, sent: summarizeBlocks(input.content) });
+            }
+            inbox.push({ message: { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "", uuid } });
             wake();
             return;
           }

@@ -12,9 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// Raised whenever a frame changes: 2 = chunked tool results, `queue_input`, `input_consumed`,
 /// `max_output_tokens` and `effort` in `start`; 3 = `session_id` and `resume` in `start`;
 /// 4 = user input as an ordered block stream (`input_begin`, `input_chunk`, `input_end`) in
-/// place of the text-only `turn` and `queue_input` frames. A bundle built for another version
+/// place of the text-only `turn` and `queue_input` frames; 5 = `input_observed`, what the CLI
+/// replayed of a turn input. A bundle built for another version
 /// is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -72,6 +73,21 @@ pub struct BlockHead {
     pub mime_type: Option<String>,
     /// Bytes of the block's text or base64 data.
     pub length: usize,
+}
+
+/// What one block of a user input comes to: its kind, MIME type, the bytes of its data (an
+/// image's are the decoded bytes, not the base64 text) and, for an image, their SHA-256. The
+/// same shape describes a block as the host sent it, as the bridge handed it to the SDK and as
+/// the CLI replayed it, so the three can be compared without carrying the images back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockSummary {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// A host tool as the SDK sees it: `mcp__evorch__<name>`.
@@ -224,6 +240,15 @@ pub enum BridgeFrame {
     InputConsumed {
         input_id: String,
     },
+    /// The CLI replayed a turn input (its message `uuid`): what the bridge handed to the SDK
+    /// (`sent`) and what the CLI recorded of it (`replayed`), block by block. This is the only
+    /// observation of a conversion the CLI makes; nothing is inferred from sizes.
+    InputObserved {
+        input_id: String,
+        uuid: String,
+        sent: Vec<BlockSummary>,
+        replayed: Vec<BlockSummary>,
+    },
     /// An MCP call the SDK is now blocked on until its tool result stream ends.
     ToolCall {
         turn_id: Option<String>,
@@ -313,9 +338,14 @@ struct Piece {
     data: String,
 }
 
-/// The declared heads and the ordered chunks of `content`. Content, order, MIME types
-/// are kept exactly; nothing is shortened.
-fn split_blocks(content: &[ToolContent]) -> Result<(Vec<BlockHead>, Vec<Piece>), ProtocolError> {
+/// Whether `content` can be carried as one block stream: 1..=[`MAX_RESULT_BLOCKS`] blocks,
+/// at most [`MAX_RESULT_BYTES`], every image with data and a MIME type. Nothing is copied, so
+/// the host can refuse an input before anything is started or sent.
+///
+/// # Errors
+/// [`ProtocolError::InvalidStream`] naming the first fault, or
+/// [`ProtocolError::StreamTooLarge`].
+pub fn check_content(content: &[ToolContent]) -> Result<(), ProtocolError> {
     let bytes: usize = content.iter().map(|part| data(part).len()).sum();
     if content.len() > MAX_RESULT_BLOCKS || bytes > MAX_RESULT_BYTES {
         return Err(ProtocolError::StreamTooLarge {
@@ -326,8 +356,6 @@ fn split_blocks(content: &[ToolContent]) -> Result<(Vec<BlockHead>, Vec<Piece>),
     if content.is_empty() {
         return Err(ProtocolError::InvalidStream("it has no block".to_owned()));
     }
-    let mut heads = Vec::with_capacity(content.len());
-    let mut chunks = Vec::new();
     for (block, part) in content.iter().enumerate() {
         if let ToolContent::Image { data, mime_type } = part
             && (data.is_empty() || mime_type.is_empty())
@@ -336,6 +364,59 @@ fn split_blocks(content: &[ToolContent]) -> Result<(Vec<BlockHead>, Vec<Piece>),
                 "image block {block} needs data and a MIME type"
             )));
         }
+    }
+    Ok(())
+}
+
+/// The [`BlockSummary`] of each block of `content`, as the host hands it over. Mirrors
+/// `summarize` in the bridge: the same numbers from the same bytes.
+///
+/// # Errors
+/// An image whose data is not standard base64.
+pub fn summarize(content: &[ToolContent]) -> Result<Vec<BlockSummary>, ProtocolError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    content
+        .iter()
+        .enumerate()
+        .map(|(block, part)| match part {
+            ToolContent::Text { text } => Ok(BlockSummary {
+                kind: "text".to_owned(),
+                mime_type: None,
+                bytes: text.len(),
+                sha256: None,
+            }),
+            ToolContent::Image { data, mime_type } => {
+                let bytes = STANDARD.decode(data).map_err(|_| {
+                    ProtocolError::InvalidStream(format!(
+                        "image block {block} is not valid base64 data"
+                    ))
+                })?;
+                Ok(BlockSummary {
+                    kind: "image".to_owned(),
+                    mime_type: Some(mime_type.clone()),
+                    bytes: bytes.len(),
+                    sha256: Some(sha256_hex(&bytes)),
+                })
+            }
+        })
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The declared heads and the ordered chunks of `content`. Content, order, MIME types
+/// are kept exactly; nothing is shortened.
+fn split_blocks(content: &[ToolContent]) -> Result<(Vec<BlockHead>, Vec<Piece>), ProtocolError> {
+    check_content(content)?;
+    let mut heads = Vec::with_capacity(content.len());
+    let mut chunks = Vec::new();
+    for (block, part) in content.iter().enumerate() {
         heads.push(BlockHead {
             kind: match part {
                 ToolContent::Text { .. } => "text",
@@ -1146,5 +1227,93 @@ mod tests {
         let mut no_end = frames;
         no_end.pop();
         assert_refused_before_any_byte(&no_end, "a result stream stops early");
+    }
+
+    /// A 1x1 PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn a_summary_counts_the_decoded_bytes_of_an_image_and_hashes_them() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+        let bytes = STANDARD.decode(PNG).unwrap();
+        let summary = summarize(&[
+            ToolContent::Text {
+                text: "héllo".into(),
+            },
+            ToolContent::Image {
+                data: PNG.into(),
+                mime_type: "image/png".into(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(summary[0].kind, "text");
+        assert_eq!(
+            summary[0].bytes,
+            "héllo".len(),
+            "UTF-8 bytes, not characters"
+        );
+        assert_eq!(summary[0].sha256, None);
+        assert_eq!(summary[1].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(summary[1].bytes, bytes.len());
+        assert_ne!(summary[1].bytes, PNG.len(), "not the base64 text");
+        assert_eq!(
+            summary[1].sha256.as_deref(),
+            Some(format!("{:x}", Sha256::digest(&bytes)).as_str())
+        );
+        let invalid = summarize(&[ToolContent::Image {
+            data: "not base64!".into(),
+            mime_type: "image/png".into(),
+        }]);
+        assert!(matches!(invalid, Err(ProtocolError::InvalidStream(_))));
+    }
+
+    #[test]
+    fn content_is_checked_without_building_its_frames() {
+        assert!(
+            check_content(&[ToolContent::Text {
+                text: String::new()
+            }])
+            .is_ok()
+        );
+        assert!(matches!(
+            check_content(&[]),
+            Err(ProtocolError::InvalidStream(_))
+        ));
+        let many = vec![ToolContent::Text { text: "a".into() }; MAX_RESULT_BLOCKS + 1];
+        assert!(matches!(
+            check_content(&many),
+            Err(ProtocolError::StreamTooLarge { .. })
+        ));
+        assert!(matches!(
+            check_content(&[ToolContent::Image {
+                data: String::new(),
+                mime_type: "image/png".into(),
+            }]),
+            Err(ProtocolError::InvalidStream(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_replay_of_an_input_decodes_with_both_summaries() {
+        let frames = read_all(raw(
+            r#"{"type":"input_observed","input_id":"t1","uuid":"u-1","sent":[{"type":"text","bytes":3},{"type":"image","mimeType":"image/png","bytes":70,"sha256":"aa"}],"replayed":[{"type":"text","bytes":3},{"type":"image","mimeType":"image/jpeg","bytes":9,"sha256":"bb"}]}"#,
+        ))
+        .await
+        .unwrap();
+        let BridgeFrame::InputObserved {
+            input_id,
+            uuid,
+            sent,
+            replayed,
+        } = &frames[0]
+        else {
+            panic!("expected input_observed: {frames:?}")
+        };
+        assert_eq!((input_id.as_str(), uuid.as_str()), ("t1", "u-1"));
+        assert_eq!(sent[1].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(replayed[1].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(replayed[1].bytes, 9);
+        assert_eq!(replayed[0].mime_type, None);
     }
 }

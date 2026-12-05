@@ -453,6 +453,12 @@ pub mod diagnostic_codes {
     /// A provider completed a response without reporting token usage. No usage was
     /// recorded for it; context size falls back to the serialized estimate.
     pub const PROVIDER_USAGE_MISSING: &str = "ProviderUsageMissing";
+    /// What became of the images of a user input a provider handed to its backend: per image,
+    /// the MIME type and bytes the host sent and the ones the backend recorded. Warning when
+    /// the backend changed an image (re-encoded it) or the two sides did not agree, info when
+    /// every image arrived as sent. The detail names positions, MIME types and sizes, never
+    /// image data or paths.
+    pub const PROVIDER_USER_IMAGE_DELIVERY: &str = "ProviderUserImageDelivery";
     /// Unchanged wire prefix but reduced provider cache retention.
     pub const CACHE_REGRESSION: &str = "CacheRegression";
     /// A streamed tool call's arguments were not valid JSON; the call was not run.
@@ -595,6 +601,7 @@ pub mod diagnostic_codes {
         CURSOR_TOOL_OBSERVATION,
         PROVIDER_CATALOG_FETCH,
         PROVIDER_USAGE_MISSING,
+        PROVIDER_USER_IMAGE_DELIVERY,
         CACHE_REGRESSION,
         TOOL_ARGUMENTS_MALFORMED,
         COMPACTION_FAILED,

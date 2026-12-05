@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { InputAssembler, MAX_CHUNK_BYTES, MAX_RESULT_BLOCKS, MAX_RESULT_BYTES, ToolResultAssembler, userContent } from "../result-stream.mjs";
+import { InputAssembler, MAX_CHUNK_BYTES, MAX_RESULT_BLOCKS, MAX_RESULT_BYTES, ToolResultAssembler, summarizeBlocks, summarizeReplay, userContent } from "../result-stream.mjs";
 import { MAX_FRAME_BYTES, ProtocolError, encodeFrame } from "../frames.mjs";
 
 const begin = (blocks, extra = {}) => ({ type: "tool_result_begin", call_id: "c1", is_error: false, blocks, ...extra });
@@ -204,4 +205,31 @@ test("an input is bounded before anything is kept", () => {
   assert.equal(a.openId, null, "a refused begin opens nothing");
   a.begin(inputBegin([{ type: "text", length: MAX_RESULT_BYTES }]));
   assert.equal(a.openId, "i1");
+});
+
+test("a summary counts an image by its decoded bytes and hashes them; text by its UTF-8 bytes", () => {
+  const data = Buffer.from([1, 2, 3, 4, 5]).toString("base64");
+  const sha = createHash("sha256").update(Buffer.from([1, 2, 3, 4, 5])).digest("hex");
+  assert.deepEqual(
+    summarizeBlocks([{ type: "text", text: "héllo" }, { type: "image", data, mimeType: "image/png" }]),
+    [{ type: "text", bytes: 6 }, { type: "image", mimeType: "image/png", bytes: 5, sha256: sha }],
+  );
+});
+
+test("the CLI's replay is summarized the same way, whether a string or blocks", () => {
+  const data = Buffer.from([9, 9]).toString("base64");
+  const sha = createHash("sha256").update(Buffer.from([9, 9])).digest("hex");
+  assert.deepEqual(summarizeReplay("abc"), [{ type: "text", bytes: 3 }]);
+  assert.deepEqual(
+    summarizeReplay([
+      { type: "text", text: "a" },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data } },
+      { type: "tool_use", id: "x" },
+    ]),
+    [
+      { type: "text", bytes: 1 },
+      { type: "image", mimeType: "image/jpeg", bytes: 2, sha256: sha },
+      { type: "tool_use", bytes: 0 },
+    ],
+  );
 });
