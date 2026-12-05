@@ -665,19 +665,21 @@ impl CoreClientScreen {
                 execution.want_model(thread, run, live);
             }
         }
-        // The runs the Agents tab stacks or has open, not each finished one it offers. Only
-        // the open run's heading names a model: a stacked pane's does not.
-        for (thread, run) in subagents.shown_runs() {
-            if execution.run_name(run).is_none() {
-                execution.want_name(thread.clone(), run.clone());
-            }
-        }
-        if let Some((thread, run)) = subagents.open_owned()
-            && execution.run_model(run).is_none()
-        {
-            let live = live(&shared.cache, run);
-            execution.want_model(thread.clone(), run.clone(), live);
-        }
+        // The runs the Agents tab stacks or has open, and those it lists of its lanes' threads,
+        // not each finished one of this thread it offers. Only the open run's heading names a
+        // model: a stacked pane's does not.
+        // Staged anew every frame and asked for by the pass that draws the tab: a hidden tab, a
+        // minimized window or a run that left its scope asks for nothing.
+        let model = subagents
+            .open_owned()
+            .filter(|(_, run)| execution.run_model(run).is_none())
+            .map(|(thread, run)| (thread.clone(), run.clone(), live(&shared.cache, run)));
+        let names: Vec<_> = subagents
+            .shown_runs()
+            .filter(|(_, run)| execution.run_name(run).is_none())
+            .map(|(thread, run)| (thread.clone(), run.clone()))
+            .collect();
+        execution.set_agent_wants(names, model);
     }
 
     fn apply_restore(&mut self, state: persistence::SavedState) {

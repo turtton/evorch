@@ -5,10 +5,10 @@
 //! [`super::run_tabs`]).
 //!
 //! The set comes from [`scope::resolve`]: the runs of the selected thread that have a parent,
-//! however deep and whichever root they hang from, and, for a lead thread, the current root
-//! of each lane it manages as the tab's filter chooses. This holds only which runs are in
-//! which group and which finished one is open: the history, the pictures and the unread marks
-//! stay where they are kept.
+//! however deep and whichever root they hang from, and, for a lead thread, the subagents at
+//! any depth under the current root of each lane it manages as the tab's filter chooses. This
+//! holds only which runs are in which group and which finished one is open: the history, the
+//! pictures and the unread marks stay where they are kept.
 use std::collections::{BTreeMap, BTreeSet};
 
 use workbench_protocol::ids::{RunId, ThreadId};
@@ -40,8 +40,6 @@ pub struct SubagentPanes {
     finished: Vec<Entry>,
     /// What the list draws of the scope.
     list: ListView,
-    /// The title of each lane root shown, in the place of a run's own name.
-    titles: BTreeMap<RunId, String>,
     /// The parentless runs of the lanes met, so that a root that appears is told from one
     /// already known.
     seen_roots: BTreeSet<RunId>,
@@ -86,7 +84,6 @@ impl SubagentPanes {
         self.running = resolved.running;
         self.finished = resolved.finished;
         self.list = resolved.list;
-        self.titles = resolved.titles;
         self.intents.extend(resolved.intents);
         // What was open ends with its run: it works again, or is gone.
         if self
@@ -169,11 +166,6 @@ impl SubagentPanes {
         self.list.filter
     }
 
-    /// The title of a lane root shown, in the place of a run's own name.
-    pub fn title(&self, run: &RunId) -> Option<&str> {
-        self.titles.get(run).map(String::as_str)
-    }
-
     /// The runs whose history the Agents tab shows this frame and so asks for: each one that
     /// works or waits, whether or not scrolled into view, and the open one, with the thread
     /// that owns each. None while the tab is not drawn.
@@ -190,9 +182,18 @@ impl SubagentPanes {
     }
 
     /// The runs this view names, to ask the core for the name of: the stacked ones and the
-    /// open one, not every finished one in the band. None while the tab is not drawn.
+    /// open one, and each run of a lane thread, which no listing of this thread names, in the
+    /// list, the band and the panes alike. A finished run of the thread itself in the band is
+    /// not asked for. None while the tab is not drawn.
     pub fn shown_runs(&self) -> impl Iterator<Item = (&ThreadId, &RunId)> {
-        self.wanted()
+        let drawn = self.drawn;
+        let lanes = self
+            .running
+            .iter()
+            .chain(&self.finished)
+            .filter(move |entry| drawn && entry.external)
+            .map(|entry| (&entry.thread, &entry.run));
+        self.wanted().chain(lanes)
     }
 
     /// The open finished run and its thread, whose heading names its model.

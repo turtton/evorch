@@ -27,7 +27,7 @@ use crate::theme::tokens::{SP_1, SP_2};
 use crate::theme::widgets::ghost;
 
 /// What the band offers: the finished subagents, newest first, with how each ended and
-/// whether that was read. A lane's root is named as its thread is.
+/// whether that was read. A run is named as the core named it, and by its id until then.
 fn candidates(viewer: &Viewer<'_, '_>) -> Vec<Candidate> {
     let execution = viewer.pass.execution();
     viewer
@@ -43,10 +43,8 @@ fn candidates(viewer: &Viewer<'_, '_>) -> Vec<Candidate> {
                 .unwrap_or((run_phase(summary), false));
             Some(Candidate {
                 run: run.clone(),
-                name: viewer
-                    .subagents
-                    .title(run)
-                    .or_else(|| execution.and_then(|execution| execution.run_name(run)))
+                name: execution
+                    .and_then(|execution| execution.run_name(run))
                     .unwrap_or(run.as_str())
                     .to_owned(),
                 phase,
@@ -65,7 +63,7 @@ struct Evals {
 }
 
 fn evals(viewer: &Viewer<'_, '_>) -> Option<Evals> {
-    // The evaluations are of the thread itself: the lanes' roots have none to show here.
+    // The evaluations are of the thread itself: the lanes' subagents have none to show here.
     let view = viewer.subagents.list_view();
     if view.lanes && !view.local {
         return None;
@@ -193,7 +191,7 @@ fn filter(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
         return;
     };
     viewer.subagents.set_scope(scope);
-    // The lanes' roots have no evaluations, so the one open is closed with the band's.
+    // The lanes' subagents have no evaluations, so the one open is closed with the band's.
     if scope == Scope::Lanes && viewer.subagents.open_eval().is_some() {
         viewer.subagents.close_eval();
         viewer.pass.related_select(None);
@@ -414,10 +412,7 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
     let phase = summary.map(run_phase);
     let role = summary.map(|summary| summary.role);
     let execution = viewer.pass.execution();
-    let name = viewer
-        .subagents
-        .title(run)
-        .or_else(|| execution.and_then(|execution| execution.run_name(run)));
+    let name = execution.and_then(|execution| execution.run_name(run));
     let model = execution.and_then(|execution| execution.run_model(run));
     let head = Rect::from_min_size(rect.min, vec2(rect.width(), metrics.heading(two_rows)));
     let text = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
@@ -489,15 +484,11 @@ fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics, flat: bool)
     {
         let cache = viewer.io.cache;
         let execution = viewer.pass.execution();
-        let titles = &viewer.subagents.titles;
         let info = |entry: &super::scope::Entry| {
             let run = &entry.run;
             let summary = cache.runs.get(run.as_str());
             Info {
-                name: titles
-                    .get(run)
-                    .map(String::as_str)
-                    .or_else(|| execution.and_then(|execution| execution.run_name(run))),
+                name: execution.and_then(|execution| execution.run_name(run)),
                 model: None,
                 phase: summary.map_or(crate::theme::tokens::ThreadRunPhase::Running, run_phase),
                 role: summary.map_or(workbench_protocol::views::RunRole::Other, |s| s.role),

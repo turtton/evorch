@@ -1,7 +1,10 @@
-//! The lanes' part of the Agents list: the current root run of each open lane the thread
-//! manages, one row each. A row says what the lane's root is doing and leads to the lane
-//! thread, where the root's own subagents are listed; it has no Stop, which is the lane
-//! thread's.
+//! The lanes' part of the Agents list: the subagents, at any depth, under the current root of
+//! each open lane the thread manages, one row each. A row names the subagent, says what it is
+//! doing and which lane it belongs to, and leads to that lane thread; it has no Stop, which is
+//! the lane thread's.
+use std::collections::BTreeMap;
+
+use workbench_protocol::ids::RunId;
 use workbench_protocol::views::{RunPhase, RunWaitingKind};
 
 use crate::core_client::subagent_panes::scope::{AgentsAction, LaneRow, ListView, role_name};
@@ -13,9 +16,9 @@ use crate::theme::text::muted;
 use crate::theme::tokens::{ThreadRunPhase, phase_color, phase_hint, phase_label};
 use crate::theme::widgets::ghost;
 
-const OPEN_HINT: &str = "Open this lane thread to see its subagents";
+const OPEN_HINT: &str = "Open the lane thread this subagent belongs to";
 
-/// What a lane's root is doing, in a few words: the phase, and for a wait the reason the core
+/// What a subagent is doing, in a few words: the phase, and for a wait the reason the core
 /// gave.
 fn status(row: &LaneRow) -> String {
     match (row.phase, row.waiting_kind) {
@@ -43,8 +46,8 @@ fn mark(shown: ThreadRunPhase) -> RunMark<'static> {
     }
 }
 
-/// One row of a lane: returns what was pressed.
-fn row(ui: &mut egui::Ui, row: &LaneRow) -> Option<AgentsAction> {
+/// One row of a subagent under a lane's root: returns what was pressed.
+fn row(ui: &mut egui::Ui, row: &LaneRow, name: &str) -> Option<AgentsAction> {
     let status = format!(
         "{} · {}",
         role_label(role_name(row.role), None),
@@ -52,7 +55,7 @@ fn row(ui: &mut egui::Ui, row: &LaneRow) -> Option<AgentsAction> {
     );
     let header = RunCardHeader {
         run_id: row.run.as_str(),
-        name: &row.title,
+        name,
         drill_hint: Some(OPEN_HINT),
         mark: mark(row.shown),
         status: &status,
@@ -72,16 +75,8 @@ fn row(ui: &mut egui::Ui, row: &LaneRow) -> Option<AgentsAction> {
     run_card(ui, row.run.as_str(), |ui| {
         let mut action = run_card_header(ui, &header).then(|| open.clone());
         ui.horizontal_wrapped(|ui| {
-            if let Some(plan) = row.plan {
-                ui.label(muted(format!("Plan {}/{}", plan.completed, plan.total)));
-            }
-            let label = if row.children > 0 {
-                format!("Subagents ({})", row.children)
-            } else {
-                "Open lane".to_owned()
-            };
             if ui
-                .add(ghost(muted(label)))
+                .add(ghost(muted(format!("Lane · {}", row.lane))))
                 .on_hover_text(OPEN_HINT)
                 .clicked()
             {
@@ -92,12 +87,20 @@ fn row(ui: &mut egui::Ui, row: &LaneRow) -> Option<AgentsAction> {
     })
 }
 
-/// The rows of the lanes in `view`, and what is left unread of them. Returns what was
+/// The rows of the subagents under the lanes in `view`, and what is left unread of the lanes.
+/// A run is named as the core named it (`names`), and by its id until then. Returns what was
 /// pressed.
-pub(super) fn draw(ui: &mut egui::Ui, view: &ListView) -> Option<AgentsAction> {
+pub(super) fn draw(
+    ui: &mut egui::Ui,
+    view: &ListView,
+    names: &BTreeMap<RunId, String>,
+) -> Option<AgentsAction> {
     let mut action = None;
-    for lane in &view.rows {
-        if let Some(pressed) = row(ui, lane) {
+    for agent in &view.rows {
+        let name = names
+            .get(&agent.run)
+            .map_or(agent.run.as_str(), String::as_str);
+        if let Some(pressed) = row(ui, agent, name) {
             action = Some(pressed);
         }
     }
@@ -117,7 +120,7 @@ pub(super) fn draw(ui: &mut egui::Ui, view: &ListView) -> Option<AgentsAction> {
         }
     }
     if view.rows.is_empty() && view.reading == 0 && view.failed.is_empty() {
-        ui.label(muted("No open lanes with a current run"));
+        ui.label(muted("No agents under open lanes"));
     }
     action
 }

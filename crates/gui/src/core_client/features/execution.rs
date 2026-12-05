@@ -66,7 +66,7 @@ use workbench_protocol::{
 /// How many name reads are in flight at once. One frame may run several passes, and each
 /// read is answered from the thread's whole run list, so the bound is on what is still
 /// unanswered rather than on what one pass asks.
-const NAME_READS_IN_FLIGHT: usize = 8;
+pub(crate) const NAME_READS_IN_FLIGHT: usize = 8;
 
 /// How many times one session asks for a run's name the core refused for a while (busy,
 /// draining, its storage away): a refusal that lasts leaves the tab untitled instead of
@@ -87,7 +87,12 @@ enum Pending {
     Execution {
         thread: ThreadId,
     },
-    Name(RunRef),
+    /// A read of a run for its name or model. `agents` when the Agents tab asked: its reads are
+    /// asked again only by a pass that draws it, so a failure of one queues nothing here.
+    Name {
+        target: RunRef,
+        agents: bool,
+    },
     Command(&'static str),
     Btw {
         thread: ThreadId,
@@ -196,6 +201,13 @@ pub struct ExecutionFeature {
     /// The runs whose model was asked for this session, with whether the run was live then:
     /// a read made while it was not does not stand in for one once it works.
     asked_models: BTreeMap<RunId, bool>,
+    /// The runs the Agents tab would have named, as the last frame that followed it saw them.
+    /// They are asked for by the pass that draws the tab and by no other, and are not kept
+    /// beyond it: a hidden or minimized window asks nothing of them.
+    agent_names: BTreeMap<RunId, ThreadId>,
+    /// The model the Agents tab would have for the finished run it has open, with whether the
+    /// run is live.
+    agent_model: Option<(ThreadId, RunId, bool)>,
     /// How often this session's name read of a run was refused for a while.
     name_refusals: BTreeMap<RunId, u8>,
     /// The last `maintain` could ask for names: a thread was selected and the area was
@@ -404,10 +416,32 @@ impl ExecutionFeature {
             && !self
                 .pending
                 .values()
-                .any(|read| matches!(read, Pending::Name(target) if target.run == run))
+                .any(|read| matches!(read, Pending::Name { target, .. } if target.run == run))
         {
             self.wanted_models.insert(run, (thread, live));
         }
+    }
+
+    /// What the Agents tab shows without a name or a model, in place of what it showed before.
+    /// Nothing is asked here: [`Self::send_agent_reads`] asks, from the pass that draws the tab.
+    pub fn set_agent_wants(
+        &mut self,
+        names: impl IntoIterator<Item = (ThreadId, RunId)>,
+        model: Option<(ThreadId, RunId, bool)>,
+    ) {
+        self.agent_names = names
+            .into_iter()
+            .filter(|(_, run)| !self.names.contains_key(run) && !self.asked_names.contains(run))
+            .map(|(thread, run)| (run, thread))
+            .collect();
+        self.agent_model = model.filter(|(_, run, live)| {
+            !self.models.contains_key(run)
+                && !self.model_asked(run, *live)
+                && !self
+                    .pending
+                    .values()
+                    .any(|read| matches!(read, Pending::Name { target, .. } if &target.run == run))
+        });
     }
 
     fn model_asked(&self, run: &RunId, live: bool) -> bool {
@@ -429,25 +463,68 @@ impl ExecutionFeature {
     fn name_reads_in_flight(&self) -> usize {
         self.pending
             .values()
-            .filter(|pending| matches!(pending, Pending::Name(_)))
+            .filter(|pending| matches!(pending, Pending::Name { .. }))
             .count()
+    }
+
+    /// The read of a run's name is also the read of its model: the reply carries both. A run
+    /// the core names no model for, as one only history remains of, is not asked again for
+    /// one while it is not live; one that works later is asked once more.
+    fn mark_model_asked_with_name(&mut self, run: &RunId) {
+        let live = self
+            .wanted_models
+            .remove(run)
+            .map(|(_, live)| live)
+            .or_else(|| {
+                self.agent_model
+                    .take_if(|(_, wanted, _)| wanted == run)
+                    .map(|(_, _, live)| live)
+            })
+            .unwrap_or(false);
+        *self.asked_models.entry(run.clone()).or_insert(live) |= live;
     }
 
     /// Asks for wanted names while fewer than [`NAME_READS_IN_FLIGHT`] are unanswered, so
     /// a thread opened on many subagents leaves room in the client's queue (and the
     /// core's) for everything else. A name a listing taught meanwhile is not asked for.
     fn send_name_reads(&mut self, ctx: &mut FeatureContext<'_>) {
+        self.send_reads(ctx, false);
+    }
+
+    /// Asks for what the Agents tab shows without a name or model. Called only by a pass that
+    /// has just drawn the tab, so a hidden tab, a tab behind another and a minimized window
+    /// ask nothing. What the window of reads in flight leaves unasked is dropped: the next
+    /// pass that draws the tab works it out again from what is still missing.
+    pub(super) fn send_agent_reads(&mut self, ctx: &mut FeatureContext<'_>) {
+        if self.thread.is_some() && self.names_askable {
+            self.send_reads(ctx, true);
+        }
+        self.agent_names.clear();
+        self.agent_model = None;
+    }
+
+    fn send_reads(&mut self, ctx: &mut FeatureContext<'_>, agents: bool) {
         let mut in_flight = self.name_reads_in_flight();
         while in_flight < NAME_READS_IN_FLIGHT {
             let target = if let Some((run, thread)) = self.wanted_names.pop_first() {
                 if self.names.contains_key(&run) || !self.asked_names.insert(run.clone()) {
                     continue;
                 }
-                if let Some((_, live)) = self.wanted_models.remove(&run) {
-                    self.asked_models.insert(run.clone(), live);
+                self.mark_model_asked_with_name(&run);
+                RunRef { thread, run }
+            } else if agents && let Some((run, thread)) = self.agent_names.pop_first() {
+                if self.names.contains_key(&run) || !self.asked_names.insert(run.clone()) {
+                    continue;
                 }
+                self.mark_model_asked_with_name(&run);
                 RunRef { thread, run }
             } else if let Some((run, (thread, live))) = self.wanted_models.pop_first() {
+                if self.models.contains_key(&run) || self.model_asked(&run, live) {
+                    continue;
+                }
+                self.asked_models.insert(run.clone(), live);
+                RunRef { thread, run }
+            } else if agents && let Some((thread, run, live)) = self.agent_model.take() {
                 if self.models.contains_key(&run) || self.model_asked(&run, live) {
                     continue;
                 }
@@ -456,7 +533,10 @@ impl ExecutionFeature {
             } else {
                 break;
             };
-            let tag = self.tag(Pending::Name(target.clone()));
+            let tag = self.tag(Pending::Name {
+                target: target.clone(),
+                agents,
+            });
             ctx.query(tag, Query::Execution(ExecutionQuery::GetRun(target)));
             in_flight += 1;
         }
@@ -791,7 +871,7 @@ impl ExecutionFeature {
                     }
                 }
                 if show_lanes {
-                    lane_action = lane_rows::draw(ui, view);
+                    lane_action = lane_rows::draw(ui, view, &self.names);
                 }
                 tail_action = list_tail(ui, &tail);
             },
@@ -1095,13 +1175,13 @@ impl Feature for ExecutionFeature {
                 self.release_note(tag);
             }
             (
-                Pending::Name(_),
+                Pending::Name { .. },
                 FeatureReply::Query(Ok(QueryReply::Execution(ExecutionReply::Run(run)))),
             ) => self.learn_names([run.as_ref()]),
             // A read the core never answered (the client's queue refused it, or the
             // connection failed) is asked again, and so, a few times, is one the core
             // refused for a while; one it refused for good is not.
-            (Pending::Name(target), FeatureReply::Query(Err(error))) => {
+            (Pending::Name { target, agents }, FeatureReply::Query(Err(error))) => {
                 let again = if error.code.is_none() {
                     true
                 } else if refused_for_a_while(&error) {
@@ -1114,7 +1194,9 @@ impl Feature for ExecutionFeature {
                 if again {
                     self.asked_names.remove(&target.run);
                     self.asked_models.remove(&target.run);
-                    self.want_name(target.thread, target.run);
+                    if !agents {
+                        self.want_name(target.thread, target.run);
+                    }
                 }
             }
             (Pending::Btw { thread, operation }, FeatureReply::Query(reply)) => {
@@ -1272,7 +1354,7 @@ impl ExecutionFeature {
             }
             None if view.lanes => {
                 list_area(ui, "execution-lanes", &[], None, |ui| {
-                    if let Some(action) = lane_rows::draw(ui, view) {
+                    if let Some(action) = lane_rows::draw(ui, view, &self.names) {
                         self.agent_actions.push(action);
                     }
                 });
