@@ -196,6 +196,8 @@ fn run_context(get: &GetRunContext) -> FeatureReply {
                         enabled: true,
                         threshold_percent: 75,
                     },
+                    snapshot_ref:
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                 },
                 messages: Page {
                     items: vec![

@@ -39,6 +39,9 @@ impl CommandHost {
             DiagnosticsQuery::GetRunContext(get) => {
                 DiagnosticsReply::Context(Box::new(diagnostics.context(get)?))
             }
+            DiagnosticsQuery::GetContextMessage(get) => {
+                DiagnosticsReply::ContextMessage(Box::new(diagnostics.context_message(get)?))
+            }
             DiagnosticsQuery::GetThreadUsage(get) => {
                 DiagnosticsReply::ThreadUsage(Box::new(diagnostics.thread_usage(get)?))
             }

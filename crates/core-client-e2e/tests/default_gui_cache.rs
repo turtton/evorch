@@ -33,7 +33,10 @@ use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
-use workbench_host::areas::{AreaTasks, Areas, execution::ExecutionArea, workspace::WorkspaceArea};
+use workbench_host::areas::{
+    AreaTasks, Areas, diagnostics::DiagnosticsArea, execution::ExecutionArea,
+    workspace::WorkspaceArea,
+};
 use workbench_host::{CommandHost, commands::CommandService, projects::StaticProjects};
 use workbench_protocol::commands::{
     Command, CommandDisposition, CommandResult, ComposerRole, SendChat,
@@ -41,6 +44,10 @@ use workbench_protocol::commands::{
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::handshake::BuildInfo;
 use workbench_protocol::ids::{ClientId, OperationId, ProjectId, RunId, SubmissionId, ThreadId};
+use workbench_protocol::namespaces::diagnostics::{
+    ContextMessageBody, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetContextMessage,
+    GetRunContext, ReadOutcome, RunContext,
+};
 use workbench_protocol::namespaces::execution::{AskBtw, GetBtw};
 use workbench_protocol::namespaces::settings::{SettingsQuery, SettingsReply};
 use workbench_protocol::namespaces::{
@@ -157,6 +164,16 @@ impl Core {
         skills: &[(&str, &str)],
         persist_sidebar: bool,
     ) -> Self {
+        Self::start_with(responses, skills, persist_sidebar, false).await
+    }
+
+    /// `diagnostics` gives the core the Diagnostics area, which reads a run's saved context.
+    async fn start_with(
+        responses: Vec<ScriptedResponse>,
+        skills: &[(&str, &str)],
+        persist_sidebar: bool,
+        diagnostics: bool,
+    ) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
             responses,
@@ -249,6 +266,17 @@ impl Core {
             ),
             ..Areas::default()
         };
+        if diagnostics {
+            areas.diagnostics = DiagnosticsArea::from_parts(
+                AreaTasks::new(tokio::runtime::Handle::current()),
+                host.projection().source("diagnostics").unwrap(),
+                storage_config.db_path.clone(),
+                runtime.clone(),
+                &bridge.handle(),
+                90,
+                Default::default(),
+            );
+        }
         if persist_sidebar {
             areas.workspace = WorkspaceArea::with_store(
                 SidebarStore::new(dir.path().join("sidebar.json")),
@@ -1111,6 +1139,192 @@ async fn a_side_question_between_two_turns_leaves_the_model_prefix_alone() {
     }
     // The mock's cache is derived from each request's own bytes: the second turn reads the
     // first turn's whole input back although the side request came in between.
+    let (first_input, _) = *first_usage.last().unwrap();
+    let (_, second_cached) = *later_usage.last().unwrap();
+    assert!(
+        second_cached >= first_input,
+        "{first_usage:?} {later_usage:?}"
+    );
+
+    actions.send(Action::Shutdown).await.unwrap();
+    window_ended(window).await;
+    core.finish();
+}
+
+/// What the Context tab does for one read: ask, wait for the operation's own change event,
+/// ask again for the settled answer.
+async fn settled<T>(
+    client: &WorkbenchClient,
+    subscription: &mut workbench_client::Subscription,
+    operation: &OperationId,
+    ask: impl Fn() -> Query,
+    outcome: impl Fn(QueryReply) -> ReadOutcome<T>,
+) -> T {
+    waiting_for("a diagnostics read to settle");
+    outcome(client.query(ask()).await.unwrap());
+    loop {
+        let event = subscription
+            .next()
+            .await
+            .expect("the subscription stays open");
+        if let UiEvent::Diagnostics(DiagnosticsEvent::DiagnosticsOperationChanged { view }) =
+            &event.event
+            && &view.operation_id == operation
+            && view.state.is_final()
+        {
+            break;
+        }
+    }
+    outcome(client.query(ask()).await.unwrap())
+        .data
+        .expect("the read is ready")
+}
+
+/// The run's saved context as the Context tab reads it: its overview and the body of every
+/// listed message. `tag` makes the operation ids of this reading its own.
+async fn read_context(
+    client: &WorkbenchClient,
+    subscription: &mut workbench_client::Subscription,
+    tag: &str,
+    run: &str,
+) -> (RunContext, Vec<ContextMessageBody>) {
+    let run = RunId::new(run).unwrap();
+    let operation = OperationId::new(format!("{tag}-context")).unwrap();
+    let context = settled(
+        client,
+        subscription,
+        &operation,
+        || {
+            Query::Diagnostics(DiagnosticsQuery::GetRunContext(GetRunContext {
+                operation_id: operation.clone(),
+                run: run.clone(),
+                page: Default::default(),
+            }))
+        },
+        |reply| match reply {
+            QueryReply::Diagnostics(DiagnosticsReply::Context(outcome)) => *outcome,
+            other => panic!("the run's context: {other:?}"),
+        },
+    )
+    .await;
+    let mut bodies = Vec::new();
+    for message in context.messages.items.iter().filter(|m| m.listed) {
+        let operation = OperationId::new(format!("{tag}-body-{}", message.index)).unwrap();
+        bodies.push(
+            settled(
+                client,
+                subscription,
+                &operation,
+                || {
+                    Query::Diagnostics(DiagnosticsQuery::GetContextMessage(GetContextMessage {
+                        operation_id: operation.clone(),
+                        run: run.clone(),
+                        snapshot_ref: context.overview.snapshot_ref.clone(),
+                        index: message.index,
+                    }))
+                },
+                |reply| match reply {
+                    QueryReply::Diagnostics(DiagnosticsReply::ContextMessage(outcome)) => *outcome,
+                    other => panic!("the message's body: {other:?}"),
+                },
+            )
+            .await,
+        );
+    }
+    (context, bodies)
+}
+
+// The Context tab's reads between two turns (the run's saved context and the body of each of
+// its messages, read twice) make no model request and run no tool, and change nothing in the
+// next request: it extends the first and reads its whole input back as cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn context_message_reads_between_two_turns_leave_the_model_prefix_alone() {
+    let mut core = Core::start_with(
+        vec![
+            ScriptedResponse::text_stream("first", "mock-model", ["hello"]),
+            ScriptedResponse::text_stream("second", "mock-model", ["continued"]),
+        ],
+        &[],
+        false,
+        true,
+    )
+    .await;
+    let (actions, rx) = tokio::sync::mpsc::channel(64);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let window = tokio::spawn(serve(
+        core.new_launcher(),
+        rx,
+        shared.clone(),
+        egui::Context::default(),
+    ));
+    connected(&shared).await;
+    actions
+        .send(Action::Command {
+            command: Command::Conversation(ConversationCommand::CreateExecution(chat(
+                "one",
+                "first prompt",
+            ))),
+            draft: None,
+        })
+        .await
+        .unwrap();
+    let (run, first_usage) = observed_turn(&mut core.turns).await;
+
+    let client = protocol_client(&core, "context-test").await;
+    let mut subscription = client
+        .subscribe(Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .await
+        .unwrap();
+    let (context, bodies) = read_context(&client, &mut subscription, "one", &run).await;
+    let (again, again_bodies) = read_context(&client, &mut subscription, "two", &run).await;
+    assert_eq!(context.overview.snapshot_ref, again.overview.snapshot_ref);
+    assert_eq!(bodies, again_bodies);
+    let texts: Vec<_> = bodies.iter().map(|body| body.text.text.as_str()).collect();
+    assert!(
+        texts.iter().any(|text| text.contains("first prompt"))
+            && texts.iter().any(|text| text.contains("hello")),
+        "{texts:?}"
+    );
+    assert_eq!(
+        core.mock
+            .recorded_requests()
+            .iter()
+            .filter(|r| r.path.contains("completions"))
+            .count(),
+        1,
+        "the reads made no model request"
+    );
+
+    actions
+        .send(Action::Command {
+            command: Command::Conversation(ConversationCommand::SendChat(chat(
+                "two",
+                "second prompt",
+            ))),
+            draft: None,
+        })
+        .await
+        .unwrap();
+    let later_usage = turn_usage(&mut core.turns).await;
+    let (_, after_bodies) = read_context(&client, &mut subscription, "three", &run).await;
+    assert!(after_bodies.len() > bodies.len());
+
+    let requests: Vec<_> = core
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path.contains("completions"))
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(requests.len(), 2, "one request per turn, none per read");
+    let (first, second) = (&requests[0], &requests[1]);
+    assert_append_only(CacheProtocol::OpenAi, first, second).unwrap();
+    for key in ["model", "tools", "prompt_cache_key"] {
+        assert_eq!(second.get(key), first.get(key), "{key}");
+    }
     let (first_input, _) = *first_usage.last().unwrap();
     let (_, second_cached) = *later_usage.last().unwrap();
     assert!(

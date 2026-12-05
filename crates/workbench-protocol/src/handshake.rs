@@ -62,8 +62,10 @@ impl ProtocolVersion {
     /// project (`GetProjectDiscordStatus`, `SettingsEvent::ProjectDiscordStatusChanged`). Version 28 adds
     /// the size the provider measured of a run to `RunUsage` (`RunUsage::measured`) and the window and
     /// compaction of a run's context to `RunContextOverview`, which an earlier client (it denies
-    /// unknown fields) could not decode.
-    pub const CURRENT: Self = Self(28);
+    /// unknown fields) could not decode. Version 29 adds the diagnostics query `get_context_message` (the body of one
+    /// message of a run's saved context) and `RunContextOverview::snapshot_ref`, which an earlier client could
+    /// not decode.
+    pub const CURRENT: Self = Self(29);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
