@@ -19,7 +19,7 @@ use crate::core_client::tool_activity::{LiveTool, Outcome, format_time, is_timed
 use crate::panes::pull_request_widgets::candidate_offer;
 use crate::panes::transcript_widgets::{code_block, diff_block};
 use crate::theme::icons;
-use crate::theme::text::muted;
+use crate::theme::text::{muted, widest_number_width};
 use crate::theme::tokens::*;
 use crate::theme::widgets::soft_frame;
 
@@ -49,6 +49,7 @@ const SECTION_MAX_HEIGHT: f32 = 320.0;
 pub(super) struct Env<'a, 'b> {
     pub requested_bodies: &'b mut BTreeSet<String>,
     pub cache: &'a Cache,
+    pub polls: &'a shell_output::Polls,
     pub chips: Option<&'a PullRequestChips<'a>>,
     pub effects: &'b mut Vec<Effect>,
 }
@@ -81,11 +82,35 @@ pub(super) fn rows(
 /// A row drawn from `top` to `bottom`. A call's row answers to the key of the live card it
 /// replaces, so a view anchored on that card stays on the call when it is committed.
 fn visit_row(view: &mut ViewAnchor, row: &CommittedMessage, top: f32, bottom: f32) {
-    let live = row
+    let live: Vec<_> = row
         .tool
         .as_ref()
-        .map(|tool| live_key_of(&row.run, &tool.call_id));
-    view.visit_replacing(message_key(row), live, top, bottom, true);
+        .map(|tool| live_key_of(&row.run, &tool.call_id))
+        .into_iter()
+        .collect();
+    view.visit_replacing(message_key(row), &live, top, bottom, true);
+}
+
+/// The header of a closed group of calls, which takes the place of an anchor that was on one of
+/// the calls (their cards are not drawn any more): the view then stays on the group.
+pub(super) fn visit_group(
+    view: &mut ViewAnchor,
+    header: String,
+    rows: &[&CommittedMessage],
+    top: f32,
+    bottom: f32,
+) {
+    let replaced: Vec<_> = rows
+        .iter()
+        .flat_map(|row| {
+            let live = row
+                .tool
+                .as_ref()
+                .map(|tool| live_key_of(&row.run, &tool.call_id));
+            [Some(message_key(row)), live].into_iter().flatten()
+        })
+        .collect();
+    view.visit_replacing(header, &replaced, top, bottom, true);
 }
 
 /// Which calls of a group a call made, by position.
@@ -142,7 +167,7 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
         // A call that started a job still running stays open until it is pressed.
         let open = ui.data(|data| {
             data.get_temp::<bool>(id)
-                .unwrap_or_else(|| shell_output::row_keeps_open(env.cache, message))
+                .unwrap_or_else(|| shell_output::row_keeps_open(env.cache, env.polls, message))
         });
         // The scope senses presses below everything drawn in it, so buttons and the like
         // keep theirs.
@@ -206,7 +231,11 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
             }
             if let Some(time) = head.time {
                 let time = muted(format_time(time)).size(FONT_SMALL);
-                ui.add(Label::new(time).selectable(false));
+                if head.outcome == Outcome::Running {
+                    running_time(ui, time);
+                } else {
+                    ui.add(Label::new(time).selectable(false));
+                }
             }
             if let Some(summary) = head.summary {
                 let summary = muted(summary).size(FONT_SMALL).monospace();
@@ -215,6 +244,22 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
         });
     });
     ui.is_rect_visible(row.response.rect)
+}
+
+/// The time of a running call, right-aligned in a space as wide as its widest form (`59.9s`,
+/// `59m 59s`, `999h 59m`), so the text left of it does not move as it gains a digit or a unit.
+/// It takes no more than what is left of the header.
+fn running_time(ui: &mut Ui, time: RichText) {
+    let font = egui::FontId::proportional(FONT_SMALL);
+    let widest = widest_number_width(ui.ctx(), &font, &["##.#s", "##m ##s", "###h ##m"]);
+    let width = widest.min(ui.available_width());
+    ui.scope_builder(
+        UiBuilder::new().layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.set_width(width);
+            ui.add(Label::new(time).selectable(false));
+        },
+    );
 }
 
 pub(super) fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {
@@ -282,7 +327,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
         let id = open_id(&tool.run, &tool.call_id);
         let open = ui.data(|data| {
             data.get_temp::<bool>(id)
-                .unwrap_or(live.running() || job.is_some_and(shell_output::running))
+                .unwrap_or_else(|| shell_output::live_keeps_open(env.cache, env.polls, live, job))
         });
         let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
             soft_frame(palette().SURFACE).show(ui, |ui| {

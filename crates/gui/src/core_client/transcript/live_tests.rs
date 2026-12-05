@@ -14,34 +14,52 @@ use super::*;
 use crate::core_client::tool_activity::{Clock, LiveTools};
 
 fn harness(cache: Cache) -> Harness<'static, State> {
+    harness_in(cache, 800.0, false)
+}
+
+/// `product`: with the theme and the fonts the app installs, as against egui's own.
+fn harness_in(cache: Cache, width: f32, product: bool) -> Harness<'static, State> {
     let state = State {
         cache,
         requested: BTreeSet::new(),
         effects: Vec::new(),
     };
-    Harness::new_ui_state(
-        |ui, state: &mut State| {
-            let thread = ThreadId::new("thr").unwrap();
-            transcript(
-                ui,
-                &mut state.requested,
-                TranscriptView {
-                    cache: &state.cache,
-                    scope: Scope::Thread(&thread),
-                    base: None,
-                    chips: None,
-                    branch: None,
-                    find: None,
-                },
-                |_| {},
-                |ui, _| {
-                    ui.label("after the cards");
-                },
-                &mut state.effects,
-            );
-        },
-        state,
-    )
+    Harness::builder()
+        .with_size(egui::vec2(width, 600.0))
+        .build_ui_state(
+            move |ui, state: &mut State| {
+                if product {
+                    crate::theme::install(ui.ctx());
+                }
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                    },
+                    |_| {},
+                    |ui, _| {
+                        ui.label("after the cards");
+                    },
+                    &mut state.effects,
+                );
+            },
+            state,
+        )
+}
+
+/// Saves what is drawn when `EVORCH_GUI_CAPTURE_DIR` names a directory (for review).
+fn capture(harness: &mut Harness<'static, State>, name: &str) {
+    if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        harness.render().unwrap().save(path).unwrap();
+    }
 }
 
 /// A cache whose live calls are timed by a clock the test moves, in milliseconds.
@@ -201,6 +219,74 @@ fn only_the_listed_tools_show_a_time_and_it_follows_the_clock() {
     harness.get_by_label("12.4s");
     assert!(harness.query_by_label("12.5s").is_none());
     assert_eq!(harness.query_all_by_label("12.4s").count(), 1);
+}
+
+// Given: a running shell call with a short command and one with a command too long for a narrow
+//        card, and a clock moved by hand across the places where the time gains a digit or a unit
+//        (9.9s to 10.0s, 59.9s to 1m 00s, 59m 59s to 1h 00m)
+// Then: the command stays where it was drawn and so does the line under the card, however wide
+//       the time is, and the time and the status mark are still drawn
+#[test]
+fn a_running_commands_place_does_not_move_with_its_time() {
+    const LONG: &str = "cargo build --workspace --all-targets --release && cargo test -p gui -- --nocapture --test-threads=1";
+    let times = [
+        (400, "0.4s"),
+        (9_900, "9.9s"),
+        (10_000, "10.0s"),
+        (59_900, "59.9s"),
+        (60_000, "1m 00s"),
+        (3_599_000, "59m 59s"),
+        (3_600_000, "1h 00m"),
+        (359_999_000, "99h 59m"),
+        (360_000_000, "100h 00m"),
+    ];
+    let mut moved = Vec::new();
+    for (width, summary, product) in [
+        (800.0, "summary 0", false),
+        (260.0, LONG, false),
+        (260.0, LONG, true),
+        (420.0, LONG, true),
+    ] {
+        let (mut cache, clock) = clocked(Cache::default());
+        let mut tool = serde_json::json!({
+            "thread": "thr", "run": "r", "call_id": "call-0", "tool_name": "shell",
+            "input_summary": summary, "elapsed_ms": 0,
+        });
+        tool["input"] = inline("the input");
+        cache
+            .live_tools
+            .start(serde_json::from_value(tool).unwrap());
+        let mut harness = harness_in(cache, width, product);
+        harness.run_steps(3);
+        let mut seen = Vec::new();
+        for (ms, text) in times {
+            clock.store(ms, Ordering::SeqCst);
+            harness.run_steps(3);
+            if !product {
+                capture(&mut harness, &format!("running_shell_{width}_{text}"));
+            }
+            harness.get_by_label("Running");
+            let time = harness.get_by_label(text).rect();
+            let command = harness.get_by_label(summary).rect();
+            let after = harness.get_by_label("after the cards").rect().min.y;
+            if command.right() > time.left() {
+                moved.push(format!(
+                    "width {width} (app fonts: {product}): the time {text} is cut off"
+                ));
+            }
+            seen.push((text, command.min, command.max, after));
+        }
+        let first = seen[0];
+        for next in &seen {
+            if (next.1, next.2, next.3) != (first.1, first.2, first.3) {
+                moved.push(format!(
+                    "width {width} (app fonts: {product}): at {} the command is at {:?}..{:?} and the line below at {}, at {} {:?}..{:?} and {}",
+                    next.0, next.1, next.2, next.3, first.0, first.1, first.2, first.3
+                ));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
 }
 
 // Given: committed calls with a duration, one of a listed tool and one of another

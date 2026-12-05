@@ -748,7 +748,9 @@ fn candidates(
 /// The row under a candidate, in the candidate's columns: its speed under the provider, its
 /// Daybreak under the model, a mark for a saved value that cannot be chosen anew, and the
 /// button that repeats the candidate with other values. A value the row's own model does not
-/// offer is drawn but cannot be pressed. Returns whether the candidate is to be repeated.
+/// offer is drawn but cannot be pressed. An axis is drawn only when it has a value to choose or
+/// a saved one off the default (kept, with its mark); a candidate with neither axis gets no row
+/// at all. Returns whether the candidate is to be repeated.
 fn attribute_row(
     ui: &mut egui::Ui,
     name: &str,
@@ -756,34 +758,39 @@ fn attribute_row(
     candidate: &mut RouteCandidate,
     options: &AttributeOptions,
 ) -> bool {
-    ui.label("");
-    if options.is_fixed() && candidate.speed.is_default() && candidate.daybreak.is_default() {
-        ui.label("");
-        ui.label(muted(NO_ATTRIBUTES));
-        ui.label("");
-        ui.label("");
-        ui.end_row();
+    let speed = options.speed.has_choice(candidate.speed);
+    let daybreak = options.daybreak.has_choice(candidate.daybreak);
+    if !speed && !daybreak {
         return false;
     }
-    ui.horizontal(|ui| {
-        segments(
-            ui,
-            &format!("{name} speed"),
-            &options.speed.choices_with_all(candidate.speed),
-            &mut candidate.speed,
-            speed_label,
-        );
-    });
-    ui.horizontal(|ui| {
-        ui.label(muted("Daybreak"));
-        segments(
-            ui,
-            &format!("{name} Daybreak"),
-            &options.daybreak.choices_with_all(candidate.daybreak),
-            &mut candidate.daybreak,
-            daybreak_label,
-        );
-    });
+    ui.label("");
+    if speed {
+        ui.horizontal(|ui| {
+            segments(
+                ui,
+                &format!("{name} speed"),
+                &options.speed.choices_with_all(candidate.speed),
+                &mut candidate.speed,
+                speed_label,
+            );
+        });
+    } else {
+        ui.label("");
+    }
+    if daybreak {
+        ui.horizontal(|ui| {
+            ui.label(muted("Daybreak"));
+            segments(
+                ui,
+                &format!("{name} Daybreak"),
+                &options.daybreak.choices_with_all(candidate.daybreak),
+                &mut candidate.daybreak,
+                daybreak_label,
+            );
+        });
+    } else {
+        ui.label("");
+    }
     ui.horizontal(|ui| {
         for (value, offer) in [
             (
@@ -830,9 +837,6 @@ fn attribute_row(
     ui.end_row();
     repeat
 }
-
-/// What the row under a candidate says when its profile sends neither speeds nor Daybreak.
-const NO_ATTRIBUTES: &str = "No speed or Daybreak options";
 
 /// One segment per value. The selected value is always pressable (it is what is saved); any
 /// other is pressable only when the model offers it.
@@ -1051,10 +1055,32 @@ mod attribute_tests {
         }
     }
 
-    // Given: a route of a profile that sends neither speeds nor Daybreak
-    // Then: the row says so and offers nothing
-    #[test]
-    fn a_profile_without_attributes_says_so() {
+    /// The route `sol` over candidates that differ in what they can choose: `two` (speed and
+    /// Daybreak, from a model list), `plain` (listed with neither), a profile that sends a
+    /// service tier only (speed, no Daybreak), and one that sends no attribute.
+    fn mixed_screen(candidates: Vec<RouteCandidateView>) -> Harness<'static, Routing> {
+        let mut codex = provider(
+            "codex",
+            ProviderKind::OpenaiCodex,
+            "two",
+            &[("two", ModelKind::Chat), ("plain", ModelKind::Chat)],
+            false,
+        );
+        codex.attributes = AttributeReach {
+            fast: true,
+            catalog: true,
+        };
+        let mut tier = provider(
+            "tier",
+            ProviderKind::OpenaiCodex,
+            "t",
+            &[("t", ModelKind::Chat)],
+            false,
+        );
+        tier.attributes = AttributeReach {
+            fast: true,
+            catalog: false,
+        };
         let local = provider(
             "local",
             ProviderKind::OpenaiCompatible,
@@ -1063,36 +1089,129 @@ mod attribute_tests {
             false,
         );
         let mut model = RoutingSettingsModel::seed_from_view(&view(
-            vec![local],
-            vec![route(
-                "sol",
-                vec![candidate("local", None, ModelKind::Chat)],
-            )],
+            vec![codex, tier, local],
+            vec![route("sol", candidates)],
             vec![role("worker", &["sol"])],
         ));
         model.selected = Some("sol".into());
+        let details = [(
+            "codex".to_owned(),
+            vec![
+                caps("two", [Supported, Unsupported, Supported, Unsupported]),
+                caps(
+                    "plain",
+                    [Unsupported, Unsupported, Unsupported, Unsupported],
+                ),
+            ],
+        )]
+        .into();
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1100.0, 700.0))
             .build_ui_state(
-                |ui, model: &mut RoutingSettingsModel| {
+                |ui, state: &mut Routing| {
                     let _ = routing_body(
                         ui,
-                        model,
-                        &mut RoutingUi::default(),
+                        &mut state.model,
+                        &mut state.ui,
                         600.0,
-                        &ModelDetails::new(),
+                        &state.details,
                         true,
                     );
                 },
-                model,
+                Routing {
+                    model,
+                    ui: RoutingUi::default(),
+                    details,
+                },
             );
         harness.run_steps(3);
-        harness.get_by_label(NO_ATTRIBUTES);
-        assert!(
-            harness
-                .query_by_label("sol candidate 1 speed Fast")
-                .is_none()
+        harness
+    }
+
+    fn present(harness: &Harness<'static, Routing>, label: &str) -> bool {
+        harness.query_by_label(label).is_some()
+    }
+
+    fn left_of(harness: &Harness<'static, Routing>, label: &str) -> f32 {
+        harness.get_by_label(label).rect().min.x
+    }
+
+    // Given: candidates of a model that lists both axes, one listed with neither, a profile that
+    //        sends a speed only, and one that sends nothing
+    // Then: a row is drawn only where something can be chosen: an axis without a choice (and a
+    //       row without any) is not drawn, with no placeholder text, empty row or Duplicate; a
+    //       speed-only row keeps its speed in the column the other rows use
+    #[test]
+    fn a_row_draws_only_the_axes_that_have_a_choice() {
+        let mut harness = mixed_screen(vec![
+            candidate("codex", Some("two"), ModelKind::Chat),
+            candidate("codex", Some("plain"), ModelKind::Chat),
+            candidate("tier", None, ModelKind::Chat),
+            candidate("local", None, ModelKind::Chat),
+        ]);
+        capture(&mut harness, "routing_mixed_attributes");
+
+        assert!(present(&harness, "sol candidate 1 speed Fast"));
+        assert!(present(&harness, "sol candidate 1 Daybreak Blue"));
+        assert!(present(&harness, "Duplicate candidate 1"));
+
+        for row in [2, 4] {
+            for label in [
+                format!("sol candidate {row} speed Standard"),
+                format!("sol candidate {row} Daybreak Off"),
+                format!("Duplicate candidate {row}"),
+            ] {
+                assert!(!present(&harness, &label), "{label} is drawn");
+            }
+        }
+
+        assert!(present(&harness, "sol candidate 3 speed Fast"));
+        assert!(present(&harness, "Duplicate candidate 3"));
+        assert!(!present(&harness, "sol candidate 3 Daybreak Off"));
+        assert_eq!(
+            left_of(&harness, "sol candidate 3 speed Standard"),
+            left_of(&harness, "sol candidate 1 speed Standard")
         );
+        assert!(harness.query_by_label_contains("options").is_none());
+    }
+
+    // Given: a profile that sends no attribute, with a saved Fast the adapter cannot carry
+    // Then: the row is kept (drawn, with its mark and the way back to Standard), and drawing it
+    //       does not change the draft
+    #[test]
+    fn a_saved_value_on_a_profile_without_attributes_keeps_its_row() {
+        let mut harness = mixed_screen(vec![RouteCandidateView {
+            speed: ModelSpeed::Fast,
+            ..candidate("local", None, ModelKind::Chat)
+        }]);
+        assert_eq!(segment(&harness, 1, "speed", "Fast"), (true, false));
+        assert!(!present(&harness, "sol candidate 1 Daybreak Off"));
+        harness.get_by_label_contains("Fast cannot be sent");
+        assert!(!harness.state().model.route_is_dirty("sol"));
+        harness
+            .get_by_label("sol candidate 1 speed Standard")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().model.routes["sol"][0].speed,
+            ModelSpeed::Standard
+        );
+    }
+
+    // Given: a route whose only candidate has nothing to choose
+    // Then: nothing is drawn between the candidate and the button that adds the next
+    #[test]
+    fn a_profile_without_attributes_has_no_attribute_row() {
+        let mut harness = mixed_screen(vec![candidate("local", None, ModelKind::Chat)]);
+        capture(&mut harness, "routing_no_attributes");
+        let candidate_bottom = harness.get_by_label("Remove candidate 1").rect().max.y;
+        let add_top = harness.get_by_label("Add candidate").rect().min.y;
+        assert!(
+            add_top - candidate_bottom < 16.0,
+            "{} points are left under the candidate",
+            add_top - candidate_bottom
+        );
+        assert!(!present(&harness, "Duplicate candidate 1"));
     }
 
     /// The candidates the route would be saved with (what Save routing sends as `SaveRoute`).
@@ -1159,8 +1278,8 @@ mod attribute_tests {
             saved(&harness),
             vec![two.clone(), plain.clone(), unread.clone()]
         );
-        assert_eq!(segment(&harness, 2, "speed", "Fast"), (false, true));
-        assert_eq!(segment(&harness, 2, "Daybreak", "Blue"), (false, true));
+        assert!(!present(&harness, "sol candidate 2 speed Fast"));
+        assert!(!present(&harness, "sol candidate 2 Daybreak Blue"));
 
         harness.get_by_label("Move candidate 2 up").click();
         harness.run_steps(3);

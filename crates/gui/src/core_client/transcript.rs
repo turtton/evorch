@@ -359,9 +359,11 @@ pub(super) fn render_transcript(
     let memory = ui.make_persistent_id(salt).with("view-anchor");
     let before: Option<(Option<(String, f32)>, u64)> = ui.data(|data| data.get_temp(memory));
     let live = live_rows(cache, scope, messages.iter().copied());
+    let polls = shell_output::Polls::of(cache, &live, cache.live_tools.now());
     let compactions = live_compaction_rows(cache, scope, messages.iter().copied());
     let shown = data_fingerprint(
         cache,
+        &polls,
         &messages,
         &live,
         &compactions,
@@ -456,6 +458,7 @@ pub(super) fn render_transcript(
                             let mut env = cards::Env {
                                 requested_bodies,
                                 cache,
+                                polls: &polls,
                                 chips,
                                 effects,
                             };
@@ -477,6 +480,7 @@ pub(super) fn render_transcript(
                     let mut env = cards::Env {
                         requested_bodies,
                         cache,
+                        polls: &polls,
                         chips,
                         effects,
                     };
@@ -570,6 +574,7 @@ enum Item<'a> {
 /// frames when messages came or went, or a body was read.
 fn data_fingerprint(
     cache: &Cache,
+    polls: &shell_output::Polls,
     messages: &[&CommittedMessage],
     live: &[&LiveTool],
     compactions: &[&LiveCompaction],
@@ -582,7 +587,7 @@ fn data_fingerprint(
     for live in live {
         cards::live_key(live).hash(&mut hasher);
         live.running().hash(&mut hasher);
-        shell_output::live_presence(cache, live).hash(&mut hasher);
+        shell_output::live_presence(cache, polls, live).hash(&mut hasher);
         if let Some(MessageContent::Body(body)) = &live.tool.input {
             cache
                 .bodies
@@ -601,7 +606,7 @@ fn data_fingerprint(
         message.run.as_str().hash(&mut hasher);
 
         message.index.get().hash(&mut hasher);
-        shell_output::row_presence(cache, message).hash(&mut hasher);
+        shell_output::row_presence(cache, polls, message).hash(&mut hasher);
         if let Some(presentation) = &message.presentation {
             artifacts::fingerprint(presentation, &mut hasher);
         }
@@ -646,22 +651,23 @@ impl ViewAnchor {
     /// A message drawn from `top` to `bottom`, or the header of a group of tool outputs.
     /// An open group's header is only looked for, not chosen: what is read is below it.
     fn visit(&mut self, key: String, top: f32, bottom: f32, chosen: bool) {
-        self.visit_replacing(key, None, top, bottom, chosen);
+        self.visit_replacing(key, &[], top, bottom, chosen);
     }
 
-    /// Like [`Self::visit`], for a committed call that replaces the live card of the same
-    /// call: an anchor kept on that card moves to this one. The row's index and place among
-    /// the rows are unchanged; only the anchor's name is carried over.
+    /// Like [`Self::visit`], for a drawing that replaces others: a committed call that
+    /// replaces the live card of the same call, or the header of a group that closed over the
+    /// calls it holds. An anchor kept on any of `replaced` moves to this one. A call's row
+    /// keeps its index and place among the rows; only the anchor's name is carried over.
     fn visit_replacing(
         &mut self,
         key: String,
-        live: Option<String>,
+        replaced: &[String],
         top: f32,
         bottom: f32,
         chosen: bool,
     ) {
         let y = top - self.origin;
-        let was_here = |was: &String| *was == key || live.as_ref() == Some(was);
+        let was_here = |was: &String| *was == key || replaced.contains(was);
         if self.previous.as_ref().is_some_and(|(was, _)| was_here(was)) {
             self.moved_to = Some(y);
         }
@@ -916,6 +922,7 @@ fn message_row(
                 let mut env = cards::Env {
                     requested_bodies,
                     cache,
+                    polls: &shell_output::Polls::default(),
                     chips,
                     effects,
                 };
@@ -926,6 +933,7 @@ fn message_row(
                 let mut env = cards::Env {
                     requested_bodies,
                     cache,
+                    polls: &shell_output::Polls::default(),
                     chips,
                     effects,
                 };
@@ -935,6 +943,7 @@ fn message_row(
                 let mut env = cards::Env {
                     requested_bodies,
                     cache,
+                    polls: &shell_output::Polls::default(),
                     chips,
                     effects,
                 };
@@ -966,13 +975,20 @@ fn tool_group(
         title.push_str(", some failed");
     }
     // A group holding a call that started a job still running is open until it is pressed:
-    // the job's output is what the person came to see.
-    let open = ui.data(|data| {
-        data.get_temp::<bool>(id).unwrap_or_else(|| {
-            rows.iter()
-                .any(|row| shell_output::row_keeps_open(env.cache, row))
+    // the job's output is what the person came to see. When a poll takes the output over, the
+    // group closes unless the person opened the card of the call that started the job: then it
+    // stays open to show what they asked for. The group itself, once pressed, comes first.
+    let opened_by_hand = |row: &CommittedMessage| {
+        row.tool.as_ref().is_some_and(|tool| {
+            ui.data(|data| data.get_temp::<bool>(cards::open_id(&row.run, &tool.call_id)))
+                == Some(true)
         })
+    };
+    let by_default = rows.iter().any(|row| {
+        shell_output::row_keeps_open(env.cache, env.polls, row)
+            || (shell_output::row_handed_to_poll(env.cache, env.polls, row) && opened_by_hand(row))
     });
+    let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(by_default));
     let icon = if open {
         icons::CARET_DOWN
     } else {
@@ -982,11 +998,14 @@ fn tool_group(
     if ghost_icon_button(ui, icon, &title).clicked() {
         ui.data_mut(|data| data.insert_temp(id, !open));
     }
-    // The header is not the card of the last call: opening the group must not move it.
+    // The header is not the card of the last call: opening the group must not move it. A group
+    // that is closed takes over an anchor that was on one of its calls, as they are not drawn.
     let header = format!("tools {}", message_key(last));
-    view.visit(header, top, ui.cursor().min.y, !open);
     if open {
+        view.visit(header, top, ui.cursor().min.y, false);
         cards::rows(ui, env, rows, view);
+    } else {
+        cards::visit_group(view, header, rows, top, ui.cursor().min.y);
     }
 }
 
@@ -1942,8 +1961,16 @@ mod tests {
             inline("out"),
         );
         let mut cache = Cache::default();
-        let fingerprint =
-            |cache: &Cache| data_fingerprint(cache, &[&row], &[], &[], (false, false));
+        let fingerprint = |cache: &Cache| {
+            data_fingerprint(
+                cache,
+                &shell_output::Polls::default(),
+                &[&row],
+                &[],
+                &[],
+                (false, false),
+            )
+        };
         let unread = fingerprint(&cache);
         cache.bodies.insert("in".into(), "code".into());
         let input_read = fingerprint(&cache);
