@@ -14,8 +14,7 @@ use std::{
     hash::Hash,
 };
 use workbench_protocol::namespaces::diagnostics::{
-    LatencyPoint, MAX_LATENCY_MONTHS, MAX_LATENCY_POINTS, MAX_LATENCY_WEEKS, MAX_USAGE_DAYS,
-    TtftQuantiles, UsageDayLatency, UsageLatency, UsageSpanLatency,
+    LatencyPoint, MAX_LATENCY_POINTS, TtftQuantiles, UsageDayLatency, UsageLatency, span_starts,
 };
 
 fn millis(value: u64) -> u32 {
@@ -118,29 +117,29 @@ impl<'a> Latency<'a> {
         }
     }
 
-    /// The period, the days (the newest [`MAX_USAGE_DAYS`]), the weeks and the months, and the
-    /// scatter. The weeks and months rank the requests of their days together (a percentile
-    /// of daily percentiles is not one), and only the days from `oldest` on, which are the days
-    /// the analysis lists: the totals beside them cover the same requests. The dimensions are
-    /// taken from the public maps by [`ttft_of`].
-    pub(super) fn summary(&mut self, oldest: &str) -> UsageLatency {
+    /// The period, the days, the weeks and the months, and the scatter. `listed` are the days
+    /// the analysis lists, ascending: the days, the weeks and the months rank only their
+    /// requests (the totals beside them cover the same ones), and a week or a month is ranked
+    /// over its own requests together (a percentile of daily percentiles is not one). The weeks
+    /// and months come in the order of [`span_starts`], one entry each, none when nothing of
+    /// the span was ranked. The dimensions are taken from the public maps by [`ttft_of`].
+    pub(super) fn summary(&mut self, listed: &[&str]) -> UsageLatency {
         let mut days: Vec<UsageDayLatency> = Vec::new();
         let mut weeks: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut months: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for (day, mut values) in std::mem::take(&mut self.days) {
-            if day < oldest {
+            if listed.binary_search(&day).is_err() {
                 continue;
             }
-            if let Some(number) = super::super::day_number(day)
-                && let Some(month) = day.get(..7)
+            if let Some((week, month)) = span_starts([day])
+                && let (Some(week), Some(month)) = (week.first(), month.first())
             {
-                let monday = number - (number + 3).rem_euclid(7);
                 weeks
-                    .entry(super::super::day_label(monday))
+                    .entry(week.clone())
                     .or_default()
                     .extend_from_slice(&values);
                 months
-                    .entry(format!("{month}-01"))
+                    .entry(month.clone())
                     .or_default()
                     .extend_from_slice(&values);
             }
@@ -151,7 +150,7 @@ impl<'a> Latency<'a> {
                 });
             }
         }
-        days.drain(..days.len().saturating_sub(MAX_USAGE_DAYS));
+        let starts = span_starts(listed.iter().copied()).unwrap_or_default();
         let mut scatter: Vec<LatencyPoint> = std::mem::take(&mut self.scatter.kept)
             .into_iter()
             .map(|(_, ttft, duration)| LatencyPoint(ttft, duration))
@@ -160,27 +159,25 @@ impl<'a> Latency<'a> {
         UsageLatency {
             period: quantiles(&mut self.all),
             days,
-            weeks: spans(weeks, MAX_LATENCY_WEEKS),
-            months: spans(months, MAX_LATENCY_MONTHS),
+            weeks: p95_of(weeks, &starts.0),
+            months: p95_of(months, &starts.1),
             scatter_population: u32::try_from(self.scatter.population).unwrap_or(u32::MAX),
             scatter,
         }
     }
 }
 
-/// The newest `most` spans that have an observation, oldest first.
-fn spans(by_start: BTreeMap<String, Vec<u32>>, most: usize) -> Vec<UsageSpanLatency> {
-    let mut spans: Vec<UsageSpanLatency> = by_start
-        .into_iter()
-        .filter_map(|(start, mut values)| {
-            Some(UsageSpanLatency {
-                start,
-                ttft: quantiles(&mut values)?,
-            })
+/// The 95th percentile of each of `starts`, none for a span nothing was ranked in.
+fn p95_of(mut by_start: BTreeMap<String, Vec<u32>>, starts: &[String]) -> Vec<Option<u32>> {
+    starts
+        .iter()
+        .map(|start| {
+            by_start
+                .get_mut(start)
+                .and_then(|values| quantiles(values))
+                .map(|ranked| ranked.p95_ms)
         })
-        .collect();
-    spans.drain(..spans.len().saturating_sub(most));
-    spans
+        .collect()
 }
 
 /// The percentiles of one group, none when none of its requests observed a first-token time.

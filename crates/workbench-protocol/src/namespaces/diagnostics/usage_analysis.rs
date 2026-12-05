@@ -38,12 +38,6 @@ pub const MAX_ANALYSIS_MATRIX_COLUMNS: usize = 16;
 /// Most points of the TTFT-vs-duration scatter. When more requests qualify, the same
 /// requests are always drawn (see [`UsageLatency::scatter`]).
 pub const MAX_LATENCY_POINTS: usize = 2_000;
-/// Most weeks and months whose percentiles an analysis lists: the newest ones. The 400 days an
-/// analysis lists cover at most 58 weeks and 14 months when they are consecutive, so these leave
-/// room; only a ledger with long gaps has older spans without a figure. They are bounded because
-/// the largest answer must fit one wire frame.
-pub const MAX_LATENCY_WEEKS: usize = 64;
-pub const MAX_LATENCY_MONTHS: usize = 18;
 
 /// The analysis of a period. It is its own read operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,16 +158,6 @@ pub struct UsageDayLatency {
     pub ttft: TtftQuantiles,
 }
 
-/// A week or a month of the latency: the percentiles over the requests of that span alone, ranked
-/// together (a percentile of the days could not be combined into one).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UsageSpanLatency {
-    /// The local `YYYY-MM-DD` the span starts on: the Monday of a week, the 1st of a month.
-    pub start: String,
-    pub ttft: TtftQuantiles,
-}
-
 /// A request: its first-token time and its whole duration, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyPoint(pub u32, pub u32);
@@ -194,11 +178,14 @@ pub struct UsageLatency {
     /// The days that have an observation, oldest first; at most [`super::MAX_USAGE_DAYS`] (the
     /// newest).
     pub days: Vec<UsageDayLatency>,
-    /// As `days`, for the weeks (starting on Monday) and the months of the retained requests
-    /// within the days the analysis lists; at most [`MAX_LATENCY_WEEKS`] and
-    /// [`MAX_LATENCY_MONTHS`] (the newest). A span without a retained observation is absent.
-    pub weeks: Vec<UsageSpanLatency>,
-    pub months: Vec<UsageSpanLatency>,
+    /// The 95th percentile (nearest rank) of the first-token time of each week and of each month
+    /// the listed `days` fall in, in the order of [`super::span_starts`] (weeks from Monday, then
+    /// months, each ascending): one entry per row of a week or month table, so there are exactly
+    /// as many as there are such weeks and months. Each ranks the retained requests of the
+    /// listed days of its span together (a percentile of daily percentiles is not one); none
+    /// when no retained request of the span observed a first-token time, which is not zero.
+    pub weeks: Vec<Option<u32>>,
+    pub months: Vec<Option<u32>>,
     /// How many requests qualify for the scatter: the retained ones with an observed
     /// first-token time and a duration.
     pub scatter_population: u32,
@@ -285,12 +272,6 @@ impl UsageLatency {
             check_line("day", &day.day, 16, false)?;
             day.ttft.validate()?;
         }
-        check_count("latency weeks", self.weeks.len(), MAX_LATENCY_WEEKS)?;
-        check_count("latency months", self.months.len(), MAX_LATENCY_MONTHS)?;
-        for span in self.weeks.iter().chain(&self.months) {
-            check_line("span start", &span.start, 16, false)?;
-            span.ttft.validate()?;
-        }
         check_count("scatter", self.scatter.len(), MAX_LATENCY_POINTS)?;
         if self.scatter.len() != (self.scatter_population as usize).min(MAX_LATENCY_POINTS) {
             return Err(ValidationError::Inconsistent {
@@ -331,6 +312,23 @@ impl UsageAnalysis {
         check_count("models", self.models.models.len(), MAX_ANALYSIS_GROUPS)?;
         validate_ttft("models", &self.models.ttft, self.models.models.len())?;
         self.latency.validate()?;
+        let (weeks, months) = super::span_starts(self.days.iter().map(|day| day.day.as_str()))
+            .ok_or(ValidationError::Inconsistent {
+                field: "days",
+                reason: "must be local days, YYYY-MM-DD",
+            })?;
+        if self.latency.weeks.len() != weeks.len() {
+            return Err(ValidationError::Inconsistent {
+                field: "latency weeks",
+                reason: "must hold one entry for each week the listed days fall in",
+            });
+        }
+        if self.latency.months.len() != months.len() {
+            return Err(ValidationError::Inconsistent {
+                field: "latency months",
+                reason: "must hold one entry for each month the listed days fall in",
+            });
+        }
         for model in &self.models.models {
             check_line("provider", &model.provider, MAX_NAME_BYTES, true)?;
             check_line("model", &model.model, MAX_NAME_BYTES, true)?;

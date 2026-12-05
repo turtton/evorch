@@ -48,13 +48,14 @@ pub use usage::{
     UsageContextSource, UsageFacets, UsageFilter, UsageModelRef, UsageRequestContext,
     UsageRequestEvent, UsageRequestPage, UsageRequestStatus, UsageValue,
 };
+mod calendar;
+pub use calendar::{day_label, day_number, span_starts};
 mod usage_analysis;
 pub use usage_analysis::{
     GetUsageAnalysis, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_ANALYSIS_MATRIX_COLUMNS,
-    MAX_ANALYSIS_MATRIX_ROWS, MAX_ANALYSIS_SERIES, MAX_ANALYSIS_SERIES_DAYS, MAX_LATENCY_MONTHS,
-    MAX_LATENCY_POINTS, MAX_LATENCY_WEEKS, TtftQuantiles, UsageAnalysis, UsageDayLatency,
-    UsageGroup, UsageGroupKey, UsageGroups, UsageLatency, UsageMatrix, UsageModelDays,
-    UsageModelGroups, UsageSpanLatency,
+    MAX_ANALYSIS_MATRIX_ROWS, MAX_ANALYSIS_SERIES, MAX_ANALYSIS_SERIES_DAYS, MAX_LATENCY_POINTS,
+    TtftQuantiles, UsageAnalysis, UsageDayLatency, UsageGroup, UsageGroupKey, UsageGroups,
+    UsageLatency, UsageMatrix, UsageModelDays, UsageModelGroups,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];

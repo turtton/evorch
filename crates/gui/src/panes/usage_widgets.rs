@@ -1448,6 +1448,22 @@ mod tests {
         assert_eq!(SortColumn::AvgTtft.format(&some), "840ms");
         assert_eq!(SortColumn::P95Ttft.format(&some), "2.3s");
         assert_eq!(SortColumn::P95Ttft.value(&some), 2_300.0);
+        let zero = UsageCells {
+            ttft_p95_ms: Some(0),
+            ttft_ranked: 1,
+            ttft_count: 1,
+            ..cells(400, 100, 1.5, false)
+        };
+        assert_eq!(
+            SortColumn::P95Ttft.format(&zero),
+            "0ms",
+            "0 ms is a value, not a dash"
+        );
+        assert!(
+            p95_hint(&zero).contains("1 retained requests"),
+            "{}",
+            p95_hint(&zero)
+        );
         let none = cells(400, 100, 1.5, false);
         assert_eq!(SortColumn::AvgTtft.format(&none), "—");
         assert_eq!(SortColumn::P95Ttft.format(&none), "—");

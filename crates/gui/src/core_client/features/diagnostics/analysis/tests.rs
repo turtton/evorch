@@ -1,7 +1,7 @@
 use super::*;
 use workbench_protocol::namespaces::diagnostics::{
     CurrentCost, LatencyPoint, TtftQuantiles, UsageDay, UsageDayLatency, UsageGroup, UsageLatency,
-    UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups, UsageRange, UsageSpanLatency,
+    UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups, UsageRange,
 };
 
 fn totals(requests: u64, recorded: u64, current: u64) -> UsageTotals {
@@ -157,18 +157,11 @@ fn analysis() -> UsageAnalysis {
             }],
             scatter_population: 2,
             scatter: vec![LatencyPoint(100, 900), LatencyPoint(2_000, 7_000)],
-            weeks: vec![span("2026-10-12", quantiles(5, 350, 1_200))],
-            months: vec![span("2026-10-01", quantiles(5, 350, 1_200))],
+            weeks: vec![Some(1_200)],
+            months: vec![Some(1_200)],
         },
         rolled_up_requests_excluded: 0,
         older_requests_excluded: 0,
-    }
-}
-
-fn span(start: &str, ttft: TtftQuantiles) -> UsageSpanLatency {
-    UsageSpanLatency {
-        start: start.into(),
-        ttft,
     }
 }
 
@@ -561,7 +554,8 @@ fn the_table_reads_the_p95_of_a_day_a_group_and_the_period_and_blanks_what_canno
 // Given: two days of one week and one month whose requests, ranked together, have a p95 that is not
 //        the mean of the two daily p95s, and an older week and month nothing was ranked in
 // Then: the week and the month rows carry the p95 the host ranked over their own requests and how
-//       many, the older ones are blank (not zero, not a mean of days)
+//       many, paired with their rows by the day they start on; the older ones are blank (not
+//       zero, not a mean of days)
 #[test]
 fn a_week_and_a_month_read_the_p95_of_their_own_requests_not_the_mean_of_their_days() {
     let cache = Cache::default();
@@ -582,8 +576,9 @@ fn a_week_and_a_month_read_the_p95_of_their_own_requests_not_the_mean_of_their_d
             ttft: quantiles(3, 300, 900),
         },
     ];
-    spread.latency.weeks = vec![span("2026-10-12", quantiles(7, 300, 1_200))];
-    spread.latency.months = vec![span("2026-10-01", quantiles(7, 300, 1_200))];
+    // Ascending: the weeks of 2026-09-28 and 2026-10-12, the months 2026-09 and 2026-10.
+    spread.latency.weeks = vec![None, Some(1_200)];
+    spread.latency.months = vec![None, Some(1_200)];
     let data = AnalysisData::new(spread, CostBasis::Recorded);
 
     let mean_of_days = (100 + 900) / 2;
@@ -604,6 +599,81 @@ fn a_week_and_a_month_read_the_p95_of_their_own_requests_not_the_mean_of_their_d
         assert_eq!(rows[0].cells.ttft_ranked, 7);
         assert_eq!(rows[1].cells.ttft_ranked, 0);
     }
+}
+
+// Given: 90 weeks (about 21 months) with a different p95 for each, some without one, whose rows
+//        the table lists newest first while the host answers oldest first
+// When: the Week and Month tables are read
+// Then: every row down to the oldest one has the p95 of its own week or month and the number of
+//       requests its days ranked, a row nothing was ranked in is blank (its neighbours' values do
+//       not move into it), and none of this depends on how many rows there are
+#[test]
+fn every_row_of_a_long_week_and_month_table_pairs_with_its_own_figure() {
+    const WEEKS: usize = 90;
+    let cache = Cache::default();
+    let names = Names(&cache);
+    let first = LocalDay::parse("2024-06-03").unwrap();
+    let mondays: Vec<LocalDay> = (0..WEEKS).map(|i| first.add_days(7 * i as i64)).collect();
+    let mut long = analysis();
+    long.days = mondays
+        .iter()
+        .map(|monday| day(&monday.to_string(), totals(1, 0, 0)))
+        .collect();
+    // A week i has 1 + i ranked requests, except the ones with a rolled-up day only.
+    let unranked = |i: usize| i % 10 == 3;
+    long.latency.days = mondays
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !unranked(*i))
+        .map(|(i, monday)| UsageDayLatency {
+            day: monday.to_string(),
+            ttft: quantiles(1 + i as u32, 100, 5_000),
+        })
+        .collect();
+    long.latency.weeks = (0..WEEKS)
+        .map(|i| (!unranked(i)).then_some(1_000 + i as u32))
+        .collect();
+    let (_, months) = span_starts(long.days.iter().map(|day| day.day.as_str())).unwrap();
+    assert!(months.len() > 18, "{} months", months.len());
+    long.latency.months = (0..months.len())
+        .map(|i| (i % 4 != 1).then_some(7_000 + i as u32))
+        .collect();
+    let data = AnalysisData::new(long, CostBasis::Recorded);
+
+    let weeks = data.rows(Dimension::Week, &names);
+    assert_eq!(weeks.len(), WEEKS);
+    for (row, i) in weeks.iter().zip((0..WEEKS).rev()) {
+        assert_eq!(row.label, format!("Week of {}", mondays[i]));
+        let expected = (!unranked(i)).then_some(1_000 + i as u64);
+        assert_eq!(row.cells.ttft_p95_ms, expected, "{}", row.label);
+        assert_eq!(
+            row.cells.ttft_ranked,
+            if unranked(i) { 0 } else { 1 + i as u64 },
+            "{}",
+            row.label
+        );
+    }
+    let oldest = weeks.last().unwrap();
+    assert_eq!(
+        (oldest.label.as_str(), oldest.cells.ttft_p95_ms),
+        ("Week of 2024-06-03", Some(1_000))
+    );
+
+    let rows = data.rows(Dimension::Month, &names);
+    assert_eq!(rows.len(), months.len());
+    for (row, i) in rows.iter().zip((0..months.len()).rev()) {
+        assert_eq!(row.label, months[i][..7], "the month of row {i}");
+        let expected = (i % 4 != 1).then_some(7_000 + i as u64);
+        assert_eq!(row.cells.ttft_p95_ms, expected, "{}", row.label);
+    }
+    // A month adds up the requests its weeks' days ranked.
+    let june = rows.last().unwrap();
+    assert_eq!(june.label, "2024-06");
+    assert_eq!(
+        june.cells.ttft_ranked,
+        1 + 2 + 3,
+        "2024-06-03, 10 and 17; the 24th has a rolled-up day only"
+    );
 }
 
 // Given: more first-token observations than the percentiles rank, and a week grouping

@@ -3,10 +3,10 @@
 use super::*;
 use crate::areas::diagnostics::{UsageSummary, reduce};
 use config::{ModelEntryConfig, ProviderProfileConfig};
+use std::collections::BTreeMap;
 use storage::usage::{UsageRequestRecord, UsageStatus};
 use workbench_protocol::namespaces::diagnostics::{
-    CurrentCost, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_LATENCY_MONTHS, MAX_LATENCY_POINTS,
-    MAX_LATENCY_WEEKS, UsageDayLatency, UsageSpanLatency,
+    CurrentCost, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_LATENCY_POINTS, UsageDayLatency,
 };
 
 const TODAY: &str = "2026-01-07";
@@ -420,13 +420,13 @@ fn long(prefix: &str, n: usize) -> String {
 /// The largest question the reduction can answer: the longest period of days, many more
 /// projects, threads, roles, purposes and models than are listed, names at their longest, and
 /// costs that rank the models differently by each basis.
-fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
+fn widest_spread(spacing: i64) -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
     let models: Vec<String> = (0..60).map(|n| long("model", n)).collect();
     let mut requests = Vec::new();
     for back in 0..400_u32 {
-        // 400 different days, as many as the wire lists, a week apart so that they fall in
-        // 400 different weeks and about 90 months: more than the weeks and months listed.
-        let day = day_label(day_number("2026-01-07").unwrap() - 7 * i64::from(back));
+        // 400 different days, as many as the wire lists, `spacing` days apart: 1 is a ledger
+        // without a gap, 32 puts every day in a week and a month of its own.
+        let day = day_label(day_number("2026-01-07").unwrap() - spacing * i64::from(back));
         for (index, model) in models.iter().enumerate() {
             let n = (back as usize * 7 + index) % 100;
             let mut one = request(&Row {
@@ -463,13 +463,21 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
     (requests, Vec::new())
 }
 
-// Given: the widest question / When: its answer is framed as the core sends it
+// Given: the widest question, over 400 consecutive days and over 400 days a month apart / When: its
+//       answer is framed as the core sends it
 // Then: it fits the default frame, so no client is disconnected by a large ledger. It has the
-//       full scatter (2,000 points), a percentile entry for each of 400 days, the most weeks and
-//       months and every listed group, names at their longest, and durations as long as the
-//       first-token times.
+//       full scatter (2,000 points), a percentile entry for each of 400 days, a week and a month
+//       entry for each listed row (400 each when no two days share one), every listed group,
+//       names of the full 256 bytes, and durations as long as the first-token times.
 #[test]
 fn the_widest_answer_fits_one_wire_frame() {
+    for spacing in [1, 32] {
+        let bytes = widest_frame_bytes(spacing);
+        eprintln!("WIDEST spacing {spacing}: {bytes} bytes");
+    }
+}
+
+fn widest_frame_bytes(spacing: i64) -> usize {
     use workbench_protocol::{
         envelope::{ReplyEnvelope, ReplyPayload, ReplyResult, ServerFrame},
         framing::encode_frame,
@@ -480,7 +488,7 @@ fn the_widest_answer_fits_one_wire_frame() {
         queries::QueryReply,
         wire::Revision,
     };
-    let (requests, daily) = widest();
+    let (requests, daily) = widest_spread(spacing);
     let analysis = analyse(
         UsageRange::AllTime,
         "2024-01-01",
@@ -493,8 +501,15 @@ fn the_widest_answer_fits_one_wire_frame() {
     assert_eq!(analysis.latency.scatter.len(), MAX_LATENCY_POINTS);
     assert_eq!(analysis.days.len(), 400);
     assert_eq!(analysis.latency.days.len(), 400);
-    assert_eq!(analysis.latency.weeks.len(), MAX_LATENCY_WEEKS);
-    assert_eq!(analysis.latency.months.len(), MAX_LATENCY_MONTHS);
+    if spacing == 1 {
+        // 400 consecutive days: 58 or 59 weeks and 14 months.
+        assert!((58..=59).contains(&analysis.latency.weeks.len()));
+        assert_eq!(analysis.latency.months.len(), 14);
+    } else {
+        assert_eq!(analysis.latency.weeks.len(), 400);
+        assert_eq!(analysis.latency.months.len(), 400);
+    }
+    assert!(analysis.latency.weeks.iter().all(Option::is_some));
     assert!(analysis.latency.period.is_some());
     for dimension in [
         &analysis.providers,
@@ -522,7 +537,7 @@ fn the_widest_answer_fits_one_wire_frame() {
     });
     let framed =
         encode_frame(&frame, DEFAULT_FRAME_BYTES).expect("the widest analysis fits one frame");
-    eprintln!("WIDEST_FRAME_BYTES {}", framed.len());
+    framed.len()
 }
 
 fn analysed_all(requests: &[UsageRequestRow]) -> UsageAnalysis {
@@ -691,9 +706,10 @@ fn the_period_percentile_is_ranked_over_all_requests_not_averaged_from_the_days(
 // Given: requests over two weeks that share a month (the first week starts on a Monday, the last
 //        day of the second is a Sunday of the next month), 100 calm and 10 slow ones in the first
 // When: it is analysed
-// Then: a week (from Monday) and a month have the nearest-rank percentiles of all their own
-//       requests, which differ from the daily percentiles (never a mean of them), a span's start is
-//       the Monday or the 1st, and a single request is its own percentile
+// Then: a week (from Monday) and a month have the nearest-rank p95 of all their own requests,
+//       which differs from the daily p95s (never a mean of them), one entry for each week and
+//       month the listed days fall in, in ascending order, and a single request is its own
+//       percentile
 #[test]
 fn a_week_and_a_month_are_ranked_over_their_own_requests() {
     let mut requests: Vec<UsageRequestRow> = (1..=100)
@@ -713,35 +729,171 @@ fn a_week_and_a_month_are_ranked_over_their_own_requests() {
     requests.push(timed("sunday", "2026-02-01", "m-a", Some(11), 100));
     let (analysis, _) = read(&requests, &[]);
     let latency = &analysis.latency;
-    let span = |start: &str, ttft| UsageSpanLatency {
-        start: start.into(),
-        ttft,
-    };
     // Rank 105 of the first week's 110 values is the 5th slow request, whatever the days say.
-    assert_eq!(
-        latency.weeks,
-        vec![
-            span("2026-01-05", quantiles_of(110, 55, 10_004)),
-            span("2026-01-12", quantiles_of(1, 7, 7)),
-            span("2026-01-26", quantiles_of(2, 9, 11)),
-        ]
-    );
+    // The weeks start on 2026-01-05, 01-12 and 01-26 (the 1st of February is a Sunday).
+    assert_eq!(latency.weeks, vec![Some(10_004), Some(7), Some(11)]);
     // January: 112 values, rank 107 is again the 5th slow request; February is one request.
-    assert_eq!(
-        latency.months,
-        vec![
-            span("2026-01-01", quantiles_of(112, 54, 10_004)),
-            span("2026-02-01", quantiles_of(1, 11, 11)),
-        ]
-    );
+    assert_eq!(latency.months, vec![Some(10_004), Some(11)]);
     let days: Vec<(&str, u32)> = latency
         .days
         .iter()
         .map(|day| (day.day.as_str(), day.ttft.p95_ms))
         .collect();
     assert_eq!(days[..2], [("2026-01-06", 95), ("2026-01-07", 10_009)]);
-    assert_ne!(latency.weeks[0].ttft.p95_ms, (95 + 10_009) / 2);
+    assert_ne!(latency.weeks[0], Some((95 + 10_009) / 2));
     analysis.validate().unwrap();
+}
+
+/// The nearest-rank percentile written out again, so that the host is not checked against itself.
+fn rank(values: &mut [u32], percent: usize) -> u32 {
+    values.sort_unstable();
+    let rank = (percent * values.len()).div_ceil(100).max(1);
+    values[rank - 1]
+}
+
+// Given: 90 consecutive weeks (about 21 months, more than the 64 weeks and 18 months an earlier
+//        cap listed), one request on the Monday of each, whose first-token times are all
+//        different; some weeks have only a rolled-up day, some only requests that observed
+//        nothing, one a first-token time of 0 ms
+// When: it is analysed
+// Then: every week and every month down to the oldest has its own p95 in the ascending order
+//       of the list, a week that nothing could be ranked in is null (never its neighbour's
+//       value), and 0 ms is a value
+#[test]
+fn every_week_and_month_of_a_long_period_has_its_own_p95_down_to_the_oldest() {
+    const WEEKS: i64 = 90;
+    let first = day_number("2024-06-03").unwrap();
+    assert_eq!(
+        (first + 3).rem_euclid(7),
+        0,
+        "2024-06-03 is a Monday, so the fixture starts one"
+    );
+    let mut requests = Vec::new();
+    let mut daily = Vec::new();
+    let mut expected_weeks = Vec::new();
+    let mut by_month: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for week in 0..WEEKS {
+        let day = day_label(first + 7 * week);
+        let ttft: Option<u64> = match week % 10 {
+            3 => {
+                daily.push(rolled_up(&day, "m-a", Some("p1"), Some("worker")));
+                None
+            }
+            7 => {
+                requests.push(timed(&format!("quiet-{week}"), &day, "m-a", None, 500));
+                None
+            }
+            _ if week == 5 => Some(0),
+            _ => Some(1_000 + week as u64),
+        };
+        if week % 10 != 3 && week % 10 != 7 {
+            requests.push(timed(&format!("w-{week}"), &day, "m-a", ttft, 500));
+        }
+        expected_weeks.push(ttft.map(|ttft| ttft as u32));
+        if let Some(ttft) = ttft {
+            by_month
+                .entry(format!("{}-01", &day[..7]))
+                .or_default()
+                .push(ttft as u32);
+        }
+    }
+    let analysis = analyse(
+        UsageRange::AllTime,
+        "2024-01-01",
+        "2026-01-07",
+        (&requests, &daily),
+        &pricing(),
+        &Resolved::all(),
+    );
+    analysis.validate().unwrap();
+    assert_eq!(analysis.latency.weeks, expected_weeks);
+    assert!(analysis.latency.weeks.len() > 64);
+    assert_eq!(analysis.latency.weeks[0], Some(1_000), "the oldest week");
+    assert_eq!(analysis.latency.weeks[5], Some(0), "0 ms is a value");
+    assert_eq!(
+        analysis.latency.weeks[3], None,
+        "a rolled-up day is not ranked"
+    );
+    assert_eq!(analysis.latency.weeks[7], None, "nothing was observed");
+    let months: Vec<Option<u32>> = {
+        let starts = workbench_protocol::namespaces::diagnostics::span_starts(
+            analysis.days.iter().map(|day| day.day.as_str()),
+        )
+        .unwrap()
+        .1;
+        starts
+            .iter()
+            .map(|start| by_month.get_mut(start).map(|values| rank(values, 95)))
+            .collect()
+    };
+    assert!(months.len() > 18);
+    assert_eq!(analysis.latency.months, months);
+}
+
+// Given: 401 consecutive days, the oldest of which is outside the 400 the answer lists but falls
+//        in the same week and the same month as the first listed day, with a slow first-token
+//        time (and one more slow day at the end of that month)
+// Then: the oldest listed week and month do not rank that day: their p95 is that of the listed
+//       days alone
+#[test]
+fn a_day_outside_the_listed_window_is_not_ranked_in_the_oldest_week_or_month() {
+    let today = day_number("2026-01-07").unwrap();
+    let outside = day_label(today - 400);
+    assert_eq!(outside, "2024-12-03");
+    let requests: Vec<UsageRequestRow> = (0..=400)
+        .map(|back| {
+            let day = day_label(today - back);
+            let ttft = match day.as_str() {
+                "2024-12-03" => 900_000,
+                "2024-12-31" => 800_000,
+                _ => 100,
+            };
+            timed(&format!("d-{back}"), &day, "m-a", Some(ttft), 500)
+        })
+        .collect();
+    let analysis = analyse(
+        UsageRange::AllTime,
+        "2024-01-01",
+        "2026-01-07",
+        (&requests, &[]),
+        &pricing(),
+        &Resolved::all(),
+    );
+    analysis.validate().unwrap();
+    assert_eq!(analysis.days.len(), 400);
+    assert_eq!(analysis.days[0].day, "2024-12-04", "the first listed day");
+    // The week of Monday 2024-12-02 lists 12-04 ... 12-08, which are five requests of 100 ms:
+    // with the outside day it would be 6 values and the p95 the slow one.
+    assert_eq!(analysis.latency.weeks[0], Some(100));
+    // December 2024 lists 12-04 ... 12-31: 28 values with one slow day at the top, so rank 27 is
+    // 100 ms; with the outside day the two slow days would take ranks 28 and 29.
+    assert_eq!(analysis.latency.months[0], Some(100));
+    assert_eq!(analysis.latency.days.len(), 400);
+    // The daily list is over the listed days too: 400 requests, not 401.
+    let samples: u32 = analysis.latency.days.iter().map(|d| d.ttft.samples).sum();
+    assert_eq!(samples, 400);
+}
+
+// Given: a ledger spread so that no two of its 400 listed days share a week or a month
+// Then: the list holds one entry for each of the 400 weeks and 400 months (a count that no
+//       reasonable cap covers), all ranked
+#[test]
+fn a_ledger_with_gaps_has_a_week_and_a_month_entry_for_every_listed_row() {
+    let (requests, daily) = widest_spread(32);
+    let analysis = analyse(
+        UsageRange::AllTime,
+        "2024-01-01",
+        "2026-01-07",
+        (&requests, &daily),
+        &pricing(),
+        &Resolved::all(),
+    );
+    analysis.validate().unwrap();
+    assert_eq!(analysis.days.len(), 400);
+    assert_eq!(analysis.latency.weeks.len(), 400);
+    assert_eq!(analysis.latency.months.len(), 400);
+    assert!(analysis.latency.weeks.iter().all(Option::is_some));
+    assert!(analysis.latency.months.iter().all(Option::is_some));
 }
 
 // Given: requests that observed no first-token time, and one that did
@@ -755,7 +907,11 @@ fn no_observation_has_no_percentile_and_one_is_all_of_them() {
     ]);
     assert_eq!(none.latency.period, None);
     assert!(none.latency.days.is_empty());
-    assert!(none.latency.weeks.is_empty() && none.latency.months.is_empty());
+    assert_eq!(
+        (none.latency.weeks.clone(), none.latency.months.clone()),
+        (vec![None], vec![None]),
+        "the one listed day has a week and a month, and nothing in them was ranked"
+    );
     assert!(
         none.providers.ttft.is_empty() && none.models.ttft.is_empty(),
         "no list of nones when nothing was observed"

@@ -392,8 +392,7 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
 fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
     use serde_json::json;
     use workbench_protocol::namespaces::diagnostics::{
-        LatencyPoint, MAX_LATENCY_MONTHS, MAX_LATENCY_POINTS, MAX_LATENCY_WEEKS, TtftQuantiles,
-        UsageAnalysis, UsageDayLatency, UsageSpanLatency,
+        LatencyPoint, MAX_LATENCY_POINTS, TtftQuantiles, UsageAnalysis, UsageDayLatency,
     };
 
     let totals = json!({"requests": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0,
@@ -429,20 +428,20 @@ fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
         day: "2026-01-07".into(),
         ttft: quantiles(3, 100, 900),
     }];
-    shaped.latency.weeks = vec![UsageSpanLatency {
-        start: "2026-01-05".into(),
-        ttft: quantiles(3, 100, 900),
+    // One listed day (a Wednesday): one week from Monday the 5th and one month.
+    shaped.days = vec![workbench_protocol::namespaces::diagnostics::UsageDay {
+        day: "2026-01-07".into(),
+        totals: shaped.totals.clone(),
     }];
-    shaped.latency.months = shaped.latency.weeks.clone();
+    shaped.latency.weeks = vec![Some(900)];
+    shaped.latency.months = vec![Some(900)];
     shaped.latency.scatter_population = 2;
     shaped.latency.scatter = vec![LatencyPoint(120, 800), LatencyPoint(950, 4_000)];
     shaped.validate().unwrap();
     let wire = serde_json::to_value(&shaped.latency).unwrap();
     assert_eq!(wire["scatter"], json!([[120, 800], [950, 4000]]));
-    assert_eq!(
-        wire["weeks"],
-        json!([{"start": "2026-01-05", "ttft": {"samples": 3, "p50_ms": 100, "p95_ms": 900}}])
-    );
+    assert_eq!(wire["weeks"], json!([900]));
+    assert_eq!(wire["months"], json!([900]));
     assert_eq!(
         wire["period"],
         json!({"samples": 3, "p50_ms": 100, "p95_ms": 900})
@@ -455,24 +454,36 @@ fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
     inverted.latency.days[0].ttft = quantiles(3, 900, 100);
     assert!(inverted.validate().is_err(), "p50 does not exceed p95");
 
-    let mut span = shaped.clone();
-    span.latency.weeks[0].ttft = quantiles(3, 900, 100);
-    assert!(span.validate().is_err(), "a week ranks like a day");
-    let mut many = shaped.clone();
-    many.latency.weeks = vec![many.latency.weeks[0].clone(); MAX_LATENCY_WEEKS];
-    many.latency.months = vec![many.latency.months[0].clone(); MAX_LATENCY_MONTHS];
-    many.validate().unwrap();
-    many.latency.weeks.push(many.latency.weeks[0].clone());
+    // A week or a month has no entry of its own to spare or to miss: one per week and month the
+    // listed days fall in, and a missing figure is a null, not a shorter list.
+    let mut missing = shaped.clone();
+    missing.latency.weeks.clear();
+    assert!(missing.validate().is_err(), "a week without its entry");
+    let mut extra = shaped.clone();
+    extra.latency.months.push(None);
+    assert!(extra.validate().is_err(), "a month nobody listed");
+    let mut unranked = shaped.clone();
+    unranked.latency.weeks = vec![None];
+    unranked.latency.months = vec![None];
+    unranked.validate().unwrap();
+    let mut spread = shaped.clone();
+    spread
+        .days
+        .push(workbench_protocol::namespaces::diagnostics::UsageDay {
+            day: "2026-02-01".into(),
+            totals: shaped.totals.clone(),
+        });
+    // Sunday 2026-02-01 closes the week of Monday 2026-01-26 and starts February.
     assert!(
-        many.validate().is_err(),
-        "at most {MAX_LATENCY_WEEKS} weeks"
+        spread.validate().is_err(),
+        "two weeks and two months need two entries each"
     );
-    many.latency.weeks.pop();
-    many.latency.months.push(many.latency.months[0].clone());
-    assert!(
-        many.validate().is_err(),
-        "at most {MAX_LATENCY_MONTHS} months"
-    );
+    spread.latency.weeks = vec![Some(1), None];
+    spread.latency.months = vec![None, Some(2)];
+    spread.validate().unwrap();
+    let mut undated = shaped.clone();
+    undated.days[0].day = "yesterday".into();
+    assert!(undated.validate().is_err(), "the days are dates");
 
     let mut counted = shaped.clone();
     counted.latency.scatter_population = 5;

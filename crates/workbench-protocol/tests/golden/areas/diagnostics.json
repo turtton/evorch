@@ -646,14 +646,7 @@
               }
             ],
             "months": [
-              {
-                "start": "2026-01-01",
-                "ttft": {
-                  "p50_ms": 800,
-                  "p95_ms": 1600,
-                  "samples": 2
-                }
-              }
+              1600
             ],
             "period": {
               "p50_ms": 800,
@@ -672,14 +665,7 @@
             ],
             "scatter_population": 2,
             "weeks": [
-              {
-                "start": "2026-01-05",
-                "ttft": {
-                  "p50_ms": 800,
-                  "p95_ms": 1600,
-                  "samples": 2
-                }
-              }
+              1600
             ]
           },
           "matrix": {

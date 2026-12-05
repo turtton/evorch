@@ -6,7 +6,7 @@ use crate::model::local_day::LocalDay;
 use workbench_protocol::namespaces::diagnostics::{
     LatencyPoint, TtftQuantiles, UsageAnalysis, UsageDayLatency, UsageGroup, UsageGroupKey,
     UsageGroups, UsageLatency, UsageMatrix, UsageModelDays, UsageModelGroups, UsageModelRef,
-    UsageSpanLatency,
+    span_starts,
 };
 
 /// A label that the ranking, the chart legends and the matrix may each draw.
@@ -54,6 +54,7 @@ fn quantiles(samples: u32, p50_ms: u32, p95_ms: u32) -> TtftQuantiles {
 
 /// The latency of the answer: the first two days are ranked, the others observed nothing.
 fn latency_of(summary: &UsageSummary) -> UsageLatency {
+    let (weeks, months) = span_starts(summary.days.iter().map(|day| day.day.as_str())).unwrap();
     UsageLatency {
         period: Some(quantiles(6, 400, 2_300)),
         days: summary
@@ -71,7 +72,8 @@ fn latency_of(summary: &UsageSummary) -> UsageLatency {
             LatencyPoint(500, 4_000),
             LatencyPoint(2_300, 9_000),
         ],
-        ..UsageLatency::default()
+        weeks: vec![Some(900); weeks.len()],
+        months: vec![Some(900); months.len()],
     }
 }
 
@@ -672,28 +674,25 @@ fn ranked_latency(analysis: &mut UsageAnalysis) {
             ),
         })
         .collect();
-    // A week or a month ranks its own requests together; here it is only made to look like one.
-    let spans = |start: fn(LocalDay) -> LocalDay| -> Vec<UsageSpanLatency> {
-        let mut spans: Vec<UsageSpanLatency> = Vec::new();
-        for day in &days {
-            let begins = start(LocalDay::parse(&day.day).unwrap()).to_string();
-            match spans.last_mut() {
-                Some(span) if span.start == begins => {
-                    span.ttft.samples += day.ttft.samples;
-                    span.ttft.p95_ms = span.ttft.p95_ms.max(day.ttft.p95_ms);
-                }
-                _ => spans.push(UsageSpanLatency {
-                    start: begins,
-                    ttft: day.ttft,
-                }),
-            }
-        }
-        spans
+    // A week or a month ranks its own requests together; here its figure is only made to look
+    // like one: the highest p95 of its days, in the order the host lists the spans.
+    let (week_starts, month_starts) =
+        span_starts(analysis.days.iter().map(|day| day.day.as_str())).unwrap();
+    let spans = |starts: &[String], of: fn(LocalDay) -> LocalDay| -> Vec<Option<u32>> {
+        starts
+            .iter()
+            .map(|start| {
+                days.iter()
+                    .filter(|day| of(LocalDay::parse(&day.day).unwrap()).to_string() == *start)
+                    .map(|day| day.ttft.p95_ms)
+                    .max()
+            })
+            .collect()
     };
     analysis.latency = UsageLatency {
         period: Some(quantiles(5_816, 520, 2_480)),
-        weeks: spans(LocalDay::week_start),
-        months: spans(LocalDay::month_start),
+        weeks: spans(&week_starts, LocalDay::week_start),
+        months: spans(&month_starts, LocalDay::month_start),
         days,
         scatter_population: 5_816,
         scatter: points,

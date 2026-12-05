@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use egui::Ui;
 use workbench_protocol::namespaces::diagnostics::{
     THREAD_USAGE_DAYS, TtftQuantiles, UsageAnalysis, UsageGroupKey, UsageGroups, UsageModelRef,
-    UsageTotals,
+    UsageTotals, span_starts,
 };
 
 use super::usage::{
@@ -513,29 +513,55 @@ impl AnalysisData {
         }
     }
 
+    /// For the rows of a day, week or month table, by the day each starts on: its p95 of the
+    /// first-token time (none when nothing of it was ranked) and how many requests that ranks.
+    /// A day has its own percentiles. The host ranks a week and a month over their own
+    /// requests (never from the days' percentiles) and answers one p95 per week or month the
+    /// listed days fall in, in ascending order, so they are paired with their starts here
+    /// rather than with the order of the rows; the number of requests they rank is the sum of
+    /// the ranked requests of their days.
+    fn span_percentiles(
+        &self,
+        dimension: Dimension,
+    ) -> (BTreeMap<String, Option<u32>>, BTreeMap<String, u64>) {
+        let latency = &self.analysis.latency;
+        let start_of = |day: LocalDay| match dimension {
+            Dimension::Week => day.week_start(),
+            Dimension::Month => day.month_start(),
+            _ => day,
+        };
+        let mut ranked: BTreeMap<String, u64> = BTreeMap::new();
+        for day in &latency.days {
+            if let Some(parsed) = LocalDay::parse(&day.day) {
+                *ranked.entry(start_of(parsed).to_string()).or_default() +=
+                    u64::from(day.ttft.samples);
+            }
+        }
+        let p95: BTreeMap<String, Option<u32>> = match dimension {
+            Dimension::Day => latency
+                .days
+                .iter()
+                .map(|day| (day.day.clone(), Some(day.ttft.p95_ms)))
+                .collect(),
+            _ => {
+                let (weeks, months) =
+                    span_starts(self.analysis.days.iter().map(|day| day.day.as_str()))
+                        .unwrap_or_default();
+                let (starts, values) = if dimension == Dimension::Week {
+                    (weeks, &latency.weeks)
+                } else {
+                    (months, &latency.months)
+                };
+                starts.into_iter().zip(values.iter().copied()).collect()
+            }
+        };
+        (p95, ranked)
+    }
+
     /// The rows of the table grouped by `dimension`.
     pub(super) fn rows(&self, dimension: Dimension, names: &Names<'_>) -> Vec<TableRow> {
         if dimension.is_time() {
-            // Each row has the percentile of the requests of its own span, which the host ranked
-            // together: a week or a month is not the combination of its days' percentiles.
-            let latency = &self.analysis.latency;
-            let no_spans = Vec::new();
-            let ranked = match dimension {
-                Dimension::Week => &latency.weeks,
-                Dimension::Month => &latency.months,
-                _ => &no_spans,
-            };
-            let by_start: BTreeMap<&str, TtftQuantiles> = ranked
-                .iter()
-                .map(|span| (span.start.as_str(), span.ttft))
-                .chain(
-                    latency
-                        .days
-                        .iter()
-                        .filter(|_| dimension == Dimension::Day)
-                        .map(|day| (day.day.as_str(), day.ttft)),
-                )
-                .collect();
+            let (p95_of, ranked_of) = self.span_percentiles(dimension);
             // Label -> (the span's starting day, its totals).
             let mut groups: BTreeMap<String, (String, UsageTotals)> = BTreeMap::new();
             for (day, totals) in &self.listed {
@@ -559,10 +585,11 @@ impl AnalysisData {
                 .into_iter()
                 .rev()
                 .map(|(label, (start, totals))| TableRow {
-                    cells: with_p95(
-                        cells_on(&totals, self.basis),
-                        by_start.get(start.as_str()).copied(),
-                    ),
+                    cells: UsageCells {
+                        ttft_p95_ms: p95_of.get(&start).copied().flatten().map(u64::from),
+                        ttft_ranked: ranked_of.get(&start).copied().unwrap_or(0),
+                        ..cells_on(&totals, self.basis)
+                    },
                     label,
                     children: Vec::new(),
                 })

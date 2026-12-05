@@ -396,7 +396,7 @@ fn finish(
     let days_omitted = days_total.saturating_sub(MAX_USAGE_DAYS);
     let mut days: Vec<(&str, UsageTotals)> = sums.days.into_iter().collect();
     days.drain(..days_omitted);
-    let oldest_day = days.first().map_or("", |(day, _)| *day);
+    let listed_days: Vec<&str> = days.iter().map(|(day, _)| *day).collect();
     let oldest_listed = days
         .get(days.len().saturating_sub(MAX_ANALYSIS_SERIES_DAYS))
         .map(|(day, _)| *day);
@@ -509,7 +509,7 @@ fn finish(
             .map(|day| first_line(day, 16))
             .unwrap_or_default(),
         matrix,
-        latency: latency.summary(oldest_day),
+        latency: latency.summary(&listed_days),
         rolled_up_requests_excluded,
         older_requests_excluded,
     }
