@@ -719,6 +719,8 @@ jobs:
       RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Report initial disk space
+        run: df -h /
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
@@ -739,6 +741,22 @@ jobs:
         with:
           shared-key: ${{ runner.os }}-ci-workspace-v2
           save-if: true
+      # The writer builds every feature selection in one target tree. It filled
+      # that tree to 83 GiB before it even reached the browser/CEF recipe (#1449).
+      - name: Free disk space for the cache warm-up
+        if: steps.workspace-cache.outputs.cache-hit != 'true'
+        run: |
+          df -h /
+          if [ -d target/ci-shared ]; then
+            du -x -sh target/ci-shared
+          fi
+          for path in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do
+            if [ -d "$path" ]; then
+              sudo du -x -sh -- "$path"
+              sudo rm -rf --one-file-system -- "$path"
+            fi
+          done
+          df -h /
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         if: steps.workspace-cache.outputs.cache-hit != 'true'
         with:
@@ -767,9 +785,11 @@ jobs:
           cargo test --locked -p workbench-authority --doc --no-default-features
           cargo build --locked -p config --example dump_schema
           cargo nextest list -p event-bus --features otel-exporter --locked > /dev/null
+          df -h "$CARGO_TARGET_DIR"
           for group in $(jq -r '.groups | keys[]' scripts/ci-test-groups.json); do
             echo "::group::build the test binaries of $group"
             scripts/run-contract-tests.sh --group "$group" --list default > /dev/null
+            df -h "$CARGO_TARGET_DIR"
             echo "::endgroup::"
           done
       # The tests job's support fixtures and the browser-e2e and cef-e2e jobs
@@ -808,10 +828,15 @@ jobs:
         run: |
           df -h /
           if [ -d target/ci-shared ]; then
-            du -sh target/ci-shared
+            du -x -h -d 2 target/ci-shared
           else
             echo "target/ci-shared is absent"
           fi
+          for path in "$HOME/.cargo" "$HOME/.rustup" "$RUNNER_TEMP" "$HOME/.cache/sccache" /nix/store; do
+            if [ -d "$path" ]; then
+              du -x -sh -- "$path" || echo "::warning::Could not measure $path"
+            fi
+          done
 
   # Retires the superseded sccache generations (scripts/sccache-generations.sh)
   # after a main push's writers (the product, release-expiry and tests jobs, so that
