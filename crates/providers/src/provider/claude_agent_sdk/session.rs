@@ -705,23 +705,47 @@ impl BridgeSession {
     }
 
     /// Takes the tree (or extends what was taken) without signalling anything: the first half
-    /// of [`retire_with`](Self::retire_with), which a caller may do on its own to learn what to
-    /// record before the kill. A failed look is remembered, and the retirement then reports the
-    /// tree as unknown.
-    pub fn take_tree(&mut self, source: &dyn ProcSource) {
+    /// of [`retire_with`](Self::retire_with). A failed look is remembered, and the retirement
+    /// then reports the tree as unknown.
+    fn take_tree(&mut self, source: &dyn ProcSource) {
         if self.tree_unknown.is_some() {
             return;
         }
-        let step = match (&mut self.watch, &self.root) {
+        if let Err(error) = self.look_at_tree(source) {
+            self.tree_unknown = Some(error);
+        }
+    }
+
+    fn look_at_tree(&mut self, source: &dyn ProcSource) -> Result<(), String> {
+        match (&mut self.watch, &self.root) {
             (Some(watch), _) => watch.observe(source).map(drop),
             (None, Ok(root)) => TreeWatch::capture(source, *root).map(|watch| {
                 self.watch = Some(watch);
             }),
             (None, Err(error)) => Err(error.clone()),
-        };
-        if let Err(error) = step {
-            self.tree_unknown = Some(error);
         }
+    }
+
+    /// The tree as a boundary record needs it before anything is signalled: the bridge's own
+    /// process, the init of its PID namespace and every member seen. Unlike the retirement's
+    /// look, a failed one is not remembered: nothing was stopped, so the next preparation looks
+    /// again.
+    ///
+    /// # Errors
+    /// The tree could not be observed, or no init was pinned: the record would prove nothing.
+    pub fn observe_tree(
+        &mut self,
+        source: &dyn ProcSource,
+    ) -> Result<(ProcId, ProcId, Vec<ProcId>), String> {
+        if let Some(error) = &self.tree_unknown {
+            return Err(error.clone());
+        }
+        self.look_at_tree(source)?;
+        let (root, init, members) = self
+            .tree_taken()
+            .ok_or_else(|| "no tree was taken".to_owned())?;
+        let init = init.ok_or_else(|| "the bridge's namespace init was not pinned".to_owned())?;
+        Ok((root, init, members))
     }
 
     /// What of the tree has been taken so far: the bridge's own process, the init of its PID

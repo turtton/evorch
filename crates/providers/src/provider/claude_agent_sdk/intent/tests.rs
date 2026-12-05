@@ -16,6 +16,9 @@ struct Table {
     unreadable: Vec<u32>,
     /// This very process is missing from the listing, as when `/proc` is not the host's.
     own_missing: bool,
+    /// Another user's process by a general look (not ours to consider), but refused to a look
+    /// at a recorded PID, as `hidepid` does.
+    foreign: Vec<u32>,
 }
 
 fn proc(state: char, start: u64) -> ProcStat {
@@ -56,7 +59,17 @@ impl ProcSource for Table {
         if self.unreadable.contains(&pid) {
             return Err(format!("pid {pid}: permission denied"));
         }
+        if self.foreign.contains(&pid) {
+            return Ok(None);
+        }
         Ok(self.procs.get(&pid).copied())
+    }
+
+    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        if self.foreign.contains(&pid) {
+            return Err(format!("pid {pid}: permission denied"));
+        }
+        self.stat(pid)
     }
 
     fn ns_pids(&self, _pid: u32) -> Result<Option<Vec<u32>>, String> {
@@ -218,7 +231,12 @@ fn a_table_that_cannot_be_observed_is_never_read_as_gone() {
         own_missing: true,
         ..Table::default()
     };
-    for table in [unlistable, unreadable, foreign] {
+    // A recorded PID that cannot be opened is not shown to be another process.
+    let refused = Table {
+        foreign: vec![INNER.pid],
+        ..Table::default()
+    };
+    for table in [unlistable, unreadable, foreign, refused] {
         assert!(
             matches!(
                 confirm_gone(&table, &tree()),
@@ -239,15 +257,26 @@ fn a_table_that_cannot_be_observed_is_never_read_as_gone() {
     );
 }
 
-// Given: a record with no init (the namespace was never pinned), or no tree at all
+// Given: a record with no init (the namespace was never pinned), one with no root (the bridge's
+//        own process) though the init and the members are there, or no tree at all
 // When: the tree is confirmed gone against an empty table
 // Then: nothing proves the end, so it is refused
 #[test]
-fn a_record_without_a_pinned_init_proves_nothing() {
+fn a_record_without_a_pinned_init_or_a_root_proves_nothing() {
     for tree in [
         TreeRecord::default(),
         TreeRecord {
             init: None,
+            ..tree()
+        },
+        TreeRecord {
+            root: None,
+            members: vec![INIT, INNER],
+            ..tree()
+        },
+        TreeRecord {
+            root: None,
+            members: Vec::new(),
             ..tree()
         },
     ] {
@@ -464,38 +493,155 @@ fn only_the_same_boundary_completes_a_held_one() {
 
 // Given: a record left over after the run's binding already names its boundary (the removal
 //        was lost to a crash)
-// When: the next request settles it
-// Then: it is complete: the record goes and the launch is judged as before
+// When: the next request settles it, with the recorded tree gone; and again with the tree
+//       missing from the record (no root, no init, nothing), alive, or not observable
+// Then: with the tree seen gone it is complete: the record goes and the launch is judged as
+//       before; in every other case the binding's agreement spares nothing: the launch is
+//       refused with its own typed reason and the record stays
 #[test]
-fn a_record_of_a_boundary_the_binding_already_names_is_removed() {
+fn a_record_of_a_boundary_the_binding_already_names_is_removed_only_over_a_tree_seen_gone() {
+    let adopted = {
+        let mut adopted = binding("new-session", &[]);
+        adopted.transition = Some(store::Transition {
+            boundary_id: "boundary-1".into(),
+            method: store::Method::HostSummary,
+            reasons: vec!["compaction".into()],
+            old_build: None,
+            new_build: None,
+            old_catalog: None,
+            new_catalog: None,
+            old_catalog_digest: "cat".into(),
+            new_catalog_digest: "cat".into(),
+            session_id: "new-session".into(),
+            host_messages: 0,
+            sdk_entries: None,
+            member: None,
+            old_model: None,
+            new_model: None,
+            old_system_digest: None,
+            new_system_digest: None,
+            replaced: Some("old-session".into()),
+            checkpoint: Some("checkpoint-1".into()),
+        });
+        adopted
+    };
+    let refused = |tree: TreeRecord, table: &Table| {
+        let (_temp, run) = dir();
+        run.write_intent(&intent(false, tree)).unwrap();
+        let result = settle(&run, Some(&adopted), table, &Purpose::Request).map(drop);
+        assert!(run.read_intent().unwrap().is_some(), "the record stays");
+        result
+    };
+    for tree in [
+        TreeRecord::default(),
+        TreeRecord {
+            root: None,
+            ..tree()
+        },
+        TreeRecord {
+            init: None,
+            ..tree()
+        },
+    ] {
+        assert_eq!(
+            refused(tree.clone(), &Table::default()),
+            Err(IntentRefusal::TreeUnrecorded),
+            "{tree:?}"
+        );
+    }
+    for survivor in [ROOT, INIT, INNER] {
+        assert_eq!(
+            refused(
+                tree(),
+                &Table::default().running(survivor.pid, survivor.start)
+            ),
+            Err(IntentRefusal::TreeStillRunning(vec![survivor])),
+        );
+    }
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    assert!(matches!(
+        refused(tree(), &blind),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
+    let denied = Table {
+        foreign: vec![ROOT.pid],
+        ..Table::default()
+    };
+    assert!(matches!(
+        refused(tree(), &denied),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
+
     let (_temp, run) = dir();
-    run.write_intent(&intent(false, TreeRecord::default()))
-        .unwrap();
-    let mut adopted = binding("new-session", &[]);
-    adopted.transition = Some(store::Transition {
-        boundary_id: "boundary-1".into(),
-        method: store::Method::HostSummary,
-        reasons: vec!["compaction".into()],
-        old_build: None,
-        new_build: None,
-        old_catalog: None,
-        new_catalog: None,
-        old_catalog_digest: "cat".into(),
-        new_catalog_digest: "cat".into(),
-        session_id: "new-session".into(),
-        host_messages: 0,
-        sdk_entries: None,
-        member: None,
-        old_model: None,
-        new_model: None,
-        old_system_digest: None,
-        new_system_digest: None,
-        replaced: Some("old-session".into()),
-        checkpoint: Some("checkpoint-1".into()),
-    });
+    run.write_intent(&intent(false, tree())).unwrap();
     let settled = settle(&run, Some(&adopted), &Table::default(), &Purpose::Request).unwrap();
     assert!(matches!(settled, Settled::Clear));
     assert_eq!(run.read_intent().unwrap(), None);
+}
+
+// Given: a record whose stored key is over nothing: no checkpoint, no replaced host messages,
+//        or an empty projection (the digest of an empty list is one value like any other)
+// When: it is read, and settled by an ordinary request and by a restage whose own conversations
+//       are empty on that side too
+// Then: it is refused with its own typed reason each time, never taken to be the boundary asked
+//       for, and it stays on disk
+#[test]
+fn a_record_whose_key_covers_nothing_is_never_the_boundary_asked_for() {
+    let (before, after) = conversations();
+    let none: Vec<Message> = Vec::new();
+    let key_of = |checkpoint: &str, before: &[Message], after: &[Message]| {
+        let before: Vec<&Message> = before.iter().collect();
+        let after: Vec<&Message> = after.iter().collect();
+        IntentKey::of(checkpoint, &before, &after)
+    };
+    let cases = [
+        ("checkpoint", key_of("", &before, &after)),
+        ("cut", key_of("checkpoint-1", &none, &after)),
+        ("projection", key_of("checkpoint-1", &before, &none)),
+    ];
+    for (what, key) in cases {
+        let mut broken = intent(false, tree());
+        broken.key = key.clone();
+        let (_temp, run) = dir();
+        run.write_intent(&broken).unwrap();
+        let named = |result: Result<Option<Intent>, IntentRefusal>| match result {
+            Err(IntentRefusal::Incomplete { what: found, .. }) => found.to_owned(),
+            other => panic!("{what}: {other:?}"),
+        };
+        assert!(named(run.read_intent()).starts_with(what), "{what}");
+        let table = Table::default();
+        let before_refs: Vec<&Message> = if what == "cut" {
+            Vec::new()
+        } else {
+            before.iter().collect()
+        };
+        let after_refs: Vec<&Message> = if what == "projection" {
+            Vec::new()
+        } else {
+            after.iter().collect()
+        };
+        let checkpoint = if what == "checkpoint" {
+            ""
+        } else {
+            "checkpoint-1"
+        };
+        let held = binding("old-session", &["call-1"]);
+        for purpose in [
+            Purpose::Request,
+            restage(&before_refs, &after_refs, checkpoint),
+        ] {
+            let result = settle(&run, Some(&held), &table, &purpose).map(drop);
+            assert!(
+                matches!(result, Err(IntentRefusal::Incomplete { .. })),
+                "{what}: {result:?}"
+            );
+        }
+        assert!(run.0.join(INTENT_FILE).exists(), "{what}: the record stays");
+        assert!(!key.covers(checkpoint, &before_refs, &after_refs), "{what}");
+    }
 }
 
 // Given: a guard over a record

@@ -307,13 +307,28 @@ impl RunSession {
         bridge.retire().await
     }
 
-    /// Takes the old tree before anything is signalled and returns what of it was seen, for the
-    /// boundary record to hold across a kill (and a restart).
-    pub(super) fn take_tree(&mut self) -> super::intent::TreeRecord {
-        if let Some(bridge) = self.bridge.as_mut() {
-            bridge.take_tree(&LinuxProc);
-        }
-        self.tree_record()
+    /// Takes the old tree before anything is signalled, for the boundary record to hold across
+    /// a kill (and a restart). A record without the bridge's own process and the namespace init
+    /// would prove nothing afterwards, so a tree that cannot be taken whole is refused here, while
+    /// the session still runs; a failed look is not remembered, and the next preparation looks
+    /// again.
+    pub(super) fn take_tree(
+        &mut self,
+        source: &dyn super::session::ProcSource,
+    ) -> Result<super::intent::TreeRecord, super::intent::IntentRefusal> {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err(super::intent::IntentRefusal::TreeUnobservable(
+                "the session's bridge was already taken".to_owned(),
+            ));
+        };
+        let (root, init, members) = bridge
+            .observe_tree(source)
+            .map_err(super::intent::IntentRefusal::TreeUnobservable)?;
+        Ok(super::intent::TreeRecord::of(Some((
+            root,
+            Some(init),
+            members,
+        ))))
     }
 
     /// What of the session's tree has been seen so far.
@@ -481,12 +496,14 @@ impl Reservation {
 /// thread was deleted) retires its process tree, then removes its directories; the run's
 /// own copy and binding are never touched.
 pub struct StagedCandidate {
-    // The session goes first, so that it is already retiring when the slot is freed.
+    // Dropped in this order: the session is already retiring and the record of the boundary is
+    // settled before the slot is freed, so that no later request of the run can take the slot
+    // while the old record is still being removed.
     session: Box<RunSession>,
-    slot: Reservation,
-    replaced: Replaced,
     /// The record of the boundary this candidate completes, if it has one.
     intent: Option<super::intent::IntentGuard>,
+    replaced: Replaced,
+    slot: Reservation,
 }
 
 /// What the staging stopped: the session whose place the candidate takes, as far as it is known.

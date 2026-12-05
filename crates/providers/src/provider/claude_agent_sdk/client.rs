@@ -26,7 +26,9 @@ use super::{
     input_report::ImageWatch,
     intent, limits,
     protocol::BridgeFrame,
-    session::{BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, Retired},
+    session::{
+        BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, ProcSource, Retired,
+    },
     store::{self, RunDir},
 };
 use crate::{
@@ -159,7 +161,7 @@ impl ClaudeAgentSdkClient {
         }
         let launchable = preflight(&step)?;
         let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
-        stage(&step, launchable, reservation, taken, None).await
+        stage(&step, launchable, reservation, taken, None, &LinuxProc).await
     }
 
     /// A boundary staged over a session that waits on the results of its last tool batch: the
@@ -182,7 +184,25 @@ impl ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, true).await
+        self.stage_summary(request, before, boundary, true, &LinuxProc)
+            .await
+    }
+
+    /// [`SummaryBoundaryHost::stage_summary_boundary`] with the process table the old session's
+    /// tree is observed through given: a fixture entry, so that a table that cannot be read
+    /// (before the kill, or after a restart) is tested on a real session.
+    ///
+    /// # Errors
+    /// As [`SummaryBoundaryHost::stage_summary_boundary`].
+    pub async fn stage_summary_boundary_observing(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+        proc: &dyn ProcSource,
+    ) -> Result<StagedCandidate, ProviderError> {
+        self.stage_summary(request, before, boundary, false, proc)
+            .await
     }
 
     async fn stage_summary(
@@ -191,6 +211,7 @@ impl ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
         open_batch: bool,
+        proc: &dyn ProcSource,
     ) -> Result<StagedCandidate, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
         if boundary.run_id() != run_id {
@@ -221,7 +242,7 @@ impl ClaudeAgentSdkClient {
             after: &after,
             open_batch,
         };
-        stage(&step, launchable, reservation, taken, Some(summary)).await
+        stage(&step, launchable, reservation, taken, Some(summary), proc).await
     }
 }
 
@@ -233,7 +254,8 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, false).await
+        self.stage_summary(request, before, boundary, false, &LinuxProc)
+            .await
     }
 }
 
@@ -1063,6 +1085,7 @@ async fn stage(
     reservation: Reservation,
     taken: Taken,
     summary: Option<Summary<'_>>,
+    proc: &dyn ProcSource,
 ) -> Result<StagedCandidate, ProviderError> {
     let before = summary.as_ref().map(|summary| summary.before);
     let catalog = convert::catalog_of(&step.tools);
@@ -1102,7 +1125,10 @@ async fn stage(
                 // refuses the stage while the session still runs.
                 let run_dir = old.record_dir().clone();
                 let recorded = run_dir.read_intent().and_then(|_| {
-                    let tree = old.take_tree();
+                    // A tree that cannot be taken whole (the bridge's process and the
+                    // namespace init) would leave a record that proves nothing after the
+                    // kill: the session is not stopped, and the next preparation looks again.
+                    let tree = old.take_tree(proc)?;
                     let intent = intent::Intent::new(
                         &step.run_id,
                         summary.boundary_id,
@@ -1163,7 +1189,7 @@ async fn stage(
                     before: summary.before,
                     after: summary.after,
                 };
-                match intent::settle(run_dir, binding, &LinuxProc, &purpose) {
+                match intent::settle(run_dir, binding, proc, &purpose) {
                     Err(refusal) => return Err(intent_error(step, &refusal)),
                     Ok(intent::Settled::Held(mut intent)) => {
                         // The completion of the boundary that was held: the same checkpoint, cut

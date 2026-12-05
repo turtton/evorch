@@ -33,8 +33,8 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, install_host_services,
-        live_sessions, release_run, run_copy_dir, wait_retired,
+        ClaudeAgentSdkClient, LinuxProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkSettings,
+        install_host_services, live_sessions, release_run, run_copy_dir, suspend_all, wait_retired,
     },
 };
 use sandbox::SpawnLedger;
@@ -785,10 +785,11 @@ async fn a_session_killed_with_a_call_waiting_is_held_until_the_same_boundary_co
 // Given: a held boundary (the session was stopped with a call waiting) whose record names an old
 //        tree, as a restarted core reads it
 // When: the boundary is staged again with the record's tree edited: a process of it that still
-//       runs, the same PID with another start time, no pinned init, and an unparsable record
-// Then: a running process refuses the launch; a reused PID is another process and the launch
-//       goes on; a missing init and a broken record refuse this run alone, and a neighbour still
-//       answers
+//       runs, no pinned init, no bridge process, an unparsable record, and the same PID with
+//       another start time
+// Then: a running process refuses the launch; a missing init or root and a broken record refuse
+//       this run alone, and a neighbour still answers; a reused PID is another process and the
+//       launch goes on
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_launch_after_a_restart_goes_on_only_when_the_recorded_tree_is_seen_gone() {
@@ -826,13 +827,15 @@ async fn a_launch_after_a_restart_goes_on_only_when_the_recorded_tree_is_seen_go
     let error = restage().await.map(|_| ()).unwrap_err();
     assert!(error.to_string().contains("still run"), "{error}");
 
-    // No namespace init was pinned: nothing proves the end.
-    edited(&|record| record["tree"]["init"] = serde_json::Value::Null);
-    let error = restage().await.map(|_| ()).unwrap_err();
-    assert!(
-        error.to_string().contains("no namespace init was pinned"),
-        "{error}"
-    );
+    // No namespace init, or no bridge process, was recorded: nothing proves the end.
+    for field in ["init", "root"] {
+        edited(&|record| record["tree"][field] = serde_json::Value::Null);
+        let error = restage().await.map(|_| ()).unwrap_err();
+        assert!(
+            error.to_string().contains("namespace init is missing"),
+            "{field}: {error}"
+        );
+    }
 
     // A record that cannot be parsed refuses this run, with its own error.
     std::fs::write(&intent_path, b"{ not json").unwrap();
@@ -892,5 +895,203 @@ async fn the_product_entry_still_refuses_a_session_that_waits_on_calls() {
     assert_eq!(live_sessions(), 1, "the session is in its slot");
     assert_eq!(rig.mock.requests().len(), sent);
     release_run("f1-product");
+    wait_retired().await;
+}
+
+/// The host's `/proc`, except for what a test makes fail.
+#[derive(Default)]
+struct Failing {
+    mode: std::sync::atomic::AtomicU8,
+}
+
+impl Failing {
+    const LISTING: u8 = 1;
+    const ENTRIES: u8 = 2;
+
+    fn set(&self, mode: u8) {
+        self.mode.store(mode, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn mode(&self) -> u8 {
+        self.mode.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ProcSource for Failing {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        if self.mode() == Self::LISTING {
+            return Err("injected: the process table cannot be listed".into());
+        }
+        LinuxProc.pids()
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        if self.mode() == Self::ENTRIES {
+            return Err(format!("injected: pid {pid} cannot be read"));
+        }
+        LinuxProc.stat(pid)
+    }
+
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        LinuxProc.ns_pids(pid)
+    }
+}
+
+// Given: a run that finished a turn, whose live session's tree cannot be taken whole before the
+//        kill (the process table cannot be listed, or its entries cannot be read)
+// When: a boundary is staged for it in each of those states, and then once more with `/proc`
+//       readable again
+// Then: each failed stage is refused as "cannot be observed" before anything is stopped or
+//       written: the old tree still runs, there is no record, the binding is byte for byte as it
+//       was, no candidate exists, the session is in its slot and nothing was sent; the stage
+//       after it looks again, records the bridge's process and the init, and goes on
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_that_cannot_be_taken_whole_stops_nothing_and_is_looked_at_again() {
+    let rig = Rig::new().await;
+    let answered = rig
+        .client
+        .send(&rig.auth, &Rig::request("f1-blind", "run system", "first"))
+        .await
+        .unwrap();
+    let run_dir = Rig::run_dir("f1-blind");
+    let old_id = binding_session_id(&run_dir);
+    let binding = std::fs::read(run_dir.join("binding.json")).unwrap();
+    let members = rig.live_members();
+    assert!(!members.is_empty());
+    let sent = rig.mock.requests().len();
+    let before = vec![user("first"), answered.message.clone()];
+    let source = Failing::default();
+    let stage = || async {
+        rig.client
+            .stage_summary_boundary_observing(
+                &after_request("f1-blind", "a summary stands here", &[]),
+                &before,
+                &boundary_of("f1-blind", "boundary-1", "ckpt-1"),
+                &source,
+            )
+            .await
+    };
+
+    for mode in [Failing::LISTING, Failing::ENTRIES] {
+        source.set(mode);
+        let error = stage().await.map(|_| ()).unwrap_err();
+        assert!(error.to_string().contains("cannot be observed"), "{error}");
+        assert!(
+            members.iter().all(|pid| tree::alive(*pid)),
+            "mode {mode}: nothing was stopped for a record that could not be made"
+        );
+        assert_eq!(intent_of(&run_dir), None, "mode {mode}: no record");
+        assert_eq!(
+            std::fs::read(run_dir.join("binding.json")).unwrap(),
+            binding
+        );
+        assert!(!run_dir.join("stage").exists(), "no candidate was created");
+        assert_eq!(live_sessions(), 1, "the session is in its slot again");
+        assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    }
+
+    source.set(0);
+    let staged = stage().await.unwrap();
+    let record = intent_of(&run_dir).expect("the record was written before the kill");
+    assert!(record["tree"]["root"]["pid"].as_u64().is_some());
+    assert!(record["tree"]["init"]["pid"].as_u64().is_some());
+    assert!(
+        members.iter().all(|pid| !tree::alive(*pid)),
+        "the old tree was stopped by the stage that could record it"
+    );
+    drop(staged);
+    wait_retired().await;
+    assert_eq!(
+        intent_of(&run_dir),
+        None,
+        "a completed copy leaves no record"
+    );
+
+    // The run goes on under its own ID.
+    let mut next = Rig::request("f1-blind", "run system", "first");
+    next.messages.push(answered.message.clone());
+    next.messages.push(user("second"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    assert_eq!(binding_session_id(&run_dir), old_id);
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+    release_run("f1-blind");
+    wait_retired().await;
+}
+
+// Given: a boundary that was adopted (the run's binding names it) whose record was left behind
+//        (the removal was lost), and a process that runs, in the record's tree or not
+// When: the run's next request settles the record: with the recorded tree naming a process that
+//       runs, with no bridge process recorded, and with the same PID at another start time
+// Then: the agreement of the binding spares no look: a running process and a missing root each
+//       refuse the request with the record kept and nothing sent; only a tree seen gone lets the
+//       record go
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adopted_boundarys_record_is_removed_only_over_a_tree_seen_gone() {
+    let rig = Rig::new().await;
+    let before = open_plain(&rig, "f1-adopted").await;
+    let run_dir = Rig::run_dir("f1-adopted");
+    let staged = rig
+        .client
+        .stage_summary_boundary(
+            &after_request("f1-adopted", "a summary stands here", &[]),
+            &before,
+            &boundary_of("f1-adopted", "boundary-1", "ckpt-1"),
+        )
+        .await
+        .unwrap();
+    let recorded = std::fs::read(run_dir.join("intent.json")).unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    assert_eq!(intent_of(&run_dir), None, "adoption removes the record");
+    suspend_all().await;
+    wait_retired().await;
+    let sent = rig.mock.requests().len();
+
+    // A process that is not the old tree's, but runs: the record is made to name it.
+    let mut stranger = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .unwrap();
+    let (pid, started) = (stranger.id(), start_time(stranger.id()));
+    let intent_path = run_dir.join("intent.json");
+    let write = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut record: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+        change(&mut record);
+        std::fs::write(&intent_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    };
+    let request = || async {
+        rig.client
+            .send(&rig.auth, &Rig::request("f1-adopted", "run system", "next"))
+            .await
+    };
+
+    write(&|record| {
+        record["tree"]["members"] = json!([{"pid": pid, "start": started}]);
+    });
+    let error = request().await.map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("still run"), "{error}");
+    assert!(intent_path.exists(), "the record stays");
+
+    write(&|record| record["tree"]["root"] = serde_json::Value::Null);
+    let error = request().await.map(|_| ()).unwrap_err();
+    assert!(
+        error.to_string().contains("namespace init is missing"),
+        "{error}"
+    );
+    assert!(intent_path.exists(), "the record stays");
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert!(tree::alive(pid), "the process was only looked at");
+
+    // Seen gone (the PID is another process by its start time): the record is removed by the
+    // settling itself, whatever the request does next.
+    write(&|record| {
+        record["tree"]["members"] = json!([{"pid": pid, "start": started + 1}]);
+    });
+    let _ = request().await;
+    assert!(!intent_path.exists(), "removed over a tree seen gone");
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    release_run("f1-adopted");
     wait_retired().await;
 }

@@ -72,6 +72,16 @@ pub trait ProcSource: Send + Sync {
     /// The process exists (or may exist) but cannot be observed.
     fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String>;
 
+    /// One process that was recorded earlier, looked at again: as [`stat`](Self::stat), except
+    /// that a refusal to read it is never taken to mean that it is another user's process. A
+    /// recorded PID that cannot be opened is not shown to be another process, so it is `Err`.
+    ///
+    /// # Errors
+    /// The process exists (or may exist) but cannot be observed.
+    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        self.stat(pid)
+    }
+
     /// The PID of `pid` in each PID namespace it is in, as seen from here (`NSpid` of
     /// `/proc/<pid>/status`): the host's own PID first, the innermost namespace's last.
     /// `Ok(None)` when it does not exist (any more).
@@ -112,28 +122,41 @@ impl ProcSource for LinuxProc {
     }
 
     fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
-        let text = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(text) => text,
-            // ESRCH (3) is what a process that exits during the read reports.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => {
-                return Ok(None);
-            }
-            // `hidepid=1` lists other users' processes but refuses to open them. A
-            // descendant of this process has this process's UID, so one owned by another
-            // UID is not a member of any tree of ours.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return match foreign_owner(pid) {
-                    Ok(true) => Ok(None),
-                    Ok(false) => Err(format!("pid {pid}: cannot read stat: {e}")),
-                    Err(owner) => Err(format!(
-                        "pid {pid}: cannot read stat ({e}) or its owner ({owner})"
-                    )),
-                };
-            }
-            Err(e) => return Err(format!("pid {pid}: cannot read stat: {e}")),
-        };
-        parse_stat(pid, &text).map(Some)
+        read_stat(pid, false)
     }
+
+    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        read_stat(pid, true)
+    }
+}
+
+/// One `/proc/<pid>/stat`. `strict` reads a refusal as "cannot be observed" even when the
+/// entry belongs to another user.
+fn read_stat(pid: u32, strict: bool) -> Result<Option<ProcStat>, String> {
+    let text = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => text,
+        // ESRCH (3) is what a process that exits during the read reports.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => {
+            return Ok(None);
+        }
+        // `hidepid=1` lists other users' processes but refuses to open them. A
+        // descendant of this process has this process's UID, so one owned by another
+        // UID is not a member of any tree of ours.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && strict => {
+            return Err(format!("pid {pid}: cannot read stat: {e}"));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return match foreign_owner(pid) {
+                Ok(true) => Ok(None),
+                Ok(false) => Err(format!("pid {pid}: cannot read stat: {e}")),
+                Err(owner) => Err(format!(
+                    "pid {pid}: cannot read stat ({e}) or its owner ({owner})"
+                )),
+            };
+        }
+        Err(e) => return Err(format!("pid {pid}: cannot read stat: {e}")),
+    };
+    parse_stat(pid, &text).map(Some)
 }
 
 /// Whether `/proc/<pid>` belongs to another user than this process.

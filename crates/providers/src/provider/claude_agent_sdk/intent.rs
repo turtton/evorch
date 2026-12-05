@@ -127,7 +127,10 @@ impl IntentKey {
         before: &[&crate::Message],
         after: &[&crate::Message],
     ) -> bool {
-        self.checkpoint == checkpoint
+        !self.checkpoint.is_empty()
+            && self.cut > 0
+            && self.after_len > 0
+            && self.checkpoint == checkpoint
             && before.len() >= self.cut
             && digest_of(&before[..self.cut]) == self.before_digest
             && after.len() >= self.after_len
@@ -223,7 +226,11 @@ pub(super) enum IntentRefusal {
     #[error("the boundary record could not be saved: {0}")]
     NotSaved(#[source] Cause),
     #[error(
-        "nothing is recorded that proves the old session's processes ended (no namespace init was pinned), so no new session is started"
+        "the boundary record {path} names no {what}, so it cannot be told which boundary it is"
+    )]
+    Incomplete { path: String, what: &'static str },
+    #[error(
+        "nothing is recorded that proves the old session's processes ended (the bridge's own process or its namespace init is missing), so no new session is started"
     )]
     TreeUnrecorded,
     #[error("{} process(es) of the old session still run ({}), so no new session is started", .0.len(), listed(.0))]
@@ -281,6 +288,23 @@ impl RunDir {
                 expected: INTENT_FORMAT,
             });
         }
+        // A key over nothing would match any conversation (the digest of an empty list is
+        // one value like any other): such a record is not the record of a boundary.
+        let empty = |what| IntentRefusal::Incomplete {
+            path: shown.clone(),
+            what,
+        };
+        if intent.key.checkpoint.is_empty() {
+            return Err(empty("checkpoint"));
+        }
+        if intent.key.cut == 0 {
+            return Err(empty("cut (the host messages it replaces)"));
+        }
+        if intent.key.after_len == 0 {
+            return Err(empty(
+                "projection (the messages the new session starts from)",
+            ));
+        }
         Ok(Some(intent))
     }
 
@@ -318,7 +342,7 @@ enum Seen {
 }
 
 fn look(source: &dyn ProcSource, proc: Proc) -> Seen {
-    match source.stat(proc.pid) {
+    match source.stat_recorded(proc.pid) {
         Ok(None) => Seen::NotRunning,
         Ok(Some(stat)) if stat.start != proc.start || stat.is_gone() => Seen::NotRunning,
         Ok(Some(_)) => Seen::Running,
@@ -331,9 +355,10 @@ fn look(source: &dyn ProcSource, proc: Proc) -> Seen {
 /// "everything is gone".
 ///
 /// # Errors
-/// No init was recorded, a process runs, or the table cannot be observed.
+/// The bridge's own process or the init was not recorded, a process runs, or the table cannot be
+/// observed.
 fn confirm_gone(source: &dyn ProcSource, tree: &TreeRecord) -> Result<(), IntentRefusal> {
-    if tree.init.is_none() {
+    if tree.root.is_none() || tree.init.is_none() {
         return Err(IntentRefusal::TreeUnrecorded);
     }
     let listing = source.pids().map_err(IntentRefusal::TreeUnobservable)?;
@@ -400,16 +425,22 @@ pub(super) fn settle(
     let Some(intent) = run_dir.read_intent()? else {
         return Ok(Settled::Clear);
     };
+    // Whichever way the record is settled, the old tree is seen again first: a record is
+    // removed, and the run launched, only on a tree observed not to run.
+    confirm_gone(source, &intent.tree)?;
     // The run's binding already names this boundary: it took the run over, and only the
     // removal of its record was lost.
     if binding
         .and_then(|binding| binding.transition.as_ref())
         .is_some_and(|transition| transition.boundary_id == intent.boundary_id)
     {
-        let _ = run_dir.clear_intent();
+        // The tree is proven gone and the binding is the boundary's: a record that cannot be
+        // removed now is only left for the next look, which finds the same.
+        if let Err(error) = run_dir.clear_intent() {
+            tracing::warn!(%error, "the record of a completed boundary could not be removed");
+        }
         return Ok(Settled::Clear);
     }
-    confirm_gone(source, &intent.tree)?;
     if intent.resumable {
         run_dir
             .clear_intent()
