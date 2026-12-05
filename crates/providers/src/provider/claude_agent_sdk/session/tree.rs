@@ -52,7 +52,7 @@ pub struct ProcStat {
 
 impl ProcStat {
     /// A zombie (`Z`) or dead (`X`) process is gone: it only waits for its parent's `wait`.
-    const fn is_gone(&self) -> bool {
+    pub const fn is_gone(&self) -> bool {
         matches!(self.state, 'Z' | 'X' | 'x')
     }
 }
@@ -366,6 +366,16 @@ impl TreeWatch {
 
     pub fn members(&self) -> Vec<ProcId> {
         self.members.iter().copied().collect()
+    }
+
+    /// The root of the tree.
+    pub const fn root(&self) -> ProcId {
+        self.root
+    }
+
+    /// The init of the root's PID namespace, once pinned.
+    pub const fn init(&self) -> Option<ProcId> {
+        self.init
     }
 
     /// One look at the whole table: processes forked since (children of a member that still

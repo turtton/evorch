@@ -704,6 +704,34 @@ impl BridgeSession {
         self.retire_with(&LinuxProc, RETIRE_DEADLINE).await
     }
 
+    /// Takes the tree (or extends what was taken) without signalling anything: the first half
+    /// of [`retire_with`](Self::retire_with), which a caller may do on its own to learn what to
+    /// record before the kill. A failed look is remembered, and the retirement then reports the
+    /// tree as unknown.
+    pub fn take_tree(&mut self, source: &dyn ProcSource) {
+        if self.tree_unknown.is_some() {
+            return;
+        }
+        let step = match (&mut self.watch, &self.root) {
+            (Some(watch), _) => watch.observe(source).map(drop),
+            (None, Ok(root)) => TreeWatch::capture(source, *root).map(|watch| {
+                self.watch = Some(watch);
+            }),
+            (None, Err(error)) => Err(error.clone()),
+        };
+        if let Err(error) = step {
+            self.tree_unknown = Some(error);
+        }
+    }
+
+    /// What of the tree has been taken so far: the bridge's own process, the init of its PID
+    /// namespace (once pinned) and every member seen. `None` when no tree could be taken.
+    pub fn tree_taken(&self) -> Option<(ProcId, Option<ProcId>, Vec<ProcId>)> {
+        self.watch
+            .as_ref()
+            .map(|watch| (watch.root(), watch.init(), watch.members()))
+    }
+
     /// [`retire`](Self::retire) with the process table and the deadline given.
     ///
     /// # Errors
@@ -719,18 +747,7 @@ impl BridgeSession {
         // The tree is taken (or extended) first: closing the input already makes the bridge
         // start to stop its children, and a tree taken after that would miss what it had
         // already ended. A tree taken once the bridge is gone cannot be traced back to it.
-        if self.tree_unknown.is_none() {
-            let step = match (&mut self.watch, &self.root) {
-                (Some(watch), _) => watch.observe(source).map(drop),
-                (None, Ok(root)) => TreeWatch::capture(source, *root).map(|watch| {
-                    self.watch = Some(watch);
-                }),
-                (None, Err(error)) => Err(error.clone()),
-            };
-            if let Err(error) = step {
-                self.tree_unknown = Some(error);
-            }
-        }
+        self.take_tree(source);
         self.stdin = None;
         // Killed whether or not the tree could be observed: not knowing is no reason to
         // leave the session running.

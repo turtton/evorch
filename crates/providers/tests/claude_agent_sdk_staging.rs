@@ -121,13 +121,13 @@ impl Rig {
 
     /// Opens the run's own session with a tool batch the host has not answered: the SDK is
     /// blocked in a held MCP call, and the run's binding and copy are on disk.
-    async fn open_with_held_call(&self, run_id: &str) {
+    async fn open_with_held_call(&self, run_id: &str) -> providers::ChatResponse {
         let request = Self::request(
             run_id,
             "run system",
             r#"go [call-tool:read:{"path":"fixture"}]"#,
         );
-        self.client.send(&self.auth, &request).await.unwrap();
+        self.client.send(&self.auth, &request).await.unwrap()
     }
 
     fn run_dir(run_id: &str) -> PathBuf {
@@ -474,5 +474,423 @@ async fn staging_with_an_unreadable_binding_never_removes_the_adopted_copy() {
     assert_eq!(snapshot(&adopted), kept, "the adopted copy is as it was");
     assert_eq!(std::fs::read(run_dir.join("binding.json")).unwrap(), broken);
     release_run("stage-home");
+    wait_retired().await;
+}
+
+// ---- S2-F1: a boundary that fails before the host commits ----
+
+use providers::{
+    SummaryBoundaryHost,
+    sdk_boundary::{BoundaryFact, SdkBoundary},
+};
+
+fn user(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: text.into() }],
+    }
+}
+
+fn boundary_of(run_id: &str, id: &str, checkpoint: &str) -> SdkBoundary {
+    SdkBoundary::new(
+        id,
+        run_id,
+        vec![BoundaryFact::Compaction {
+            checkpoint: checkpoint.into(),
+        }],
+    )
+    .unwrap()
+}
+
+/// The request the run's next inference would be after the checkpoint: the checkpoint as the one
+/// user input, then whatever the host confirmed since.
+fn after_request(run_id: &str, checkpoint_text: &str, tail: &[&str]) -> ChatRequest {
+    let mut request = Rig::request(run_id, "run system", checkpoint_text);
+    request.messages.extend(tail.iter().map(|text| user(text)));
+    request
+}
+
+/// What the wire of every request so far carried of `marker`, in total.
+fn wire_count(rig: &Rig, marker: &str) -> usize {
+    rig.mock
+        .requests()
+        .iter()
+        .map(|request| {
+            serde_json::to_string(&request.body["messages"])
+                .unwrap()
+                .matches(marker)
+                .count()
+        })
+        .sum()
+}
+
+/// The start time of a running process (`stat` field 22), as a restarted core would have read it.
+fn start_time(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after_comm = &stat[stat.rfind(')').unwrap() + 2..];
+    after_comm.split(' ').nth(19).unwrap().parse().unwrap()
+}
+
+/// Makes the candidate's directory impossible to create, so that a stage fails at its launch,
+/// after the old session was stopped; the returned path restores it.
+fn break_stage_root(run_dir: &Path) -> PathBuf {
+    let root = run_dir.join("stage");
+    std::fs::write(&root, b"in the way").unwrap();
+    root
+}
+
+fn intent_of(run_dir: &Path) -> Option<serde_json::Value> {
+    std::fs::read(run_dir.join("intent.json"))
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+// Given: a run that finished a turn (its copy is a completed one), and a boundary whose
+//        candidate cannot be started
+// When: the boundary is staged, and the run's next request follows
+// Then: the old session was stopped first and its tree is gone; the boundary left no record, the
+//       binding and copy are as they were, and nothing was sent; the next request resumes the
+//       same session under its own ID
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_start_over_a_completed_copy_drops_the_record_and_the_same_session_resumes() {
+    let rig = Rig::new().await;
+    let first = Rig::request("f1-done", "run system", "first question");
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = Rig::run_dir("f1-done");
+    let old_id = binding_session_id(&run_dir);
+    let binding = std::fs::read(run_dir.join("binding.json")).unwrap();
+    let members = rig.live_members();
+    assert!(!members.is_empty());
+    let sent = rig.mock.requests().len();
+
+    let root = break_stage_root(&run_dir);
+    let before = vec![user("first question"), answered.message.clone()];
+    let error = rig
+        .client
+        .stage_summary_boundary(
+            &after_request("f1-done", "a summary stands here", &[]),
+            &before,
+            &boundary_of("f1-done", "boundary-1", "ckpt-1"),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(!error.to_string().is_empty());
+    wait_retired().await;
+
+    assert!(
+        members.iter().all(|pid| !tree::alive(*pid)),
+        "the old tree was stopped first"
+    );
+    assert_eq!(
+        intent_of(&run_dir),
+        None,
+        "a completed copy leaves no record"
+    );
+    assert_eq!(
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        binding
+    );
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+
+    // The next request of the run: the same session, resumed.
+    std::fs::remove_file(root).unwrap();
+    let mut next = Rig::request("f1-done", "run system", "first question");
+    next.messages.push(answered.message.clone());
+    next.messages.push(user("second question"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    assert_eq!(binding_session_id(&run_dir), old_id);
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+    assert_eq!(wire_count(&rig, "second question"), 1);
+    release_run("f1-done");
+    wait_retired().await;
+}
+
+/// A run that finished a turn: what the host holds of it.
+async fn open_plain(rig: &Rig, run_id: &str) -> Vec<Message> {
+    let answered = rig
+        .client
+        .send(&rig.auth, &Rig::request(run_id, "run system", "hello"))
+        .await
+        .unwrap();
+    vec![user("hello"), answered.message]
+}
+
+/// The neighbour answers its next input while another run is held.
+async fn neighbour_goes_on(rig: &Rig, before: &[Message]) {
+    let mut next = Rig::request("f1-neighbour", "run system", "hello");
+    next.messages.push(before[1].clone());
+    next.messages.push(user("still here"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+}
+
+const HELD_INPUT: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
+
+/// What the host holds of a run whose session waits on a call: the input and the assistant step.
+async fn open_held(rig: &Rig, run_id: &str) -> Vec<Message> {
+    let answered = rig.open_with_held_call(run_id).await;
+    vec![user(HELD_INPUT), answered.message]
+}
+
+/// Stages a boundary over the held run so that its candidate cannot start: the old session is
+/// stopped and the stage fails. Returns the path that, once removed, lets the next stage start.
+async fn stage_and_fail(rig: &Rig, run_id: &str, before: &[Message]) -> PathBuf {
+    let root = break_stage_root(&Rig::run_dir(run_id));
+    rig.client
+        .stage_summary_boundary_over_open_batch(
+            &after_request(run_id, "a summary stands here", &[]),
+            before,
+            &boundary_of(run_id, "boundary-1", "ckpt-1"),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    wait_retired().await;
+    root
+}
+
+// Given: a session that was stopped for a boundary while a tool call waited, and then the
+//        candidate failed to start
+// When: an ordinary request of the run follows, then the same boundary is staged again with
+//       input confirmed in between, adopted, and its first request sent
+// Then: the request is refused with nothing launched or sent (the record stays); a neighbouring
+//       run goes on; the restage completes the one boundary (the same checkpoint, cut and
+//       projection) on a new session, the record goes at adoption, and the interim input
+//       reaches the new session once, in its first request; the held call is never answered
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_killed_with_a_call_waiting_is_held_until_the_same_boundary_completes() {
+    let rig = Rig::new().await;
+    let before = open_held(&rig, "f1-held").await;
+    let neighbour_before = open_plain(&rig, "f1-neighbour").await;
+    let run_dir = Rig::run_dir("f1-held");
+    let old_id = binding_session_id(&run_dir);
+    let binding = std::fs::read(run_dir.join("binding.json")).unwrap();
+    let sent = rig.mock.requests().len();
+
+    let root = stage_and_fail(&rig, "f1-held", &before).await;
+    let record = intent_of(&run_dir).expect("the boundary is recorded");
+    assert_eq!(record["resumable"], false);
+    assert_eq!(record["old_session"], old_id);
+    assert_eq!(record["key"]["checkpoint"], "ckpt-1");
+    assert!(
+        record["tree"]["init"].is_object(),
+        "the namespace init was recorded before the kill: {record}"
+    );
+    assert_eq!(
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        binding
+    );
+    assert_eq!(rig.mock.requests().len(), sent);
+
+    // An ordinary request of the run: refused, nothing launched, nothing sent, nothing
+    // answered to the held call.
+    let mut ordinary = Rig::request("f1-held", "run system", HELD_INPUT);
+    ordinary.messages.push(before[1].clone());
+    let members_before = rig.live_members();
+    let refused = rig.client.send(&rig.auth, &ordinary).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("stopped while it waited on tool calls"),
+        "{refused}"
+    );
+    assert_eq!(rig.live_members(), members_before, "nothing was launched");
+    assert_eq!(rig.mock.requests().len(), sent);
+    assert!(intent_of(&run_dir).is_some(), "the record stays");
+
+    // A neighbour is not held by it.
+    neighbour_goes_on(&rig, &neighbour_before).await;
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+
+    // Another boundary does not complete it.
+    std::fs::remove_file(root).unwrap();
+    let other = rig
+        .client
+        .stage_summary_boundary_over_open_batch(
+            &after_request("f1-held", "another summary", &[]),
+            &before,
+            &boundary_of("f1-held", "boundary-2", "ckpt-1"),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        other.to_string().contains("not the unfinished one"),
+        "{other}"
+    );
+    assert_eq!(rig.live_members(), members_before);
+
+    // The same boundary, with input confirmed in between, completes it.
+    let mut before_later = before.clone();
+    before_later.push(user("typed while the run was held"));
+    let staged = rig
+        .client
+        .stage_summary_boundary_over_open_batch(
+            &after_request(
+                "f1-held",
+                "a summary stands here",
+                &["typed while the run was held"],
+            ),
+            &before_later,
+            &boundary_of("f1-held", "boundary-3", "ckpt-1"),
+        )
+        .await
+        .unwrap();
+    let new_id = staged.session_id().to_owned();
+    assert_ne!(new_id, old_id);
+    assert_eq!(
+        intent_of(&run_dir).unwrap()["boundary_id"],
+        "boundary-3",
+        "the record follows the request that completes it"
+    );
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent + 1,
+        "nothing was sent to it"
+    );
+    staged.adopt("boundary-3", "ckpt-1").unwrap();
+    assert_eq!(intent_of(&run_dir), None, "the boundary is complete");
+    let adopted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("binding.json")).unwrap()).unwrap();
+    assert_eq!(adopted["session_id"], new_id);
+    assert_eq!(adopted["transition"]["replaced"], old_id);
+    assert_eq!(adopted["transition"]["checkpoint"], "ckpt-1");
+
+    // B: the first request of the new session carries the interim input once.
+    rig.client
+        .send(
+            &rig.auth,
+            &after_request(
+                "f1-held",
+                "a summary stands here",
+                &["typed while the run was held"],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.mock.requests().len(), sent + 2);
+    assert_eq!(wire_count(&rig, "typed while the run was held"), 1);
+    assert_eq!(
+        wire_count(&rig, "tool_result"),
+        0,
+        "the held call was never answered"
+    );
+    release_run("f1-held");
+    release_run("f1-neighbour");
+    wait_retired().await;
+}
+
+// Given: a held boundary (the session was stopped with a call waiting) whose record names an old
+//        tree, as a restarted core reads it
+// When: the boundary is staged again with the record's tree edited: a process of it that still
+//       runs, the same PID with another start time, no pinned init, and an unparsable record
+// Then: a running process refuses the launch; a reused PID is another process and the launch
+//       goes on; a missing init and a broken record refuse this run alone, and a neighbour still
+//       answers
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_after_a_restart_goes_on_only_when_the_recorded_tree_is_seen_gone() {
+    let rig = Rig::new().await;
+    let neighbour_before = open_plain(&rig, "f1-neighbour").await;
+    let neighbour_pids = rig.live_members();
+    let before = open_held(&rig, "f1-restart").await;
+    let run_dir = Rig::run_dir("f1-restart");
+    let root = stage_and_fail(&rig, "f1-restart", &before).await;
+    std::fs::remove_file(root).unwrap();
+    let sent = rig.mock.requests().len();
+    let intent_path = run_dir.join("intent.json");
+    let recorded = std::fs::read(&intent_path).unwrap();
+    let survivor = neighbour_pids[0];
+    let started = start_time(survivor);
+    let restage = || async {
+        rig.client
+            .stage_summary_boundary_over_open_batch(
+                &after_request("f1-restart", "a summary stands here", &[]),
+                &before,
+                &boundary_of("f1-restart", "boundary-9", "ckpt-1"),
+            )
+            .await
+    };
+    let edited = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut record: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+        change(&mut record);
+        std::fs::write(&intent_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    };
+
+    // A recorded process that runs, at the start time it was recorded with.
+    edited(&|record| {
+        record["tree"]["members"] = serde_json::json!([{"pid": survivor, "start": started}]);
+    });
+    let error = restage().await.map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("still run"), "{error}");
+
+    // No namespace init was pinned: nothing proves the end.
+    edited(&|record| record["tree"]["init"] = serde_json::Value::Null);
+    let error = restage().await.map(|_| ()).unwrap_err();
+    assert!(
+        error.to_string().contains("no namespace init was pinned"),
+        "{error}"
+    );
+
+    // A record that cannot be parsed refuses this run, with its own error.
+    std::fs::write(&intent_path, b"{ not json").unwrap();
+    let error = restage().await.map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("cannot be parsed"), "{error}");
+    neighbour_goes_on(&rig, &neighbour_before).await;
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+
+    // The same PID with another start time is another process: the old tree is gone, and
+    // the held boundary is completed.
+    edited(&|record| {
+        record["tree"]["members"] = serde_json::json!([{"pid": survivor, "start": started + 1}]);
+    });
+    let staged = restage().await.unwrap();
+    staged.adopt("boundary-9", "ckpt-1").unwrap();
+    assert_eq!(intent_of(&run_dir), None);
+    assert!(
+        tree::alive(survivor),
+        "the neighbour's process was only looked at, never signalled"
+    );
+    release_run("f1-restart");
+    release_run("f1-neighbour");
+    wait_retired().await;
+}
+
+// Given: a session that waits on a tool call
+// When: the completed-turn boundary of the product (not the open-batch one) is staged for it
+// Then: it is refused before anything is stopped or recorded, and the session is in its slot
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_product_entry_still_refuses_a_session_that_waits_on_calls() {
+    let rig = Rig::new().await;
+    let before = open_held(&rig, "f1-product").await;
+    let run_dir = Rig::run_dir("f1-product");
+    let members = rig.live_members();
+    let sent = rig.mock.requests().len();
+
+    let error = rig
+        .client
+        .stage_summary_boundary(
+            &after_request("f1-product", "a summary stands here", &[]),
+            &before,
+            &boundary_of("f1-product", "boundary-1", "ckpt-1"),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("still waits for the results"),
+        "{error}"
+    );
+    assert!(
+        members.iter().all(|pid| tree::alive(*pid)),
+        "nothing was stopped"
+    );
+    assert_eq!(intent_of(&run_dir), None, "nothing was recorded");
+    assert_eq!(live_sessions(), 1, "the session is in its slot");
+    assert_eq!(rig.mock.requests().len(), sent);
+    release_run("f1-product");
     wait_retired().await;
 }

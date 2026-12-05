@@ -24,10 +24,10 @@ use super::{
     convert::{self, HostResult, Input, Queued, WindowSeen},
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
     input_report::ImageWatch,
-    limits,
+    intent, limits,
     protocol::BridgeFrame,
-    session::{BridgeConfig, BridgeError, BridgeSession, LoopbackUpstream, Retired},
-    store,
+    session::{BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, Retired},
+    store::{self, RunDir},
 };
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, ProviderAuth, ProviderCapabilities, ProviderClient,
@@ -161,25 +161,46 @@ impl ClaudeAgentSdkClient {
         let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
         stage(&step, launchable, reservation, taken, None).await
     }
-}
 
-#[async_trait]
-impl SummaryBoundaryHost for ClaudeAgentSdkClient {
-    async fn stage_summary_boundary(
+    /// A boundary staged over a session that waits on the results of its last tool batch: the
+    /// session is stopped kill-first (the calls are neither answered nor failed), and its record
+    /// says the old copy cannot resume, so the run goes on only by completing this boundary (a
+    /// restage of the same checkpoint, cut and projection).
+    ///
+    /// No reason of the runtime reaches this in this build: a mid-turn summary is connected
+    /// with the sealed-wait and completed-batch restarts (5a, 5c). It is here so that what
+    /// happens to a run whose pending session was stopped is built and tested once, with the
+    /// same record and the same checks as the completed-turn boundary of
+    /// [`SummaryBoundaryHost::stage_summary_boundary`], which refuses such a session.
+    ///
+    /// # Errors
+    /// As [`SummaryBoundaryHost::stage_summary_boundary`], and the boundary record of the run
+    /// refuses it (see [`intent::IntentRefusal`]).
+    pub async fn stage_summary_boundary_over_open_batch(
         &self,
         request: &ChatRequest,
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
+        self.stage_summary(request, before, boundary, true).await
+    }
+
+    async fn stage_summary(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+        open_batch: bool,
+    ) -> Result<StagedCandidate, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
         if boundary.run_id() != run_id {
             return Err(unavailable("the boundary belongs to another run"));
         }
-        if !matches!(boundary.facts(), [BoundaryFact::Compaction { .. }]) {
+        let [BoundaryFact::Compaction { checkpoint }] = boundary.facts() else {
             return Err(unavailable(
                 "only a host compaction can replace a session's history in this build",
             ));
-        }
+        };
         let step = self.step_of(request, run_id, generation, None);
         if step.system.trim().is_empty() {
             return Err(unavailable("the request carries no instructions"));
@@ -193,7 +214,26 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             .collect();
         let launchable = preflight(&step)?;
         let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
-        stage(&step, launchable, reservation, taken, Some(&before)).await
+        let summary = Summary {
+            boundary_id: boundary.id(),
+            checkpoint,
+            before: &before,
+            after: &after,
+            open_batch,
+        };
+        stage(&step, launchable, reservation, taken, Some(summary)).await
+    }
+}
+
+#[async_trait]
+impl SummaryBoundaryHost for ClaudeAgentSdkClient {
+    async fn stage_summary_boundary(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+    ) -> Result<StagedCandidate, ProviderError> {
+        self.stage_summary(request, before, boundary, false).await
     }
 }
 
@@ -765,6 +805,16 @@ async fn open_session(
     })?;
     let run_dir = host.run_dir(&step.run_id);
     let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
+    // A boundary that began to replace this run's session and did not finish: no new launch
+    // (this resume included) goes on before what it recorded of the old tree is seen gone, and
+    // a session that was stopped with calls waiting is not resumed at all.
+    intent::settle(
+        &run_dir,
+        record.as_ref(),
+        &LinuxProc,
+        &intent::Purpose::Request,
+    )
+    .map_err(|refusal| intent_error(step, &refusal))?;
     let Some(binding) = record else {
         if has_history {
             return Err(refused(step, store::missing_record(&step.run_id)));
@@ -970,15 +1020,51 @@ impl Drop for DiscardUnlessStarted {
     }
 }
 
+/// What a summary boundary is staged for: its identity, the conversation the old session holds
+/// before the checkpoint (`before`) and the one the new session starts from (`after`).
+struct Summary<'a> {
+    boundary_id: &'a str,
+    checkpoint: &'a str,
+    before: &'a [&'a crate::Message],
+    after: &'a [&'a crate::Message],
+    /// The old session may wait on the results of its last tool batch (the batch is the last
+    /// message the host holds, or is followed by its results).
+    open_batch: bool,
+}
+
+/// A boundary record that stops a launch is a refusal of this run, shown to the user as a
+/// diagnostic and never a reason for another run to wait.
+fn intent_error(step: &Step, refusal: &intent::IntentRefusal) -> ProviderError {
+    tracing::warn!(run = %step.run_id, %refusal, "a Claude Agent SDK boundary record stops this run");
+    if let Some(bus) = step.event_bus.as_ref() {
+        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity: event_bus::DiagnosticSeverity::Warning,
+            code: event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE.into(),
+            detail: format!("{} cannot be launched: {refusal}", step.run_id),
+            run_id: Some(step.run_id.clone()),
+            thread_id: None,
+            call_id: None,
+        }));
+    }
+    unavailable(format!("{} cannot be launched: {refusal}", step.run_id))
+}
+
 /// The candidate of a stage: the live session of the run (if any) is retired first, and
 /// only a confirmed retirement lets the candidate start.
+///
+/// A summary boundary records itself (see [`intent`]) before the live session is stopped. The
+/// record is dropped again when the old session is confirmed gone and its copy is a completed
+/// one (the run resumes it under its own ID), and otherwise stays until a boundary of the
+/// same checkpoint, cut and projection takes the run over.
 async fn stage(
     step: &Step,
     launchable: Launchable,
     reservation: Reservation,
     taken: Taken,
-    before: Option<&[&crate::Message]>,
+    summary: Option<Summary<'_>>,
 ) -> Result<StagedCandidate, ProviderError> {
+    let before = summary.as_ref().map(|summary| summary.before);
     let catalog = convert::catalog_of(&step.tools);
     let catalog_digest = convert::catalog_digest(&step.tools);
     let system_digest = convert::digest(&[&step.system]);
@@ -988,11 +1074,19 @@ async fn stage(
         event_bus: step.event_bus.clone(),
     };
     let mut avoid = None;
+    let mut guard: Option<intent::IntentGuard> = None;
     let active;
     let stopped = match taken {
         Taken::Session(mut old) => {
-            if let Some(before) = before
-                && let Err(error) = verify_live(step, &old, before, &system_digest, &catalog_digest)
+            if let Some(summary) = &summary
+                && let Err(error) = verify_live(
+                    step,
+                    &old,
+                    summary.before,
+                    &system_digest,
+                    &catalog_digest,
+                    summary.open_batch,
+                )
             {
                 // Nothing was stopped: the session goes back to its slot.
                 reservation.put(old);
@@ -1002,24 +1096,98 @@ async fn stage(
             replaced.catalog_digest = Some(old.identity.catalog_digest.clone());
             avoid = old.scratch_path().map(std::path::Path::to_path_buf);
             active = ActiveHome::Known(old.home_name());
-            let retired = old.retire_for_boundary().await.map_err(|error| {
-                unavailable(format!(
-                    "{} has a session that could not be confirmed stopped, so no new session is started: {error}",
-                    step.run_id
-                ))
-            })?;
+            if let Some(summary) = &summary {
+                // Before anything is stopped: what the kill will leave must be on disk first,
+                // and a record that cannot be saved (or an earlier one that cannot be read)
+                // refuses the stage while the session still runs.
+                let run_dir = old.record_dir().clone();
+                let recorded = run_dir.read_intent().and_then(|_| {
+                    let tree = old.take_tree();
+                    let intent = intent::Intent::new(
+                        &step.run_id,
+                        summary.boundary_id,
+                        intent::IntentKey::of(summary.checkpoint, summary.before, summary.after),
+                        Some((
+                            &old.identity.session_id,
+                            &old.pending,
+                            old.pending.is_empty() && old.sdk.is_some(),
+                        )),
+                        tree,
+                    );
+                    run_dir.write_intent(&intent).map(|()| intent)
+                });
+                match recorded {
+                    Ok(intent) => guard = Some(intent::IntentGuard::new(run_dir, intent, false)),
+                    Err(refusal) => {
+                        reservation.put(old);
+                        return Err(intent_error(step, &refusal));
+                    }
+                }
+            }
+            let retired = match old.retire_for_boundary().await {
+                Ok(retired) => retired,
+                Err(error) => {
+                    // The old session may still run: the record keeps what was seen of its
+                    // tree, so that no launch of the run goes on before it is seen gone.
+                    if let Some(guard) = guard.as_mut() {
+                        guard.refresh_tree(old.tree_record());
+                    }
+                    return Err(unavailable(format!(
+                        "{} has a session that could not be confirmed stopped, so no new session is started: {error}",
+                        step.run_id
+                    )));
+                }
+            };
+            if let Some(guard) = guard.as_mut() {
+                guard.old_tree_gone();
+            }
             Stopped::Confirmed(retired)
         }
         Taken::Absent => {
-            active = match hub::host_services().map(|host| host.run_dir(&step.run_id).read()) {
-                Some(Ok(record)) => ActiveHome::Known(record.and_then(|binding| binding.home)),
+            let run_dir = hub::host_services().map(|host| host.run_dir(&step.run_id));
+            let record = run_dir.as_ref().map(RunDir::read);
+            active = match &record {
+                Some(Ok(record)) => {
+                    ActiveHome::Known(record.as_ref().and_then(|binding| binding.home.clone()))
+                }
                 _ => ActiveHome::Unknown,
             };
-            if let Some(before) = before {
+            let mut held = None;
+            if let (Some(summary), Some(run_dir)) = (&summary, &run_dir) {
+                let binding = match &record {
+                    Some(Ok(binding)) => binding.as_ref(),
+                    _ => None,
+                };
+                let purpose = intent::Purpose::Restage {
+                    checkpoint: summary.checkpoint,
+                    before: summary.before,
+                    after: summary.after,
+                };
+                match intent::settle(run_dir, binding, &LinuxProc, &purpose) {
+                    Err(refusal) => return Err(intent_error(step, &refusal)),
+                    Ok(intent::Settled::Held(mut intent)) => {
+                        // The completion of the boundary that was held: the same checkpoint, cut
+                        // and projection, under the identity of this request.
+                        intent.boundary_id = summary.boundary_id.to_owned();
+                        run_dir
+                            .write_intent(&intent)
+                            .map_err(|refusal| intent_error(step, &refusal))?;
+                        replaced.session_id = intent.old_session.clone();
+                        replaced.catalog_digest =
+                            binding.map(|binding| binding.catalog_digest.clone());
+                        held = Some(intent::IntentGuard::new(run_dir.clone(), *intent, true));
+                    }
+                    Ok(intent::Settled::Clear | intent::Settled::Dropped) => {}
+                }
+            }
+            if held.is_none()
+                && let Some(before) = before
+            {
                 let (id, digest) = verify_record(step, before, &system_digest, &catalog_digest)?;
                 replaced.session_id = id;
                 replaced.catalog_digest = digest;
             }
+            guard = held;
             Stopped::NoLiveSession
         }
     };
@@ -1032,7 +1200,7 @@ async fn stage(
         Launch::Candidate(stopped, avoid, active),
     )
     .await?;
-    Ok(StagedCandidate::new(session, reservation, replaced))
+    Ok(StagedCandidate::new(session, reservation, replaced, guard))
 }
 
 /// A live session may be replaced at a summary boundary only if it holds exactly the host
@@ -1044,6 +1212,7 @@ fn verify_live(
     before: &[&crate::Message],
     system_digest: &str,
     catalog_digest: &str,
+    open_batch: bool,
 ) -> Result<(), ProviderError> {
     let refuse = |detail: &str| {
         Err(unavailable(format!(
@@ -1051,7 +1220,7 @@ fn verify_live(
             step.run_id
         )))
     };
-    if !old.pending.is_empty() {
+    if !old.pending.is_empty() && !(open_batch && ends_in_batch(old, before)) {
         return refuse("the session still waits for the results of tool calls");
     }
     if old.identity.profile != step.settings.profile
@@ -1079,6 +1248,26 @@ fn verify_live(
         return refuse("the host history no longer matches what the session holds");
     }
     Ok(())
+}
+
+/// The calls the session waits on are, in order, the tool calls of the last message it holds:
+/// the assistant step the host has in `before` at that position.
+fn ends_in_batch(old: &RunSession, before: &[&crate::Message]) -> bool {
+    let held = old.history.len();
+    let Some(last) = held.checked_sub(1).and_then(|index| before.get(index)) else {
+        return false;
+    };
+    let calls: Vec<&str> = last
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    last.role == Role::Assistant
+        && calls.len() == old.pending.len()
+        && calls.iter().zip(&old.pending).all(|(call, id)| call == id)
 }
 
 /// With no live session, the run's record has to be one that could be resumed against `before`:

@@ -525,3 +525,195 @@ async fn a_session_that_does_not_match_the_history_is_left_alone_and_nothing_com
     assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
     let _ = session;
 }
+
+// ---- S2-F1: a boundary that fails before the host commits ----
+
+/// What a failed boundary must leave, whichever way it failed: the host kept its history and
+/// checkpoints, the run's binding still names the old session (no adopted home, no record of an
+/// unfinished boundary, no candidate directory), the failure was shown, no call was dispatched
+/// again, and the run's next turn resumes the old session under its own ID with its prefix
+/// reused. A core stop in between changes nothing.
+struct Faulted {
+    rig: Rig,
+    events: event_bus::EventReceiver,
+    audit: event_bus::EventReceiver,
+    run: RunId,
+    old_session: String,
+    raw_before: Vec<Value>,
+    binding_before: Vec<u8>,
+    call_id: String,
+}
+
+async fn faulted(inject: impl FnOnce(&Rig, RunId, &std::path::Path)) -> Faulted {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = rig.chat("sdk-summary-fault", GOAL);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.executed.count(), 1);
+    let copy = rig.copy_of(run).unwrap();
+    let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let binding_before = std::fs::read(copy.join("binding.json")).unwrap();
+    let raw_before = stored_messages(&rig, run);
+    let call_id = rig.mock.requests()[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .find(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .expect("the old session made a call");
+    let (started, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&started), std::slice::from_ref(&call_id));
+
+    inject(&rig, run, &copy);
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+    Faulted {
+        rig,
+        events,
+        audit,
+        run,
+        old_session,
+        raw_before,
+        binding_before,
+        call_id,
+    }
+}
+
+impl Faulted {
+    async fn assert_old_session_still_holds_the_run(mut self) {
+        let Self {
+            rig,
+            events,
+            audit,
+            run,
+            old_session,
+            raw_before,
+            binding_before,
+            call_id,
+        } = &mut self;
+        let (run, copy) = (*run, rig.copy_of(*run).unwrap());
+        // The host kept what it had: no checkpoint, the raw messages only grew.
+        assert!(stored_checkpoints(rig, run).is_empty(), "nothing committed");
+        let raw = stored_messages(rig, run);
+        assert_eq!(&raw[..raw_before.len()], raw_before.as_slice());
+        // The run's record still names the old session, with nothing of the boundary left.
+        let after = binding_of(&copy);
+        assert_eq!(after["session_id"], *old_session);
+        assert!(after["home"].is_null(), "{after}");
+        assert!(
+            !copy.join("intent.json").exists(),
+            "a completed copy leaves no record"
+        );
+        assert!(
+            std::fs::read_dir(copy.join("stage"))
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "no candidate is left"
+        );
+        // The failure was shown.
+        let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+        assert_eq!(lag, 0, "no event was missed");
+        assert!(
+            seen.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Diagnostic(diagnostic)
+                    if diagnostic.code == event_bus::event::diagnostic_codes::COMPACTION_FAILED
+            )),
+            "the failed boundary is a diagnostic"
+        );
+        assert!(
+            !seen.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            )),
+            "no summary was committed"
+        );
+        let mut started = tool_started(&seen);
+        // The turn after the failure resumed the old session: its prefix was reused, and it is
+        // the same session still after the core stopped.
+        let requests = rig.mock.requests();
+        let (before, next) = (&requests[requests.len() - 2], &requests[requests.len() - 1]);
+        assert_eq!(host_continuity_broken(before, next), None);
+        assert!(
+            reuses_previous_input(before, next),
+            "the resumed session reused {} of {} bytes",
+            next.cached_bytes,
+            before.prompt_bytes
+        );
+        sdk::suspend_all().await;
+        rig.settle().await;
+        turn(rig, events, run, "after the restart").await;
+        let after = binding_of(&copy);
+        assert_eq!(after["session_id"], *old_session);
+        assert!(after["home"].is_null());
+        assert!(!after["sdk"].is_null());
+        let later = audit.drain_pending_snapshot_counting_lag();
+        assert_eq!(later.1, 0);
+        started.extend(tool_started(&later.0));
+        assert_eq!(
+            started,
+            Vec::<String>::new(),
+            "the call of {call_id} was not dispatched again"
+        );
+        assert_eq!(rig.executed.count(), 1);
+        assert_ne!(
+            binding_before.as_slice(),
+            std::fs::read(copy.join("binding.json")).unwrap().as_slice(),
+            "the binding moved on with the turns, never with the boundary"
+        );
+        rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(events, run, AgentRunPhase::Stopped).await;
+        rig.settle().await;
+        assert_eq!(sdk::live_sessions(), 0);
+        assert!(rig.children().is_empty(), "{:?}", rig.children());
+    }
+}
+
+// Given: a run served by the SDK backend with a tool call in its history, and a manual
+//        compaction whose host commit fails after the new session is Ready (the snapshot write
+//        is refused)
+// When: the boundary fails, the run takes its next turn, and the core stops and the run takes
+//       another
+// Then: nothing committed, the new session was released, the old session's record is the run's
+//       (the old session, resumed under its own ID, reuses its prefix), the failure was shown,
+//       and the call was not dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_host_commit_after_the_new_session_is_ready_leaves_the_old_session_the_runs() {
+    let fault = faulted(|rig, _, _| {
+        let db = rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db")).unwrap();
+        // Only the write that carries a checkpoint is refused: the turns around it are saved.
+        db.execute_batch(
+            "CREATE TRIGGER s2f1_refuse_insert BEFORE INSERT ON run_contexts \
+               WHEN NEW.checkpoints_json <> '[]' BEGIN SELECT RAISE(ABORT, 'injected'); END; \
+             CREATE TRIGGER s2f1_refuse_update BEFORE UPDATE ON run_contexts \
+               WHEN NEW.checkpoints_json <> '[]' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    })
+    .await;
+    fault.assert_old_session_still_holds_the_run().await;
+}
+
+// Given: the same run, and a candidate that cannot be started (its directory is in the way), so
+//        the failure comes after the old session was stopped
+// When: as above
+// Then: as above
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_that_cannot_start_after_the_old_session_stopped_leaves_it_the_runs() {
+    let fault = faulted(|_, _, copy| {
+        std::fs::write(copy.join("stage"), b"in the way").unwrap();
+    })
+    .await;
+    std::fs::remove_file(fault.rig.copy_of(fault.run).unwrap().join("stage")).unwrap();
+    fault.assert_old_session_still_holds_the_run().await;
+}

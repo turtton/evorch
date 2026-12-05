@@ -392,6 +392,12 @@ async fn compact_now_inner(
         fence.as_ref(),
         providers::cache_observation::CacheMarks::compaction(),
     ) {
+        // The new session is released with `staged`: the host did not commit, so the old
+        // session's record (and its copy, for a completed turn) is the run's and nothing was
+        // replaced. The failure is shown, not only logged.
+        if sdk_summary {
+            failure_diagnostic(state, reason, &error.to_string());
+        }
         state.compaction = previous_compaction;
         return Err(error);
     }
