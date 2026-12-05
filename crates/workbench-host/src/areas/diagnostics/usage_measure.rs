@@ -13,7 +13,10 @@
 //! Every figure is taken in a fresh child process (the allocator of a process that has
 //! already reduced a ledger keeps its heap, which would hide the growth), after one
 //! discarded warm-up child that fills the page cache. `EVORCH_USAGE_MEASURE_ROWS` lists the
-//! raw row counts (default `100000,1000000`).
+//! raw row counts (default `100000,1000000`). `EVORCH_USAGE_MEASURE_KEEP=<dir>` only seeds
+//! `<dir>/events.db`, so that the children of two builds (the summary before a change and
+//! after it) can be run alternately against the very same ledger: a child is
+//! `CHILD_ENV=<db> <test binary> --ignored --exact <TEST_NAME> --nocapture`.
 use super::*;
 use rusqlite::{Connection, params};
 use std::{
@@ -26,6 +29,7 @@ const CHILD_ENV: &str = "EVORCH_USAGE_MEASURE_CHILD";
 const ROWS_ENV: &str = "EVORCH_USAGE_MEASURE_ROWS";
 const FILTER_ENV: &str = "EVORCH_USAGE_MEASURE_FILTER";
 const READ_ENV: &str = "EVORCH_USAGE_MEASURE_READ";
+const KEEP_ENV: &str = "EVORCH_USAGE_MEASURE_KEEP";
 const TEST_NAME: &str = "areas::diagnostics::usage_measure::usage_summary_measurement";
 /// Children whose figures are reported, after the discarded warm-up.
 const MEASURED_RUNS: usize = 3;
@@ -95,10 +99,21 @@ fn measured_filter() -> UsageFilter {
 }
 
 /// The one call whose cost is measured: what a `get_usage_summary` read does, or with
-/// `EVORCH_USAGE_MEASURE_READ=live` what a `get_live_usage` read does. It returns the number
-/// of requests counted.
+/// `EVORCH_USAGE_MEASURE_READ=live` what a `get_live_usage` read does, or with `analysis` what a
+/// `get_usage_analysis` read does. It returns the number of requests counted.
 fn read_measured(database: &Database) -> u64 {
     let filter = measured_filter();
+    if std::env::var(READ_ENV).as_deref() == Ok("analysis") {
+        return super::usage_analysis::usage_analysis(
+            database,
+            UsageRange::Last90Days,
+            &measured_pricing(),
+            &filter,
+        )
+        .unwrap()
+        .totals
+        .requests;
+    }
     if std::env::var(READ_ENV).as_deref() == Ok("live") {
         let now = storage::system_time_to_ns(SystemTime::now()).unwrap();
         return super::live::live_usage_with_quotas(
@@ -178,6 +193,18 @@ fn seed(path: &std::path::Path, rows: i64) {
          INSERT INTO usage_run_threads (run_id, thread_id, project_id) \
          SELECT 'run-' || i, 'thread-' || (i % 300), 'project-' || (i % 5) FROM n",
         [],
+    )
+    .unwrap();
+    // The canonical ownership the reads resolve a run's thread and project from (run to
+    // thread to project), which each distinct run costs a lookup of.
+    tx.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < 300) \
+         INSERT INTO threads (thread_id, project_id, project_root, created_at_ns, updated_at_ns, \
+             source) \
+         SELECT 'thread-' || i, 'project-' || (i % 5), '/registered', 0, 0, 'host' FROM n; \
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < 2000) \
+         INSERT INTO thread_runs (run_id, thread_id, root_run_id, depth) \
+         SELECT 'run-' || i, 'thread-' || (i % 300), 'run-' || i, 0 FROM n;",
     )
     .unwrap();
     // The roll-up of the same period: one row per day, model and role.
@@ -296,6 +323,15 @@ fn usage_summary_measurement() {
         .split(',')
         .map(|rows| rows.trim().parse::<i64>().unwrap())
     {
+        if let Ok(keep) = std::env::var(KEEP_ENV) {
+            // Only the fixture: `<KEEP>/events.db` is left for children of other builds to read.
+            seed(&std::path::Path::new(&keep).join("events.db"), rows);
+            println!(
+                "fixture raw={rows} daily={} kept in {keep}",
+                RANGE_DAYS * MODELS * 2
+            );
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events.db");
         let seeded = Instant::now();

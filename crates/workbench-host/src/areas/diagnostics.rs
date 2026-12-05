@@ -38,11 +38,11 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::diagnostics::{
         ContextMessage, ContextMessageRole, ContextSegment, CurrentCost, DiagnosticsEvent,
-        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageRequests,
-        GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES,
-        MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS, ReadOutcome, RunContext,
-        RunContextOverview, RunUsage, ThreadUsage, UsageDay, UsageFilter, UsageModel, UsageRange,
-        UsageRequestPage, UsageSummary, UsageTotals,
+        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageAnalysis,
+        GetUsageRequests, GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS,
+        MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS,
+        ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage, UsageAnalysis,
+        UsageDay, UsageFilter, UsageModel, UsageRange, UsageRequestPage, UsageSummary, UsageTotals,
     },
     operation::OperationView,
 };
@@ -53,6 +53,7 @@ pub mod quota;
 pub mod read_ops;
 pub mod system_stats;
 mod usage;
+mod usage_analysis;
 mod usage_filter;
 #[cfg(test)]
 mod usage_measure;
@@ -71,6 +72,7 @@ pub enum DiagnosticsRead {
     RunUsage(Box<RunUsage>),
     LiveUsage(Box<LiveUsage>),
     UsageRequests(Box<UsageRequestPage>),
+    UsageAnalysis(Box<UsageAnalysis>),
 }
 
 /// The `diagnostics` service, reached from `ingress/namespaces/diagnostics.rs` as
@@ -411,6 +413,40 @@ impl DiagnosticsArea {
             operation: snapshot.view,
             data: match snapshot.data {
                 Some(DiagnosticsRead::UsageRequests(page)) => Some(*page),
+                _ => None,
+            },
+        })
+    }
+
+    /// Start or join the read of the usage analysis of a period.
+    ///
+    /// # Errors
+    /// See [`ReadOps::submit`].
+    pub fn usage_analysis(
+        &self,
+        request: &GetUsageAnalysis,
+    ) -> Result<ReadOutcome<UsageAnalysis>, WorkbenchError> {
+        let wired = self.wired()?.clone();
+        let range = request.range;
+        let filter = request.filter.clone();
+        let snapshot = self.reads.submit(
+            &request.operation_id,
+            digest_of(&("usage_analysis", range, &request.filter)),
+            move || {
+                let pricing = wired
+                    .pricing
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
+                usage_analysis::usage_analysis(&database, range, &pricing, &filter)
+                    .map(|analysis| DiagnosticsRead::UsageAnalysis(Box::new(analysis)))
+            },
+        )?;
+        Ok(ReadOutcome {
+            operation: snapshot.view,
+            data: match snapshot.data {
+                Some(DiagnosticsRead::UsageAnalysis(analysis)) => Some(*analysis),
                 _ => None,
             },
         })

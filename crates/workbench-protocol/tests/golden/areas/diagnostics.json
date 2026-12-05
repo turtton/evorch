@@ -79,6 +79,20 @@
     },
     "type": "diagnostics"
   },
+  "query/diagnostics/get_usage_analysis": {
+    "payload": {
+      "payload": {
+        "filter": {
+          "project": "project-1",
+          "role": "worker"
+        },
+        "operation_id": "op-7",
+        "range": "last90_days"
+      },
+      "type": "get_usage_analysis"
+    },
+    "type": "diagnostics"
+  },
   "query/diagnostics/get_usage_summary": {
     "payload": {
       "payload": {
@@ -580,6 +594,415 @@
         }
       },
       "type": "usage"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/usage_analysis": {
+    "payload": {
+      "payload": {
+        "data": {
+          "days": [
+            {
+              "day": "2026-01-07",
+              "totals": {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "current": {
+                  "approx_cost_micro_usd": 3000,
+                  "approx_requests": 1,
+                  "cost_micro_usd": 14000,
+                  "partial_requests": 0,
+                  "priced_requests": 3,
+                  "unpriced_tokens": 0
+                },
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "ttft_count": 2,
+                "ttft_sum_ms": 2400,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              }
+            }
+          ],
+          "days_omitted": 0,
+          "from_day": "2026-01-01",
+          "matrix": {
+            "cells": [
+              {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "current": {
+                  "approx_cost_micro_usd": 3000,
+                  "approx_requests": 1,
+                  "cost_micro_usd": 14000,
+                  "partial_requests": 0,
+                  "priced_requests": 3,
+                  "unpriced_tokens": 0
+                },
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "ttft_count": 2,
+                "ttft_sum_ms": 2400,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              },
+              {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              },
+              {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              },
+              {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              }
+            ],
+            "models": [
+              {
+                "model": "gpt",
+                "provider": "openai"
+              }
+            ],
+            "models_omitted": 1,
+            "other_projects": [
+              {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              },
+              {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              }
+            ],
+            "projects": [
+              {
+                "value": "project-1"
+              },
+              "unknown"
+            ],
+            "projects_omitted": 2
+          },
+          "model_days": [
+            {
+              "days": [
+                {
+                  "day": "2026-01-07",
+                  "totals": {
+                    "cache_read_tokens": 800,
+                    "cache_write_tokens": 100,
+                    "current": {
+                      "approx_cost_micro_usd": 3000,
+                      "approx_requests": 1,
+                      "cost_micro_usd": 14000,
+                      "partial_requests": 0,
+                      "priced_requests": 3,
+                      "unpriced_tokens": 0
+                    },
+                    "failed": 1,
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "reasoning_tokens": 50,
+                    "recorded_cost_micro_usd": 12500,
+                    "requests": 3,
+                    "ttft_count": 2,
+                    "ttft_sum_ms": 2400,
+                    "unpriced_tokens": 0,
+                    "unreported_requests": 0
+                  }
+                }
+              ],
+              "model": {
+                "model": "gpt",
+                "provider": "openai"
+              }
+            }
+          ],
+          "model_days_from": "2026-01-05",
+          "models": {
+            "models": [
+              {
+                "model": "gpt",
+                "provider": "openai",
+                "totals": {
+                  "cache_read_tokens": 800,
+                  "cache_write_tokens": 100,
+                  "current": {
+                    "approx_cost_micro_usd": 3000,
+                    "approx_requests": 1,
+                    "cost_micro_usd": 14000,
+                    "partial_requests": 0,
+                    "priced_requests": 3,
+                    "unpriced_tokens": 0
+                  },
+                  "failed": 1,
+                  "input_tokens": 1000,
+                  "output_tokens": 200,
+                  "reasoning_tokens": 50,
+                  "recorded_cost_micro_usd": 12500,
+                  "requests": 3,
+                  "ttft_count": 2,
+                  "ttft_sum_ms": 2400,
+                  "unpriced_tokens": 0,
+                  "unreported_requests": 0
+                }
+              }
+            ],
+            "omitted": 1,
+            "omitted_totals": {
+              "cache_read_tokens": 800,
+              "cache_write_tokens": 100,
+              "failed": 1,
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "reasoning_tokens": 50,
+              "recorded_cost_micro_usd": 12500,
+              "requests": 3,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0
+            }
+          },
+          "older_requests_excluded": 4,
+          "projects": {
+            "groups": [
+              {
+                "key": "unknown",
+                "totals": {
+                  "cache_read_tokens": 800,
+                  "cache_write_tokens": 100,
+                  "failed": 1,
+                  "input_tokens": 1000,
+                  "output_tokens": 200,
+                  "reasoning_tokens": 50,
+                  "recorded_cost_micro_usd": 12500,
+                  "requests": 3,
+                  "unpriced_tokens": 0,
+                  "unreported_requests": 0
+                }
+              }
+            ],
+            "omitted": 0,
+            "omitted_totals": {
+              "cache_read_tokens": 800,
+              "cache_write_tokens": 100,
+              "failed": 1,
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "reasoning_tokens": 50,
+              "recorded_cost_micro_usd": 12500,
+              "requests": 3,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0
+            }
+          },
+          "providers": {
+            "groups": [
+              {
+                "key": {
+                  "value": "openai"
+                },
+                "totals": {
+                  "cache_read_tokens": 800,
+                  "cache_write_tokens": 100,
+                  "current": {
+                    "approx_cost_micro_usd": 3000,
+                    "approx_requests": 1,
+                    "cost_micro_usd": 14000,
+                    "partial_requests": 0,
+                    "priced_requests": 3,
+                    "unpriced_tokens": 0
+                  },
+                  "failed": 1,
+                  "input_tokens": 1000,
+                  "output_tokens": 200,
+                  "reasoning_tokens": 50,
+                  "recorded_cost_micro_usd": 12500,
+                  "requests": 3,
+                  "ttft_count": 2,
+                  "ttft_sum_ms": 2400,
+                  "unpriced_tokens": 0,
+                  "unreported_requests": 0
+                }
+              }
+            ],
+            "omitted": 0,
+            "omitted_totals": {
+              "cache_read_tokens": 800,
+              "cache_write_tokens": 100,
+              "failed": 1,
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "reasoning_tokens": 50,
+              "recorded_cost_micro_usd": 12500,
+              "requests": 3,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0
+            }
+          },
+          "purposes": {
+            "groups": [],
+            "omitted": 0,
+            "omitted_totals": {
+              "cache_read_tokens": 800,
+              "cache_write_tokens": 100,
+              "failed": 1,
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "reasoning_tokens": 50,
+              "recorded_cost_micro_usd": 12500,
+              "requests": 3,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0
+            }
+          },
+          "range": "last90_days",
+          "roles": {
+            "groups": [],
+            "omitted": 0,
+            "omitted_totals": {
+              "cache_read_tokens": 800,
+              "cache_write_tokens": 100,
+              "failed": 1,
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "reasoning_tokens": 50,
+              "recorded_cost_micro_usd": 12500,
+              "requests": 3,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0
+            }
+          },
+          "threads": {
+            "groups": [
+              {
+                "key": "rolled_up",
+                "totals": {
+                  "cache_read_tokens": 800,
+                  "cache_write_tokens": 100,
+                  "failed": 1,
+                  "input_tokens": 1000,
+                  "output_tokens": 200,
+                  "reasoning_tokens": 50,
+                  "recorded_cost_micro_usd": 12500,
+                  "requests": 3,
+                  "unpriced_tokens": 0,
+                  "unreported_requests": 0
+                }
+              },
+              {
+                "key": {
+                  "value": "thr-1"
+                },
+                "totals": {
+                  "cache_read_tokens": 800,
+                  "cache_write_tokens": 100,
+                  "failed": 1,
+                  "input_tokens": 1000,
+                  "output_tokens": 200,
+                  "reasoning_tokens": 50,
+                  "recorded_cost_micro_usd": 12500,
+                  "requests": 3,
+                  "unpriced_tokens": 0,
+                  "unreported_requests": 0
+                }
+              }
+            ],
+            "omitted": 0,
+            "omitted_totals": {
+              "cache_read_tokens": 800,
+              "cache_write_tokens": 100,
+              "failed": 1,
+              "input_tokens": 1000,
+              "output_tokens": 200,
+              "reasoning_tokens": 50,
+              "recorded_cost_micro_usd": 12500,
+              "requests": 3,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0
+            }
+          },
+          "to_day": "2026-01-07",
+          "totals": {
+            "cache_read_tokens": 800,
+            "cache_write_tokens": 100,
+            "current": {
+              "approx_cost_micro_usd": 3000,
+              "approx_requests": 1,
+              "cost_micro_usd": 14000,
+              "partial_requests": 0,
+              "priced_requests": 3,
+              "unpriced_tokens": 0
+            },
+            "failed": 1,
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "reasoning_tokens": 50,
+            "recorded_cost_micro_usd": 12500,
+            "requests": 3,
+            "ttft_count": 2,
+            "ttft_sum_ms": 2400,
+            "unpriced_tokens": 0,
+            "unreported_requests": 0
+          }
+        },
+        "operation": {
+          "operation_id": "op-1",
+          "revision": "2",
+          "state": {
+            "type": "ready"
+          }
+        }
+      },
+      "type": "usage_analysis"
     },
     "type": "diagnostics"
   },

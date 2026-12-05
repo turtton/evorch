@@ -252,12 +252,7 @@ fn the_usage_button_shows_the_cost_of_today_and_opens_the_usage_tab() {
         .harness
         .get_by_role_and_label(egui::accesskit::Role::Button, "Usage tab");
     screen.harness.get_by_label("Usage");
-    for label in [
-        "2026-11-19 to 2026-11-25",
-        "$2.25",
-        "Token activity",
-        "claude-opus",
-    ] {
+    for label in ["2026-11-19 to 2026-11-25", "$2.25", "Token activity"] {
         screen.harness.get_by_label(label);
     }
     screen.capture("usage");

@@ -5,9 +5,9 @@ use workbench_protocol::{
     ids::{OperationId, RunId, ThreadId},
     namespaces::diagnostics::{
         DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, GetRunUsage,
-        GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES,
-        MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome, UsageChange, UsageFilter,
-        UsageRange, UsageTotals,
+        GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage, MAX_ANALYSIS_SERIES_DAYS,
+        MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome,
+        UsageChange, UsageDay, UsageFilter, UsageModelDays, UsageModelRef, UsageRange, UsageTotals,
     },
     operation::{OperationState, OperationView},
     wire::Revision,
@@ -291,4 +291,96 @@ fn a_request_page_is_bounded_and_its_ask_defaults_to_the_first_page_of_every_req
     let mut multiline = event();
     multiline.failure = Some("two\nlines".into());
     assert!(page(vec![multiline]).validate().is_err());
+}
+
+#[test]
+fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::diagnostics::{
+        GetUsageAnalysis, MAX_ANALYSIS_GROUPS, UsageAnalysis, UsageGroup, UsageGroupKey,
+    };
+
+    let decoded: GetUsageAnalysis =
+        serde_json::from_value(json!({"operation_id": "op-1", "range": "today"})).unwrap();
+    assert!(decoded.filter.is_empty());
+    assert!(
+        serde_json::to_value(&decoded)
+            .unwrap()
+            .get("filter")
+            .is_none()
+    );
+    let bad_filter: GetUsageAnalysis = serde_json::from_value(
+        json!({"operation_id": "op-1", "range": "today", "filter": {"role": "two\nlines"}}),
+    )
+    .unwrap();
+    assert!(
+        DiagnosticsQuery::GetUsageAnalysis(bad_filter)
+            .validate(&WireLimits::default())
+            .is_err()
+    );
+
+    let totals = json!({"requests": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+        "recorded_cost_micro_usd": 0, "unpriced_tokens": 0, "unreported_requests": 0});
+    let groups = json!({"groups": [], "omitted": 0, "omitted_totals": totals});
+    let analysis = || -> UsageAnalysis {
+        serde_json::from_value(json!({
+            "range": "today", "from_day": "2026-01-07", "to_day": "2026-01-07",
+            "totals": totals, "days": [], "days_omitted": 0,
+            "providers": groups, "projects": groups, "threads": groups, "roles": groups,
+            "purposes": groups,
+            "models": {"models": [], "omitted": 0, "omitted_totals": totals},
+            "model_days": [], "model_days_from": "", "matrix": {"projects": ["unknown"], "models": [],
+                "cells": [totals], "other_projects": [],
+                "projects_omitted": 0, "models_omitted": 0}}))
+        .unwrap()
+    };
+    analysis().validate().unwrap();
+
+    let mut ragged = analysis();
+    ragged.matrix.cells.clear();
+    assert!(
+        ragged.validate().is_err(),
+        "a row has a cell per column and one more"
+    );
+    let mut other = analysis();
+    other.matrix.other_projects = vec![other.totals.clone(), other.totals.clone()];
+    assert!(
+        other.validate().is_err(),
+        "the other-projects row is as wide as a row"
+    );
+
+    let group = |key| UsageGroup {
+        key,
+        totals: analysis().totals,
+    };
+    let mut crowded = analysis();
+    crowded.threads.groups = vec![group(UsageGroupKey::Unknown); MAX_ANALYSIS_GROUPS];
+    crowded.validate().unwrap();
+    crowded.threads.groups.push(group(UsageGroupKey::RolledUp));
+    assert!(crowded.validate().is_err());
+    let mut windowed = analysis();
+    windowed.model_days = vec![UsageModelDays {
+        model: UsageModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+        },
+        days: vec![
+            UsageDay {
+                day: "2026-01-07".into(),
+                totals: analysis().totals,
+            };
+            MAX_ANALYSIS_SERIES_DAYS
+        ],
+    }];
+    windowed.validate().unwrap();
+    let one_more = windowed.model_days[0].days[0].clone();
+    windowed.model_days[0].days.push(one_more);
+    assert!(
+        windowed.validate().is_err(),
+        "a series covers a bounded window, so that the answer fits one frame"
+    );
+    let mut long = analysis();
+    long.projects.groups = vec![group(UsageGroupKey::Value("p".repeat(10_000)))];
+    assert!(long.validate().is_err());
 }
