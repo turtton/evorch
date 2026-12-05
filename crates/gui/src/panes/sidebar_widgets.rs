@@ -1613,18 +1613,44 @@ mod tests {
         }
     }
 
-    /// Whether any pixel of `rect` in the rendered frame is `color`, within antialiasing's reach.
+    /// Whether the frame strokes or fills a shape inside `rect` with `color`. Read from the
+    /// painted shapes, not from pixels: CI has no GPU adapter to render with.
     fn paints(harness: &mut Harness<'_>, rect: egui::Rect, color: egui::Color32) -> bool {
-        let image = harness.render().unwrap();
-        let near = |left: u8, right: u8| left.abs_diff(right) <= 6;
-        let (x0, y0) = (rect.left().floor() as u32, rect.top().floor() as u32);
-        let (x1, y1) = (rect.right().ceil() as u32, rect.bottom().ceil() as u32);
-        (y0..y1).any(|y| {
-            (x0..x1).any(|x| {
-                let pixel = image.get_pixel(x, y);
-                near(pixel[0], color.r()) && near(pixel[1], color.g()) && near(pixel[2], color.b())
-            })
-        })
+        fn colors(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<egui::Color32>) {
+            use egui::epaint::ColorMode;
+            let solid = |mode: &ColorMode| match mode {
+                ColorMode::Solid(color) => Some(*color),
+                ColorMode::UV(_) => None,
+            };
+            if let egui::Shape::Vec(shapes) = shape {
+                shapes.iter().for_each(|shape| colors(shape, rect, out));
+                return;
+            }
+            if !shape.visual_bounding_rect().intersects(rect) {
+                return;
+            }
+            match shape {
+                egui::Shape::Path(path) => {
+                    out.extend(solid(&path.stroke.color));
+                    out.push(path.fill);
+                }
+                egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                egui::Shape::Circle(circle) => {
+                    out.push(circle.fill);
+                    out.push(circle.stroke.color);
+                }
+                egui::Shape::Rect(shape) => {
+                    out.push(shape.fill);
+                    out.push(shape.stroke.color);
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &harness.output().shapes {
+            colors(&clipped.shape, rect, &mut found);
+        }
+        found.contains(&color)
     }
 
     // Given: a Done row whose root's learning failed or was interrupted, and an ordinary Done row
