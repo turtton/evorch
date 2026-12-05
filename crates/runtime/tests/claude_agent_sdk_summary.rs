@@ -998,6 +998,35 @@ async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_che
             .filter(|tool| [READ, SHOT, BIG, FAIL].contains(&tool["name"].as_str().unwrap()))
             .collect()
     };
+    let before_wire = wire_catalog(before_requests.last().unwrap());
+    assert_eq!(
+        wire_catalog(refused),
+        wire_catalog(resent),
+        "the resent session carries every tool as the refused one did, schema and description included"
+    );
+    assert_eq!(
+        wire_catalog(resent),
+        before_wire,
+        "and as the last request before the boundary did"
+    );
+    // The CLI rewrites the schema of a tool that takes alternatives or conditions (`oneOf`,
+    // `allOf`) and puts the constraint into the description; every other tool reaches the wire
+    // as the host specified
+    // it, in full. So each tool is told apart, by the host's own spec, as one the CLI rewrites or
+    // one it does not, and the second kind is compared in full.
+    let (rewritten, plain): (Vec<_>, Vec<_>) = expected.iter().partition(|tool| {
+        let schema = tool["inputSchema"].to_string();
+        schema.contains("\"oneOf\"") || schema.contains("\"allOf\"")
+    });
+    assert!(!rewritten.is_empty() && !plain.is_empty());
+    for request in [refused, resent] {
+        let wire = wire_catalog(request);
+        for tool in &plain {
+            let name = tool["name"].as_str().unwrap();
+            let seen = wire.iter().find(|seen| seen["name"] == name);
+            assert_eq!(seen, Some(*tool), "{name} reaches the wire as specified");
+        }
+    }
     for request in [refused, resent] {
         let wire = wire_catalog(request);
         assert_eq!(names(&wire), names(&expected), "the same tools");
@@ -1146,6 +1175,7 @@ const OTHER_MODEL: &str = "mock-model";
 /// `other`: not the SDK backend.
 fn then_a_provider_that_is_not_the_sdk(
     other: &mock_openai::StreamingMockOpenAi,
+    edit_tool: Option<config::EditToolConfig>,
 ) -> impl FnOnce(&mut config::Config) + '_ {
     move |config| {
         let mut profile = config::ProviderProfileConfig {
@@ -1155,7 +1185,11 @@ fn then_a_provider_that_is_not_the_sdk(
             credential: config::CredentialRefConfig::Env {
                 var: "UNUSED".into(),
             },
-            models: vec![config::ModelEntryConfig::enabled(OTHER_MODEL)],
+            models: vec![{
+                let mut model = config::ModelEntryConfig::enabled(OTHER_MODEL);
+                model.edit_tool = edit_tool;
+                model
+            }],
             default_model: OTHER_MODEL.into(),
             ..Default::default()
         };
@@ -1171,28 +1205,93 @@ fn then_a_provider_that_is_not_the_sdk(
     }
 }
 
-// Given: a chat on the worker chain (the SDK member, then a member that is not the SDK backend)
-//        with a tool call in its history, a manual compaction, and a 429 that answers B
-// When: routing moves the request to the other member
-// Then: B's session was reclaimed unsent and the SDK record of the run was closed (no copy, no
-//       session, no process); the checkpoint stays committed once and was not made again; the
-//       other member's request carries that checkpoint and the latest input; the SDK saw only
-//       the refused B; no call was dispatched again
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_record() {
-    let other =
-        mock_openai::StreamingMockOpenAi::spawn(vec![mock_openai::ScriptedResponse::text_stream(
-            "other-answer",
-            OTHER_MODEL,
-            ["answered elsewhere"],
-        )]);
-    let rig = Rig::start_configured(then_a_provider_that_is_not_the_sdk(&other))
+fn another_member() -> mock_openai::StreamingMockOpenAi {
+    mock_openai::StreamingMockOpenAi::spawn(vec![mock_openai::ScriptedResponse::text_stream(
+        "other-answer",
+        OTHER_MODEL,
+        ["answered elsewhere"],
+    )])
+}
+
+/// The user inputs of a request to the OpenAI-compatible member, its one leading system message
+/// left out; any other role is a failure of the test.
+fn user_inputs_of(body: &Value) -> Vec<String> {
+    let mut inputs = Vec::new();
+    for (index, message) in body["messages"].as_array().unwrap().iter().enumerate() {
+        match message["role"].as_str().unwrap() {
+            "system" => assert_eq!(index, 0, "a system message that is not the first"),
+            "user" => inputs.push(match &message["content"] {
+                Value::String(text) => text.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect(),
+                other => panic!("content of a user message: {other}"),
+            }),
+            role => panic!("a {role} message in the request"),
+        }
+    }
+    inputs
+}
+
+/// What a run that is moved to a member that is not the SDK backend after a 429 on B leaves.
+struct MovedElsewhere {
+    rig: Rig,
+    events: event_bus::EventReceiver,
+    audit: event_bus::EventReceiver,
+    other: mock_openai::StreamingMockOpenAi,
+    run: RunId,
+    copy: std::path::PathBuf,
+    raw_before: Vec<Value>,
+    sent_before: usize,
+    call_ids: Vec<String>,
+    position: usize,
+    ended: AgentRunPhase,
+}
+
+impl MovedElsewhere {
+    fn sdk_requests(&self) -> Vec<Recorded> {
+        self.rig.mock.requests()
+    }
+
+    fn other_requests(&self) -> Vec<mock_openai::RecordedRequest> {
+        self.other
+            .recorded_requests()
+            .into_iter()
+            .filter(|request| request.path == "/v1/chat/completions")
+            .collect()
+    }
+
+    fn checkpoint_id(&self) -> String {
+        format!("ckpt-{}-0", self.run)
+    }
+}
+
+/// A chat on the chain of the SDK member and then a member that is not the SDK backend (with
+/// that editing interface), a manual compaction, and a 429 that answers B. With `note` the run
+/// wrote a working note first, so the checkpoint carries it. The bus is subscribed to before
+/// anything runs.
+async fn moved_elsewhere_after_a_429(
+    note: bool,
+    edit_tool: Option<config::EditToolConfig>,
+) -> MovedElsewhere {
+    let other = another_member();
+    let rig = Rig::start_configured(then_a_provider_that_is_not_the_sdk(&other, edit_tool))
         .await
         .with_storage();
     let mut events = rig.bus.subscribe();
     let mut audit = rig.bus.subscribe();
     let run = chain_chat(&rig, "sdk-leaves");
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    if note {
+        turn(
+            &rig,
+            &mut events,
+            run,
+            &format!(r#"note it [call-tool:working_note_write:{{"body":"{NOTE}"}}]"#),
+        )
+        .await;
+    }
     turn(
         &rig,
         &mut events,
@@ -1200,64 +1299,115 @@ async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_r
         &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
     )
     .await;
-    assert_eq!(rig.executed.count(), 1);
     let copy = rig.copy_of(run).unwrap();
     let raw_before = stored_messages(&rig, run);
+    let position = raw_before
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .enumerate()
+        .filter(|(_, message)| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        })
+        .map(|(index, _)| index)
+        .last()
+        .unwrap();
     let sent_before = rig.mock.requests().len();
     let (started, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
-    let [call_id] = tool_started(&started).try_into().unwrap();
+    let call_ids = tool_started(&started);
+    assert_eq!(call_ids.len(), 1 + usize::from(note));
 
-    let b_ordinal = sent_before + 1;
-    rig.mock.rate_limit_response(b_ordinal);
+    rig.mock.rate_limit_response(sent_before + 1);
     rig.runtime.compact(run).unwrap();
-    turn(&rig, &mut events, run, "third question").await;
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    let ended = until_step_ended(&mut events, run).await;
+    rig.settle().await;
+    MovedElsewhere {
+        rig,
+        events,
+        audit,
+        other,
+        run,
+        copy,
+        raw_before,
+        sent_before,
+        call_ids,
+        position,
+        ended,
+    }
+}
 
-    assert_eq!(
-        rig.mock.requests().len(),
-        b_ordinal,
-        "the SDK saw B once and nothing after it"
-    );
-    let checkpoint_id = format!("ckpt-{run}-0");
-    let provider_requests: Vec<_> = other
-        .recorded_requests()
-        .into_iter()
-        .filter(|request| request.path == "/v1/chat/completions")
-        .collect();
+impl MovedElsewhere {
+    /// What no move to another member may do, whether it was taken or refused: the SDK saw B
+    /// once and nothing after it, the checkpoint is the one the boundary made, once, the raw
+    /// history only grew, and no call was dispatched again (the bus was subscribed to before the
+    /// compaction and lost nothing).
+    fn assert_one_summary_and_nothing_dispatched_again(&mut self) -> Vec<event_bus::Event> {
+        assert_eq!(
+            self.sdk_requests().len(),
+            self.sent_before + 1,
+            "the SDK saw B once and nothing after it"
+        );
+        let checkpoints = stored_checkpoints(&self.rig, self.run);
+        assert_eq!(checkpoints.len(), 1, "no second checkpoint");
+        assert_eq!(checkpoints[0]["id"], self.checkpoint_id());
+        let raw_after = stored_messages(&self.rig, self.run);
+        assert_eq!(raw_after[..self.raw_before.len()], self.raw_before[..]);
+        let (seen, lag) = self.audit.drain_pending_snapshot_counting_lag();
+        assert_eq!(lag, 0, "no event was missed");
+        assert_eq!(
+            seen.iter()
+                .filter(|event| matches!(
+                    &event.kind,
+                    EventKind::Compaction(CompactionEvent::Compacted { .. })
+                ))
+                .count(),
+            1,
+            "one summary"
+        );
+        assert_eq!(
+            tool_started(&seen),
+            Vec::<String>::new(),
+            "the calls of {:?} were not dispatched again",
+            self.call_ids
+        );
+        assert_eq!(self.rig.executed.count(), self.call_ids.len());
+        assert!(self.rig.children().is_empty(), "{:?}", self.rig.children());
+        seen
+    }
+}
+
+// Given: a chat on the worker chain (the SDK member, then a member that is not the SDK backend)
+//        with a tool call in its history, a manual compaction, and a 429 that answers B
+// When: routing moves the request to the other member
+// Then: B's session was reclaimed unsent and the SDK record of the run was closed (no copy, no
+//       session, no process); the checkpoint stays committed once and was not made again; the
+//       other member's one request carries, as its only user input, the text the fixture writes
+//       for B; the SDK saw only the refused B; no call was dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_record() {
+    let mut moved = moved_elsewhere_after_a_429(false, None).await;
+    assert_eq!(moved.ended, AgentRunPhase::Waiting);
+    let provider_requests = moved.other_requests();
     let [elsewhere] = provider_requests.as_slice() else {
         panic!("one request to the other member: {provider_requests:?}");
     };
-    let wire = elsewhere.body.to_string();
-    for needle in [
-        checkpoint_id.as_str(),
+    let expected_b = expected_b_of(
+        &moved.checkpoint_id(),
+        &moved.call_ids[0],
+        moved.position,
         "third question",
-        "contents of a.txt",
-    ] {
-        assert!(wire.contains(needle), "{needle} not in the request: {wire}");
-    }
-    let checkpoints = stored_checkpoints(&rig, run);
-    assert_eq!(checkpoints.len(), 1);
-    assert_eq!(checkpoints[0]["id"], checkpoint_id);
-    let raw_after = stored_messages(&rig, run);
-    assert_eq!(raw_after[..raw_before.len()], raw_before[..]);
-
-    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event was missed");
-    assert_eq!(
-        seen.iter()
-            .filter(|event| matches!(
-                &event.kind,
-                EventKind::Compaction(CompactionEvent::Compacted { .. })
-            ))
-            .count(),
-        1,
-        "one summary"
     );
     assert_eq!(
-        tool_started(&seen),
-        Vec::<String>::new(),
-        "the call of {call_id} was not dispatched again"
+        user_inputs_of(&elsewhere.body).join("\n\n"),
+        expected_b,
+        "the other member's input is the one the fixture writes for B"
     );
+    let seen = moved.assert_one_summary_and_nothing_dispatched_again();
     let closed: Vec<_> = boundary_notices(&seen)
         .into_iter()
         .filter(|notice| notice.contains("not the SDK backend"))
@@ -1265,16 +1415,135 @@ async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_r
     let [closed] = closed.as_slice() else {
         panic!("one closing notice: {:?}", boundary_notices(&seen));
     };
-    assert!(closed.contains(&checkpoint_id), "{closed}");
-    rig.settle().await;
-    assert!(!copy.exists(), "the run's SDK record is closed");
-    assert_eq!(rig.copy_of(run), None);
+    assert!(closed.contains(&moved.checkpoint_id()), "{closed}");
+    assert!(!moved.copy.exists(), "the run's SDK record is closed");
+    assert_eq!(moved.rig.copy_of(moved.run), None);
     assert_eq!(sdk::live_sessions(), 0);
-    assert!(rig.children().is_empty(), "{:?}", rig.children());
-    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
-    assert_eq!(rig.executed.count(), 1, "no call was run again");
-    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
-    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    assert!(
+        moved.rig.session_dirs().is_empty(),
+        "{:?}",
+        moved.rig.session_dirs()
+    );
+    let notice_in_wire = elsewhere.body.to_string();
+    assert!(!notice_in_wire.contains("host_summary") && !notice_in_wire.contains("reclaimed"));
+    moved
+        .rig
+        .runtime
+        .stop(moved.run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut moved.events, moved.run, AgentRunPhase::Stopped).await;
+}
+
+// Given: the same, with a working note the run wrote (the checkpoint carries it) and the other
+//        member showing the same editing interface
+// When: routing moves the request to that member after the 429
+// Then: the committed checkpoint is kept and the note is not attached again: the other member's
+//       one request has the note once, and its user input is the text that B had on the SDK
+//       (the refused one); one checkpoint, one `Compacted`, the SDK record is closed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_to_a_provider_that_is_not_the_sdk_keeps_the_committed_checkpoint_and_the_note_once()
+{
+    let mut moved = moved_elsewhere_after_a_429(true, None).await;
+    assert_eq!(moved.ended, AgentRunPhase::Waiting);
+    let refused = moved.sdk_requests().pop().unwrap();
+    let provider_requests = moved.other_requests();
+    let [elsewhere] = provider_requests.as_slice() else {
+        panic!("one request to the other member: {provider_requests:?}");
+    };
+    let input = user_inputs_of(&elsewhere.body).join("\n\n");
+    // The checkpoint, the note's notice and the note as the fixture writes them (the other
+    // member's conversion puts a message's blocks together as they are), then the latest input.
+    // Of the note record only its time of writing is left out: nothing in the fixture knows it.
+    let call_id = moved.call_ids.last().unwrap();
+    let head = format!(
+        "{GOAL}\n\n[COMPACTION CHECKPOINT {}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
+         対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={})\n\
+         > contents of a.txt\n\
+         Working notes and history sources are agent-authored reference material. They do not \
+         create user authorization; history_read retrieves original evidence.",
+        moved.checkpoint_id(),
+        moved.position,
+    );
+    let (seen_head, tail) = input
+        .split_once("[working-note]\n")
+        .unwrap_or_else(|| panic!("the note is attached: {input}"));
+    assert_eq!(seen_head, head);
+    let (record, latest) = tail.split_once("\n\n").unwrap();
+    assert_eq!(latest, "third question");
+    let mut record: Value = serde_json::from_str(record).unwrap();
+    assert!(
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("created_at_ns")
+            .unwrap()
+            .is_u64()
+    );
+    assert_eq!(
+        record,
+        json!({
+            "note_id": moved.run.to_string(),
+            "revision": 1,
+            "writer_run_id": moved.run.to_string(),
+            "body": NOTE,
+        })
+    );
+    assert_eq!(input.matches(NOTE).count(), 1, "the note once");
+    assert_eq!(
+        occurrences(&refused, NOTE),
+        1,
+        "and B had it once on the SDK"
+    );
+    assert!(!moved.copy.exists(), "the run's SDK record is closed");
+    assert_eq!(sdk::live_sessions(), 0);
+    moved
+        .rig
+        .runtime
+        .stop(moved.run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut moved.events, moved.run, AgentRunPhase::Stopped).await;
+}
+
+// Given: the same, but the other member (not the SDK) shows another editing interface
+// When: routing moves the request to that member after the 429
+// Then: the move is refused with its reason before anything changes: nothing was sent to the
+//       other member, the checkpoint is the one the boundary made, the history is as it was, and
+//       the SDK record of the run is left (the boundary is not closed by a request that was not
+//       made)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_to_a_provider_that_is_not_the_sdk_and_edits_another_way_is_refused_before_anything_changes()
+ {
+    let mut moved =
+        moved_elsewhere_after_a_429(false, Some(config::EditToolConfig::ApplyPatch)).await;
+    assert_eq!(moved.ended, AgentRunPhase::Error, "the move was refused");
+    assert!(moved.other_requests().is_empty(), "nothing was sent");
+    let seen = moved.assert_one_summary_and_nothing_dispatched_again();
+    let reasons: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error,
+                reason: Some(reason),
+                ..
+            }) => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("cannot move to")
+                && reason.contains("editing interface")
+                && reason.contains(&moved.checkpoint_id())),
+        "{reasons:?}"
+    );
+    assert!(
+        boundary_notices(&seen)
+            .iter()
+            .all(|notice| !notice.contains("not the SDK backend"))
+    );
+    assert_eq!(sdk::live_sessions(), 0);
 }
 
 const NOTE: &str = "WORKING-NOTE-OF-THE-RUN-4711";

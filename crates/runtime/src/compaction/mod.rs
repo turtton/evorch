@@ -1097,35 +1097,11 @@ pub(crate) async fn prepare_model_switch(
     candidate
         .responses_replay
         .prepare(scope, candidate.messages.len());
-    if state
-        .shared
-        .model
-        .sdk_summary_destination(&invocation, state.run_role(), &state.tool_specs)
-        .await
-        .unwrap_or(false)
-    {
-        let run_id = state.caller_run_id().to_string();
-        match providers::provider::claude_agent_sdk::unsent_boundary(&run_id) {
-            Ok(Some(boundary)) => {
-                return prepare_unsent_boundary_switch(
-                    state,
-                    selected,
-                    resummarize,
-                    candidate,
-                    marks,
-                    &boundary,
-                )
-                .await;
-            }
-            Ok(None) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
     prepare_candidate(state, selected, resummarize, candidate, marks).await
 }
 
 /// The switch of a run whose summary boundary has not been sent its first request (B) to
-/// another SDK member, e.g. after a 429 refused B. The checkpoint is committed and stays: the
+/// another member, SDK or not, e.g. after a 429 refused B. The checkpoint is committed and stays: the
 /// history is not summarized again, the working memory (already in the checkpoint) is not
 /// attached again, and nothing is compacted. A destination that cannot take the checkpoint as it
 /// is (its editing interface differs, or it does not fit its window) is refused before any
@@ -1198,6 +1174,25 @@ async fn prepare_candidate(
     mut candidate: crate::AgentContext,
     marks: providers::cache_observation::CacheMarks,
 ) -> Result<(), CompactionError> {
+    // A run that holds a summary boundary not yet sent its first request keeps the committed
+    // checkpoint for whatever member the request goes to next; this is asked before anything
+    // of the history is prepared again.
+    match providers::provider::claude_agent_sdk::unsent_boundary(&state.caller_run_id().to_string())
+    {
+        Ok(Some(boundary)) => {
+            return prepare_unsent_boundary_switch(
+                state,
+                selected,
+                resummarize,
+                candidate,
+                marks,
+                &boundary,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(error) => return Err(error.into()),
+    }
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
     // Re-summary and a subsequent fit compaction are separate operations,
