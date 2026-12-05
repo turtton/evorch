@@ -344,6 +344,11 @@
             "tokens_per_second_x10": 333,
             "ttft_ms": null
           },
+          "measured": {
+            "local_time": "2026-01-07 12:34:56",
+            "source": "provider_context",
+            "tokens": 96000
+          },
           "run": "run-1",
           "running": false,
           "total": {

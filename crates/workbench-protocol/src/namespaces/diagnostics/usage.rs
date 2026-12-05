@@ -119,6 +119,12 @@ pub struct RunContextObservation {
     pub local_time: String,
 }
 
+impl RunContextObservation {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("local_time", &self.local_time, 32, false)
+    }
+}
+
 /// The usage of one run alone: the runs it started are not included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +149,14 @@ pub struct RunUsage {
     pub wall_ms: u64,
     /// `true` when `wall_ms` still grows: the run is running now.
     pub running: bool,
+}
+
+impl RunUsage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.measured
+            .as_ref()
+            .map_or(Ok(()), RunContextObservation::validate)
+    }
 }
 
 /// What the requests of one profile used inside one quota window. The core

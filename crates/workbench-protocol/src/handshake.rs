@@ -59,8 +59,11 @@ impl ProtocolVersion {
     /// `ProviderView` and `ProviderInput`. Version 26 makes `StopChat` carry the root and the live
     /// subagents the client showed (`StopChat::expected_root`, `StopChat::expected`) and adds the
     /// refusal `ErrorDetails::StopTargetChanged`. Version 27 adds the read-only Discord status of a
-    /// project (`GetProjectDiscordStatus`, `SettingsEvent::ProjectDiscordStatusChanged`).
-    pub const CURRENT: Self = Self(27);
+    /// project (`GetProjectDiscordStatus`, `SettingsEvent::ProjectDiscordStatusChanged`). Version 28 adds
+    /// the size the provider measured of a run to `RunUsage` (`RunUsage::measured`) and the window and
+    /// compaction of a run's context to `RunContextOverview`, which an earlier client (it denies
+    /// unknown fields) could not decode.
+    pub const CURRENT: Self = Self(28);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

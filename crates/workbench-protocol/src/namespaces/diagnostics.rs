@@ -546,7 +546,7 @@ impl DiagnosticsReply {
             Self::Context(outcome) => outcome.validate_with(RunContext::validate),
             Self::Operation(view) => view.validate(),
             Self::ThreadUsage(outcome) => outcome.validate_with(|_| Ok(())),
-            Self::RunUsage(outcome) => outcome.validate_with(|_| Ok(())),
+            Self::RunUsage(outcome) => outcome.validate_with(RunUsage::validate),
             Self::LiveUsage(outcome) => outcome.validate_with(LiveUsage::validate),
             Self::UsageRequests(outcome) => outcome.validate_with(UsageRequestPage::validate),
             Self::UsageAnalysis(outcome) => outcome.validate_with(UsageAnalysis::validate),

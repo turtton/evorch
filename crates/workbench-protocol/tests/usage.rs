@@ -505,3 +505,27 @@ fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
         "one entry per listed group, or none at all"
     );
 }
+
+#[test]
+fn the_time_of_a_runs_measured_size_is_one_short_line() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::diagnostics::RunUsage;
+
+    let usage = |time: &str| -> RunUsage {
+        serde_json::from_value(json!({
+            "run": "run-1",
+            "total": {"totals": {"requests": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+                "recorded_cost_micro_usd": 0, "unpriced_tokens": 0, "unreported_requests": 0},
+                "incomplete": false},
+            "latest": {}, "average": {},
+            "measured": {"tokens": 1, "source": "provider_context", "local_time": time},
+            "wall_ms": 0, "running": false}))
+        .unwrap()
+    };
+    // The same shape as a request's own time: `YYYY-MM-DD HH:MM:SS`.
+    usage("2026-01-07 12:00:00").validate().unwrap();
+    assert!(usage("2026-01-07\n12:00:00").validate().is_err());
+    assert!(usage(&"x".repeat(33)).validate().is_err());
+    assert!(usage("").validate().is_err());
+}

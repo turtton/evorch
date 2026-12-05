@@ -161,6 +161,8 @@ pub fn samples() -> AreaSamples {
                     "run": "run-1", "total": {"totals": totals(), "incomplete": false},
                     "latest": {"tokens_per_second_x10": 333, "ttft_ms": null},
                     "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
+                    "measured": {"tokens": 96_000, "source": "provider_context",
+                        "local_time": "2026-01-07 12:34:56"},
                     "wall_ms": 12_345, "running": false}}),
             ),
             reply(
