@@ -883,6 +883,53 @@ impl RoutedModel {
         }
     }
 
+    /// The run's next request goes to a destination that is not the SDK backend: a session that
+    /// took the run over at a summary boundary and has not been sent its first request is
+    /// reclaimed, and the boundary's SDK record is closed, so that nothing of it is left to be
+    /// taken for the run's own copy. The failure to close it stops this request: what could not
+    /// be confirmed gone is not left behind a run that goes on elsewhere.
+    async fn close_sdk_boundary(
+        &self,
+        invocation: &AgentInvocationContext,
+        route: &routing::ResolvedRoute,
+        bus: Option<&EventBus>,
+    ) -> Result<(), RuntimeError> {
+        use providers::provider::claude_agent_sdk as sdk;
+        let closed = sdk::close_unsent_boundary(&invocation.run_id)
+            .await
+            .map_err(|error| RuntimeError::Model {
+                reason: format!(
+                    "profile={} model={}: {error}",
+                    route.profile, route.model_id
+                )
+                .chars()
+                .take(500)
+                .collect(),
+            })?;
+        if let (Some(closed), Some(bus)) = (closed, bus.or(self.event_bus.as_deref())) {
+            bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                source: "runtime::compose".into(),
+                severity: event_bus::DiagnosticSeverity::Info,
+                code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+                detail: format!(
+                    "boundary {} of {} (checkpoint {}): the request goes to {}/{}, which is not the SDK backend, so the SDK session{} was reclaimed unsent and the SDK record of the boundary was closed; the checkpoint stays committed",
+                    closed.boundary_id,
+                    invocation.run_id,
+                    closed.checkpoint,
+                    route.profile,
+                    route.model_id,
+                    closed
+                        .reclaimed
+                        .map_or_else(String::new, |session| format!(" {session}")),
+                ),
+                run_id: Some(invocation.run_id.clone()),
+                thread_id: None,
+                call_id: None,
+            }));
+        }
+        Ok(())
+    }
+
     /// 失敗をクールダウンへ記録し、開始・延長したら観測イベントを発行する。
     fn record_cooldown(
         &self,
@@ -1305,6 +1352,11 @@ impl RoutedModel {
                 .and_then(|reservation| reservation.claim(&self.capacity, &route.profile))
                 .zip(self.capacity_clients.get(&route.profile))
                 .map(|(slot, client)| (Arc::clone(client.inner()), slot));
+            if invocation.purpose == event_bus::RequestPurpose::Agent
+                && provider.profile.backend.is_none()
+            {
+                self.close_sdk_boundary(invocation, &route, bus).await?;
+            }
             let result = structured::send(provider, &mut request, bus, held).await;
             if invocation.purpose == event_bus::RequestPurpose::Agent {
                 let affinity_key =
