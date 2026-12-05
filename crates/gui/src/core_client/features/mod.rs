@@ -1627,6 +1627,10 @@ impl<'a> DockPass<'a> {
                 entry.render(ui, &mut ctx);
             }
         });
+        // The Agents tab's own reads leave only from a pass that drew its body.
+        if let Some(execution) = entry.as_execution_mut() {
+            execution.send_agent_reads(&mut ctx);
+        }
         true
     }
 

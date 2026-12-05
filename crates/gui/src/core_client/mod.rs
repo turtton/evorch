@@ -668,8 +668,8 @@ impl CoreClientScreen {
         // The runs the Agents tab stacks or has open, and those it lists of its lanes' threads,
         // not each finished one of this thread it offers. Only the open run's heading names a
         // model: a stacked pane's does not.
-        // They are set anew every frame: a tab that is hidden, or a run that left its scope,
-        // is not asked for whatever an earlier frame wanted.
+        // Staged anew every frame and asked for by the pass that draws the tab: a hidden tab, a
+        // minimized window or a run that left its scope asks for nothing.
         let model = subagents
             .open_owned()
             .filter(|(_, run)| execution.run_model(run).is_none())

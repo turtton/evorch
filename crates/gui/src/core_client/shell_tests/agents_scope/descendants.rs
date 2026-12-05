@@ -175,6 +175,77 @@ impl Screen {
         self.shared.lock().unwrap().cache.run_generation(run)
     }
 
+    /// Takes what the screen queued since: the name reads of lane threads among it count as
+    /// asked and are held as the scripted core holds them. Returns the runs they name.
+    fn drain_lane_reads(&mut self) -> Vec<String> {
+        let mut asked = Vec::new();
+        while let Ok(action) = self.actions.try_recv() {
+            let Action::Feature(FeatureAction {
+                feature: FeatureId::Execution,
+                tag,
+                request: FeatureRequest::Query(Query::Execution(ExecutionQuery::GetRun(target))),
+            }) = action
+            else {
+                continue;
+            };
+            NAME_READS.with_borrow_mut(|reads| reads.push((tag, target.clone())));
+            HELD_READS.with_borrow_mut(|held| held.push((tag, target.clone())));
+            if target.thread.as_str().starts_with("thr-ag-m") {
+                asked.push(target.run.to_string());
+            }
+        }
+        asked
+    }
+
+    /// One logic pass of a minimized window, as eframe runs it with no UI pass: nothing is
+    /// drawn. Returns the lane runs it asked the core to name.
+    fn minimized_pass(&mut self) -> Vec<String> {
+        let ctx = self.harness.ctx.clone();
+        let mut minimized = egui::RawInput::default();
+        minimized
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .minimized = Some(true);
+        let before = ctx.cumulative_pass_nr();
+        let _ = ctx.run_logic(&minimized, |ctx| self.harness.state_mut().logic(ctx));
+        assert_eq!(
+            ctx.cumulative_pass_nr(),
+            before,
+            "a logic pass draws nothing"
+        );
+        self.drain_lane_reads()
+    }
+
+    /// Fills the window of name reads with the Agents tab drawn, the core holding them.
+    /// Returns how many lane reads are out.
+    fn fill_name_window(&mut self, world: &Many) -> usize {
+        HOLD_NAMES.set(true);
+        self.settle_agents(&world.lanes);
+        self.harness.run_steps(4);
+        self.settle_agents(&world.lanes);
+        let sent = self.lane_name_reads().len();
+        assert!(sent > 0 && sent <= NAME_READS_IN_FLIGHT, "{sent} reads");
+        assert!(world.shown().len() > 2 * NAME_READS_IN_FLIGHT);
+        sent
+    }
+
+    /// Answers the held reads and draws, until the core holds none: what is asked meanwhile
+    /// stays within the window. Returns the most reads that were out at once.
+    fn answer_until_quiet(&mut self, world: &[Lane]) -> usize {
+        let mut most = 0;
+        self.settle_agents(world);
+        for _ in 0..60 {
+            let answered = self.answer_held_names();
+            self.settle_agents(world);
+            most = most.max(HELD_READS.with_borrow(Vec::len));
+            if answered == 0 {
+                break;
+            }
+        }
+        most
+    }
+
     /// The name reads asked of lane threads, in order.
     fn lane_name_reads(&self) -> Vec<String> {
         NAME_READS.with_borrow(|reads| {
@@ -543,6 +614,169 @@ fn names_wanted_while_shown_are_not_asked_once_the_tab_is_hidden() {
         "shown again, every name still missing is asked for"
     );
     assert_eq!(reads.len(), world.shown().len(), "none twice");
+}
+
+// Given: the same world, the window of name reads full with the Agents tab drawn, and a run
+//        tab's own read of another run waiting to leave
+// When: the window minimizes, the core answers the held reads, and eframe runs logic passes
+//       only, drawing nothing
+// Then: the passes ask for the run tab's run and for none of the lanes' subagents, with no more
+//       than the window out; drawn again, the tab asks for what is still missing, none twice
+#[test]
+fn a_minimized_window_asks_for_no_name_the_agents_tab_wanted_while_drawn() {
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    let sent = screen.fill_name_window(&world);
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .execution_mut()
+        .unwrap()
+        .want_name(
+            ThreadId::new("thr-ag-m0").unwrap(),
+            RunId::new("ind-1").unwrap(),
+        );
+
+    assert!(screen.answer_held_names() >= sent, "the window is free");
+    let mut asked = Vec::new();
+    for _ in 0..6 {
+        asked.extend(screen.minimized_pass());
+        assert!(HELD_READS.with_borrow(Vec::len) <= NAME_READS_IN_FLIGHT);
+    }
+    assert_eq!(
+        asked,
+        ["ind-1"],
+        "only the run tab's read leaves, and once, while nothing is drawn"
+    );
+    screen.answer_held_names();
+    for _ in 0..4 {
+        assert!(screen.minimized_pass().is_empty());
+    }
+
+    let most = screen.answer_until_quiet(&world.lanes);
+    assert!(
+        most <= NAME_READS_IN_FLIGHT,
+        "{most} reads were out at once"
+    );
+    let reads = screen.lane_name_reads();
+    assert_eq!(
+        reads.len(),
+        reads.iter().collect::<BTreeSet<_>>().len(),
+        "no run is asked twice"
+    );
+    assert_eq!(
+        reads.iter().cloned().collect::<BTreeSet<_>>(),
+        strings(world.shown().keys().copied().chain(["ind-1"])),
+        "drawn again, the tab asks for every run still missing"
+    );
+}
+
+// Given: the same world, the Agents tab drawn, and the window of name reads freed before each pass
+// When: the Working note tab is brought to the front
+// Then: no pass that did not draw the Agents tab asks for a name of a lane's subagent
+#[test]
+fn the_pass_that_puts_another_tab_in_front_asks_for_no_name() {
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    screen.fill_name_window(&world);
+
+    shell::focus(&mut screen.harness.state_mut().dock, CoreTab::WorkingNote);
+    for _ in 0..5 {
+        screen.answer_held_names();
+        screen.harness.run_steps(1);
+        assert!(
+            screen.harness.query_by_label("Agents scope: All").is_none(),
+            "the Agents tab is behind the Working note tab"
+        );
+        let asked = screen.drain_lane_reads();
+        assert!(
+            asked.is_empty(),
+            "a pass without the tab asked for {asked:?}"
+        );
+    }
+}
+
+// Given: the same world, the window of name reads full with the Agents tab drawn, and then the
+//        tab behind the Working note tab
+// When: the core restarts and answers the held reads of the old session, one with its name and
+//       the others as lost, and frames pass without the Agents tab drawn
+// Then: nothing is asked again; once the tab is drawn again, the runs whose read was lost are
+//       asked once more and the others are not
+#[test]
+fn a_restart_while_the_agents_tab_is_hidden_asks_for_nothing_until_it_is_drawn() {
+    use crate::core_client::features::{FeatureError, HeldReply};
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    let sent = screen.fill_name_window(&world);
+    shell::focus(&mut screen.harness.state_mut().dock, CoreTab::WorkingNote);
+    screen.settle_agents(&world.lanes);
+    assert_eq!(screen.lane_name_reads().len(), sent);
+
+    let held: Vec<_> = HELD_READS
+        .take()
+        .into_iter()
+        .filter(|(_, target)| target.thread.as_str().starts_with("thr-ag-m"))
+        .collect();
+    assert!(held.len() == sent && held.len() > 1, "{} held", held.len());
+    let answered = held[0].1.run.to_string();
+    let lost: BTreeSet<String> = held[1..]
+        .iter()
+        .map(|(_, target)| target.run.to_string())
+        .collect();
+    let replies = held
+        .iter()
+        .enumerate()
+        .map(|(index, (tag, target))| HeldReply {
+            feature: FeatureId::Execution,
+            tag: *tag,
+            reply: if index == 0 {
+                FeatureReply::Query(Ok(run_reply(target)))
+            } else {
+                FeatureReply::Query(Err(FeatureError::new("the connection was lost")))
+            },
+        })
+        .collect();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .begin_session(&[], replies);
+    for _ in 0..3 {
+        screen.settle_agents(&world.lanes);
+        assert_eq!(
+            screen.lane_name_reads().len(),
+            sent,
+            "the hidden tab asked after the restart"
+        );
+    }
+
+    shell::focus(
+        &mut screen.harness.state_mut().dock,
+        CoreTab::Feature(FeatureId::Execution),
+    );
+    screen.answer_until_quiet(&world.lanes);
+    let reads = screen.lane_name_reads();
+    let again: Vec<_> = reads[sent..]
+        .iter()
+        .filter(|run| lost.contains(*run))
+        .collect();
+    assert_eq!(
+        again.len(),
+        lost.len(),
+        "each lost read is asked once more: {again:?}"
+    );
+    assert_eq!(
+        reads.iter().filter(|run| **run == answered).count(),
+        1,
+        "the read that was answered is not asked again"
+    );
+    assert_eq!(
+        reads.iter().cloned().collect::<BTreeSet<_>>(),
+        strings(world.shown().keys().copied())
+    );
 }
 
 // Given: the same world, drawn on All
