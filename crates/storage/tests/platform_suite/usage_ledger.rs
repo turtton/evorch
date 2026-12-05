@@ -679,6 +679,46 @@ fn a_request_page_applies_the_owner_run_and_attribute_conditions() {
     );
     assert_eq!(owners["detached"], (None, None));
     assert_eq!(owners["unowned"], (None, None));
+    // The rows the page itself returns carry the owner too: under a project, the root and the
+    // child of the project's thread name that project; without one, a row nobody owns has none.
+    let returned = |project: Option<&str>| {
+        let query = storage::usage::UsageRequestPageQuery {
+            from_day: &day,
+            to_day: &day,
+            project_id: project,
+            limit: 10,
+            ..Default::default()
+        };
+        let (rows, more) = database.usage_requests_page(&query).unwrap();
+        assert!(!more);
+        rows.into_iter()
+            .map(|row| (row.record.request_id, row.thread_id, row.project_id))
+            .collect::<Vec<_>>()
+    };
+    let owned = |id: &str, thread: &str, project: &str| {
+        (
+            id.to_owned(),
+            Some(thread.to_owned()),
+            Some(project.to_owned()),
+        )
+    };
+    assert_eq!(
+        returned(Some("project-1")),
+        [
+            owned("mine", "thread-1", "project-1"),
+            owned("child", "thread-1", "project-1")
+        ]
+    );
+    assert_eq!(
+        returned(None),
+        [
+            owned("mine", "thread-1", "project-1"),
+            owned("other", "thread-2", "project-2"),
+            ("unowned".to_owned(), None, None),
+            owned("child", "thread-1", "project-1"),
+            ("detached".to_owned(), None, None),
+        ]
+    );
     assert_eq!(ids(|q| q.run_id = Some("run-2")), ["other"]);
     assert_eq!(ids(|q| q.model = Some("gpt-other")), ["other"]);
     assert_eq!(

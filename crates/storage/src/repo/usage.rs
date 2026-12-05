@@ -298,8 +298,10 @@ pub fn list_requests_page(
             conditions.join(" AND ")
         );
         let wanted = query.limit.saturating_add(1);
+        // One snapshot for the keys and the page read from them.
+        let snapshot = conn.unchecked_transaction()?;
         let ids = of_project(
-            conn,
+            &snapshot,
             &scan,
             rusqlite::params_from_iter(values),
             project,
@@ -308,13 +310,14 @@ pub fn list_requests_page(
         let more = ids.len() > query.limit;
         let ids = serde_json::Value::from(ids).to_string();
         let mut rows = query_requests(
-            conn,
+            &snapshot,
             &format!(
                 "{REQUEST_COLUMNS} WHERE r.request_id IN (SELECT value FROM json_each(?1)) \
                  ORDER BY r.at_ns DESC, r.request_id DESC"
             ),
             params![ids],
         )?;
+        snapshot.commit()?;
         rows.truncate(query.limit);
         return Ok((rows, more));
     }
