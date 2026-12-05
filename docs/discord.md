@@ -85,8 +85,46 @@ first reply, which stops replies (see [Stops](#what-stops-replies-and-how-to-re-
 
 ## 3. Put the bot token in the OS keyring
 
-evorch has **no command and no GUI field for entering the token**. You store it
-yourself with your OS's credential tool.
+Enter the token in **Project settings → DISCORD → BOT TOKEN** (the GUI is the usual way).
+It is stored **only in the OS keyring**; evorch never writes it to a file, the
+configuration, the database, an event or a log, and the field is cleared as soon as
+it is sent. You can still store it yourself with your OS's credential tool (below),
+for example when the GUI is not available.
+
+**In the GUI.** The token field is write-only and its value is never shown again.
+
+1. Paste the **bare token** and press **Store token**. Before anything is written
+   the core asks Discord who the token belongs to (`GET /users/@me`, over HTTPS, no
+   redirects) and refuses a token that is not a bot's, is rejected (`401`), or when
+   Discord cannot be asked (rate limit, network). A refused token changes nothing.
+2. The bot's user ID shown in the form is **read from that answer**; you never type
+   it, and the field is read-only.
+3. **Replace** stores a new token for the same bot (for example after rotating it in
+   the Portal). A token of a **different** bot is refused and the stored one is kept:
+   to change the bot, edit `bot_user_id` and the credential in the Config file.
+   **Remove** asks for confirmation and deletes the keyring entry.
+4. Storing a token does not create a binding and does not connect. Save the settings
+   (disabled first), then turn **Enabled** on. A token operation never lifts a stop.
+5. The account (keyring entry) is named by the core for a new binding
+   (`discord-<id>` derived from the project root, shown in the form). An existing
+   hand-written binding keeps its own account.
+   **Store, Replace and Remove overwrite or delete whatever is under the account, whoever put
+   it there.** The old value is never read, shown, logged or sent anywhere; the only thing
+   the GUI protects is that a previous token is not displayed. **Check keyring** only asks
+   whether a token is there.
+   If another binding or a provider uses the same keyring account, the form lists them
+   (`binding <name>`, `provider <name>`) and asks first (**Store for all**, or the Remove
+   confirmation); the change then applies to all of them. If that list changes meanwhile,
+   the operation stops and nothing is changed.
+   The first **Save** of a project with no binding yet uses the token that is in the keyring
+   now to name the bot (`GET /users/@me`); if there is none, store one first.
+   If a **provider** refers to that same keyring account, the value is not read or sent to
+   Discord at all: the Save is refused and you give the Discord binding another account
+   in the Config file.
+6. A binding that an `include`d file defines (even in part) is **read-only** in the form.
+   Only a token of the **same** bot can be stored or replaced, and removal asks for
+   confirmation; everything else is edited in the file that defines it, which the form
+   names.
 
 - evorch reads **only the OS keyring**. There is no environment variable, TOML,
   file or database fallback. A locked, missing, unsupported or cancelled keyring
@@ -148,9 +186,20 @@ Only the **user** layer counts. A project's `.agents/evorch/config.toml`,
 `EVORCH_*` environment variables, CLI overrides and agent tool arguments cannot
 enable or change a binding.
 
-The GUI way to edit it: ⚙ menu → **Config file** (`config.toml`) → edit → **Save
-file**. The GUI is a verified local connection, which Discord settings require
-(see [Re-enabling](#what-stops-replies-and-how-to-re-enable-them)).
+**The GUI way:** Project settings → **DISCORD** has a form for the guild ID, channel ID, intake
+thread ID, the disclosure consent, **Enabled** and **Reply automatically** of the project's
+single binding. **Save Discord settings** writes only those keys of the main `config.toml`
+(users and roles, comments, other bindings and unrelated settings are not rewritten; the
+form shows only how many author rules exist and links to the Config file). A new binding is
+saved with `enabled = false` and `auto_reply = false`; its name (`p-<id>`) and `project_root`
+(the project's canonical root) are chosen by the core. **Enabled** is a separate switch with its
+own save, and turning it on needs the consent. The intake thread is the evorch thread ID typed
+in (see section 5); the form offers no list and no "new thread" button.
+
+The same file can still be edited by hand: ⚙ menu → **Config file** (`config.toml`) → edit →
+**Save file**. Both are verified local connections, which Discord settings require (see
+[Re-enabling](#what-stops-replies-and-how-to-re-enable-them)). Author rules (`users`, `roles`)
+are edited only here.
 
 ```toml
 version = 3
@@ -220,8 +269,8 @@ The order matters.
    thread for it with **New thread in `<project>`**. It must be a plain root
    Orchestrator thread, not a fork, lane, setup, archived or superseded thread.
 2. Copy its ID: right-click the thread in the sidebar → **Copy thread ID** (hovering
-   the title also shows it). Put it in `intake_thread`.
-3. Save the config with `enabled = true`. The core picks the binding up at once on
+   the title also shows it). Paste it into **Intake thread** in Project settings (or put it in `intake_thread`).
+3. Save the settings (disabled), then turn **Enabled** on (or save the config with `enabled = true`). The core picks the binding up at once on
    a GUI save, otherwise on the next 30 s tick.
 4. **Only now** send the first message in that thread. Typing in it starts the
    intake run.
@@ -284,10 +333,10 @@ Behavior worth knowing:
 
 ### Status in the GUI
 
-The GUI shows what the core itself observed for a project's binding. It is **read-only**:
-opening it never connects, verifies, asks the keyring, writes the configuration or the
-ledger, or marks anything read, and nothing in it changes settings, tokens or a stop.
-To change something, use the Config file as described above.
+The GUI shows what the core itself observed for a project's binding. **Looking at it is
+read-only**: opening it never connects, verifies, asks the keyring, writes the configuration
+or the ledger, or marks anything read. The form below the card (section 3 and 4) is where
+you change settings, the token and a stop.
 
 - **Project row.** A project with a binding shows a Discord icon (its tooltip and
   accessible name give the reason). A colored dot appears only when something needs
@@ -307,7 +356,7 @@ To change something, use the Config file as described above.
 | Shown | Meaning |
 |---|---|
 | Not set up / Disabled | No binding names this project's root, or it has `enabled = false`. A status that could not be read is shown as such, never as "not set up". |
-| Waiting for a usable intake thread | The thread does not exist, belongs to another project, is not a plain root conversation, or already has work history; or another binding names the same project. Create a new thread, copy its ID with **Copy thread ID** and paste it into `intake_thread` in the Config file. |
+| Waiting for a usable intake thread | The thread does not exist, belongs to another project, is not a plain root conversation, or already has work history; or another binding names the same project. Create a new thread, copy its ID with **Copy thread ID** and paste it into **Intake thread** in the form. |
 | Connecting / Connected | The core is verifying the bot, channel and permissions, or has verified them on the current connection. |
 | Retrying / action needed | Network or Discord error, a rate limit (`429`, not a reply stop), a keyring problem (missing, locked, denied, unavailable, malformed, not a keyring entry), a rejected token, a missing permission or intent, or a bot or channel mismatch. |
 | Replies: approval / automatic / stopped | The stored stop for the bot and channel: token rejected (`401`), missing permission (`403` on a reply), bot or channel mismatch, or a reply whose outcome is unknown. A `403` while polling is a sync problem, not a reply stop. |
@@ -408,17 +457,26 @@ The 3-per-10-minutes budget is not a stop. When it is spent the tool returns
 `paused` and it is judged again on a **new** call after the window passes. Nothing
 is queued and nothing is turned into an approval request.
 
-**Re-enabling.** There is no button or command. Project settings (DISCORD) shows the
-cause and these steps, but only the Config file lifts a stop. A stop is lifted only when **you save
-the settings from the GUI** (Config file → **Save file**) and, comparing the *effective*
-configuration before and after the save, the binding for that bot and channel
-went from not enabled to enabled, or `auto_reply` went from `false` to `true`.
+**Re-enabling.** Project settings (DISCORD) shows the cause and a **Resume replies** button.
+Pressing it (after a confirmation) saves `Enabled` **off** and, once that save and the new
+configuration revision are confirmed, saves it **on** again: two ordinary saves, so it is *your*
+re-enable. There is no separate "clear the stop" command. A stop is lifted only when **you
+save the settings from the GUI** (Project settings or Config file → **Save file**) and,
+comparing the *effective* configuration before and after the save, the binding for that bot
+and channel went from not enabled to enabled, or `auto_reply` went from `false` to `true`.
+
+- Fix the cause **first** (replace the token, correct IDs, restore permissions). Resume
+  is refused while the form has unsaved changes, and for a binding an included file defines
+  (turn it off and on in that file instead). If the second save fails, is stale, or the
+  connection drops in between, nothing is repeated automatically: the form reads the current
+  value (usually "Enabled is off") and you press Resume again.
+- A token operation (store, replace, remove) never lifts a stop.
 
 - If the effective configuration does not change (for example an included file still
   overrides your edit), or it could not be read, nothing is lifted.
 - A hand edit of the file outside the GUI is picked up as configuration but does
   **not** lift a stop.
-- Because a stop needs a transition, it takes two saves:
+- Because a stop needs a transition, it takes two saves (Resume replies does both; by hand):
   1. Save with `enabled = false`.
   2. Fix the cause (token, IDs, permissions), then save with `enabled = true`.
   - If it was an `auto_reply = true` binding you can instead save `auto_reply = false`
@@ -501,12 +559,20 @@ printing it. Do not paste it into chat, logs or this repository.
    - [ ] Cause a stop that is safe to test, for example change the bot's channel
          permission so that Send Messages is denied and ask for a reply: `403` → later
          calls return `paused`, also with `auto_reply = false`.
-   - [ ] Restore the permission, save `enabled = false`, then `enabled = true` from the
-         GUI. Replies work again.
+   - [ ] Restore the permission and press **Resume replies** in Project settings (or save
+         `enabled = false`, then `enabled = true` from the GUI). Replies work again.
    - [ ] Hand-editing the file to toggle `enabled` does not lift the stop.
    - [ ] A message that was `outcome_unknown` (if you caused one) is not answered
          again.
-8. **Keyring entry removed.**
+8. **Token in the GUI.**
+   - [ ] **Store token** with a real bot token: the bot user ID appears (read-only) and
+         `Stored in OS keyring` shows; `secret-tool lookup service evorch username <account>`
+         finds it (do not print it).
+   - [ ] **Replace** with a token of the same bot (rotate in the Portal first): it is accepted
+         and the connection re-forms. **Replace** with another bot's token is refused and the
+         old token still works. (Unverified against a real keyring.)
+   - [ ] **Remove** (confirm): the entry is gone and polling stops within about 30 s.
+9. **Keyring entry removed.**
    - [ ] Run `secret-tool clear service evorch username <account>` while the core runs.
          Within about 30 s polling stops, `discord_read` is unavailable, a pending
          approval is gone, and no request is sent with the old token.
@@ -540,3 +606,7 @@ the stop causes and the re-enable condition; the data-not-instructions handling.
 7. That editing the file by hand is picked up within a tick without the GUI. The code
    re-reads the user layer on every use, so it should be.
 8. Timings (30 s, 60 s) are the code's constants, not measured.
+9. **Token entry against a real keyring and Discord.** The GUI Store/Replace/Remove and the
+   `@me` check are covered by tests with a fake keyring and a loopback server; an OS prompt
+   or a locked keyring while storing from the GUI is unverified, and so is Replace on a real
+   keyring.
