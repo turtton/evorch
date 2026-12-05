@@ -157,7 +157,7 @@ async fn a_version_1_client_is_refused_and_only_implemented_capabilities_are_off
     // A capability that was not negotiated refuses the request before it runs.
     let command = request(
         "command",
-        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t"}}}),
+        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}}}}),
     );
     assert_eq!(
         error_code(&mut stream, command).await,
