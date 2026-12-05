@@ -837,3 +837,398 @@ async fn until_step_ended(events: &mut event_bus::EventReceiver, run: RunId) -> 
         }
     }
 }
+
+// ---- S2-F2: a boundary whose first request (B) was not sent or was refused for certain ----
+
+const OPUS: &str = "claude-opus-4-6";
+
+/// The worker chain of two members of the same SDK profile: `worker` (Sonnet), then `opus`.
+fn two_members(config: &mut config::Config) {
+    config
+        .providers
+        .get_mut(PROFILE)
+        .unwrap()
+        .models
+        .push(config::ModelEntryConfig::enabled(OPUS));
+    let mut second = config.routing.routes["worker"][0].clone();
+    second.model = Some(OPUS.into());
+    config.routing.routes.insert("opus".into(), vec![second]);
+    config.agents.worker.base.models = ["worker", "opus"]
+        .map(config::ChainEntryConfig::route)
+        .to_vec();
+}
+
+/// A chat run on the worker chain (no pinned model), waiting for its first input.
+fn chain_chat(rig: &Rig, name: &str) -> RunId {
+    rig.runtime
+        .delegate_chat(
+            name,
+            runtime::Role::Worker,
+            GOAL.to_owned(),
+            runtime::RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .expect("the chat starts")
+}
+
+fn boundary_notices(events: &[event_bus::Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY =>
+            {
+                Some(diagnostic.detail.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// B's input as the fixture alone writes it: see the first test of this file.
+fn expected_b_of(checkpoint_id: &str, call_id: &str, position: usize, latest: &str) -> String {
+    format!(
+        "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
+         対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n\n\n{latest}"
+    )
+}
+
+// Given: a chat on a two-member worker chain of one SDK profile with a tool call in its
+//        history, a neighbour chat on the same chain, a manual compaction, and a 429 that
+//        answers B (the first request of the new session), subscribed to the bus before the
+//        compaction
+// When: routing moves the request to the next member and the run goes on, a normal turn follows,
+//       the core stops and the run takes another, and the neighbour takes a turn
+// Then: B was refused for certain, so its session was reclaimed unsent and a new session of the
+//       other member was started from the same host checkpoint and boundary: nothing was
+//       summarized again (one checkpoint, one `Compacted`), B reached the new session with the
+//       input the fixture writes (the same text as the refused one), nothing else reached the
+//       reclaimed session, no call was dispatched again (lag 0, `ToolStarted` 0), the boundary
+//       record is gone, and only the new session is left; the new prefix is reused, the run
+//       resumes from its copy after the stop, and the neighbour was not touched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_checkpoint() {
+    let rig = Rig::start_configured(two_members).await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let neighbour = chain_chat(&rig, "sdk-neighbour");
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let run = chain_chat(&rig, "sdk-resend");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.executed.count(), 1);
+    let copy = rig.copy_of(run).unwrap();
+    let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let raw_before = stored_messages(&rig, run);
+    let before_requests = rig.mock.requests();
+    let call_id = before_requests.last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .find(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .expect("the old session made a call");
+    let (started, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&started), std::slice::from_ref(&call_id));
+    let position = raw_before
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        })
+        .unwrap();
+
+    let b_ordinal = before_requests.len() + 1;
+    rig.mock.rate_limit_response(b_ordinal);
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        b_ordinal + 1,
+        "B twice, and nothing else: the refused one and the one that was answered"
+    );
+    let (refused, resent) = (&requests[b_ordinal - 1], &requests[b_ordinal]);
+    assert_eq!(
+        (refused.model.as_str(), resent.model.as_str()),
+        (MODEL, OPUS)
+    );
+    assert_eq!((refused.message_count, resent.message_count), (1, 1));
+    let checkpoint_id = format!("ckpt-{run}-0");
+    let expected_b = expected_b_of(&checkpoint_id, &call_id, position, "third question");
+    assert_eq!(host_texts(refused), std::slice::from_ref(&expected_b));
+    assert_eq!(host_texts(resent), [expected_b]);
+
+    // One summary: the checkpoint is the one the boundary made, and the raw history only grew.
+    let checkpoints = stored_checkpoints(&rig, run);
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["id"], checkpoint_id);
+    let raw_after = stored_messages(&rig, run);
+    assert_eq!(raw_after[..raw_before.len()], raw_before[..]);
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1,
+        "one summary"
+    );
+    assert_eq!(
+        tool_started(&seen),
+        Vec::<String>::new(),
+        "the call of {call_id} was not dispatched again"
+    );
+    let failures: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestFailed { failure, .. }) => {
+                Some(*failure)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [event_bus::ProviderFailureKind::RateLimited]);
+
+    // The binding names a third session of the same boundary and checkpoint; the notices show
+    // the reclaimed one and the new one, and the model never reads them.
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session);
+    assert_eq!(binding["transition"]["checkpoint"], checkpoint_id);
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(binding["home"], new_session);
+    let boundary_id = binding["transition"]["boundary_id"].as_str().unwrap();
+    let notices = boundary_notices(&seen);
+    let [adopted, moved] = notices.as_slice() else {
+        panic!("two boundary notices expected: {notices:?}");
+    };
+    let reclaimed = moved
+        .split("session ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .to_owned();
+    assert!(adopted.contains(&reclaimed) && adopted.contains(boundary_id));
+    assert_ne!(reclaimed, old_session);
+    assert_ne!(reclaimed, new_session);
+    for needle in [boundary_id, &reclaimed, &new_session, &checkpoint_id] {
+        assert!(moved.contains(needle), "{needle} not in {moved}");
+    }
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for needle in [boundary_id, "host_summary", "reclaimed"] {
+            assert!(!wire.contains(needle), "{needle} reached the model");
+        }
+    }
+    assert!(
+        !copy.join("intent.json").exists(),
+        "the boundary is complete"
+    );
+    sdk::wait_retired().await;
+    let staged: Vec<_> = std::fs::read_dir(copy.join("stage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(staged, std::slice::from_ref(&new_session));
+    assert_eq!(
+        sdk::live_sessions(),
+        2,
+        "the neighbour's and the new session"
+    );
+
+    // The next normal turn reuses B's whole input on the new session, and a stop of the core
+    // is resumed from its copy with no second summary.
+    turn(&rig, &mut events, run, "the next normal turn").await;
+    let requests = rig.mock.requests();
+    let (b, n) = (&requests[b_ordinal], &requests[b_ordinal + 1]);
+    assert_eq!(host_continuity_broken(b, n), None);
+    assert!(
+        reuses_previous_input(b, n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    sdk::suspend_all().await;
+    rig.settle().await;
+    turn(&rig, &mut events, run, "after the restart").await;
+    assert_eq!(binding_of(&copy)["session_id"], new_session);
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+
+    // The neighbour was not touched: its own turn is answered on its own session.
+    turn(&rig, &mut events, neighbour, "neighbour again").await;
+    let (later, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&later), Vec::<String>::new());
+    assert_eq!(rig.executed.count(), 1, "no call was run again");
+    assert!(
+        boundary_notices(&later).is_empty(),
+        "no further boundary: {:?}",
+        boundary_notices(&later)
+    );
+    for id in [run, neighbour] {
+        rig.runtime.stop(id, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, id, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+const OTHER_MODEL: &str = "mock-model";
+
+/// The worker chain of the SDK member, then a member of an OpenAI-compatible profile served by
+/// `other`: not the SDK backend.
+fn then_a_provider_that_is_not_the_sdk(
+    other: &mock_openai::StreamingMockOpenAi,
+) -> impl FnOnce(&mut config::Config) + '_ {
+    move |config| {
+        let mut profile = config::ProviderProfileConfig {
+            provider_type: config::ProviderTypeConfig::OpenAiCompatible,
+            api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
+            base_url: other.base_url(),
+            credential: config::CredentialRefConfig::Env {
+                var: "UNUSED".into(),
+            },
+            models: vec![config::ModelEntryConfig::enabled(OTHER_MODEL)],
+            default_model: OTHER_MODEL.into(),
+            ..Default::default()
+        };
+        profile.backend = None;
+        config.providers.insert("other".into(), profile);
+        let mut route = config.routing.routes["worker"].clone();
+        route[0].profile = "other".into();
+        route[0].model = None;
+        config.routing.routes.insert("other".into(), route);
+        config.agents.worker.base.models = ["worker", "other"]
+            .map(config::ChainEntryConfig::route)
+            .to_vec();
+    }
+}
+
+// Given: a chat on the worker chain (the SDK member, then a member that is not the SDK backend)
+//        with a tool call in its history, a manual compaction, and a 429 that answers B
+// When: routing moves the request to the other member
+// Then: B's session was reclaimed unsent and the SDK record of the run was closed (no copy, no
+//       session, no process); the checkpoint stays committed once and was not made again; the
+//       other member's request carries that checkpoint and the latest input; the SDK saw only
+//       the refused B; no call was dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_record() {
+    let other =
+        mock_openai::StreamingMockOpenAi::spawn(vec![mock_openai::ScriptedResponse::text_stream(
+            "other-answer",
+            OTHER_MODEL,
+            ["answered elsewhere"],
+        )]);
+    let rig = Rig::start_configured(then_a_provider_that_is_not_the_sdk(&other))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-leaves");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.executed.count(), 1);
+    let copy = rig.copy_of(run).unwrap();
+    let raw_before = stored_messages(&rig, run);
+    let sent_before = rig.mock.requests().len();
+    let (started, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let [call_id] = tool_started(&started).try_into().unwrap();
+
+    let b_ordinal = sent_before + 1;
+    rig.mock.rate_limit_response(b_ordinal);
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+
+    assert_eq!(
+        rig.mock.requests().len(),
+        b_ordinal,
+        "the SDK saw B once and nothing after it"
+    );
+    let checkpoint_id = format!("ckpt-{run}-0");
+    let provider_requests: Vec<_> = other
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .collect();
+    let [elsewhere] = provider_requests.as_slice() else {
+        panic!("one request to the other member: {provider_requests:?}");
+    };
+    let wire = elsewhere.body.to_string();
+    for needle in [
+        checkpoint_id.as_str(),
+        "third question",
+        "contents of a.txt",
+    ] {
+        assert!(wire.contains(needle), "{needle} not in the request: {wire}");
+    }
+    let checkpoints = stored_checkpoints(&rig, run);
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["id"], checkpoint_id);
+    let raw_after = stored_messages(&rig, run);
+    assert_eq!(raw_after[..raw_before.len()], raw_before[..]);
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1,
+        "one summary"
+    );
+    assert_eq!(
+        tool_started(&seen),
+        Vec::<String>::new(),
+        "the call of {call_id} was not dispatched again"
+    );
+    let closed: Vec<_> = boundary_notices(&seen)
+        .into_iter()
+        .filter(|notice| notice.contains("not the SDK backend"))
+        .collect();
+    let [closed] = closed.as_slice() else {
+        panic!("one closing notice: {:?}", boundary_notices(&seen));
+    };
+    assert!(closed.contains(&checkpoint_id), "{closed}");
+    rig.settle().await;
+    assert!(!copy.exists(), "the run's SDK record is closed");
+    assert_eq!(rig.copy_of(run), None);
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert_eq!(rig.executed.count(), 1, "no call was run again");
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+}
