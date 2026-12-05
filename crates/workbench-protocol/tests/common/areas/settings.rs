@@ -417,6 +417,9 @@ pub fn samples() -> AreaSamples {
             Query::Settings(SettingsQuery::GetProjectRoleProfile {
                 project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
             }),
+            Query::Settings(SettingsQuery::GetProjectDiscordStatus {
+                project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+            }),
         ],
         ui_events: vec![
             UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
@@ -425,6 +428,10 @@ pub fn samples() -> AreaSamples {
             }),
             UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
                 operation: saved_initial_routing_failure(),
+            }),
+            UiEvent::Settings(SettingsEvent::ProjectDiscordStatusChanged {
+                project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                revision: 9,
             }),
         ],
         query_replies: vec![
@@ -456,6 +463,23 @@ pub fn samples() -> AreaSamples {
                     candidates: vec!["cheap".into(), "wide".into()],
                     revision: revision(0x22),
                 }),
+            })),
+            QueryReply::Settings(SettingsReply::ProjectDiscordStatus(ProjectDiscordStatus {
+                project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                revision: 9,
+                binding_status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
+                    binding: "main".into(),
+                    channel_id: "222222222222222222".into(),
+                    intake_thread: "thread-intake".into(),
+                    connection: DiscordConnectionState::Retrying {
+                        reason: DiscordProblem::RateLimited,
+                        next_attempt_at_ms: Some(1_700_000_060_000),
+                    },
+                    replies: DiscordReplyState::Paused {
+                        reason: DiscordReplyPause::Forbidden,
+                    },
+                    sync_incomplete: true,
+                })),
             })),
             QueryReply::Settings(SettingsReply::Operation(saved_initial_routing_failure())),
             QueryReply::Settings(SettingsReply::InitialRoutingPreview(

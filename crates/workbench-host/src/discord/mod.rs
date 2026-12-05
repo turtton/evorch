@@ -13,6 +13,7 @@ pub mod host;
 pub mod read;
 pub mod reply;
 pub mod rest;
+pub mod status;
 
 #[cfg(test)]
 mod adapter_tests;
@@ -38,3 +39,4 @@ pub use reply::{
     MAX_PENDING_CONFIRMATIONS, ReplyCall, ReplyError, ReplyService, ReplyStatus, SystemClock,
 };
 pub use rest::{API_ORIGIN, RestError};
+pub use status::{StatusHub, StatusPublisher, StatusSignal, StatusSource};

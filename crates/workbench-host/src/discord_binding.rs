@@ -42,7 +42,7 @@ pub struct ResolvedBinding {
     pub policy: PolicyVersion,
 }
 
-fn canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
