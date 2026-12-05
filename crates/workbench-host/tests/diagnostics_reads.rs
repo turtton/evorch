@@ -334,8 +334,8 @@ use storage::{RunContextRecord, threads::ThreadUpsert};
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::ThreadId;
 use workbench_protocol::namespaces::diagnostics::{
-    DiagnosticsEvent, GetLiveUsage, GetRunUsage, GetThreadUsage, LiveUsage, RequestTiming,
-    RunUsage, ThreadUsage,
+    DiagnosticsEvent, GetLiveUsage, GetRunUsage, GetThreadUsage, GetUsageAnalysis, LiveUsage,
+    RequestTiming, RunUsage, ThreadUsage, UsageAnalysis, UsageGroupKey, UsageGroups,
 };
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -2000,4 +2000,87 @@ fn a_project_is_resolved_from_the_run_ownership_in_the_summary_the_live_usage_an
         0,
         "a project nothing belongs to counts nothing, the unowned requests included"
     );
+}
+
+fn analysis_filtered(
+    w: &World,
+    id: &str,
+    filter: UsageFilter,
+) -> Result<ReadOutcome<UsageAnalysis>, WorkbenchError> {
+    match w.query(Query::Diagnostics(DiagnosticsQuery::GetUsageAnalysis(
+        GetUsageAnalysis {
+            operation_id: operation(id),
+            range: UsageRange::AllTime,
+            filter,
+        },
+    )))? {
+        QueryReply::Diagnostics(DiagnosticsReply::UsageAnalysis(outcome)) => Ok(*outcome),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn analysed(w: &World, id: &str, filter: UsageFilter) -> UsageAnalysis {
+    w.read(|| analysis_filtered(w, id, filter.clone()))
+        .data
+        .expect("the analysis is read")
+}
+
+fn requests_in(dimension: &UsageGroups, key: &UsageGroupKey) -> Option<u64> {
+    dimension
+        .groups
+        .iter()
+        .find(|group| &group.key == key)
+        .map(|group| group.totals.requests)
+}
+
+// Given: a ledger whose runs are owned by threads only through the canonical run ownership
+// When: the analysis is read, whole and under a project
+// Then: it counts what the summary counts, projects and threads follow the run ownership
+//       (a request no thread owns is Unknown), and the filter narrows every dimension alike
+#[test]
+fn the_analysis_follows_the_run_ownership_and_counts_what_the_summary_counts() {
+    let w = canonical_world();
+    let analysis = analysed(&w, "analysis-all", UsageFilter::default());
+    let summary = w
+        .read(|| usage_filtered(&w, "summary-all", UsageFilter::default()))
+        .data
+        .expect("the summary is read");
+    assert_eq!(analysis.totals, summary.totals);
+    let value = |name: &str| UsageGroupKey::Value(name.to_owned());
+    for (dimension, expected) in [
+        (
+            &analysis.projects,
+            [
+                (value("p1"), 2),
+                (value("p2"), 2),
+                (UsageGroupKey::Unknown, 2),
+            ],
+        ),
+        (
+            &analysis.threads,
+            [
+                (value("t"), 2),
+                (value("other"), 2),
+                (UsageGroupKey::Unknown, 2),
+            ],
+        ),
+    ] {
+        for (key, requests) in expected {
+            assert_eq!(requests_in(dimension, &key), Some(requests), "{key:?}");
+        }
+        assert_eq!(requests_in(dimension, &UsageGroupKey::RolledUp), None);
+    }
+
+    let under_p1 = analysed(
+        &w,
+        "analysis-p1",
+        only(|f| f.project = ProjectId::new("p1").ok()),
+    );
+    assert_eq!(under_p1.totals.requests, 2);
+    assert_eq!(requests_in(&under_p1.threads, &value("t")), Some(2));
+    assert_eq!(
+        requests_in(&under_p1.threads, &UsageGroupKey::Unknown),
+        None
+    );
+    assert_eq!(requests_in(&under_p1.projects, &value("p2")), None);
 }

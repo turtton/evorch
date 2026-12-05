@@ -2,9 +2,9 @@
 //! the ledger holds in the period.
 //!
 //! The choices depend on the connection and the period, never on the filter, the cost basis
-//! or a new request: one set is kept for the period shown. The summary the Overview and the
-//! Breakdown read carries it, so those views hand it over for free. A view that reads no
-//! summary (Live) asks for it once, with the same question and no filter, when none is held.
+//! or a new request: one set is kept for the period shown. The summary the Overview reads
+//! carries it, so that view hands it over for free. A view that reads no summary (Analysis,
+//! Request events, Live) asks for it once, with the same question and no filter, when none is held.
 //! It is asked again only after the connection was made again, or when the period or the
 //! ledger's day changed.
 use workbench_protocol::namespaces::diagnostics::{

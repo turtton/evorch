@@ -20,6 +20,12 @@ use crate::model::local_day::LocalDay;
 use crate::theme::text::muted;
 use crate::theme::tokens::palette;
 
+mod analysis;
+pub use analysis::{
+    CostSeries, MatrixRow, MatrixView, ShareRow, cache_hit_chart, donut, matrix, model_cost_chart,
+    ranking,
+};
+
 /// Categorical slots in fixed order; a ninth entity folds into "Other".
 pub const SERIES: [Color32; 8] = [
     Color32::from_rgb(0x39, 0x87, 0xe5),
@@ -35,15 +41,6 @@ pub const SERIES: [Color32; 8] = [
 /// Color for a folded tail ("Other"): neutral, never a series hue.
 pub fn other_color() -> Color32 {
     palette().TEXT_MUTED
-}
-
-/// Color of `key` by its position in a stable, filter-independent order.
-pub fn entity_color(order: &[String], key: &str) -> Color32 {
-    order
-        .iter()
-        .position(|candidate| candidate == key)
-        .and_then(|index| SERIES.get(index).copied())
-        .unwrap_or_else(other_color)
 }
 
 /// Single-hue blue ramp for magnitude; dark (near zero) to light (high) so
@@ -98,40 +95,6 @@ pub fn sparkline(ui: &mut Ui, values: &[f64], color: Color32, size: Vec2) {
         .collect();
     ui.painter()
         .add(egui::Shape::line(points, Stroke::new(2.0, color)));
-}
-
-/// A legend swatch followed by its label in text ink.
-pub fn legend_item(ui: &mut Ui, color: Color32, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, color);
-    ui.label(label);
-}
-
-/// A part-to-whole bar with a 2px surface gap between segments.
-pub fn share_bar(ui: &mut Ui, segments: &[(f64, Color32, String)], height: f32) {
-    let width = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let total: f64 = segments.iter().map(|(value, ..)| value).sum();
-    if total <= 0.0 {
-        ui.painter()
-            .rect_filled(rect, 4.0, palette().SURFACE_RAISED);
-        return;
-    }
-    let mut left = rect.left();
-    for (value, color, label) in segments {
-        let segment_width = (value / total) as f32 * rect.width();
-        if segment_width <= 0.0 {
-            continue;
-        }
-        let segment = Rect::from_min_max(
-            pos2(left, rect.top()),
-            pos2((left + segment_width - 2.0).max(left + 1.0), rect.bottom()),
-        );
-        ui.painter().rect_filled(segment, 4.0, *color);
-        ui.interact(segment, ui.id().with(("share", label)), Sense::hover())
-            .on_hover_text(label);
-        left += segment_width;
-    }
 }
 
 /// A grid of cells colored by `values[row][column] / max`, with row labels on
@@ -242,59 +205,70 @@ impl BarHover {
         let Some((anchor, text)) = self.0.take() else {
             return;
         };
-        let padding = 3.0;
-        let panel = ui.clip_rect().intersect(ui.ctx().content_rect());
-        let inner = panel.shrink(padding);
-        if !inner.is_positive() {
-            return;
-        }
-
-        let painter = ui.painter();
-        let font = TextStyle::Body.resolve(ui.style());
-        let color = ui.visuals().text_color();
-        let mut wrap_width = inner.width();
-        let mut galley = painter.layout(text, font.clone(), color, wrap_width);
-        let text_rect = loop {
-            let rect = galley.rect.union(galley.mesh_bounds);
-            let overflow = rect.width() - inner.width();
-            if overflow <= 0.0 {
-                break rect;
-            }
-            // Wrap width governs glyph advances, not the painted glyph bounds.
-            // Step past egui's sub-point wrap allowance even for tiny overhangs.
-            wrap_width -= overflow.max(1.0);
-            if wrap_width <= 0.0 {
-                return;
-            }
-            galley = painter.layout(galley.text().to_owned(), font.clone(), color, wrap_width);
-        };
-        let fit = |rect: Rect| {
-            Rect::from_min_max(
-                rect.min - text_rect.min.to_vec2(),
-                rect.max - text_rect.max.to_vec2(),
-            )
-        };
-        let plot_limits = fit(panel.intersect(*transform.frame()).shrink(padding));
-        let limits = if plot_limits.is_negative() {
-            // A partly scrolled-out plot can be shorter than the label.
-            fit(inner)
-        } else {
-            plot_limits
-        };
-        if limits.is_negative() {
-            return;
-        }
-
-        let preferred = transform.position_from_point(&anchor) + vec2(3.0, -2.0 - galley.size().y);
-        let pos = limits.clamp(preferred);
-        // At an edge the label can move over the bars or legend, so back it with the UI fill.
-        painter.rect_filled(
-            text_rect.translate(pos.to_vec2()).expand(padding),
-            ui.visuals().window_corner_radius,
-            ui.visuals().window_fill(),
-        );
-        painter.galley(pos, galley, color);
+        paint_hover_label(ui, transform, anchor, text);
     }
+}
+
+/// Paints `text` beside `anchor`, kept inside the visible panel and the plot, whatever the edge
+/// the anchor is at.
+pub(crate) fn paint_hover_label(
+    ui: &Ui,
+    transform: &PlotTransform,
+    anchor: PlotPoint,
+    text: String,
+) {
+    let padding = 3.0;
+    let panel = ui.clip_rect().intersect(ui.ctx().content_rect());
+    let inner = panel.shrink(padding);
+    if !inner.is_positive() {
+        return;
+    }
+
+    let painter = ui.painter();
+    let font = TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let mut wrap_width = inner.width();
+    let mut galley = painter.layout(text, font.clone(), color, wrap_width);
+    let text_rect = loop {
+        let rect = galley.rect.union(galley.mesh_bounds);
+        let overflow = rect.width() - inner.width();
+        if overflow <= 0.0 {
+            break rect;
+        }
+        // Wrap width governs glyph advances, not the painted glyph bounds.
+        // Step past egui's sub-point wrap allowance even for tiny overhangs.
+        wrap_width -= overflow.max(1.0);
+        if wrap_width <= 0.0 {
+            return;
+        }
+        galley = painter.layout(galley.text().to_owned(), font.clone(), color, wrap_width);
+    };
+    let fit = |rect: Rect| {
+        Rect::from_min_max(
+            rect.min - text_rect.min.to_vec2(),
+            rect.max - text_rect.max.to_vec2(),
+        )
+    };
+    let plot_limits = fit(panel.intersect(*transform.frame()).shrink(padding));
+    let limits = if plot_limits.is_negative() {
+        // A partly scrolled-out plot can be shorter than the label.
+        fit(inner)
+    } else {
+        plot_limits
+    };
+    if limits.is_negative() {
+        return;
+    }
+
+    let preferred = transform.position_from_point(&anchor) + vec2(3.0, -2.0 - galley.size().y);
+    let pos = limits.clamp(preferred);
+    // At an edge the label can move over the bars or legend, so back it with the UI fill.
+    painter.rect_filled(
+        text_rect.translate(pos.to_vec2()).expand(padding),
+        ui.visuals().window_corner_radius,
+        ui.visuals().window_fill(),
+    );
+    painter.galley(pos, galley, color);
 }
 
 /// One stacked bar per day, a layer per categorical slot in order.
@@ -969,51 +943,6 @@ pub fn activity_grid(ui: &mut Ui, id: &str, days: &[(LocalDay, UsageCells)]) {
     });
 }
 
-pub struct ShareRow {
-    pub label: String,
-    pub color: Color32,
-    pub fraction: f64,
-    pub cells: UsageCells,
-}
-
-pub const EMPTY_SHARES: &str = "No usage for these filters.";
-
-/// A part-to-whole bar plus one row per slice.
-pub fn share_list(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, rows: &[ShareRow]) {
-    if rows.is_empty() {
-        ui.label(muted(EMPTY_SHARES));
-        return;
-    }
-    share_bar(
-        ui,
-        &rows
-            .iter()
-            .map(|row| {
-                (
-                    row.fraction,
-                    row.color,
-                    format!("{}: {:.1}%", row.label, row.fraction * 100.0),
-                )
-            })
-            .collect::<Vec<_>>(),
-        14.0,
-    );
-    egui::Grid::new(id_salt).striped(true).show(ui, |ui| {
-        for row in rows {
-            ui.horizontal(|ui| legend_item(ui, row.color, &row.label));
-            ui.label(format!("{:.1}%", row.fraction * 100.0));
-            ui.label(row.cells.cost_label());
-            ui.label(format!("{} tok", compact_tokens(row.cells.total_tokens())));
-            ui.label(
-                row.cells
-                    .cache_hit_rate()
-                    .map_or_else(|| "cache —".into(), |rate| format!("cache {rate:.0}%")),
-            );
-            ui.end_row();
-        }
-    });
-}
-
 pub fn segment_color(index: usize) -> Color32 {
     SERIES[index % SERIES.len()]
 }
@@ -1126,7 +1055,7 @@ mod tests {
     }
 
     fn check_rightmost_bar_hover(
-        chart: fn(&mut Ui, &str, LocalDay, &[(LocalDay, UsageCells)]),
+        chart: impl Fn(&mut Ui, &str, LocalDay, &[(LocalDay, UsageCells)]),
         color: Color32,
         expected: &str,
     ) {
@@ -1171,6 +1100,51 @@ mod tests {
     #[test]
     fn daily_cost_hover_label_is_visible_at_the_top_right() {
         check_rightmost_bar_hover(daily_cost_chart, SERIES[0], "2026-10-15 · $1.50");
+    }
+
+    #[test]
+    fn the_model_cost_hover_label_is_visible_at_the_top_right() {
+        check_rightmost_bar_hover(
+            |ui, id, first, days| {
+                let series = CostSeries {
+                    label: "opus".to_owned(),
+                    color: SERIES[0],
+                    days: days.iter().map(|(_, cells)| *cells).collect(),
+                };
+                model_cost_chart(ui, id, first, &[series]);
+            },
+            SERIES[0],
+            "2026-10-15 · opus: $1.50",
+        );
+    }
+
+    #[test]
+    fn the_cache_hit_label_is_visible_at_the_right_edge_and_a_day_without_input_is_no_data() {
+        let day = LocalDay::parse("2026-10-14").unwrap();
+        let days = [
+            (day, UsageCells::default()),
+            (day.add_days(1), cells(400, 100, 0.0, false)),
+        ];
+        let expected = "2026-10-15 · cache hit 25.0% · 100 of 400 input tokens";
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(320.0, 190.0))
+            .build_ui(|ui| cache_hit_chart(ui, "cache-hover", day, &days));
+        harness.hover_at(pos2(300.0, 60.0));
+        harness.step();
+        let (label, clip_rect) = hover_labels(&harness, expected)
+            .next()
+            .expect("complete hover label for the last day");
+        assert!(
+            clip_rect.contains_rect(label.visual_bounding_rect()),
+            "{expected:?} must fit within {clip_rect:?}"
+        );
+        assert_eq!(
+            analysis::cache_hit_label(day, &UsageCells::default()),
+            "2026-10-14 · No data"
+        );
+        harness.remove_cursor();
+        harness.step();
+        assert!(hover_labels(&harness, expected).next().is_none());
     }
 
     #[test]

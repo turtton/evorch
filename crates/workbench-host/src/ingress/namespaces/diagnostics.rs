@@ -51,6 +51,9 @@ impl CommandHost {
             DiagnosticsQuery::ListUsageRequests(get) => {
                 DiagnosticsReply::UsageRequests(Box::new(diagnostics.usage_requests(get)?))
             }
+            DiagnosticsQuery::GetUsageAnalysis(get) => {
+                DiagnosticsReply::UsageAnalysis(Box::new(diagnostics.usage_analysis(get)?))
+            }
             DiagnosticsQuery::GetProviderQuotas(_) => {
                 DiagnosticsReply::ProviderQuotas(diagnostics.provider_quotas()?)
             }

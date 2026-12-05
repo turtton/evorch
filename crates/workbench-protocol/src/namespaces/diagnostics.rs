@@ -48,6 +48,12 @@ pub use usage::{
     UsageContextSource, UsageFacets, UsageFilter, UsageModelRef, UsageRequestContext,
     UsageRequestEvent, UsageRequestPage, UsageRequestStatus, UsageValue,
 };
+mod usage_analysis;
+pub use usage_analysis::{
+    GetUsageAnalysis, MAX_ANALYSIS_GROUPS, MAX_ANALYSIS_MATRIX_COLUMNS, MAX_ANALYSIS_MATRIX_ROWS,
+    MAX_ANALYSIS_SERIES, UsageAnalysis, UsageGroup, UsageGroupKey, UsageGroups, UsageMatrix,
+    UsageModelDays, UsageModelGroups,
+};
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];
 pub const QUERY_OPERATIONS: &[&str] = &[
@@ -58,6 +64,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_run_usage",
     "get_live_usage",
     "list_usage_requests",
+    "get_usage_analysis",
     "get_provider_quotas",
     "get_setup_summary",
     "list_setup_failures",
@@ -415,6 +422,7 @@ pub enum DiagnosticsQuery {
     GetRunUsage(GetRunUsage),
     GetLiveUsage(GetLiveUsage),
     ListUsageRequests(GetUsageRequests),
+    GetUsageAnalysis(GetUsageAnalysis),
     GetProviderQuotas(GetProviderQuotas),
 }
 
@@ -432,6 +440,7 @@ impl DiagnosticsQuery {
                 query.filter.validate()?;
                 query.page.validate()
             }
+            Self::GetUsageAnalysis(query) => query.filter.validate(),
             Self::GetDiagnosticsOperation(_)
             | Self::GetThreadUsage(_)
             | Self::GetRunUsage(_)
@@ -458,6 +467,7 @@ pub enum DiagnosticsReply {
     RunUsage(Box<ReadOutcome<RunUsage>>),
     LiveUsage(Box<ReadOutcome<LiveUsage>>),
     UsageRequests(Box<ReadOutcome<UsageRequestPage>>),
+    UsageAnalysis(Box<ReadOutcome<UsageAnalysis>>),
     ProviderQuotas(ProviderQuotas),
 }
 
@@ -473,6 +483,7 @@ impl DiagnosticsReply {
             Self::RunUsage(outcome) => outcome.validate_with(|_| Ok(())),
             Self::LiveUsage(outcome) => outcome.validate_with(LiveUsage::validate),
             Self::UsageRequests(outcome) => outcome.validate_with(UsageRequestPage::validate),
+            Self::UsageAnalysis(outcome) => outcome.validate_with(UsageAnalysis::validate),
             Self::ProviderQuotas(quotas) => quotas.validate(),
         }
     }

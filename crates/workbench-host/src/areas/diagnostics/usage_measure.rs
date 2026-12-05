@@ -13,7 +13,10 @@
 //! Every figure is taken in a fresh child process (the allocator of a process that has
 //! already reduced a ledger keeps its heap, which would hide the growth), after one
 //! discarded warm-up child that fills the page cache. `EVORCH_USAGE_MEASURE_ROWS` lists the
-//! raw row counts (default `100000,1000000`).
+//! raw row counts (default `100000,1000000`). `EVORCH_USAGE_MEASURE_KEEP=<dir>` only seeds
+//! `<dir>/events.db`, so that the children of two builds (the summary before a change and
+//! after it) can be run alternately against the very same ledger: a child is
+//! `CHILD_ENV=<db> <test binary> --ignored --exact <TEST_NAME> --nocapture`.
 use super::*;
 use rusqlite::{Connection, params};
 use std::{
@@ -26,6 +29,7 @@ const CHILD_ENV: &str = "EVORCH_USAGE_MEASURE_CHILD";
 const ROWS_ENV: &str = "EVORCH_USAGE_MEASURE_ROWS";
 const FILTER_ENV: &str = "EVORCH_USAGE_MEASURE_FILTER";
 const READ_ENV: &str = "EVORCH_USAGE_MEASURE_READ";
+const KEEP_ENV: &str = "EVORCH_USAGE_MEASURE_KEEP";
 const TEST_NAME: &str = "areas::diagnostics::usage_measure::usage_summary_measurement";
 /// Children whose figures are reported, after the discarded warm-up.
 const MEASURED_RUNS: usize = 3;
@@ -95,10 +99,21 @@ fn measured_filter() -> UsageFilter {
 }
 
 /// The one call whose cost is measured: what a `get_usage_summary` read does, or with
-/// `EVORCH_USAGE_MEASURE_READ=live` what a `get_live_usage` read does. It returns the number
-/// of requests counted.
+/// `EVORCH_USAGE_MEASURE_READ=live` what a `get_live_usage` read does, or with `analysis` what a
+/// `get_usage_analysis` read does. It returns the number of requests counted.
 fn read_measured(database: &Database) -> u64 {
     let filter = measured_filter();
+    if std::env::var(READ_ENV).as_deref() == Ok("analysis") {
+        return super::usage_analysis::usage_analysis(
+            database,
+            UsageRange::Last90Days,
+            &measured_pricing(),
+            &filter,
+        )
+        .unwrap()
+        .totals
+        .requests;
+    }
     if std::env::var(READ_ENV).as_deref() == Ok("live") {
         let now = storage::system_time_to_ns(SystemTime::now()).unwrap();
         return super::live::live_usage_with_quotas(
@@ -296,6 +311,15 @@ fn usage_summary_measurement() {
         .split(',')
         .map(|rows| rows.trim().parse::<i64>().unwrap())
     {
+        if let Ok(keep) = std::env::var(KEEP_ENV) {
+            // Only the fixture: `<KEEP>/events.db` is left for children of other builds to read.
+            seed(&std::path::Path::new(&keep).join("events.db"), rows);
+            println!(
+                "fixture raw={rows} daily={} kept in {keep}",
+                RANGE_DAYS * MODELS * 2
+            );
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events.db");
         let seeded = Instant::now();

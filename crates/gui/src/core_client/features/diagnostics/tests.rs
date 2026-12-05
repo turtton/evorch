@@ -81,9 +81,9 @@ fn context_of(action: &FeatureAction) -> &GetRunContext {
     get
 }
 
-fn usage(get: &GetUsageSummary, state: OperationState, unpriced: u64) -> FeatureReply {
-    let data = (state == OperationState::Ready).then(|| UsageSummary {
-        range: get.range,
+fn usage_summary(range: UsageRange, unpriced: u64) -> UsageSummary {
+    UsageSummary {
+        range,
         from_day: "2026-10-14".into(),
         to_day: "2026-10-20".into(),
         totals: totals(unpriced),
@@ -119,7 +119,11 @@ fn usage(get: &GetUsageSummary, state: OperationState, unpriced: u64) -> Feature
         facets: Default::default(),
         rolled_up_requests_excluded: 0,
         older_requests_excluded: 0,
-    });
+    }
+}
+
+fn usage(get: &GetUsageSummary, state: OperationState, unpriced: u64) -> FeatureReply {
+    let data = (state == OperationState::Ready).then(|| usage_summary(get.range, unpriced));
     FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
         Box::new(ReadOutcome {
             operation: view(&get.operation_id, state),
@@ -187,16 +191,9 @@ fn the_usage_summary_is_asked_once_and_drawn_as_the_legacy_overview() {
     screen.get_by_role_and_label(Role::Button, "Overview");
     screen.get_by_label("$1.50*");
     screen.get_by_label("1 failed · 25.0% failure rate");
-    for title in [
-        "Token activity",
-        "Request health",
-        "Daily cost",
-        "Activity",
-        "Distribution",
-    ] {
+    for title in ["Token activity", "Request health", "Daily cost", "Activity"] {
         screen.get_by_label(title);
     }
-    screen.get_by_label("opus");
     assert!(asked(&mut screen).is_empty(), "nothing is asked twice");
 
     assert!(
@@ -274,7 +271,7 @@ fn assert_english(screen: &Harness<'_, Screen>) {
 // Given: a summary whose days are sparse and whose models cost differently
 // When: the Overview is drawn
 // Then: the charts span every day of the range, the cost bars follow the daily cost, the
-//       activity grid marks the days with usage, and the distribution splits the cost by model
+//       activity grid marks the days with usage
 #[test]
 fn the_overview_charts_are_fed_from_the_days_and_models_of_the_summary() {
     let screen = answered(None);
@@ -312,77 +309,11 @@ fn the_overview_charts_are_fed_from_the_days_and_models_of_the_summary() {
         screen.get_by_label(weekday);
     }
 
-    for share in ["66.7%", "20.0%", "13.3%"] {
-        screen.get_by_label(share);
-    }
-    assert!(top(&screen, "opus") < top(&screen, "gpt"));
-    assert!(top(&screen, "gpt") < top(&screen, "haiku"));
     assert_english(&screen);
-}
-
-// Given: the Overview by model / When: the distribution is switched to providers
-// Then: the models of a provider are summed into one share
-#[test]
-fn the_distribution_can_split_the_cost_by_provider() {
-    let mut screen = answered(None);
-    // The distribution sits below the charts; the screen grows so a click reaches it.
-    screen.set_size(egui::vec2(800.0, 1400.0));
-    steps(&mut screen);
-    pick(&mut screen, 1, "Provider");
-    screen.get_by_label("anthropic");
-    screen.get_by_label("80.0%");
-    screen.get_by_label("openai");
-    assert!(screen.query_by_label("haiku").is_none());
-    assert!(asked(&mut screen).is_empty());
 }
 
 fn top(screen: &Harness<'_, Screen>, label: &str) -> f32 {
     screen.get_by_label(label).rect().top()
-}
-
-// Given: an answered tab / When: the Breakdown is opened and regrouped
-// Then: days come newest first with a Total, weeks and providers group, and Cost sorts in turn
-#[test]
-fn the_breakdown_groups_by_day_week_and_provider_and_sorts_by_a_column() {
-    let mut screen = answered(None);
-    screen
-        .get_by_role_and_label(Role::Button, "Breakdown")
-        .click();
-    steps(&mut screen);
-    assert!(top(&screen, "2026-10-19") < top(&screen, "2026-10-15"));
-    screen.get_by_role_and_label(Role::Label, "Total");
-    assert_eq!(screen.query_all_by_label("$1.00").count(), 1);
-    assert_eq!(screen.query_all_by_label("$1.50*").count(), 1);
-    screen.get_by_label("$1.50*").hover();
-    steps(&mut screen);
-    screen.get_by_label(crate::panes::usage_widgets::LOWER_BOUND_HINT);
-
-    pick(&mut screen, 1, "Week");
-    screen.get_by_label("Week of 2026-10-12");
-    screen.get_by_label("Week of 2026-10-19");
-
-    pick(&mut screen, 1, "Provider");
-    assert!(screen.query_by_label("    └ opus").is_none());
-    screen.get_by_label("Model breakdown").click();
-    steps(&mut screen);
-    screen.get_by_label("    └ opus");
-    screen.get_by_label("    └ haiku");
-
-    for marker in ["Cost ▼", "Cost ▲", "Cost"] {
-        let header = screen
-            .get_all_by_role(Role::Button)
-            .find(|node| {
-                node.accesskit_node()
-                    .label()
-                    .is_some_and(|label| label.starts_with("Cost"))
-            })
-            .expect("the Cost header");
-        header.click();
-        steps(&mut screen);
-        screen.get_by_role_and_label(Role::Button, marker);
-    }
-    assert!(asked(&mut screen).is_empty());
-    assert_english(&screen);
 }
 
 // Given: a read that waits / When: the ask is refused
@@ -453,10 +384,11 @@ fn only_the_context_view_keeps_a_refresh_button() {
     add_run(&mut screen, "run-1", None, "orchestrator");
     assert!(screen.query_by_label("Refresh").is_none());
     screen
-        .get_by_role_and_label(Role::Button, "Breakdown")
+        .get_by_role_and_label(Role::Button, "Analysis")
         .click();
     steps(&mut screen);
     assert!(screen.query_by_label("Refresh").is_none());
+    let _ = asked(&mut screen);
     screen
         .get_by_role_and_label(Role::Button, "Context")
         .click();
@@ -1133,7 +1065,7 @@ fn share_of(totals: &UsageTotals, percent: u64) -> UsageTotals {
 /// The last 7 days of a synthetic ledger: costs recorded at the time and the same
 /// requests at today's prices (higher), the oldest two days rolled up, and a local model
 /// whose current price lacks an output price.
-fn priced_usage(get: &GetUsageSummary) -> FeatureReply {
+fn priced_summary(range: UsageRange) -> UsageSummary {
     let days: Vec<UsageDay> = PRICED_DAYS
         .iter()
         .map(|day| UsageDay {
@@ -1157,22 +1089,26 @@ fn priced_usage(get: &GetUsageSummary) -> FeatureReply {
     ];
     models[2].totals.current.as_mut().unwrap().partial_requests = 95;
     totals.current.as_mut().unwrap().partial_requests = 95;
+    UsageSummary {
+        range,
+        from_day: "2026-10-14".into(),
+        to_day: "2026-10-20".into(),
+        totals,
+        days,
+        days_omitted: 0,
+        models,
+        models_omitted: 0,
+        facets: Default::default(),
+        rolled_up_requests_excluded: 0,
+        older_requests_excluded: 0,
+    }
+}
+
+fn priced_usage(get: &GetUsageSummary) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(
         Box::new(ReadOutcome {
             operation: view(&get.operation_id, OperationState::Ready),
-            data: Some(UsageSummary {
-                range: get.range,
-                from_day: "2026-10-14".into(),
-                to_day: "2026-10-20".into(),
-                totals: totals.clone(),
-                days,
-                days_omitted: 0,
-                models,
-                models_omitted: 0,
-                facets: Default::default(),
-                rolled_up_requests_excluded: 0,
-                older_requests_excluded: 0,
-            }),
+            data: Some(priced_summary(get.range)),
         }),
     ))))
 }
@@ -1234,30 +1170,6 @@ fn the_cost_basis_switches_recorded_and_current_prices_for_the_same_period() {
     }
 }
 
-// Given: models that rank differently by recorded and by current cost
-// When: the Breakdown is regrouped by model under each basis
-// Then: the table lists them by the cost of the chosen basis, with the approximation marked
-#[test]
-fn the_breakdown_follows_the_cost_basis() {
-    let mut screen = priced_screen(1008.0);
-    screen
-        .get_by_role_and_label(Role::Button, "Breakdown")
-        .click();
-    steps(&mut screen);
-    pick(&mut screen, 1, "Model");
-    screen.get_by_label("$30.84");
-    screen
-        .get_by_role_and_label(Role::Button, "Current price")
-        .click();
-    steps(&mut screen);
-    screen.get_by_label("~$34.14");
-    screen.get_by_label("~$17.07");
-    screen.get_by_label("~$5.69*");
-    screen.get_by_label_contains("300 requests from rolled-up days are approximate");
-    capture(&mut screen, "breakdown-current");
-    assert!(top(&screen, "claude-opus") < top(&screen, "gpt-5"));
-}
-
 // Given: the cost basis is Current price / When: the footer reads today's cost
 // Then: it is the recorded cost, whatever the Usage tab shows
 #[test]
@@ -1277,6 +1189,8 @@ fn the_cost_of_today_in_the_footer_stays_recorded() {
     });
     assert_eq!(feature.today_cost().as_deref(), Some("$1.50"));
 }
+
+mod analysis_tests;
 
 mod filter_tests;
 

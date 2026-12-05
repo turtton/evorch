@@ -1,4 +1,4 @@
-//! The one filter of the Usage tab: what the Overview, the Breakdown and the Live view
+//! The one filter of the Usage tab: what the Overview, the Analysis, the Request events and the Live view
 //! count. It is chosen with `+ Filter`, shown as chips that each remove their condition,
 //! and kept while the tab is switched. The conditions go to the core by id; a name is
 //! only resolved here, for display.
