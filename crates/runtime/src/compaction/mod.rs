@@ -4,6 +4,7 @@ pub(crate) mod estimator;
 pub(crate) mod idle;
 pub(crate) mod policy;
 pub(crate) mod progress;
+pub(crate) mod sdk_result_section;
 pub(crate) mod summary;
 
 #[cfg(test)]
