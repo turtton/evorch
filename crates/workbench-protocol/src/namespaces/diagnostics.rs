@@ -51,8 +51,8 @@ pub use usage::{
 mod usage_analysis;
 pub use usage_analysis::{
     GetUsageAnalysis, MAX_ANALYSIS_GROUPS, MAX_ANALYSIS_MATRIX_COLUMNS, MAX_ANALYSIS_MATRIX_ROWS,
-    MAX_ANALYSIS_SERIES, UsageAnalysis, UsageGroup, UsageGroupKey, UsageGroups, UsageMatrix,
-    UsageModelDays, UsageModelGroups,
+    MAX_ANALYSIS_SERIES, MAX_ANALYSIS_SERIES_DAYS, UsageAnalysis, UsageGroup, UsageGroupKey,
+    UsageGroups, UsageMatrix, UsageModelDays, UsageModelGroups,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];

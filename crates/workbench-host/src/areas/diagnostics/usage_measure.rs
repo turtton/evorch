@@ -195,6 +195,18 @@ fn seed(path: &std::path::Path, rows: i64) {
         [],
     )
     .unwrap();
+    // The canonical ownership the reads resolve a run's thread and project from (run to
+    // thread to project), which each distinct run costs a lookup of.
+    tx.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < 300) \
+         INSERT INTO threads (thread_id, project_id, project_root, created_at_ns, updated_at_ns, \
+             source) \
+         SELECT 'thread-' || i, 'project-' || (i % 5), '/registered', 0, 0, 'host' FROM n; \
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < 2000) \
+         INSERT INTO thread_runs (run_id, thread_id, root_run_id, depth) \
+         SELECT 'run-' || i, 'thread-' || (i % 300), 'run-' || i, 0 FROM n;",
+    )
+    .unwrap();
     // The roll-up of the same period: one row per day, model and role.
     let today_number = day_number(&today).unwrap();
     for back in 0..RANGE_DAYS {

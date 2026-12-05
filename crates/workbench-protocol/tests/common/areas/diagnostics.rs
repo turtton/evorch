@@ -192,7 +192,7 @@ pub fn samples() -> AreaSamples {
                         "omitted": 0, "omitted_totals": totals()},
                     "roles": {"groups": [], "omitted": 0, "omitted_totals": totals()},
                     "purposes": {"groups": [], "omitted": 0, "omitted_totals": totals()},
-                    "model_days": [{"model": {"provider": "openai", "model": "gpt"},
+                    "model_days_from": "2026-01-05", "model_days": [{"model": {"provider": "openai", "model": "gpt"},
                         "days": [{"day": "2026-01-07", "totals": priced_totals()}]}],
                     "matrix": {"projects": [{"value": "project-1"}, "unknown"],
                         "models": [{"provider": "openai", "model": "gpt"}],

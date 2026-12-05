@@ -129,6 +129,7 @@ fn analysis() -> UsageAnalysis {
         roles: groups(vec![]),
         purposes: groups(vec![]),
         model_days,
+        model_days_from: "2026-10-14".into(),
         matrix: UsageMatrix {
             projects: vec![UsageGroupKey::Value("proj".into()), UsageGroupKey::Unknown],
             models: ["m1", "m2", "m3", "m4", "m5", "m6"]
@@ -421,4 +422,44 @@ fn the_older_days_note_and_the_price_note_say_what_is_left_out() {
         data.table_note(Dimension::Day, &names).as_deref(),
         Some("12 older days are not shown.")
     );
+}
+
+#[test]
+fn the_trend_draws_only_the_days_the_series_cover() {
+    let mut cut = analysis();
+    cut.model_days_from = "2026-10-15".into();
+    for series in &mut cut.model_days {
+        series.days.retain(|day| day.day.as_str() >= "2026-10-15");
+    }
+    let data = AnalysisData::new(cut, CostBasis::Recorded);
+    assert_eq!(
+        data.trend_first.map(|day| day.to_string()).as_deref(),
+        Some("2026-10-15")
+    );
+    assert!(data.trend.iter().all(|series| series.days.len() == 1));
+    let drawn: u64 = data
+        .trend
+        .iter()
+        .map(|series| series.days[0].requests)
+        .sum();
+    assert_eq!(
+        drawn, 3,
+        "the one day drawn is whole: its models and Other models"
+    );
+}
+
+#[test]
+fn a_column_ranks_by_its_total_including_the_projects_that_are_not_rows() {
+    let cache = Cache::default();
+    let names = Names(&cache);
+    let mut data = analysis();
+    // m1 and m2 have the same cost in the two project rows; the projects that are not rows
+    // spent a lot on m2.
+    let width = data.matrix.width();
+    let mut other = vec![UsageTotals::default(); width];
+    other[1] = totals(1, 9_000, 9_000);
+    data.matrix.other_projects = other;
+    data.matrix.projects_omitted = 1;
+    let view = AnalysisData::new(data, CostBasis::Recorded).matrix_view(&names);
+    assert_eq!(view.columns[0], "m2", "{:?}", view.columns);
 }

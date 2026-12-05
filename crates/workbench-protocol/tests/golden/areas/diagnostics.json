@@ -767,6 +767,7 @@
               }
             }
           ],
+          "model_days_from": "2026-01-05",
           "models": {
             "models": [
               {

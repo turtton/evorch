@@ -460,6 +460,14 @@ fn a_range_without_requests_says_so_in_the_legacy_words() {
 }
 
 fn keep_usage_at(feature: &mut DiagnosticsFeature, now: Instant) -> Vec<FeatureAction> {
+    drive(feature, |feature, ctx| feature.keep_usage(ctx, now))
+}
+
+/// Runs one pass of `feature` outside a screen and returns what it asked.
+fn drive(
+    feature: &mut DiagnosticsFeature,
+    pass: impl FnOnce(&mut DiagnosticsFeature, &mut FeatureContext<'_>),
+) -> Vec<FeatureAction> {
     let capabilities = [Capability::Queries];
     let cache = Cache::default();
     let selection = Selection::default();
@@ -475,7 +483,7 @@ fn keep_usage_at(feature: &mut DiagnosticsFeature, now: Instant) -> Vec<FeatureA
         },
         frame: &mut frame,
     };
-    feature.keep_usage(&mut ctx, now);
+    pass(feature, &mut ctx);
     frame.actions
 }
 

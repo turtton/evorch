@@ -5,9 +5,9 @@ use workbench_protocol::{
     ids::{OperationId, RunId, ThreadId},
     namespaces::diagnostics::{
         DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, GetRunUsage,
-        GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage, MAX_QUOTA_WINDOW_USAGES,
-        MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome, UsageChange, UsageFilter,
-        UsageRange, UsageTotals,
+        GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage, MAX_ANALYSIS_SERIES_DAYS,
+        MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, ReadOutcome,
+        UsageChange, UsageDay, UsageFilter, UsageModelDays, UsageModelRef, UsageRange, UsageTotals,
     },
     operation::{OperationState, OperationView},
     wire::Revision,
@@ -330,7 +330,7 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
             "providers": groups, "projects": groups, "threads": groups, "roles": groups,
             "purposes": groups,
             "models": {"models": [], "omitted": 0, "omitted_totals": totals},
-            "model_days": [], "matrix": {"projects": ["unknown"], "models": [],
+            "model_days": [], "model_days_from": "", "matrix": {"projects": ["unknown"], "models": [],
                 "cells": [totals], "other_projects": [],
                 "projects_omitted": 0, "models_omitted": 0}}))
         .unwrap()
@@ -359,6 +359,27 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
     crowded.validate().unwrap();
     crowded.threads.groups.push(group(UsageGroupKey::RolledUp));
     assert!(crowded.validate().is_err());
+    let mut windowed = analysis();
+    windowed.model_days = vec![UsageModelDays {
+        model: UsageModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+        },
+        days: vec![
+            UsageDay {
+                day: "2026-01-07".into(),
+                totals: analysis().totals,
+            };
+            MAX_ANALYSIS_SERIES_DAYS
+        ],
+    }];
+    windowed.validate().unwrap();
+    let one_more = windowed.model_days[0].days[0].clone();
+    windowed.model_days[0].days.push(one_more);
+    assert!(
+        windowed.validate().is_err(),
+        "a series covers a bounded window, so that the answer fits one frame"
+    );
     let mut long = analysis();
     long.projects.groups = vec![group(UsageGroupKey::Value("p".repeat(10_000)))];
     assert!(long.validate().is_err());

@@ -754,6 +754,9 @@ impl DiagnosticsFeature {
     fn analysis_body(&mut self, ui: &mut egui::Ui, ctx: &FeatureContext<'_>) {
         if let Phase::Failed(text) = self.analysis_read.phase() {
             crate::theme::widgets::reason_label(ui, crate::theme::tokens::palette().ERROR_FG, text);
+            if ui.small_button("Retry").clicked() {
+                self.analysis_due = true;
+            }
         }
         let Some(data) = &self.analysis else {
             if *self.analysis_read.phase() == Phase::Waiting {
@@ -1155,6 +1158,7 @@ impl Feature for DiagnosticsFeature {
                     self.analysis_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    self.choices.observe_day(&analysis.to_day);
                     self.analysis = Some(AnalysisData::new(analysis, self.basis));
                 }
             }

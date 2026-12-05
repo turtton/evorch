@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::Ui;
 use workbench_protocol::namespaces::diagnostics::{
-    UsageAnalysis, UsageGroupKey, UsageGroups, UsageModelRef, UsageTotals,
+    THREAD_USAGE_DAYS, UsageAnalysis, UsageGroupKey, UsageGroups, UsageModelRef, UsageTotals,
 };
 
 use super::usage::{
@@ -151,6 +151,8 @@ pub(super) struct AnalysisData {
     filled: Vec<(LocalDay, UsageTotals)>,
     days: Vec<(LocalDay, UsageCells)>,
     trend: Vec<CostSeries>,
+    /// The first day of `trend`: the series cover the newest days only.
+    trend_first: Option<LocalDay>,
     /// Model names several providers have, which are then written with their provider.
     shared_names: BTreeSet<String>,
 }
@@ -208,6 +210,7 @@ impl AnalysisData {
             first: filled.first().map(|(day, _)| *day),
             days: Vec::new(),
             trend: Vec::new(),
+            trend_first: None,
             filled,
             listed,
             basis,
@@ -231,7 +234,7 @@ impl AnalysisData {
             .iter()
             .map(|(day, totals)| (*day, cells_on(totals, self.basis)))
             .collect();
-        self.trend = self.trend_series();
+        (self.trend, self.trend_first) = self.trend_series();
     }
 
     fn model_name(&self, model: &UsageModelRef) -> String {
@@ -257,9 +260,24 @@ impl AnalysisData {
         cells_on(&self.analysis.totals, self.basis)
     }
 
+    /// Whether a day of the series has a cost that is a lower bound or unknown, which the
+    /// bars draw at what is known.
+    fn trend_unpriced(&self) -> bool {
+        self.trend
+            .iter()
+            .flat_map(|series| &series.days)
+            .any(|cells| cells.lower_bound || cells.cost_unknown)
+    }
+
     /// The daily cost of the five models that lead on the basis in use, and of every other
     /// model together, one entry per day of the period.
-    fn trend_series(&self) -> Vec<CostSeries> {
+    fn trend_series(&self) -> (Vec<CostSeries>, Option<LocalDay>) {
+        // The core lists each series over the newest days only, ranked over those days; the
+        // chart draws that window, so that no day is drawn with a model missing from it.
+        let start = LocalDay::parse(&self.analysis.model_days_from)
+            .and_then(|from| self.filled.iter().position(|(day, _)| *day >= from))
+            .unwrap_or(0);
+        let window = &self.filled[start..];
         let mut ranked: Vec<(String, UsageTotals, BTreeMap<LocalDay, &UsageTotals>)> = self
             .analysis
             .model_days
@@ -280,15 +298,11 @@ impl AnalysisData {
             cost_order(self.basis, (&left.0, &left.1), (&right.0, &right.1))
         });
         ranked.truncate(TOP);
-        let mut rest: Vec<UsageTotals> = self
-            .filled
-            .iter()
-            .map(|(_, totals)| totals.clone())
-            .collect();
+        let mut rest: Vec<UsageTotals> = window.iter().map(|(_, totals)| totals.clone()).collect();
         let mut series: Vec<CostSeries> = Vec::new();
         for (index, (label, _, by_day)) in ranked.iter().enumerate() {
-            let mut cells = Vec::with_capacity(self.filled.len());
-            for ((day, _), rest) in self.filled.iter().zip(rest.iter_mut()) {
+            let mut cells = Vec::with_capacity(window.len());
+            for ((day, _), rest) in window.iter().zip(rest.iter_mut()) {
                 let totals = by_day.get(day).copied().cloned().unwrap_or_default();
                 *rest = subtract(rest, &totals);
                 cells.push(cells_on(&totals, self.basis));
@@ -310,7 +324,7 @@ impl AnalysisData {
                 days: other,
             });
         }
-        series
+        (series, window.first().map(|(day, _)| *day))
     }
 
     fn groups_listing(
@@ -456,10 +470,10 @@ impl AnalysisData {
         }
         for entry in special {
             let (color, hint) = match entry.kind {
-                Kind::RolledUp => (palette().OVERLAY, ROLLED_UP_HINT),
-                _ => (palette().BORDER, unknown_hint(dimension)),
+                Kind::RolledUp => (palette().OVERLAY, rolled_up_hint()),
+                _ => (palette().BORDER, unknown_hint(dimension).to_owned()),
             };
-            rows.push(row(entry, color, Some(hint.to_owned())));
+            rows.push(row(entry, color, Some(hint)));
         }
         rows
     }
@@ -553,7 +567,7 @@ impl AnalysisData {
             .iter()
             .any(|entry| entry.kind == Kind::RolledUp)
         {
-            notes.push(format!("Rolled up: {ROLLED_UP_HINT}"));
+            notes.push(format!("Rolled up: {}", rolled_up_hint()));
         }
         (!notes.is_empty()).then(|| notes.join(" "))
     }
@@ -579,9 +593,12 @@ impl AnalysisData {
         };
         let mut columns: Vec<usize> = (0..matrix.models.len()).collect();
         columns.sort_by_key(|&column| {
-            let parts: Vec<&UsageTotals> = (0..matrix.projects.len())
+            // The cells of the projects that are not rows count as much as the rows, so that the
+            // order of the columns is the order of their totals.
+            let mut parts: Vec<&UsageTotals> = (0..matrix.projects.len())
                 .map(|row| cell(row, column))
                 .collect();
+            parts.extend(matrix.other_projects.get(column));
             std::cmp::Reverse(cost(&sum_of(&parts)))
         });
         let has_other_column = matrix.models_omitted > 0
@@ -653,7 +670,12 @@ impl AnalysisData {
     }
 }
 
-const ROLLED_UP_HINT: &str = "requests of days the roll-up already folded; a rolled-up day keeps no thread, so they cannot be attributed to one.";
+/// What Rolled up holds: what no named thread owns although it is counted.
+fn rolled_up_hint() -> String {
+    format!(
+        "requests of days the roll-up already folded, and retained detail older than {THREAD_USAGE_DAYS} days; neither can be attributed to a thread."
+    )
+}
 
 const fn unknown_hint(dimension: Dimension) -> &'static str {
     match dimension {
@@ -721,7 +743,24 @@ pub(super) fn render_charts(
                 "Top models by day",
                 "Cost per day of the five dearest models; the other models are summed as Other models",
             );
-            usage_widgets::model_cost_chart(ui, "core-usage-analysis-models", first, &data.trend);
+            if let Some(from) = data.trend_first {
+                usage_widgets::model_cost_chart(
+                    ui,
+                    "core-usage-analysis-models",
+                    from,
+                    &data.trend,
+                );
+                if data.trend_first != data.first {
+                    ui.label(muted(format!(
+                        "The models are listed for the newest days only, from {from}; older days are in the totals."
+                    )));
+                }
+                if data.trend_unpriced() {
+                    ui.label(muted(
+                        "A model's day with an unknown or partial price is drawn at its known cost (marked * on hover).",
+                    ));
+                }
+            }
         };
         let cache = |ui: &mut Ui| {
             section(

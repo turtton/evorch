@@ -403,3 +403,178 @@ fn what_is_outside_the_matrix_is_folded_not_dropped() {
     assert_eq!(sum(cells), plain(&analysis.totals));
     analysis.validate().unwrap();
 }
+
+fn long(prefix: &str, n: usize) -> String {
+    format!("{prefix}{n:04}{}", "x".repeat(240))
+}
+
+/// The largest question the reduction can answer: the longest period of days, many more
+/// projects, threads, roles, purposes and models than are listed, names at their longest, and
+/// costs that rank the models differently by each basis.
+fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
+    let models: Vec<String> = (0..60).map(|n| long("model", n)).collect();
+    let mut requests = Vec::new();
+    for back in 0..400_u32 {
+        let day = format!("2025-{:02}-{:02}", 1 + back / 28 % 12, 1 + back % 28);
+        for (index, model) in models.iter().enumerate() {
+            let n = (back as usize * 7 + index) % 100;
+            let mut one = request(&Row {
+                day: &day,
+                model,
+                project: None,
+                thread: None,
+                role: None,
+                recorded_micro_usd: 1_000 + ((index * 37) % 61) as u64 * 1_000,
+            });
+            one.project_id = Some(long("project", n));
+            one.thread_id = Some(long("thread", n));
+            one.record.role = Some(long("role", n));
+            one.record.purpose = Some(long("purpose", n));
+            one.record.profile = Some("main".into());
+            one.record.input_tokens = 10_000_000_000 + ((index * 53) % 59) as u64 * 100_000_000;
+            one.record.output_tokens = 1_000_000_000;
+            one.record.cache_read_tokens = 4_000_000_000;
+            one.record.model = if index % 2 == 0 {
+                "m-a".into()
+            } else {
+                "m-b".into()
+            };
+            one.record.model.push_str(&model[..200]);
+            requests.push(one);
+        }
+    }
+    (requests, Vec::new())
+}
+
+// Given: the widest question / When: its answer is framed as the core sends it
+// Then: it fits the default frame, so no client is disconnected by a large ledger
+#[test]
+fn the_widest_answer_fits_one_wire_frame() {
+    use workbench_protocol::{
+        envelope::{ReplyEnvelope, ReplyPayload, ReplyResult, ServerFrame},
+        framing::encode_frame,
+        ids::RequestId,
+        limits::DEFAULT_FRAME_BYTES,
+        namespaces::diagnostics::{DiagnosticsReply, ReadOutcome},
+        operation::{OperationState, OperationView},
+        queries::QueryReply,
+        wire::Revision,
+    };
+    let (requests, daily) = widest();
+    let analysis = analyse(
+        UsageRange::AllTime,
+        "2024-01-01",
+        "2026-01-07",
+        (&requests, &daily),
+        &pricing(),
+        &Resolved::all(),
+    );
+    analysis.validate().unwrap();
+    let frame = ServerFrame::Reply(ReplyEnvelope {
+        request_id: RequestId::new("request").unwrap(),
+        result: ReplyResult::Success(ReplyPayload::Query(QueryReply::Diagnostics(
+            DiagnosticsReply::UsageAnalysis(Box::new(ReadOutcome {
+                operation: OperationView {
+                    operation_id: workbench_protocol::ids::OperationId::new("operation").unwrap(),
+                    state: OperationState::Ready,
+                    revision: Revision(1),
+                    result: None,
+                },
+                data: Some(analysis),
+            })),
+        ))),
+    });
+    encode_frame(&frame, DEFAULT_FRAME_BYTES).expect("the widest analysis fits one frame");
+}
+
+fn analysed_all(requests: &[UsageRequestRow]) -> UsageAnalysis {
+    read(requests, &[]).0
+}
+
+// Given: detail on both sides of a thread's window, which is the last 90 local days (today
+//        2026-01-07, so from 2025-10-10) / When: it is analysed with no thread filter
+// Then: the day before the window is counted but belongs to no named thread, the first day of
+//       the window and today belong to theirs
+#[test]
+fn a_named_thread_owns_the_detail_from_the_first_day_of_its_window() {
+    let row = |day, thread| {
+        request(&Row {
+            day,
+            model: "m-a",
+            project: Some("p1"),
+            thread: Some(thread),
+            role: None,
+            recorded_micro_usd: 1_000,
+        })
+    };
+    let analysis = analysed_all(&[
+        row("2025-10-09", "t-old"),
+        row("2025-10-10", "t-edge"),
+        row(TODAY, "t-new"),
+    ]);
+    assert_eq!(analysis.totals.requests, 3);
+    let requests_of = |key: UsageGroupKey| {
+        analysis
+            .threads
+            .groups
+            .iter()
+            .find(|group| group.key == key)
+            .map(|group| group.totals.requests)
+    };
+    let named = |name: &str| UsageGroupKey::Value(name.to_owned());
+    assert_eq!(requests_of(UsageGroupKey::RolledUp), Some(1));
+    assert_eq!(requests_of(named("t-old")), None);
+    assert_eq!(requests_of(named("t-edge")), Some(1));
+    assert_eq!(requests_of(named("t-new")), Some(1));
+    assert_eq!(requests_of(UsageGroupKey::Unknown), None);
+    adds_up(&analysis.threads, &analysis.totals);
+}
+
+// Given: 150 days of usage whose dearest model was used only in the oldest 30
+// When: it is analysed
+// Then: the series cover the newest 120 days and say where they start, they are ranked over
+//       those days (the old model is not among them), and the days still list all 150
+#[test]
+fn the_series_cover_the_newest_days_and_lead_by_what_those_days_hold() {
+    let today = day_number(TODAY).unwrap();
+    let mut requests = Vec::new();
+    for back in 0..150 {
+        let day = day_label(today - back);
+        let row = |model, cost| {
+            request(&Row {
+                day: &day,
+                model,
+                project: None,
+                thread: None,
+                role: None,
+                recorded_micro_usd: cost,
+            })
+        };
+        requests.push(row("m-a", 1_000));
+        if back < 120 {
+            requests.push(row("m-b", 2_000));
+        } else {
+            requests.push(row("m-old", 1_000_000));
+        }
+    }
+    let analysis = analysed_all(&requests);
+    assert_eq!(analysis.days.len(), 150);
+    assert_eq!(analysis.model_days_from, day_label(today - 119));
+    let listed: Vec<&str> = analysis
+        .model_days
+        .iter()
+        .map(|series| series.model.model.as_str())
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.contains(&"m-a") && listed.contains(&"m-b"));
+    for series in &analysis.model_days {
+        assert_eq!(series.days.len(), 120);
+        assert!(
+            series
+                .days
+                .iter()
+                .all(|day| day.day >= analysis.model_days_from)
+        );
+    }
+    analysis.validate().unwrap();
+}

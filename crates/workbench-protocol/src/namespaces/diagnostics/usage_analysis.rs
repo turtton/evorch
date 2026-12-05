@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_ANALYSIS_GROUPS: usize = 64;
 /// Most models whose daily cost an analysis lists.
 pub const MAX_ANALYSIS_SERIES: usize = 12;
+/// Most days of each model's daily cost: the newest ones. A full period of 400 days for every
+/// series would not fit one wire frame, so the series cover a shorter window (`model_days_from`).
+pub const MAX_ANALYSIS_SERIES_DAYS: usize = 120;
 /// Most projects (rows) and models (columns) of the Project x Model cells, each without
 /// the fold-in of the rest.
 pub const MAX_ANALYSIS_MATRIX_ROWS: usize = 24;
@@ -140,8 +143,12 @@ pub struct UsageAnalysis {
     pub roles: UsageGroups,
     pub purposes: UsageGroups,
     /// The daily cost of the models that rank first by either cost, at most
-    /// [`MAX_ANALYSIS_SERIES`], only the days that the `days` above list.
+    /// [`MAX_ANALYSIS_SERIES`], over the newest at most [`MAX_ANALYSIS_SERIES_DAYS`] days that
+    /// the `days` above list (only the days a model was used on).
     pub model_days: Vec<UsageModelDays>,
+    /// The first day the series cover: the oldest of those days. Older days are in `days` only,
+    /// so a client says that the series start here instead of drawing them as zero.
+    pub model_days_from: String,
     pub matrix: UsageMatrix,
     /// As in the summary: what a thread filter leaves out.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -185,10 +192,11 @@ impl UsageAnalysis {
             check_line("model", &model.model, MAX_NAME_BYTES, true)?;
         }
         check_count("model_days", self.model_days.len(), MAX_ANALYSIS_SERIES)?;
+        check_line("model_days_from", &self.model_days_from, 16, true)?;
         for series in &self.model_days {
             check_line("provider", &series.model.provider, MAX_NAME_BYTES, true)?;
             check_line("model", &series.model.model, MAX_NAME_BYTES, true)?;
-            check_count("model days", series.days.len(), super::MAX_USAGE_DAYS)?;
+            check_count("model days", series.days.len(), MAX_ANALYSIS_SERIES_DAYS)?;
             for day in &series.days {
                 check_line("day", &day.day, 16, false)?;
             }

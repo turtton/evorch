@@ -117,6 +117,7 @@ fn analysis_from(summary: UsageSummary) -> UsageAnalysis {
                 }
             })
             .collect(),
+        model_days_from: summary.from_day.clone(),
         matrix: UsageMatrix {
             projects: vec![UsageGroupKey::Value("alpha".into()), UsageGroupKey::Unknown],
             models: models
@@ -482,4 +483,96 @@ fn the_hover_of_the_newest_day_fits_at_the_right_edge() {
         shape.1
     );
     capture(&mut screen, "hover-edge");
+}
+
+fn keep_analysis_at(feature: &mut DiagnosticsFeature, now: Instant) -> Vec<FeatureAction> {
+    drive(feature, |feature, ctx| feature.keep_analysis(ctx, now))
+}
+
+// Given: an answered analysis / When: passes run before, at and after the refresh time
+// Then: it is read anew at it, and neither asked again nor woken for while that read waits
+#[test]
+fn the_open_analysis_reads_its_period_again_every_thirty_seconds() {
+    let mut feature = DiagnosticsFeature::default();
+    let t0 = Instant::now();
+    let first = keep_analysis_at(&mut feature, t0);
+    assert_eq!(first.len(), 1);
+    assert_eq!(feature.analysis_refresh_in(t0), None);
+    let get = analysis_of(&first[0]).clone();
+    feature.reply(first[0].tag, analysis_reply(&get, small_summary(get.range)));
+    assert_eq!(feature.analysis_refresh_in(t0), Some(USAGE_REFRESH));
+
+    let before = t0 + USAGE_REFRESH - Duration::from_millis(1);
+    assert!(keep_analysis_at(&mut feature, before).is_empty());
+    let refreshed = keep_analysis_at(&mut feature, t0 + USAGE_REFRESH);
+    assert_eq!(refreshed.len(), 1);
+    assert_ne!(analysis_of(&refreshed[0]).operation_id, get.operation_id);
+    let late = t0 + USAGE_REFRESH * 3;
+    assert!(keep_analysis_at(&mut feature, late).is_empty());
+    assert_eq!(feature.analysis_refresh_in(late), None);
+}
+
+// Given: an analysis asked for one period / When: the period changes before the answer comes
+// Then: the late answer is not drawn under the new period
+#[test]
+fn an_answer_of_an_earlier_question_is_not_drawn() {
+    let mut feature = DiagnosticsFeature::default();
+    let t0 = Instant::now();
+    let old = keep_analysis_at(&mut feature, t0);
+    let get = analysis_of(&old[0]).clone();
+    feature.counting_changed();
+    feature.reply(old[0].tag, analysis_reply(&get, small_summary(get.range)));
+    assert!(
+        feature.analysis.is_none(),
+        "the old question's answer is dropped"
+    );
+    let again = keep_analysis_at(&mut feature, t0);
+    assert_eq!(again.len(), 1, "the new question is asked once");
+    assert_ne!(analysis_of(&again[0]).operation_id, get.operation_id);
+}
+
+// Given: choices held for one day / When: an analysis answers for the next day
+// Then: the choices are asked again, and only they
+#[test]
+fn a_new_day_in_the_analysis_asks_the_filter_choices_again() {
+    let mut feature = DiagnosticsFeature::default();
+    feature
+        .choices
+        .adopt(UsageRange::Last7Days, "2026-10-20", &Default::default());
+    let t0 = Instant::now();
+    let asks = keep_analysis_at(&mut feature, t0);
+    let get = analysis_of(&asks[0]).clone();
+    assert!(drive(&mut feature, |feature, ctx| feature.keep_choices(ctx)).is_empty());
+    let mut next = small_summary(get.range);
+    next.to_day = "2026-10-21".into();
+    feature.reply(asks[0].tag, analysis_reply(&get, next));
+    let choices = drive(&mut feature, |feature, ctx| feature.keep_choices(ctx));
+    assert_eq!(choices.len(), 1);
+    assert_eq!(summary_of(&choices[0]).range, UsageRange::Last7Days);
+    assert!(summary_of(&choices[0]).filter.is_empty());
+}
+
+// Given: a refused analysis / When: Retry is pressed
+// Then: it is asked again at once
+#[test]
+fn a_failed_analysis_can_be_retried_by_hand() {
+    let mut screen = plain();
+    let first = asked(&mut screen);
+    let get = summary_of(&first[1]).clone();
+    answer(
+        &mut screen,
+        first[1].tag,
+        usage(&get, OperationState::Ready, 0),
+    );
+    let (mut screen, asks) = open_analysis(screen);
+    let refusal = FeatureReply::Query(Err(FeatureError::new("analysis unavailable")));
+    answer(&mut screen, asks[0].tag, refusal);
+    screen.get_by_role_and_label(Role::Button, "Retry").click();
+    steps(&mut screen);
+    let again = asked(&mut screen);
+    assert_eq!(again.len(), 1);
+    assert_ne!(
+        analysis_of(&again[0]).operation_id,
+        analysis_of(&asks[0]).operation_id
+    );
 }

@@ -2084,3 +2084,49 @@ fn the_analysis_follows_the_run_ownership_and_counts_what_the_summary_counts() {
     );
     assert_eq!(requests_in(&under_p1.projects, &value("p2")), None);
 }
+
+// Given: a ledger that keeps detail more than 90 days (365, and 0: never rolls up)
+// When: the analysis is read whole, and under a thread
+// Then: no named thread owns detail older than 90 local days, with or without a thread filter:
+//       that detail is counted in the totals and under Rolled up, and a thread's figures are the
+//       same in both reads
+#[test]
+fn a_named_thread_owns_the_last_ninety_days_in_the_analysis_with_or_without_a_filter() {
+    for retention in [365, 0] {
+        let w = filtered_world_keeping(retention);
+        let all = analysed(&w, "analysis-all", UsageFilter::default());
+        assert_eq!(all.totals.requests, 6, "retention {retention}: all detail");
+        let thread = |name: &str| UsageGroupKey::Value(name.to_owned());
+        assert_eq!(requests_in(&all.threads, &thread("t")), Some(2));
+        assert_eq!(requests_in(&all.threads, &thread("other")), Some(1));
+        assert_eq!(
+            requests_in(&all.threads, &UsageGroupKey::RolledUp),
+            Some(2),
+            "old-1 and old-2 are older than a thread's window"
+        );
+        let counted: u64 = all
+            .threads
+            .groups
+            .iter()
+            .map(|group| group.totals.requests)
+            .sum::<u64>()
+            + all.threads.omitted_totals.requests;
+        assert_eq!(counted, all.totals.requests);
+
+        let under_t = analysed(
+            &w,
+            "analysis-t",
+            only(|f| f.thread = Some(ThreadId::new("t").unwrap())),
+        );
+        assert_eq!(under_t.totals.requests, 2);
+        assert_eq!(
+            requests_in(&under_t.threads, &thread("t")),
+            requests_in(&all.threads, &thread("t")),
+            "the same thread, the same figures"
+        );
+        assert_eq!(
+            requests_in(&under_t.threads, &UsageGroupKey::RolledUp),
+            None
+        );
+    }
+}

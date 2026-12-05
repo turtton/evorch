@@ -10,8 +10,8 @@
 //! dimension lists the groups that rank first by either, plus `Unknown` and `RolledUp`
 //! whenever they hold anything, and folds all others into one `omitted_totals`.
 use super::{
-    CurrentPricer, add_daily, add_request, consistent_rows, earlier, first_day, first_line, merge,
-    usage_filter::Resolved,
+    CurrentPricer, add_daily, add_request, consistent_rows, day_label, day_number, earlier,
+    first_day, first_line, merge, usage_filter::Resolved,
 };
 use crate::queries::storage_error;
 use recorder::pricing::UsagePricing;
@@ -23,9 +23,10 @@ use storage::{
 use workbench_protocol::{
     errors::WorkbenchError,
     namespaces::diagnostics::{
-        MAX_ANALYSIS_MATRIX_COLUMNS, MAX_ANALYSIS_MATRIX_ROWS, MAX_USAGE_DAYS, UsageAnalysis,
-        UsageDay, UsageFilter, UsageGroup, UsageGroupKey, UsageGroups, UsageMatrix, UsageModel,
-        UsageModelDays, UsageModelGroups, UsageModelRef, UsageRange, UsageTotals,
+        MAX_ANALYSIS_MATRIX_COLUMNS, MAX_ANALYSIS_MATRIX_ROWS, MAX_ANALYSIS_SERIES_DAYS,
+        MAX_USAGE_DAYS, THREAD_USAGE_DAYS, UsageAnalysis, UsageDay, UsageFilter, UsageGroup,
+        UsageGroupKey, UsageGroups, UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups,
+        UsageModelRef, UsageRange, UsageTotals,
     },
 };
 
@@ -280,6 +281,11 @@ fn analyse(
     pricing: &UsagePricing,
     filter: &Resolved,
 ) -> UsageAnalysis {
+    // A thread owns the retained detail of the last `THREAD_USAGE_DAYS` days only, the same
+    // window a thread filter counts in, whether or not one is set: older detail is still
+    // counted (in the totals and at its own price) but is not attributed to a named thread.
+    let thread_floor =
+        day_number(today).map(|today| day_label(today - i64::from(THREAD_USAGE_DAYS) + 1));
     let mut pricer = CurrentPricer::new(pricing);
     let mut sums = Sums {
         totals: UsageTotals {
@@ -307,7 +313,14 @@ fn analyse(
                 provider: &record.provider,
                 model: &record.model,
                 project: optional(row.project_id.as_deref()),
-                thread: optional(row.thread_id.as_deref()),
+                thread: if thread_floor
+                    .as_deref()
+                    .is_some_and(|floor| row.day.as_str() < floor)
+                {
+                    Key::RolledUp
+                } else {
+                    optional(row.thread_id.as_deref())
+                },
                 role: optional(record.role.as_deref()),
                 purpose: optional(record.purpose.as_deref()),
             },
@@ -354,7 +367,9 @@ fn finish(
     let days_omitted = days_total.saturating_sub(MAX_USAGE_DAYS);
     let mut days: Vec<(&str, UsageTotals)> = sums.days.into_iter().collect();
     days.drain(..days_omitted);
-    let oldest_listed = days.first().map(|(day, _)| *day);
+    let oldest_listed = days
+        .get(days.len().saturating_sub(MAX_ANALYSIS_SERIES_DAYS))
+        .map(|(day, _)| *day);
 
     let models = sorted(sums.models);
     let project_items = sorted(sums.projects);
@@ -362,9 +377,18 @@ fn finish(
         .into_iter()
         .map(|index| project_items[index].0)
         .collect();
-    let series: Vec<Model<'_>> = select(&models, SERIES_PER_COST, |_| false)
+    // The series are ranked over the days they cover, which are the days the chart draws, so
+    // that the models listed are the ones that lead in what is shown.
+    let mut in_window: HashMap<Model<'_>, UsageTotals> = HashMap::new();
+    for ((provider, model, day), totals) in &sums.model_days {
+        if oldest_listed.is_none_or(|oldest| *day >= oldest) {
+            merge(in_window.entry((provider, model)).or_default(), totals);
+        }
+    }
+    let windowed = sorted(in_window);
+    let series: Vec<Model<'_>> = select(&windowed, SERIES_PER_COST, |_| false)
         .into_iter()
-        .map(|index| models[index].0)
+        .map(|index| windowed[index].0)
         .collect();
     let matrix_columns: Vec<Model<'_>> = select(&models, MATRIX_COLUMNS_PER_COST, |_| false)
         .into_iter()
@@ -445,6 +469,9 @@ fn finish(
                 })
             })
             .collect(),
+        model_days_from: oldest_listed
+            .map(|day| first_line(day, 16))
+            .unwrap_or_default(),
         matrix,
         rolled_up_requests_excluded,
         older_requests_excluded,
