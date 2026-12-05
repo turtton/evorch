@@ -238,7 +238,7 @@ impl ClaudeAgentSdkClient {
             after: &after,
             open_batch,
             seal: facts.seal,
-            reasons: facts.reasons,
+            provenance: facts.provenance,
         };
         stage(&step, launchable, reservation, taken, Some(summary), proc).await
     }
@@ -265,17 +265,17 @@ struct SummaryFacts<'a> {
     checkpoint: &'a str,
     /// The calls of the wait the run was sealed on, for a restart's summary.
     seal: Option<&'a [String]>,
-    reasons: Vec<String>,
+    provenance: hub::Provenance,
 }
 
 impl<'a> SummaryFacts<'a> {
     fn of(boundary: &'a SdkBoundary) -> Result<Self, ProviderError> {
-        let (mut checkpoint, mut seal, mut restart) = (None, None, false);
+        let (mut checkpoint, mut seal, mut restart) = (None, None, None);
         for fact in boundary.facts() {
             match fact {
                 BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
                 BoundaryFact::Seal { calls } if !calls.is_empty() => seal = Some(calls.as_slice()),
-                BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => restart = true,
+                BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => restart = Some(fact),
                 BoundaryFact::Seal { .. } | BoundaryFact::Member { .. } => {
                     return Err(unavailable(
                         "only a host compaction or the restart of a sealed tool wait can replace a session's history in this build",
@@ -286,7 +286,7 @@ impl<'a> SummaryFacts<'a> {
         let checkpoint = checkpoint.ok_or_else(|| {
             unavailable("a summary boundary names the checkpoint the host committed")
         })?;
-        if restart != seal.is_some() {
+        if restart.is_some() != seal.is_some() {
             return Err(unavailable(
                 "a sealed tool wait is summarized only at the restart that found it, and a restart only for its sealed wait in this build",
             ));
@@ -294,11 +294,15 @@ impl<'a> SummaryFacts<'a> {
         Ok(Self {
             checkpoint,
             seal,
-            reasons: boundary
-                .kinds()
-                .into_iter()
-                .map(|kind| kind.as_str().to_owned())
-                .collect(),
+            provenance: hub::Provenance {
+                reasons: boundary
+                    .kinds()
+                    .into_iter()
+                    .map(|kind| kind.as_str().to_owned())
+                    .collect(),
+                old_build: restart.and_then(|fact| fact.old_build.clone()),
+                new_build: restart.and_then(|fact| fact.new_build.clone()),
+            },
         })
     }
 }
@@ -1381,17 +1385,33 @@ async fn start_unsent(
     .await?;
     let key = intent.key.clone();
     let boundary_id = intent.boundary_id.clone();
-    let reasons = named.map_or_else(
-        || vec!["compaction".to_owned()],
-        |transition| transition.reasons.clone(),
-    );
+    // The restart that brought the run to this request names the builds, the one that stopped the
+    // run and the one that restored it; a record of this boundary made before that keeps its own.
+    let restart = step.boundary.as_ref().and_then(|boundary| {
+        boundary.facts().iter().find_map(|fact| match fact {
+            BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => Some(fact),
+            _ => None,
+        })
+    });
+    let provenance = hub::Provenance {
+        reasons: named.map_or_else(
+            || vec!["compaction".to_owned()],
+            |transition| transition.reasons.clone(),
+        ),
+        old_build: restart
+            .and_then(|fact| fact.old_build.clone())
+            .or_else(|| named.and_then(|transition| transition.old_build.clone())),
+        new_build: restart
+            .and_then(|fact| fact.new_build.clone())
+            .or_else(|| named.and_then(|transition| transition.new_build.clone())),
+    };
     hub::take_over(
         &mut session,
         &replaced,
         hub::Takeover {
             boundary_id: &boundary_id,
             checkpoint: &checkpoint,
-            reasons: &reasons,
+            provenance: &provenance,
             key: Some(key),
             reclaimed: reclaimed.as_deref(),
         },
@@ -1496,7 +1516,7 @@ struct Summary<'a> {
     /// session's, with those calls unanswered and every result held by the host.
     seal: Option<&'a [String]>,
     /// The kinds of the boundary's facts.
-    reasons: Vec<String>,
+    provenance: hub::Provenance,
 }
 
 /// A boundary record that stops a launch is a refusal of this run, shown to the user as a
@@ -1534,10 +1554,13 @@ async fn stage(
 ) -> Result<StagedCandidate, ProviderError> {
     let before = summary.as_ref().map(|summary| summary.before);
     let seal = summary.as_ref().and_then(|summary| summary.seal);
-    let reasons = summary
+    let provenance = summary
         .as_ref()
-        .map(|summary| summary.reasons.clone())
-        .unwrap_or_else(|| vec!["compaction".to_owned()]);
+        .map(|summary| summary.provenance.clone())
+        .unwrap_or_else(|| hub::Provenance {
+            reasons: vec!["compaction".to_owned()],
+            ..hub::Provenance::default()
+        });
     let key = summary
         .as_ref()
         .map(|summary| intent::IntentKey::of(summary.checkpoint, summary.before, summary.after));
@@ -1721,7 +1744,7 @@ async fn stage(
         replaced,
         guard,
         key,
-        reasons,
+        provenance,
     ))
 }
 
@@ -2860,7 +2883,7 @@ mod tests {
                         .iter()
                         .map(|fact| fact.kind().as_str().to_owned())
                         .collect();
-                    assert_eq!(read.reasons, kinds);
+                    assert_eq!(read.provenance.reasons, kinds);
                 }
             }
         }

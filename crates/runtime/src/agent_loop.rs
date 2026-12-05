@@ -1621,7 +1621,10 @@ impl LoopState {
             }
             let mut boundary_compactions = compaction::diagnostics::BoundaryCompactions::default();
             let requested_gen = *self.channels.compact_rx.borrow();
-            if !self.boundary_context_deferred && requested_gen > self.compaction.last_handled_gen {
+            if !self.boundary_context_deferred
+                && !self.compaction.restart_b_pending
+                && requested_gen > self.compaction.last_handled_gen
+            {
                 if self.benchmark.is_some() {
                     self.finish_error(
                         "benchmark unsupported: selected leaf requested manual compaction".into(),
@@ -1702,7 +1705,10 @@ impl LoopState {
             let (mut estimated, mut estimate_basis) = self.estimated_context(&visible_messages);
             // A cooldown or the post-compaction latch must not terminate a run
             // when one more compaction can still make the next request fit.
-            while estimated >= window && !self.boundary_context_deferred {
+            while estimated >= window
+                && !self.boundary_context_deferred
+                && !self.compaction.restart_b_pending
+            {
                 if self.benchmark.is_some() {
                     self.finish_error(
                         "benchmark unsupported: selected leaf requires context compaction".into(),
@@ -1958,6 +1964,7 @@ impl LoopState {
                 }
             };
             self.boundary_context_deferred = false;
+            self.compaction.restart_b_pending = false;
             self.plan_notice.response_received();
             if self.plan_reminder_applies() {
                 self.plan_reminder.response_accepted();

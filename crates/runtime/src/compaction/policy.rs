@@ -186,6 +186,9 @@ pub(crate) struct CompactionLoopState {
     /// the run's own compactions: the rules that hold compactions back (the setting, the
     /// cooldown, the same-boundary and per-run limits) and the per-run count do not apply to it.
     pub restart_summary: bool,
+    /// A restart summary has been committed and the request that starts from its checkpoint (B)
+    /// has not been answered yet: no other compaction may replace the history before it.
+    pub restart_b_pending: bool,
 }
 
 impl CompactionLoopState {
@@ -313,6 +316,7 @@ mod tests {
             retry_after_turn: 0,
             sdk_projection: false,
             restart_summary: false,
+            restart_b_pending: false,
         }
     }
 

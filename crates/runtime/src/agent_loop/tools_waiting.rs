@@ -13,6 +13,22 @@ use crate::quiesce::{
 use providers::ContentBlock;
 use std::collections::HashSet;
 
+/// Whether the sealed waits of a restarted run are ones whose end the host summarizes (5a):
+/// the `wait` tool's, on runs or on events. A foreground `delegate` wave, a reply wait, a wait
+/// with no recorded payload and no wait at all are not.
+fn summarizes_restart(waits: &[DurableWait]) -> bool {
+    !waits.is_empty()
+        && waits.iter().all(|wait| {
+            matches!(
+                wait.continuation
+                    .payload
+                    .as_ref()
+                    .map(|payload| &payload.kind),
+                Some(WaitKind::Runs | WaitKind::Events)
+            )
+        })
+}
+
 impl LoopState {
     pub(crate) fn take_foreground_completion(
         &mut self,
@@ -183,6 +199,9 @@ impl LoopState {
     }
 
     pub(super) async fn resume_recovery_waits(&mut self) -> bool {
+        // Only the `wait` tool's waits are summarized (5a). A foreground `delegate` wave or a
+        // reply wait is left to the refusal that holds without a summary until its own PR.
+        let summarizable = summarizes_restart(&self.recovery_waits);
         while let Some(wait) = self.recovery_waits.first().cloned() {
             let Some(runtime) = self.runtime() else {
                 self.finish_error("runtime disappeared".into());
@@ -209,6 +228,9 @@ impl LoopState {
                 self.finish_interrupted(kind);
                 return false;
             }
+        }
+        if !summarizable {
+            return true;
         }
         self.summarize_sealed_restart().await
     }

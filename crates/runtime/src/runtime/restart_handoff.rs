@@ -23,7 +23,9 @@ impl PlannedToolSchemaBoundary {
 impl AgentRuntime {
     /// Records that `intents` were activated by the restart this process adopted (a planned
     /// handoff's proof or a clean stop's cold seal). Only runs the adopted capture activated
-    /// are named; any other run restored in this process is not part of that restart.
+    /// are named; any other run restored in this process is not part of that restart. The
+    /// builds are those of the adopted transaction; a transaction that cannot be read names
+    /// none, which the record shows as unknown.
     pub(crate) fn note_activated_restart<'a>(
         &self,
         intents: impl IntoIterator<Item = &'a crate::quiesce::ResumeIntent>,
@@ -35,6 +37,18 @@ impl AgentRuntime {
         } else {
             return;
         };
+        let (old_build, new_build) = match self.read_adopted_recovery(false) {
+            Ok(tx) => (Some(tx.metadata.old_build), tx.adopted_build),
+            Err(error) => {
+                tracing::warn!(%error, "the adopted restart's builds could not be read");
+                (None, None)
+            }
+        };
+        let activation = crate::sdk_boundary::Activation {
+            origin,
+            old_build,
+            new_build,
+        };
         self.shared
             .sdk_restarts
             .lock()
@@ -43,7 +57,7 @@ impl AgentRuntime {
                 intents
                     .into_iter()
                     .map(|intent| (intent.run_id, intent.incarnation.clone())),
-                origin,
+                &activation,
             );
     }
 
@@ -52,7 +66,7 @@ impl AgentRuntime {
     pub(crate) fn take_activated_restart(
         &self,
         run: RunId,
-    ) -> Option<crate::sdk_boundary::RestartOrigin> {
+    ) -> Option<crate::sdk_boundary::Activation> {
         let incarnation = self.run_incarnation(run).ok()?;
         self.shared
             .sdk_restarts

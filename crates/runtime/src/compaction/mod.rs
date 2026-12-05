@@ -227,7 +227,9 @@ pub(crate) async fn compact_sealed_restart(
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
     ) = before;
-    result.map(Some)
+    let outcome = result?;
+    state.compaction.restart_b_pending = true;
+    Ok(Some(outcome))
 }
 
 /// The invocation of the run's next Agent request, as the loop makes it.

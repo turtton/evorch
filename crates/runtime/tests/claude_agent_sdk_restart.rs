@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use claude_agent_sdk_support::continuity::{
-    HOST_INSTRUCTIONS, catalog, host_continuity_broken, host_continuity_broken_with, host_messages,
-    instruction_blocks, message_ids,
+    HOST_INSTRUCTIONS, REMINDER_OPEN, catalog, host_continuity_broken, host_continuity_broken_with,
+    host_messages, instruction_blocks, message_ids,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -1644,6 +1644,30 @@ async fn until_all_waiting_with(events: &mut event_bus::EventReceiver, wanted: &
     }
 }
 
+/// The JSON lines an observing bundle wrote in a session's copy (`mcp-calls.jsonl`: every
+/// `tools/call` the MCP server received; `mcp-responses.jsonl`: every reply it sent).
+fn observed(copy: &std::path::Path, file: &str) -> Vec<Value> {
+    std::fs::read_to_string(copy.join("config/evorch-observer").join(file))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The replies the MCP server gave to the `tools/call`s it received, by call: the tool-use ID of
+/// the call and the reply's result, for the calls that were answered.
+fn answered_calls<'a>(calls: &'a [Value], responses: &'a [Value]) -> Vec<(&'a str, &'a Value)> {
+    calls
+        .iter()
+        .filter_map(|call| {
+            responses
+                .iter()
+                .find(|response| response["id"] == call["id"])
+                .map(|response| (call["tool_use_id"].as_str().unwrap(), &response["result"]))
+        })
+        .collect()
+}
+
 /// An Orchestrator on the SDK backend that is held in a `wait` (a call with no result yet, which
 /// the runtime seals as a waiting run) next to a child that is idle, when the core stops.
 struct HeldWait {
@@ -1818,6 +1842,8 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         executed_before,
     } = held_wait().await;
     let old_list = mcp_lists(&old_copy);
+    let old_calls = observed(&old_copy, "mcp-calls.jsonl");
+    let old_responses = observed(&old_copy, "mcp-responses.jsonl");
     let cold = Cold {
         children: &[child],
         ..Cold::default()
@@ -1906,17 +1932,62 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     let values = format!(" 記録値={{\"completions\":[{}]}}", completions.join(","));
     let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "no event of the new process was missed");
-    let expected_b = format!(
-        "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+    // The host's two user messages (the goal, then the checkpoint and the latest instruction as
+    // two blocks), which the provider delivers as one input.
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{open_wait}\" 名前=\"wait\" 結果=completed{values} 原本=history_read(source=self, offset={position})\n\
-         {quoted}\n\n\n{latest_instruction}"
+         {quoted}\n"
     );
+    let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{latest_instruction}");
     assert_eq!(
         request_texts(&b)
             .into_iter()
-            .filter(|text| !text.starts_with("<system-reminder>"))
+            .filter(|text| !text.starts_with(REMINDER_OPEN))
             .collect::<Vec<_>>(),
         [expected_b]
+    );
+
+    // The host's own B (what the loop built, before the provider made a wire request of it) and
+    // the wire are held against the expected blocks apart: the host's input has the checkpoint
+    // as its one user message, and the wire's one message is a user message of text blocks.
+    let host_b = host_input(&restarted.process, parent);
+    let host_user: Vec<&providers::Message> = host_b
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        host_user,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: GOAL.into() }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![
+                    providers::ContentBlock::Text {
+                        text: checkpoint_message.clone()
+                    },
+                    providers::ContentBlock::Text {
+                        text: latest_instruction.into()
+                    },
+                ],
+            },
+        ]
+    );
+    assert_eq!(b.body["messages"].as_array().unwrap().len(), 1);
+    let wire_types: Vec<&str> = b.body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert!(
+        wire_types.iter().all(|kind| *kind == "text"),
+        "B holds text blocks only: {wire_types:?}"
     );
 
     // The bus: the wait's original Completed once, nothing dispatched again for any stored
@@ -1963,6 +2034,15 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         binding["transition"]["reasons"],
         json!(["cold", "seal", "compaction"])
     );
+    // The builds of the adopted restart: the one the stop record names and the running one that
+    // adopted it (tool evidence names neither here: the catalog did not change).
+    let new_build = core_instance::handoff::running_elf_identity().unwrap();
+    assert_eq!(binding["transition"]["old_build"], "predecessor-build");
+    assert_eq!(binding["transition"]["new_build"], new_build);
+    assert_ne!(
+        binding["transition"]["old_build"],
+        binding["transition"]["new_build"]
+    );
     let boundary_id = binding["transition"]["boundary_id"]
         .as_str()
         .unwrap()
@@ -1977,6 +2057,52 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         .try_into()
         .unwrap();
     assert!(!stored_calls.iter().any(|call| call == second));
+
+    // The MCP log of the sessions, call by call. The old session received every call the parent
+    // made and answered every one the host had a result for before the stop, but never the open
+    // wait: its callback was not answered after the restart, nor by the new session.
+    let call_ids = |calls: &[Value]| -> Vec<String> {
+        calls
+            .iter()
+            .map(|call| call["tool_use_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        call_ids(&old_calls),
+        stored_calls,
+        "the old session's calls"
+    );
+    let old_answered: Vec<&str> = answered_calls(&old_calls, &old_responses)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        old_answered,
+        stored_calls[..stored_calls.len() - 1],
+        "every call but the open wait was answered before the stop"
+    );
+    let new_dir = copy.join("stage").join(&new_session);
+    let new_calls = observed(&new_dir, "mcp-calls.jsonl");
+    let new_responses = observed(&new_dir, "mcp-responses.jsonl");
+    assert_eq!(
+        call_ids(&new_calls),
+        [second],
+        "the new session's one call is B's wait"
+    );
+    assert!(
+        answered_calls(&new_calls, &new_responses).is_empty(),
+        "the new wait is still open"
+    );
+    assert_eq!(
+        call_ids(&observed(&old_copy, "mcp-calls.jsonl")),
+        stored_calls,
+        "the old session received no further call"
+    );
+    assert_eq!(
+        observed(&old_copy, "mcp-responses.jsonl"),
+        old_responses,
+        "nothing was answered on the old session after the restart"
+    );
 
     // The notice shows the boundary; the wire (every text the model could read) does not.
     let notices: Vec<&str> = seen
@@ -2066,6 +2192,53 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         n.cached_bytes,
         b.prompt_bytes
     );
+    // The new session's wait is answered once, with the result N carries for that call.
+    let new_calls = observed(&new_dir, "mcp-calls.jsonl");
+    let new_responses = observed(&new_dir, "mcp-responses.jsonl");
+    let answered = answered_calls(&new_calls, &new_responses);
+    let [(answered_id, reply)] = answered.as_slice() else {
+        panic!("the new wait is answered once: {answered:?}");
+    };
+    assert_eq!(*answered_id, second);
+    let wire_results: Vec<&Value> = n.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .collect();
+    let [wire_result] = wire_results.as_slice() else {
+        panic!("N carries the new wait's result once: {wire_results:?}");
+    };
+    assert_eq!(wire_result["tool_use_id"], second);
+    let reply_text: String = reply["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap())
+        .collect();
+    let wire_text = match &wire_result["content"] {
+        Value::String(text) => text.clone(),
+        parts => parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part["text"].as_str().unwrap())
+            .collect(),
+    };
+    // Only the CLI's own reminders may follow the server's reply in the wire's result.
+    let after_reply = wire_text
+        .strip_prefix(&reply_text)
+        .unwrap_or_else(|| panic!("the wire's result starts with the server's reply: {wire_text}"));
+    assert!(
+        after_reply.is_empty() || after_reply.trim_start().starts_with(REMINDER_OPEN),
+        "only reminders follow the reply: {after_reply}"
+    );
+    assert_eq!(
+        call_ids(&observed(&old_copy, "mcp-calls.jsonl")),
+        stored_calls,
+        "the old session still received nothing"
+    );
     assert_eq!(binding_of(&copy)["session_id"], new_session);
     assert_eq!(binding_of(&copy)["pending"], json!([]));
     turn(
@@ -2114,6 +2287,80 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     restarted.process.runtime.wait(parent).await.unwrap();
     restarted.rig.settle().await;
     assert!(restarted.rig.children().is_empty());
+}
+
+// Given: the same restart of a run sealed on a wait, with a manual compaction requested for it
+//        while it still waits (before the wait ends)
+// When: the wait ends and the new session's first request (B) is made
+// Then: the restart's summary is the only one before B: the one checkpoint is B's, B is the one
+//       request and the history B starts from is the restart's goal and checkpoint, no second
+//       checkpoint or session was made for the queued request
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_queued_during_the_wait_does_not_summarize_again_before_b() {
+    let HeldWait {
+        rig,
+        parent,
+        child,
+        original,
+        old_session,
+        sent_before,
+        ..
+    } = held_wait().await;
+    let cold = Cold {
+        children: &[child],
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
+    restarted.process.runtime.compact(parent).unwrap();
+    until_all_waiting_with(
+        &mut restarted.events,
+        &[(parent, "WaitTool"), (child, "TurnCompleted")],
+    )
+    .await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 1, "B is the one request");
+    let b = requests.last().unwrap();
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    let checkpoint = format!("ckpt-{parent}-0");
+    let texts = request_texts(b);
+    let [text] = texts
+        .iter()
+        .filter(|text| !text.starts_with(REMINDER_OPEN))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|texts: Vec<&String>| panic!("B is one input: {texts:?}"));
+    assert_eq!(
+        text.matches("[COMPACTION CHECKPOINT ").count(),
+        1,
+        "one checkpoint in B: {text}"
+    );
+    assert!(text.contains(&format!("[COMPACTION CHECKPOINT {checkpoint}]")));
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let compacted: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                checkpoint_id,
+                ..
+            }) => Some(checkpoint_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted, [checkpoint], "one summary before B");
+    let copy = restarted.rig.copy_of(parent).unwrap();
+    let binding = binding_of(&copy);
+    assert_ne!(binding["session_id"], old_session);
+    assert_eq!(
+        binding["transition"]["replaced"], old_session,
+        "the one session the restart's summary replaced"
+    );
+    restarted.process.runtime.cancel(child).unwrap();
+    restarted.process.runtime.wait(child).await.unwrap();
+    restarted.process.runtime.cancel(parent).unwrap();
+    restarted.process.runtime.wait(parent).await.unwrap();
+    restarted.rig.settle().await;
 }
 
 // Given: a chat whose history a manual compaction replaced once (the run's session is the one that

@@ -834,3 +834,67 @@ async fn an_all_null_wait_is_captured_with_the_received_arguments() {
         .is_err()
     );
 }
+
+fn durable_wait(kind: Option<WaitKind>) -> DurableWait {
+    DurableWait {
+        requester: crate::RunId::new(1),
+        targets: vec![crate::RunId::new(2)],
+        mode: DurableWaitMode::Any,
+        tool_call_id: "call".into(),
+        completions: Vec::new(),
+        questions: Vec::new(),
+        answers: Vec::new(),
+        continuation: WaitContinuation {
+            tool_name: "wait".into(),
+            legacy_result: false,
+            consume_mailbox: false,
+            payload: kind.map(|kind| WaitPayload {
+                position: 0,
+                input: json!({}),
+                kind,
+            }),
+        },
+    }
+}
+
+// Given: every kind of sealed wait a restarted run can hold (and none), alone and beside a wait
+//        of every other kind
+// When: it is asked whether the end of the waits is summarized
+// Then: only waits of the `wait` tool (on runs or on events) are, so a foreground `delegate`
+//       wave, a reply wait, a wait with no payload and no wait at all keep the refusal
+#[test]
+fn only_the_wait_tools_waits_are_summarized_at_a_restart() {
+    let kinds = [
+        Some(WaitKind::Runs),
+        Some(WaitKind::Events),
+        Some(WaitKind::Delegates {
+            calls: vec![crate::quiesce::DelegateWaitCall {
+                tool_call_id: "d".into(),
+                child: crate::RunId::new(3),
+            }],
+        }),
+        Some(WaitKind::Reply {
+            message_id: "m".into(),
+            deadline_unix_ms: 1,
+            delivered_answer_ids: Vec::new(),
+        }),
+        None,
+    ];
+    let summarized =
+        |kind: &Option<WaitKind>| matches!(kind, Some(WaitKind::Runs | WaitKind::Events));
+    assert!(!summarizes_restart(&[]));
+    for first in &kinds {
+        assert_eq!(
+            summarizes_restart(&[durable_wait(first.clone())]),
+            summarized(first),
+            "{first:?}"
+        );
+        for second in &kinds {
+            assert_eq!(
+                summarizes_restart(&[durable_wait(first.clone()), durable_wait(second.clone())]),
+                summarized(first) && summarized(second),
+                "{first:?} then {second:?}"
+            );
+        }
+    }
+}
