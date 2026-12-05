@@ -116,6 +116,24 @@ impl Screen {
                             QueryReply::Settings(SettingsReply::ModelChoices(catalog)),
                         )
                     }
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace,
+                        tag,
+                        request:
+                            FeatureRequest::Query(Query::Settings(
+                                SettingsQuery::GetProjectDiscordStatus { project },
+                            )),
+                    }) => (
+                        tag,
+                        QueryReply::Settings(SettingsReply::ProjectDiscordStatus(
+                            workbench_protocol::namespaces::settings::ProjectDiscordStatus {
+                                project,
+                                revision: 1,
+                                binding_status:
+                                    workbench_protocol::namespaces::settings::DiscordBindingStatus::NotConfigured,
+                            },
+                        )),
+                    ),
                     _ => continue,
                 };
                 self.shared.lock().unwrap().features.reply(

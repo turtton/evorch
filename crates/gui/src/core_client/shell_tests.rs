@@ -551,6 +551,15 @@ impl Screen {
                         answered = true;
                     }
                     Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace, tag,
+                        request: FeatureRequest::Query(Query::Settings(workbench_protocol::namespaces::settings::SettingsQuery::GetProjectDiscordStatus { project })),
+                    }) => {
+                        use workbench_protocol::namespaces::settings::{DiscordBindingStatus, ProjectDiscordStatus, SettingsReply};
+                        let reply = FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectDiscordStatus(ProjectDiscordStatus { project, revision: 1, binding_status: DiscordBindingStatus::NotConfigured }))));
+                        self.shared.lock().unwrap().features.reply(FeatureId::Workspace, tag, reply);
+                        answered = true;
+                    }
+                    Action::Feature(FeatureAction {
                         feature: FeatureId::Lanes,
                         tag,
                         request: FeatureRequest::Query(query),

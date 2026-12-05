@@ -88,6 +88,11 @@ pub trait DiscordToolSink: Send + Sync {
         message_ref: String,
         text: String,
     ) -> DiscordToolAnswer;
+
+    /// What the owner sees of the Discord connection may have changed (the incomplete-sync
+    /// flag was acknowledged, say). It only tells the host to look again: it never waits for a
+    /// poll or a connection, and it starts neither.
+    fn attention_changed(&self) {}
 }
 
 impl AgentRuntime {

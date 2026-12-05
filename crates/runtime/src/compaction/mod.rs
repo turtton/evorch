@@ -77,6 +77,8 @@ pub(crate) enum CompactionError {
     PrepareFailed(String),
     #[error("cannot prepare durable context boundary: {0}")]
     SdkBoundary(#[from] providers::sdk_boundary::BoundaryError),
+    #[error("cannot prepare durable context boundary: {0}")]
+    UnsentBoundary(#[from] providers::provider::claude_agent_sdk::UnsentError),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
     #[error(transparent)]
@@ -1098,6 +1100,53 @@ pub(crate) async fn prepare_model_switch(
     prepare_candidate(state, selected, resummarize, candidate, marks).await
 }
 
+/// The switch of a run whose summary boundary has not been sent its first request (B) to
+/// another member, SDK or not, e.g. after a 429 refused B. The checkpoint is committed and stays: the
+/// history is not summarized again, the working memory (already in the checkpoint) is not
+/// attached again, and nothing is compacted. A destination that cannot take the checkpoint as it
+/// is (its editing interface differs, or it does not fit its window) is refused before any
+/// history changes, with the reason.
+async fn prepare_unsent_boundary_switch(
+    state: &mut LoopState,
+    selected: &str,
+    resummarize: bool,
+    candidate: crate::AgentContext,
+    marks: providers::cache_observation::CacheMarks,
+    boundary: &providers::provider::claude_agent_sdk::UnsentBoundary,
+) -> Result<(), CompactionError> {
+    let refused = |why: &str| {
+        CompactionError::PrepareFailed(format!(
+            "the summary boundary {} (checkpoint {}) was not sent its first request and cannot move to {selected}: {why}; the history was not changed",
+            boundary.boundary_id, boundary.checkpoint
+        ))
+    };
+    if resummarize {
+        return Err(refused(
+            "the destination needs the history summarized again (its editing interface differs), which would replace the committed checkpoint",
+        ));
+    }
+    let settings = state.shared.compaction.clone();
+    let (window, _) = policy::resolve_window(
+        &settings,
+        selected,
+        state.shared.model.catalog_context_window(selected),
+    );
+    let estimated = estimate_tokens(&candidate.visible_messages())
+        .saturating_add(state.estimated_tool_tokens());
+    if estimated >= window {
+        return Err(refused(
+            "the checkpoint does not fit the destination's context window",
+        ));
+    }
+    install_prepared_context(state, candidate, false, marks)?;
+    state.compaction.in_flight = false;
+    state
+        .channels
+        .compaction_busy
+        .store(false, Ordering::SeqCst);
+    Ok(())
+}
+
 pub(crate) async fn prepare_responses_scope(
     state: &mut LoopState,
     selected: &str,
@@ -1125,6 +1174,25 @@ async fn prepare_candidate(
     mut candidate: crate::AgentContext,
     marks: providers::cache_observation::CacheMarks,
 ) -> Result<(), CompactionError> {
+    // A run that holds a summary boundary not yet sent its first request keeps the committed
+    // checkpoint for whatever member the request goes to next; this is asked before anything
+    // of the history is prepared again.
+    match providers::provider::claude_agent_sdk::unsent_boundary(&state.caller_run_id().to_string())
+    {
+        Ok(Some(boundary)) => {
+            return prepare_unsent_boundary_switch(
+                state,
+                selected,
+                resummarize,
+                candidate,
+                marks,
+                &boundary,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(error) => return Err(error.into()),
+    }
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
     // Re-summary and a subsequent fit compaction are separate operations,

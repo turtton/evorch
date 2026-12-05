@@ -450,6 +450,48 @@ struct Step {
     event_bus: Option<Arc<EventBus>>,
 }
 
+/// How a failed step is known to have ended with the model having done nothing for it. Only a
+/// refusal the provider can name qualifies; an end of the stream, a timeout and a failure after
+/// any output are outcomes unknown, whatever else they look like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rejection {
+    /// The bridge turned the turn away before it reached the CLI.
+    BeforeSend,
+    /// The API answered 429 and no output or tool call had been seen.
+    RateLimited,
+}
+
+/// What a failed turn result says: a 429 is the API's refusal of the request itself, so with
+/// nothing of an answer seen the model did no work and the request can be made again. Any other
+/// status, and a 429 after output, leaves the outcome unknown.
+fn turn_rejection(api_error_status: Option<u16>, output_seen: bool) -> Option<Rejection> {
+    (api_error_status == Some(429) && !output_seen).then_some(Rejection::RateLimited)
+}
+
+/// What the bridge's refusal of a turn says: it never reached the CLI, so with nothing seen the
+/// model did no work.
+fn bridge_rejection(output_seen: bool) -> Option<Rejection> {
+    (!output_seen).then_some(Rejection::BeforeSend)
+}
+
+/// A step that did not complete. `rejection` is set only for a confirmed refusal; `keep` hands
+/// back a session that nothing was written to, so that the run's slot is not left without it.
+struct StepFailure {
+    error: ProviderError,
+    rejection: Option<Rejection>,
+    keep: Option<Box<RunSession>>,
+}
+
+impl From<ProviderError> for StepFailure {
+    fn from(error: ProviderError) -> Self {
+        Self {
+            error,
+            rejection: None,
+            keep: None,
+        }
+    }
+}
+
 /// Tells the user which restart a refused resume belongs to. A diagnostic event, never part
 /// of the error the run ends with.
 fn report_boundary_finding(step: &Step) {
@@ -545,10 +587,16 @@ async fn drive(
             reservation.put(session);
             let _ = tx.send(Ok(StreamEvent::Completed { response })).await;
         }
-        Err(error) => {
+        Err(failure) => {
+            let StepFailure { error, keep, .. } = failure;
             report_boundary_finding(&step);
             observer.emit_failed(&error);
-            drop(reservation);
+            // A session that nothing was written to goes back to its slot: it still holds the
+            // run (a boundary's first request is not lost to a failure before it was sent).
+            match keep {
+                Some(session) => reservation.put(session),
+                None => drop(reservation),
+            }
             let _ = tx.send(Err(error)).await;
         }
     }
@@ -622,14 +670,24 @@ async fn run_step(
     taken: Taken,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
-) -> Result<(Box<RunSession>, ChatResponse), ProviderError> {
+) -> Result<(Box<RunSession>, ChatResponse), StepFailure> {
     let catalog = convert::catalog_of(&step.tools);
     let catalog_digest = convert::catalog_digest(&step.tools);
     if step.system.trim().is_empty() {
-        return Err(unavailable("the request carries no instructions"));
+        return Err(unavailable("the request carries no instructions").into());
     }
     let system_digest = convert::digest(&[&step.system]);
     let conversation: Vec<&crate::Message> = step.messages.iter().collect();
+    // A session that took the run over at a boundary and has not been sent its first request
+    // holds nothing: if this request is for another target, the session is reclaimed and the
+    // same boundary is completed on a session started for this one (see `open_session`).
+    let taken = match taken {
+        Taken::Session(session) if retargets(step, &session, &system_digest, &catalog_digest) => {
+            reclaim_for_target(step, session, &conversation).await?;
+            Taken::Absent
+        }
+        taken => taken,
+    };
     let mut session = match taken {
         Taken::Session(session) => {
             if member_switch(step, &session, &system_digest, &catalog_digest)? {
@@ -672,12 +730,21 @@ async fn run_step(
         || session.identity.catalog_digest != catalog_digest
         || session.identity.generation != step.generation
     {
-        return Err(unavailable(
-            "the profile, model, instructions, tool catalog, output limit or reasoning effort changed under a live session; it \
-             cannot be reseeded in this build",
+        return Err(untouched(
+            unavailable(
+                "the profile, model, instructions, tool catalog, output limit or reasoning effort changed under a live session; it \
+                 cannot be reseeded in this build",
+            ),
+            session,
         ));
     }
-    let plan = convert::plan(&conversation, &session.history, &session.pending)?;
+    let plan = match convert::plan(&conversation, &session.history, &session.pending) {
+        Ok(plan) => plan,
+        Err(error) => return Err(untouched(error, session)),
+    };
+    // From here the session is written to: the boundary's first request (B) is under way, and a
+    // failure that is not a confirmed refusal leaves its outcome unknown.
+    let unsent = session.unsent.take();
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
     let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
@@ -709,7 +776,7 @@ async fn run_step(
     }
     session.pending.clear();
     let session_id = session.identity.session_id.clone();
-    let done = pump(
+    let done = match pump(
         session.bridge(),
         &session_id,
         outstanding,
@@ -718,7 +785,11 @@ async fn run_step(
         observer,
         tx,
     )
-    .await?;
+    .await
+    {
+        Ok(done) => done,
+        Err(failure) => return Err(after_refusal(step, session, unsent, failure).await),
+    };
     let start = session.history.len();
     session.history.extend(plan.consumed);
     session.contents.extend(
@@ -740,6 +811,119 @@ fn has_tool_result(message: &crate::Message) -> bool {
         .content
         .iter()
         .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+/// A failure before anything was written to `session`. A session that took the run over at a
+/// boundary and has not been sent its first request goes back to its slot with the error: it
+/// still holds the run and the next request is its first. Any other session ends with the step,
+/// as it always did.
+fn untouched(error: ProviderError, session: Box<RunSession>) -> StepFailure {
+    StepFailure {
+        error,
+        rejection: None,
+        keep: session.unsent.is_some().then_some(session),
+    }
+}
+
+/// Whether a request is for another target than the session that has not been sent its first
+/// request: another profile, account, model, instructions or generation settings, with the
+/// same tool catalog (a catalog difference alone is never a reason to replace a session).
+fn retargets(step: &Step, session: &RunSession, system_digest: &str, catalog_digest: &str) -> bool {
+    let identity = &session.identity;
+    session.unsent.is_some()
+        && identity.catalog_digest == catalog_digest
+        && (identity.profile != step.settings.profile
+            || identity.account != step.settings.account_id
+            || identity.model != step.model
+            || identity.system_digest != system_digest
+            || identity.generation != step.generation)
+}
+
+/// Reclaims the session of a boundary that was not sent its first request, for a request that
+/// has another target. The request's conversation must still start from the projection the
+/// boundary's session was started from, and its target must be launchable; nothing is stopped
+/// otherwise, and the session stays the run's.
+async fn reclaim_for_target(
+    step: &Step,
+    session: Box<RunSession>,
+    conversation: &[&crate::Message],
+) -> Result<(), StepFailure> {
+    let Some(key) = session.unsent.clone() else {
+        return Ok(());
+    };
+    if !key.covers_projection(conversation) {
+        return Err(untouched(
+            unavailable(format!(
+                "{} cannot move its summary boundary to another target: the conversation no longer starts from the checkpoint; nothing was stopped",
+                step.run_id
+            )),
+            session,
+        ));
+    }
+    if let Err(error) = preflight(step) {
+        return Err(untouched(error, session));
+    }
+    session
+        .reclaim_unsent(key, &LinuxProc)
+        .await
+        .map_err(|error| {
+            unavailable(format!(
+                "{} has a session that could not be reclaimed for the request's target: {error}",
+                step.run_id
+            ))
+            .into()
+        })
+}
+
+/// The boundary a failed step may be made again on: only the boundary's first request (B), and
+/// only when its refusal is confirmed. Anything else leaves nothing to reclaim.
+fn reclaimable(
+    unsent: Option<intent::IntentKey>,
+    rejection: Option<Rejection>,
+) -> Option<intent::IntentKey> {
+    unsent.filter(|_| rejection.is_some())
+}
+
+/// A step that failed after its first write. If it was the boundary's first request (B) and
+/// was refused for certain, the session is reclaimed and the boundary stays open (see
+/// [`RunSession::reclaim_unsent`]): the request can be made again on a session started for the
+/// target it then has. Anything else leaves the outcome unknown and the session is dropped; the
+/// request is never made again.
+async fn after_refusal(
+    step: &Step,
+    session: Box<RunSession>,
+    unsent: Option<intent::IntentKey>,
+    failure: StepFailure,
+) -> StepFailure {
+    let Some(key) = reclaimable(unsent, failure.rejection) else {
+        return failure;
+    };
+    if let Err(error) = session.reclaim_unsent(key, &LinuxProc).await {
+        tracing::warn!(run = %step.run_id, %error, "a refused first request's session could not be reclaimed");
+        report_warning(
+            step,
+            format!(
+                "{} was refused its first request after a summary boundary and its session could not be reclaimed: {error}",
+                step.run_id
+            ),
+        );
+    }
+    failure
+}
+
+/// A warning for the user: a diagnostic event, never part of anything the model reads.
+fn report_warning(step: &Step, detail: String) {
+    if let Some(bus) = step.event_bus.as_ref() {
+        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity: event_bus::DiagnosticSeverity::Warning,
+            code: event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE.into(),
+            detail,
+            run_id: Some(step.run_id.clone()),
+            thread_id: None,
+            call_id: None,
+        }));
+    }
 }
 
 /// The role-chain member the request's boundary names, if it names one.
@@ -829,14 +1013,30 @@ async fn open_session(
     let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
     // A boundary that began to replace this run's session and did not finish: no new launch
     // (this resume included) goes on before what it recorded of the old tree is seen gone, and
-    // a session that was stopped with calls waiting is not resumed at all.
-    intent::settle(
+    // a session that was stopped with calls waiting is not resumed at all. The one record that
+    // lets a request go on is that of a boundary whose session was reclaimed before its first
+    // request: this request is that first request, and the boundary is completed for it.
+    let settled = intent::settle(
         &run_dir,
         record.as_ref(),
         &LinuxProc,
-        &intent::Purpose::Request,
+        &intent::Purpose::Request {
+            after: conversation,
+        },
     )
     .map_err(|refusal| intent_error(step, &refusal))?;
+    if let intent::Settled::Held(held) = settled {
+        return start_unsent(
+            step,
+            catalog,
+            catalog_digest,
+            system_digest,
+            &run_dir,
+            record.as_ref(),
+            *held,
+        )
+        .await;
+    }
     let Some(binding) = record else {
         if has_history {
             return Err(refused(step, store::missing_record(&step.run_id)));
@@ -958,6 +1158,75 @@ async fn open_session(
     }
     // Ownership moves to this core as soon as the session is up.
     persist(&mut session, false);
+    Ok(session)
+}
+
+/// Completes a boundary whose session was reclaimed before it received its first request (its
+/// record `unsent`, its old tree observed gone): a new session is started for this request's
+/// target, on a new ID and a directory of its own, and takes the run over at the same boundary,
+/// with the same checkpoint and projection. Nothing is summarized again and no evidence is
+/// issued again; the request that follows carries the whole host conversation, as the first one
+/// would have.
+///
+/// A failure before the session holds the run leaves the record as it was, so that the next
+/// request completes the same boundary.
+async fn start_unsent(
+    step: &Step,
+    catalog: Vec<super::protocol::CatalogTool>,
+    catalog_digest: &str,
+    system_digest: &str,
+    run_dir: &store::RunDir,
+    binding: Option<&store::Binding>,
+    intent: intent::Intent,
+) -> Result<Box<RunSession>, ProviderError> {
+    let mismatch = |detail: &str| {
+        unavailable(format!(
+            "{} cannot complete its summary boundary: {detail}",
+            step.run_id
+        ))
+    };
+    let transition = binding
+        .and_then(|binding| binding.transition.as_ref())
+        .filter(|transition| {
+            transition.method == store::Method::HostSummary
+                && transition.boundary_id == intent.boundary_id
+        })
+        .ok_or_else(|| mismatch("the run's session record does not name the boundary"))?;
+    let checkpoint = transition
+        .checkpoint
+        .clone()
+        .unwrap_or_else(|| intent.key.checkpoint.clone());
+    let reclaimed = intent.old_session.clone().unwrap_or_default();
+    let replaced = hub::Replaced {
+        session_id: transition.replaced.clone(),
+        catalog_digest: Some(transition.old_catalog_digest.clone()),
+        event_bus: step.event_bus.clone(),
+    };
+    let active = ActiveHome::Known(binding.and_then(|binding| binding.home.clone()));
+    let launchable = preflight(step)?;
+    let mut session = launch_session(
+        step,
+        launchable,
+        catalog,
+        catalog_digest,
+        system_digest,
+        Launch::Candidate(Stopped::NoLiveSession, None, active),
+    )
+    .await?;
+    let key = intent.key.clone();
+    let boundary_id = intent.boundary_id.clone();
+    hub::take_over(
+        &mut session,
+        &replaced,
+        hub::Takeover {
+            boundary_id: &boundary_id,
+            checkpoint: &checkpoint,
+            key: Some(key),
+            reclaimed: Some(&reclaimed),
+        },
+        Some(intent::IntentGuard::new(run_dir.clone(), intent, true)),
+    )
+    .map_err(unavailable)?;
     Ok(session)
 }
 
@@ -1088,6 +1357,9 @@ async fn stage(
     proc: &dyn ProcSource,
 ) -> Result<StagedCandidate, ProviderError> {
     let before = summary.as_ref().map(|summary| summary.before);
+    let key = summary
+        .as_ref()
+        .map(|summary| intent::IntentKey::of(summary.checkpoint, summary.before, summary.after));
     let catalog = convert::catalog_of(&step.tools);
     let catalog_digest = convert::catalog_digest(&step.tools);
     let system_digest = convert::digest(&[&step.system]);
@@ -1139,6 +1411,7 @@ async fn stage(
                             old.pending.is_empty() && old.sdk.is_some(),
                         )),
                         tree,
+                        false,
                     );
                     run_dir.write_intent(&intent).map(|()| intent)
                 });
@@ -1226,7 +1499,13 @@ async fn stage(
         Launch::Candidate(stopped, avoid, active),
     )
     .await?;
-    Ok(StagedCandidate::new(session, reservation, replaced, guard))
+    Ok(StagedCandidate::new(
+        session,
+        reservation,
+        replaced,
+        guard,
+        key,
+    ))
 }
 
 /// A live session may be replaced at a summary boundary only if it holds exactly the host
@@ -1574,13 +1853,17 @@ async fn pump(
     images: &mut ImageWatch,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
-) -> Result<Done, ProviderError> {
+) -> Result<Done, StepFailure> {
     let mut finished: Option<convert::Step> = None;
     let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
+    // Whether the model has shown anything of its answer: a stream event, a finished message or a
+    // tool call. A refusal is confirmed only while it has not.
+    let mut output_seen = false;
     loop {
         match bridge.next_frame().await.map_err(bridge_error)? {
             BridgeFrame::StreamEvent { event, .. } => {
+                output_seen = true;
                 for delta in convert::deltas(&event) {
                     observer.note_delta(&delta);
                     let _ = tx.send(Ok(delta)).await;
@@ -1593,20 +1876,24 @@ async fn pump(
                 usage,
                 ..
             } => {
+                output_seen = true;
                 if awaiting_input.is_some() {
                     return Err(unavailable(
                         "the SDK ran an inference without the user input queued for it; the input would be lost",
-                    ));
+                    )
+                    .into());
                 }
                 if finished.is_some() {
                     return Err(unavailable(
                         "the SDK ran an inference step the host did not ask for",
-                    ));
+                    )
+                    .into());
                 }
                 if !outstanding.is_empty() {
                     return Err(unavailable(
                         "the SDK continued before every result had been delivered",
-                    ));
+                    )
+                    .into());
                 }
                 let step = convert::step_from_completed(&content, stop_reason.as_deref(), &usage)?;
                 if !step.calls.is_empty() {
@@ -1625,11 +1912,13 @@ async fn pump(
                 finished = Some(step);
             }
             BridgeFrame::ToolCall { call_id, .. } => {
+                output_seen = true;
                 let Some(index) = outstanding.iter().position(|held| held.call_id == call_id)
                 else {
                     return Err(unavailable(format!(
                         "the SDK called {call_id}, which the host has no result for"
-                    )));
+                    ))
+                    .into());
                 };
                 let result = outstanding.remove(index);
                 bridge
@@ -1644,17 +1933,25 @@ async fn pump(
                 ..
             } => {
                 if is_error {
-                    return Err(convert::turn_error(
-                        api_error_status,
-                        error_text.as_deref(),
-                        window,
-                        SystemTime::now(),
-                    ));
+                    // A 429 is the API's refusal of the request itself: with nothing of an
+                    // answer seen, the model did no work and the request can be made again.
+                    // Any other failure leaves the outcome unknown.
+                    return Err(StepFailure {
+                        error: convert::turn_error(
+                            api_error_status,
+                            error_text.as_deref(),
+                            window,
+                            SystemTime::now(),
+                        ),
+                        rejection: turn_rejection(api_error_status, output_seen),
+                        keep: None,
+                    });
                 }
                 if awaiting_input.is_some() {
                     return Err(unavailable(
                         "the turn ended without taking the user input queued for it; the input would be lost",
-                    ));
+                    )
+                    .into());
                 }
                 images.finish();
                 return finished
@@ -1663,7 +1960,7 @@ async fn pump(
                         calls: step.calls,
                         confirmed: finished_message.take(),
                     })
-                    .ok_or_else(|| unavailable("the turn ended without a response"));
+                    .ok_or_else(|| unavailable("the turn ended without a response").into());
             }
             BridgeFrame::RateLimit {
                 status, resets_at, ..
@@ -1677,7 +1974,8 @@ async fn pump(
                 if awaiting_input.as_deref() != Some(input_id.as_str()) {
                     return Err(unavailable(format!(
                         "the SDK reports input {input_id} as taken, which the host did not queue"
-                    )));
+                    ))
+                    .into());
                 }
                 awaiting_input = None;
             }
@@ -1694,21 +1992,23 @@ async fn pump(
                 if reported != session_id {
                     return Err(unavailable(format!(
                         "the SDK runs session {reported}, the host's record says {session_id}"
-                    )));
+                    ))
+                    .into());
                 }
             }
             BridgeFrame::Rejected { reason, .. } => {
-                return Err(unavailable(format!(
-                    "the bridge refused the turn: {reason}"
-                )));
+                // The bridge turned the input away before it reached the CLI.
+                return Err(StepFailure {
+                    error: unavailable(format!("the bridge refused the turn: {reason}")),
+                    rejection: bridge_rejection(output_seen),
+                    keep: None,
+                });
             }
             BridgeFrame::Fatal { code, message, .. } => {
-                return Err(unavailable(format!(
-                    "the bridge stopped ({code}): {message}"
-                )));
+                return Err(unavailable(format!("the bridge stopped ({code}): {message}")).into());
             }
             other @ (BridgeFrame::Hello { .. } | BridgeFrame::Ready { .. } | BridgeFrame::Bye) => {
-                return Err(unavailable(format!("unexpected frame {other:?}")));
+                return Err(unavailable(format!("unexpected frame {other:?}")).into());
             }
         }
     }
@@ -1736,6 +2036,72 @@ mod tests {
         sdk_boundary::{BoundaryFact, Finding, RestartFact, SdkBoundary},
     };
     use serde_json::json;
+
+    // Given: every status a failed turn can carry that the API names (and none), with and
+    //        without output seen
+    // When: the turn's refusal is typed, and the bridge's
+    // Then: only a 429 with no output is a confirmed rate-limit refusal, and only a bridge
+    //       refusal with no output is a confirmed refusal before the send; every other pair is
+    //       an outcome unknown
+    #[test]
+    fn only_a_refusal_with_no_output_is_confirmed() {
+        let statuses = [
+            None,
+            Some(0),
+            Some(400),
+            Some(401),
+            Some(403),
+            Some(408),
+            Some(428),
+            Some(429),
+            Some(430),
+            Some(500),
+            Some(502),
+            Some(503),
+            Some(529),
+        ];
+        for status in statuses {
+            for output_seen in [false, true] {
+                let expected =
+                    (status == Some(429) && !output_seen).then_some(Rejection::RateLimited);
+                assert_eq!(
+                    turn_rejection(status, output_seen),
+                    expected,
+                    "status {status:?}, output seen {output_seen}"
+                );
+            }
+        }
+        assert_eq!(bridge_rejection(false), Some(Rejection::BeforeSend));
+        assert_eq!(bridge_rejection(true), None);
+    }
+
+    // Given: a failed step that was or was not the boundary's first request, and that was or was
+    //        not confirmed refused
+    // When: it is asked whether anything may be reclaimed for a second try
+    // Then: only the boundary's first request with a confirmed refusal, and with its own key
+    #[test]
+    fn only_a_confirmed_refusal_of_the_first_request_may_be_made_again() {
+        let key = intent::IntentKey::of("checkpoint-1", &[], &[]);
+        for unsent in [None, Some(key.clone())] {
+            for rejection in [
+                None,
+                Some(Rejection::BeforeSend),
+                Some(Rejection::RateLimited),
+            ] {
+                let expected = unsent.clone().filter(|_| rejection.is_some());
+                assert_eq!(
+                    reclaimable(unsent.clone(), rejection),
+                    expected,
+                    "boundary {}, rejection {rejection:?}",
+                    unsent.is_some()
+                );
+                assert_eq!(
+                    reclaimable(unsent.clone(), rejection).is_some(),
+                    unsent.is_some() && rejection.is_some()
+                );
+            }
+        }
+    }
 
     fn client() -> ClaudeAgentSdkClient {
         ClaudeAgentSdkClient::new(

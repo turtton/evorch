@@ -860,6 +860,7 @@ fn builtin_selector(ui: &mut Ui, pass: &mut DockPass<'_>, selection: &Selection)
                                 count: threads.len(),
                                 search: false,
                                 settings: false,
+                                discord: None,
                             },
                         )
                     })

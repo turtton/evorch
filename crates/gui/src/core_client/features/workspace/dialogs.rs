@@ -19,6 +19,7 @@ impl WorkspaceFeature {
             return;
         };
         let mut close = false;
+        let mut scroll_id = None;
         let modal = egui::Modal::new(egui::Id::new("core-project-dialog"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
@@ -36,15 +37,27 @@ impl WorkspaceFeature {
                         let access = self.model.access.get(id);
                         let role_busy = self.role_profile_busy(id);
                         let role = self.role_profile_state(id).cloned();
-                        if settings(
-                            ui,
-                            id,
-                            access,
-                            (role.as_ref(), role_busy),
-                            &mut self.forms,
-                            requests,
-                            &mut close,
-                        ) {
+                        let card = super::discord::card(self.discord_state(id));
+                        // The body scrolls inside a window shorter than the settings.
+                        let height = (ctx.viewport_rect().height() * 0.8).max(ROW_DENSE * 4.0);
+                        let scrolled = egui::ScrollArea::vertical()
+                            .id_salt("project-settings-scroll")
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                settings(
+                                    ui,
+                                    id,
+                                    access,
+                                    (role.as_ref(), role_busy, &card),
+                                    &mut self.forms,
+                                    requests,
+                                    &mut close,
+                                )
+                            });
+                        scroll_id = Some(scrolled.id);
+                        let hide = scrolled.inner;
+                        if hide {
                             self.view.hidden_projects.insert(project.clone());
                             close = true;
                         }
@@ -58,6 +71,11 @@ impl WorkspaceFeature {
                 }
             });
         if close || modal.should_close() {
+            // The scroll area keeps its offset under its id: a later opening starts at the top,
+            // and only the Discord icon scrolls to the card.
+            if let Some(id) = scroll_id {
+                egui::scroll_area::State::default().store(ctx, id);
+            }
             self.dialog = None;
         }
     }
@@ -97,7 +115,7 @@ fn settings(
     ui: &mut Ui,
     project: &str,
     access: Option<&ProjectAccessView>,
-    role: (Option<&RoleProfileState>, bool),
+    role: (Option<&RoleProfileState>, bool, &super::discord::Card),
     forms: &mut ProjectForms,
     requests: &mut Requests,
     close: &mut bool,
@@ -159,8 +177,9 @@ fn settings(
             forms.rename.clear();
         }
     });
+    let (role_state, role_busy, discord) = role;
     ui.label(muted(icons::with_icon(icons::FOLDER_SIMPLE, &access.root)));
-    role_configuration(ui, project, role.0, role.1, requests);
+    role_configuration(ui, project, role_state, role_busy, requests);
     ui.label(section("ALLOWED DIRECTORIES"));
     for directory in &access.allowed_directories {
         ui.push_id(&directory.path, |ui| {
@@ -213,6 +232,16 @@ fn settings(
             forms.directory.clear();
         }
     });
+    if super::discord::draw_card(ui, discord, &mut forms.scroll_to_discord)
+        && let Some(thread) = &discord.open_intake
+        && let Ok(thread) = workbench_protocol::ids::ThreadId::new(thread)
+        && let Ok(project) = workbench_protocol::ids::ProjectId::new(project)
+    {
+        requests
+            .navigations
+            .push(super::Navigation::SelectThread { project, thread });
+        *close = true;
+    }
     false
 }
 
@@ -293,7 +322,13 @@ fn chip(ui: &mut Ui, text: &str, color: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_client::features::workspace::discord::{self, DiscordState};
+    use crate::core_client::features::workspace::tests::discord_tests::capture;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use workbench_protocol::namespaces::settings::{
+        DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordReplyState,
+        DiscordUnresolvedReason,
+    };
     use workbench_protocol::{
         ids::ProjectId, namespaces::workspace::AllowedDirectoryView, wire::Revision,
     };
@@ -324,6 +359,7 @@ mod tests {
         access: ProjectAccessView,
         role: Option<RoleProfileState>,
         role_busy: bool,
+        discord: discord::Card,
         forms: ProjectForms,
         requests: Requests,
         close: bool,
@@ -336,7 +372,7 @@ mod tests {
                     ui,
                     "p",
                     Some(&state.access),
-                    (state.role.as_ref(), state.role_busy),
+                    (state.role.as_ref(), state.role_busy, &state.discord),
                     &mut state.forms,
                     &mut state.requests,
                     &mut state.close,
@@ -346,6 +382,7 @@ mod tests {
                 access: access(trust),
                 role: None,
                 role_busy: false,
+                discord: discord::card(None),
                 forms: ProjectForms::default(),
                 requests: Requests::default(),
                 close: false,
@@ -485,6 +522,161 @@ mod tests {
                 .is_disabled()
         );
         assert!(harness.state().requests.project.is_empty());
+    }
+
+    // Given: a project whose binding syncs incompletely and whose replies are stopped
+    // When: the settings are drawn and "Open intake thread" is pressed
+    // Then: connection, replies and sync are three rows of one card, the press selects the
+    //       existing intake thread of this project and closes the dialog, and nothing else is
+    //       requested
+    #[test]
+    fn the_card_shows_the_three_facts_and_opens_the_intake_thread_only() {
+        let mut harness = dialog(TrustLevel::Approved);
+        harness.state_mut().discord = discord::card(Some(&DiscordState::Ready {
+            revision: 3,
+            status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
+                binding: "main".into(),
+                channel_id: "222".into(),
+                intake_thread: "intake-1".into(),
+                connection: DiscordConnectionState::Connected {
+                    verified_at_ms: None,
+                },
+                replies: DiscordReplyState::Paused {
+                    reason: workbench_protocol::namespaces::settings::DiscordReplyPause::Forbidden,
+                },
+                sync_incomplete: true,
+            })),
+        }));
+        harness.run_steps(2);
+        harness.get_by_label("DISCORD");
+        harness.get_by_label("Connected");
+        harness.get_by_label_contains("Replies stopped · missing permission (403)");
+        harness.get_by_label("Sync incomplete");
+        capture(&mut harness, "discord-card-stopped-sync-incomplete");
+        harness.get_by_label("Open intake thread").click();
+        harness.run_steps(2);
+        let state = harness.state();
+        assert!(state.close);
+        assert!(matches!(
+            state.requests.navigations.as_slice(),
+            [super::super::Navigation::SelectThread { project, thread }]
+                if project.as_str() == "p" && thread.as_str() == "intake-1"
+        ));
+        assert!(state.requests.asks.is_empty() && state.requests.project.is_empty());
+    }
+
+    // Given: a binding whose intake thread already has work history
+    // When: the card is drawn
+    // Then: it says to create a thread, copy its ID and paste it into the settings, and offers
+    //       no button that creates a thread
+    #[test]
+    fn an_unusable_intake_thread_is_explained_in_words_not_with_a_create_button() {
+        let mut harness = dialog(TrustLevel::Approved);
+        harness.state_mut().discord = discord::card(Some(&DiscordState::Ready {
+            revision: 1,
+            status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
+                binding: "main".into(),
+                channel_id: "222".into(),
+                intake_thread: "busy".into(),
+                connection: DiscordConnectionState::Unresolved {
+                    reason: DiscordUnresolvedReason::ThreadHasWorkHistory,
+                },
+                replies: DiscordReplyState::Approval,
+                sync_incomplete: false,
+            })),
+        }));
+        harness.run_steps(2);
+        harness.get_by_label("Waiting for a usable intake thread");
+        capture(&mut harness, "discord-card-thread-misfit");
+        harness.get_by_label_contains("Copy thread ID");
+        assert!(harness.query_by_label("New intake thread").is_none());
+        assert!(harness.query_by_label("Open intake thread").is_none());
+    }
+
+    // Given: a narrow window and the longest card
+    // When: the settings are drawn
+    // Then: the explanation wraps inside the window and the button stays reachable
+    #[test]
+    fn the_card_and_its_button_stay_inside_a_narrow_window() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(260.0, 900.0))
+            .build_ui_state(
+                |ui, state: &mut Dialog| {
+                    settings(
+                        ui,
+                        "p",
+                        Some(&state.access),
+                        (None, false, &state.discord),
+                        &mut state.forms,
+                        &mut state.requests,
+                        &mut state.close,
+                    );
+                },
+                Dialog {
+                    access: access(TrustLevel::Approved),
+                    role: None,
+                    role_busy: false,
+                    discord: discord::card(Some(&DiscordState::Ready {
+                        revision: 1,
+                        status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
+                            binding: "main".into(),
+                            channel_id: "222".into(),
+                            intake_thread: "intake-1".into(),
+                            connection: DiscordConnectionState::Connected {
+                                verified_at_ms: None,
+                            },
+                            replies: DiscordReplyState::Approval,
+                            sync_incomplete: true,
+                        })),
+                    })),
+                    forms: ProjectForms::default(),
+                    requests: Requests::default(),
+                    close: false,
+                },
+            );
+        harness.run_steps(3);
+        capture(&mut harness, "discord-card-narrow");
+        let button = harness.get_by_label("Open intake thread");
+        assert!(
+            button.rect().right() <= 260.0 + 0.5,
+            "the button reaches past the window: {:?}",
+            button.rect()
+        );
+        button.click();
+        harness.run_steps(2);
+        assert!(harness.state().close);
+    }
+
+    // Given: a project the core has not answered for, and one it could not read
+    // When: the card is drawn
+    // Then: the first says it is reading and the second says it could not be read; neither is
+    //       "not set up"
+    #[test]
+    fn an_unread_status_is_never_shown_as_not_set_up() {
+        let mut harness = dialog(TrustLevel::Approved);
+        harness.run_steps(2);
+        harness.get_by_label("Reading the Discord status…");
+        harness.state_mut().discord = discord::card(Some(&DiscordState::Unavailable));
+        harness.run_steps(2);
+        harness.get_by_label("The Discord status could not be read");
+        assert!(harness.query_by_label("Not set up").is_none());
+    }
+
+    // Given: a project with no binding at its root
+    // When: the card is drawn
+    // Then: it says so and states that a binding whose root matches no registered project is
+    //       not shown (the documented limit)
+    #[test]
+    fn a_project_without_a_binding_says_where_a_hand_written_one_goes() {
+        let mut harness = dialog(TrustLevel::Approved);
+        harness.state_mut().discord = discord::card(Some(&DiscordState::Ready {
+            revision: 1,
+            status: DiscordBindingStatus::NotConfigured,
+        }));
+        harness.run_steps(2);
+        harness.get_by_label("Not set up");
+        capture(&mut harness, "discord-card-not-set-up");
+        harness.get_by_label_contains("not shown here");
     }
 
     // Given: a project that is not trusted
