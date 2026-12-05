@@ -196,6 +196,16 @@ pub struct ExecutionFeature {
     /// The runs whose model was asked for this session, with whether the run was live then:
     /// a read made while it was not does not stand in for one once it works.
     asked_models: BTreeMap<RunId, bool>,
+    /// The runs the Agents tab names this frame and that were not asked for yet. Set anew by
+    /// the shell every frame, so a tab that is hidden or a run that left its scope is not
+    /// asked for whatever an earlier frame wanted.
+    agent_names: BTreeMap<RunId, ThreadId>,
+    /// The model the Agents tab wants for the finished run it has open this frame, with
+    /// whether the run is live.
+    agent_model: Option<(ThreadId, RunId, bool)>,
+    /// The runs whose name was asked for on the Agents tab's behalf: a refusal does not queue
+    /// them again, the tab asks again in a frame that still shows them.
+    agent_asked: BTreeSet<RunId>,
     /// How often this session's name read of a run was refused for a while.
     name_refusals: BTreeMap<RunId, u8>,
     /// The last `maintain` could ask for names: a thread was selected and the area was
@@ -410,6 +420,29 @@ impl ExecutionFeature {
         }
     }
 
+    /// What the Agents tab wants named and modelled in this frame, in place of what it wanted
+    /// in the frames before: its reads are asked for only while it is shown, and only for the
+    /// runs it shows.
+    pub fn set_agent_wants(
+        &mut self,
+        names: impl IntoIterator<Item = (ThreadId, RunId)>,
+        model: Option<(ThreadId, RunId, bool)>,
+    ) {
+        self.agent_names = names
+            .into_iter()
+            .filter(|(_, run)| !self.names.contains_key(run) && !self.asked_names.contains(run))
+            .map(|(thread, run)| (run, thread))
+            .collect();
+        self.agent_model = model.filter(|(_, run, live)| {
+            !self.models.contains_key(run)
+                && !self.model_asked(run, *live)
+                && !self
+                    .pending
+                    .values()
+                    .any(|read| matches!(read, Pending::Name(target) if &target.run == run))
+        });
+    }
+
     fn model_asked(&self, run: &RunId, live: bool) -> bool {
         self.asked_models
             .get(run)
@@ -422,7 +455,10 @@ impl ExecutionFeature {
     /// selection or the connection that makes it so.
     pub fn names_waiting(&self) -> bool {
         self.names_askable
-            && !(self.wanted_names.is_empty() && self.wanted_models.is_empty())
+            && !(self.wanted_names.is_empty()
+                && self.wanted_models.is_empty()
+                && self.agent_names.is_empty()
+                && self.agent_model.is_none())
             && self.name_reads_in_flight() < NAME_READS_IN_FLIGHT
     }
 
@@ -431,6 +467,23 @@ impl ExecutionFeature {
             .values()
             .filter(|pending| matches!(pending, Pending::Name(_)))
             .count()
+    }
+
+    /// The read of a run's name is also the read of its model: the reply carries both. A run
+    /// the core names no model for, as one only history remains of, is not asked again for
+    /// one while it is not live; one that works later is asked once more.
+    fn mark_model_asked_with_name(&mut self, run: &RunId) {
+        let live = self
+            .wanted_models
+            .remove(run)
+            .map(|(_, live)| live)
+            .or_else(|| {
+                self.agent_model
+                    .take_if(|(_, wanted, _)| wanted == run)
+                    .map(|(_, _, live)| live)
+            })
+            .unwrap_or(false);
+        *self.asked_models.entry(run.clone()).or_insert(live) |= live;
     }
 
     /// Asks for wanted names while fewer than [`NAME_READS_IN_FLIGHT`] are unanswered, so
@@ -443,11 +496,22 @@ impl ExecutionFeature {
                 if self.names.contains_key(&run) || !self.asked_names.insert(run.clone()) {
                     continue;
                 }
-                if let Some((_, live)) = self.wanted_models.remove(&run) {
-                    self.asked_models.insert(run.clone(), live);
+                self.mark_model_asked_with_name(&run);
+                RunRef { thread, run }
+            } else if let Some((run, thread)) = self.agent_names.pop_first() {
+                if self.names.contains_key(&run) || !self.asked_names.insert(run.clone()) {
+                    continue;
                 }
+                self.agent_asked.insert(run.clone());
+                self.mark_model_asked_with_name(&run);
                 RunRef { thread, run }
             } else if let Some((run, (thread, live))) = self.wanted_models.pop_first() {
+                if self.models.contains_key(&run) || self.model_asked(&run, live) {
+                    continue;
+                }
+                self.asked_models.insert(run.clone(), live);
+                RunRef { thread, run }
+            } else if let Some((thread, run, live)) = self.agent_model.take() {
                 if self.models.contains_key(&run) || self.model_asked(&run, live) {
                     continue;
                 }
@@ -941,6 +1005,7 @@ impl Feature for ExecutionFeature {
         self.asked_names.retain(|run| names.contains_key(run));
         self.asked_models.clear();
         self.name_refusals.clear();
+        self.agent_asked.clear();
     }
 
     fn event(&mut self, event: &UiEvent) {
@@ -1114,7 +1179,9 @@ impl Feature for ExecutionFeature {
                 if again {
                     self.asked_names.remove(&target.run);
                     self.asked_models.remove(&target.run);
-                    self.want_name(target.thread, target.run);
+                    if !self.agent_asked.remove(&target.run) {
+                        self.want_name(target.thread, target.run);
+                    }
                 }
             }
             (Pending::Btw { thread, operation }, FeatureReply::Query(reply)) => {

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::core_client::cache::RunGeneration;
 use crate::core_client::features::execution::NAME_READS_IN_FLIGHT;
 use crate::core_client::subagent_panes::{Entry, Scope};
 
@@ -167,6 +168,11 @@ impl Screen {
             .state()
             .subagents
             .holds(&RunId::new(run).unwrap())
+    }
+
+    /// The generation of the history the cache keeps for `run`: none when it keeps none.
+    fn generation(&self, run: &str) -> Option<RunGeneration> {
+        self.shared.lock().unwrap().cache.run_generation(run)
     }
 
     /// The name reads asked of lane threads, in order.
@@ -361,6 +367,7 @@ fn a_run_is_named_by_its_id_until_the_core_answers_and_asked_once() {
             .all(|title| world.running.contains_key(title.as_str())),
         "a pane's heading is the run's id: {titles:?}"
     );
+    let pane = titles[0].clone();
     screen.open_band(world.finished.len());
     for run in world.finished.keys() {
         assert!(
@@ -407,6 +414,10 @@ fn a_run_is_named_by_its_id_until_the_core_answers_and_asked_once() {
         );
     }
     let titles = screen.pane_titles();
+    assert!(
+        titles.contains(&world.name_of(&pane)) && !titles.contains(&pane),
+        "the pane of {pane} goes from its id to its name: {titles:?}"
+    );
     assert!(
         titles
             .iter()
@@ -489,6 +500,51 @@ fn a_hidden_agents_tab_asks_for_no_names_and_no_history() {
     );
 }
 
+// Given: the same world, and a core that holds the name reads, the window of them full
+// When: the Agents tab is sent behind the Working note tab, and then the held reads are answered
+// Then: no further name is asked of the lanes' subagents however many frames pass: what the tab
+//       wanted while it was shown is not asked for once it is hidden; brought forward again,
+//       it asks for the names still missing
+#[test]
+fn names_wanted_while_shown_are_not_asked_once_the_tab_is_hidden() {
+    let world = many(3, 4);
+    let mut screen = Screen::many_screen(&world);
+    HOLD_NAMES.set(true);
+    screen.settle_agents(&world.lanes);
+    screen.harness.run_steps(4);
+    screen.settle_agents(&world.lanes);
+    let sent = screen.lane_name_reads().len();
+    assert!(
+        sent > 0 && sent <= NAME_READS_IN_FLIGHT,
+        "{sent} reads are out"
+    );
+    assert!(HELD_READS.with_borrow(Vec::len) >= sent);
+
+    screen.harness.get_by_label("Working note tab").click();
+    screen.harness.run_steps(4);
+    HOLD_NAMES.set(false);
+    assert!(screen.answer_held_names() >= sent);
+    screen.settle_agents(&world.lanes);
+    screen.harness.run_steps(4);
+    screen.settle_agents(&world.lanes);
+    assert_eq!(
+        screen.lane_name_reads().len(),
+        sent,
+        "the window freed while the tab is hidden is not filled"
+    );
+
+    screen.harness.get_by_label("Agents tab").click();
+    screen.harness.run_steps(3);
+    screen.settle_agents(&world.lanes);
+    let reads = screen.lane_name_reads();
+    assert_eq!(
+        reads.iter().cloned().collect::<BTreeSet<_>>(),
+        strings(world.shown().keys().copied()),
+        "shown again, every name still missing is asked for"
+    );
+    assert_eq!(reads.len(), world.shown().len(), "none twice");
+}
+
 // Given: the same world, drawn on All
 // When: history is read, a finished candidate is opened, and then the filter, a lane's close and
 //       a lane's root change take runs out of the scope
@@ -539,6 +595,20 @@ fn history_is_read_for_the_panes_and_the_one_open_candidate_and_let_go_with_the_
         "the open candidate is read alone"
     );
     assert!(screen.holds(open));
+    let asked = screen
+        .lane_name_reads()
+        .iter()
+        .filter(|run| run.as_str() == open)
+        .count();
+    assert_eq!(
+        asked, 1,
+        "the open candidate, named and without a model, is read once in all"
+    );
+    assert!(screen.generation(open).is_some());
+    let kept: Vec<_> = world.running.keys().copied().collect();
+    for run in &kept {
+        assert!(screen.generation(run).is_some(), "{run} has history");
+    }
     let other = world.finished.keys().find(|run| **run != open).unwrap();
     assert!(!screen.holds(other), "an offered candidate is not held");
 
@@ -546,10 +616,24 @@ fn history_is_read_for_the_panes_and_the_one_open_candidate_and_let_go_with_the_
     screen.settle_agents(&world.lanes);
     for run in world.shown().keys() {
         assert!(!screen.holds(run), "{run} left the scope with the filter");
+        assert_eq!(
+            screen.generation(run),
+            None,
+            "{run}: its history is forgotten with the filter"
+        );
     }
     screen.pick_scope("All");
     screen.settle_agents(&world.lanes);
     assert!(screen.holds("m0-0") && screen.holds("m2-0"));
+    let before: BTreeMap<_, _> = world
+        .running
+        .keys()
+        .map(|run| (*run, screen.generation(run)))
+        .collect();
+    assert!(
+        before.values().all(Option::is_some),
+        "history is kept for the panes again"
+    );
 
     let closed = Lane {
         closed: true,
@@ -565,6 +649,19 @@ fn history_is_read_for_the_panes_and_the_one_open_candidate_and_let_go_with_the_
             *thread != "thr-ag-m0",
             "{run}: a closed lane's runs are let go, the others kept"
         );
+        if *thread == "thr-ag-m0" {
+            assert_eq!(
+                screen.generation(run),
+                None,
+                "{run}: its history is forgotten"
+            );
+        } else {
+            assert_eq!(
+                screen.generation(run),
+                before[run],
+                "{run}: the history of a run that stays is the same one"
+            );
+        }
     }
 
     let successor = Lane {
@@ -588,6 +685,15 @@ fn history_is_read_for_the_panes_and_the_one_open_candidate_and_let_go_with_the_
             *thread == "thr-ag-m2",
             "{run}: the old root's runs are let go when the root changes"
         );
+        if *thread == "thr-ag-m1" {
+            assert_eq!(
+                screen.generation(run),
+                None,
+                "{run}: its history is forgotten"
+            );
+        } else if *thread == "thr-ag-m2" {
+            assert_eq!(screen.generation(run), before[run], "{run}: kept as it was");
+        }
     }
 }
 

@@ -215,8 +215,8 @@ pub fn resolve(
         }
     }
 
-    // Only the runs of the lanes the lead manages are indexed, so the cost of following the
-    // roots grows with those lanes, not with every run the projection holds.
+    // Only the runs of the open lanes the lead manages are indexed, so the cost of following
+    // the roots grows with those lanes, not with every run the projection holds.
     let mut children: BTreeMap<(&ThreadId, &RunId), Vec<&RunSummary>> = BTreeMap::new();
     let mut parentless: BTreeMap<&ThreadId, Vec<&RunSummary>> = BTreeMap::new();
     for run in cache.runs.values() {
@@ -233,7 +233,12 @@ pub fn resolve(
                     out.finished.push(entry);
                 }
             }
-            Some(parent) if remote && managed.contains_key(&run.thread) => {
+            Some(parent)
+                if remote
+                    && managed
+                        .get(&run.thread)
+                        .is_some_and(|(_, _, lane)| lane.current_close.is_none()) =>
+            {
                 children.entry((&run.thread, parent)).or_default().push(run);
             }
             None if remote && managed.contains_key(&run.thread) => {
