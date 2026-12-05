@@ -62,8 +62,18 @@ impl HostServices {
     /// dropped, and a candidate must not share anything with it. A run has one candidate
     /// at a time (its slot is held), so a fixed name is enough, and one character longer
     /// keeps the relay socket path inside its limit.
-    pub(super) fn candidate_scratch_dir(&self, run_id: &str) -> PathBuf {
-        self.work_root.join(format!("{}s", Self::run_name(run_id)))
+    ///
+    /// A candidate that was adopted keeps its scratch directory as the run's session. The next
+    /// candidate then takes the other of the two names (`avoid` is the old session's), so that
+    /// the old session's removal of its own directory cannot reach the new one.
+    pub(super) fn candidate_scratch_dir(&self, run_id: &str, avoid: Option<&Path>) -> PathBuf {
+        let name = Self::run_name(run_id);
+        let first = self.work_root.join(format!("{name}s"));
+        if avoid == Some(first.as_path()) {
+            self.work_root.join(format!("{name}t"))
+        } else {
+            first
+        }
     }
 }
 
@@ -167,6 +177,9 @@ pub(super) struct RunSession {
     /// the end of the run removes. `run_dir` is then the candidate's private directory,
     /// removed when the candidate is dropped (it was never adopted).
     staged_for: Option<RunDir>,
+    /// The candidate took the run over at a summary boundary: its directory is now the run's
+    /// copy, named by the binding in the run's own directory, and no longer disposable.
+    adopted: bool,
     pub identity: Identity,
     /// Shapes of the host messages the session already holds, in order.
     pub history: Vec<String>,
@@ -195,6 +208,7 @@ impl RunSession {
             work: Some(work),
             run_dir,
             staged_for: None,
+            adopted: false,
             identity,
             history: Vec::new(),
             contents: Vec::new(),
@@ -211,6 +225,36 @@ impl RunSession {
     pub(super) fn staged_for(mut self, run: RunDir) -> Self {
         self.staged_for = Some(run);
         self
+    }
+
+    /// Marks a staged session as the one that holds the run: its directory is no longer
+    /// disposable.
+    pub(super) fn adopted(mut self) -> Self {
+        self.adopted = true;
+        self
+    }
+
+    /// Where the run's binding is kept: the run's own directory, also for a session whose copy
+    /// lives in a directory of its own.
+    pub(super) fn record_dir(&self) -> &RunDir {
+        self.staged_for.as_ref().unwrap_or(&self.run_dir)
+    }
+
+    /// The name of the directory under the run's `stage/` this session's copy lives in, for a
+    /// session that took the run over at a summary boundary.
+    pub(super) fn home_name(&self) -> Option<String> {
+        if !self.adopted {
+            return None;
+        }
+        self.run_dir
+            .0
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// The session's scratch directory (its relay socket).
+    pub(super) fn scratch_path(&self) -> Option<&Path> {
+        self.work.as_ref().map(|work| work.0.as_path())
     }
 
     pub(super) fn bridge(&mut self) -> &mut BridgeSession {
@@ -242,6 +286,7 @@ impl RunSession {
             turns: self.turns,
             holder,
             transition: self.transition.clone(),
+            home: self.adopted.then(|| identity.session_id.clone()),
         }
     }
 
@@ -289,7 +334,7 @@ impl RunSession {
         {
             tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
         }
-        if let Err(error) = self.run_dir.write(&binding) {
+        if let Err(error) = self.record_dir().write(&binding) {
             tracing::warn!(%error, run = %binding.run_id, "the Claude Agent SDK session record could not be released");
         }
     }
@@ -305,7 +350,7 @@ impl Drop for RunSession {
             .is_some_and(|set| set.remove(&self.identity.run_id));
         // A candidate that was never adopted takes its own directory with it; the run's
         // directory goes only when the run itself ended.
-        let discard = self.staged_for.is_some().then(|| self.run_dir.clone());
+        let discard = (self.staged_for.is_some() && !self.adopted).then(|| self.run_dir.clone());
         let purge = run_ended.then(|| {
             self.staged_for
                 .clone()
@@ -424,15 +469,107 @@ impl Reservation {
 pub struct StagedCandidate {
     // The session goes first, so that it is already retiring when the slot is freed.
     session: Box<RunSession>,
-    _slot: Reservation,
+    slot: Reservation,
+    replaced: Replaced,
+}
+
+/// What the staging stopped: the session whose place the candidate takes, as far as it is known.
+pub(super) struct Replaced {
+    pub session_id: Option<String>,
+    pub catalog_digest: Option<String>,
+    pub event_bus: Option<std::sync::Arc<event_bus::EventBus>>,
+}
+
+/// Why a staged candidate could not take the run over.
+#[derive(Debug, thiserror::Error)]
+#[error("the staged session could not take run {run_id} over: {detail}")]
+pub struct AdoptError {
+    pub run_id: String,
+    pub detail: String,
 }
 
 impl StagedCandidate {
-    pub(super) fn new(session: Box<RunSession>, slot: Reservation) -> Self {
+    pub(super) fn new(session: Box<RunSession>, slot: Reservation, replaced: Replaced) -> Self {
         Self {
             session,
-            _slot: slot,
+            slot,
+            replaced,
         }
+    }
+
+    /// Makes the candidate the session of its run once the host has committed the checkpoint
+    /// of `boundary_id`: the run's binding (in its own directory) names the candidate's
+    /// directory as the copy it vouches for, with the transition that records which session it
+    /// replaced and from which checkpoint. The candidate then waits in the run's slot for
+    /// the first request the host allows (it holds no history, so that request carries the
+    /// whole host conversation). Nothing is sent here.
+    ///
+    /// # Errors
+    /// The binding could not be saved. The candidate is then dropped (its processes retired,
+    /// its directory removed) and the run's earlier copy is left as it was.
+    pub fn adopt(self, boundary_id: &str, checkpoint: &str) -> Result<(), AdoptError> {
+        let Self {
+            mut session,
+            slot,
+            replaced,
+        } = self;
+        let run_id = session.identity.run_id.clone();
+        let session_id = session.identity.session_id.clone();
+        session.transition = Some(super::store::Transition {
+            boundary_id: boundary_id.to_owned(),
+            method: super::store::Method::HostSummary,
+            reasons: vec!["compaction".to_owned()],
+            old_build: None,
+            new_build: None,
+            old_catalog: None,
+            new_catalog: None,
+            old_catalog_digest: replaced.catalog_digest.clone().unwrap_or_default(),
+            new_catalog_digest: session.identity.catalog_digest.clone(),
+            session_id: session_id.clone(),
+            host_messages: 0,
+            sdk_entries: None,
+            member: None,
+            old_model: None,
+            new_model: None,
+            old_system_digest: None,
+            new_system_digest: None,
+            replaced: replaced.session_id.clone(),
+            checkpoint: Some(checkpoint.to_owned()),
+        });
+        session.adopted = true;
+        let binding = session.binding(std::process::id());
+        if let Err(error) = session.record_dir().write(&binding) {
+            // Disposable again: it never held the run.
+            session.adopted = false;
+            return Err(AdoptError {
+                run_id,
+                detail: format!("the session record could not be saved: {error}"),
+            });
+        }
+        if let Some(own) = session.staged_for.as_ref()
+            && let Err(error) = super::client::clear_stage_root(own, Some(&session_id))
+        {
+            tracing::warn!(%error, run = %run_id, "a retired session's directory could not be removed");
+        }
+        if let Some(bus) = replaced.event_bus.as_ref() {
+            bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                source: "providers.claude_agent_sdk".into(),
+                severity: event_bus::DiagnosticSeverity::Info,
+                code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+                detail: format!(
+                    "boundary {boundary_id} of {run_id} (compaction): session {} replaced by {session_id}; \
+                     the history was replaced once by host checkpoint {checkpoint}; instructions, tool \
+                     catalog and settings are unchanged; the new session's copy is {}",
+                    replaced.session_id.as_deref().unwrap_or("none"),
+                    session.run_dir.0.display(),
+                ),
+                run_id: Some(run_id.clone()),
+                thread_id: None,
+                call_id: None,
+            }));
+        }
+        slot.put(session);
+        Ok(())
     }
 
     /// The SDK session ID of the candidate; never the ID of the run's own session.

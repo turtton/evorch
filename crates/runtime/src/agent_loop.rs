@@ -42,6 +42,8 @@ mod run_js_host;
 #[cfg(test)]
 mod sdk_projection_tests;
 #[cfg(test)]
+mod sdk_summary_gate_tests;
+#[cfg(test)]
 #[path = "quiesce/shell_wait_tests.rs"]
 mod shell_wait_tests;
 #[cfg(test)]
@@ -312,7 +314,7 @@ pub(crate) struct LoopState {
 }
 
 impl LoopState {
-    fn model_system_destination(&self) -> Option<routing::MemberKey> {
+    pub(crate) fn model_system_destination(&self) -> Option<routing::MemberKey> {
         if self
             .input_selection_transition
             .as_ref()

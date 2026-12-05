@@ -31,7 +31,9 @@ use super::{
 };
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, ProviderAuth, ProviderCapabilities, ProviderClient,
-    ProviderError, Role, StreamEvent, observe::AttemptObserver, sdk_boundary::ClaimedBoundary,
+    ProviderError, Role, StreamEvent, SummaryBoundaryHost,
+    observe::AttemptObserver,
+    sdk_boundary::{BoundaryFact, ClaimedBoundary, SdkBoundary},
     stream::DeltaStream,
 };
 
@@ -157,7 +159,41 @@ impl ClaudeAgentSdkClient {
         }
         let launchable = preflight(&step)?;
         let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
-        stage(&step, launchable, reservation, taken).await
+        stage(&step, launchable, reservation, taken, None).await
+    }
+}
+
+#[async_trait]
+impl SummaryBoundaryHost for ClaudeAgentSdkClient {
+    async fn stage_summary_boundary(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+    ) -> Result<StagedCandidate, ProviderError> {
+        let (run_id, generation) = Self::validate(request)?;
+        if boundary.run_id() != run_id {
+            return Err(unavailable("the boundary belongs to another run"));
+        }
+        if !matches!(boundary.facts(), [BoundaryFact::Compaction { .. }]) {
+            return Err(unavailable(
+                "only a host compaction can replace a session's history in this build",
+            ));
+        }
+        let step = self.step_of(request, run_id, generation, None);
+        if step.system.trim().is_empty() {
+            return Err(unavailable("the request carries no instructions"));
+        }
+        // The first request of a session that holds nothing must be deliverable as it stands.
+        let after: Vec<&crate::Message> = step.messages.iter().collect();
+        convert::plan(&after, &[], &[])?;
+        let before: Vec<&crate::Message> = before
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .collect();
+        let launchable = preflight(&step)?;
+        let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
+        stage(&step, launchable, reservation, taken, Some(&before)).await
     }
 }
 
@@ -233,6 +269,10 @@ fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
 
 #[async_trait]
 impl ProviderClient for ClaudeAgentSdkClient {
+    fn summary_boundary_host(&self) -> Option<&dyn SummaryBoundaryHost> {
+        Some(self)
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             streaming: true,
@@ -401,6 +441,16 @@ fn report_transition(step: &Step, transition: &store::Transition) {
             named(&transition.old_system_digest),
             named(&transition.new_system_digest),
         ),
+        store::Method::HostSummary => format!(
+            "boundary {} of {} ({}): session {} replaced by {} from host checkpoint {}; \
+             instructions, tool catalog and settings are unchanged",
+            transition.boundary_id,
+            step.run_id,
+            transition.reasons.join("+"),
+            named(&transition.replaced),
+            transition.session_id,
+            named(&transition.checkpoint),
+        ),
     };
     bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
         source: "providers.claude_agent_sdk".into(),
@@ -450,7 +500,7 @@ fn persist(session: &mut RunSession, reread: bool) {
         session.sdk = confirm_position(session);
     }
     let binding = session.binding(std::process::id());
-    if let Err(error) = session.run_dir.write(&binding) {
+    if let Err(error) = session.record_dir().write(&binding) {
         tracing::warn!(
             %error,
             run = %binding.run_id,
@@ -721,53 +771,25 @@ async fn open_session(
         }
         return start_session(step, catalog, catalog_digest, system_digest, Launch::Fresh).await;
     };
-    let bundle = open_pinned_bundle(&step.settings.bundle_dir)
-        .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
-    let versions = store::Versions::of(&bundle);
-    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
-    let now = store::Current {
-        run_id: &step.run_id,
-        profile: &step.settings.profile,
-        account: &step.settings.account_id,
-        versions: &versions,
-        model: &step.model,
-        system_digest,
-        catalog_digest,
-        max_output_tokens: step.generation.max_output_tokens,
-        effort: step.generation.effort.as_deref(),
-        own_pid: std::process::id(),
-        holder_alive: &alive,
-    };
     let shapes: Vec<String> = conversation.iter().map(|m| convert::shape(m)).collect();
     let contents: Vec<String> = conversation
         .iter()
         .map(|m| convert::content_digest(m))
         .collect();
-    let seal: Option<Vec<String>> = step.boundary.as_ref().and_then(|boundary| {
-        boundary.facts().iter().find_map(|fact| match fact {
-            crate::sdk_boundary::BoundaryFact::Seal { calls } => Some(calls.clone()),
-            _ => None,
-        })
-    });
     let restart_tool_change = step
         .boundary
         .as_ref()
         .and_then(ClaimedBoundary::restart_tool_change);
-    let evidence = store::Evidence {
-        conversation,
-        seal: seal.as_deref(),
-        catalog_change: restart_tool_change
-            .and_then(|change| change.effective_catalogs())
-            .map(|(old, new)| store::CatalogChange { old, new }),
-        member_switch: boundary_member(step).is_some(),
-    };
     // Whatever this finds, a refusal ends the request here: nothing has been launched, sent
     // or dispatched, and the next request of the run is judged again from the record.
-    let resume = binding
-        .judge(&now, &evidence, || {
-            store::read_transcript(&run_dir.config_dir(), &binding.session_id)
-        })
-        .map_err(|refusal| refused(step, refusal))?;
+    let resume = judge_record(
+        step,
+        &binding,
+        &run_dir.home_of(&binding),
+        conversation,
+        system_digest,
+        catalog_digest,
+    )?;
     if let Some(earlier) = resume.earlier_protocol {
         tracing::info!(
             run = %step.run_id,
@@ -787,6 +809,7 @@ async fn open_session(
         Launch::Resume {
             id: &binding.session_id,
             current_system: resume.current_system,
+            home: binding.home.as_deref(),
         },
     )
     .await?;
@@ -823,6 +846,8 @@ async fn open_session(
             new_model: None,
             old_system_digest: None,
             new_system_digest: None,
+            replaced: None,
+            checkpoint: None,
         });
     }
     if let (true, Some(boundary)) = (resume.member_changed, step.boundary.as_ref()) {
@@ -851,6 +876,8 @@ async fn open_session(
             new_model: Some(step.model.clone()),
             old_system_digest: Some(binding.system_digest.clone()),
             new_system_digest: Some(system_digest.to_owned()),
+            replaced: None,
+            checkpoint: None,
         });
     }
     if let Some(transition) = carried {
@@ -862,6 +889,13 @@ async fn open_session(
     Ok(session)
 }
 
+/// Which directory under a run's `stage/` is the copy of the session that holds the run.
+/// What is not known is never removed.
+enum ActiveHome {
+    Known(Option<String>),
+    Unknown,
+}
+
 enum Launch<'a> {
     Fresh,
     /// The run's own session under its own ID. `current_system` hands the CLI this start's
@@ -869,10 +903,19 @@ enum Launch<'a> {
     Resume {
         id: &'a str,
         current_system: bool,
+        /// The directory under the run's `stage/` the session's copy lives in, for a session that
+        /// took the run over at a summary boundary.
+        home: Option<&'a str>,
     },
     /// A new session on its own ID and private directory, next to the run's own copy and
     /// binding, which it leaves as they are (unlike `Fresh`, which starts from nothing).
-    Candidate(#[expect(dead_code, reason = "a witness: only its presence is required")] Stopped),
+    Candidate(
+        #[expect(dead_code, reason = "a witness: only its presence is required")] Stopped,
+        /// The scratch directory of the session being replaced, which the candidate must not take.
+        Option<PathBuf>,
+        /// The directory under `stage/` that holds the run now, as far as it is known.
+        ActiveHome,
+    ),
 }
 
 /// What stands between a candidate and its launch: the run's live session is confirmed gone
@@ -934,9 +977,31 @@ async fn stage(
     launchable: Launchable,
     reservation: Reservation,
     taken: Taken,
+    before: Option<&[&crate::Message]>,
 ) -> Result<StagedCandidate, ProviderError> {
+    let catalog = convert::catalog_of(&step.tools);
+    let catalog_digest = convert::catalog_digest(&step.tools);
+    let system_digest = convert::digest(&[&step.system]);
+    let mut replaced = hub::Replaced {
+        session_id: None,
+        catalog_digest: None,
+        event_bus: step.event_bus.clone(),
+    };
+    let mut avoid = None;
+    let active;
     let stopped = match taken {
         Taken::Session(mut old) => {
+            if let Some(before) = before
+                && let Err(error) = verify_live(step, &old, before, &system_digest, &catalog_digest)
+            {
+                // Nothing was stopped: the session goes back to its slot.
+                reservation.put(old);
+                return Err(error);
+            }
+            replaced.session_id = Some(old.identity.session_id.clone());
+            replaced.catalog_digest = Some(old.identity.catalog_digest.clone());
+            avoid = old.scratch_path().map(std::path::Path::to_path_buf);
+            active = ActiveHome::Known(old.home_name());
             let retired = old.retire_for_boundary().await.map_err(|error| {
                 unavailable(format!(
                     "{} has a session that could not be confirmed stopped, so no new session is started: {error}",
@@ -945,21 +1010,168 @@ async fn stage(
             })?;
             Stopped::Confirmed(retired)
         }
-        Taken::Absent => Stopped::NoLiveSession,
+        Taken::Absent => {
+            active = match hub::host_services().map(|host| host.run_dir(&step.run_id).read()) {
+                Some(Ok(record)) => ActiveHome::Known(record.and_then(|binding| binding.home)),
+                _ => ActiveHome::Unknown,
+            };
+            if let Some(before) = before {
+                let (id, digest) = verify_record(step, before, &system_digest, &catalog_digest)?;
+                replaced.session_id = id;
+                replaced.catalog_digest = digest;
+            }
+            Stopped::NoLiveSession
+        }
     };
-    let catalog = convert::catalog_of(&step.tools);
-    let catalog_digest = convert::catalog_digest(&step.tools);
-    let system_digest = convert::digest(&[&step.system]);
     let session = launch_session(
         step,
         launchable,
         catalog,
         &catalog_digest,
         &system_digest,
-        Launch::Candidate(stopped),
+        Launch::Candidate(stopped, avoid, active),
     )
     .await?;
-    Ok(StagedCandidate::new(session, reservation))
+    Ok(StagedCandidate::new(session, reservation, replaced))
+}
+
+/// A live session may be replaced at a summary boundary only if it holds exactly the host
+/// conversation before the checkpoint (a prefix of it) with no call waiting for a result,
+/// under the very instructions, catalog and settings the next request carries.
+fn verify_live(
+    step: &Step,
+    old: &RunSession,
+    before: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<(), ProviderError> {
+    let refuse = |detail: &str| {
+        Err(unavailable(format!(
+            "{} cannot take a summary boundary: {detail}; nothing was stopped",
+            step.run_id
+        )))
+    };
+    if !old.pending.is_empty() {
+        return refuse("the session still waits for the results of tool calls");
+    }
+    if old.identity.profile != step.settings.profile
+        || old.identity.account != step.settings.account_id
+        || old.identity.model != step.model
+        || old.identity.system_digest != system_digest
+        || old.identity.catalog_digest != catalog_digest
+        || old.identity.generation != step.generation
+    {
+        return refuse(
+            "the profile, model, instructions, tool catalog, output limit or reasoning effort differ from the session's",
+        );
+    }
+    let held = old.history.len();
+    if before.len() < held {
+        return refuse("the host history is shorter than what the session holds");
+    }
+    let same = before[..held]
+        .iter()
+        .zip(old.history.iter().zip(&old.contents))
+        .all(|(message, (shape, content))| {
+            convert::shape(message) == *shape && convert::content_digest(message) == *content
+        });
+    if !same {
+        return refuse("the host history no longer matches what the session holds");
+    }
+    Ok(())
+}
+
+/// With no live session, the run's record has to be one that could be resumed against `before`:
+/// the same judgement as a resume, so that a run nobody has proven the history of is not
+/// summarized. Returns the session and catalog digest the record names. A run with neither a
+/// record nor history has nothing to replace.
+fn verify_record(
+    step: &Step,
+    before: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<(Option<String>, Option<String>), ProviderError> {
+    let host = hub::host_services().ok_or_else(|| {
+        unavailable("the core has not installed its process ledger and session directory")
+    })?;
+    let run_dir = host.run_dir(&step.run_id);
+    let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
+    let Some(binding) = record else {
+        let has_history = before
+            .iter()
+            .any(|message| message.role != Role::User || has_tool_result(message));
+        if has_history {
+            return Err(refused(step, store::missing_record(&step.run_id)));
+        }
+        return Ok((None, None));
+    };
+    judge_record(
+        step,
+        &binding,
+        &run_dir.home_of(&binding),
+        before,
+        system_digest,
+        catalog_digest,
+    )?;
+    let shapes: Vec<String> = before.iter().map(|m| convert::shape(m)).collect();
+    convert::plan(
+        before,
+        &shapes[..binding.host.messages.min(shapes.len())],
+        &[],
+    )
+    .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
+    Ok((Some(binding.session_id), Some(binding.catalog_digest)))
+}
+
+/// Judges a run's record against the host conversation and the build now serving it.
+fn judge_record(
+    step: &Step,
+    binding: &store::Binding,
+    home: &store::RunDir,
+    conversation: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<store::Resume, ProviderError> {
+    let bundle = open_pinned_bundle(&step.settings.bundle_dir)
+        .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
+    let versions = store::Versions::of(&bundle);
+    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    let now = store::Current {
+        run_id: &step.run_id,
+        profile: &step.settings.profile,
+        account: &step.settings.account_id,
+        versions: &versions,
+        model: &step.model,
+        system_digest,
+        catalog_digest,
+        max_output_tokens: step.generation.max_output_tokens,
+        effort: step.generation.effort.as_deref(),
+        own_pid: std::process::id(),
+        holder_alive: &alive,
+    };
+    let seal: Option<Vec<String>> = step.boundary.as_ref().and_then(|boundary| {
+        boundary.facts().iter().find_map(|fact| match fact {
+            crate::sdk_boundary::BoundaryFact::Seal { calls } => Some(calls.clone()),
+            _ => None,
+        })
+    });
+    let restart_tool_change = step
+        .boundary
+        .as_ref()
+        .and_then(ClaimedBoundary::restart_tool_change);
+    let evidence = store::Evidence {
+        conversation,
+        seal: seal.as_deref(),
+        catalog_change: restart_tool_change
+            .and_then(|change| change.effective_catalogs())
+            .map(|(old, new)| store::CatalogChange { old, new }),
+        member_switch: boundary_member(step).is_some(),
+    };
+    binding
+        .judge(&now, &evidence, || {
+            store::read_transcript(&home.config_dir(), &binding.session_id)
+        })
+        .map_err(|refusal| refused(step, refusal))
 }
 
 async fn start_session(
@@ -1009,22 +1221,25 @@ async fn launch_session(
             })?;
             (uuid::Uuid::new_v4().to_string(), false)
         }
-        Launch::Resume { id, .. } => (id.to_owned(), true),
-        Launch::Candidate(_) => {
+        Launch::Resume { id, home, .. } => {
+            if let Some(home) = home {
+                run_dir = own_dir.candidate(home);
+            }
+            (id.to_owned(), true)
+        }
+        Launch::Candidate(_, ref avoid, ref active) => {
             // What an earlier stage of this run left behind (a crash before it could be
             // collected) belongs to no live candidate: this run's slot is ours.
-            match std::fs::remove_dir_all(own_dir.stage_root()) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(unavailable(format!(
+            if let ActiveHome::Known(active) = active {
+                clear_stage_root(&own_dir, active.as_deref()).map_err(|error| {
+                    unavailable(format!(
                         "an earlier candidate's directory cannot be removed: {error}"
-                    )));
-                }
+                    ))
+                })?;
             }
             let id = uuid::Uuid::new_v4().to_string();
             run_dir = own_dir.candidate(&id);
-            scratch = host.candidate_scratch_dir(&step.run_id);
+            scratch = host.candidate_scratch_dir(&step.run_id, avoid.as_deref());
             discard = DiscardUnlessStarted(Some(run_dir.clone()));
             (id, false)
         }
@@ -1081,11 +1296,29 @@ async fn launch_session(
             generation: step.generation.clone(),
         },
     );
-    Ok(Box::new(if matches!(launch, Launch::Candidate(_)) {
-        session.staged_for(own_dir)
-    } else {
-        session
+    Ok(Box::new(match launch {
+        Launch::Candidate(..) => session.staged_for(own_dir),
+        Launch::Resume { home: Some(_), .. } => session.staged_for(own_dir).adopted(),
+        _ => session,
     }))
+}
+
+/// Removes what earlier stages of the run left in its `stage/`, except the directory `keep`: the
+/// copy of the session that holds the run now, which the run's binding still names.
+pub(super) fn clear_stage_root(own_dir: &store::RunDir, keep: Option<&str>) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(own_dir.stage_root()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if keep.is_some_and(|keep| path.file_name().is_some_and(|name| name == keep)) {
+            continue;
+        }
+        std::fs::remove_dir_all(&path)?;
+    }
+    Ok(())
 }
 
 fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {

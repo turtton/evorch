@@ -111,6 +111,14 @@ pub(crate) struct PendingBoundary {
 }
 
 impl PendingBoundary {
+    /// The identity the next boundary is declared under, fixed now so that what is staged for it
+    /// before the host commits and the request that follows it name the same boundary.
+    pub(crate) fn reserve_id(&mut self) -> String {
+        self.id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone()
+    }
+
     /// Declares a fact. A fact of a kind already declared replaces it; a planned and a cold
     /// restart replace each other. A member fact with no identity names no member and is
     /// not a fact.

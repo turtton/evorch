@@ -126,6 +126,11 @@ pub(super) struct Binding {
     /// record without one (every record before this field) is read as having none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// The session's own directory under the run's `stage/`, for a session that took the run
+    /// over at a summary boundary (its transcript copy is `stage/<home>/config`). A record
+    /// without one has its copy in the run's own `config/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
 }
 
 /// How a session was continued across a boundary.
@@ -140,11 +145,16 @@ pub(super) enum Method {
     /// in place of the saved ones, on the confirmed copy of a completed turn. No `/model`
     /// command is ever written into the transcript.
     ResumeNewMember,
+    /// A new session on a new ID that took the run over after the host replaced its history
+    /// once with a checkpoint (ADR 0048 b2, host-summary boundary). The old session's ID is in
+    /// [`Transition::replaced`].
+    HostSummary,
 }
 
 impl Method {
     /// Whether a session continued this way must be handed the current system prompt (and tool
     /// catalog) at every later resume: its copy may still hold the ones it was resumed away from.
+    /// A host-summary session started with the current ones, so its copy holds them.
     const fn holds_current_system(self) -> bool {
         matches!(self, Self::ResumeCurrentCatalog | Self::ResumeNewMember)
     }
@@ -184,6 +194,12 @@ pub(super) struct Transition {
     pub old_system_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_system_digest: Option<String>,
+    /// The session this one replaced and the checkpoint it was started from
+    /// ([`Method::HostSummary`] only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
 }
 
 /// Why a record is not resumed in place. Each case a restore can meet is its own variant, so
@@ -947,6 +963,15 @@ impl RunDir {
         Self(self.stage_root().join(session_id))
     }
 
+    /// The directory holding the transcript copy `binding` vouches for: this run directory, or
+    /// the private directory of the session that took the run over at a summary boundary.
+    pub(super) fn home_of(&self, binding: &Binding) -> Self {
+        binding
+            .home
+            .as_deref()
+            .map_or_else(|| self.clone(), |home| self.candidate(home))
+    }
+
     #[cfg(test)]
     pub(super) fn exists(&self) -> bool {
         self.0.exists()
@@ -1295,6 +1320,7 @@ mod tests {
             turns: 1,
             holder: 0,
             transition: None,
+            home: None,
         }
     }
 
@@ -1526,6 +1552,8 @@ mod tests {
             new_model: None,
             old_system_digest: None,
             new_system_digest: None,
+            replaced: None,
+            checkpoint: None,
         });
         let resume = judge_plain(&carried, &history()[..2]).unwrap();
         assert!(!resume.catalog_changed && resume.current_system);
@@ -2725,6 +2753,8 @@ mod tests {
             new_model: Some("n".into()),
             old_system_digest: Some("sys".into()),
             new_system_digest: Some("sys-2".into()),
+            replaced: None,
+            checkpoint: None,
         });
         let resume = judge_plain(&moved, &history()[..2]).unwrap();
         assert!(resume.current_system && !resume.member_changed && !resume.catalog_changed);

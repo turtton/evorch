@@ -434,3 +434,45 @@ async fn the_end_of_a_run_collects_its_staged_candidate_with_the_run() {
     );
     assert_eq!(live_sessions(), 0);
 }
+
+// Given: a run whose session took it over at a summary boundary (its copy lives in
+//        `stage/<home>`), and a binding that cannot be read
+// When: a candidate is staged for the next boundary, and the host never commits it (the
+//       candidate is dropped)
+// Then: nothing the run's record may still name is removed: the adopted copy and the
+//       unreadable binding are as they were, and only the candidate's own directory came and went
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn staging_with_an_unreadable_binding_never_removes_the_adopted_copy() {
+    let rig = Rig::new().await;
+    rig.open_with_held_call("stage-home").await;
+    let run_dir = Rig::run_dir("stage-home");
+    let request = Rig::request("stage-home", "run system", "a summary stands here");
+    let first = rig.client.stage_candidate(&request).await.unwrap();
+    let home = first.session_id().to_owned();
+    first.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted = run_dir.join("stage").join(&home);
+    assert!(adopted.join("config").is_dir());
+    let broken = b"{ not json".to_vec();
+    std::fs::write(run_dir.join("binding.json"), &broken).unwrap();
+    let kept = snapshot(&adopted);
+
+    let second = rig.client.stage_candidate(&request).await.unwrap();
+    assert_ne!(second.session_id(), home);
+    let mut staged = entries(&run_dir.join("stage"));
+    staged.sort();
+    let mut expected = vec![home.clone(), second.session_id().to_owned()];
+    expected.sort();
+    assert_eq!(
+        staged, expected,
+        "the adopted copy stays next to the candidate"
+    );
+    drop(second);
+    wait_retired().await;
+
+    assert_eq!(entries(&run_dir.join("stage")), vec![home.clone()]);
+    assert_eq!(snapshot(&adopted), kept, "the adopted copy is as it was");
+    assert_eq!(std::fs::read(run_dir.join("binding.json")).unwrap(), broken);
+    release_run("stage-home");
+    wait_retired().await;
+}

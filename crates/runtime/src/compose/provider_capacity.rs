@@ -516,6 +516,10 @@ impl ProviderClient for CapacityClient {
             .map(|compaction| compaction as &dyn Compactor)
     }
 
+    fn summary_boundary_host(&self) -> Option<&dyn providers::SummaryBoundaryHost> {
+        self.inner.summary_boundary_host()
+    }
+
     fn replays_compaction(&self) -> bool {
         self.inner.replays_compaction()
     }

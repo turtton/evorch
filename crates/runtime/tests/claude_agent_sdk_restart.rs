@@ -79,6 +79,11 @@ fn run_config() -> RunConfig {
     }
 }
 
+async fn turn_of(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId, text: &str) {
+    rig.runtime.send_message(run, text.into()).unwrap();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+}
+
 async fn turn(process: &Process, events: &mut event_bus::EventReceiver, run: RunId, text: &str) {
     process.runtime.send_message(run, text.into()).unwrap();
     until_phase(events, run, AgentRunPhase::Waiting).await;
@@ -1703,4 +1708,125 @@ async fn a_run_held_in_a_wait_when_the_core_stopped_is_refused_once_the_wait_end
     restarted.process.runtime.wait(child).await.unwrap();
     restarted.rig.settle().await;
     assert!(restarted.rig.children().is_empty());
+}
+
+// Given: a chat whose history a manual compaction replaced once (the run's session is the one that
+//        took it over, its copy in `stage/<home>`), stopped cleanly and sealed, and a new process on
+//        the same storage that prepares a cold boot and restores the run from what the old one saved
+// When: the run takes two normal turns
+// Then: the host restored the checkpoint with the rest of the conversation (one checkpoint, not
+//       summarized again), the same adopted SDK session resumes from its own copy, the stored call
+//       is not dispatched again (watched from before the new process activated anything, no event
+//       lost), and each of the two turns reuses the whole input of the request before it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_after_a_summary_boundary_restores_the_checkpoint_and_resumes_the_adopted_session()
+ {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    // The goal carries no mock marker: the summary quotes it, and a marker in a quoted text
+    // would make the mock call the tool again.
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            "first question: summarize the design".into(),
+            run_config(),
+        )
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn_of(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.mock.requests().len(), 3);
+    assert_eq!(rig.executed.count(), 1);
+    let original = rig.mock.requests().last().unwrap().clone();
+    let old_session = binding_of(&rig.copy_of(run).unwrap())["session_id"].clone();
+    let [(call_id, _)] = pairing(&original).try_into().unwrap();
+    rig.runtime.compact(run).unwrap();
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let b = rig.mock.requests().last().unwrap().clone();
+    assert_eq!(rig.mock.requests().len(), 4);
+    assert_eq!(b.message_count, 1, "B opened the new session alone");
+    let session_before = binding_of(&rig.copy_of(run).unwrap())["session_id"].clone();
+    assert_ne!(
+        session_before, old_session,
+        "the summary replaced the session"
+    );
+    let checkpoint = format!("[COMPACTION CHECKPOINT ckpt-{run}-0]");
+
+    let cold = Cold {
+        consume_evidence: true,
+        ..Cold::default()
+    };
+    let mut restarted =
+        cold_boot_of(rig, run, b.clone(), session_before.clone(), cold, || {}).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    let (run, process) = (restarted.run, &restarted.process);
+    turn(process, &mut restarted.events, run, "after the restart").await;
+    turn(process, &mut restarted.events, run, "the next normal turn").await;
+
+    // The host side: what the new process holds is the conversation the old one saved, with
+    // its one checkpoint, and it was not summarized again.
+    let held = serde_json::to_string(&host_input(process, run).request.messages).unwrap();
+    assert_eq!(held.matches(&checkpoint).count(), 1, "{held}");
+    let db = storage::Database::open(&storage::StorageConfig {
+        db_path: restarted.rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let record = db.run_context(&run.to_string()).unwrap().unwrap();
+    let checkpoints: Vec<Value> = serde_json::from_str(&record.checkpoints_json).unwrap();
+    assert_eq!(checkpoints.len(), 1, "no second summary was committed");
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    for event in &seen {
+        match &event.kind {
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. }) => {
+                panic!("the restored run was summarized again")
+            }
+            event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted {
+                call_id: id, ..
+            }) => {
+                panic!("{id} was dispatched in the new process (the stored call is {call_id})")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call ran once, in the old process"
+    );
+
+    // The SDK side: the same session the boundary adopted, resumed from its own copy.
+    let all = restarted.rig.mock.requests();
+    assert_eq!(all.len(), 6);
+    let (after, next) = (&all[4], &all[5]);
+    assert_eq!(host_continuity_broken(&b, after), None);
+    assert_eq!(host_continuity_broken(after, next), None);
+    assert!(
+        reuses_previous_input(&b, after),
+        "the first request after the restart reused {} of {} input bytes",
+        after.cached_bytes,
+        b.prompt_bytes
+    );
+    assert!(
+        reuses_previous_input(after, next),
+        "the next normal turn reused {} of {} input bytes",
+        next.cached_bytes,
+        after.prompt_bytes
+    );
+    let binding = binding_of(&restarted.rig.copy_of(run).unwrap());
+    assert_eq!(binding["session_id"], session_before);
+    assert_eq!(binding["home"], session_before);
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    finish(restarted).await;
 }

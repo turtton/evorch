@@ -75,6 +75,8 @@ pub(crate) enum CompactionError {
     SummarizeFailed(String),
     #[error("cannot prepare durable context boundary: {0}")]
     PrepareFailed(String),
+    #[error("cannot prepare durable context boundary: {0}")]
+    SdkBoundary(#[from] providers::sdk_boundary::BoundaryError),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
     #[error(transparent)]
@@ -183,6 +185,129 @@ async fn compact_now_with(
     reason: CompactionReason,
     idle: Option<IdleRun<'_>>,
 ) -> Result<CompactionOutcome, CompactionError> {
+    // The one product entry of the SDK host summary is a manual compaction at a turn boundary,
+    // and only when the run's next request is actually served by the resident SDK backend.
+    // Every other reason (automatic, an agent's, idle, a model switch) stays as it was.
+    let sdk_summary = reason == CompactionReason::Manual
+        && idle.is_none()
+        && sdk_summary_destination(state).await;
+    let projection_before = state.compaction.sdk_projection;
+    state.compaction.sdk_projection |= sdk_summary;
+    let result = compact_now_inner(state, reason, idle, sdk_summary).await;
+    state.compaction.sdk_projection = projection_before;
+    result
+}
+
+/// The invocation of the run's next Agent request, as the loop makes it.
+fn agent_invocation(state: &LoopState) -> crate::AgentInvocationContext {
+    crate::AgentInvocationContext {
+        sdk_boundary: None,
+        attempts: None,
+        turn: Some(state.turn.clone()),
+        category: state.task.config.category.clone(),
+        review_basis: state.task.config.review_basis.clone(),
+        run_id: state.task.run_id.to_string(),
+        model_preference: state.channels.model_preference_rx.borrow().clone(),
+        purpose: event_bus::RequestPurpose::Agent,
+        model_system_destination: state.model_system_destination(),
+        btw: None,
+        cache_observation: None,
+    }
+}
+
+async fn sdk_summary_destination(state: &LoopState) -> bool {
+    state
+        .shared
+        .model
+        .sdk_summary_destination(
+            &agent_invocation(state),
+            state.run_role(),
+            &state.tool_specs,
+        )
+        .await
+        .unwrap_or(false)
+}
+
+/// What a host summary may leave after the checkpoint: the session it starts holds nothing, so
+/// everything the host sends it next is one ordinary user input.
+fn only_user_input_after(context: &crate::AgentContext) -> Result<(), CompactionError> {
+    let kept_raw = context
+        .visible_messages()
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .any(|message| {
+            message.role != Role::User
+                || message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { .. }
+                            | ContentBlock::ToolUse { .. }
+                            | ContentBlock::Reasoning { .. }
+                            | ContentBlock::Compaction { .. }
+                    )
+                })
+        });
+    if kept_raw {
+        return Err(CompactionError::PrepareFailed(
+            "the history kept after the checkpoint holds more than user input, which a new SDK session cannot be given".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the session that will take the run over, before the host commits the checkpoint. A
+/// refusal changes nothing the run holds; a session that was stopped for it is the old one's
+/// copy, which the run's record still names.
+async fn prepare_sdk_session(
+    state: &mut LoopState,
+    candidate: &crate::AgentContext,
+    checkpoint: &str,
+) -> Result<(crate::PreparedSdkBoundary, String), CompactionError> {
+    only_user_input_after(candidate)?;
+    if state.interrupted().is_some() {
+        return Err(CompactionError::PrepareFailed(
+            "context preparation interrupted".into(),
+        ));
+    }
+    let run = state.task.run_id.to_string();
+    let id = state.sdk_boundary.reserve_id();
+    let boundary = providers::sdk_boundary::SdkBoundary::new(
+        id.clone(),
+        run,
+        vec![providers::sdk_boundary::BoundaryFact::Compaction {
+            checkpoint: checkpoint.to_owned(),
+        }],
+    )?;
+    let before = state.context.visible_messages();
+    let after = candidate.visible_messages();
+    let invocation = agent_invocation(state);
+    let prepared = state
+        .shared
+        .model
+        .prepare_sdk_boundary(crate::SdkBoundaryRequest {
+            invocation: &invocation,
+            role: state.run_role(),
+            boundary: &boundary,
+            before: &before,
+            after: &after,
+            tools: &state.tool_specs,
+        })
+        .await
+        .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?
+        .ok_or_else(|| {
+            CompactionError::PrepareFailed(
+                "the run's next request is no longer routed to the SDK backend".into(),
+            )
+        })?;
+    Ok((prepared, id))
+}
+
+async fn compact_now_inner(
+    state: &mut LoopState,
+    reason: CompactionReason,
+    idle: Option<IdleRun<'_>>,
+    sdk_summary: bool,
+) -> Result<CompactionOutcome, CompactionError> {
     state.release_initial_provider_reservation();
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
@@ -246,6 +371,20 @@ async fn compact_now_with(
             return Err(error);
         }
     };
+    // The session that takes the run over is ready (and holds nothing) before the history is
+    // replaced; the host's commit is the switch, and the session is adopted only after it.
+    let staged = if sdk_summary {
+        match prepare_sdk_session(state, &candidate, &result.checkpoint_id).await {
+            Ok(staged) => Some(staged),
+            Err(error) => {
+                failure_diagnostic(state, reason, &error.to_string());
+                state.compaction = previous_compaction;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     if let Err(error) = install_prepared_context_with(
         state,
         candidate,
@@ -256,8 +395,18 @@ async fn compact_now_with(
         state.compaction = previous_compaction;
         return Err(error);
     }
+    let adopted =
+        staged.map(|(prepared, boundary)| prepared.adopt(&boundary, &result.checkpoint_id));
     if committed_context(state, events).contains(&operation.id) {
         operation.committed();
+    }
+    if let Some(Err(refusal)) = adopted {
+        let error = CompactionError::PrepareFailed(format!(
+            "checkpoint {} is committed but the SDK session could not take the run over: {}",
+            result.checkpoint_id, refusal.0
+        ));
+        failure_diagnostic(state, reason, &error.to_string());
+        return Err(error);
     }
     Ok(result)
 }
@@ -350,9 +499,11 @@ pub(crate) async fn compact_candidate(
             *index == checkpoint.range.1 - 1 && message == &checkpoint.summary
         })
     });
+    // A session that starts from a checkpoint is given user input only, so nothing but the
+    // latest input may stay raw after the cut.
     let mut plan = select_cut(
         &compaction_messages,
-        settings.keep_recent_tokens,
+        if sdk { 0 } else { settings.keep_recent_tokens },
         protected_prefix,
         boundary_mode,
         min_end,

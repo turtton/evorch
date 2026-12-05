@@ -129,7 +129,9 @@ fn safe_description(error: &CompactionError) -> String {
         CompactionError::SummarizeFailed(_) => {
             "compaction summary failed (see the CompactionFailed diagnostic)".to_owned()
         }
-        CompactionError::PrepareFailed(_) => "cannot prepare durable context boundary".to_owned(),
+        CompactionError::PrepareFailed(_) | CompactionError::SdkBoundary(_) => {
+            "cannot prepare durable context boundary".to_owned()
+        }
         other => other.to_string(),
     }
 }

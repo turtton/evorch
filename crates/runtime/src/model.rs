@@ -101,6 +101,47 @@ pub struct AgentInvocationContext {
     pub sdk_boundary: Option<providers::sdk_boundary::SdkBoundary>,
 }
 
+/// What a host-summary boundary is staged for: the run's next Agent request as the checkpoint will
+/// leave it (`after`), the conversation the run's session holds before it (`before`), and the
+/// boundary that names the compaction.
+pub struct SdkBoundaryRequest<'a> {
+    pub invocation: &'a AgentInvocationContext,
+    pub role: Role,
+    pub boundary: &'a providers::sdk_boundary::SdkBoundary,
+    pub before: &'a [Message],
+    pub after: &'a [Message],
+    pub tools: &'a [ToolSpec],
+}
+
+/// Why the host-summary boundary was not prepared or not adopted. The run's earlier state is
+/// as it was before the preparation, except where the text says a commit already happened.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct SdkBoundaryRefusal(pub String);
+
+/// A session started for the boundary and ready (Messages 0), holding the run's slot. Being
+/// prepared is not a permission to infer: the first request the host allows after its commit
+/// is the one that reaches it, once [`Self::adopt`] made it the run's session.
+pub struct PreparedSdkBoundary {
+    candidate: providers::provider::claude_agent_sdk::StagedCandidate,
+}
+
+impl PreparedSdkBoundary {
+    pub(crate) fn new(candidate: providers::provider::claude_agent_sdk::StagedCandidate) -> Self {
+        Self { candidate }
+    }
+
+    /// Makes the session the run's own, after the host committed `checkpoint`.
+    ///
+    /// # Errors
+    /// The session's record could not be saved; the session is released.
+    pub fn adopt(self, boundary_id: &str, checkpoint: &str) -> Result<(), SdkBoundaryRefusal> {
+        self.candidate
+            .adopt(boundary_id, checkpoint)
+            .map_err(|error| SdkBoundaryRefusal(error.to_string()))
+    }
+}
+
 /// Final-review candidates as configured, plus the same-route overlap with the Worker chain.
 ///
 /// The overlap is observation only: `models` is never filtered or reordered because of it.
@@ -366,6 +407,28 @@ pub trait AgentModel: Send + Sync {
         _instructions: &[Message],
         _tools: &[ToolSpec],
     ) -> Result<Option<providers::CompactionResult>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// Whether the run's next Agent request is routed to the resident Claude Agent SDK backend,
+    /// the only destination a host-summary boundary can be prepared for.
+    async fn sdk_summary_destination(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+        _tools: &[ToolSpec],
+    ) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+
+    /// Prepares a session for a host-summary boundary (a non-inference operation): verifies the
+    /// run's session against the conversation before the checkpoint, stops it kill-first and
+    /// starts a candidate that holds nothing. `Ok(None)` when the destination is not the
+    /// resident SDK backend.
+    async fn prepare_sdk_boundary(
+        &self,
+        _request: SdkBoundaryRequest<'_>,
+    ) -> Result<Option<PreparedSdkBoundary>, SdkBoundaryRefusal> {
         Ok(None)
     }
 

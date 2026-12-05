@@ -1090,54 +1090,49 @@ pub async fn product_manual_compaction() {
     rig.runtime
         .send_message(run, "HOST-after-requesting-compact".into())
         .unwrap();
-    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+    until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
     let (events, lag) = evidence.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
     let mut checkpoints = Vec::new();
-    let mut errors = Vec::new();
     for event in events {
         match event.kind {
             EventKind::Compaction(CompactionEvent::Compacted {
                 reason,
                 compacted_range_start,
                 compacted_range_end,
-                summary,
                 ..
-            }) => checkpoints.push((reason, compacted_range_start, compacted_range_end, summary)),
+            }) => checkpoints.push((reason, compacted_range_start, compacted_range_end)),
             EventKind::Provider(ProviderEvent::RequestCompleted {
                 purpose: Some(RequestPurpose::Compaction),
                 ..
             }) => panic!("unexpected compaction request"),
-            EventKind::Provider(ProviderEvent::RequestFailed {
-                detail: Some(detail),
-                ..
-            }) => errors.push(detail),
+            EventKind::Provider(ProviderEvent::RequestFailed { detail, .. }) => {
+                panic!("the compaction must not fail a request: {detail:?}")
+            }
             _ => {}
         }
     }
     assert_eq!(checkpoints.len(), 1);
-    let (reason, start, end, summary) = &checkpoints[0];
+    let (reason, start, end) = &checkpoints[0];
     assert_eq!(*reason, event_bus::CompactionReason::Manual);
     assert!(*start < *end);
-    eprintln!(
-        "Host compact: structural checkpoint [{start},{end}), summary {summary:?}, errors {errors:?}"
-    );
-    assert!(summary.contains("Mock reply"));
-    assert_eq!(errors.len(), 1);
-    assert!(
-        errors[0].contains("a compaction or edit rewrote it"),
-        "{errors:?}"
-    );
     let wire = rig.mock.requests();
     assert_eq!(
         wire.len(),
-        4,
-        "no SDK compact or boundary inference reached mock"
+        5,
+        "the four turns, then B; no SDK compact and no boundary inference reached the mock"
     );
-    assert!(
-        wire.iter()
-            .all(|r| !r.last_user_text.contains("HOST-after-requesting-compact"))
+    let b = &wire[4];
+    assert_eq!(b.message_count, 1, "B opens the new session alone");
+    assert_eq!(
+        b.last_user_text
+            .matches("HOST-after-requesting-compact")
+            .count(),
+        1
     );
+    assert!(b.last_user_text.contains("HOST-old-cut-"));
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut phases, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
 }
 

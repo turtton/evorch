@@ -21,8 +21,9 @@
 //! instruction and the input that arrived with the results are carried as ordered blocks of
 //! the checkpoint message ([`carried_blocks`]) when the range took them.
 //!
-//! The projection is only switched on by `CompactionLoopState::sdk_projection`, which no
-//! product path sets: resolving the destination is the caller's job (S2-A).
+//! The projection is only switched on by `CompactionLoopState::sdk_projection`. The one
+//! product path that sets it is a manual compaction whose destination resolves to the
+//! resident SDK backend (`compaction::compact_now_with`, S2-A).
 
 use std::collections::HashSet;
 
