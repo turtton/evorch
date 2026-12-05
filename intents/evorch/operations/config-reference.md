@@ -179,6 +179,38 @@ sol = [
 5. **残った `+fast` は literal の slug として扱われる**
    移行後に設定ファイルへ残った `<slug>+fast` は、fast 速度の指定としては解釈されず、文字どおりの名前（literal の slug、既定の `speed = "standard"`）として通常の検証・送信が行われる。
 
+## role_profiles（名前付き role 構成と project ごとの選択）
+
+`role_profiles.<名前>` は `routing` と `agents` の組を名前付きで持つ。`default` は予約名で、ルートの `routing` / `agents` そのもの。使う構成は、ルートの `role_profile = "<名前>"`（ユーザ層。全 project の既定）か、project の `role_profile` で選ぶ。名前は `[a-z0-9_-]{1,64}`。
+
+### 名前付き構成を作り、project ごとに選ぶ
+
+1. **保存**: Model Settings の **New profile** で、選択中の構成を別名で複製して保存する。保存しただけではルートの `agents` / `routing` も project の選択も変わらない（全体の設定には反映されない）。名前付き構成の定義はユーザ層（本体、または `include` が指すファイル）にある。
+2. **選択**: Project settings の **Role configuration** で名前を選ぶ。選択は `<project>/.agents/evorch/config.toml` の `role_profile` キーだけに保存する（`sidebar.json`・DB・GUI のローカル状態には持たない）。保存は、そのファイルの revision が読み込み時と同じときだけ行い、別窓や手編集と競合したら上書きせず読み直しを促す。`sandbox.cpu_limit`・コメント・ほかのキーは保持する。
+3. **解除**: **Use global settings** を選ぶと、そのキーを削除する（`role_profile = "default"` を書くのではない）。未選択の project は、ユーザ層の選択（ルートの `role_profile`、なければ `default`）に従い、導入前と同じ実効値になる。選択されていないままの解除はファイルを作らない。
+
+```toml
+# <project>/.agents/evorch/config.toml
+role_profile = "cheap"
+```
+
+- **候補**: ユーザ本体と、その [`include`](#include-ユーザ層の追加ファイル) が指すファイルが定義する名前の一覧（名前順）。Include 由来の構成も**選択できる**が、その**定義の作成・変更・削除は GUI からできない**（定義元のファイルを編集する。拒否時は `Role profile '<名前>' is defined in <ファイル>; edit that file instead.` と出る）。
+- **未知の名前**: 手で書いた、ユーザ層に定義がない名前（削除済みを含む）は消さずに残し、その project は `default` で動く。Project settings に、その名前と `default` で動く理由を表示する。選択として保存できるのは、保存時点でユーザ層が定義している名前だけ。
+- **書き込み先**: 登録済みの project の root だけ。クライアントからパスは渡さない。root や祖先が登録後にリンクになった場合、`.agents/evorch` がリンク・通常でないファイルの場合、core 自身の設定ディレクトリの中にある project は拒否する。
+
+### 選択が効く run の範囲
+
+選択は**これから起動する run** に効く。選択操作そのものは provider request を出さず、prompt cache の境界にもならない。
+
+| run | 選択変更後の構成 |
+|---|---|
+| ループが生きている run（idle 待ちを含む） | 旧構成のまま。admission から終了まで同じモデル参照を使い、次の request も送信済みの prefix を延長する |
+| 変更後に起動する run（旧構成の親が起動する子 run を含む） | 新しい選択の構成 |
+| スナップショットから復元する run（core 再起動後、archive 済み thread の再開、完了済みの子への追送、質問回答後の子の継続） | 保存済みの現在の選択で構成し、route pin はその run の project のモデルへ戻す。pin 先が新しい chain に残らなければ role-chain model switch の境界が 1 回入る |
+| 明示的な **Reload Models** | 旧構成の run にも届き、次の request から保存済みの選択（新構成）で動く。全 project が対象 |
+
+選択の保存・解除は、その project だけを再構成する。ほかの project、trust、許可ディレクトリ、全体の Reload Models の挙動は変わらない。run ごとに旧構成を固定して保存する仕組みはない。
+
 ## panel（`PanelConfig`）
 
 | キー | 型 | 説明 |
