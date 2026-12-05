@@ -39,9 +39,6 @@ pub trait CredentialStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError>;
     fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError>;
     fn delete(&self, key: &str) -> Result<(), CredentialError>;
-    /// Drops any value this store keeps in memory for `key`; the next read goes to the
-    /// backing store. Stores without an in-memory copy have nothing to drop.
-    fn invalidate(&self, _key: &str) {}
 }
 
 /// 権限を制限した JSON ファイルによる資格情報ストア。

@@ -622,9 +622,6 @@ impl BootstrappedHost {
         let credentials =
             tokio::task::spawn_blocking(move || sandbox::credential::open_default(credential_dir))
                 .await??;
-        let credentials: Arc<dyn sandbox::credential::CredentialStore> = Arc::new(
-            routing::credential_cache::CachingCredentialStore::new(credentials),
-        );
         let mcp = match mcp {
             Some(mcp) => mcp,
             None => host_services::mcp(&options.config_dir, spawn_ledger.clone()).await?,

@@ -155,6 +155,7 @@ impl ProviderClient for ClaudeClient {
         self.inner
             .list_models(&ProviderAuth::new(bundle.access_token))
             .await
+            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), error))
     }
 }
 
@@ -173,7 +174,13 @@ impl crate::HostedWebSearch for ClaudeClient {
             .messages_auth()
             .await
             .map_err(super::anthropic::web_search::sanitize)?;
-        crate::HostedWebSearch::search(&client, &auth, request).await
+        crate::HostedWebSearch::search(&client, &auth, request)
+            .await
+            .inspect_err(|error| {
+                if let crate::HostedWebSearchError::Provider(error) = error {
+                    invalidate_on_auth_rejection(self.store.as_ref(), error);
+                }
+            })
     }
 }
 

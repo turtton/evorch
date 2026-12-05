@@ -1,28 +1,27 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use providers::RetryPolicy;
+use providers::ProviderError;
 use providers::provider::claude::{ClaudeTokenBundle, ClaudeTokenStore};
-use routing::credential_cache::{BackoffSleeper, CachingCredentialStore};
-use routing::factory::CredentialStoreClaudeTokenStore;
+use routing::factory::{CredentialStoreClaudeTokenStore, forget_claude_credential_cache};
 use sandbox::CredentialError;
 use sandbox::credential::{CredentialStore, Secret};
 
-/// Secret Service が NoSession で応答しない間だけ失敗するストア。
 #[derive(Default)]
-struct FlakyKeyring {
+struct Keyring {
     value: Mutex<Option<Secret>>,
-    outage_reads: AtomicUsize,
+    session_lost: AtomicBool,
+    locked: AtomicBool,
 }
 
-impl CredentialStore for FlakyKeyring {
+impl CredentialStore for Keyring {
     fn get(&self, _key: &str) -> Result<Option<Secret>, CredentialError> {
-        let remaining = self.outage_reads.load(Ordering::SeqCst);
-        if remaining > 0 {
-            self.outage_reads.store(remaining - 1, Ordering::SeqCst);
-            return Err(CredentialError::KeychainUnavailable {
-                detail: "keychain operation unavailable".into(),
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(CredentialError::KeychainLocked);
+        }
+        if self.session_lost.load(Ordering::SeqCst) {
+            return Err(CredentialError::KeychainSessionUnavailable {
+                detail: "SENTINEL-backend-detail".into(),
             });
         }
         Ok(self.value.lock().unwrap().clone())
@@ -37,11 +36,6 @@ impl CredentialStore for FlakyKeyring {
     }
 }
 
-struct NoSleep;
-impl BackoffSleeper for NoSleep {
-    fn sleep(&self, _duration: Duration) {}
-}
-
 fn bundle(access: &str) -> ClaudeTokenBundle {
     ClaudeTokenBundle {
         access_token: access.into(),
@@ -54,61 +48,71 @@ fn bundle(access: &str) -> ClaudeTokenBundle {
     }
 }
 
-fn adapter() -> (Arc<FlakyKeyring>, CredentialStoreClaudeTokenStore) {
-    let keyring = Arc::new(FlakyKeyring::default());
-    let caching: Arc<dyn CredentialStore> = Arc::new(CachingCredentialStore::with_policy(
-        keyring.clone(),
-        RetryPolicy::default(),
-        Arc::new(NoSleep),
-    ));
-    let adapter = CredentialStoreClaudeTokenStore::new(caching, "claude".into());
-    (keyring, adapter)
+fn adapter() -> (Arc<Keyring>, Arc<dyn CredentialStore>) {
+    let keyring = Arc::new(Keyring::default());
+    let store: Arc<dyn CredentialStore> = keyring.clone();
+    (keyring, store)
 }
 
-// Given: 一度ログイン情報を読めた Claude token store / When: keyring が NoSession になる
-// Then: run は同じ認証情報で続行でき、復旧後は refresh 済みの値が読まれる
+// Given: 一度読めた Claude 認証情報 / When: keyring のセッションが失われる
+// Then: 別の adapter（run ごとの client 構築相当）でも同じ値で続行でき、保存後は新しい値になる
 #[test]
-fn claude_load_rides_out_a_keyring_outage_and_follows_saves() {
-    let (keyring, adapter) = adapter();
-    adapter.save(&bundle("first")).unwrap();
-    keyring.outage_reads.store(1, Ordering::SeqCst);
-    assert_eq!(adapter.load().unwrap().unwrap().access_token, "first");
+fn claude_login_survives_a_lost_session_across_adapters() {
+    let (keyring, store) = adapter();
+    let first = CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
+    first.save(&bundle("first")).unwrap();
+    keyring.session_lost.store(true, Ordering::SeqCst);
 
-    adapter.save(&bundle("rotated")).unwrap();
-    keyring.outage_reads.store(1, Ordering::SeqCst);
-    assert_eq!(adapter.load().unwrap().unwrap().access_token, "rotated");
+    let second = CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
+    assert_eq!(second.load().unwrap().unwrap().access_token, "first");
+
+    keyring.session_lost.store(false, Ordering::SeqCst);
+    second.save(&bundle("rotated")).unwrap();
+    keyring.session_lost.store(true, Ordering::SeqCst);
+    assert_eq!(first.load().unwrap().unwrap().access_token, "rotated");
 }
 
-// Given: 起動直後でキャッシュのない Claude token store / When: keyring が短時間 NoSession になる
-// Then: 再試行で回復し、復旧しなければ秘密値を含まないエラーになる
+// Given: キャッシュのない Claude token store / When: セッション喪失
+// Then: provider 層が再試行できる一時エラーになり、バックエンドの詳細を含まない
 #[test]
-fn claude_load_without_cache_retries_then_gives_up_without_leaking() {
-    let (keyring, adapter) = adapter();
-    *keyring.value.lock().unwrap() = Some(Secret::from(
-        serde_json::to_string(&bundle("SENTINEL-access")).unwrap(),
-    ));
-    keyring.outage_reads.store(2, Ordering::SeqCst);
-    assert_eq!(
-        adapter.load().unwrap().unwrap().access_token,
-        "SENTINEL-access"
-    );
+fn an_uncached_lost_session_becomes_a_retryable_provider_error_without_details() {
+    let (keyring, store) = adapter();
+    keyring.session_lost.store(true, Ordering::SeqCst);
+    let adapter = CredentialStoreClaudeTokenStore::new(store, "claude".into());
 
-    let (broken, adapter) = self::adapter();
-    *broken.value.lock().unwrap() = Some(Secret::from(
-        serde_json::to_string(&bundle("SENTINEL-access")).unwrap(),
-    ));
-    broken.outage_reads.store(100, Ordering::SeqCst);
     let error = adapter.load().unwrap_err();
-    assert!(!error.to_string().contains("SENTINEL"));
+
+    assert!(providers::retry::is_retryable(&error));
+    assert!(matches!(error, ProviderError::Transport { .. }));
+    assert!(!format!("{error:?} {error}").contains("SENTINEL"));
 }
 
-// Given: キャッシュ済みの Claude 認証情報 / When: 認証エラーでキャッシュを破棄した後に keyring が不通
-// Then: 破棄済みの値は使われずエラーになる
+// Given: キャッシュ済みの Claude 認証情報 / When: ロック中になる
+// Then: キャッシュに迂回せずエラーを返す
 #[test]
-fn claude_invalidate_cache_stops_serving_the_cached_bundle() {
-    let (keyring, adapter) = adapter();
+fn a_locked_keyring_is_not_bypassed_by_the_cache() {
+    let (keyring, store) = adapter();
+    let adapter = CredentialStoreClaudeTokenStore::new(store, "claude".into());
+    adapter.save(&bundle("first")).unwrap();
+    keyring.locked.store(true, Ordering::SeqCst);
+
+    assert!(adapter.load().is_err());
+}
+
+// Given: キャッシュ済み / When: 認証エラーで破棄、または外部で置換・削除されたと通知され、その後セッション喪失
+// Then: 破棄済みの値は使われない
+#[test]
+fn rejected_or_replaced_credentials_are_not_served_during_an_outage() {
+    let (keyring, store) = adapter();
+    let adapter = CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
     adapter.save(&bundle("first")).unwrap();
     adapter.invalidate_cache();
-    keyring.outage_reads.store(100, Ordering::SeqCst);
+    keyring.session_lost.store(true, Ordering::SeqCst);
+    assert!(adapter.load().is_err());
+
+    keyring.session_lost.store(false, Ordering::SeqCst);
+    adapter.save(&bundle("second")).unwrap();
+    forget_claude_credential_cache(&store, "claude");
+    keyring.session_lost.store(true, Ordering::SeqCst);
     assert!(adapter.load().is_err());
 }

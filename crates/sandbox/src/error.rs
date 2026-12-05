@@ -23,6 +23,10 @@ pub enum CredentialError {
     /// OS の資格情報サービスを利用できない。
     #[error("資格情報サービスを利用できません: {detail}")]
     KeychainUnavailable { detail: String },
+    /// OS の資格情報サービスのセッションまたは提供元が存在しない（NoSession など）。
+    /// 復旧し得る一時障害で、detail は固定文言のみを持つ。
+    #[error("資格情報サービスのセッションを利用できません: {detail}")]
+    KeychainSessionUnavailable { detail: String },
     /// OS keychain is locked (keychain-only callers).
     #[error("資格情報サービスがロックされています")]
     KeychainLocked,

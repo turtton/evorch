@@ -8,7 +8,7 @@ publish = false
 name = "sandbox"
 
 [features]
-keychain = ["dep:keyring", "dep:secret-service", "dep:security-framework"]
+keychain = ["dep:keyring", "dep:secret-service", "dep:security-framework", "dep:zbus"]
 
 [dependencies]
 event-bus = { path = "../event-bus" }
@@ -30,6 +30,8 @@ uuid = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 process-guard = { path = "../process-guard" }
 secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-rust"], optional = true }
+# Typed D-Bus error names (e.g. NoSession) are the only reliable transient-failure signal.
+zbus = { version = "5", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.7", optional = true }

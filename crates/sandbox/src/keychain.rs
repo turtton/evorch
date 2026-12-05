@@ -190,6 +190,11 @@ impl CredentialStore for KeyringCredentialStore {
 }
 
 fn map_backend_error(error: Error, strict: bool) -> CredentialError {
+    // Only a confirmed absence of the service or its session is transient; locks and
+    // cancelled prompts need the user and keep their own handling in both modes.
+    if is_session_absent(&error) {
+        return session_unavailable();
+    }
     if !strict {
         return unavailable(&error.to_string());
     }
@@ -213,6 +218,38 @@ fn map_backend_error(error: Error, strict: bool) -> CredentialError {
         }
     }
     unavailable("keychain operation unavailable")
+}
+
+/// The Secret Service session or provider is gone (e.g. `NoSession`); the detail is fixed text.
+fn is_session_absent(error: &Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Error::NoStorageAccess(cause) | Error::PlatformFailure(cause) = error
+        && let Some(cause) = cause.downcast_ref::<secret_service::Error>()
+    {
+        const GONE: [&str; 3] = [
+            "org.freedesktop.Secret.Error.NoSession",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ];
+        return match cause {
+            secret_service::Error::Unavailable => true,
+            secret_service::Error::Zbus(zbus::Error::MethodError(name, ..)) => {
+                GONE.contains(&name.as_str())
+            }
+            secret_service::Error::ZbusFdo(
+                zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_),
+            ) => true,
+            _ => false,
+        };
+    }
+    let _ = error;
+    false
+}
+
+fn session_unavailable() -> CredentialError {
+    CredentialError::KeychainSessionUnavailable {
+        detail: "keychain session unavailable".to_owned(),
+    }
 }
 
 /// 秘密値や panic ペイロードを含めず利用不可を伝える。
@@ -439,7 +476,7 @@ mod tests {
         for (native, expected) in [
             (secret_service::Error::Locked, "locked"),
             (secret_service::Error::Prompt, "cancelled"),
-            (secret_service::Error::Unavailable, "unavailable"),
+            (secret_service::Error::Crypto("x"), "unavailable"),
         ] {
             let error = map_backend_error(Error::NoStorageAccess(Box::new(native)), true);
             assert!(matches!(
@@ -459,5 +496,85 @@ mod tests {
             ),
             CredentialError::KeychainUnavailable { .. }
         ));
+    }
+    #[cfg(target_os = "linux")]
+    fn no_session() -> secret_service::Error {
+        let call = zbus::message::Message::method_call("/org/freedesktop/secrets", "OpenSession")
+            .and_then(|builder| builder.build(&()))
+            .expect("method call");
+        let reply =
+            zbus::message::Message::error(&call.header(), "org.freedesktop.Secret.Error.NoSession")
+                .and_then(|builder| builder.build(&"sentinel-native-secret"))
+                .expect("error reply");
+        secret_service::Error::Zbus(zbus::Error::from(reply))
+    }
+
+    /// 呼び出しごとに用意した native エラーを返す backend。
+    #[cfg(target_os = "linux")]
+    struct FailingBackend(fn() -> Error);
+
+    #[cfg(target_os = "linux")]
+    impl KeyringBackend for FailingBackend {
+        fn get(&mut self, _key: String) -> Result<String, Error> {
+            Err((self.0)())
+        }
+        fn set(&mut self, _key: String, _value: String) -> Result<(), Error> {
+            Err((self.0)())
+        }
+        fn delete(&mut self, _key: String) -> Result<(), Error> {
+            Err((self.0)())
+        }
+    }
+
+    // Given: 本番の strict=false 経路 / When: backend が NoSession・サービス不在・ロック・取消を返す
+    // Then: セッション不在だけが一時障害に分類され、ロックと取消は一時障害にならない
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_missing_session_is_classified_transient_through_the_production_store() {
+        type Case = (fn() -> Error, bool);
+        let cases: [Case; 6] = [
+            (|| Error::PlatformFailure(Box::new(no_session())), true),
+            (
+                || Error::NoStorageAccess(Box::new(secret_service::Error::Unavailable)),
+                true,
+            ),
+            (
+                || {
+                    Error::PlatformFailure(Box::new(secret_service::Error::ZbusFdo(
+                        zbus::fdo::Error::ServiceUnknown("x".into()),
+                    )))
+                },
+                true,
+            ),
+            (
+                || Error::NoStorageAccess(Box::new(secret_service::Error::Locked)),
+                false,
+            ),
+            (
+                || Error::NoStorageAccess(Box::new(secret_service::Error::Prompt)),
+                false,
+            ),
+            (
+                || Error::PlatformFailure(Box::new(secret_service::Error::Crypto("x"))),
+                false,
+            ),
+        ];
+        for (native, transient) in cases {
+            for strict in [false, true] {
+                let store = KeyringCredentialStore::spawn_classified(
+                    FailingBackend(native),
+                    WORKER_TIMEOUT,
+                    strict,
+                )
+                .unwrap();
+                let error = store.get("claude").unwrap_err();
+                assert_eq!(
+                    matches!(error, CredentialError::KeychainSessionUnavailable { .. }),
+                    transient,
+                    "strict={strict}: {error:?}"
+                );
+                assert!(!format!("{error:?} {error}").contains("sentinel-native-secret"));
+            }
+        }
     }
 }
