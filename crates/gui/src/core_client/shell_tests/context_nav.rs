@@ -206,6 +206,9 @@ fn opened_on_thr_1() -> Screen {
         panic!("one trend read was expected: {now:?}");
     };
     assert_eq!(trend.run.as_ref().map(RunId::as_str), Some("run-1b"));
+    // The tab has no Usage period or filter of its own: its read is the run's own.
+    assert_eq!(trend.range, UsageRange::AllTime);
+    assert!(trend.filter.is_empty());
     answer_with(&mut screen, tag, context_of(&get, A_MESSAGE, 340));
     answer_with(
         &mut screen,
@@ -259,11 +262,12 @@ fn the_header_opens_the_context_tab_on_the_threads_latest_run() {
     screen.capture("context-run");
 }
 
-// Given: the Context tab open and the conversation in front again
+// Given: the Context tab open on the thread's latest run and the conversation in front again
 // When: the header's Agent context is pressed once more
-// Then: the one Context tab is in front again; no second tab is made
+// Then: the one Context tab is in front again, with what was read of the run on it; nothing is
+//       asked again, as a button pressed twice is not a Refresh
 #[test]
-fn pressing_the_header_again_focuses_the_one_context_tab() {
+fn pressing_the_header_again_focuses_the_one_context_tab_and_reads_nothing() {
     let mut screen = opened_on_thr_1();
     shell::focus(&mut screen.harness.state_mut().dock, CoreTab::Conversation);
     screen.harness.run_steps(2);
@@ -271,9 +275,45 @@ fn pressing_the_header_again_focuses_the_one_context_tab() {
 
     screen.harness.get_by_label("Agent context").click();
     let now = asked(&mut screen);
-    assert_eq!(contexts(&now).len(), 1, "the run is read again: {now:?}");
+    assert!(now.is_empty(), "nothing is read again: {now:?}");
     assert_eq!(context_tabs(&screen), 1);
     assert_eq!(front(&screen), CoreTab::Context);
+    screen.harness.get_by_label(A_MESSAGE);
+    assert!(has(&screen, "96.0K tokens"));
+}
+
+// Given: the Context tab following thr-6's run-6, and a newer run of thr-6 that started since
+// When: the header's Agent context is pressed on thr-6
+// Then: the target is another run than the one in hand, so that run is read, and the old one
+//       and its message are gone
+#[test]
+fn pressing_the_header_on_another_target_reads_that_run() {
+    let mut screen = opened_on_thr_1();
+    select(&mut screen, "Rebuild the search index");
+    let now = asked(&mut screen);
+    let (tag, get) = one_context(&now);
+    assert_eq!(get.run.as_str(), "run-6");
+    answer_with(&mut screen, tag, context_of(&get, B_MESSAGE, 120));
+    let newer: RunSummary = view(json!({
+        "id": "run-6b", "thread": "thr-6", "parent_run": "run-6", "role": "worker",
+        "phase": "running", "revision": "4",
+    }));
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("run-6b".into(), newer);
+    shell::focus(&mut screen.harness.state_mut().dock, CoreTab::Conversation);
+    screen.harness.run_steps(2);
+
+    screen.harness.get_by_label("Agent context").click();
+    let now = asked(&mut screen);
+    let (_, get) = one_context(&now);
+    assert_eq!(get.run.as_str(), "run-6b");
+    assert_eq!(trends(&now).len(), 1);
+    assert!(screen.harness.query_by_label(B_MESSAGE).is_none());
 }
 
 // Given: the Context tab on thr-1's latest run
@@ -442,7 +482,7 @@ fn a_requests_open_context_opens_its_run_and_both_surfaces_share_one_read() {
 // Then: the measured size, the estimate, the window and the threshold are all readable
 #[test]
 fn the_context_tab_reads_at_both_widths() {
-    for width in [1008.0, 720.0] {
+    for width in [1008.0, 720.0, 2006.0, 1430.0] {
         let mut screen = screen(egui::vec2(width, 900.0));
         screen.settle();
         asked(&mut screen);
@@ -498,4 +538,102 @@ fn a_pane_too_narrow_for_the_icon_offers_agent_context_in_more() {
     assert_eq!(one_context(&now).1.run.as_str(), "run-1");
     assert_eq!(context_tabs(&screen), 1);
     assert_eq!(front(&screen), CoreTab::Context);
+}
+
+// Given: the Context tab on thr-1's run, whose two reads are still on the way
+// When: thr-6 is selected and its run is read and shown, and then thr-1's answers arrive
+// Then: nothing of thr-1's run is drawn: what the tab shows is only what it asked last
+#[test]
+fn a_late_answer_for_the_thread_left_is_not_drawn() {
+    let mut screen = screen(SIZE);
+    screen.settle();
+    asked(&mut screen);
+    add_child_run(&screen);
+    screen.harness.get_by_label("Agent context").click();
+    let first = asked(&mut screen);
+    let (late_tag, late_get) = one_context(&first);
+    let late_trends = trends(&first);
+    assert_eq!(late_trends.len(), 1);
+
+    select(&mut screen, "Rebuild the search index");
+    let now = asked(&mut screen);
+    let (tag, get) = one_context(&now);
+    assert_eq!(get.run.as_str(), "run-6");
+    answer_with(&mut screen, tag, context_of(&get, B_MESSAGE, 120));
+    screen.harness.get_by_label(B_MESSAGE);
+
+    answer_with(&mut screen, late_tag, context_of(&late_get, A_MESSAGE, 340));
+    answer_with(
+        &mut screen,
+        late_trends[0].0,
+        trend_reply(
+            &late_trends[0].1,
+            vec![request("req-09", "run-1b", "thr-1", Some(111_000))],
+        ),
+    );
+    screen.harness.get_by_label(B_MESSAGE);
+    assert!(!has(&screen, A_MESSAGE));
+    assert!(!has(&screen, "111.0K tokens"));
+}
+
+// Given: the Usage tab, whose period is the last 7 days
+// When: its Context view opens on thr-1's latest run and its three reads are answered
+// Then: the card reads the run's own newest request while the chart is the request of the
+//       period, and says it is; the standalone tab, not open here, is not asked for
+#[test]
+fn the_usage_tabs_context_view_says_its_chart_is_under_the_usage_period() {
+    let mut screen = screen(SIZE);
+    screen.settle();
+    asked(&mut screen);
+    add_child_run(&screen);
+    screen.harness.get_by_label("Usage").click();
+    asked(&mut screen);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Context")
+        .click();
+    let now = asked(&mut screen);
+    let (tag, get) = one_context(&now);
+    assert_eq!(get.run.as_str(), "run-1b");
+    let reads = trends(&now);
+    assert_eq!(reads.len(), 2, "{now:?}");
+    let own = reads
+        .iter()
+        .find(|(_, g)| g.range == UsageRange::AllTime)
+        .unwrap();
+    let period = reads
+        .iter()
+        .find(|(_, g)| g.range == UsageRange::Last7Days)
+        .unwrap();
+    answer_with(&mut screen, tag, context_of(&get, A_MESSAGE, 340));
+    answer_with(
+        &mut screen,
+        own.0,
+        trend_reply(
+            &own.1,
+            vec![
+                request("req-03", "run-1b", "thr-1", Some(120_000)),
+                request("req-02", "run-1b", "thr-1", Some(96_000)),
+                request("req-01", "run-1b", "thr-1", Some(64_000)),
+            ],
+        ),
+    );
+    answer_with(
+        &mut screen,
+        period.0,
+        trend_reply(
+            &period.1,
+            vec![
+                request("req-03", "run-1b", "thr-1", Some(120_000)),
+                request("req-02", "run-1b", "thr-1", Some(96_000)),
+            ],
+        ),
+    );
+    assert!(has(&screen, "120.0K tokens"));
+    assert!(has(
+        &screen,
+        "Under the Usage period and filters: Last 7 days."
+    ));
+    assert!(has(&screen, "All 2 retained requests of this run"));
+    screen.capture("usage-context");
 }

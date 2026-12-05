@@ -186,6 +186,8 @@ pub(super) struct Sizes<'a> {
     /// How the read of the run's requests stands, which says why nothing was measured.
     pub trend: &'a Phase,
     pub requests_read: usize,
+    /// Requests older than the ones read are retained.
+    pub older: bool,
     pub overview: Option<&'a RunContextOverview>,
 }
 
@@ -243,6 +245,9 @@ pub(super) fn size_panel(ui: &mut egui::Ui, sizes: &Sizes<'_>) {
                             Phase::Failed(_) => "The run's requests could not be read",
                             Phase::Ready if sizes.requests_read == 0 => {
                                 "No request of this run is retained"
+                            }
+                            Phase::Ready if sizes.older => {
+                                "None in the newest requests read; older ones are not loaded"
                             }
                             Phase::Ready => "No request of the conversation reported a context size",
                         },
@@ -323,9 +328,15 @@ pub(super) fn trend_section(
     phase: &Phase,
     stale: bool,
     sizes: &Sizes<'_>,
+    scope: Option<&str>,
 ) -> bool {
     let mut retry = false;
     ui.label(section("Request trend"));
+    if let Some(scope) = scope {
+        ui.label(muted(format!(
+            "Under the Usage period and filters: {scope}. The size above is not narrowed by them."
+        )));
+    }
     match phase {
         Phase::Failed(text) => {
             ui.horizontal_wrapped(|ui| {
@@ -349,9 +360,11 @@ pub(super) fn trend_section(
         ));
     }
     let Some((from, to)) = &summary.period else {
-        ui.label(muted(
-            "No individual request of this run is retained. Rolled-up days keep none.",
-        ));
+        ui.label(muted(if scope.is_some() {
+            "No retained request of this run matches the Usage period and filters."
+        } else {
+            "No individual request of this run is retained. Rolled-up days keep none."
+        }));
         return retry;
     };
     ui.label(muted(if summary.older {
@@ -379,10 +392,13 @@ pub(super) fn trend_section(
         ));
     }
     ui.label(muted(if left_out.is_empty() {
-        format!("{} points drawn.", summary.points.len())
+        format!(
+            "{} points drawn, one per request, oldest first (the axis is the order, not the time).",
+            summary.points.len()
+        )
     } else {
         format!(
-            "{} points drawn; left out: {}.",
+            "{} points drawn, one per request, oldest first (the axis is the order, not the time); left out: {}.",
             summary.points.len(),
             left_out.join(" and ")
         )

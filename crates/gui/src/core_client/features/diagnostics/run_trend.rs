@@ -96,13 +96,30 @@ impl RunTrend {
         self.due = false;
     }
 
-    /// Starts the read of the newest page of `run`'s requests, whatever the period.
-    pub(super) fn begin(&mut self, run: RunId) -> GetUsageRequests {
+    /// The period and filter the rows are asked under, `None` before anything was asked.
+    pub(super) fn condition(&self) -> Option<(UsageRange, &UsageFilter)> {
+        self.request
+            .as_ref()
+            .map(|request| (request.range, &request.filter))
+    }
+
+    /// Whether the read in hand is for `run` under exactly this period and filter.
+    pub(super) fn is_for(&self, run: &RunId, range: UsageRange, filter: &UsageFilter) -> bool {
+        self.run() == Some(run) && self.condition() == Some((range, filter))
+    }
+
+    /// Starts the read of the newest page of `run`'s requests under `range` and `filter`.
+    pub(super) fn begin(
+        &mut self,
+        run: RunId,
+        range: UsageRange,
+        filter: UsageFilter,
+    ) -> GetUsageRequests {
         self.forget();
         let request = GetUsageRequests {
             operation_id: self.read.begin("diagnostics-run-trend"),
-            range: UsageRange::AllTime,
-            filter: UsageFilter::default(),
+            range,
+            filter,
             run: Some(run),
             status: UsageRequestStatus::All,
             page: PageRequest {
@@ -127,10 +144,12 @@ impl RunTrend {
         self.due = true;
     }
 
-    pub(super) fn take_retry(&mut self) -> Option<RunId> {
-        std::mem::take(&mut self.due)
-            .then(|| self.run().cloned())
-            .flatten()
+    pub(super) fn take_retry(&mut self) -> Option<(RunId, UsageRange, UsageFilter)> {
+        if !std::mem::take(&mut self.due) {
+            return None;
+        }
+        let request = self.request.as_ref()?;
+        Some((request.run.clone()?, request.range, request.filter.clone()))
     }
 
     pub(super) fn event(&mut self, view: &OperationView) {
@@ -168,6 +187,32 @@ impl RunTrend {
         self.read.fail(generation, text);
     }
 
+    /// The size the card says, picked apart from the points the chart draws: the context the
+    /// provider reported for the newest request of the conversation (a failed attempt's too);
+    /// without one, the input the newest successful request of the conversation reported, the
+    /// cached part included; without that, none. An older request's context is never taken in
+    /// place of the newest one's.
+    fn measured(&self) -> Option<Measured> {
+        let newest = self.rows.iter().find(|event| conversation(event))?;
+        if let Some(context) = newest.context
+            && context.source == UsageContextSource::ProviderContext
+        {
+            return Some(Measured {
+                tokens: context.tokens,
+                source: context.source,
+                time: newest.local_time.clone(),
+            });
+        }
+        self.rows
+            .iter()
+            .find(|event| conversation(event) && !event.failed && event.usage_reported)
+            .map(|event| Measured {
+                tokens: event.usage.input_tokens,
+                source: UsageContextSource::ReportedInput,
+                time: event.local_time.clone(),
+            })
+    }
+
     pub(super) fn summary(&self) -> Summary {
         let mut summary = Summary {
             read: self.rows.len(),
@@ -184,13 +229,6 @@ impl RunTrend {
                 summary.unreported += 1;
                 continue;
             };
-            if summary.measured.is_none() {
-                summary.measured = Some(Measured {
-                    tokens: context.tokens,
-                    source: context.source,
-                    time: event.local_time.clone(),
-                });
-            }
             summary.points.push(TrendPoint {
                 tokens: context.tokens,
                 kind: match (event.failed, context.source) {
@@ -202,6 +240,7 @@ impl RunTrend {
             });
         }
         summary.points.reverse();
+        summary.measured = self.measured();
         if let (Some(newest), Some(oldest)) = (self.rows.first(), self.rows.last()) {
             summary.period = Some((oldest.local_time.clone(), newest.local_time.clone()));
         }
@@ -244,7 +283,11 @@ mod tests {
 
     fn read(rows: Vec<UsageRequestEvent>, older: bool) -> RunTrend {
         let mut trend = RunTrend::default();
-        let request = trend.begin(RunId::new("run-1").unwrap());
+        let request = trend.begin(
+            RunId::new("run-1").unwrap(),
+            UsageRange::AllTime,
+            UsageFilter::default(),
+        );
         assert_eq!(request.run.as_ref().map(RunId::as_str), Some("run-1"));
         assert_eq!(request.page.limit, MAX_PAGE_SIZE);
         assert!(request.page.cursor.is_none() && request.filter.is_empty());
@@ -266,54 +309,123 @@ mod tests {
         trend
     }
 
-    // Given: a newest-first page with a title request, a request without a context size and
-    //        two of the conversation
+    /// A request whose provider reported no usage and no context: nothing is known of its size.
+    fn unreported(mut event: UsageRequestEvent) -> UsageRequestEvent {
+        event.usage_reported = false;
+        event.context = None;
+        event.usage.input_tokens = 0;
+        event
+    }
+
+    /// A successful request that reported `input` tokens (and no context of its own).
+    fn reported(id: &str, input: u64) -> UsageRequestEvent {
+        let mut event = row(id, None, None, false);
+        event.usage.input_tokens = input;
+        event.context = Some(
+            workbench_protocol::namespaces::diagnostics::UsageRequestContext {
+                tokens: input,
+                source: UsageContextSource::ReportedInput,
+            },
+        );
+        event
+    }
+
+    // Given: a newest-first page with a title request and requests of the conversation, the
+    //        newest of which failed after the provider reported its context
     // When: it is summarised
-    // Then: the newest conversation request with a size is the measured one with its source
-    //       and time, side requests never are, and the left-out requests are counted
+    // Then: that newest request's context is the measured one with its source and time (a failed
+    //       attempt's too), side requests never are, and the left-out requests are counted
     #[test]
-    fn the_measured_size_is_the_newest_conversation_request_that_reported_one() {
+    fn the_measured_size_is_the_context_of_the_newest_conversation_request() {
         let summary = read(
             vec![
                 row(
-                    "05",
+                    "06",
                     Some("title"),
                     Some((9_999, "provider_context")),
                     false,
                 ),
-                row("04", None, None, false),
-                row("03", Some("agent"), Some((70_000, "reported_input")), false),
-                row("02", None, Some((60_000, "provider_context")), true),
+                row("05", None, Some((60_000, "provider_context")), true),
+                row("04", None, Some((50_000, "provider_context")), false),
+                unreported(row("03", Some("agent"), None, true)),
             ],
             true,
         )
         .summary();
         let measured = summary.measured.expect("a size was measured");
-        assert_eq!(measured.tokens, 70_000);
-        assert_eq!(measured.source, UsageContextSource::ReportedInput);
-        assert_eq!(measured.time, "12:00:03");
+        assert_eq!(measured.tokens, 60_000);
+        assert_eq!(measured.source, UsageContextSource::ProviderContext);
+        assert_eq!(measured.time, "12:00:05");
         assert_eq!(
             (summary.read, summary.auxiliary, summary.unreported),
             (4, 1, 1)
         );
         assert!(summary.older);
-        assert_eq!(summary.period, Some(("12:00:02".into(), "12:00:05".into())));
+        assert_eq!(summary.period, Some(("12:00:03".into(), "12:00:06".into())));
         let points: Vec<_> = summary.points.iter().map(|point| point.tokens).collect();
         assert_eq!(
             points,
-            [60_000, 70_000],
+            [50_000, 60_000],
             "oldest first, side requests left out"
         );
-        assert_eq!(summary.points[0].kind, PointKind::Failed);
+        assert_eq!(summary.points[1].kind, PointKind::Failed);
     }
 
-    // Given: no request that reported a context size / Then: nothing is measured, not zero
+    // Given: the newest request of the conversation reported nothing, and an older one failed
+    //        after reporting a context
+    // When: it is summarised
+    // Then: the card says the input the newest successful request reported, never the older
+    //       failed row's context, while the chart still draws both points
+    #[test]
+    fn an_older_failed_rows_context_is_not_taken_for_the_newest_request() {
+        let summary = read(
+            vec![
+                unreported(row("05", None, None, false)),
+                row("04", None, Some((60_000, "provider_context")), true),
+                reported("03", 70_000),
+            ],
+            false,
+        )
+        .summary();
+        let measured = summary.measured.expect("the input of the success is used");
+        assert_eq!(measured.tokens, 70_000);
+        assert_eq!(measured.source, UsageContextSource::ReportedInput);
+        assert_eq!(measured.time, "12:00:03");
+        let points: Vec<_> = summary.points.iter().map(|point| point.tokens).collect();
+        assert_eq!(points, [70_000, 60_000]);
+    }
+
+    // Given: the newest request reported nothing and the successful one before it has both a
+    //        provider context (50K) and a reported input (80K)
+    // When: it is summarised
+    // Then: the input is the measured size, as when the newest request has no context
+    #[test]
+    fn the_reported_input_of_the_latest_success_is_chosen_over_its_own_context() {
+        let mut success = row("04", None, Some((50_000, "provider_context")), false);
+        success.usage.input_tokens = 80_000;
+        let summary = read(
+            vec![unreported(row("05", None, None, false)), success],
+            false,
+        )
+        .summary();
+        let measured = summary.measured.expect("a size was measured");
+        assert_eq!(measured.tokens, 80_000);
+        assert_eq!(measured.source, UsageContextSource::ReportedInput);
+        assert_eq!(measured.time, "12:00:04");
+    }
+
+    // Given: no successful request of the conversation that reported anything
+    // Then: nothing is measured, not zero; and a page of side requests alone measures nothing
     #[test]
     fn without_a_reported_size_nothing_is_measured() {
-        let summary = read(vec![row("01", None, None, false)], false).summary();
+        let summary = read(vec![unreported(row("01", None, None, false))], false).summary();
         assert!(summary.measured.is_none() && summary.points.is_empty());
         assert_eq!(summary.unreported, 1);
         assert!(read(Vec::new(), false).summary().period.is_none());
+        let mut side = reported("02", 9);
+        side.purpose = Some("title".into());
+        let aux = read(vec![side], true).summary();
+        assert!(aux.measured.is_none() && aux.older);
     }
 
     // Given: a read run / When: a notice names that run, then another
@@ -329,5 +441,29 @@ mod tests {
         assert!(!trend.stale());
         trend.notice(&change(vec![RunId::new("run-1").unwrap()]));
         assert!(trend.stale());
+    }
+
+    // Given: a read under one period and filter
+    // Then: it is the read for exactly those, for that run, and for no other
+    #[test]
+    fn a_read_is_for_its_run_period_and_filter_only() {
+        let run = RunId::new("run-1").unwrap();
+        let mut trend = RunTrend::default();
+        assert!(!trend.is_for(&run, UsageRange::AllTime, &UsageFilter::default()));
+        let filter = UsageFilter {
+            role: Some("worker".into()),
+            ..UsageFilter::default()
+        };
+        let request = trend.begin(run.clone(), UsageRange::Last7Days, filter.clone());
+        assert_eq!(request.range, UsageRange::Last7Days);
+        assert_eq!(request.filter, filter);
+        assert!(trend.is_for(&run, UsageRange::Last7Days, &filter));
+        assert!(!trend.is_for(&run, UsageRange::Last30Days, &filter));
+        assert!(!trend.is_for(&run, UsageRange::Last7Days, &UsageFilter::default()));
+        assert!(!trend.is_for(
+            &RunId::new("run-2").unwrap(),
+            UsageRange::Last7Days,
+            &filter
+        ));
     }
 }

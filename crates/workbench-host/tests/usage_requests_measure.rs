@@ -277,13 +277,13 @@ fn measure_usage_reads() {
     );
 }
 
-fn run_trend(w: &World, id: &str, run: &str) -> usize {
+fn run_trend(w: &World, id: &str, run: &str, range: UsageRange, filter: &UsageFilter) -> usize {
     let outcome = w.read(|| {
         w.query(Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(
             GetUsageRequests {
                 operation_id: operation(id),
-                range: UsageRange::AllTime,
-                filter: UsageFilter::default(),
+                range,
+                filter: filter.clone(),
                 run: Some(workbench_protocol::ids::RunId::new(run).unwrap()),
                 status: UsageRequestStatus::All,
                 page: PageRequest {
@@ -348,12 +348,22 @@ fn measure_run_context_reads() {
     let at = Instant::now();
     run_context(&w, "context", &live);
     let context_ms = ms(at);
-    run_trend(&w, "trend-warm", "run-0");
+    let own = UsageFilter::default();
+    run_trend(&w, "trend-warm", "run-0", UsageRange::AllTime, &own);
     let at = Instant::now();
-    let read = run_trend(&w, "trend", "run-0");
+    let read = run_trend(&w, "trend", "run-0", UsageRange::AllTime, &own);
     let trend_ms = ms(at);
     assert!(read > 0);
+    // The same run under a period and a filter, as the Usage tab's Context view asks it.
+    let narrowed = UsageFilter {
+        role: Some("Worker".into()),
+        ..UsageFilter::default()
+    };
+    run_trend(&w, "scoped-warm", "run-0", UsageRange::Last7Days, &narrowed);
+    let at = Instant::now();
+    let scoped = run_trend(&w, "scoped", "run-0", UsageRange::Last7Days, &narrowed);
+    let scoped_ms = ms(at);
     println!(
-        "RESULT rows={rows} run_requests={read} run_context_ms={context_ms:.1} run_trend_ms={trend_ms:.1}"
+        "RESULT rows={rows} run_requests={read} scoped_requests={scoped} run_context_ms={context_ms:.1} run_trend_ms={trend_ms:.1} scoped_trend_ms={scoped_ms:.1}"
     );
 }

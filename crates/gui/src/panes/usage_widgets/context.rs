@@ -35,6 +35,14 @@ pub fn percent(part: u64, whole: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// `part` of `whole` as text: a whole percent, and `<1%` for a part that is there but rounds to none.
+pub fn share_text(part: u64, whole: u64) -> String {
+    match percent(part, whole) {
+        0 if part > 0 => "<1%".to_owned(),
+        percent => format!("{percent}%"),
+    }
+}
+
 fn share(part: u64, window: u64) -> f32 {
     (part as f64 / window.max(1) as f64).clamp(0.0, 1.0) as f32
 }
@@ -79,25 +87,25 @@ pub fn occupancy_bar(ui: &mut Ui, occupancy: Occupancy) {
         if let Some(measured) = measured {
             ui.label(egui::RichText::new("■").color(SERIES[MEASURED]));
             ui.label(muted(format!(
-                "Provider-measured {} ({}%)",
+                "Provider-measured {} ({})",
                 tokens_text(measured),
-                percent(measured, window)
+                share_text(measured, window)
             )));
         }
         if let Some(estimate) = estimate {
             ui.label(egui::RichText::new("┃").color(SERIES[ESTIMATE]));
             ui.label(muted(format!(
-                "Estimate {} ({}%)",
+                "Estimate {} ({})",
                 tokens_text(estimate),
-                percent(estimate, window)
+                share_text(estimate, window)
             )));
         }
         if let Some(threshold) = threshold {
             ui.label(egui::RichText::new("┃").color(palette().WARNING));
             ui.label(muted(format!(
-                "Compaction threshold {} ({}%)",
+                "Compaction threshold {} ({})",
                 tokens_text(threshold),
-                percent(threshold, window)
+                share_text(threshold, window)
             )));
         }
     });
@@ -113,9 +121,9 @@ fn legend_lines(occupancy: Occupancy) -> Vec<String> {
     ] {
         if let Some(value) = value {
             lines.push(format!(
-                "{name}: {} ({}%)",
+                "{name}: {} ({})",
                 tokens_text(value),
-                percent(value, window)
+                share_text(value, window)
             ));
         }
     }
@@ -215,6 +223,8 @@ pub fn trend_chart(
         .show_grid([false, true])
         .include_x(0.0)
         .include_x(last)
+        // Room at the ends, so that the label of the last request is not cut at the pane's edge.
+        .set_margin_fraction(vec2(0.12, 0.05))
         .include_y(0.0)
         .show_x(false)
         .show_y(false)
@@ -320,6 +330,9 @@ mod tests {
         assert_eq!(percent(142_000, 200_000), 71);
         assert_eq!(percent(1, 3), 33);
         assert_eq!(percent(5, 0), 0);
+        assert_eq!(share_text(100, 200_000), "<1%");
+        assert_eq!(share_text(0, 200_000), "0%");
+        assert_eq!(share_text(142_000, 200_000), "71%");
     }
 
     #[test]

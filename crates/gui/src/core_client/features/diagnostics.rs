@@ -54,6 +54,14 @@ mod usage;
 pub(crate) use metrics::WallSample;
 pub(crate) use thread_usage::{cost_hint, cost_text, total_cost};
 
+/// Which surface draws the Context view: the standalone tab reads the run's requests under no
+/// period or filter; the Usage tab's own view draws its chart under the tab's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextScope {
+    Detached,
+    Dashboard,
+}
+
 /// What the Context view is to show: a thread's latest run, whatever kind it is, or one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextTarget {
@@ -124,7 +132,7 @@ enum Pending {
     Choices { generation: u64 },
     Requests { generation: u64 },
     Context { generation: u64, append: bool },
-    Trend { generation: u64 },
+    Trend { generation: u64, scoped: bool },
 }
 
 pub struct DiagnosticsFeature {
@@ -165,6 +173,9 @@ pub struct DiagnosticsFeature {
     run: Option<RunId>,
     /// The newest requests of `run`, for the size the provider measured and the chart of it.
     trend: run_trend::RunTrend,
+    /// The same run's requests under the Usage tab's period and filters, which only the Usage
+    /// tab's Context view asks for, and only while they differ from the trend's own.
+    scoped: run_trend::RunTrend,
     /// A request's Open context was pressed: the shell brings the Context tab to the front.
     open_context: bool,
     context_read: Read,
@@ -225,6 +236,7 @@ impl Default for DiagnosticsFeature {
             open_conversation: false,
             run: None,
             trend: run_trend::RunTrend::default(),
+            scoped: run_trend::RunTrend::default(),
             open_context: false,
             context_read: Read::default(),
             context_request: None,
@@ -578,6 +590,7 @@ impl DiagnosticsFeature {
 
     fn forget_context(&mut self) {
         self.trend.forget();
+        self.scoped.forget();
         self.context_read.forget();
         self.context_request = None;
         self.context_missing = false;
@@ -607,14 +620,24 @@ impl DiagnosticsFeature {
             Query::Diagnostics(DiagnosticsQuery::GetRunContext(request.clone())),
         );
         self.context_request = Some(request);
-        let trend = self.trend.begin(run);
-        self.send_trend(ctx, trend);
+        let trend = self
+            .trend
+            .begin(run, UsageRange::AllTime, UsageFilter::default());
+        self.send_trend(ctx, trend, false);
     }
 
-    fn send_trend(&mut self, ctx: &mut FeatureContext<'_>, request: GetUsageRequests) {
-        let tag = self.tag(Pending::Trend {
-            generation: self.trend.generation(),
-        });
+    fn send_trend(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        request: GetUsageRequests,
+        scoped: bool,
+    ) {
+        let generation = if scoped {
+            self.scoped.generation()
+        } else {
+            self.trend.generation()
+        };
+        let tag = self.tag(Pending::Trend { generation, scoped });
         ctx.query(
             tag,
             Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(request)),
@@ -889,12 +912,19 @@ impl DiagnosticsFeature {
     /// started, whatever the picker showed before), and a thread without a run shows none. Reading
     /// it creates no run and asks nothing of a model.
     pub fn open_context(&mut self, cache: &Cache, target: ContextTarget) {
-        self.forget_context();
-        self.run = match target {
+        let run = match target {
             ContextTarget::LatestOf(thread) => context::latest_run(cache, &thread),
             ContextTarget::Run(run) => Some(run),
         };
-        self.context_due = self.run.is_some();
+        // The run is the one in hand: the tab is only to be shown, and what was read of it, a
+        // page of its messages the reader is on included, stays. A button pressed again is not
+        // a Refresh.
+        if run.is_some() && run == self.run {
+            return;
+        }
+        self.forget_context();
+        self.context_due = run.is_some();
+        self.run = run;
     }
 
     /// The Context tab's body: the view of the run that the Usage tab's Context view draws, from
@@ -911,7 +941,7 @@ impl DiagnosticsFeature {
                 refresh
             })
             .inner;
-        self.context_view(ui, ctx, refresh);
+        self.context_view(ui, ctx, refresh, ContextScope::Detached);
     }
 
     fn live_body(&mut self, ui: &mut egui::Ui) {
@@ -943,7 +973,13 @@ impl DiagnosticsFeature {
             });
     }
 
-    fn context_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>, refresh: bool) {
+    fn context_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        refresh: bool,
+        scope: ContextScope,
+    ) {
         let Some(thread) = ctx.selection().thread.clone() else {
             ui.label(muted(context::NO_THREAD));
             return;
@@ -989,12 +1025,20 @@ impl DiagnosticsFeature {
             self.ask_context(ctx, None);
         }
         if let Some(request) = self.trend.ask_again() {
-            self.send_trend(ctx, request);
+            self.send_trend(ctx, request, false);
         }
-        if let Some(run) = self.trend.take_retry() {
-            let request = self.trend.begin(run);
-            self.send_trend(ctx, request);
+        if let Some((run, range, filter)) = self.trend.take_retry() {
+            let request = self.trend.begin(run, range, filter);
+            self.send_trend(ctx, request, false);
         }
+        if let Some(request) = self.scoped.ask_again() {
+            self.send_trend(ctx, request, true);
+        }
+        if let Some((run, range, filter)) = self.scoped.take_retry() {
+            let request = self.scoped.begin(run, range, filter);
+            self.send_trend(ctx, request, true);
+        }
+        self.keep_scoped(ctx, scope);
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the context again from its first page.
         if std::mem::take(&mut self.more_requested)
@@ -1004,10 +1048,46 @@ impl DiagnosticsFeature {
         {
             self.ask_context(ctx, Some(cursor));
         }
-        self.context_body(ui);
+        let note = self
+            .scoped_condition(scope)
+            .map(|_| self.scope_note(ctx.cache()));
+        self.context_body(ui, note.as_deref());
     }
 
-    fn context_body(&mut self, ui: &mut egui::Ui) {
+    /// The period and filter the Usage tab's Context view draws its chart under: the tab's own,
+    /// when they narrow anything; the standalone Context tab draws under none.
+    fn scoped_condition(&self, scope: ContextScope) -> Option<(UsageRange, UsageFilter)> {
+        (scope == ContextScope::Dashboard
+            && (self.range != UsageRange::AllTime || !self.filter.is_empty()))
+        .then(|| (self.range, self.filter.clone()))
+    }
+
+    /// Reads the run's requests under the Usage tab's conditions when the chart is to follow
+    /// them and the read in hand is not for exactly these. With none to apply, the trend that
+    /// the measured size is read from serves the chart too, and nothing more is asked.
+    fn keep_scoped(&mut self, ctx: &mut FeatureContext<'_>, scope: ContextScope) {
+        let (Some(run), Some((range, filter))) = (self.run.clone(), self.scoped_condition(scope))
+        else {
+            return;
+        };
+        if !self.scoped.is_for(&run, range, &filter) {
+            let request = self.scoped.begin(run, range, filter);
+            self.send_trend(ctx, request, true);
+        }
+    }
+
+    /// What narrows the chart, in words: the period and one part per filter.
+    fn scope_note(&self, cache: &Cache) -> String {
+        let mut parts = vec![range_label(self.range).to_owned()];
+        parts.extend(
+            filter::Kind::ALL
+                .into_iter()
+                .filter_map(|kind| filter::chip_text(&self.filter, kind, cache)),
+        );
+        parts.join(" · ")
+    }
+
+    fn context_body(&mut self, ui: &mut egui::Ui, scope_note: Option<&str>) {
         if self.context_missing {
             ui.label(context::NO_CHECKPOINT);
         }
@@ -1029,16 +1109,34 @@ impl DiagnosticsFeature {
         if let Some(overview) = &self.overview {
             context::summary(ui, overview);
         }
-        let trend = self.trend.summary();
+        // The card and the bar read the run's own newest requests whatever the Usage tab
+        // narrows; only the chart follows the tab's period and filters.
+        let newest = self.trend.summary();
         let sizes = context::Sizes {
-            measured: trend.measured.as_ref(),
+            measured: newest.measured.as_ref(),
             trend: self.trend.phase(),
-            requests_read: trend.read,
+            requests_read: newest.read,
+            older: newest.older,
             overview: self.overview.as_ref(),
         };
         context::size_panel(ui, &sizes);
-        if context::trend_section(ui, &trend, self.trend.phase(), self.trend.stale(), &sizes) {
-            self.trend.retry();
+        let scoped = scope_note.is_some();
+        let chart_source = if scoped { &self.scoped } else { &self.trend };
+        let chart = chart_source.summary();
+        let retry = context::trend_section(
+            ui,
+            &chart,
+            chart_source.phase(),
+            chart_source.stale(),
+            &sizes,
+            scope_note,
+        );
+        if retry {
+            if scoped {
+                self.scoped.retry();
+            } else {
+                self.trend.retry();
+            }
         }
         let Some(overview) = &self.overview else {
             return;
@@ -1177,6 +1275,7 @@ impl Feature for DiagnosticsFeature {
                 self.live_read.event(view);
                 self.requests.event(view);
                 self.trend.event(view);
+                self.scoped.event(view);
                 self.choices.read().event(view);
             }
             DiagnosticsEvent::UsageChanged { change } => {
@@ -1185,6 +1284,7 @@ impl Feature for DiagnosticsFeature {
                 self.live_due = true;
                 self.requests.notice();
                 self.trend.notice(change);
+                self.scoped.notice(change);
                 self.thread_usage.notice(change);
                 self.run_usage.notice(change);
             }
@@ -1249,8 +1349,12 @@ impl Feature for DiagnosticsFeature {
                     Pending::Context { generation, .. } => {
                         self.context_read.fail(generation, error.message);
                     }
-                    Pending::Trend { generation } => {
-                        self.trend.fail(generation, error.message);
+                    Pending::Trend { generation, scoped } => {
+                        if scoped {
+                            self.scoped.fail(generation, error.message);
+                        } else {
+                            self.trend.fail(generation, error.message);
+                        }
                     }
                 }
                 return;
@@ -1276,9 +1380,13 @@ impl Feature for DiagnosticsFeature {
                     self.analysis = Some(AnalysisData::new(analysis, self.basis));
                 }
             }
-            (Pending::Trend { generation }, DiagnosticsReply::UsageRequests(outcome)) => {
-                self.trend
-                    .adopt(generation, &outcome.operation, outcome.data);
+            (Pending::Trend { generation, scoped }, DiagnosticsReply::UsageRequests(outcome)) => {
+                let trend = if scoped {
+                    &mut self.scoped
+                } else {
+                    &mut self.trend
+                };
+                trend.adopt(generation, &outcome.operation, outcome.data);
             }
             (Pending::Requests { generation }, DiagnosticsReply::UsageRequests(outcome)) => {
                 self.requests
@@ -1370,7 +1478,7 @@ impl Feature for DiagnosticsFeature {
             if !self.filter.is_empty() {
                 ui.label(muted(filter::CONTEXT_NOTE));
             }
-            self.context_view(ui, ctx, refresh);
+            self.context_view(ui, ctx, refresh, ContextScope::Dashboard);
             return;
         }
         self.filter_bar(ui, ctx);
