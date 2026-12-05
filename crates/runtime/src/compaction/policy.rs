@@ -140,6 +140,9 @@ pub(crate) enum TriggerDecision {
     Suspended,
     /// run あたりの圧縮回数上限に達した。
     BudgetExhausted,
+    /// A restart's summary was committed and the request from its checkpoint (B) is not answered
+    /// yet.
+    AwaitingFirstRequest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +185,13 @@ pub(crate) struct CompactionLoopState {
     /// Build checkpoints with the SDK projection (1B-b2 H-2). Off by default; no product
     /// path turns it on until the destination is resolved (S2-A), so only tests do.
     pub sdk_projection: bool,
+    /// The compaction in flight is the summary of a restarted run's sealed tool wait, not one of
+    /// the run's own compactions: the rules that hold compactions back (the setting, the
+    /// cooldown, the same-boundary and per-run limits) and the per-run count do not apply to it.
+    pub restart_summary: bool,
+    /// A restart summary has been committed and the request that starts from its checkpoint (B)
+    /// has not been answered yet: no other compaction may replace the history before it.
+    pub restart_b_pending: bool,
 }
 
 impl CompactionLoopState {
@@ -241,6 +251,9 @@ pub(crate) fn should_trigger(
 
     if state.auto_suspended {
         return TriggerDecision::Suspended;
+    }
+    if state.restart_b_pending {
+        return TriggerDecision::AwaitingFirstRequest;
     }
     match threshold_decision(settings, estimated_tokens, window_tokens) {
         ThresholdDecision::Trigger => TriggerDecision::Trigger,
@@ -308,6 +321,8 @@ mod tests {
             consecutive_failures: 0,
             retry_after_turn: 0,
             sdk_projection: false,
+            restart_summary: false,
+            restart_b_pending: false,
         }
     }
 
@@ -368,6 +383,29 @@ mod tests {
     fn trigger_boundary_equality_scales_to_default_window() {
         assert_eq!(
             should_trigger(&state(), &CompactionSettings::default(), 150_000, 200_000),
+            TriggerDecision::Trigger
+        );
+    }
+
+    // Given: a restart's summary committed whose first request (B) is not answered, at, below and
+    //        above the threshold, then B answered
+    // When: the automatic trigger is judged
+    // Then: it never fires before B, whatever the estimate, and judges as usual afterwards
+    #[test]
+    fn no_automatic_compaction_triggers_before_the_restart_summarys_first_request() {
+        let settings = CompactionSettings::default();
+        let mut state = state();
+        state.restart_b_pending = true;
+        for estimate in [0, 749, 750, 1_000, 5_000] {
+            assert_eq!(
+                should_trigger(&state, &settings, estimate, 1_000),
+                TriggerDecision::AwaitingFirstRequest,
+                "{estimate}"
+            );
+        }
+        state.restart_b_pending = false;
+        assert_eq!(
+            should_trigger(&state, &settings, 750, 1_000),
             TriggerDecision::Trigger
         );
     }

@@ -620,7 +620,18 @@ pub struct StagedCandidate {
     /// The boundary's identity for a reclaim, kept on the session once it is adopted.
     key: Option<IntentKey>,
     replaced: Replaced,
+    /// Where the boundary came from, which the record and the notice name.
+    provenance: Provenance,
     slot: Reservation,
+}
+
+/// Where a boundary came from, as the record and the notice name it: the kinds of its facts and,
+/// for a restart, the build that stopped the run and the build that restored it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Provenance {
+    pub reasons: Vec<String>,
+    pub old_build: Option<String>,
+    pub new_build: Option<String>,
 }
 
 /// What the staging stopped: the session whose place the candidate takes, as far as it is known.
@@ -654,6 +665,8 @@ pub(super) enum ReclaimError {
 pub(super) struct Takeover<'a> {
     pub boundary_id: &'a str,
     pub checkpoint: &'a str,
+    /// Where the boundary came from, as the record and the notice name it.
+    pub provenance: &'a Provenance,
     pub key: Option<IntentKey>,
     pub reclaimed: Option<&'a str>,
 }
@@ -674,6 +687,7 @@ pub(super) fn take_over(
     let Takeover {
         boundary_id,
         checkpoint,
+        provenance,
         key,
         reclaimed,
     } = takeover;
@@ -682,9 +696,9 @@ pub(super) fn take_over(
     session.transition = Some(super::store::Transition {
         boundary_id: boundary_id.to_owned(),
         method: super::store::Method::HostSummary,
-        reasons: vec!["compaction".to_owned()],
-        old_build: None,
-        new_build: None,
+        reasons: provenance.reasons.clone(),
+        old_build: provenance.old_build.clone(),
+        new_build: provenance.new_build.clone(),
         old_catalog: None,
         new_catalog: None,
         old_catalog_digest: replaced.catalog_digest.clone().unwrap_or_default(),
@@ -764,7 +778,8 @@ pub(super) fn take_over(
             severity: event_bus::DiagnosticSeverity::Info,
             code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
             detail: format!(
-                "boundary {boundary_id} of {run_id} (compaction): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                "boundary {boundary_id} of {run_id} ({}): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                provenance.reasons.join("+"),
                 session.run_dir.0.display(),
             ),
             run_id: Some(run_id.clone()),
@@ -782,6 +797,7 @@ impl StagedCandidate {
         replaced: Replaced,
         intent: Option<super::intent::IntentGuard>,
         key: Option<IntentKey>,
+        provenance: Provenance,
     ) -> Self {
         Self {
             session,
@@ -789,6 +805,7 @@ impl StagedCandidate {
             replaced,
             intent,
             key,
+            provenance,
         }
     }
 
@@ -809,6 +826,7 @@ impl StagedCandidate {
             replaced,
             intent,
             key,
+            provenance,
         } = self;
         take_over(
             &mut session,
@@ -816,6 +834,7 @@ impl StagedCandidate {
             Takeover {
                 boundary_id,
                 checkpoint,
+                provenance: &provenance,
                 key,
                 reclaimed: None,
             },

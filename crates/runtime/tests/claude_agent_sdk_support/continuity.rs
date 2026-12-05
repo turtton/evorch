@@ -143,6 +143,16 @@ pub fn catalog(request: &Recorded) -> Vec<Value> {
 /// instructions, the ordered tool catalog with its schemas, and every earlier message
 /// (user text, assistant calls, tool results with call IDs) as a prefix.
 pub fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<String> {
+    host_continuity_broken_with(previous, next, &[HOST_INSTRUCTIONS.to_owned()])
+}
+
+/// The same comparison for a run whose host instructions are `instructions` (the host's own
+/// system text, not the fixture default): carried exactly once, unchanged, in each request.
+pub fn host_continuity_broken_with(
+    previous: &Recorded,
+    next: &Recorded,
+    instructions: &[String],
+) -> Option<String> {
     for request in [previous, next] {
         for text in dropped_texts(request) {
             if let Some(host) = HOST_STRINGS.iter().find(|host| text.contains(**host)) {
@@ -152,9 +162,7 @@ pub fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<St
             }
         }
     }
-    if instruction_blocks(previous) != [HOST_INSTRUCTIONS]
-        || instruction_blocks(next) != [HOST_INSTRUCTIONS]
-    {
+    if instruction_blocks(previous) != instructions || instruction_blocks(next) != instructions {
         return Some("the host's instructions are not carried exactly once, unchanged".into());
     }
     if catalog(previous) != catalog(next) {

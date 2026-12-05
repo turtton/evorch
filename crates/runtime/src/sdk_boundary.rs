@@ -20,40 +20,58 @@ pub(crate) enum RestartOrigin {
     Cold,
 }
 
+/// A restart that activated a run: how, and the builds of the adopted restart transaction (the
+/// one that stopped the run, and the one this process adopted it as). A build the transaction
+/// does not name is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Activation {
+    pub origin: RestartOrigin,
+    pub old_build: Option<String>,
+    pub new_build: Option<String>,
+}
+
 /// The restarts this process activated runs by, until each run's first loop takes its own.
 /// An entry belongs to one activation (its incarnation) and is handed over once.
 #[derive(Debug, Default)]
 pub(crate) struct ActivatedRestarts {
-    runs: BTreeMap<RunId, (String, RestartOrigin)>,
+    runs: BTreeMap<RunId, (String, Activation)>,
 }
 
 impl ActivatedRestarts {
     pub(crate) fn note(
         &mut self,
         runs: impl IntoIterator<Item = (RunId, String)>,
-        origin: RestartOrigin,
+        activation: &Activation,
     ) {
         for (run, incarnation) in runs {
-            self.runs.insert(run, (incarnation, origin));
+            self.runs.insert(run, (incarnation, activation.clone()));
         }
     }
 
-    /// The origin noted for `run`'s activation `incarnation`. The entry is gone afterwards,
-    /// and an entry of another incarnation is dropped without being handed out.
-    pub(crate) fn take(&mut self, run: RunId, incarnation: &str) -> Option<RestartOrigin> {
-        let (noted, origin) = self.runs.remove(&run)?;
-        (noted == incarnation).then_some(origin)
+    /// The activation noted for `run`'s `incarnation`. The entry is gone afterwards, and an
+    /// entry of another incarnation is dropped without being handed out.
+    pub(crate) fn take(&mut self, run: RunId, incarnation: &str) -> Option<Activation> {
+        let (noted, activation) = self.runs.remove(&run)?;
+        (noted == incarnation).then_some(activation)
     }
 }
 
 /// The restart fact of a run activated by a restart: what the restart's consumed tool evidence
-/// recorded when it consumed any (a changed catalog), nothing else known otherwise.
+/// recorded when it consumed any (a changed catalog), and the builds of the adopted transaction
+/// where the evidence names none (an unchanged catalog consumes no evidence).
 pub(crate) fn restart_fact(
-    origin: Option<RestartOrigin>,
+    activation: Option<&Activation>,
     consumed: Option<&RestartFact>,
 ) -> Option<BoundaryFact> {
-    let fact = consumed.cloned().unwrap_or_default();
-    Some(match origin? {
+    let activation = activation?;
+    let mut fact = consumed.cloned().unwrap_or_default();
+    if fact.old_build.is_none() {
+        fact.old_build.clone_from(&activation.old_build);
+    }
+    if fact.new_build.is_none() {
+        fact.new_build.clone_from(&activation.new_build);
+    }
+    Some(match activation.origin {
         RestartOrigin::Planned => BoundaryFact::Planned(fact),
         RestartOrigin::Cold => BoundaryFact::Cold(fact),
     })
@@ -65,7 +83,7 @@ impl crate::agent_loop::LoopState {
     /// its saved marks still hold.
     pub(crate) fn declare_restored_sdk_boundary(&mut self) {
         let run = self.task.run_id;
-        let (origin, consumed) = match self.runtime() {
+        let (activation, consumed) = match self.runtime() {
             Some(runtime) => (
                 runtime.take_activated_restart(run),
                 runtime
@@ -90,7 +108,7 @@ impl crate::agent_loop::LoopState {
             .map(|wait| wait.tool_call_id.clone())
             .collect();
         self.sdk_boundary.declare_restored(
-            restart_fact(origin, consumed.as_ref()),
+            restart_fact(activation.as_ref(), consumed.as_ref()),
             sealed,
             &marks,
             checkpoint,
@@ -168,6 +186,13 @@ impl PendingBoundary {
             });
         }
         self.declare_committed(marks, checkpoint);
+    }
+
+    /// The restart that activated the run and the seal on its tool wait, when it carries both:
+    /// the evidence of a restart whose wait has ended (ADR 0048 b2 5a). One of them alone is
+    /// not.
+    pub(crate) fn sealed_restart(&self) -> Option<Vec<BoundaryFact>> {
+        Some(vec![self.restart.clone()?, self.seal.clone()?])
     }
 
     fn facts(&self) -> Vec<BoundaryFact> {
@@ -312,37 +337,67 @@ mod tests {
 
     // Given: a run activated by a restart, with and without consumed tool evidence
     // When: its restart is declared
-    // Then: the origin alone decides planned or cold, the evidence only fills in what changed,
+    // Then: the origin alone decides planned or cold, the evidence keeps its own builds and the
+    // adopted transaction supplies them otherwise,
     // a run no activation named declares nothing, and an activation is handed over once and
     // only to its own incarnation
     #[test]
     fn a_restart_fact_comes_from_the_runs_own_activation_and_only_once() {
+        let activation = |origin| Activation {
+            origin,
+            old_build: Some("old-build".into()),
+            new_build: Some("new-build".into()),
+        };
+        let planned = activation(RestartOrigin::Planned);
+        let cold = activation(RestartOrigin::Cold);
+        let builds = RestartFact {
+            old_build: Some("old-build".into()),
+            new_build: Some("new-build".into()),
+            ..RestartFact::default()
+        };
+        // The evidence of a changed catalog names its own builds and keeps them.
         let changed = RestartFact {
-            new_build: Some("new".into()),
+            old_build: Some("evidence-old".into()),
+            new_build: Some("evidence-new".into()),
+            old_catalog: Some("a".into()),
             ..RestartFact::default()
         };
         assert_eq!(
-            restart_fact(Some(RestartOrigin::Planned), Some(&changed)),
+            restart_fact(Some(&planned), Some(&changed)),
             Some(BoundaryFact::Planned(changed.clone()))
         );
         assert_eq!(
-            restart_fact(Some(RestartOrigin::Planned), None),
-            Some(BoundaryFact::Planned(RestartFact::default())),
-            "an unchanged catalog consumes no evidence and is still a planned restart"
+            restart_fact(Some(&cold), Some(&changed)),
+            Some(BoundaryFact::Cold(changed))
+        );
+        // An unchanged catalog consumes no evidence: still a restart, under the adopted builds.
+        assert_eq!(
+            restart_fact(Some(&planned), None),
+            Some(BoundaryFact::Planned(builds.clone()))
         );
         assert_eq!(
-            restart_fact(Some(RestartOrigin::Cold), Some(&changed)),
-            Some(BoundaryFact::Cold(changed))
+            restart_fact(Some(&cold), None),
+            Some(BoundaryFact::Cold(builds))
+        );
+        // A transaction that names no build leaves them unknown, never invented.
+        let unnamed = Activation {
+            origin: RestartOrigin::Cold,
+            old_build: None,
+            new_build: None,
+        };
+        assert_eq!(
+            restart_fact(Some(&unnamed), None),
+            Some(BoundaryFact::Cold(RestartFact::default()))
         );
         assert_eq!(restart_fact(None, Some(&RestartFact::default())), None);
 
         let (a, b) = (RunId::new(1), RunId::new(2));
         let mut activated = ActivatedRestarts::default();
-        activated.note([(a, "inc-1".into())], RestartOrigin::Planned);
+        activated.note([(a, "inc-1".into())], &planned);
         assert_eq!(activated.take(b, "inc-1"), None, "b was not activated");
-        assert_eq!(activated.take(a, "inc-1"), Some(RestartOrigin::Planned));
+        assert_eq!(activated.take(a, "inc-1"), Some(planned));
         assert_eq!(activated.take(a, "inc-1"), None, "handed over once");
-        activated.note([(a, "inc-1".into())], RestartOrigin::Cold);
+        activated.note([(a, "inc-1".into())], &cold);
         assert_eq!(activated.take(a, "inc-2"), None, "another incarnation");
         assert_eq!(activated.take(a, "inc-1"), None, "and the entry is gone");
     }

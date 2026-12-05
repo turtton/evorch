@@ -195,9 +195,41 @@ async fn compact_now_with(
         && sdk_summary_destination(state).await;
     let projection_before = state.compaction.sdk_projection;
     state.compaction.sdk_projection |= sdk_summary;
-    let result = compact_now_inner(state, reason, idle, sdk_summary).await;
+    let result = compact_now_inner(state, reason, idle, sdk_summary, &[]).await;
     state.compaction.sdk_projection = projection_before;
     result
+}
+
+/// The summary of a restarted run whose tool wait was sealed (ADR 0048 b2 5a): the run is
+/// activated, its wait has ended and the host has recorded the original results, and the SDK
+/// session that held the wait is gone. The history is replaced once by a checkpoint and a new
+/// session takes the run over, on a boundary of the run's restart (`restart`: the restart that
+/// found it and the seal), the checkpoint and nothing else. The holding-back rules of a
+/// compaction do not apply: a restart is not the run's own compaction.
+///
+/// `None` when the run's next request is not served by the resident SDK backend: the seal
+/// then describes nothing the host summarizes.
+pub(crate) async fn compact_sealed_restart(
+    state: &mut LoopState,
+    restart: Vec<providers::sdk_boundary::BoundaryFact>,
+) -> Result<Option<CompactionOutcome>, CompactionError> {
+    if !sdk_summary_destination(state).await {
+        return Ok(None);
+    }
+    let before = (
+        state.compaction.sdk_projection,
+        state.compaction.restart_summary,
+    );
+    state.compaction.sdk_projection = true;
+    state.compaction.restart_summary = true;
+    let result = compact_now_inner(state, CompactionReason::Manual, None, true, &restart).await;
+    (
+        state.compaction.sdk_projection,
+        state.compaction.restart_summary,
+    ) = before;
+    let outcome = result?;
+    state.compaction.restart_b_pending = true;
+    Ok(Some(outcome))
 }
 
 /// The invocation of the run's next Agent request, as the loop makes it.
@@ -264,6 +296,7 @@ async fn prepare_sdk_session(
     state: &mut LoopState,
     candidate: &crate::AgentContext,
     checkpoint: &str,
+    restart: &[providers::sdk_boundary::BoundaryFact],
 ) -> Result<(crate::PreparedSdkBoundary, String), CompactionError> {
     only_user_input_after(candidate)?;
     if state.interrupted().is_some() {
@@ -276,9 +309,13 @@ async fn prepare_sdk_session(
     let boundary = providers::sdk_boundary::SdkBoundary::new(
         id.clone(),
         run,
-        vec![providers::sdk_boundary::BoundaryFact::Compaction {
-            checkpoint: checkpoint.to_owned(),
-        }],
+        restart
+            .iter()
+            .cloned()
+            .chain([providers::sdk_boundary::BoundaryFact::Compaction {
+                checkpoint: checkpoint.to_owned(),
+            }])
+            .collect(),
     )?;
     let before = state.context.visible_messages();
     let after = candidate.visible_messages();
@@ -309,6 +346,7 @@ async fn compact_now_inner(
     reason: CompactionReason,
     idle: Option<IdleRun<'_>>,
     sdk_summary: bool,
+    restart: &[providers::sdk_boundary::BoundaryFact],
 ) -> Result<CompactionOutcome, CompactionError> {
     state.release_initial_provider_reservation();
     let mut operation =
@@ -376,7 +414,7 @@ async fn compact_now_inner(
     // The session that takes the run over is ready (and holds nothing) before the history is
     // replaced; the host's commit is the switch, and the session is adopted only after it.
     let staged = if sdk_summary {
-        match prepare_sdk_session(state, &candidate, &result.checkpoint_id).await {
+        match prepare_sdk_session(state, &candidate, &result.checkpoint_id, restart).await {
             Ok(staged) => Some(staged),
             Err(error) => {
                 failure_diagnostic(state, reason, &error.to_string());
@@ -448,7 +486,9 @@ pub(crate) async fn compact_candidate(
         },
     );
     let at_limit = estimated_before >= window;
-    if let Some(decision) = guard_decision(&state.compaction, &settings) {
+    if let Some(decision) =
+        guard_decision(&state.compaction, &settings).filter(|_| !state.compaction.restart_summary)
+    {
         // At the hard window boundary, or when a model switch is already a cache
         // boundary, cooldown and same-turn suppression are secondary to making the
         // next request fit. The attempt budget remains.
@@ -509,24 +549,29 @@ pub(crate) async fn compact_candidate(
     });
     // A session that starts from a checkpoint is given user input only, so nothing but the
     // latest input may stay raw after the cut.
-    let mut plan = select_cut(
-        &compaction_messages,
-        if sdk { 0 } else { settings.keep_recent_tokens },
-        protected_prefix,
-        boundary_mode,
-        min_end,
-    )
-    .or_else(|| {
-        // A large protected summary can itself exceed the next window even when
-        // there is no complete later turn. Re-summarize that summary, never raw calls.
-        let start = summary_index?;
-        Some(cut::CutPlan {
-            start,
-            end: start + 1,
-            boundary: CutBoundary::User,
+    let mut plan = if state.compaction.restart_summary {
+        cut::select_whole_cut(&compaction_messages, protected_prefix)
+            .ok_or(CompactionError::NothingToCompact)?
+    } else {
+        select_cut(
+            &compaction_messages,
+            if sdk { 0 } else { settings.keep_recent_tokens },
+            protected_prefix,
+            boundary_mode,
+            min_end,
+        )
+        .or_else(|| {
+            // A large protected summary can itself exceed the next window even when
+            // there is no complete later turn. Re-summarize that summary, never raw calls.
+            let start = summary_index?;
+            Some(cut::CutPlan {
+                start,
+                end: start + 1,
+                boundary: CutBoundary::User,
+            })
         })
-    })
-    .ok_or(CompactionError::NothingToCompact)?;
+        .ok_or(CompactionError::NothingToCompact)?
+    };
     if let Some(summary_index) = summary_index {
         if plan.end <= summary_index {
             plan = cut::CutPlan {
@@ -615,7 +660,7 @@ pub(crate) async fn compact_candidate(
     // 連呼される増幅を stop するため、成功時のみの counting では不十分)。
     // An idle attempt is opportunistic: it must not use up the budget that the
     // window-limit compaction of the same run needs later.
-    if !idle_compaction {
+    if !idle_compaction && !state.compaction.restart_summary {
         state.compaction.compaction_count = state.compaction.compaction_count.saturating_add(1);
     }
     // The operation becomes observable only here: a guard, threshold or cut
