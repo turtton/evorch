@@ -100,6 +100,11 @@ struct Restarted {
     /// The host's tools of the request before the restart and of the one after it.
     old_tools: Vec<providers::ToolSpec>,
     new_tools: Vec<providers::ToolSpec>,
+    /// What stands behind the restart: its kind (`planned` or `cold`) and the builds of its
+    /// record (the one that stopped and the one that restored the run).
+    reason: &'static str,
+    old_build: String,
+    new_build: String,
     /// Locks and guards of the new process that must outlive the test body.
     _keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -180,6 +185,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         .map(|tool| tool.name.clone())
         .collect();
     metadata.planned_target_mut().unwrap().successor_build = NEW_BUILD.into();
+    let old_build = metadata.old_build.clone();
     let tx = storage
         .handle()
         .mutate_restart(
@@ -341,6 +347,9 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         boundary_applied,
         old_tools: old_input.request.tools.clone(),
         new_tools: candidate_tools,
+        reason: "planned",
+        old_build,
+        new_build: NEW_BUILD.into(),
         _keep: Vec::new(),
     }
 }
@@ -368,7 +377,31 @@ async fn finish(restarted: Restarted) {
 // next normal turn reuses the whole input of the request before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_the_new_catalog() {
-    let mut restarted = planned_handoff(true).await;
+    let restarted = planned_handoff(true).await;
+    finish(resumed_with_new_catalog(restarted).await).await;
+}
+
+/// The tools as the MCP server lists them to the CLI.
+fn mcp_tools(tools: &[providers::ToolSpec]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The run of a restart that moved it onto another catalog takes its next two normal turns, and
+/// what the model, the MCP server and the host's record show is held against the host's own
+/// messages and tools (a restart is a restart, planned or cold: only its reason differs).
+/// Returns the run still active.
+async fn resumed_with_new_catalog(mut restarted: Restarted) -> Restarted {
     assert!(restarted.boundary_applied);
     let (run, process) = (restarted.run, &restarted.process);
     turn(process, &mut restarted.events, run, "after the restart").await;
@@ -430,20 +463,6 @@ async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_th
         [assistant(after), user("the next normal turn")],
         "the input N added"
     );
-    let mcp_tools = |tools: &[providers::ToolSpec]| {
-        Value::Array(
-            tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema,
-                    })
-                })
-                .collect(),
-        )
-    };
     let (old_list, new_list) = (
         mcp_tools(&restarted.old_tools),
         mcp_tools(&restarted.new_tools),
@@ -505,9 +524,10 @@ async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_th
     assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
     let transition = &binding["transition"];
     assert_eq!(transition["method"], "resume_current_catalog");
-    assert_eq!(transition["reasons"], serde_json::json!(["planned"]));
+    assert_eq!(transition["reasons"], serde_json::json!([restarted.reason]));
     assert_eq!(transition["session_id"], restarted.session_before);
-    assert_eq!(transition["new_build"], NEW_BUILD);
+    assert_eq!(transition["new_build"], restarted.new_build);
+    assert_eq!(transition["old_build"], restarted.old_build);
     assert_ne!(transition["old_build"], transition["new_build"]);
     assert!(transition["old_catalog"].is_string() && transition["new_catalog"].is_string());
     assert_eq!(
@@ -537,9 +557,9 @@ async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_th
     assert_eq!(notices[0].severity, event_bus::DiagnosticSeverity::Info);
     for needle in [
         boundary_id,
-        NEW_BUILD,
+        restarted.new_build.as_str(),
         restarted.session_before.as_str().unwrap(),
-        "planned",
+        restarted.reason,
     ] {
         assert!(
             notices[0].detail.contains(needle),
@@ -566,7 +586,7 @@ async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_th
         1,
         "the call was not run again"
     );
-    finish(restarted).await;
+    restarted
 }
 
 async fn refused_resume(restarted: Restarted) {
@@ -680,16 +700,162 @@ async fn a_planned_handoff_with_an_unchanged_catalog_is_a_plain_resume() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_with_an_unchanged_catalog_resumes_the_session_and_reuses_the_prefix() {
     let restarted = cold_boot(false).await;
+    assert!(
+        !restarted.boundary_applied,
+        "an unchanged catalog consumes no boundary"
+    );
     plain_resume(restarted).await;
 }
 
-// Given: the same cold boot onto a build with another effective `read` schema
-// When: the run receives its next turn
-// Then: the run ends before anything is sent, with the reason and a way out; no process starts
-// and the call that ran before the restart is not run again.
+// Given: the same cold boot onto a build with another effective `read` schema, whose tools-only
+// evidence the core's startup consumed against the cold seal (the planned-handoff proof is not
+// part of it: a cold restart has none)
+// When: the run takes its next two normal turns
+// Then: as for the planned handoff onto another catalog (4a), with the cold restart as the reason
+// recorded in the binding and the notice: the same SDK session resumes with the new catalog, the
+// MCP server lists the old and then the new catalog, history and the call/result pairing are the
+// same prefix, the stored call is not run again, and the next normal turn reuses the whole input
+// of the request before it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cold_boot_onto_another_catalog_refuses_the_resume_before_anything_is_sent() {
-    refused_resume(cold_boot(true).await).await;
+async fn a_cold_boot_onto_another_catalog_resumes_the_same_session_with_the_new_catalog() {
+    let restarted = cold_boot(true).await;
+    assert_eq!(restarted.reason, "cold");
+    assert_eq!(restarted.old_build, "predecessor-build");
+    assert!(!restarted.new_build.is_empty());
+    finish(resumed_with_new_catalog(restarted).await).await;
+}
+
+// Given: a cold boot onto another effective `read` schema whose startup consumed no tools-only
+// evidence (the restart adopted its seal and went straight to activation)
+// When: the run receives its next turn
+// Then: the catalog difference is unexplained, so the run ends before anything is sent, with the
+// reason and a way out; no process starts and the call that ran before the restart is not run
+// again. A cold restart's own fact proves nothing without the consumed evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_onto_another_catalog_without_consumed_evidence_refuses_the_resume() {
+    refused_resume(cold_boot_with(true, false).await).await;
+}
+
+// Given: a run that a cold boot moved onto another catalog (the session resumed with the new
+// catalog), and a second cold stop and boot of the same build
+// When: the run takes its next turns
+// Then: the session resumes again with the catalog it was moved to, not the one its transcript
+// copy saved: the MCP server and the wire carry the new catalog, no second transition or notice is
+// recorded, the history is the same prefix, nothing is dispatched again, and the first request
+// after the second restart is reused whole by the next normal turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_cold_boot_after_the_catalog_change_keeps_the_new_catalog() {
+    let first = resumed_with_new_catalog(cold_boot(true).await).await;
+    let transition = binding_of(&first.rig.copy_of(first.run).unwrap())["transition"].clone();
+    assert_eq!(transition["method"], "resume_current_catalog");
+    let (new_tools, session, first_build) = (
+        first.new_tools.clone(),
+        first.session_before.clone(),
+        first.new_build.clone(),
+    );
+    let Restarted {
+        rig,
+        process,
+        run,
+        _keep,
+        ..
+    } = first;
+    drop(_keep);
+    let before = rig.mock.requests();
+    let last = before.last().unwrap().clone();
+    assert_eq!(before.len(), 5);
+    let record = StopRecord {
+        id: "sdk-cold-boot-again",
+        epoch: 2,
+        old_build: &first_build,
+    };
+    let cold = Cold {
+        changed_read: true,
+        consume_evidence: true,
+        record: Some(record),
+        old: Some(&process.runtime),
+        ..Cold::default()
+    };
+    let mut again = cold_boot_of(rig, run, last.clone(), session.clone(), cold, || {}).await;
+    until_phase(&mut again.events, run, AgentRunPhase::Waiting).await;
+    assert!(
+        !again.boundary_applied,
+        "the catalog did not change again: no evidence of a boundary"
+    );
+    turn(
+        &again.process,
+        &mut again.events,
+        run,
+        "after the second restart",
+    )
+    .await;
+    turn(
+        &again.process,
+        &mut again.events,
+        run,
+        "the next normal turn again",
+    )
+    .await;
+    let all = again.rig.mock.requests();
+    assert_eq!(all.len(), 7);
+    let (first_after, next) = (&all[5], &all[6]);
+
+    let new_list = mcp_tools(&new_tools);
+    let listed = mcp_lists(&again.rig.copy_of(run).unwrap());
+    let first_new = listed.iter().position(|list| *list == new_list).unwrap();
+    assert!(
+        listed.len() > first_new + 1 && listed[first_new..].iter().all(|list| *list == new_list),
+        "the MCP server listed the new catalog for every session after the first restart, the \
+         third process's included: {listed:#?}"
+    );
+    assert_eq!(catalog(first_after), catalog(&last));
+    assert_eq!(catalog(next), catalog(&last));
+    assert_eq!(host_continuity_broken(&last, first_after), None);
+    assert_eq!(host_continuity_broken(first_after, next), None);
+    assert_eq!(first_after.message_count, last.message_count + 2);
+    assert_eq!(next.message_count, first_after.message_count + 2);
+    assert_eq!(pairing(first_after), pairing(&all[2]));
+    assert!(
+        reuses_previous_input(&last, first_after),
+        "the first request after the second restart reused {} of {} input bytes",
+        first_after.cached_bytes,
+        last.prompt_bytes
+    );
+    assert!(
+        reuses_previous_input(first_after, next),
+        "the next normal turn reused {} of {} input bytes",
+        next.cached_bytes,
+        first_after.prompt_bytes
+    );
+
+    let binding = binding_of(&again.rig.copy_of(run).unwrap());
+    assert_eq!(binding["session_id"], session);
+    assert_eq!(binding["transition"], transition, "no second transition");
+    assert_eq!(
+        binding["catalog_digest"],
+        sdk::effective_catalog_digest(&new_tools)
+    );
+    let (seen, lag) = again.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "the audit missed events");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Diagnostic(d) if d.code == "ProviderSessionBoundary"
+        )),
+        "a restart that changed nothing has no boundary to report"
+    );
+    for event in &seen {
+        if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) =
+            &event.kind
+        {
+            assert_ne!(
+                call_id, "toolu_mock1a",
+                "the stored call was dispatched again"
+            );
+        }
+    }
+    assert_eq!(again.rig.executed.count(), 1, "the call was not run again");
+    finish(again).await;
 }
 
 // Given: a cold boot of a chat whose transcript copy was lost while the core was down
@@ -752,12 +918,26 @@ async fn a_cold_boot_whose_copy_is_missing_reports_it_by_diagnostic_not_in_the_r
 
 const SNAPSHOT_VERSION: u32 = 5;
 
+/// The restart record a clean stop is sealed under: the build that stopped, and the identity and
+/// epoch of this restart (a run that is restarted twice has two records).
+struct StopRecord<'a> {
+    id: &'a str,
+    epoch: u64,
+    old_build: &'a str,
+}
+
+const PREDECESSOR: StopRecord<'static> = StopRecord {
+    id: "sdk-cold-boot",
+    epoch: 1,
+    old_build: "predecessor-build",
+};
+
 async fn seal_chat(
     old: &runtime::AgentRuntime,
     runs: &[RunId],
     identity: &core_instance::ConfigIdentity,
     writer: &storage::StorageHandle,
-    old_build: String,
+    record: &StopRecord<'_>,
     quiesce: bool,
     during_stop: impl FnOnce(),
 ) -> storage::recovery::restart::RestartTransaction {
@@ -778,11 +958,12 @@ async fn seal_chat(
     old.retire_clean_stop(&attempt).unwrap();
     old.join_clean_stop_runs().await.unwrap();
 
-    let id = "sdk-cold-boot";
+    let id = record.id;
     let mut metadata = support::fixture_restart_metadata(id);
     metadata.purpose = RestartPurpose::CleanStop;
     metadata.config_identity = identity.identity().into();
-    metadata.old_build = old_build;
+    metadata.old_epoch = record.epoch;
+    metadata.old_build = record.old_build.into();
     metadata.snapshot_version = SNAPSHOT_VERSION;
     metadata.storage_version = *storage::supported_schema_versions().unwrap().end();
     metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
@@ -825,11 +1006,28 @@ async fn seal_chat(
 /// that is not this one, then brought up by a new process whose `read` has `changed_read`'s
 /// schema. Returns once the run is active again.
 async fn cold_boot(changed_read: bool) -> Restarted {
-    let rig = Rig::start().await.with_storage();
+    cold_boot_with(changed_read, true).await
+}
+
+/// [`cold_boot`], optionally without the tools-only evidence step the core's startup runs after
+/// adopting a cold seal and before activating (a restart that consumed no evidence).
+async fn cold_boot_with(changed_read: bool, consume_evidence: bool) -> Restarted {
+    // A changed catalog is compared with what the MCP server really lists: that run uses the
+    // bundle that records it (the same bridge otherwise).
+    let rig = if changed_read {
+        Rig::start_observing_mcp().await
+    } else {
+        Rig::start().await
+    }
+    .with_storage();
     let mut events = rig.bus.subscribe();
     let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
-    let mut restarted =
-        cold_boot_of(rig, run, original, session_before, changed_read, &[], || {}).await;
+    let cold = Cold {
+        changed_read,
+        consume_evidence,
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, run, original, session_before, cold, || {}).await;
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     restarted
 }
@@ -859,16 +1057,39 @@ async fn chat_with_history(
     (run, original, session)
 }
 
+/// What a cold boot is made of, besides the run and the chat it stops.
+#[derive(Default)]
+struct Cold<'a> {
+    /// The new process's `read` has the schema a later build ships.
+    changed_read: bool,
+    /// Members stopped and restored with the run.
+    children: &'a [RunId],
+    /// Runs the tools-only evidence step before activation: `prepare_planned_component_tool_evidence`,
+    /// which the core's startup runs for a cold seal as for a planned handoff.
+    consume_evidence: bool,
+    /// The restart record, and the runtime that stops, when they are not the first stop of
+    /// `rig.runtime`'s run.
+    record: Option<StopRecord<'a>>,
+    old: Option<&'a runtime::AgentRuntime>,
+}
+
 async fn cold_boot_of(
     mut rig: Rig,
     run: RunId,
     original: Recorded,
     session_before: Value,
-    changed_read: bool,
-    children: &[RunId],
+    cold: Cold<'_>,
     during_stop: impl FnOnce(),
 ) -> Restarted {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
+    let Cold {
+        changed_read,
+        children,
+        consume_evidence,
+        record,
+        old,
+    } = cold;
+    let record = record.unwrap_or(PREDECESSOR);
     let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -879,12 +1100,20 @@ async fn cold_boot_of(
     let members: Vec<RunId> = std::iter::once(run)
         .chain(children.iter().copied())
         .collect();
+    let old = old.unwrap_or(&rig.runtime);
+    // What the stopping process last sent: its tools are the catalog the run's session was
+    // given, and its incarnation names the run in the restart's evidence.
+    let old_intent = old
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run);
     let sealed = seal_chat(
-        &rig.runtime,
+        old,
         &members,
         &identity,
         &rig.db.as_ref().unwrap().handle(),
-        "predecessor-build".into(),
+        &record,
         true,
         during_stop,
     )
@@ -947,18 +1176,45 @@ async fn cold_boot_of(
             .map(|member| (*member, run_config()))
             .collect(),
     };
+    let models = restarted.pin_recovery_models(&authority);
+    let mut evidence = None;
+    if consume_evidence {
+        // The core's startup, after adopting the seal and before it activates: compare the
+        // run's last request with the one this build would send, and consume the tools-only
+        // evidence of a change (which the cold seal's own proof stands behind).
+        restarted
+            .prepare_planned_component_tool_evidence(&paused, &authority, &models)
+            .unwrap();
+        let old_intent = old_intent.as_ref().expect("the run has a resume intent");
+        let fixture_db = storage::Database::open(&config).unwrap();
+        evidence = Some(
+            fixture_db
+                .restart_tools_evidence(record.id, &run.to_string(), &old_intent.incarnation)
+                .unwrap()
+                .expect("the evidence was recorded"),
+        );
+    }
     let reservation = restarted.reserve_automatic_activation(&manifest).unwrap();
     let (mut activated, publication) = restarted
-        .activate_component(paused, authority, reservation)
+        .activate_component_with_models(paused, authority, models, reservation)
         .unwrap();
     activated.sort();
     let mut expected = members.clone();
     expected.sort();
     assert_eq!(activated, expected);
     publication.release();
+    let old_tools = old_intent
+        .as_ref()
+        .and_then(|intent| intent.provider_input.as_ref())
+        .map(|input| input.request.tools.clone())
+        .unwrap_or_default();
+    let mut new_tools = old_tools.clone();
+    if changed_read && let Some(read) = new_tools.iter_mut().find(|tool| tool.name == READ) {
+        read.input_schema = changed_read_schema();
+    }
     Restarted {
-        old_tools: Vec::new(),
-        new_tools: Vec::new(),
+        old_tools,
+        new_tools,
         rig,
         process,
         events,
@@ -967,7 +1223,14 @@ async fn cold_boot_of(
         original,
         session_before,
         binding_before,
-        boundary_applied: false,
+        boundary_applied: evidence
+            .as_ref()
+            .is_some_and(|(evidence, consumed)| evidence.boundary && *consumed),
+        reason: "cold",
+        old_build: record.old_build.into(),
+        new_build: evidence
+            .map(|(evidence, _)| evidence.new_build)
+            .unwrap_or_default(),
         _keep: vec![
             Box::new(leases),
             Box::new(instance),
@@ -1024,7 +1287,7 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         &[run],
         &identity,
         &rig.db.as_ref().unwrap().handle(),
-        "predecessor-build".into(),
+        &PREDECESSOR,
         false,
         || {},
     )
@@ -1094,7 +1357,8 @@ async fn a_cold_boot_of_a_completed_batch_is_reported_by_diagnostic_and_dispatch
             )
             .unwrap();
     };
-    let mut restarted = cold_boot_of(rig, run, original, Value::Null, false, &[], answer).await;
+    let mut restarted =
+        cold_boot_of(rig, run, original, Value::Null, Cold::default(), answer).await;
     let rig = &restarted.rig;
     let copy = rig.copy_of(run).expect("the run has a copy");
     let stored: Vec<String> = binding_of(&copy)["pending"]
@@ -1218,8 +1482,11 @@ async fn a_run_held_in_a_wait_when_the_core_stopped_is_refused_once_the_wait_end
     let executed_before = rig.executed.count();
     let original = rig.mock.requests().last().unwrap().clone();
 
-    let mut restarted =
-        cold_boot_of(rig, parent, original, Value::Null, false, &[child], || {}).await;
+    let cold = Cold {
+        children: &[child],
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
     until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
     assert_eq!(restarted.rig.mock.requests().len(), sent_before);
 
