@@ -376,6 +376,14 @@ pub fn samples() -> AreaSamples {
                 expected_revision: revision(0x11),
                 name: "cheap".into(),
             })),
+            Command::Settings(SettingsCommand::SetProjectRoleProfile(
+                SetProjectRoleProfile {
+                    operation_id: op("op-project-profile"),
+                    project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                    profile: Some("cheap".into()),
+                    expected_project_config_revision: revision(0x22),
+                },
+            )),
         ],
         queries: vec![
             Query::Settings(SettingsQuery::ModelChoices {
@@ -395,6 +403,9 @@ pub fn samples() -> AreaSamples {
             }),
             Query::Settings(SettingsQuery::GetBindingSettings {
                 profile: Some("cheap".into()),
+            }),
+            Query::Settings(SettingsQuery::GetProjectRoleProfile {
+                project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
             }),
         ],
         ui_events: vec![
@@ -426,6 +437,16 @@ pub fn samples() -> AreaSamples {
             QueryReply::Settings(SettingsReply::Settings(Box::new(snapshot()))),
             QueryReply::Settings(SettingsReply::FeatureSettings(Box::new(feature_settings()))),
             QueryReply::Settings(SettingsReply::BindingSettings(Box::new(binding_settings()))),
+            QueryReply::Settings(SettingsReply::ProjectRoleProfile(ProjectRoleProfileReply {
+                project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                view: Some(ProjectRoleProfileView {
+                    selected: Some("cheap".into()),
+                    effective: "cheap".into(),
+                    problem: None,
+                    candidates: vec!["cheap".into(), "wide".into()],
+                    revision: revision(0x22),
+                }),
+            })),
             QueryReply::Settings(SettingsReply::Operation(saved_initial_routing_failure())),
             QueryReply::Settings(SettingsReply::InitialRoutingPreview(
                 InitialRoutingPreview {

@@ -537,7 +537,7 @@ impl AgentRuntime {
                 purpose: event_bus::RequestPurpose::Agent,
                 cache_observation: None,
             };
-            let model = runtime.shared.model_for(&config);
+            let model = execution.model_for(&runtime.shared, &config);
             let mut cancellation = execution.cancel_tx.subscribe();
             let mut clean_retired = false;
             let admission = crate::panic_capture::catch_panic(async {

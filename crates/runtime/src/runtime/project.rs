@@ -176,6 +176,19 @@ impl AgentRuntime {
         self
     }
 
+    /// Makes the runs `root` starts from now on ask the host's resolver for the project's
+    /// model again, after the host changed what it answers (a project selected another role
+    /// configuration). A run that is working keeps the model its loop took when it started:
+    /// its next request is a continuation of what it already sent. Nothing else of the
+    /// project (rules, trust, allowed directories) is touched.
+    pub fn refresh_project_model(&self, root: &std::path::Path) {
+        self.shared
+            .projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&canonical_root(root));
+    }
+
     /// Declares whether a project's own instructions (`AGENTS.md` rules and
     /// `.agents/evorch/skills`) may reach its runs. Applies to runs started afterwards.
     pub fn set_project_trust(&self, root: PathBuf, trust: ProjectTrust) {

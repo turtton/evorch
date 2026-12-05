@@ -535,6 +535,22 @@ impl Screen {
                         answered = true;
                     }
                     Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace, tag,
+                        request: FeatureRequest::Query(Query::Settings(workbench_protocol::namespaces::settings::SettingsQuery::GetProjectRoleProfile { project })),
+                    }) => {
+                        use workbench_protocol::namespaces::settings::{ProjectRoleProfileReply, ProjectRoleProfileView, SettingsReply, SettingsRevision};
+                        let view = ProjectRoleProfileView {
+                            selected: None,
+                            effective: "default".into(),
+                            problem: None,
+                            candidates: Vec::new(),
+                            revision: SettingsRevision::from_bytes(&[1; 32]),
+                        };
+                        let reply = FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectRoleProfile(ProjectRoleProfileReply { project, view: Some(view) }))));
+                        self.shared.lock().unwrap().features.reply(FeatureId::Workspace, tag, reply);
+                        answered = true;
+                    }
+                    Action::Feature(FeatureAction {
                         feature: FeatureId::Lanes,
                         tag,
                         request: FeatureRequest::Query(query),

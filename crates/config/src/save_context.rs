@@ -234,6 +234,28 @@ macro_rules! save_methods {
             )
         }
 
+        /// Checks the project file text that selects `profile` (or clears it) beside `original`,
+        /// the text the file held when the caller read it, without reading or writing any file.
+        /// The caller writes the returned text only if the file still holds `original`.
+        ///
+        /// # Errors
+        /// Rejects an invalid name, text that is not TOML, or a final configuration that does not
+        /// compose.
+        pub fn prepare_project_role_profile(
+            &self,
+            project_dir: &Path,
+            original: &str,
+            profile: Option<&str>,
+        ) -> Result<crate::save::ValidatedSave, ConfigError> {
+            let text = crate::save_role_profiles::project_role_profile_text(original, profile)?;
+            crate::save::checked_text_beside_previous(
+                &crate::project_main_config_path(project_dir),
+                original,
+                text,
+                self.scope(),
+            )
+        }
+
         /// # Errors
         /// Rejects invalid names, final model kinds, or I/O failures before writing.
         pub fn delete_role_profile(&self, path: &Path, name: &str) -> Result<(), ConfigError> {

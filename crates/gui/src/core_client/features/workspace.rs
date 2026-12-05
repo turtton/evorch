@@ -33,9 +33,13 @@ use workbench_protocol::{
     commands::{Command, CommandResult},
     events::UiEvent,
     handshake::Capability,
-    ids::{ProjectId, ThreadId},
+    ids::{OperationId, ProjectId, ThreadId},
     namespaces::{
         WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
+        settings::{
+            ProjectRoleProfileView, SetProjectRoleProfile, SettingsCommand, SettingsOperationKind,
+            SettingsOperationView, SettingsQuery, SettingsReply, SettingsResult,
+        },
         workspace::{
             AllowedDirectoryAction, FamilyIdentity, FamilyView, ProjectAccessView, RegisterProject,
             RenameProject, RenameThread, SetFamilyArchived, SetFamilyPinned, SetProjectTrust,
@@ -43,6 +47,7 @@ use workbench_protocol::{
             UpdateAllowedDirectory, WorkspaceCommand, WorkspaceRejection, WorkspaceResult,
         },
     },
+    operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
     views::ProjectSummary,
 };
@@ -99,8 +104,12 @@ enum Inflight {
         model_choice: bool,
     },
     Access(String, u8),
+    /// A project's role configuration, read for its dialog, with the generation it was asked in.
+    RoleProfile(String, u64),
     TrustCommand(String),
     ProjectCommand(String),
+    /// A settings operation that selects a project's role configuration; it ends with an event.
+    RoleProfileCommand(String),
     Register,
     /// The thread search's request, with the epoch it was asked in.
     Search(u64),
@@ -110,8 +119,13 @@ enum Inflight {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectIntent {
     Rename(String),
-    AddDirectory { path: String, trust: TrustLevel },
+    AddDirectory {
+        path: String,
+        trust: TrustLevel,
+    },
     RemoveDirectory(String),
+    /// Select a role configuration for the project; `None` follows the user configuration.
+    SelectRoleProfile(Option<String>),
 }
 
 /// The text the project forms hold between frames.
@@ -251,6 +265,15 @@ struct Requests {
     reminder_hover: Option<(ProjectId, ThreadId)>,
 }
 
+/// A project's role configuration as the dialog shows it. A project without an entry is still
+/// being read, and its choice stays disabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RoleProfileState {
+    Ready(ProjectRoleProfileView),
+    /// The core could not show the project's file.
+    Unavailable,
+}
+
 #[derive(Default)]
 pub struct WorkspaceFeature {
     pub(in crate::core_client) reminders: crate::core_client::reminders::Model,
@@ -276,6 +299,18 @@ pub struct WorkspaceFeature {
     intents: BTreeMap<String, Intent>,
     trust_intents: BTreeMap<String, TrustLevel>,
     project_intents: BTreeMap<String, ProjectIntent>,
+    /// The role configuration operations sent and not yet ended, by operation id, with the
+    /// project each is for.
+    role_profile_ops: BTreeMap<String, String>,
+    /// Operations whose end arrived before the reply that names them.
+    role_profile_ended: BTreeMap<String, SettingsOperationView>,
+    /// What the core said about each project's role configuration. Only the project whose
+    /// dialog is open is asked for; an entry is dropped when the dialog opens and whenever a
+    /// settings change could alter the candidates, so the dialog never shows a stale list.
+    role_profiles: BTreeMap<String, RoleProfileState>,
+    role_profile_generation: u64,
+    /// The project whose dialog the role configuration was last asked for.
+    role_profile_shown: Option<String>,
     forms: ProjectForms,
     /// What the last project operation did, once the core said it was applied.
     confirmation: Option<String>,
@@ -378,6 +413,10 @@ impl WorkspaceFeature {
     pub fn ask_project(&mut self, project: &str, intent: ProjectIntent) {
         self.notice = None;
         self.confirmation = None;
+        if let ProjectIntent::SelectRoleProfile(profile) = intent {
+            self.send_role_profile(project, profile);
+            return;
+        }
         self.absent_access.remove(project);
         self.project_intents.insert(project.to_owned(), intent);
         if self.current_access(project) {
@@ -414,10 +453,131 @@ impl WorkspaceFeature {
                     expected_revision: access.revision,
                 })
             }
+            ProjectIntent::SelectRoleProfile(_) => return,
         };
         let tag = self.tag(Inflight::ProjectCommand(project.to_owned()));
         self.outbox
             .push(Outgoing::Command(tag, Command::Workspace(command)));
+    }
+
+    /// The selection is a settings operation: it quotes the revision of the project's file the
+    /// dialog was shown with, and ends with an event.
+    fn send_role_profile(&mut self, project: &str, profile: Option<String>) {
+        let (Some(RoleProfileState::Ready(view)), Ok(id)) =
+            (self.role_profiles.get(project), ProjectId::new(project))
+        else {
+            self.notice = Some("the project's role configuration cannot be read".into());
+            return;
+        };
+        let revision = view.revision.clone();
+        let Ok(operation_id) =
+            OperationId::new(format!("gui-project-role-{}", uuid::Uuid::new_v4()))
+        else {
+            return;
+        };
+        let tag = self.tag(Inflight::RoleProfileCommand(project.to_owned()));
+        self.outbox.push(Outgoing::Command(
+            tag,
+            Command::Settings(SettingsCommand::SetProjectRoleProfile(
+                SetProjectRoleProfile {
+                    operation_id,
+                    project: id,
+                    profile,
+                    expected_project_config_revision: revision,
+                },
+            )),
+        ));
+    }
+
+    /// Whether a role configuration for `project` is on its way or waiting for its end.
+    pub(super) fn role_profile_busy(&self, project: &str) -> bool {
+        self.role_profile_ops.values().any(|p| p == project)
+            || self
+                .inflight
+                .values()
+                .any(|f| matches!(f, Inflight::RoleProfileCommand(p) if p == project))
+    }
+
+    /// What the dialog of `project` shows for its role configuration: `None` while the core's
+    /// answer is awaited.
+    pub(super) fn role_profile_state(&self, project: &str) -> Option<&RoleProfileState> {
+        self.role_profiles.get(project)
+    }
+
+    /// Drops what was learned about the projects' role configurations; the open dialog reads
+    /// its project again at once. Answers asked before are ignored.
+    pub(super) fn invalidate_role_profiles(&mut self) {
+        self.role_profiles.clear();
+        self.role_profile_generation += 1;
+    }
+
+    /// Asks for the role configuration of the project whose dialog is open. The dialog opening
+    /// is the person asking again, so what an earlier opening read is not reused. Called each
+    /// frame; it sends nothing while the answer is awaited or already here.
+    fn ensure_role_profile(&mut self) {
+        let open = match &self.dialog {
+            Some(Dialog::Settings(project)) => Some(project.as_str().to_owned()),
+            _ => None,
+        };
+        if open != self.role_profile_shown {
+            if let Some(project) = &open {
+                self.role_profiles.remove(project);
+                self.role_profile_generation += 1;
+            }
+            self.role_profile_shown = open.clone();
+        }
+        let Some(project) = open else {
+            return;
+        };
+        let generation = self.role_profile_generation;
+        if self.role_profiles.contains_key(&project)
+            || self.inflight.values().any(
+                |f| matches!(f, Inflight::RoleProfile(p, g) if *p == project && *g == generation),
+            )
+        {
+            return;
+        }
+        let Ok(id) = ProjectId::new(&project) else {
+            return;
+        };
+        let tag = self.tag(Inflight::RoleProfile(project, generation));
+        self.outbox.push(Outgoing::Query(
+            tag,
+            Query::Settings(SettingsQuery::GetProjectRoleProfile { project: id }),
+        ));
+    }
+
+    /// An operation of the settings namespace ended. One that selects a project's role
+    /// configuration ends what the dialog waits for: the project is read again, and the model
+    /// choices of the project follow what new runs will use.
+    pub(super) fn role_profile_ended(&mut self, operation: &SettingsOperationView) {
+        if operation.kind != SettingsOperationKind::SetProjectRoleProfile {
+            return;
+        }
+        let id = operation.operation.operation_id.as_str().to_owned();
+        let Some(project) = self.role_profile_ops.remove(&id) else {
+            // Its reply has not arrived; the reply takes it from here.
+            if self.role_profile_ended.len() < 16 {
+                self.role_profile_ended.insert(id, operation.clone());
+            }
+            return;
+        };
+        match &operation.operation.state {
+            OperationState::Ready => {
+                self.confirmation = Some("the role configuration was saved".into());
+                self.invalidate_model_catalogs();
+            }
+            _ => {
+                self.notice = Some(
+                    operation
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "the role configuration could not be saved".into()),
+                );
+            }
+        }
+        self.role_profiles.remove(&project);
+        self.role_profile_generation += 1;
     }
 
     /// Whether the sidebar is waiting for an answer of the core.
@@ -874,6 +1034,20 @@ impl WorkspaceFeature {
         }
         match (what, reply) {
             (
+                Inflight::RoleProfile(project, generation),
+                FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectRoleProfile(
+                    answer,
+                )))),
+            ) => {
+                if generation == self.role_profile_generation && answer.project.as_str() == project
+                {
+                    let state = answer
+                        .view
+                        .map_or(RoleProfileState::Unavailable, RoleProfileState::Ready);
+                    self.role_profiles.insert(project, state);
+                }
+            }
+            (
                 Inflight::Models(project, generation),
                 FeatureReply::Query(Ok(QueryReply::Settings(
                     workbench_protocol::namespaces::settings::SettingsReply::ModelChoices(catalog),
@@ -960,6 +1134,21 @@ impl WorkspaceFeature {
                 self.model.access.remove(&project);
                 self.stale = true;
                 self.want_access(&project);
+            }
+            (Inflight::RoleProfileCommand(project), FeatureReply::Command(Ok(reply))) => {
+                let Some(CommandResult::Settings(SettingsResult::Operation(view))) =
+                    reply.result.as_deref()
+                else {
+                    self.notice = Some("the core answered something unexpected".into());
+                    return;
+                };
+                let id = view.operation.operation_id.as_str().to_owned();
+                self.role_profile_ops.insert(id.clone(), project);
+                if let Some(ended) = self.role_profile_ended.remove(&id) {
+                    self.role_profile_ended(&ended);
+                } else if view.operation.state.is_final() {
+                    self.role_profile_ended(view);
+                }
             }
             (Inflight::Register, FeatureReply::Command(Ok(reply))) => {
                 match reply.result.as_deref() {
@@ -1108,6 +1297,14 @@ impl WorkspaceFeature {
         if let Inflight::NewDefaults(project, _) = what {
             self.absent_defaults.insert(project.clone());
         }
+        if let Inflight::RoleProfile(project, generation) = what
+            && *generation == self.role_profile_generation
+        {
+            // Not asked again every frame: the dialog says it cannot be shown until it is
+            // opened again.
+            self.role_profiles
+                .insert(project.clone(), RoleProfileState::Unavailable);
+        }
         if let Inflight::Access(project, _) = what
             && gave_up
         {
@@ -1137,7 +1334,9 @@ impl WorkspaceFeature {
             // The command may have been applied: what it changed is read again,
             // and it is never sent again.
             match what {
-                Inflight::ProjectCommand(project) | Inflight::TrustCommand(project) => {
+                Inflight::ProjectCommand(project)
+                | Inflight::TrustCommand(project)
+                | Inflight::RoleProfileCommand(project) => {
                     let project = project.clone();
                     self.model.access.remove(&project);
                     self.stale = true;
@@ -1214,6 +1413,9 @@ impl Feature for WorkspaceFeature {
         self.refetch_model_choices.clear();
         self.refetch_access.clear();
         self.absent_access.clear();
+        self.role_profile_ops.clear();
+        self.role_profile_ended.clear();
+        self.invalidate_role_profiles();
         // Replies can queue reads between frames. Keep those not-yet-sent
         // requests with their tags, otherwise want_detail/want_access would
         // wait forever for a request discarded here. A command in this outbox
@@ -1333,6 +1535,7 @@ impl Feature for WorkspaceFeature {
             }
         }
         let mut requests = Requests::default();
+        self.ensure_role_profile();
         self.draw_sidebar(ui, ctx, &mut requests);
         if ui.is_visible() {
             // A modal is drawn over the whole window, so the hidden pass that only
@@ -1911,6 +2114,245 @@ mod tests {
         };
         assert_eq!(c.trust, TrustLevel::Approved);
         assert_eq!(c.expected_revision, Revision(9));
+    }
+
+    // Given: a project whose access (with its role configuration at a revision) the core reported
+    // When: `cheap` is selected, the core accepts it, and the operation ends first as a failure
+    //       and then as a success (the end arriving before the reply is covered too)
+    // Then: the command quotes the revision the project reported; the dialog is busy until the
+    //       end; a failure shows the core's reason, a success confirms, and both read the
+    //       project again
+    #[test]
+    fn selecting_a_role_configuration_quotes_the_reported_revision_and_ends_with_the_event() {
+        use workbench_protocol::errors::ErrorCode;
+        use workbench_protocol::ids::OperationId;
+        use workbench_protocol::namespaces::settings::{
+            ProjectRoleProfileReply, ProjectRoleProfileView, SettingsOperationKind,
+            SettingsOperationView, SettingsResult, SettingsRevision,
+        };
+        use workbench_protocol::operation::{OperationState, OperationView};
+
+        let revision = SettingsRevision::from_bytes(&[7; 32]);
+        let role_reply = |view: ProjectRoleProfileView| {
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectRoleProfile(
+                ProjectRoleProfileReply {
+                    project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                    view: Some(view),
+                },
+            ))))
+        };
+        let view = ProjectRoleProfileView {
+            selected: None,
+            effective: "default".into(),
+            problem: None,
+            candidates: vec!["cheap".into()],
+            revision: revision.clone(),
+        };
+        let operation = |id: &str, state| SettingsOperationView {
+            operation: OperationView {
+                operation_id: OperationId::new(id).unwrap(),
+                state,
+                revision: Revision(1),
+                result: None,
+            },
+            kind: SettingsOperationKind::SetProjectRoleProfile,
+            revision: None,
+            message: Some("the project file changed".into()),
+        };
+        let sent = |feature: &mut WorkspaceFeature| {
+            let outbox = feature.take_outbox();
+            let [
+                Outgoing::Command(
+                    tag,
+                    Command::Settings(SettingsCommand::SetProjectRoleProfile(c)),
+                ),
+            ] = outbox.as_slice()
+            else {
+                panic!("{outbox:?}")
+            };
+            (*tag, c.clone())
+        };
+        let accepted = |id: &str| {
+            FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Settings(
+                SettingsResult::Operation(operation(id, OperationState::Pending)),
+            ))))
+        };
+
+        let mut feature = WorkspaceFeature::default();
+        let project = workbench_protocol::ids::ProjectId::new("p").unwrap();
+        feature.dialog = Some(Dialog::Settings(project));
+        let read_role_profile = |feature: &mut WorkspaceFeature| {
+            feature.ensure_role_profile();
+            let outbox = feature.take_outbox();
+            let [
+                Outgoing::Query(tag, Query::Settings(SettingsQuery::GetProjectRoleProfile { .. })),
+            ] = outbox.as_slice()
+            else {
+                panic!("{outbox:?}")
+            };
+            *tag
+        };
+        let tag = read_role_profile(&mut feature);
+        assert!(
+            feature.role_profile_state("p").is_none(),
+            "nothing to choose yet"
+        );
+        feature.on_reply(tag, role_reply(view.clone()));
+        feature.ask_project("p", ProjectIntent::SelectRoleProfile(Some("cheap".into())));
+        let (tag, command) = sent(&mut feature);
+        assert_eq!(command.profile.as_deref(), Some("cheap"));
+        assert_eq!(command.expected_project_config_revision, revision);
+        assert!(feature.role_profile_busy("p"), "waiting for the reply");
+        feature.on_reply(tag, accepted(command.operation_id.as_str()));
+        assert!(feature.role_profile_busy("p"), "waiting for the end");
+
+        feature.role_profile_ended(&operation(
+            command.operation_id.as_str(),
+            OperationState::Failed {
+                code: ErrorCode::StaleRevision,
+            },
+        ));
+        assert!(!feature.role_profile_busy("p"));
+        assert_eq!(feature.notice(), Some("the project file changed"));
+        assert!(
+            feature.role_profile_state("p").is_none(),
+            "what was read is dropped, and the choice stays disabled until it is read again"
+        );
+        let tag = read_role_profile(&mut feature);
+        feature.on_reply(tag, role_reply(view.clone()));
+
+        // The end arrives before the reply that names the operation.
+        feature.ask_project("p", ProjectIntent::SelectRoleProfile(None));
+        let (tag, command) = sent(&mut feature);
+        feature.role_profile_ended(&operation(
+            command.operation_id.as_str(),
+            OperationState::Ready,
+        ));
+        assert!(feature.role_profile_busy("p"), "the reply has not arrived");
+        feature.on_reply(tag, accepted(command.operation_id.as_str()));
+        assert!(!feature.role_profile_busy("p"));
+        assert_eq!(
+            feature.confirmation(),
+            Some("the role configuration was saved")
+        );
+        assert_eq!(command.profile, None);
+    }
+
+    // Given: a project dialog that has read the project's role configuration
+    // When: the user configuration changes (a New profile was created) and the dialog is drawn
+    // Then: the dialog's project is read again, and the new candidate shows once answered;
+    //       a reply to the earlier read is not used, and no other project is read
+    #[test]
+    fn a_profile_created_while_the_dialog_is_open_becomes_a_candidate() {
+        use workbench_protocol::namespaces::settings::{
+            ProjectRoleProfileReply, ProjectRoleProfileView, SettingsRevision,
+        };
+        let view = |candidates: &[&str]| ProjectRoleProfileView {
+            selected: None,
+            effective: "default".into(),
+            problem: None,
+            candidates: candidates.iter().map(|c| (*c).to_owned()).collect(),
+            revision: SettingsRevision::from_bytes(&[7; 32]),
+        };
+        let reply = |view| {
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectRoleProfile(
+                ProjectRoleProfileReply {
+                    project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                    view: Some(view),
+                },
+            ))))
+        };
+        let mut feature = WorkspaceFeature::default();
+        feature.ensure_role_profile();
+        assert!(
+            feature.take_outbox().is_empty(),
+            "no dialog, nothing is read"
+        );
+
+        feature.dialog = Some(Dialog::Settings(
+            workbench_protocol::ids::ProjectId::new("p").unwrap(),
+        ));
+        feature.ensure_role_profile();
+        let outbox = feature.take_outbox();
+        let [Outgoing::Query(first, Query::Settings(SettingsQuery::GetProjectRoleProfile { .. }))] =
+            outbox.as_slice()
+        else {
+            panic!("{outbox:?}")
+        };
+        let first = *first;
+        feature.ensure_role_profile();
+        assert!(feature.take_outbox().is_empty(), "asked once while waiting");
+
+        feature.invalidate_role_profiles();
+        feature.on_reply(first, reply(view(&["cheap"])));
+        assert!(
+            feature.role_profile_state("p").is_none(),
+            "the answer to the earlier read is not used"
+        );
+        feature.ensure_role_profile();
+        let outbox = feature.take_outbox();
+        let [Outgoing::Query(second, _)] = outbox.as_slice() else {
+            panic!("{outbox:?}")
+        };
+        feature.on_reply(*second, reply(view(&["cheap", "made-now"])));
+        let Some(RoleProfileState::Ready(shown)) = feature.role_profile_state("p") else {
+            panic!("the role configuration was read")
+        };
+        assert_eq!(shown.candidates, ["cheap", "made-now"]);
+    }
+
+    // Given: a project dialog that has read its role configuration, through the feature set
+    // When: the core's settings change (a New profile was saved) and the event is delivered
+    // Then: the dialog's project is read again and the created profile is a candidate
+    #[test]
+    fn a_settings_change_event_makes_the_dialog_read_its_project_again() {
+        use workbench_protocol::events::UiEvent;
+        use workbench_protocol::namespaces::settings::{
+            ProjectRoleProfileReply, ProjectRoleProfileView, SettingsEvent, SettingsRevision,
+        };
+        let view = |candidates: &[&str]| ProjectRoleProfileView {
+            selected: None,
+            effective: "default".into(),
+            problem: None,
+            candidates: candidates.iter().map(|c| (*c).to_owned()).collect(),
+            revision: SettingsRevision::from_bytes(&[7; 32]),
+        };
+        let reply = |view| {
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectRoleProfile(
+                ProjectRoleProfileReply {
+                    project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                    view: Some(view),
+                },
+            ))))
+        };
+        let mut features = super::super::Features::default();
+        let workspace = features.workspace_mut().expect("the workspace feature");
+        workspace.dialog = Some(Dialog::Settings(
+            workbench_protocol::ids::ProjectId::new("p").unwrap(),
+        ));
+        workspace.ensure_role_profile();
+        let outbox = workspace.take_outbox();
+        let [Outgoing::Query(tag, _)] = outbox.as_slice() else {
+            panic!("{outbox:?}")
+        };
+        workspace.on_reply(*tag, reply(view(&["cheap"])));
+
+        features.event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: SettingsRevision::from_bytes(&[9; 32]),
+            applied_revision: None,
+        }));
+        let workspace = features.workspace_mut().expect("the workspace feature");
+        assert!(workspace.role_profile_state("p").is_none());
+        workspace.ensure_role_profile();
+        let outbox = workspace.take_outbox();
+        let [Outgoing::Query(tag, _)] = outbox.as_slice() else {
+            panic!("{outbox:?}")
+        };
+        workspace.on_reply(*tag, reply(view(&["cheap", "made-now"])));
+        let Some(RoleProfileState::Ready(shown)) = workspace.role_profile_state("p") else {
+            panic!("the role configuration was read again")
+        };
+        assert_eq!(shown.candidates, ["cheap", "made-now"]);
     }
 
     fn access_reply(revision: u64) -> FeatureReply {

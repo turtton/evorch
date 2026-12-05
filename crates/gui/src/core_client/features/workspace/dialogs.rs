@@ -3,7 +3,7 @@
 use egui::Ui;
 use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
 
-use super::{Dialog, ProjectForms, ProjectIntent, Requests, WorkspaceFeature};
+use super::{Dialog, ProjectForms, ProjectIntent, Requests, RoleProfileState, WorkspaceFeature};
 use crate::theme::icons;
 use crate::theme::text::{h3, muted, section};
 use crate::theme::tokens::{PROVIDER_MODAL_MAX_WIDTH, ROW_DENSE, SP_2, SP_4, palette};
@@ -34,7 +34,17 @@ impl WorkspaceFeature {
                     Dialog::Settings(project) => {
                         let id = project.as_str();
                         let access = self.model.access.get(id);
-                        if settings(ui, id, access, &mut self.forms, requests, &mut close) {
+                        let role_busy = self.role_profile_busy(id);
+                        let role = self.role_profile_state(id).cloned();
+                        if settings(
+                            ui,
+                            id,
+                            access,
+                            (role.as_ref(), role_busy),
+                            &mut self.forms,
+                            requests,
+                            &mut close,
+                        ) {
                             self.view.hidden_projects.insert(project.clone());
                             close = true;
                         }
@@ -87,6 +97,7 @@ fn settings(
     ui: &mut Ui,
     project: &str,
     access: Option<&ProjectAccessView>,
+    role: (Option<&RoleProfileState>, bool),
     forms: &mut ProjectForms,
     requests: &mut Requests,
     close: &mut bool,
@@ -149,6 +160,7 @@ fn settings(
         }
     });
     ui.label(muted(icons::with_icon(icons::FOLDER_SIMPLE, &access.root)));
+    role_configuration(ui, project, role.0, role.1, requests);
     ui.label(section("ALLOWED DIRECTORIES"));
     for directory in &access.allowed_directories {
         ui.push_id(&directory.path, |ui| {
@@ -204,6 +216,75 @@ fn settings(
     false
 }
 
+const ROLE_LABEL: &str = "Role configuration";
+const GLOBAL_LABEL: &str = "Use global settings";
+
+/// The project's role configuration: one choice among the named configurations the user
+/// defined, or none to follow the user configuration. Choosing only sends the request; what
+/// the core saved is read back, and the choice stays disabled until then. Until the core
+/// has answered which configurations the project may select, there is nothing to choose.
+fn role_configuration(
+    ui: &mut Ui,
+    project: &str,
+    role: Option<&RoleProfileState>,
+    busy: bool,
+    requests: &mut Requests,
+) {
+    ui.label(section("ROLE CONFIGURATION"));
+    let view = match role {
+        None => {
+            ui.add_enabled_ui(false, |ui| {
+                egui::ComboBox::from_label(ROLE_LABEL)
+                    .selected_text("Loading...")
+                    .show_ui(ui, |_| {});
+            });
+            return;
+        }
+        Some(RoleProfileState::Unavailable) => {
+            ui.label(muted(
+                "Unavailable: the project's configuration file cannot be read.",
+            ));
+            return;
+        }
+        Some(RoleProfileState::Ready(view)) => view,
+    };
+    let selected = view.selected.as_deref();
+    let mut choose = |choice: Option<String>| {
+        requests
+            .project
+            .push((project.to_owned(), ProjectIntent::SelectRoleProfile(choice)));
+    };
+    ui.add_enabled_ui(!busy, |ui| {
+        egui::ComboBox::from_label(ROLE_LABEL)
+            .selected_text(selected.unwrap_or(GLOBAL_LABEL))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(selected.is_none(), GLOBAL_LABEL)
+                    .clicked()
+                    && selected.is_some()
+                {
+                    choose(None);
+                }
+                for name in &view.candidates {
+                    if ui
+                        .selectable_label(selected == Some(name.as_str()), name)
+                        .clicked()
+                        && selected != Some(name.as_str())
+                    {
+                        choose(Some(name.clone()));
+                    }
+                }
+            });
+    });
+    ui.label(muted(format!(
+        "Using {}. Applies to new runs; a run that is working keeps its configuration.",
+        view.effective
+    )));
+    if let Some(problem) = &view.problem {
+        reason_label(ui, palette().WARNING_FG, problem);
+    }
+}
+
 /// A small status pill: `text` in `color` on the raised surface.
 fn chip(ui: &mut Ui, text: &str, color: egui::Color32) {
     badge(ui, text, color, palette().SURFACE);
@@ -241,6 +322,8 @@ mod tests {
 
     struct Dialog {
         access: ProjectAccessView,
+        role: Option<RoleProfileState>,
+        role_busy: bool,
         forms: ProjectForms,
         requests: Requests,
         close: bool,
@@ -253,6 +336,7 @@ mod tests {
                     ui,
                     "p",
                     Some(&state.access),
+                    (state.role.as_ref(), state.role_busy),
                     &mut state.forms,
                     &mut state.requests,
                     &mut state.close,
@@ -260,6 +344,8 @@ mod tests {
             },
             Dialog {
                 access: access(trust),
+                role: None,
+                role_busy: false,
                 forms: ProjectForms::default(),
                 requests: Requests::default(),
                 close: false,
@@ -306,6 +392,99 @@ mod tests {
         harness.get_by_label("Close").click();
         harness.run_steps(2);
         assert!(harness.state().close);
+    }
+
+    fn with_role_profile(
+        selected: Option<&str>,
+        busy: bool,
+    ) -> egui_kittest::Harness<'static, Dialog> {
+        let mut harness = dialog(TrustLevel::Approved);
+        let state = harness.state_mut();
+        state.role_busy = busy;
+        state.role = Some(RoleProfileState::Ready(
+            workbench_protocol::namespaces::settings::ProjectRoleProfileView {
+                selected: selected.map(str::to_owned),
+                effective: selected.unwrap_or("default").to_owned(),
+                problem: None,
+                candidates: vec!["cheap".into(), "wide".into()],
+                revision: workbench_protocol::namespaces::settings::SettingsRevision::from_bytes(
+                    &[1; 32],
+                ),
+            },
+        ));
+        harness.run_steps(2);
+        harness
+    }
+
+    // Given: a project that follows the user configuration, and one that selected `cheap`
+    // When: the role configuration is opened and another choice, or the global one, is picked
+    // Then: each pick sends exactly one request for that project; picking what is already
+    //       selected sends nothing, and the note says new runs are what it applies to
+    #[test]
+    fn the_role_configuration_sends_the_picked_choice_and_says_where_it_applies() {
+        let mut harness = with_role_profile(None, false);
+        harness.get_by_label_contains("Applies to new runs");
+        harness.get_by_role(egui::accesskit::Role::ComboBox).click();
+        harness.run_steps(2);
+        harness.get_by_label("wide").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().requests.project,
+            [(
+                "p".to_owned(),
+                ProjectIntent::SelectRoleProfile(Some("wide".into()))
+            )]
+        );
+
+        let mut harness = with_role_profile(Some("cheap"), false);
+        harness.get_by_role(egui::accesskit::Role::ComboBox).click();
+        harness.run_steps(2);
+        harness.get_by_label("Use global settings").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().requests.project,
+            [("p".to_owned(), ProjectIntent::SelectRoleProfile(None))]
+        );
+    }
+
+    // Given: a selection that is on its way, and a project whose file cannot be read
+    // When: the dialog is drawn
+    // Then: the choice is disabled until the answer is read back, and the unreadable project
+    //       says so instead of offering a choice
+    #[test]
+    fn the_role_configuration_waits_for_the_answer_and_admits_an_unreadable_file() {
+        let harness = with_role_profile(Some("cheap"), true);
+        assert!(
+            harness
+                .get_by_role(egui::accesskit::Role::ComboBox)
+                .accesskit_node()
+                .is_disabled()
+        );
+        let mut harness = dialog(TrustLevel::Approved);
+        harness.state_mut().role = Some(RoleProfileState::Unavailable);
+        harness.run_steps(2);
+        harness.get_by_label_contains("Unavailable");
+        assert!(
+            harness
+                .query_by_role(egui::accesskit::Role::ComboBox)
+                .is_none()
+        );
+    }
+
+    // Given: a project whose role configuration the core has not answered yet
+    // When: the dialog is drawn
+    // Then: the choice is shown disabled, and nothing is sent
+    #[test]
+    fn the_role_configuration_cannot_be_chosen_before_the_core_answers() {
+        let mut harness = dialog(TrustLevel::Approved);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .get_by_role(egui::accesskit::Role::ComboBox)
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(harness.state().requests.project.is_empty());
     }
 
     // Given: a project that is not trusted

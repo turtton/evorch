@@ -427,6 +427,7 @@ impl SettingsArea {
                 model,
                 overrides,
             }),
+            None,
         )?;
         Ok(())
     }

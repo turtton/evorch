@@ -251,11 +251,7 @@ impl AgentRuntime {
                 }
             }
             let scratch_key = self.restored_scratch_publication_key(recipient, parent);
-            let route_model = if config.review_basis.is_some() {
-                self.shared.model_for(&config)
-            } else {
-                Arc::clone(&self.shared.model)
-            };
+            let route_model = self.shared.model_for(&config);
             let mut intents = self
                 .shared
                 .spawn_intents

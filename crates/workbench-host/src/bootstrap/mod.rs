@@ -776,12 +776,13 @@ impl BootstrappedHost {
             options.config_dir.join("artifacts"),
             handle.clone(),
         )?);
-        let (project_models, reload_projects) = project_models::resolver(
+        let project_registry = project_models::ProjectModelRegistry::new(
             &options,
             credentials.clone(),
             bus.clone(),
             provider_capacity.clone(),
         );
+        let project_models = project_registry.resolver();
         let initial_runtime = if planned || recovery.is_some() || defer_cold {
             use std::os::unix::ffi::OsStrExt;
             let canonical = std::fs::canonicalize(&options.config_dir)?;
@@ -877,6 +878,15 @@ impl BootstrappedHost {
         );
         let _ = evaluator.runtime.set(runtime.downgrade());
         let settings_runtime = runtime.downgrade();
+        let reload_registry = project_registry.clone();
+        let select_runtime = runtime.downgrade();
+        let project_models_hook: crate::areas::ProjectModelsHook =
+            Arc::new(move |root, candidate| {
+                let runtime = select_runtime
+                    .upgrade()
+                    .ok_or_else(|| "the core is stopping".to_owned())?;
+                project_registry.prepare(root, candidate, runtime)
+            });
         let reload_models: crate::areas::ReloadModels = Arc::new(move || {
             let config =
                 config::Config::load_strict(&production.load_options).map_err(|e| e.to_string())?;
@@ -891,7 +901,7 @@ impl BootstrappedHost {
                     .map_err(|e| e.to_string())
                 })
                 .transpose()?;
-            reload_projects()?;
+            reload_registry.reload()?;
             if let Some((live, model)) = live.as_ref().zip(replacement) {
                 live.replace(model);
             }
@@ -954,6 +964,7 @@ impl BootstrappedHost {
             projection: command_host.projection().clone(),
             credentials,
             reload_models,
+            project_models: project_models_hook,
             evaluations: evaluations.clone(),
             evaluator: evaluator.clone(),
             database: storage_config.db_path.clone(),

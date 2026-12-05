@@ -241,7 +241,8 @@ pub(crate) fn delete_role_profile_in_scope(
 
 /// プロジェクト設定 (`<project>/.agents/evorch/config.toml`) の `role_profile` を設定・削除する。
 ///
-/// `None` と `"default"` はキーを削除する。ディレクトリとファイルは必要なら作成する。
+/// `None` と `"default"` はキーを削除する。ディレクトリとファイルは、名前を設定するときだけ
+/// 必要なら作成する (未設定のものを未設定にするだけならプロジェクトに何も作らない)。
 ///
 /// # Errors
 /// 名前が不正な場合、または読み書きに失敗した場合にエラーを返す。
@@ -256,6 +257,33 @@ pub fn save_project_role_profile(
     )
 }
 
+/// The text of the project file `original` with `role_profile` set to `profile` (or removed),
+/// every other key and comment as it was. The candidate a save checks before it writes anything.
+///
+/// # Errors
+/// The name is invalid, or `original` is not a TOML document.
+pub(crate) fn project_role_profile_text(
+    original: &str,
+    profile: Option<&str>,
+) -> Result<String, ConfigError> {
+    let profile = profile.filter(|name| *name != DEFAULT_ROLE_PROFILE);
+    if let Some(name) = profile {
+        validate_named(name)?;
+    }
+    let mut doc: DocumentMut = original.parse().map_err(|error: toml_edit::TomlError| {
+        crate::save::invalid_field("config.toml", error.message())
+    })?;
+    match profile {
+        Some(name) => {
+            doc.insert("role_profile", value(name));
+        }
+        None => {
+            doc.remove("role_profile");
+        }
+    }
+    Ok(doc.to_string())
+}
+
 pub(crate) fn save_project_role_profile_in_scope(
     project_dir: &Path,
     profile: Option<&str>,
@@ -265,6 +293,10 @@ pub(crate) fn save_project_role_profile_in_scope(
     let profile = profile.filter(|name| *name != DEFAULT_ROLE_PROFILE);
     if let Some(name) = profile {
         validate_named(name)?;
+    }
+    // Clearing a selection nobody wrote leaves the project untouched: no directory, no file.
+    if profile.is_none() && !path.exists() {
+        return Ok(());
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

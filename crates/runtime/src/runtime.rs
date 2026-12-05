@@ -2021,7 +2021,10 @@ impl AgentRuntime {
                 return Err(error);
             }
         }
-        let run = if self.shared.model_for(&config).requires_admission() {
+        let run = if execution
+            .model_for(&self.shared, &config)
+            .requires_admission()
+        {
             let failure_config = config.clone();
             let admitted = self.admit_run(
                 run_id,
@@ -2229,7 +2232,7 @@ impl AgentRuntime {
             .name
             .clone()
             .unwrap_or_else(|| role.name().to_string());
-        let route_model = self.shared.model_for(&config);
+        let route_model = execution.model_for(&self.shared, &config);
         let model = if let Some(basis) = &config.review_basis {
             route_model.selected_model_for_invocation(
                 &crate::AgentInvocationContext {
@@ -2275,7 +2278,7 @@ impl AgentRuntime {
             }
         };
         let task = RunTask {
-            recovery_model: None,
+            recovery_model: Some(Arc::clone(&route_model)),
             startup_failure: execution
                 .startup_failure
                 .lock()
@@ -4763,18 +4766,24 @@ pub(crate) fn loop_shared(
     shared: &Weak<Shared>,
     project: Option<&project::ProjectContext>,
 ) -> Option<LoopShared> {
-    loop_shared_for(shared, project, Some(&[]))
+    loop_shared_for(shared, project, Some(&[]), None)
 }
 
 pub(crate) fn loop_shared_for(
     shared: &Weak<Shared>,
     project: Option<&project::ProjectContext>,
     review_entries: Option<&[config::ChainEntryConfig]>,
+    fixed_model: Option<&Arc<dyn AgentModel>>,
 ) -> Option<LoopShared> {
     shared.upgrade().map(|shared| {
-        let model = project.map_or_else(
-            || Arc::clone(&shared.model),
-            |project| Arc::clone(&project.model),
+        let model = fixed_model.map_or_else(
+            || {
+                project.map_or_else(
+                    || Arc::clone(&shared.model),
+                    |project| Arc::clone(&project.model),
+                )
+            },
+            Arc::clone,
         );
         let startup_model = model
             .invocation_snapshot()

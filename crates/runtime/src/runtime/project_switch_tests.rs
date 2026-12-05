@@ -708,3 +708,70 @@ async fn untrusted_project_skill_hint_does_not_follow_symlinks_out_of_the_projec
         }
     }
 }
+
+/// A model that does nothing but carry the configuration its System presets come from.
+struct ConfiguredModel(config::Config);
+
+#[async_trait::async_trait]
+impl AgentModel for ConfiguredModel {
+    fn prompt_config(&self) -> Option<&config::Config> {
+        Some(&self.0)
+    }
+
+    async fn complete(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[providers::Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, RuntimeError> {
+        Err(RuntimeError::Model {
+            reason: "not called".into(),
+        })
+    }
+
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "configured".into()
+    }
+}
+
+// Given: a project whose current model carries a configuration whose preset cannot be
+//        resolved, and the model a run was admitted with, which carries a good one
+// When: the loop's inputs are built with the model the run was admitted with
+// Then: the initial System presets come from that model: there is no preset error, and the
+//       model and the one the presets were resolved from are the same. Built without it, the
+//       project's current model decides and the preset error shows
+#[tokio::test]
+async fn the_initial_system_is_resolved_from_the_model_the_run_was_admitted_with() {
+    let (_temp, root) = canonical_repo();
+    let bus = Arc::new(EventBus::new(64));
+    let (factory, _mounts) = support::recording_factory();
+    let mut broken = config::Config::default();
+    broken.agents.orchestrator.preset = Some("no-such-preset".to_owned());
+    let current: Arc<dyn AgentModel> = Arc::new(ConfiguredModel(broken));
+    let admitted: Arc<dyn AgentModel> = Arc::new(ConfiguredModel(config::Config::default()));
+    let runtime = runtime_on(&bus, Arc::new(ScriptedModel::new([])), &root, factory)
+        .with_skill_source(Arc::new(SkillCatalogSource::new(
+            config::Config::default(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&bus),
+        )))
+        .with_project_models(Arc::new({
+            let (root, current) = (root.clone(), Arc::clone(&current));
+            move |path| (path == root).then(|| Arc::clone(&current))
+        }));
+    let project = runtime.shared.project(&root);
+    let weak = Arc::downgrade(&runtime.shared);
+
+    let fixed = loop_shared_for(&weak, Some(&project), Some(&[]), Some(&admitted)).unwrap();
+    assert!(Arc::ptr_eq(&fixed.model, &admitted));
+    assert!(Arc::ptr_eq(&fixed.startup_model, &admitted));
+    assert_eq!(fixed.preset_error, None);
+    assert!(fixed.system_prompts.is_some());
+
+    let unfixed = loop_shared_for(&weak, Some(&project), Some(&[]), None).unwrap();
+    assert!(Arc::ptr_eq(&unfixed.model, &current));
+    assert!(unfixed.preset_error.is_some());
+}

@@ -73,6 +73,10 @@ pub struct AreaHandles {
     /// Recomposes the startup model and every project model after a settings
     /// save; the one the Evaluator's reload tool uses (PR 10).
     pub reload_models: ReloadModels,
+    /// Composes the models a project's new runs use for a role configuration it would select, and
+    /// later hands them to those runs only, never to a run that is working
+    /// (`set_project_role_profile`).
+    pub project_models: ProjectModelsHook,
     /// The evaluation service and the host callbacks of its tools (PR 13 reads,
     /// PR 17c runs). An area never builds an evaluation service of its own.
     pub evaluations: eval::evaluator::EvaluationService,
@@ -110,6 +114,16 @@ pub struct AreaHandles {
 
 /// See [`AreaHandles::reload_models`].
 pub type ReloadModels = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// See [`AreaHandles::project_models`]. Given the project's root and the text its `config.toml`
+/// would hold, composes the models the project's new runs would use then, changing nothing: an
+/// error is the reason they cannot be composed. The returned action hands those models to the
+/// runs the project starts from now on; it runs once the file holds the text.
+pub type ProjectModelsHook =
+    Arc<dyn Fn(&std::path::Path, &str) -> Result<ProjectModelsPublish, String> + Send + Sync>;
+
+/// What a [`ProjectModelsHook`] returns to run after the file was replaced.
+pub type ProjectModelsPublish = Box<dyn FnOnce() + Send>;
 
 impl AreaHandles {
     /// The event source of `namespace` (one of the area's own namespaces).

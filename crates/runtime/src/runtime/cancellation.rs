@@ -14,6 +14,10 @@ pub(crate) struct ExecutionControl {
     publication: PublicationToken,
     pub(super) cancel_tx: watch::Sender<RunInterrupt>,
     pub(crate) approvals: Arc<sandbox::approval::ApprovalOwner>,
+    /// The model of the run's project, read once when the run is started: admission, the run's
+    /// registration and its loop all use this reference, so a project that selects another
+    /// role configuration in between cannot give them different models.
+    model: std::sync::OnceLock<Arc<dyn AgentModel>>,
 }
 
 #[derive(Default)]
@@ -75,6 +79,7 @@ impl ExecutionControl {
             terminal_dispatch: Mutex::default(),
             pending_resume: Mutex::new(None),
             approvals,
+            model: std::sync::OnceLock::new(),
             publication: PublicationToken(Arc::new(PublicationFence {
                 gate: Mutex::new(()),
                 incarnation,
@@ -89,6 +94,11 @@ impl ExecutionControl {
             })
             .0,
         })
+    }
+
+    /// The model that serves this run's project, fixed by the first read.
+    pub(super) fn model_for(&self, shared: &Shared, config: &RunConfig) -> Arc<dyn AgentModel> {
+        Arc::clone(self.model.get_or_init(|| shared.model_for(config)))
     }
 
     pub(crate) fn track_terminal_dispatch(&self, guard: crate::quiesce::dispatch::DispatchGuard) {

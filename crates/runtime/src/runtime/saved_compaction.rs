@@ -129,7 +129,10 @@ impl AgentRuntime {
             .model_preference
             .or(descriptor.model_preference.clone());
         self.shared
-            .model
+            .model_for(&crate::RunConfig {
+                project_root: authority.project_root.clone(),
+                ..Default::default()
+            })
             .restore_route_pins(&run.to_string(), &descriptor.route_pins);
         let mut state = crate::agent_loop::LoopState::for_saved_compaction(
             self,
