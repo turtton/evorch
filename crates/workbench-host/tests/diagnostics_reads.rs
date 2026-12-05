@@ -1099,10 +1099,12 @@ fn filtered_world_keeping(retention_days: u32) -> World {
     });
     let writer = w.store.handle();
     let created = now_ns();
-    for thread in ["t", "other"] {
-        writer
-            .upsert_thread_runtime(&thread_row(thread, created))
-            .unwrap();
+    // The retained requests take their project from the thread that owns the run; only the
+    // rolled-up days take it from the attribution below.
+    for (thread, project) in [("t", "p1"), ("other", "p2")] {
+        let mut row = thread_row(thread, created);
+        row.project_id = Some(project.into());
+        writer.upsert_thread_runtime(&row).unwrap();
     }
     for run in [
         run_row("root-1", None, "t"),
@@ -1874,4 +1876,128 @@ fn a_row_names_the_thread_its_run_belongs_to_without_the_attribution_table() {
         .totals
         .requests;
     assert_eq!(counted, 2, "the summary counts what the log lists");
+}
+
+/// Two threads in two projects whose runs are known only by the canonical run ownership:
+/// the usage attribution table is never written, as in the product.
+///
+/// | request | run | owner |
+/// |---|---|---|
+/// | recent-1 | root-1 (root of thread t) | p1 |
+/// | recent-2 | child-1 (saved child of root-1) | p1 |
+/// | recent-3 | root-o (root of thread other) | p2 |
+/// | recent-4 | none | Unknown |
+/// | recent-5 | ledger-child (known only from the ledger, child of root-o) | p2 |
+/// | recent-6 | stray (no saved run, no parent: no thread owns it) | Unknown |
+fn canonical_world() -> World {
+    let w = diagnostics_world_keeping(90);
+    let writer = w.store.handle();
+    let created = now_ns();
+    for (thread, project) in [("t", "p1"), ("other", "p2")] {
+        let mut row = thread_row(thread, created);
+        row.project_id = Some(project.into());
+        writer.upsert_thread_runtime(&row).unwrap();
+    }
+    for run in [
+        run_row("root-1", None, "t"),
+        run_row("child-1", Some("root-1"), "t"),
+        run_row("root-o", None, "other"),
+    ] {
+        writer.upsert_run_context(&run).unwrap();
+    }
+    let at = now_ns();
+    let mut ledger_child = request_of("recent-5", Some("ledger-child"), Some(1.0), at);
+    ledger_child.parent_run_id = Some("root-o".into());
+    writer
+        .record_usage_requests(vec![
+            request_of("recent-1", Some("root-1"), Some(1.0), at),
+            request_of("recent-2", Some("child-1"), Some(1.0), at),
+            request_of("recent-3", Some("root-o"), Some(1.0), at),
+            request_of("recent-4", None, Some(1.0), at),
+            ledger_child,
+            request_of("recent-6", Some("stray"), Some(1.0), at),
+        ])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+    writer.checkpoint_now().unwrap();
+    w
+}
+
+// Given: a ledger whose runs are owned by threads only through the canonical run ownership
+// When: a project is chosen in the summary, the live usage and the request log
+// Then: all three count the same requests, root and child runs belong to their thread's
+//       project, and a request no thread owns belongs to no project
+#[test]
+fn a_project_is_resolved_from_the_run_ownership_in_the_summary_the_live_usage_and_the_log() {
+    let w = canonical_world();
+    let project = |id: &str| only(|f| f.project = Some(ProjectId::new(id).unwrap()));
+    for (id, requests, thread) in [
+        ("p1", ["recent-2", "recent-1"], "t"),
+        ("p2", ["recent-5", "recent-3"], "other"),
+    ] {
+        let summary = w
+            .read(|| usage_filtered(&w, &format!("summary-{id}"), project(id)))
+            .data
+            .expect("the summary is read");
+        assert_eq!(summary.totals.requests, 2, "summary of {id}");
+        let live = w
+            .read(|| live_filtered(&w, &format!("live-{id}"), project(id)))
+            .data
+            .expect("the live usage is read");
+        assert_eq!(
+            (live.today.requests, live.month.requests),
+            (2, 2),
+            "live of {id}"
+        );
+        let mut log = Log::new(&w);
+        log.filter = project(id);
+        let page = log.page(&format!("log-{id}"), None, 50);
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.request_id.as_str())
+                .collect::<Vec<_>>(),
+            requests,
+            "log of {id}"
+        );
+        assert!(
+            page.items
+                .iter()
+                .all(|item| item.thread.as_ref().map(ThreadId::as_str) == Some(thread)),
+            "every row of {id} shows the thread whose project it was counted under"
+        );
+    }
+
+    let all = w
+        .read(|| usage_filtered(&w, "summary-all", UsageFilter::default()))
+        .data
+        .expect("the summary is read");
+    assert_eq!(all.totals.requests, 6);
+    let projects: Vec<_> = all.facets.projects.iter().map(ProjectId::as_str).collect();
+    assert_eq!(projects, ["p1", "p2"], "the choices come from the owners");
+    let unknown = Log::new(&w).page("log-all", None, 50);
+    let owner_of = |id: &str| {
+        unknown
+            .items
+            .iter()
+            .find(|item| item.request_id == id)
+            .unwrap_or_else(|| panic!("{id} is listed"))
+            .thread
+            .clone()
+    };
+    assert_eq!(owner_of("recent-4"), None);
+    assert_eq!(owner_of("recent-6"), None);
+    assert_eq!(
+        owner_of("recent-5").as_ref().map(ThreadId::as_str),
+        Some("other")
+    );
+    assert_eq!(
+        w.read(|| usage_filtered(&w, "summary-none", project("p3")))
+            .data
+            .expect("the summary is read")
+            .totals
+            .requests,
+        0,
+        "a project nothing belongs to counts nothing, the unowned requests included"
+    );
 }

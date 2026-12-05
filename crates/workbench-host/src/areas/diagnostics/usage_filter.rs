@@ -3,7 +3,9 @@
 //! so a figure means the same wherever it is shown.
 //!
 //! A project, a provider, a model, a role and a purpose are columns of a request and of a
-//! rolled-up day alike. A thread is not: a rolled-up day keeps no run, so a thread is
+//! rolled-up day alike; the project of a retained request is that of the thread its run belongs
+//! to (the storage resolves it from the run ownership), the project of a day is the one the
+//! roll-up kept. A thread is not a column: a rolled-up day keeps no run, so a thread is
 //! resolved the way the scoped usage of a thread resolves it (its runs, whichever of them
 //! the ledger's late attribution has bound) and applies to the retained requests only.
 use std::collections::BTreeSet;

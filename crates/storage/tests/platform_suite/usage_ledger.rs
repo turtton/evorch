@@ -199,8 +199,30 @@ fn v14_backfills_requests_from_persisted_provider_events() {
     assert_eq!(rows[2].record.purpose, None);
 }
 
+/// Binds runs to threads (and their projects) the way the canonical run ownership records it,
+/// leaving the usage attribution table empty, as the product does.
+fn own_runs(config: &StorageConfig, threads: &[(&str, &str)], runs: &[(&str, &str)]) {
+    let conn = Connection::open(&config.db_path).unwrap();
+    for (thread, project) in threads {
+        conn.execute(
+            "INSERT INTO threads (thread_id, project_id, project_root, created_at_ns, \
+             updated_at_ns, source) VALUES (?1, ?2, '/root', 0, 0, 'host')",
+            [thread, project],
+        )
+        .unwrap();
+    }
+    for (run, thread) in runs {
+        conn.execute(
+            "INSERT INTO thread_runs (run_id, thread_id, root_run_id, depth) \
+             VALUES (?1, ?2, ?1, 0)",
+            [run, thread],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
-fn recorded_requests_join_attribution_bound_later() {
+fn recorded_requests_are_owned_by_the_thread_their_run_is_bound_to_later() {
     // Given: a request recorded before its run is bound to a thread.
     let temp_dir = TempDir::new().unwrap();
     let config = config(&temp_dir);
@@ -211,18 +233,19 @@ fn recorded_requests_join_attribution_bound_later() {
         .record_usage_requests(vec![record("req-1", now, Some(0.25))])
         .unwrap();
 
-    // When: the owner arrives afterwards and the same request is re-delivered.
-    assert!(handle.try_attribute_usage_runs(vec![RunAttribution {
-        run_id: "run-1".into(),
-        thread_id: "thread-1".into(),
-        project_id: Some("project-1".into()),
-    }]));
+    // When: the run is bound to a thread afterwards and the same request is re-delivered.
     let mut duplicate = record("req-1", now, Some(9.0));
     duplicate.output_tokens = 999;
     handle.record_usage_requests(vec![duplicate]).unwrap();
     storage.close();
+    own_runs(
+        &config,
+        &[("thread-1", "project-1")],
+        &[("run-1", "thread-1")],
+    );
 
-    // Then: the original row is kept and reads carry the late attribution.
+    // Then: the original row is kept and reads carry the owner the run has now, although the
+    // attribution table was never written.
     let rows = Database::open_unchecked(&config)
         .unwrap()
         .usage_requests_between(0, i64::MAX)
@@ -591,21 +614,27 @@ fn a_request_page_applies_the_owner_run_and_attribute_conditions() {
     other.model = "gpt-other".into();
     let mut unowned = record("unowned", now - Duration::from_secs(2), Some(0.1));
     unowned.run_id = None;
+    // A child run is owned through its parent; a run no thread owns has no owner at all.
+    let mut child = record("child", now - Duration::from_secs(3), Some(0.1));
+    child.run_id = Some("run-3".into());
+    child.parent_run_id = Some("run-1".into());
+    let mut detached = record("detached", now - Duration::from_secs(4), Some(0.1));
+    detached.run_id = Some("run-4".into());
     handle
-        .record_usage_requests(vec![record("mine", now, Some(0.1)), other, unowned])
+        .record_usage_requests(vec![
+            record("mine", now, Some(0.1)),
+            other,
+            unowned,
+            child,
+            detached,
+        ])
         .unwrap();
-    assert!(handle.try_attribute_usage_runs(vec![
-        RunAttribution {
-            run_id: "run-1".into(),
-            thread_id: "thread-1".into(),
-            project_id: Some("project-1".into()),
-        },
-        RunAttribution {
-            run_id: "run-2".into(),
-            thread_id: "thread-2".into(),
-            project_id: Some("project-2".into()),
-        },
-    ]));
+    storage.close();
+    own_runs(
+        &config,
+        &[("thread-1", "project-1"), ("thread-2", "project-2")],
+        &[("run-1", "thread-1"), ("run-2", "thread-2")],
+    );
     let database = Database::open_unchecked(&config).unwrap();
     let day = database.usage_local_today().unwrap();
     let ids = |configure: fn(&mut storage::usage::UsageRequestPageQuery<'_>)| {
@@ -621,11 +650,41 @@ fn a_request_page_applies_the_owner_run_and_attribute_conditions() {
 
     // Then: each condition narrows the same way the summary's predicate does, and a
     // request without an owner matches no project.
-    assert_eq!(ids(|_| {}), ["mine", "other", "unowned"]);
-    assert_eq!(ids(|q| q.project_id = Some("project-1")), ["mine"]);
+    assert_eq!(
+        ids(|_| {}),
+        ["child", "detached", "mine", "other", "unowned"]
+    );
+    assert_eq!(ids(|q| q.project_id = Some("project-1")), ["child", "mine"]);
+    assert_eq!(ids(|q| q.project_id = Some("project-2")), ["other"]);
+    assert_eq!(
+        ids(|q| {
+            q.project_id = Some("project-1");
+            q.run_id = Some("run-3");
+        }),
+        ["child"]
+    );
+    assert_eq!(
+        ids(|q| q.project_id = Some("project-unknown")),
+        Vec::<String>::new()
+    );
+    let owners = database
+        .usage_requests_between(0, i64::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.record.request_id, (row.thread_id, row.project_id)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        owners["child"],
+        (Some("thread-1".into()), Some("project-1".into()))
+    );
+    assert_eq!(owners["detached"], (None, None));
+    assert_eq!(owners["unowned"], (None, None));
     assert_eq!(ids(|q| q.run_id = Some("run-2")), ["other"]);
     assert_eq!(ids(|q| q.model = Some("gpt-other")), ["other"]);
-    assert_eq!(ids(|q| q.role = Some("worker")), ["mine", "unowned"]);
+    assert_eq!(
+        ids(|q| q.role = Some("worker")),
+        ["child", "detached", "mine", "unowned"]
+    );
     assert_eq!(
         ids(|q| q.purpose = Some("compaction")),
         Vec::<String>::new()
@@ -641,7 +700,6 @@ fn a_request_page_applies_the_owner_run_and_attribute_conditions() {
         .0,
         Vec::<String>::new()
     );
-    storage.close();
 }
 
 #[test]

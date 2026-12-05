@@ -3,8 +3,11 @@
 //! -- --ignored --nocapture`. Only synthetic TempDir data is used: `USAGE_MEASURE_ROWS` (default
 //! 100000) requests spread over the last 90 days.
 //!
-//! One run prints one line, `RESULT summary_ms=.. first_page_ms=.. next_page_ms=..`: a read
-//! is the whole `ask, wait for the counted task, ask again` of a client. Each is read once
+//! One run prints one line, `RESULT rows=.. <filter>_summary_ms=.. <filter>_live_ms=..
+//! <filter>_first_page_ms=.. <filter>_next_page_ms=..` for the filters `all` and `project` (the
+//! project of every fifth thread), and the summary and first page of `nobody` (a project no run
+//! belongs to, so the log reads every row of the period): a read is the whole `ask, wait for the
+//! counted task, ask again` of a client. Each is read once
 //! before it is timed, so the file cache is warm and the second is the one measured.
 #[path = "memory_reads/support.rs"]
 mod support;
@@ -13,20 +16,24 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use storage::{
     RunContextRecord,
+    threads::ThreadUpsert,
     usage::{UsageRequestRecord, UsageStatus},
 };
 use support::{World, operation, world_with};
 use workbench_host::areas::{Areas, diagnostics::DiagnosticsArea};
 use workbench_protocol::namespaces::diagnostics::{
-    DiagnosticsQuery, DiagnosticsReply, GetUsageSummary, UsageFilter, UsageRange,
+    DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, GetUsageSummary, UsageFilter, UsageRange,
 };
 use workbench_protocol::namespaces::diagnostics::{GetUsageRequests, UsageRequestStatus};
 use workbench_protocol::queries::PageRequest;
 use workbench_protocol::queries::{Query, QueryReply};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
-/// The runs the requests are spread over; each run belongs to one of twenty threads.
-const RUNS: usize = 200;
+/// The runs the requests are spread over: the first half are roots, each of the second half
+/// is a saved child of one of them. Roots belong to one of `THREADS` threads, and a thread to
+/// one of five projects.
+const RUNS: usize = 2000;
+const THREADS: usize = 300;
 
 fn measured_world() -> World {
     world_with(
@@ -56,14 +63,34 @@ fn seed(w: &World, rows: usize) {
     .unwrap();
     let span = 89 * DAY_NS;
     let writer = w.store.handle();
+    let created = now;
+    for thread in 0..THREADS {
+        writer
+            .upsert_thread_runtime(&ThreadUpsert {
+                thread_id: format!("thread-{thread}"),
+                project_id: Some(format!("project-{}", thread % 5)),
+                project_root: Some("/repo".into()),
+                created_at_ns: created,
+                updated_at_ns: created,
+                ..Default::default()
+            })
+            .unwrap();
+    }
     for run in 0..RUNS {
+        let root = run % (RUNS / 2);
+        let thread = root % THREADS;
+        let child = run >= RUNS / 2;
         writer
             .upsert_run_context(&RunContextRecord {
                 run_id: format!("run-{run}"),
                 role: "worker".into(),
                 name: format!("name-{run}"),
-                parent_run_id: None,
-                config_json: format!(r#"{{"thread_id":"thread-{}"}}"#, run % 20),
+                parent_run_id: child.then(|| format!("run-{root}")),
+                config_json: if child {
+                    "{}".into()
+                } else {
+                    format!(r#"{{"thread_id":"thread-{thread}"}}"#)
+                },
                 messages_json: "[]".into(),
                 checkpoints_json: "[]".into(),
                 terminal_phase: "Done".into(),
@@ -117,13 +144,13 @@ fn seed(w: &World, rows: usize) {
     writer.record_usage_requests(batch).unwrap();
 }
 
-fn summary(w: &World, id: &str) {
+fn summary(w: &World, id: &str, filter: &UsageFilter) {
     let outcome = w.read(|| {
         w.query(Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(
             GetUsageSummary {
                 operation_id: operation(id),
                 range: UsageRange::Last90Days,
-                filter: UsageFilter::default(),
+                filter: filter.clone(),
             },
         )))
     });
@@ -139,13 +166,14 @@ fn page(
     w: &World,
     id: &str,
     cursor: Option<workbench_protocol::ids::PageCursor>,
+    filter: &UsageFilter,
 ) -> workbench_protocol::namespaces::diagnostics::UsageRequestPage {
     let outcome = w.read(|| {
         w.query(Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(
             GetUsageRequests {
                 operation_id: operation(id),
                 range: UsageRange::Last90Days,
-                filter: UsageFilter::default(),
+                filter: filter.clone(),
                 run: None,
                 status: UsageRequestStatus::All,
                 page: PageRequest {
@@ -167,6 +195,64 @@ fn ms(at: Instant) -> f64 {
     at.elapsed().as_secs_f64() * 1000.0
 }
 
+fn live(w: &World, id: &str, filter: &UsageFilter) {
+    let outcome = w.read(|| {
+        w.query(Query::Diagnostics(DiagnosticsQuery::GetLiveUsage(
+            GetLiveUsage {
+                operation_id: operation(id),
+                range: UsageRange::Last90Days,
+                filter: filter.clone(),
+            },
+        )))
+    });
+    match outcome {
+        QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(outcome)) => {
+            assert!(outcome.data.is_some(), "the live usage is read");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The reads under one filter, each timed after one warm-up: the summary, the live usage and
+/// the first two pages of the log.
+fn measure(w: &World, name: &str, filter: &UsageFilter) -> String {
+    summary(w, &format!("{name}-summary-warm"), filter);
+    let at = Instant::now();
+    summary(w, &format!("{name}-summary"), filter);
+    let summary_ms = ms(at);
+    live(w, &format!("{name}-live-warm"), filter);
+    let at = Instant::now();
+    live(w, &format!("{name}-live"), filter);
+    let live_ms = ms(at);
+    let warm = page(w, &format!("{name}-first-warm"), None, filter);
+    page(w, &format!("{name}-next-warm"), warm.next_cursor, filter);
+    let at = Instant::now();
+    let first = page(w, &format!("{name}-first"), None, filter);
+    let first_page_ms = ms(at);
+    let at = Instant::now();
+    let next = page(w, &format!("{name}-next"), first.next_cursor, filter);
+    let next_page_ms = ms(at);
+    assert_eq!(first.items.len() + next.items.len(), 100);
+    format!(
+        "{name}_summary_ms={summary_ms:.1} {name}_live_ms={live_ms:.1} \
+         {name}_first_page_ms={first_page_ms:.1} {name}_next_page_ms={next_page_ms:.1}"
+    )
+}
+
+/// The reads of a filter that counts nothing: the summary, the live usage and the first page.
+fn measure_empty(w: &World, name: &str, filter: &UsageFilter) -> String {
+    summary(w, &format!("{name}-summary-warm"), filter);
+    let at = Instant::now();
+    summary(w, &format!("{name}-summary"), filter);
+    let summary_ms = ms(at);
+    page(w, &format!("{name}-first-warm"), None, filter);
+    let at = Instant::now();
+    let first = page(w, &format!("{name}-first"), None, filter);
+    let first_page_ms = ms(at);
+    assert!(first.items.is_empty());
+    format!("{name}_summary_ms={summary_ms:.1} {name}_first_page_ms={first_page_ms:.1}")
+}
+
 #[test]
 #[ignore = "manual performance measurement"]
 fn measure_usage_reads() {
@@ -176,20 +262,17 @@ fn measure_usage_reads() {
         .unwrap_or(100_000);
     let w = measured_world();
     seed(&w, rows);
-    summary(&w, "summary-warm");
-    let at = Instant::now();
-    summary(&w, "summary");
-    let summary_ms = ms(at);
-    let warm = page(&w, "first-warm", None);
-    page(&w, "next-warm", warm.next_cursor);
-    let at = Instant::now();
-    let first = page(&w, "first", None);
-    let first_page_ms = ms(at);
-    let at = Instant::now();
-    let next = page(&w, "next", first.next_cursor);
-    let next_page_ms = ms(at);
-    assert_eq!(first.items.len() + next.items.len(), 100);
+    let of = |id: &str| UsageFilter {
+        project: Some(workbench_protocol::ids::ProjectId::new(id).unwrap()),
+        ..Default::default()
+    };
+    let project = of("project-0");
+    // A project no run belongs to: the log has to read every row of the period to say so.
+    let nobody = of("project-none");
     println!(
-        "RESULT rows={rows} summary_ms={summary_ms:.1} first_page_ms={first_page_ms:.1} next_page_ms={next_page_ms:.1}"
+        "RESULT rows={rows} {} {} {}",
+        measure(&w, "all", &UsageFilter::default()),
+        measure(&w, "project", &project),
+        measure_empty(&w, "nobody", &nobody)
     );
 }

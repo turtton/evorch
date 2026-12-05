@@ -1,5 +1,5 @@
 //! Usage ledger persistence: request rows, run attribution and daily rollups.
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::StorageError;
 use crate::usage::{
@@ -167,11 +167,10 @@ pub fn roll_up_before(conn: &Connection, cutoff_ns: i64) -> Result<usize, Storag
 const REQUEST_COLUMNS: &str = "SELECT r.request_id, r.at_ns, r.provider, r.profile, r.model, \
      r.run_id, r.parent_run_id, r.role, r.purpose, r.status, r.failure, r.finish_reason, \
      r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, \
-     r.reasoning_tokens, r.ttft_ms, r.duration_ms, r.cost_usd, r.service_tier, t.thread_id, \
-     t.project_id, \
+     r.reasoning_tokens, r.ttft_ms, r.duration_ms, r.cost_usd, r.service_tier, NULL, NULL, \
      date(r.at_ns / 1000000000, 'unixepoch', 'localtime'), \
      time(r.at_ns / 1000000000, 'unixepoch', 'localtime'), r.usage_reported, r.context_tokens \
-     FROM usage_requests r LEFT JOIN usage_run_threads t ON t.run_id = r.run_id";
+     FROM usage_requests r";
 
 /// Requests in `[from_ns, to_ns)` ordered by time, joined with their owner.
 pub fn list_requests(
@@ -246,7 +245,6 @@ pub fn list_requests_page(
         Value::Text(query.to_day.to_owned()),
     ];
     for (condition, wanted) in [
-        ("t.project_id = ?", query.project_id),
         ("r.provider = ?", query.provider),
         ("r.model = ?", query.model),
         ("r.role = ?", query.role),
@@ -290,6 +288,36 @@ pub fn list_requests_page(
     let fetch = i64::try_from(query.limit)
         .unwrap_or(i64::MAX - 1)
         .saturating_add(1);
+    if let Some(project) = query.project_id {
+        // The project of a request is that of the thread its run belongs to, settled run by run
+        // while the rows are read newest first, so the read stops once the page is full. Only
+        // the keys are read for the rows that are passed over; the page is read in full after.
+        let scan = format!(
+            "SELECT r.request_id, r.run_id FROM usage_requests r WHERE {} \
+             ORDER BY r.at_ns DESC, r.request_id DESC",
+            conditions.join(" AND ")
+        );
+        let wanted = query.limit.saturating_add(1);
+        let ids = of_project(
+            conn,
+            &scan,
+            rusqlite::params_from_iter(values),
+            project,
+            wanted,
+        )?;
+        let more = ids.len() > query.limit;
+        let ids = serde_json::Value::from(ids).to_string();
+        let mut rows = query_requests(
+            conn,
+            &format!(
+                "{REQUEST_COLUMNS} WHERE r.request_id IN (SELECT value FROM json_each(?1)) \
+                 ORDER BY r.at_ns DESC, r.request_id DESC"
+            ),
+            params![ids],
+        )?;
+        rows.truncate(query.limit);
+        return Ok((rows, more));
+    }
     values.push(Value::Integer(fetch));
     let sql = format!(
         "{REQUEST_COLUMNS} WHERE {} ORDER BY r.at_ns DESC, r.request_id DESC LIMIT ?{}",
@@ -359,17 +387,95 @@ fn query_requests(
 ) -> Result<Vec<UsageRequestRow>, StorageError> {
     let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query(params)?;
+    let mut owners = Owners::new(conn);
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
+        let run: Option<String> = row.get(5)?;
+        let owner = match run.as_deref() {
+            Some(run) => owners.of(run)?,
+            None => Owner::default(),
+        };
+        let record = request_record(row)?;
         result.push(UsageRequestRow {
-            record: request_record(row)?,
+            record,
             day: row.get(23)?,
             time: row.get(24)?,
-            thread_id: row.get(21)?,
-            project_id: row.get(22)?,
+            thread_id: owner.thread_id,
+            project_id: owner.project_id,
         });
     }
     Ok(result)
+}
+
+/// The ids of the first `wanted` requests of `scan` (`request_id, run_id` rows) whose run belongs
+/// to a thread of `project`.
+fn of_project(
+    conn: &Connection,
+    scan: &str,
+    params: impl rusqlite::Params,
+    project: &str,
+    wanted: usize,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare(scan)?;
+    let mut rows = statement.query(params)?;
+    let mut owners = Owners::new(conn);
+    let mut ids = Vec::new();
+    while ids.len() < wanted {
+        let Some(row) = rows.next()? else { break };
+        let Some(run) = row.get::<_, Option<String>>(1)? else {
+            continue;
+        };
+        if owners.of(&run)?.project_id.as_deref() == Some(project) {
+            ids.push(row.get(0)?);
+        }
+    }
+    Ok(ids)
+}
+
+/// The thread and project a run belongs to; both none when no thread owns it.
+#[derive(Clone, Default)]
+struct Owner {
+    thread_id: Option<String>,
+    project_id: Option<String>,
+}
+
+/// Resolves the owner of runs from the canonical run ownership (the one the thread filter
+/// and the thread usage use), not from the usage attribution table, which nothing in the
+/// product writes. A run is resolved once however many requests it made.
+struct Owners<'a> {
+    conn: &'a Connection,
+    known: std::collections::HashMap<String, Owner>,
+}
+
+impl<'a> Owners<'a> {
+    fn new(conn: &'a Connection) -> Self {
+        Self {
+            conn,
+            known: std::collections::HashMap::new(),
+        }
+    }
+
+    fn of(&mut self, run_id: &str) -> Result<Owner, StorageError> {
+        if let Some(owner) = self.known.get(run_id) {
+            return Ok(owner.clone());
+        }
+        let thread_id = super::threads::resolve_thread_id(self.conn, run_id)?;
+        let project_id = match &thread_id {
+            Some(thread) => self
+                .conn
+                .prepare_cached("SELECT project_id FROM threads WHERE thread_id = ?1")?
+                .query_row([thread], |row| row.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten(),
+            None => None,
+        };
+        let owner = Owner {
+            thread_id,
+            project_id,
+        };
+        self.known.insert(run_id.to_owned(), owner.clone());
+        Ok(owner)
+    }
 }
 
 /// Rolled-up days in the inclusive `[from_day, to_day]` range (`YYYY-MM-DD`).
