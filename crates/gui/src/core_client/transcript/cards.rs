@@ -49,6 +49,7 @@ const SECTION_MAX_HEIGHT: f32 = 320.0;
 pub(super) struct Env<'a, 'b> {
     pub requested_bodies: &'b mut BTreeSet<String>,
     pub cache: &'a Cache,
+    pub polls: &'a shell_output::Polls,
     pub chips: Option<&'a PullRequestChips<'a>>,
     pub effects: &'b mut Vec<Effect>,
 }
@@ -142,7 +143,7 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
         // A call that started a job still running stays open until it is pressed.
         let open = ui.data(|data| {
             data.get_temp::<bool>(id)
-                .unwrap_or_else(|| shell_output::row_keeps_open(env.cache, message))
+                .unwrap_or_else(|| shell_output::row_keeps_open(env.cache, env.polls, message))
         });
         // The scope senses presses below everything drawn in it, so buttons and the like
         // keep theirs.
@@ -302,7 +303,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
         let id = open_id(&tool.run, &tool.call_id);
         let open = ui.data(|data| {
             data.get_temp::<bool>(id)
-                .unwrap_or(live.running() || job.is_some_and(shell_output::running))
+                .unwrap_or_else(|| shell_output::live_keeps_open(env.cache, env.polls, live, job))
         });
         let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
             soft_frame(palette().SURFACE).show(ui, |ui| {

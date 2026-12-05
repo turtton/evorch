@@ -359,9 +359,11 @@ pub(super) fn render_transcript(
     let memory = ui.make_persistent_id(salt).with("view-anchor");
     let before: Option<(Option<(String, f32)>, u64)> = ui.data(|data| data.get_temp(memory));
     let live = live_rows(cache, scope, messages.iter().copied());
+    let polls = shell_output::Polls::of(cache, &live);
     let compactions = live_compaction_rows(cache, scope, messages.iter().copied());
     let shown = data_fingerprint(
         cache,
+        &polls,
         &messages,
         &live,
         &compactions,
@@ -456,6 +458,7 @@ pub(super) fn render_transcript(
                             let mut env = cards::Env {
                                 requested_bodies,
                                 cache,
+                                polls: &polls,
                                 chips,
                                 effects,
                             };
@@ -477,6 +480,7 @@ pub(super) fn render_transcript(
                     let mut env = cards::Env {
                         requested_bodies,
                         cache,
+                        polls: &polls,
                         chips,
                         effects,
                     };
@@ -570,6 +574,7 @@ enum Item<'a> {
 /// frames when messages came or went, or a body was read.
 fn data_fingerprint(
     cache: &Cache,
+    polls: &shell_output::Polls,
     messages: &[&CommittedMessage],
     live: &[&LiveTool],
     compactions: &[&LiveCompaction],
@@ -582,7 +587,7 @@ fn data_fingerprint(
     for live in live {
         cards::live_key(live).hash(&mut hasher);
         live.running().hash(&mut hasher);
-        shell_output::live_presence(cache, live).hash(&mut hasher);
+        shell_output::live_presence(cache, polls, live).hash(&mut hasher);
         if let Some(MessageContent::Body(body)) = &live.tool.input {
             cache
                 .bodies
@@ -601,7 +606,7 @@ fn data_fingerprint(
         message.run.as_str().hash(&mut hasher);
 
         message.index.get().hash(&mut hasher);
-        shell_output::row_presence(cache, message).hash(&mut hasher);
+        shell_output::row_presence(cache, polls, message).hash(&mut hasher);
         if let Some(presentation) = &message.presentation {
             artifacts::fingerprint(presentation, &mut hasher);
         }
@@ -916,6 +921,7 @@ fn message_row(
                 let mut env = cards::Env {
                     requested_bodies,
                     cache,
+                    polls: &shell_output::Polls::default(),
                     chips,
                     effects,
                 };
@@ -926,6 +932,7 @@ fn message_row(
                 let mut env = cards::Env {
                     requested_bodies,
                     cache,
+                    polls: &shell_output::Polls::default(),
                     chips,
                     effects,
                 };
@@ -935,6 +942,7 @@ fn message_row(
                 let mut env = cards::Env {
                     requested_bodies,
                     cache,
+                    polls: &shell_output::Polls::default(),
                     chips,
                     effects,
                 };
@@ -970,7 +978,7 @@ fn tool_group(
     let open = ui.data(|data| {
         data.get_temp::<bool>(id).unwrap_or_else(|| {
             rows.iter()
-                .any(|row| shell_output::row_keeps_open(env.cache, row))
+                .any(|row| shell_output::row_keeps_open(env.cache, env.polls, row))
         })
     });
     let icon = if open {
@@ -1942,8 +1950,16 @@ mod tests {
             inline("out"),
         );
         let mut cache = Cache::default();
-        let fingerprint =
-            |cache: &Cache| data_fingerprint(cache, &[&row], &[], &[], (false, false));
+        let fingerprint = |cache: &Cache| {
+            data_fingerprint(
+                cache,
+                &shell_output::Polls::default(),
+                &[&row],
+                &[],
+                &[],
+                (false, false),
+            )
+        };
         let unread = fingerprint(&cache);
         cache.bodies.insert("in".into(), "code".into());
         let input_read = fingerprint(&cache);

@@ -44,6 +44,14 @@ fn open_wide(cache: Cache, width: f32) -> Harness<'static, State> {
         )
 }
 
+/// Saves what is drawn when `EVORCH_GUI_CAPTURE_DIR` names a directory (for review).
+fn capture(harness: &mut Harness<'static, State>, name: &str) {
+    if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        harness.render().unwrap().save(path).unwrap();
+    }
+}
+
 fn job(uid: &str, handle: &str, call: Option<&str>, state: ShellJobState) -> ShellJobView {
     job_in("s", uid, handle, call, state)
 }
@@ -151,9 +159,17 @@ fn previews(harness: &Harness<'static, State>) -> usize {
 }
 
 fn poll(cache: &mut Cache, call: u64, handle: Option<&str>) {
+    poll_as(cache, call, handle, "poll");
+}
+
+fn poll_as(cache: &mut Cache, call: u64, handle: Option<&str>, summary: &str) {
+    poll_in(cache, "s", call, handle, summary);
+}
+
+fn poll_in(cache: &mut Cache, run: &str, call: u64, handle: Option<&str>, summary: &str) {
     let mut tool = serde_json::json!({
-        "thread": "thr", "run": "s", "call_id": format!("call-{call}"),
-        "tool_name": "shell", "input_summary": "poll", "elapsed_ms": 0,
+        "thread": "thr", "run": run, "call_id": format!("call-{call}"),
+        "tool_name": "shell", "input_summary": summary, "elapsed_ms": 0,
     });
     if let Some(handle) = handle {
         tool["shell_poll_handle"] = handle.into();
@@ -184,8 +200,9 @@ fn shell_cache(rows: Vec<CommittedMessage>, jobs: Vec<ShellJobView>) -> Cache {
 // Given: a shell call committed after its job went on running, a later assistant row that
 //        folds the call's group, then a wait, and a poll that names the job
 // Then: with nothing pressed the group and the card are open, the job's output shows
-//       beside the call's own result, it follows the stream through the wait, both the
-//       started call and the poll show it while the poll runs, and the wait never does
+//       beside the call's own result and follows the stream through the wait (which never
+//       shows it); once a poll names the job, the output moves to the poll and the started call
+//       closes; when the poll ends the started call shows it again
 #[test]
 fn a_running_jobs_output_shows_on_its_call_through_a_wait_and_a_poll() {
     let rows = vec![
@@ -210,16 +227,26 @@ fn a_running_jobs_output_shows_on_its_call_through_a_wait_and_a_poll() {
     poll(&mut harness.state_mut().cache, 3, Some("job-1"));
     stream(&mut harness, "uid", 4, "C\n");
     harness.run_steps(3);
-    assert_eq!(previews(&harness), 2, "the started call and the poll");
-    assert_eq!(
-        harness.query_all_by_label_contains("A\nB\nC").count(),
-        2,
-        "both show the one output"
+    capture(&mut harness, "start_and_poll_of_one_job");
+    assert_eq!(previews(&harness), 1, "the poll alone shows the output");
+    assert_eq!(harness.query_all_by_label_contains("A\nB\nC").count(), 1);
+    assert!(
+        harness
+            .query_by_label_contains("Process running: job-1")
+            .is_none(),
+        "the started call is closed while the poll runs"
+    );
+    let poll_card = harness.get_by_label("poll").rect();
+    let output = harness.get_by_label_contains("Shell output").rect();
+    let after = harness.get_by_label("after the cards").rect();
+    assert!(
+        poll_card.max.y <= output.min.y && output.max.y <= after.min.y,
+        "the output is on the poll's card, the last one"
     );
     assert_eq!(
         serve(&mut harness, "unused"),
         0,
-        "no read for the second card"
+        "no read for the card that took over"
     );
 
     harness.state_mut().cache.live_tools.finish(
@@ -232,8 +259,113 @@ fn a_running_jobs_output_shows_on_its_call_through_a_wait_and_a_poll() {
     assert_eq!(
         previews(&harness),
         1,
-        "a poll that ended shows its own result"
+        "the job still runs: the started call shows it again, the ended poll does not"
     );
+    harness.get_by_label_contains("Process running: job-1");
+    assert_eq!(serve(&mut harness, "unused"), 0);
+}
+
+// Given: a job still running whose started call is committed and open, and then a poll of the
+//        job and a second poll of it, the first one first
+// Then: the output is on the newest poll alone; the older poll and the started call are
+//       closed; a press on the started call opens it (what the person set wins) and shows the
+//       output there too
+#[test]
+fn the_newest_running_poll_of_a_job_is_the_card_that_opens() {
+    let rows = vec![started(0), committed("s", 1, "assistant", "building")];
+    let running = job("uid", "job-1", Some("call-0"), ShellJobState::Running);
+    let mut harness = open(shell_cache(rows, vec![running]));
+    harness.run_steps(3);
+    serve(&mut harness, "A\n");
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 1, "the started call, before any poll");
+
+    poll_as(
+        &mut harness.state_mut().cache,
+        3,
+        Some("job-1"),
+        "older poll",
+    );
+    poll_as(
+        &mut harness.state_mut().cache,
+        4,
+        Some("job-1"),
+        "newer poll",
+    );
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 1);
+    let older = harness.get_by_label("older poll").rect();
+    let newer = harness.get_by_label("newer poll").rect();
+    let output = harness.get_by_label_contains("Shell output").rect();
+    assert!(
+        older.max.y <= newer.min.y && newer.max.y <= output.min.y,
+        "the output is on the newer poll: {older:?} {newer:?} {output:?}"
+    );
+    assert_eq!(serve(&mut harness, "unused"), 0);
+
+    harness.get_by_label_contains("1 tool call").click();
+    harness.run_steps(3);
+    harness.get_by_label("make all").click();
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 2, "pressed by hand: open");
+    harness.get_by_label("make all").click();
+    harness.run_steps(3);
+    assert_eq!(previews(&harness), 1, "pressed by hand: closed");
+}
+
+// Given: a poll of a job in another run, one whose handle two jobs of its run carry, and one
+//        that names no job, each while the call that started the job is committed and open
+// Then: none of them takes the output from the started call
+#[test]
+fn a_poll_that_does_not_name_exactly_this_job_leaves_the_started_call_open() {
+    let cases: [(&str, Option<&str>); 3] = [
+        ("elsewhere", Some("job-1")),
+        ("s", Some("job-2")),
+        ("s", None),
+    ];
+    for (run, handle) in cases {
+        let rows = vec![started(0), committed("s", 1, "assistant", "building")];
+        let jobs = vec![
+            job("uid", "job-1", Some("call-0"), ShellJobState::Running),
+            job("twin", "job-2", None, ShellJobState::Running),
+            job("twin-2", "job-2", None, ShellJobState::Running),
+        ];
+        let mut cache = shell_cache(rows, jobs);
+        poll_in(&mut cache, run, 3, handle, "stray poll");
+        let mut harness = open(cache);
+        harness.run_steps(3);
+        serve(&mut harness, "A\n");
+        harness.run_steps(3);
+        assert_eq!(previews(&harness), 1, "{run} {handle:?}");
+        harness.get_by_label_contains("Process running: job-1");
+    }
+}
+
+// Given: a long thread whose view is on a message below a running job's committed call, and the
+//        job's output open on that call
+// When: a poll of the job starts, which closes the call and opens the poll
+// Then: the message in view stays where it was on screen, and nothing is read for it
+#[test]
+fn a_poll_taking_over_the_output_keeps_the_view_in_place() {
+    let mut rows = vec![started(0), committed("s", 1, "assistant", "building")];
+    rows.extend((0..60).map(|n| committed("s", 2 + n, "user", &format!("Question {n}"))));
+    let running = job("uid", "job-1", Some("call-0"), ShellJobState::Running);
+    let mut harness = open(shell_cache(rows, vec![running]));
+    harness.set_size(egui::vec2(700.0, 400.0));
+    harness.run_steps(3);
+    serve(&mut harness, "A\n");
+    harness.get_by_label("You: Question 20").scroll_to_me();
+    harness.run_steps(4);
+    let before = harness.get_by_label("You: Question 20").rect().min.y;
+
+    poll(&mut harness.state_mut().cache, 100, Some("job-1"));
+    harness.run_steps(4);
+    let after = harness.get_by_label("You: Question 20").rect().min.y;
+    assert!(
+        (after - before).abs() < 1.0,
+        "the message moved from {before} to {after}"
+    );
+    assert_eq!(serve(&mut harness, "unused"), 0);
 }
 
 // Given: calls that name no job, a job in another run, one claimed by two calls, and a poll
@@ -376,8 +508,11 @@ fn only_the_output_in_view_is_read_and_once_per_job() {
         harness.run_steps(2);
         sent += serve(&mut harness, "x");
     }
-    assert_eq!(previews(&harness), 2);
-    assert_eq!(sent, 1, "two cards in view, one read");
+    assert_eq!(previews(&harness), 1);
+    assert_eq!(
+        sent, 1,
+        "the poll's card is the one open, and it is read once"
+    );
 
     let rows = vec![started(0), committed("s", 1, "assistant", "building")];
     let ended = job("uid", "job-1", Some("call-0"), ShellJobState::Completed);
@@ -683,7 +818,7 @@ fn a_started_call_keeps_its_output_when_committed_and_a_finished_poll_shows_its_
     poll(&mut harness.state_mut().cache, 3, Some("job-1"));
     stream(&mut harness, "uid", 2, "C\n");
     harness.run_steps(3);
-    assert_eq!(previews(&harness), 2);
+    assert_eq!(previews(&harness), 1, "the poll's card alone");
     let state = harness.state_mut();
     state.cache.live_tools.finish(
         "s",
