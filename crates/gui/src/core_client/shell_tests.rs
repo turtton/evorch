@@ -3706,6 +3706,7 @@ mod settings;
 mod find;
 mod lanes;
 mod sidebar_lanes;
+mod sidebar_learning;
 
 mod agents_scope;
 mod band;

@@ -10,6 +10,7 @@
 //! client state (`Selection`, drafts).
 mod body_search;
 mod dialogs;
+pub(in crate::core_client) mod learning;
 mod plan_bar;
 mod search;
 mod sidebar;
@@ -263,6 +264,8 @@ struct Requests {
     lanes: Vec<super::lanes::LaneIntent>,
     pull_requests: Vec<super::pull_requests::PullRequestIntent>,
     reminder_hover: Option<(ProjectId, ThreadId)>,
+    /// The `(thread, root)` of each Done row drawn in sight.
+    learning: Vec<(ThreadId, workbench_protocol::ids::RunId)>,
 }
 
 /// A project's role configuration as the dialog shows it. A project without an entry is still
@@ -361,6 +364,8 @@ pub struct WorkspaceFeature {
     pull_request_menu: Option<super::pull_requests::PullRequestMenu>,
     /// What the Ctrl+K thread search found in the core's thread bodies.
     search: body_search::BodySearch,
+    /// Whether the learning of the Done rows on screen failed.
+    learning: learning::Learning,
 }
 
 impl WorkspaceFeature {
@@ -373,6 +378,11 @@ impl WorkspaceFeature {
         menu: Option<super::pull_requests::PullRequestMenu>,
     ) {
         self.pull_request_menu = menu;
+    }
+
+    /// The core says the execution of `thread` (its goal, ledger or learning jobs) changed.
+    pub(super) fn learning_changed(&mut self, thread: &ThreadId) {
+        self.learning.changed(thread);
     }
 
     pub fn model(&self) -> &SidebarModel {
@@ -1428,6 +1438,7 @@ impl Feature for WorkspaceFeature {
         // The tags in flight and the intent behind them stay. The search forgets its
         // request and starts again from the first page if the modal still holds it.
         self.search.reset();
+        self.learning.reset();
         self.stale = true;
     }
 
@@ -1477,6 +1488,8 @@ impl Feature for WorkspaceFeature {
     fn reply(&mut self, tag: u64, reply: FeatureReply) {
         if self.reminders.owns(tag) {
             self.reminders.reply(tag, reply);
+        } else if self.learning.owns(tag) {
+            self.learning.reply(tag, reply);
         } else {
             self.on_reply(tag, reply);
         }
@@ -1551,7 +1564,12 @@ impl Feature for WorkspaceFeature {
             lanes,
             pull_requests,
             reminder_hover,
+            learning,
         } = requests;
+        for (thread, root) in &learning {
+            self.learning.want(thread, root);
+        }
+        self.learning.send(&mut self.next_tag, &mut self.outbox);
         if let Some(target) = reminder_hover {
             self.reminders.hover(target);
         }

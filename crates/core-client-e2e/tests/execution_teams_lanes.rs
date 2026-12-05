@@ -2271,12 +2271,49 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
     reconnected.select(LEAD);
     reconnected.until(|d| d.shows(&stage)).await;
 
-    // The held request is answered without reading the source: the job fails, and the
-    // screen follows without being asked.
+    // The held request is answered without reading the source: the job fails. The core is
+    // waited for first, then each screen until it holds the failure, so that what follows says
+    // what the screen does with a failure and not that it has not arrived.
+    let runtime::learning_boundary::BoundaryOutcome::Admitted { task_id } = admitted else {
+        unreachable!("admitted above");
+    };
     world.model.1.send_replace(true);
+    let job_failed = || {
+        world
+            .boot
+            .runtime
+            .learning_job_status(&task_id)
+            .unwrap()
+            .is_some_and(|job| job.state == storage::learning_jobs::LearningJobState::Failed)
+    };
+    let lead = ThreadId::new(LEAD).unwrap();
+    let holds_failure = |d: &Desktop| {
+        d.shared
+            .lock()
+            .unwrap()
+            .features
+            .execution_mut()
+            .is_some_and(|execution| {
+                execution.learning_stages(&lead).iter().any(|job| {
+                    job.source_run.as_str() == source
+                        && job.stage
+                            == workbench_protocol::namespaces::execution::LearningStage::Failed
+                })
+            })
+    };
+    desktop.until(|d| job_failed() && holds_failure(d)).await;
+    reconnected.until(holds_failure).await;
+    // The failure has no line of its own: a screen that holds it shows none, however it was
+    // reached. The thread's row in the sidebar says it instead, and only a Done row does; this
+    // root waits, so its row is what it was.
     let failed = format!("Learning from {source}: failed or interrupted");
-    desktop.until(|d| d.shows(&failed)).await;
-    reconnected.until(|d| d.shows(&failed)).await;
+    // The state may have changed after the last frame the waits drew: draw once more.
+    desktop.flush().await;
+    reconnected.flush().await;
+    for screen in [&desktop, &reconnected] {
+        assert!(!screen.shows(&failed));
+        assert!(!screen.shows_part("Learning from"));
+    }
     assert_eq!(
         world.boot.runtime.inspect_agent(world.lead).unwrap().phase,
         AgentRunPhase::Waiting,

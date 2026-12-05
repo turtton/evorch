@@ -755,6 +755,17 @@ impl Features {
     /// Route a delivered event to the feature owning its namespace.
     pub fn event(&mut self, event: &UiEvent) {
         route_event(&mut self.features, event);
+        // The sidebar reads the learning of the Done rows it shows, and only the thread named
+        // by this event may have a different answer now.
+        if let UiEvent::Execution(
+            workbench_protocol::namespaces::ExecutionEvent::ThreadExecutionChanged {
+                thread, ..
+            },
+        ) = event
+            && let Some(workspace) = self.workspace_mut()
+        {
+            workspace.learning_changed(thread);
+        }
         if matches!(
             event,
             UiEvent::Conversation(

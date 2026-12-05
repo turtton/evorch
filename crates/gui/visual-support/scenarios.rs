@@ -941,7 +941,7 @@ impl Built {
                         }))
                     }
                     (
-                        FeatureId::Execution,
+                        _,
                         FeatureRequest::Query(Query::Execution(
                             ExecutionQuery::GetThreadExecution(target),
                         )),

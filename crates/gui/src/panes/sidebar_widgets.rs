@@ -110,6 +110,10 @@ pub const QUESTION_HIDDEN_NOTE: &str =
 pub const APPROVAL_NOTE: &str = "Approval needed: a tool call is waiting";
 pub const APPROVAL_HIDDEN_NOTE: &str =
     "Approval needed: a tool call is waiting in a collapsed child thread";
+
+/// What a Done row says, in place of its check, when the learning from its root run failed or
+/// was interrupted.
+pub const LEARNING_FAILED_NOTE: &str = "Learning failed or interrupted";
 pub const UNREAD_NOTE: &str = "Unread report";
 pub const UNREAD_HIDDEN_NOTE: &str = "Unread report in a collapsed child thread";
 pub const EXTERNAL_NOTE: &str = "Working in another window or process";
@@ -548,6 +552,9 @@ pub enum RowStatus {
     /// The root run waits for the answer to a blocking question.
     Asking,
     Done,
+    /// [`Self::Done`], but the learning from the root run failed or was interrupted: a muted
+    /// warning stands in the check's place.
+    DoneLearningFailed,
     Stopped,
     #[default]
     Other,
@@ -561,7 +568,7 @@ impl RowStatus {
             Self::Asking => Some(ThreadRunPhase::Question),
             Self::Done => Some(ThreadRunPhase::Done),
             Self::Stopped => Some(ThreadRunPhase::Stopped),
-            Self::Running | Self::Failed | Self::Other => None,
+            Self::Running | Self::Failed | Self::DoneLearningFailed | Self::Other => None,
         }
     }
 }
@@ -627,6 +634,15 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
         if let Some(shape) = Glyph::of(phase) {
             attention_glyph(ui, shape, phase_color(phase), &label);
         }
+    }
+    // The Done check's place, in the same frame, for a root whose learning failed.
+    if matches!(status, RowStatus::DoneLearningFailed) && !asks {
+        attention_glyph(
+            ui,
+            Glyph::Triangle,
+            palette().TEXT_MUTED,
+            LEARNING_FAILED_NOTE,
+        );
     }
     if let Some(label) = question {
         attention_glyph(ui, Glyph::Bubble, palette().WARNING_FG, label);
@@ -1444,6 +1460,7 @@ mod tests {
             "Thread status: Stopped — send a message or /continue to resume",
             "Thread status: Failed",
             "Thread status: Unread report",
+            super::LEARNING_FAILED_NOTE,
             super::QUESTION_NOTE,
             super::QUESTION_HIDDEN_NOTE,
             super::APPROVAL_NOTE,
@@ -1593,6 +1610,113 @@ mod tests {
                     "{status:?} {own:?} {hidden:?}"
                 );
             }
+        }
+    }
+
+    /// Whether the frame strokes or fills a shape inside `rect` with `color`. Read from the
+    /// painted shapes, not from pixels: CI has no GPU adapter to render with.
+    fn paints(harness: &mut Harness<'_>, rect: egui::Rect, color: egui::Color32) -> bool {
+        fn colors(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<egui::Color32>) {
+            use egui::epaint::ColorMode;
+            let solid = |mode: &ColorMode| match mode {
+                ColorMode::Solid(color) => Some(*color),
+                ColorMode::UV(_) => None,
+            };
+            if let egui::Shape::Vec(shapes) = shape {
+                shapes.iter().for_each(|shape| colors(shape, rect, out));
+                return;
+            }
+            if !shape.visual_bounding_rect().intersects(rect) {
+                return;
+            }
+            match shape {
+                egui::Shape::Path(path) => {
+                    out.extend(solid(&path.stroke.color));
+                    out.push(path.fill);
+                }
+                egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                egui::Shape::Circle(circle) => {
+                    out.push(circle.fill);
+                    out.push(circle.stroke.color);
+                }
+                egui::Shape::Rect(shape) => {
+                    out.push(shape.fill);
+                    out.push(shape.stroke.color);
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &harness.output().shapes {
+            colors(&clipped.shape, rect, &mut found);
+        }
+        found.contains(&color)
+    }
+
+    // Given: a Done row whose root's learning failed or was interrupted, and an ordinary Done row
+    // When: their trailing edges are drawn
+    // Then: the failed one draws a muted triangle named "Learning failed or interrupted" in
+    //       place of the check, in the same slot and with no "Done" mark; the other keeps its
+    //       green check
+    #[test]
+    fn a_done_row_whose_learning_failed_swaps_its_check_for_a_muted_warning() {
+        let mut done = trailing(RowStatus::Done, Attention::default(), Attention::default());
+        let mut failed = trailing(
+            RowStatus::DoneLearningFailed,
+            Attention::default(),
+            Attention::default(),
+        );
+        assert_eq!(marks(&done), ["Thread status: Done"]);
+        assert_eq!(marks(&failed), [super::LEARNING_FAILED_NOTE]);
+
+        let check = done.get_by_label("Thread status: Done").rect();
+        let warn = failed.get_by_label(super::LEARNING_FAILED_NOTE).rect();
+        assert_eq!(check, warn, "the same slot");
+        let palette = crate::theme::tokens::palette();
+        assert!(paints(&mut done, check, palette.SUCCESS));
+        assert!(paints(&mut failed, warn, palette.TEXT_MUTED));
+        assert!(
+            !paints(&mut failed, warn, palette.SUCCESS),
+            "no green left in the warning's slot"
+        );
+        assert!(
+            !paints(&mut failed, warn, palette.ERROR_FG),
+            "the failure is not drawn as a failed run"
+        );
+    }
+
+    // Given: a Done row whose learning failed that also has an unread report, a question or an
+    //        approval, its own or a collapsed child's
+    // When: the trailing edge is drawn
+    // Then: the same marks draw as for a Done row, and the learning mark joins none of them
+    #[test]
+    fn the_learning_failure_gives_way_to_what_a_done_row_gives_way_to() {
+        let question = Attention {
+            question: true,
+            ..Attention::default()
+        };
+        let approval = Attention {
+            approval: true,
+            ..Attention::default()
+        };
+        let unread = Attention {
+            unread: true,
+            ..Attention::default()
+        };
+        for (own, hidden) in [
+            (question, Attention::default()),
+            (approval, Attention::default()),
+            (unread, Attention::default()),
+            (question.merge(approval), Attention::default()),
+            (Attention::default(), question),
+            (Attention::default(), approval),
+            (Attention::default(), unread),
+        ] {
+            assert_eq!(
+                marks(&trailing(RowStatus::DoneLearningFailed, own, hidden)),
+                marks(&trailing(RowStatus::Done, own, hidden)),
+                "{own:?} {hidden:?}"
+            );
         }
     }
 

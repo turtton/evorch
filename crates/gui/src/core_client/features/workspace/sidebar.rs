@@ -43,6 +43,7 @@ struct Scope<'a> {
     lanes: Option<&'a LaneMenu>,
     pull_requests: Option<&'a PullRequestMenu>,
     reminders: &'a crate::core_client::reminders::Model,
+    learning: &'a super::learning::Learning,
 }
 
 struct Rename<'a> {
@@ -70,6 +71,7 @@ impl WorkspaceFeature {
             lane_menu,
             pull_request_menu,
             reminders,
+            learning,
             ..
         } = self;
         let cache = ctx.cache();
@@ -192,6 +194,7 @@ impl WorkspaceFeature {
                             lanes: lane_menu.as_ref(),
                             pull_requests: pull_request_menu.as_ref(),
                             reminders,
+                            learning,
                         };
                         let mut rename = Rename {
                             editing: renaming,
@@ -237,7 +240,7 @@ fn threads(
     requests: &mut Requests,
 ) {
     let project = scope.project.as_str();
-    let tree = tree::project_tree(scope.cache, scope.model, project, unread);
+    let tree = tree::project_tree(scope.cache, scope.model, project, unread, scope.learning);
     if tree.main.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(SP_2 + 16.0);
@@ -527,6 +530,15 @@ fn draw_tree(
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
                 });
+            }
+            // Only a Done row in sight asks for its learning: the hidden pass that only
+            // collects requests, a row scrolled away and an archived row do not.
+            if !archived
+                && ui.is_visible()
+                && ui.is_rect_visible(response.rect)
+                && let Some((thread, root)) = row.learning_source()
+            {
+                requests.learning.push((thread.clone(), root.clone()));
             }
         });
         expansion.store(ui.ctx());
