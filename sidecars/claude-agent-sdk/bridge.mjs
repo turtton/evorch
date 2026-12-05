@@ -349,13 +349,20 @@ async function startSession(query, start) {
           send({ type: "session_init", session_id: m.session_id, model: m.model, tools: m.tools, mcp_servers: m.mcp_servers });
         } else if (m.type === "stream_event") {
           onStreamEvent(m.event);
-        } else if (m.type === "user" && m.isReplay === true && queued.has(m.uuid)) {
-          send({ type: "input_consumed", input_id: queued.get(m.uuid) });
-          queued.delete(m.uuid);
-        } else if (m.type === "user" && m.isReplay === true && observing.has(m.uuid)) {
-          const { id, sent } = observing.get(m.uuid);
-          observing.delete(m.uuid);
-          send({ type: "input_observed", input_id: id, uuid: m.uuid, sent, replayed: summarizeReplay(m.message?.content) });
+        } else if (m.type === "user" && m.isReplay === true && (queued.has(m.uuid) || observing.has(m.uuid))) {
+          // The replay of an input the host handed over is the evidence that the SDK took it, and
+          // the one observation of what the CLI recorded of its images. An input can be both
+          // (a queued input with an image); the observation goes first, so the host has it
+          // by the time it sees the input taken.
+          if (observing.has(m.uuid)) {
+            const { id, sent } = observing.get(m.uuid);
+            observing.delete(m.uuid);
+            send({ type: "input_observed", input_id: id, uuid: m.uuid, sent, replayed: summarizeReplay(m.message?.content) });
+          }
+          if (queued.has(m.uuid)) {
+            send({ type: "input_consumed", input_id: queued.get(m.uuid) });
+            queued.delete(m.uuid);
+          }
         } else if (m.type === "result") {
           const finished = turn;
           turn = null;
@@ -454,6 +461,9 @@ async function startSession(query, start) {
           // that echo is the evidence that the SDK took the input.
           const uuid = randomUUID();
           queued.set(uuid, input.id);
+          if (input.content.some((block) => block.type === "image")) {
+            observing.set(uuid, { id: input.id, sent: summarizeBlocks(input.content) });
+          }
           const written = new Promise((resolve) => {
             inbox.push({
               message: { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "", priority: "next", uuid },

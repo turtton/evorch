@@ -1,14 +1,14 @@
 //! Observe where the current host refuses boundaries, independently of the raw SDK probes.
 use super::{
     HOST_TOOL_DESCRIPTION, MODEL, PNG, PROFILE, Rig, bundle_dir, host_tool_schema, huge_png, mock,
-    until_phase,
+    observed_bundle_dir, until_phase,
 };
 use event_bus::{
     AgentRunPhase, CompactionEvent, EventBus, EventKind, ProviderEvent, RequestPurpose,
 };
 use providers::provider::claude_agent_sdk::{
     ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, install_host_services, release_run,
-    wait_retired,
+    run_copy_dir, wait_retired,
 };
 use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
@@ -41,6 +41,16 @@ struct Ingress {
 
 impl Ingress {
     async fn start() -> Self {
+        Self::start_on(bundle_dir()).await
+    }
+
+    /// The same ingress on the bundle that records the bridge MCP server's `tools/list`
+    /// replies, the `tools/call`s it received and every response it sent ([`McpObserved`]).
+    async fn start_observing() -> Self {
+        Self::start_on(observed_bundle_dir()).await
+    }
+
+    async fn start_on(bundle_dir: std::path::PathBuf) -> Self {
         let mock = mock::Mock::start().await;
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("ca.pem");
@@ -65,7 +75,7 @@ impl Ingress {
                 profile: PROFILE.into(),
                 account_id: OFFLINE_ACCOUNT_ID.into(),
                 models: vec![MODEL.into()],
-                bundle_dir: bundle_dir(),
+                bundle_dir,
                 upstream_addr: mock.addr,
                 upstream_ca: ca,
             },
@@ -177,6 +187,9 @@ fn user(content: Vec<ContentBlock>) -> Message {
 fn words(value: &str) -> ContentBlock {
     ContentBlock::Text { text: value.into() }
 }
+
+/// A 1x1 GIF, to tell two images apart.
+const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 fn picture(data: &str) -> ContentBlock {
     ContentBlock::Image {
@@ -502,69 +515,558 @@ pub async fn product_large_user_png() {
     t.finish(&["ingress-large"]).await;
 }
 
-/// A queued image (user input that comes with tool results) is not carried yet: it is refused
-/// before anything is released, so neither the queued text nor the result reaches the SDK.
-pub async fn product_queued_image_refusal() {
-    use event_bus::ProviderEvent;
-    let mut t = Ingress::start().await;
-    let system = text(Role::System, "G1: product host queued image input");
+/// A conversation that waits on one `read` call: the request that opened it (to be extended),
+/// and the ID of the pending call.
+async fn waiting_on_a_call(
+    t: &mut Ingress,
+    run: &str,
+    instructions: &str,
+) -> (ChatRequest, String) {
     let opened = t.request(
-        "queued-image",
+        run,
         vec![
-            system,
+            text(Role::System, instructions),
             text(Role::User, r#"go [call-tool:read:{"path":"fixture"}]"#),
         ],
     );
     let reply = t.client.send(&t.auth, &opened).await.unwrap();
-    let id = reply
-        .message
+    let id = pending_call(&reply.message);
+    let mut request = opened;
+    request.messages.push(reply.message);
+    (request, id)
+}
+
+fn pending_call(message: &Message) -> String {
+    message
         .content
         .iter()
         .find_map(|block| match block {
             ContentBlock::ToolUse { id, name, .. } if name == "read" => Some(id.clone()),
             _ => None,
         })
-        .expect("one pending read call");
-    let mut queued = opened;
-    queued.messages.extend([
-        reply.message,
-        user(vec![ContentBlock::ToolResult {
-            tool_call_id: id,
-            content: vec![ToolResultContent::Text {
-                text: "result only if the queue is valid".into(),
-            }],
-            is_error: false,
-        }]),
+        .expect("one pending read call")
+}
+
+fn answer(id: &str, output: &str, is_error: bool) -> Message {
+    user(vec![ContentBlock::ToolResult {
+        tool_call_id: id.into(),
+        content: vec![ToolResultContent::Text {
+            text: output.into(),
+        }],
+        is_error,
+    }])
+}
+
+/// The tool result a request carries as the first block of its last user message, and what
+/// the model is told of it: the call it answers and whether it is an error.
+fn assert_result_of(request: &mock::Recorded, id: &str, output: &str, is_error: bool) {
+    let result = &super::last_user(request)[0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["tool_use_id"], id);
+    assert_eq!(result["is_error"].as_bool().unwrap_or(false), is_error);
+    let content = &result["content"];
+    match content.as_array() {
+        Some(blocks) => {
+            assert_eq!(blocks[0]["text"], output);
+            assert!(
+                blocks.iter().all(|block| block["type"] != "image"),
+                "a user's image does not move into the tool result"
+            );
+        }
+        // The CLI hands an error result to the model as plain text.
+        None => assert_eq!(content, output),
+    }
+}
+
+/// What the user typed beside the tool result in the last request of `request`: the text the
+/// CLI frames as a message sent mid-turn, and the images that follow it.
+fn queued_input_of(request: &mock::Recorded) -> (String, Vec<&serde_json::Value>) {
+    let blocks = super::last_user(request);
+    let at = blocks
+        .iter()
+        .position(|block| super::continuity::framed_user_input(block).is_some())
+        .expect("the queued text reaches the wire in the CLI's frame");
+    let images: Vec<_> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block["type"] == "image")
+        .map(|(index, block)| {
+            assert!(index > at, "the CLI puts the images after the framed text");
+            block
+        })
+        .collect();
+    (
+        super::continuity::framed_user_input(&blocks[at]).unwrap(),
+        images,
+    )
+}
+
+/// The inference that issued a tool call and the one that took its result together with the
+/// user's input. The first request is the prefix of the second (host-owned messages, tools, and
+/// the mock's input-derived cache covering it), the catalog the CLI presents is the host's tools
+/// as `ToolSpec`s, and the call in the history is the very one the host recorded.
+fn assert_call_then_queue(
+    before: &mock::Recorded,
+    queued: &mock::Recorded,
+    request: &ChatRequest,
+    call: &Message,
+) {
+    let catalog: Vec<_> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": format!("mcp__evorch__{}", tool.name),
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            })
+        })
+        .collect();
+    assert_eq!(
+        before.body["tools"],
+        serde_json::Value::Array(catalog.clone())
+    );
+    assert_eq!(queued.body["tools"], serde_json::Value::Array(catalog));
+    super::assert_normal_prefix(before, queued);
+    let (id, input) = call
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolUse { id, input, .. } => Some((id, input)),
+            _ => None,
+        })
+        .expect("the host's recorded call");
+    let carried: Vec<_> = queued.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_use" && block["id"] == id.as_str())
+        .collect();
+    assert_eq!(carried.len(), 1, "the call is in the history once");
+    assert_eq!(carried[0]["name"], "mcp__evorch__read");
+    assert_eq!(&carried[0]["input"], input);
+}
+
+/// What the bridge's MCP server saw and answered in a run, as the observing bundle's hook wrote
+/// it into the run's copy: every `tools/list` reply, every `tools/call` received and every
+/// response sent. The copy is deleted when the run is released, so it is read before that.
+struct McpObserved {
+    lists: Vec<serde_json::Value>,
+    calls: Vec<serde_json::Value>,
+    responses: Vec<serde_json::Value>,
+}
+
+impl McpObserved {
+    fn read(run: &str) -> Self {
+        let dir = run_copy_dir(run)
+            .expect("the run has a copy")
+            .join("config/evorch-observer");
+        let lines = |file: &str| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(dir.join(file))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        Self {
+            lists: lines("tools-list.jsonl")
+                .into_iter()
+                .map(|list| list["tools"].clone())
+                .collect(),
+            calls: lines("mcp-calls.jsonl"),
+            responses: lines("mcp-responses.jsonl"),
+        }
+    }
+
+    /// The `tools/call` for the host's recorded `call`: exactly one, under the tool-use ID the
+    /// host recorded, with the tool's name and the host's recorded arguments. Its JSON-RPC ID.
+    fn assert_call(&self, call: &Message) -> serde_json::Value {
+        let (id, name, input) = call
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { id, name, input } => Some((id, name, input)),
+                _ => None,
+            })
+            .expect("the host's recorded call");
+        let received: Vec<_> = self
+            .calls
+            .iter()
+            .filter(|seen| seen["tool_use_id"] == id.as_str())
+            .collect();
+        assert_eq!(received.len(), 1, "one call for {id}: {:#?}", self.calls);
+        assert_eq!(received[0]["name"], name.as_str());
+        assert_eq!(&received[0]["input"], input);
+        received[0]["id"].clone()
+    }
+
+    /// The MCP server listed the host's tools as `ToolSpec`s, and only that: the list was served
+    /// at least once and every reply is the same. The expectation is built from the request.
+    fn assert_catalog(&self, request: &ChatRequest) {
+        let expected = serde_json::Value::Array(
+            request
+                .tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "inputSchema": tool.input_schema,
+                    })
+                })
+                .collect(),
+        );
+        assert!(!self.lists.is_empty(), "the server listed its tools");
+        assert!(
+            self.lists.iter().all(|list| *list == expected),
+            "{:#?}",
+            self.lists
+        );
+    }
+
+    /// The responses sent to the call with JSON-RPC ID `rpc`.
+    fn responses_to(&self, rpc: &serde_json::Value) -> Vec<&serde_json::Value> {
+        self.responses
+            .iter()
+            .filter(|response| response["id"] == *rpc)
+            .collect()
+    }
+
+    /// The host's tool, called as the host recorded it, answered with exactly the host's
+    /// confirmed result (its text, one block, an error only if the host said so), once.
+    fn assert_exchange(&self, request: &ChatRequest, call: &Message, output: &str, is_error: bool) {
+        self.assert_catalog(request);
+        let rpc = self.assert_call(call);
+        let sent = self.responses_to(&rpc);
+        assert_eq!(sent.len(), 1, "one response: {:#?}", self.responses);
+        assert!(sent[0].get("error").is_none(), "{:#?}", sent[0]);
+        let result = &sent[0]["result"];
+        assert_eq!(
+            result["content"],
+            serde_json::json!([{"type": "text", "text": output}])
+        );
+        assert_eq!(result["isError"].as_bool().unwrap_or(false), is_error);
+    }
+
+    /// The call arrived and nothing was answered to it: the result was not released.
+    fn assert_unanswered(&self, request: &ChatRequest, call: &Message) {
+        self.assert_catalog(request);
+        let rpc = self.assert_call(call);
+        assert!(
+            self.responses_to(&rpc).is_empty(),
+            "the result was released: {:#?}",
+            self.responses
+        );
+    }
+}
+
+/// A user's text and images that come with tool results, through the host provider. They are
+/// delivered at once (in the inference that takes the results, not a later turn), the result
+/// stays under its own call ID and error flag, and every block arrives: the bridge got the
+/// host's blocks in the host's order (the record says so), the wire carries the text in the
+/// CLI's frame with the images after it. Each image leaves a record of position, MIME type and
+/// bytes on both ends, and the next turn holds them all.
+pub async fn product_queued_user_images() {
+    let mut t = Ingress::start_observing().await;
+    let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG).unwrap();
+    let same = format!("image/png {} B sha256:{}", png.len(), sha12(&png));
+    let run = "queued-small";
+    let (mut conversation, id) =
+        waiting_on_a_call(&mut t, run, "G1: product host queued image input").await;
+    let call = conversation.messages.last().unwrap().clone();
+    assert!(t.image_records(run).is_empty());
+
+    // Text, a PNG, text, a GIF, text beside a success: two different images, so that the
+    // record's per-position hashes tell their order.
+    let gif = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, GIF).unwrap();
+    let gif_same = format!("image/gif {} B sha256:{}", gif.len(), sha12(&gif));
+    assert_ne!(same, gif_same);
+    conversation.messages.extend([
+        answer(&id, "tool-output:one", false),
+        user(vec![
+            words("QUEUE-left"),
+            picture(PNG),
+            words("QUEUE-mid"),
+            ContentBlock::Image {
+                media_type: "image/gif".into(),
+                data: GIF.into(),
+            },
+            words("QUEUE-right"),
+        ]),
+    ]);
+    let second = t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(
+        wire.len(),
+        2,
+        "one inference takes the result and the input"
+    );
+    assert_call_then_queue(&wire[0], &wire[1], &conversation, &call);
+    assert_result_of(&wire[1], &id, "tool-output:one", false);
+    McpObserved::read(run).assert_exchange(&conversation, &call, "tool-output:one", false);
+    let (framed, images) = queued_input_of(&wire[1]);
+    assert_eq!(framed, "QUEUE-left\nQUEUE-mid\nQUEUE-right");
+    assert_eq!(images.len(), 2);
+    super::assert_wire_image(images[0], PNG);
+    assert_eq!(
+        images[1]["source"],
+        serde_json::json!({"type": "base64", "media_type": "image/gif", "data": GIF})
+    );
+    assert!(!super::wire_text(&wire[0]).contains("QUEUE-"));
+    let records = t.image_records(run);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Info);
+    assert!(
+        records[0].1.starts_with("user input q2 (message "),
+        "{}",
+        records[0].1
+    );
+    for (position, hashed) in [(1, &same), (3, &gif_same)] {
+        assert!(
+            records[0]
+                .1
+                .contains(&format!("#{position} {hashed} -> {hashed} (unchanged)")),
+            "{}",
+            records[0].1
+        );
+    }
+    assert!(
+        records[0]
+            .1
+            .contains("the bridge got the host's blocks exactly")
+    );
+    let first_detail = records[0].1.clone();
+    let first_uuid = uuid_of(&first_detail).to_owned();
+
+    // The next turn: the queued input is in the history the session carries on from.
+    conversation
+        .messages
+        .extend([second.message.clone(), user(vec![words("QUEUE-follow-up")])]);
+    let third = t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 3);
+    super::assert_normal_prefix(&wire[1], &wire[2]);
+    assert_eq!(wire_images(&wire[2]).len(), 2);
+    assert!(wire[2].last_user_text.contains("QUEUE-follow-up"));
+    assert!(t.image_records(run).is_empty());
+
+    // An image alone beside an error result: still that call's result, still an error.
+    conversation.messages.extend([
+        third.message,
+        user(vec![words(r#"go [call-tool:read:{"path":"fixture"}]"#)]),
+    ]);
+    let called = t.client.send(&t.auth, &conversation).await.unwrap();
+    let again = pending_call(&called.message);
+    assert_ne!(again, id);
+    let second_call = called.message.clone();
+    conversation.messages.extend([
+        called.message,
+        answer(&again, "tool-error:two", true),
+        user(vec![picture(PNG)]),
+    ]);
+    t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 5);
+    assert_call_then_queue(&wire[3], &wire[4], &conversation, &second_call);
+    assert_result_of(&wire[4], &again, "tool-error:two", true);
+    let observed = McpObserved::read(run);
+    observed.assert_exchange(&conversation, &second_call, "tool-error:two", true);
+    observed.assert_exchange(&conversation, &call, "tool-output:one", false);
+    let blocks = super::last_user(&wire[4]);
+    assert_eq!(
+        blocks.iter().filter(|b| b["type"] == "image").count(),
+        1,
+        "the image alone is delivered"
+    );
+    super::assert_wire_image(blocks.iter().find(|b| b["type"] == "image").unwrap(), PNG);
+    assert_eq!(wire_images(&wire[4]).len(), 3, "the earlier two are kept");
+    let records = t.image_records(run);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(
+        records[0]
+            .1
+            .contains(&format!("#0 {same} -> {same} (unchanged)")),
+        "{}",
+        records[0].1
+    );
+    assert_ne!(uuid_of(&records[0].1), first_uuid);
+    let second_detail = records[0].1.clone();
+
+    // On the default policy the record outlives the process though nothing was changed.
+    let stored = t.stored_image_records(run);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[0].1, first_detail);
+    assert_eq!(stored[1].1, second_detail);
+    t.finish(&[run]).await;
+}
+
+/// A user's large PNG (more than one frame) that comes with a tool result. The bridge is told
+/// the host's bytes exactly; the Claude Code process replays what it recorded and that replay
+/// is the image the model's request carries, so the record states the conversion from the two
+/// observations, as it does for a turn.
+pub async fn product_queued_large_png() {
+    let mut t = Ingress::start_observing().await;
+    let png = huge_png();
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+    assert!(data.len() > providers::provider::claude_agent_sdk::MAX_FRAME_BYTES);
+    let run = "queued-large";
+    let (mut conversation, id) =
+        waiting_on_a_call(&mut t, run, "G1: product host queued large image input").await;
+    let call = conversation.messages.last().unwrap().clone();
+    conversation.messages.extend([
+        answer(&id, "tool-output:large", false),
+        user(vec![
+            words("LARGEQ-left"),
+            picture(&data),
+            words("LARGEQ-right"),
+        ]),
+    ]);
+    let done = t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 2);
+    assert_call_then_queue(&wire[0], &wire[1], &conversation, &call);
+    assert_result_of(&wire[1], &id, "tool-output:large", false);
+    McpObserved::read(run).assert_exchange(&conversation, &call, "tool-output:large", false);
+    let (framed, images) = queued_input_of(&wire[1]);
+    assert_eq!(framed, "LARGEQ-left\nLARGEQ-right");
+    assert_eq!(images.len(), 1);
+    let source = &images[0]["source"];
+    assert_eq!(source["media_type"], "image/jpeg");
+    let sent = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        source["data"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_ne!(sent, png);
+    let records = t.image_records(run);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Warning);
+    let before = format!("image/png {} B sha256:{}", png.len(), sha12(&png));
+    let after = format!("image/jpeg {} B sha256:{}", sent.len(), sha12(&sent));
+    assert!(
+        records[0]
+            .1
+            .contains(&format!("#1 {before} -> {after} (changed by the CLI)")),
+        "{}",
+        records[0].1
+    );
+    assert!(
+        records[0]
+            .1
+            .contains("the bridge got the host's blocks exactly")
+    );
+    let detail = records[0].1.clone();
+
+    // The next turn carries the very JPEG of that request.
+    conversation
+        .messages
+        .extend([done.message, user(vec![words("LARGEQ-follow-up")])]);
+    t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 3);
+    super::assert_normal_prefix(&wire[1], &wire[2]);
+    let kept = wire_images(&wire[2]);
+    assert_eq!(kept.len(), 1);
+    let carried = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        kept[0]["source"]["data"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(carried, sent, "the same JPEG, not converted again");
+    assert!(t.image_records(run).is_empty());
+    let stored = t.stored_image_records(run);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].0, event_bus::DiagnosticSeverity::Warning);
+    assert_eq!(stored[0].1, detail);
+    t.finish(&[run]).await;
+}
+
+/// A queued image that cannot be delivered is refused before anything is released: neither the
+/// queued input nor the result reaches the SDK. Four inputs that are not images the API takes:
+/// text that is not base64, base64 that is not an image, an image of a blank MIME type, and a PNG
+/// whose signature is right but whose body is cut off (the old signature check let it through).
+/// The MCP server received the call and is shown to have sent no response. Each
+/// is a run of its own, since a refused request ends the session that served it.
+pub async fn product_queued_invalid_image_refusal() {
+    let cut = {
+        let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG).unwrap();
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png[..24])
+    };
+    for (n, (media_type, data, reason)) in [
+        ("image/png", "not base64!", "not valid base64"),
+        (
+            "image/png",
+            "dGhpcyBpcyBub3QgYW4gaW1hZ2U=",
+            "is not a valid image/png image",
+        ),
+        ("  ", PNG, "which is not one of"),
+        ("image/png", cut.as_str(), "is not a valid image/png image"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refused_queued_image(&format!("queued-invalid-{n}"), media_type, data, reason).await;
+    }
+}
+
+async fn refused_queued_image(run: &str, media_type: &str, data: &str, reason: &str) {
+    use event_bus::ProviderEvent;
+    const RESULT: &str = "RESULT-held-until-the-queue-is-valid";
+    let mut t = Ingress::start_observing().await;
+    let (mut conversation, id) =
+        waiting_on_a_call(&mut t, run, "G1: product host queued invalid image input").await;
+    let call = conversation.messages.last().unwrap().clone();
+    conversation.messages.extend([
+        answer(&id, RESULT, false),
         user(vec![
             words("before image"),
-            picture(PNG),
+            ContentBlock::Image {
+                media_type: media_type.into(),
+                data: data.into(),
+            },
             words("after image"),
         ]),
     ]);
-    let error = t.client.send(&t.auth, &queued).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("an image that comes with tool results cannot be delivered yet"),
-        "{error}"
-    );
-    assert_eq!(
-        t.mock.requests().len(),
-        1,
-        "neither queued text nor the result can be released"
-    );
+    let error = t.client.send(&t.auth, &conversation).await.unwrap_err();
+    assert!(error.to_string().contains(reason), "{error}");
+    let held = |t: &Ingress| {
+        let wire = t.mock.requests();
+        assert_eq!(
+            wire.len(),
+            1,
+            "neither queued text nor the result reached the model"
+        );
+        for request in &wire {
+            let text = super::wire_text(request);
+            assert!(!text.contains(RESULT) && !text.contains("before image"));
+        }
+    };
+    held(&t);
     let failed: Vec<_> = t
         .drain()
         .into_iter()
         .filter_map(|event| match event.kind {
             EventKind::Provider(ProviderEvent::RequestFailed {
-                run_id: Some(run), ..
-            }) => Some(run),
+                run_id: Some(failed),
+                ..
+            }) => Some(failed),
             _ => None,
         })
         .collect();
-    assert_eq!(failed, ["queued-image"]);
-    t.finish(&["queued-image"]).await;
+    assert_eq!(failed, [run]);
+    assert!(t.image_records(run).is_empty(), "nothing was delivered");
+    // Once the session is gone and every process reaped, nothing that was held got out: the MCP
+    // server received the call and answered it neither with the result nor with an error. The
+    // observation is in the run's copy, so it is read after the processes are gone and before
+    // the run is released.
+    wait_retired().await;
+    McpObserved::read(run).assert_unanswered(&conversation, &call);
+    release_run(run);
+    wait_retired().await;
+    held(&t);
+    t.finish(&[run]).await;
 }
 
 pub async fn product_manual_compaction() {

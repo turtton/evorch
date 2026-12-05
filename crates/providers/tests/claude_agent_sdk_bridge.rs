@@ -1283,10 +1283,10 @@ async fn the_child_reaches_only_the_allowed_destination_and_sees_no_host_state()
     assert_ledger_clean(&ledger).await;
 }
 
-/// A bundle whose bridge is an older build: it greets with protocol 1 and nothing more.
+/// A bundle whose bridge is another build: it greets with `protocol` and nothing more.
 /// The real bundle's Node, loader and read-only closure are reused; its entry point and
 /// "CLI" are stand-ins inside a directory of their own.
-fn old_bridge_bundle(dir: &Path) -> BridgeBundle {
+fn old_bridge_bundle(dir: &Path, protocol: u32) -> BridgeBundle {
     use sha2::{Digest, Sha256};
     let real = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect("the bundle");
     let mut manifest: Value =
@@ -1307,7 +1307,7 @@ process.stdout.write(Buffer.concat([head, body]));
 process.stdin.on("data", () => process.exit(0));
 process.stdin.on("end", () => process.exit(0));
 "#
-        .replace("STUB_PROTOCOL", &(PROTOCOL_VERSION - 1).to_string())
+        .replace("STUB_PROTOCOL", &protocol.to_string())
         .replace("process.env.STUB_SDK", &manifest["sdk_version"].to_string())
         .replace(
             "process.env.STUB_CLI",
@@ -1340,8 +1340,23 @@ process.stdin.on("end", () => process.exit(0));
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent() {
+    refuse_bundle_of_protocol(PROTOCOL_VERSION - 1).await;
+}
+
+// Given: the bridge bundle of 1B-b2 1b-N (protocol 5), which answers a queued input with
+// `input_consumed` alone and never reports what the CLI did to a queued image
+// When: this core starts a session with it
+// Then: it is refused at the handshake like any other protocol, before any frame is sent.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_that_does_not_report_queued_images_protocol_5_is_refused_before_anything_is_sent()
+{
+    refuse_bundle_of_protocol(5).await;
+}
+
+async fn refuse_bundle_of_protocol(protocol: u32) {
     let stub_dir = private_dir();
-    let old = old_bridge_bundle(stub_dir.path());
+    let old = old_bridge_bundle(stub_dir.path(), protocol);
     let mock = Mock::start().await;
     let dir = private_dir();
     let ca = dir.path().join("ca.pem");
@@ -1363,7 +1378,7 @@ async fn a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent() 
         panic!("not a handshake refusal: {error}");
     };
     assert!(
-        message.contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
+        message.contains(&format!("protocol {protocol}"))
             && message.contains("nix build .#claude-agent-sdk-bridge")
             && message.contains("offline_mock.bundle"),
         "{message}"
