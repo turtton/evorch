@@ -375,11 +375,8 @@ fn report_transition(step: &Step, transition: &store::Transition) {
         return;
     };
     let named = |value: &Option<String>| value.clone().unwrap_or_else(|| "unknown".to_owned());
-    bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
-        source: "providers.claude_agent_sdk".into(),
-        severity: event_bus::DiagnosticSeverity::Info,
-        code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
-        detail: format!(
+    let detail = match transition.method {
+        store::Method::ResumeCurrentCatalog => format!(
             "boundary {} of {} ({}): session {} resumed in place with the current tool catalog \
              (build {} -> {}, catalog {} -> {}); history, permissions and settings are unchanged",
             transition.boundary_id,
@@ -391,6 +388,25 @@ fn report_transition(step: &Step, transition: &store::Transition) {
             named(&transition.old_catalog),
             named(&transition.new_catalog),
         ),
+        store::Method::ResumeNewMember => format!(
+            "boundary {} of {} ({}): session {} resumed in place for member {} \
+             (model {} -> {}, instructions {} -> {}); history, tool results, permissions and tool catalog are unchanged",
+            transition.boundary_id,
+            step.run_id,
+            transition.reasons.join("+"),
+            transition.session_id,
+            named(&transition.member),
+            named(&transition.old_model),
+            named(&transition.new_model),
+            named(&transition.old_system_digest),
+            named(&transition.new_system_digest),
+        ),
+    };
+    bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+        source: "providers.claude_agent_sdk".into(),
+        severity: event_bus::DiagnosticSeverity::Info,
+        code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+        detail,
         run_id: Some(step.run_id.clone()),
         thread_id: None,
         call_id: None,
@@ -503,7 +519,30 @@ async fn run_step(
     let system_digest = convert::digest(&[&step.system]);
     let conversation: Vec<&crate::Message> = step.messages.iter().collect();
     let mut session = match taken {
-        Taken::Session(session) => session,
+        Taken::Session(session) => {
+            if member_switch(step, &session, &system_digest, &catalog_digest)? {
+                // The session moves to another member of the same profile: its processes are
+                // retired first (kill-first, the tree observed gone, its scratch directory and
+                // relay socket removed), and only then does the run's own copy resume under the
+                // member's model, settings and frozen instructions.
+                session.retire_for_member_switch().await.map_err(|error| {
+                    unavailable(format!(
+                        "{} has a session that could not be confirmed stopped, so it does not move to the next member: {error}",
+                        step.run_id
+                    ))
+                })?;
+                open_session(
+                    step,
+                    catalog,
+                    &catalog_digest,
+                    &system_digest,
+                    &conversation,
+                )
+                .await?
+            } else {
+                session
+            }
+        }
         Taken::Absent => {
             open_session(
                 step,
@@ -591,6 +630,69 @@ fn has_tool_result(message: &crate::Message) -> bool {
         .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
+/// The role-chain member the request's boundary names, if it names one.
+fn boundary_member(step: &Step) -> Option<&str> {
+    step.boundary
+        .as_ref()?
+        .facts()
+        .iter()
+        .find_map(|fact| match fact {
+            crate::sdk_boundary::BoundaryFact::Member { to } => Some(to.as_str()),
+            _ => None,
+        })
+}
+
+/// Whether the live session moves to another role-chain member of its own profile (b2 plan P1):
+/// the request's boundary names a member, and the model, instructions, output limit or reasoning
+/// effort differ while the profile and the tool catalog do not. A session that differs in
+/// anything else is left to the refusal below.
+///
+/// # Errors
+/// The last turn of the session is not a completed one whose copy the host confirmed (a tool
+/// batch is open, or the copy was not vouched for): moving would resume from a copy nothing
+/// confirms, so the request is refused here, before the session is touched.
+fn member_switch(
+    step: &Step,
+    session: &RunSession,
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<bool, ProviderError> {
+    let completed = session.pending.is_empty() && session.sdk.is_some();
+    moves_to_member(
+        step,
+        &session.identity,
+        completed,
+        system_digest,
+        catalog_digest,
+    )
+}
+
+fn moves_to_member(
+    step: &Step,
+    identity: &hub::Identity,
+    completed: bool,
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<bool, ProviderError> {
+    let settings_differ = identity.model != step.model
+        || identity.system_digest != system_digest
+        || identity.generation != step.generation;
+    if !settings_differ
+        || boundary_member(step).is_none()
+        || identity.profile != step.settings.profile
+        || identity.catalog_digest != catalog_digest
+    {
+        return Ok(false);
+    }
+    if !completed {
+        return Err(unavailable(format!(
+            "{} cannot move to the next member in place: its last turn is not a completed one that the session's copy is confirmed for; no tool was run again",
+            step.run_id
+        )));
+    }
+    Ok(true)
+}
+
 /// The session a request without a live one runs on: a resume of the run's own copy
 /// when the host has a record of one, a new session when the run has no history, and
 /// an explicit refusal otherwise. Nothing is launched before a resume is accepted.
@@ -657,6 +759,7 @@ async fn open_session(
         catalog_change: restart_tool_change
             .and_then(|change| change.effective_catalogs())
             .map(|(old, new)| store::CatalogChange { old, new }),
+        member_switch: boundary_member(step).is_some(),
     };
     // Whatever this finds, a refusal ends the request here: nothing has been launched, sent
     // or dispatched, and the next request of the run is judged again from the record.
@@ -692,12 +795,13 @@ async fn open_session(
     session.turns = binding.turns;
     session.sdk = binding.sdk.clone();
     session.transition = binding.transition.clone();
+    let mut carried = None;
     if let (true, Some(change), Some(boundary)) = (
         resume.catalog_changed,
         restart_tool_change,
         step.boundary.as_ref(),
     ) {
-        let transition = store::Transition {
+        carried = Some(store::Transition {
             boundary_id: boundary.id().to_owned(),
             method: store::Method::ResumeCurrentCatalog,
             reasons: boundary
@@ -714,7 +818,42 @@ async fn open_session(
             session_id: binding.session_id.clone(),
             host_messages: binding.host.messages,
             sdk_entries: binding.sdk.as_ref().map(|position| position.entries),
-        };
+            member: None,
+            old_model: None,
+            new_model: None,
+            old_system_digest: None,
+            new_system_digest: None,
+        });
+    }
+    if let (true, Some(boundary)) = (resume.member_changed, step.boundary.as_ref()) {
+        // A member switch that comes with a carried catalog change is one boundary: the record
+        // keeps what the catalog change named and adds the member's.
+        let base = carried.take();
+        carried = Some(store::Transition {
+            boundary_id: boundary.id().to_owned(),
+            method: store::Method::ResumeNewMember,
+            reasons: boundary
+                .facts()
+                .iter()
+                .map(|fact| fact.kind().as_str().to_owned())
+                .collect(),
+            old_build: base.as_ref().and_then(|t| t.old_build.clone()),
+            new_build: base.as_ref().and_then(|t| t.new_build.clone()),
+            old_catalog: base.as_ref().and_then(|t| t.old_catalog.clone()),
+            new_catalog: base.as_ref().and_then(|t| t.new_catalog.clone()),
+            old_catalog_digest: binding.catalog_digest.clone(),
+            new_catalog_digest: catalog_digest.to_owned(),
+            session_id: binding.session_id.clone(),
+            host_messages: binding.host.messages,
+            sdk_entries: binding.sdk.as_ref().map(|position| position.entries),
+            member: boundary_member(step).map(str::to_owned),
+            old_model: Some(binding.model.clone()),
+            new_model: Some(step.model.clone()),
+            old_system_digest: Some(binding.system_digest.clone()),
+            new_system_digest: Some(system_digest.to_owned()),
+        });
+    }
+    if let Some(transition) = carried {
         report_transition(step, &transition);
         session.transition = Some(transition);
     }
@@ -1474,5 +1613,109 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    fn identity() -> hub::Identity {
+        hub::Identity {
+            run_id: "run-unit".into(),
+            profile: "sdk".into(),
+            account: OFFLINE_ACCOUNT_ID.into(),
+            session_id: "session-1".into(),
+            versions: store::Versions {
+                protocol: super::super::protocol::PROTOCOL_VERSION,
+                sdk: "1".into(),
+                claude_code: "2".into(),
+                node: "3".into(),
+            },
+            model: "claude-before".into(),
+            system_digest: convert::digest(&["Instructions."]),
+            catalog_digest: convert::catalog_digest(&[]),
+            generation: Generation {
+                max_output_tokens: None,
+                effort: None,
+            },
+        }
+    }
+
+    fn member_boundary(member: &str) -> SdkBoundary {
+        boundary(vec![BoundaryFact::Member { to: member.into() }])
+    }
+
+    fn on_member(member: &str) -> Step {
+        let boundary = member_boundary(member);
+        let claimed = boundary
+            .offer("run-unit", member, true)
+            .unwrap()
+            .claim("run-unit", Some(member))
+            .unwrap();
+        step_on(Some(claimed), None)
+    }
+
+    fn moves(
+        step: &Step,
+        identity: &hub::Identity,
+        completed: bool,
+    ) -> Result<bool, ProviderError> {
+        moves_to_member(
+            step,
+            identity,
+            completed,
+            &convert::digest(&[&step.system]),
+            &convert::catalog_digest(&step.tools),
+        )
+    }
+
+    // Given: a live session of a run and a request whose boundary names a role-chain member
+    // When: the model, the instructions or the generation settings differ, on a completed
+    // turn the session's copy is confirmed for
+    // Then: the session moves to the member; with nothing different, no boundary, a boundary
+    // without a member, or another profile or tool catalog, it stays and the unchanged checks
+    // of the live session decide
+    #[test]
+    fn a_member_boundary_moves_a_live_session_only_when_the_member_explains_the_difference() {
+        let member = on_member("m");
+        let before = identity();
+        assert!(moves(&member, &before, true).unwrap());
+        let mut same_model = identity();
+        same_model.model = member.model.clone();
+        assert!(
+            !moves(&member, &same_model, true).unwrap(),
+            "nothing differs"
+        );
+        let mut instructions = identity();
+        instructions.model = member.model.clone();
+        instructions.system_digest = "other".into();
+        assert!(moves(&member, &instructions, true).unwrap());
+        let mut generation = identity();
+        generation.model = member.model.clone();
+        generation.generation.effort = Some("high".into());
+        assert!(moves(&member, &generation, true).unwrap());
+
+        let without = step(None);
+        assert!(!moves(&without, &before, true).unwrap(), "no boundary");
+        let restart = step_on(Some(claimed(&boundary(vec![cold()]))), None);
+        assert!(!moves(&restart, &before, true).unwrap(), "no member fact");
+        let mut other_profile = identity();
+        other_profile.profile = "another".into();
+        assert!(!moves(&member, &other_profile, true).unwrap());
+        let mut other_catalog = identity();
+        other_catalog.catalog_digest = "another".into();
+        assert!(!moves(&member, &other_catalog, true).unwrap());
+    }
+
+    // Given: a live session whose last turn is not a completed one confirmed for its copy (a
+    // tool batch is open, or its copy was not vouched for)
+    // When: a request names a member and the settings differ
+    // Then: the request is refused before the session is touched, saying nothing was run again
+    #[test]
+    fn a_session_without_a_confirmed_completed_turn_does_not_move_to_a_member() {
+        let error = moves(&on_member("m"), &identity(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot move to the next member in place")
+                && error.contains("no tool was run again"),
+            "{error}"
+        );
     }
 }
