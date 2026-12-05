@@ -1077,16 +1077,12 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
     if !run_dir.0.exists() {
         return Ok(None);
     }
-    let record = run_dir
-        .read_intent()
-        .map_err(|error| UnsentError::Unreadable {
-            run_id: run_id.to_owned(),
-            source: Box::new(error),
-        })?;
-    Ok(record
-        .filter(|intent| intent.unsent)
-        .map(|intent| UnsentBoundary {
-            boundary_id: intent.boundary_id,
-            checkpoint: intent.key.checkpoint,
-        }))
+    let record = intent::pending_unsent(&run_dir).map_err(|error| UnsentError::Unreadable {
+        run_id: run_id.to_owned(),
+        source: Box::new(error),
+    })?;
+    Ok(record.map(|intent| UnsentBoundary {
+        boundary_id: intent.boundary_id,
+        checkpoint: intent.key.checkpoint,
+    }))
 }

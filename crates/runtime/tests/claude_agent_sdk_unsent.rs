@@ -17,8 +17,9 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     SummaryBoundaryHost, ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, install_host_services,
-        live_sessions, release_run, run_copy_dir, wait_retired,
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary,
+        install_host_services, live_sessions, release_run, run_copy_dir, unsent_boundary,
+        wait_retired,
     },
     sdk_boundary::{BoundaryFact, SdkBoundary},
 };
@@ -326,4 +327,54 @@ async fn a_request_for_another_model_moves_an_unsent_boundary_and_the_next_turn_
     rig.settle().await;
     assert_eq!(live_sessions(), 0);
     assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose boundary was adopted (its new session holds the run and was sent nothing)
+// When: the run is asked what boundary it holds, and its next request goes to a destination that
+//       is not the SDK backend, which closes the boundary
+// Then: the run holds the boundary the fixture names, and nothing was sent; closing it reclaims
+//       the live session unsent and removes the run's copy and records, once its processes are
+//       seen gone; the run then holds no boundary; and no request reached the model
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_an_adopted_unsent_boundary_reclaims_its_live_session_and_leaves_no_record() {
+    let rig = Rig::new().await;
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let before = [message(Role::User, "hello"), answered.message];
+    let staged = rig
+        .client
+        .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
+        .await
+        .unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let sent = rig.mock.requests().len();
+    assert_eq!(sent, 1, "staging and adopting sent nothing");
+    assert_eq!(live_sessions(), 1);
+    let held = unsent_boundary(RUN).unwrap().expect("the run holds it");
+    assert_eq!(
+        (held.boundary_id.as_str(), held.checkpoint.as_str()),
+        ("boundary-1", "ckpt-1")
+    );
+
+    let closed = close_unsent_boundary(RUN)
+        .await
+        .unwrap()
+        .expect("a boundary was closed");
+    assert_eq!(
+        (closed.boundary_id.as_str(), closed.checkpoint.as_str()),
+        ("boundary-1", "ckpt-1")
+    );
+    assert_eq!(closed.reclaimed.as_deref(), Some(adopted.as_str()));
+    rig.settle().await;
+    assert!(!run_dir.exists(), "the run's copy and records are gone");
+    assert_eq!(unsent_boundary(RUN).unwrap(), None);
+    assert_eq!(live_sessions(), 0);
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(close_unsent_boundary(RUN).await.unwrap(), None);
 }

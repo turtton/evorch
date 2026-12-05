@@ -1073,6 +1073,100 @@ fn closing_an_unsent_boundary_never_removes_a_record_the_boundary_did_not_reclai
     }
 }
 
+// Given: the record of an unsent boundary beside a run's session record that is, in turn: the
+//        reclaimed session's; another session's of the same boundary (it took over and only the
+//        stale record was left); one of another boundary, another checkpoint, no boundary,
+//        another run; none; and one that cannot be read
+// When: the run is asked whether it holds a boundary that was not sent its first request
+// Then: the reclaimed session's record holds it; the stale record of a boundary another session
+//       took over holds none, and nothing is removed or changed; every other case is refused
+//       with its own typed reason, and nothing is changed either
+#[test]
+fn a_stale_record_is_not_a_boundary_the_run_holds() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Outcome {
+        Held,
+        None,
+        Mismatch,
+        Unreadable,
+    }
+    let mut other_run = named("old-session", "boundary-1", "checkpoint-1");
+    other_run.run_id = "run-2".into();
+    let mut no_boundary = named("old-session", "boundary-1", "checkpoint-1");
+    no_boundary.transition = None;
+    let cases: [(&str, Option<Binding>, Outcome); 8] = [
+        (
+            "the reclaimed session's",
+            Some(named("old-session", "boundary-1", "checkpoint-1")),
+            Outcome::Held,
+        ),
+        (
+            "another session of the same boundary",
+            Some(named("new-session", "boundary-1", "checkpoint-1")),
+            Outcome::None,
+        ),
+        (
+            "another boundary",
+            Some(named("old-session", "boundary-9", "checkpoint-1")),
+            Outcome::Mismatch,
+        ),
+        (
+            "another checkpoint",
+            Some(named("old-session", "boundary-1", "checkpoint-9")),
+            Outcome::Mismatch,
+        ),
+        ("no boundary", Some(no_boundary), Outcome::Mismatch),
+        ("another run", Some(other_run), Outcome::Mismatch),
+        ("none", None, Outcome::Mismatch),
+        ("unreadable", None, Outcome::Unreadable),
+    ];
+    for (name, record, expected) in cases {
+        let (_temp, run) = dir();
+        run.write_intent(&unsent_intent(tree())).unwrap();
+        if let Some(record) = &record {
+            run.write(record).unwrap();
+        }
+        if name == "unreadable" {
+            std::fs::write(run.0.join("binding.json"), b"{not json").unwrap();
+        }
+        let before = std::fs::read(run.0.join("binding.json")).ok();
+        let result = pending_unsent(&run);
+        let seen = match &result {
+            Ok(Some(held)) => {
+                assert_eq!(held, &unsent_intent(tree()), "{name}");
+                Outcome::Held
+            }
+            Ok(None) => Outcome::None,
+            Err(IntentRefusal::Mismatch { .. }) => Outcome::Mismatch,
+            Err(IntentRefusal::BindingUnreadable(_)) => Outcome::Unreadable,
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(seen, expected, "{name}: {result:?}");
+        assert_eq!(
+            run.read_intent().unwrap(),
+            Some(unsent_intent(tree())),
+            "{name}: the record is as it was"
+        );
+        assert_eq!(
+            std::fs::read(run.0.join("binding.json")).ok(),
+            before,
+            "{name}: the binding is as it was"
+        );
+    }
+    let (_temp, run) = dir();
+    assert_eq!(
+        pending_unsent(&run).unwrap(),
+        None,
+        "no record, no boundary"
+    );
+    run.write_intent(&intent(false, tree())).unwrap();
+    assert_eq!(
+        pending_unsent(&run).unwrap(),
+        None,
+        "a held boundary of a stopped session is not an unsent one"
+    );
+}
+
 // Given: a record of format 1 as the previous build wrote it (it has no `unsent`), a record of
 //        the current format, and a neighbour run's directory
 // When: each is read

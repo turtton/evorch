@@ -458,16 +458,8 @@ pub(super) fn settle(
     // removed, and the run launched, only on a tree observed not to run.
     confirm_gone(source, &intent.tree)?;
     // The run's binding already names this boundary: it took the run over, and only the
-    // removal of its record was lost. An unsent boundary's own binding names the same boundary
-    // until a new session takes over, so it is told apart by the session: the record's is the
-    // one that was reclaimed.
-    if binding.is_some_and(|binding| {
-        binding
-            .transition
-            .as_ref()
-            .is_some_and(|transition| transition.boundary_id == intent.boundary_id)
-            && intent.old_session.as_deref() != Some(binding.session_id.as_str())
-    }) {
+    // removal of its record was lost.
+    if binding.is_some_and(|binding| took_over(binding, &intent)) {
         // The tree is proven gone and the binding is the boundary's: a record that cannot be
         // removed now is only left for the next look, which finds the same.
         if let Err(error) = run_dir.clear_intent() {
@@ -542,28 +534,25 @@ pub(super) fn settle(
     }
 }
 
-/// Closes the boundary of a run whose next request goes to a destination that is not the SDK
-/// backend: a held record of an unsent boundary is removed together with the run's session record
-/// and directories, once its old tree is observed not to run. A record of any other kind is left
-/// as it is. Nothing is removed on a record or a table that cannot be read.
-///
-/// # Errors
-/// See [`IntentRefusal`].
-pub(super) fn close_unsent(
-    run_dir: &RunDir,
-    source: &dyn ProcSource,
-) -> Result<Option<Intent>, IntentRefusal> {
-    let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
-        return Ok(None);
-    };
-    confirm_gone(source, &intent.tree)?;
+/// Whether the run's binding is of a session that took the run over from the boundary the record
+/// is of: it names the same boundary, and its session is not the one the record reclaimed. An
+/// unsent boundary's own binding names the same boundary until a new session takes over, so it is
+/// told apart by the session.
+fn took_over(binding: &Binding, intent: &Intent) -> bool {
+    binding
+        .transition
+        .as_ref()
+        .is_some_and(|transition| transition.boundary_id == intent.boundary_id)
+        && intent.old_session.as_deref() != Some(binding.session_id.as_str())
+}
+
+/// The run's session record, read for a decision about a record of an unsent boundary: what
+/// cannot be read, is gone or is another run's is a refusal.
+fn binding_of_unsent(run_dir: &RunDir, intent: &Intent) -> Result<Binding, IntentRefusal> {
     let mismatch = |detail: &str| IntentRefusal::Mismatch {
         held: intent.key.checkpoint.clone(),
         detail: detail.to_owned(),
     };
-    // What is removed is the run's own record only if it is the one this boundary reclaimed. A
-    // run that went on (another session of the boundary took over and its first request was
-    // answered) keeps its copy: only the stale record goes.
     let binding = run_dir
         .read()
         .map_err(|error| {
@@ -573,8 +562,7 @@ pub(super) fn close_unsent(
     if binding.run_id != intent.run_id {
         return Err(mismatch("the session record belongs to another run"));
     }
-    let transition = binding.transition.as_ref();
-    let same_boundary = transition.is_some_and(|transition| {
+    let same_boundary = binding.transition.as_ref().is_some_and(|transition| {
         transition.boundary_id == intent.boundary_id
             && transition.checkpoint.as_deref() == Some(intent.key.checkpoint.as_str())
     });
@@ -583,7 +571,39 @@ pub(super) fn close_unsent(
             "the session record names another boundary than the one reclaimed",
         ));
     }
-    if intent.old_session.as_deref() != Some(binding.session_id.as_str()) {
+    Ok(binding)
+}
+
+/// The record of the boundary the run holds that was not sent its first request, if the run's
+/// session record is still the one that boundary reclaimed. A record of a boundary another
+/// session already took over is stale, and is none. Nothing is changed.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn pending_unsent(run_dir: &RunDir) -> Result<Option<Intent>, IntentRefusal> {
+    let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
+        return Ok(None);
+    };
+    let binding = binding_of_unsent(run_dir, &intent)?;
+    Ok((!took_over(&binding, &intent)).then_some(intent))
+}
+
+/// Removes the run's own copy when its unsent boundary was reclaimed and its old tree is seen
+/// gone; the copy of a run that went on is kept, and only the stale record goes. Returns the
+/// record when the copy was removed.
+///
+/// # Errors
+/// See [`IntentRefusal`]; nothing is removed then.
+pub(super) fn close_unsent(
+    run_dir: &RunDir,
+    source: &dyn ProcSource,
+) -> Result<Option<Intent>, IntentRefusal> {
+    let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
+        return Ok(None);
+    };
+    confirm_gone(source, &intent.tree)?;
+    let binding = binding_of_unsent(run_dir, &intent)?;
+    if took_over(&binding, &intent) {
         run_dir
             .clear_intent()
             .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
