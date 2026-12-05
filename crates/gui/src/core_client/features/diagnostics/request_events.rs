@@ -21,7 +21,9 @@ use workbench_protocol::{
     queries::PageRequest,
 };
 
-use super::super::layout::{ListWindow, Tail, TailAction, list_area, list_tail, row_pitch};
+use super::super::layout::{
+    ListWindow, Tail, TailAction, list_area, list_tail_sideways, row_pitch,
+};
 use super::read::{Phase, Read, phase_label};
 use super::usage::CostBasis;
 use crate::core_client::cache::Cache;
@@ -188,8 +190,10 @@ fn cost_text(usage: &UsageTotals, basis: CostBasis) -> String {
         Some((micro, lower_bound)) => {
             let usd = micro as f64 / 1_000_000.0;
             // A request costs cents or less: four decimals until a dollar, so 1.25 cents do
-            // not read as one.
-            let text = if usd < 1.0 {
+            // not read as one. A cost below the last decimal is not a zero.
+            let text = if micro > 0 && micro < 100 {
+                "<$0.0001".to_owned()
+            } else if usd < 1.0 {
                 format!("${usd:.4}")
             } else {
                 format!("${usd:.2}")
@@ -284,8 +288,16 @@ fn csv_value(column: Column, event: &UsageRequestEvent, basis: CostBasis) -> Str
             .map(ThreadId::to_string)
             .unwrap_or_default(),
         Column::Model => event.model.clone(),
+        // A lower bound is written as one: `>=` in front of the figure.
         Column::Cost => cost_micro(&event.usage, basis)
-            .map(|(micro, _)| format!("{:.6}", micro as f64 / 1_000_000.0))
+            .map(|(micro, lower_bound)| {
+                let figure = format!("{:.6}", micro as f64 / 1_000_000.0);
+                if lower_bound {
+                    format!(">={figure}")
+                } else {
+                    figure
+                }
+            })
             .unwrap_or_default(),
         Column::Status => status_text(event),
         Column::Role => event.role.clone().unwrap_or_default(),
@@ -653,6 +665,10 @@ impl RequestLog {
 
     /// The ask of `generation` was refused or lost.
     pub(super) fn refused(&mut self, generation: u64, code: Option<ErrorCode>, message: String) {
+        // A refusal of an earlier ask says nothing about the one now waited for.
+        if !self.read.is_current(generation) {
+            return;
+        }
         self.cursor_lost = code == Some(ErrorCode::Conflict);
         self.read.fail(generation, message);
     }
@@ -824,7 +840,7 @@ impl RequestLog {
                             detail(ui, event, cache, pane_width.min(width), &mut outcome.open);
                         }
                     }
-                    action = list_tail(ui, &tail);
+                    action = list_tail_sideways(ui, &tail, width);
                 });
             });
         if let Some(id) = toggled

@@ -707,6 +707,13 @@ impl TabViewer for Viewer<'_, '_> {
             CoreTab::Feature(feature) => {
                 if !self.pass.render_tab(feature, ui) {
                     self.unavailable(ui, self.title_of(feature));
+                } else if feature == FeatureId::Diagnostics
+                    && self
+                        .pass
+                        .diagnostics_mut()
+                        .is_some_and(|usage| usage.take_open_conversation())
+                {
+                    self.effects.push(Effect::Open(CoreTab::Conversation));
                 }
             }
         }

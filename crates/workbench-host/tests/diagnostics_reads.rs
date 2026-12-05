@@ -1603,6 +1603,9 @@ fn a_request_carries_its_outcome_its_costs_and_the_source_of_its_context() {
     let mut failed = request_of("failed", Some("run-a"), None, at - 4);
     failed.status = UsageStatus::Failed;
     failed.failure = Some("Timeout".into());
+    // As the recorder writes a failed attempt: flagged as reported, zero tokens, no cost.
+    failed.input_tokens = 0;
+    failed.output_tokens = 0;
     let mut reported = request_of("reported", Some("run-a"), Some(0.0005), at - 3);
     reported.context_tokens = Some(12_345);
     reported.reasoning_tokens = Some(4);
@@ -1616,9 +1619,21 @@ fn a_request_carries_its_outcome_its_costs_and_the_source_of_its_context() {
     let mut failed_with_context = request_of("failed-context", Some("run-a"), None, at);
     failed_with_context.status = UsageStatus::Failed;
     failed_with_context.context_tokens = Some(777);
+    failed_with_context.input_tokens = 0;
+    failed_with_context.output_tokens = 0;
+    let mut zero = request_of("zero", Some("run-a"), Some(0.0), at - 5);
+    zero.input_tokens = 0;
+    zero.output_tokens = 0;
     let writer = w.store.handle();
     writer
-        .record_usage_requests(vec![failed, reported, ok, silent, failed_with_context])
+        .record_usage_requests(vec![
+            failed,
+            reported,
+            ok,
+            silent,
+            failed_with_context,
+            zero,
+        ])
         .unwrap();
     writer.flush_usage_now().unwrap();
 
@@ -1662,6 +1677,26 @@ fn a_request_carries_its_outcome_its_costs_and_the_source_of_its_context() {
         "a failed attempt shows the context it reported"
     );
     assert_eq!(by("failed").run.as_ref().map(RunId::as_str), Some("run-a"));
+
+    // A failed attempt reported nothing: its zeros are not a measured zero, which a request
+    // that did report zero tokens is.
+    for id in ["failed", "failed-context"] {
+        let item = by(id);
+        assert!(!item.usage_reported, "{id}");
+        assert_eq!(item.usage.unreported_requests, 1, "{id}");
+        assert_eq!(item.usage.unpriced_tokens, 0, "{id}");
+        assert_eq!(
+            item.usage.current.as_ref().unwrap().priced_requests,
+            0,
+            "{id}"
+        );
+        assert_eq!(item.tokens_per_second_x10, None, "{id}");
+    }
+    let zero = by("zero");
+    assert!(zero.usage_reported);
+    assert_eq!(zero.usage.unreported_requests, 0);
+    assert_eq!(zero.usage.recorded_cost_micro_usd, 0);
+    assert_eq!(zero.usage.current.as_ref().unwrap().priced_requests, 1);
 
     log.status = UsageRequestStatus::Failed;
     let failed = log.page("failed", None, 50);
@@ -1759,4 +1794,84 @@ fn a_request_recorded_between_two_pages_does_not_move_the_next_page() {
         .collect();
     assert_eq!(ids, ["recent-4", "recent-3", "recent-2", "recent-1"]);
     assert_eq!(log.page("fresh", None, 1).items[0].request_id, "newer");
+}
+
+// Given: a ledger whose runs belong to threads by the runs' own records, with the ledger's
+//        attribution table left empty (the runtime does not write it)
+// When: the log is read unfiltered and under a thread / Then: every row names the thread its
+//       run belongs to, a request without a run names none, and the thread filter lists the
+//       same rows the rows name
+#[test]
+fn a_row_names_the_thread_its_run_belongs_to_without_the_attribution_table() {
+    let w = diagnostics_world_stored(365, |config| config.usage_retention_days = 365);
+    let writer = w.store.handle();
+    let created = now_ns();
+    for thread in ["t", "other"] {
+        writer
+            .upsert_thread_runtime(&thread_row(thread, created))
+            .unwrap();
+    }
+    for run in [
+        run_row("root-1", None, "t"),
+        run_row("child-1", Some("root-1"), "t"),
+        run_row("root-o", None, "other"),
+    ] {
+        writer.upsert_run_context(&run).unwrap();
+    }
+    let at = now_ns();
+    writer
+        .record_usage_requests(vec![
+            request_of("loose", None, Some(1.0), at),
+            request_of("of-other", Some("root-o"), Some(1.0), at - 1),
+            request_of("of-child", Some("child-1"), Some(1.0), at - 2),
+            request_of("of-root", Some("root-1"), Some(1.0), at - 3),
+            request_of("unknown-run", Some("run-nowhere"), Some(1.0), at - 4),
+        ])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+
+    let log = Log::new(&w);
+    let threads: Vec<(String, Option<String>)> = log
+        .page("all", None, 50)
+        .items
+        .into_iter()
+        .map(|item| {
+            (
+                item.request_id,
+                item.thread.map(|thread| thread.to_string()),
+            )
+        })
+        .collect();
+    let named = |id: &str, thread: Option<&str>| (id.to_owned(), thread.map(str::to_owned));
+    assert_eq!(
+        threads,
+        [
+            named("loose", None),
+            named("of-other", Some("other")),
+            named("of-child", Some("t")),
+            named("of-root", Some("t")),
+            named("unknown-run", None),
+        ]
+    );
+
+    let mut under_t = Log::new(&w);
+    under_t.filter = only(|f| f.thread = Some(ThreadId::new("t").unwrap()));
+    let page = under_t.page("t", None, 50);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|item| (
+                item.request_id.as_str(),
+                item.thread.as_ref().unwrap().as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [("of-child", "t"), ("of-root", "t")]
+    );
+    let counted = w
+        .read(|| usage_filtered(&w, "summary-t", under_t.filter.clone()))
+        .data
+        .unwrap()
+        .totals
+        .requests;
+    assert_eq!(counted, 2, "the summary counts what the log lists");
 }

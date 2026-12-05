@@ -36,6 +36,13 @@ fn failed(id: &str, model: &str) -> UsageRequestEvent {
     one.failure = Some("Timeout".into());
     one.finish_reason = None;
     one.context = None;
+    one.usage_reported = false;
+    one.usage.unreported_requests = 1;
+    one.usage.recorded_cost_micro_usd = 0;
+    one.usage.input_tokens = 0;
+    one.usage.output_tokens = 0;
+    one.usage.current = Some(workbench_protocol::namespaces::diagnostics::CurrentCost::default());
+    one.tokens_per_second_x10 = None;
     one
 }
 
@@ -519,6 +526,10 @@ fn the_failed_requests_and_an_open_row_are_drawn_at_two_pane_widths() {
                         one.profile = Some("work".into());
                         one.usage.output_tokens = 0;
                         one.tokens_per_second_x10 = None;
+                        one.context = Some(workbench_protocol::namespaces::diagnostics::UsageRequestContext {
+                            tokens: 48_210,
+                            source: workbench_protocol::namespaces::diagnostics::UsageContextSource::ProviderContext,
+                        });
                         one
                     },
                     failed("req-10", "gpt-5"),
@@ -533,4 +544,61 @@ fn the_failed_requests_and_an_open_row_are_drawn_at_two_pane_widths() {
         capture(&mut screen, &format!("request-events-failed-{width}"));
         assert_english(&screen);
     }
+}
+
+fn wheel(screen: &mut Harness<'_, Screen>, delta: egui::Vec2) {
+    screen.hover_at(egui::pos2(200.0, 300.0));
+    screen.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    steps(screen);
+}
+
+// Given: a pane too narrow for the table, scrolled to the right, and a list with older rows
+// When: the list is scrolled down to its end / Then: the next page is asked once, and what
+//       the end says (Loading…) is in view though the table is scrolled sideways
+#[test]
+fn the_next_page_is_asked_once_when_the_table_is_scrolled_sideways() {
+    let (mut screen, (tag, get)) = on_requests();
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(420.0, 500.0));
+    let rows: Vec<_> = (0..60)
+        .map(|n| event(&format!("req-{n:02}"), &format!("model-{n:02}"), None))
+        .collect();
+    answer(&mut screen, tag, page_reply(&get, rows, Some("cursor-1")));
+    assert!(
+        lists(&asked(&mut screen)).is_empty(),
+        "the end of the rows is out of view"
+    );
+    wheel(&mut screen, egui::vec2(-300.0, 0.0));
+    assert!(
+        screen.get_by_label("Time").rect().left() < 0.0,
+        "the table is scrolled to the right"
+    );
+    let mut asks = Vec::new();
+    for _ in 0..40 {
+        wheel(&mut screen, egui::vec2(0.0, -400.0));
+        asks.extend(lists(&asked(&mut screen)));
+        if !asks.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(asks.len(), 1, "the next page is asked once: {asks:?}");
+    assert_eq!(
+        asks[0].1.page.cursor.as_ref().map(PageCursor::as_str),
+        Some("cursor-1")
+    );
+    let loading = screen.get_by_label("Loading…").rect();
+    assert!(
+        loading.left() >= 0.0 && loading.right() <= 420.0,
+        "Loading… is in view: {loading:?}"
+    );
+    wheel(&mut screen, egui::vec2(0.0, -400.0));
+    assert!(
+        lists(&asked(&mut screen)).is_empty(),
+        "not asked again while it waits"
+    );
 }

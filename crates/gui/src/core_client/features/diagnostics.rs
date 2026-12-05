@@ -139,6 +139,8 @@ pub struct DiagnosticsFeature {
     usage_next: Option<Instant>,
     /// The retained requests of the period, read page by page while their view is drawn.
     requests: request_events::RequestLog,
+    /// A thread link of the request log was followed: the shell brings the conversation to the front.
+    open_conversation: bool,
     run: Option<RunId>,
     context_read: Read,
     context_request: Option<GetRunContext>,
@@ -189,6 +191,7 @@ impl Default for DiagnosticsFeature {
             usage_due: true,
             usage_next: None,
             requests: request_events::RequestLog::default(),
+            open_conversation: false,
             run: None,
             context_read: Read::default(),
             context_request: None,
@@ -705,7 +708,14 @@ impl DiagnosticsFeature {
             .render(ui, ctx.cache(), self.basis, !self.filter.is_empty());
         if let Some((project, thread)) = outcome.open {
             ctx.navigate(Navigation::SelectThread { project, thread });
+            self.open_conversation = true;
         }
+    }
+
+    /// Whether a thread link of the request log was followed since the last call: the
+    /// selection has moved to that thread and its conversation is to be shown.
+    pub fn take_open_conversation(&mut self) -> bool {
+        std::mem::take(&mut self.open_conversation)
     }
 
     fn live_body(&mut self, ui: &mut egui::Ui) {

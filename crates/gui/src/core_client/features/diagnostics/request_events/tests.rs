@@ -272,3 +272,98 @@ fn an_answer_to_an_earlier_condition_is_dropped() {
         .unwrap();
     assert_eq!(now.request.status, UsageRequestStatus::Failed);
 }
+
+// Given: a cost below the last decimal and a lower bound / Then: the first is not a zero, and
+//        the CSV marks the second
+#[test]
+fn a_tiny_cost_is_not_a_zero_and_a_lower_bound_is_marked_in_the_csv() {
+    let mut tiny = event("a", "gpt");
+    tiny.usage.recorded_cost_micro_usd = 40;
+    assert_eq!(cost_text(&tiny.usage, CostBasis::Recorded), "<$0.0001");
+    let mut partial = event("b", "gpt");
+    partial.usage.current.as_mut().unwrap().partial_requests = 1;
+    let text = csv(&[tiny, partial], &[Column::Cost], CostBasis::Current);
+    assert_eq!(text, "cost_usd\n0.014000\n>=0.014000\n");
+}
+
+// Given: a refusal of an earlier ask arriving after a newer ask was made / Then: it does not
+//        change where Retry goes
+#[test]
+fn an_old_refusal_does_not_change_where_retry_goes() {
+    let mut log = RequestLog::default();
+    first_page(&mut log, &["a"], Some("next"));
+    log.more_requested = true;
+    let old = log
+        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .unwrap();
+    log.refused(old.generation, Some(ErrorCode::Busy), "busy".into());
+    log.retry();
+    let newer = log
+        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .unwrap();
+    log.refused(old.generation, Some(ErrorCode::Conflict), "late".into());
+    log.refused(newer.generation, Some(ErrorCode::Busy), "busy".into());
+    log.retry();
+    let again = log
+        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .unwrap();
+    assert_eq!(
+        again.request.page.cursor.as_ref().map(PageCursor::as_str),
+        Some("next"),
+        "the cursor is still the one that was asked"
+    );
+}
+
+// Given: a failed attempt / Then: it shows no tokens and no cost, in the table, the details
+//        and the CSV, and its reported context is kept
+#[test]
+fn a_failed_attempt_shows_no_usage_and_keeps_its_reported_context() {
+    let mut failed = event("a", "gpt");
+    failed.failed = true;
+    failed.failure = Some("Timeout".into());
+    failed.finish_reason = None;
+    failed.usage_reported = false;
+    failed.usage.unreported_requests = 1;
+    failed.usage.recorded_cost_micro_usd = 0;
+    failed.usage.input_tokens = 0;
+    failed.usage.output_tokens = 0;
+    failed.usage.current = Some(CurrentCost::default());
+    failed.tokens_per_second_x10 = None;
+    failed.context = Some(UsageRequestContext {
+        tokens: 777,
+        source: UsageContextSource::ProviderContext,
+    });
+    let basis = CostBasis::Recorded;
+    for column in [
+        Column::Input,
+        Column::Output,
+        Column::Cache,
+        Column::Cost,
+        Column::Speed,
+    ] {
+        assert_eq!(display(column, &failed, basis), NONE, "{column:?}");
+    }
+    let text = csv(
+        std::slice::from_ref(&failed),
+        &[Column::Input, Column::Output, Column::Cost, Column::Speed],
+        basis,
+    );
+    assert_eq!(
+        text,
+        "input_tokens,output_tokens,cost_usd,tokens_per_second\n,,,\n"
+    );
+    let fields: std::collections::BTreeMap<_, _> = detail_fields(&failed).into_iter().collect();
+    assert_eq!(fields["Tokens"], "The provider reported no usage.");
+    assert_eq!(fields["Recorded cost"], NONE);
+    assert_eq!(fields["Cost at current prices"], NONE);
+    assert!(fields["Context"].starts_with("777 tokens"));
+
+    let mut zero = event("b", "gpt");
+    zero.usage.input_tokens = 0;
+    zero.usage.output_tokens = 0;
+    zero.usage.recorded_cost_micro_usd = 0;
+    assert_eq!(display(Column::Input, &zero, basis), "0");
+    assert_eq!(display(Column::Cost, &zero, basis), "$0.0000");
+    let text = csv(&[zero], &[Column::Input, Column::Cost], basis);
+    assert_eq!(text, "input_tokens,cost_usd\n0,0.000000\n");
+}

@@ -138,6 +138,11 @@ impl Read {
     }
 
     /// The ask itself was refused or lost.
+    /// Whether `generation` is the ask this read waits for or last made.
+    pub fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+
     pub fn fail(&mut self, generation: u64, message: String) {
         if generation == self.generation && self.phase != Phase::Idle {
             self.phase = Phase::Failed(message);

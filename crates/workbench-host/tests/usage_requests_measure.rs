@@ -11,7 +11,10 @@ mod support;
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use storage::usage::{UsageRequestRecord, UsageStatus};
+use storage::{
+    RunContextRecord,
+    usage::{UsageRequestRecord, UsageStatus},
+};
 use support::{World, operation, world_with};
 use workbench_host::areas::{Areas, diagnostics::DiagnosticsArea};
 use workbench_protocol::namespaces::diagnostics::{
@@ -22,6 +25,8 @@ use workbench_protocol::queries::PageRequest;
 use workbench_protocol::queries::{Query, QueryReply};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
+/// The runs the requests are spread over; each run belongs to one of twenty threads.
+const RUNS: usize = 200;
 
 fn measured_world() -> World {
     world_with(
@@ -51,6 +56,23 @@ fn seed(w: &World, rows: usize) {
     .unwrap();
     let span = 89 * DAY_NS;
     let writer = w.store.handle();
+    for run in 0..RUNS {
+        writer
+            .upsert_run_context(&RunContextRecord {
+                run_id: format!("run-{run}"),
+                role: "worker".into(),
+                name: format!("name-{run}"),
+                parent_run_id: None,
+                config_json: format!(r#"{{"thread_id":"thread-{}"}}"#, run % 20),
+                messages_json: "[]".into(),
+                checkpoints_json: "[]".into(),
+                terminal_phase: "Done".into(),
+                restorable: false,
+                updated_at_ns: 1,
+                host_inputs_json: "[]".into(),
+            })
+            .unwrap();
+    }
     let mut batch = Vec::new();
     for n in 0..rows {
         let step = i64::try_from(n).unwrap();
@@ -64,7 +86,7 @@ fn seed(w: &World, rows: usize) {
             provider: "main".into(),
             profile: None,
             model: format!("model-{}", n % 6),
-            run_id: None,
+            run_id: Some(format!("run-{}", n % RUNS)),
             parent_run_id: None,
             role: Some(["Worker", "Reviewer", "Planner"][n % 3].into()),
             purpose: None,
