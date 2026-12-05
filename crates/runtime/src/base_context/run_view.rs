@@ -20,7 +20,84 @@ pub struct RunContextView {
     pub compaction_checkpoint_count: usize,
 }
 
+/// Where the window of a run in [`RunContextWindow`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunWindowSource {
+    /// The window of the last request of the execution that is running now.
+    Observed,
+    Override,
+    Catalog,
+    Default,
+}
+
+impl From<event_bus::WindowSource> for RunWindowSource {
+    fn from(source: event_bus::WindowSource) -> Self {
+        match source {
+            event_bus::WindowSource::Override => Self::Override,
+            event_bus::WindowSource::Catalog => Self::Catalog,
+            event_bus::WindowSource::Default => Self::Default,
+        }
+    }
+}
+
+/// What can be said of a run's window and of when compaction would start, read-only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunContextWindow {
+    /// The window in tokens and where it comes from; `None` when it cannot be stated without a
+    /// lookup that was not made yet.
+    pub window: Option<(u64, RunWindowSource)>,
+    /// Whether the settings now in force compact automatically.
+    pub compaction_enabled: bool,
+    /// The share of the window at which compaction starts, in `(0, 1]`.
+    pub threshold: f64,
+}
+
 impl AgentRuntime {
+    /// The context window and the compaction policy of a run, stated without starting
+    /// anything: no run is created, no model is called, and no catalog, provider or credential
+    /// is touched. A live run's own last request gives its window; any other is resolved from
+    /// the settings now in force, and only from lookups that were already made, so a window the
+    /// core would have to fetch is reported as unknown. `selected_model` is the run's model as
+    /// its checkpoint recorded it.
+    pub fn run_context_window(
+        &self,
+        run_id: RunId,
+        selected_model: Option<&str>,
+    ) -> RunContextWindow {
+        let (settings, resolved) = self
+            .shared
+            .model_settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compaction_snapshot();
+        let observed = self
+            .run_context_usage(run_id)
+            .map(|usage| usage.window_tokens)
+            .filter(|window| *window > 0)
+            .map(|window| (window, RunWindowSource::Observed));
+        let window = observed.or_else(|| {
+            let model = selected_model?;
+            if let Some(window) = settings.model_overrides.get(model) {
+                return Some((*window, RunWindowSource::Override));
+            }
+            // Without the catalog the settings have not met the models' own limits, so a
+            // window found now would be the default rather than the model's.
+            resolved.then(|| {
+                let (window, source) = crate::compaction::policy::resolve_window(
+                    &settings,
+                    model,
+                    self.shared.model.catalog_context_window(model),
+                );
+                (window, source.into())
+            })
+        });
+        RunContextWindow {
+            window,
+            compaction_enabled: settings.enabled,
+            threshold: settings.threshold,
+        }
+    }
+
     /// Read the last persisted context of a run without restoring or executing anything.
     ///
     /// A missing store or snapshot returns `None`; malformed persisted context returns an error.

@@ -203,6 +203,17 @@ fn a_run_context_is_an_overview_and_one_summary_line_per_message() {
     assert!(data.overview.message_count >= 1, "{:?}", data);
     assert!(data.overview.tools.iter().any(|tool| tool == "send"));
     assert!(!data.overview.segments.is_empty());
+    // A live run reports the window its last request used, and the threshold in force is a whole percent.
+    let window = data
+        .overview
+        .window
+        .expect("a live run has an observed window");
+    assert!(
+        window.tokens > 0 && !window.source.resolved_from_settings(),
+        "{window:?}"
+    );
+    assert!(data.overview.compaction.enabled);
+    assert!((1..=100).contains(&data.overview.compaction.threshold_percent));
     assert_eq!(data.messages.items.len(), 1);
 
     let mut roles = vec![];

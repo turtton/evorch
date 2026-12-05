@@ -15,8 +15,8 @@ use egui_kittest::{
 use workbench_protocol::{
     ids::{PageCursor, ThreadId},
     namespaces::diagnostics::{
-        ContextMessageRole, ContextSegment, CurrentCost, ReadOutcome, RunContext, UsageDay,
-        UsageModel, UsageSummary,
+        ContextCompaction, ContextMessageRole, ContextSegment, ContextWindow, ContextWindowSource,
+        CurrentCost, ReadOutcome, RunContext, UsageDay, UsageModel, UsageSummary,
     },
     operation::{OperationState, OperationView},
     views::Page,
@@ -33,6 +33,22 @@ fn asked(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
                 Query::Diagnostics(DiagnosticsQuery::GetProviderQuotas(_))
             )
         })
+        .collect()
+}
+
+fn is_trend(action: &FeatureAction) -> bool {
+    matches!(
+        query_of(action),
+        Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(_))
+    )
+}
+
+/// What the Context view asked of the run itself. The read of the run's requests that goes with
+/// each first page of it is asserted apart (see the trend tests).
+fn asked_context(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
+    asked(screen)
+        .into_iter()
+        .filter(|action| !is_trend(action))
         .collect()
 }
 
@@ -392,10 +408,10 @@ fn only_the_context_view_keeps_a_refresh_button() {
     screen
         .get_by_role_and_label(Role::Button, "Context")
         .click();
-    let first = asked(&mut screen);
+    let first = asked_context(&mut screen);
     assert_eq!(first.len(), 1);
     screen.get_by_label("Refresh").click();
-    let again = asked(&mut screen);
+    let again = asked_context(&mut screen);
     assert_eq!(again.len(), 1);
     assert_eq!(context_of(&again[0]).run.as_str(), "run-1");
     assert!(context_of(&again[0]).page.cursor.is_none());
@@ -548,6 +564,14 @@ fn context_reply(
                     tokens: 900,
                 },
             ],
+            window: Some(ContextWindow {
+                tokens: 200_000,
+                source: ContextWindowSource::Catalog,
+            }),
+            compaction: ContextCompaction {
+                enabled: true,
+                threshold_percent: 75,
+            },
         },
         messages: Page {
             items: messages,
@@ -574,20 +598,20 @@ fn message(index: u32, role: ContextMessageRole, summary: &str, tokens: u64) -> 
 }
 
 // Given: a root and a child run of the selected thread
-// When: the Context view opens, pages its messages and picks the child
-// Then: the root is read first and drawn as the legacy run view, and the child is read on pick
+// When: the Context view opens, pages its messages and picks the root
+// Then: the latest run (the child) is read first and drawn as the legacy run view, and the root is read on pick
 #[test]
-fn the_context_view_reads_the_newest_root_first_and_a_picked_run_after() {
+fn the_context_view_reads_the_latest_run_first_and_a_picked_run_after() {
     let mut screen = answered(Some("t1"));
     add_run(&mut screen, "run-1", None, "orchestrator");
     add_run(&mut screen, "run-2", Some("run-1"), "worker");
     screen
         .get_by_role_and_label(Role::Button, "Context")
         .click();
-    let asked_first = asked(&mut screen);
+    let asked_first = asked_context(&mut screen);
     assert_eq!(asked_first.len(), 1);
     let get = context_of(&asked_first[0]).clone();
-    assert_eq!(get.run.as_str(), "run-1");
+    assert_eq!(get.run.as_str(), "run-2");
 
     answer(
         &mut screen,
@@ -599,7 +623,7 @@ fn the_context_view_reads_the_newest_root_first_and_a_picked_run_after() {
         ),
     );
     screen.get_by_label("Messages (1 of 3)");
-    assert_eq!(combo_values(&screen), ["run-1 · orchestrator"]);
+    assert_eq!(combo_values(&screen), ["run-2 · worker"]);
     screen.get_by_label(
         "orchestrator · opus · 3 messages · 1 compaction checkpoints · saved at after_tool_round",
     );
@@ -617,11 +641,11 @@ fn the_context_view_reads_the_newest_root_first_and_a_picked_run_after() {
     assert_english(&screen);
 
     // The end of the shown messages is in view: the next page is asked for by itself, once.
-    let more = asked(&mut screen);
+    let more = asked_context(&mut screen);
     assert_eq!(more.len(), 1);
     steps(&mut screen);
     assert!(
-        asked(&mut screen).is_empty(),
+        asked_context(&mut screen).is_empty(),
         "a page that was asked is not asked twice"
     );
     assert_eq!(
@@ -656,13 +680,16 @@ fn the_context_view_reads_the_newest_root_first_and_a_picked_run_after() {
     );
     screen.get_by_label("Messages (2 of 3)");
     screen.get_by_label("1 replay-only message hidden · counted in the budget");
-    assert!(asked(&mut screen).is_empty(), "no page is left to ask for");
+    assert!(
+        asked_context(&mut screen).is_empty(),
+        "no page is left to ask for"
+    );
     screen.get_by_label("End of list");
 
-    pick(&mut screen, 0, "run-2 · worker");
-    let picked = asked(&mut screen);
+    pick(&mut screen, 0, "run-1 · orchestrator");
+    let picked = asked_context(&mut screen);
     assert_eq!(picked.len(), 1);
-    assert_eq!(context_of(&picked[0]).run.as_str(), "run-2");
+    assert_eq!(context_of(&picked[0]).run.as_str(), "run-1");
 }
 
 // Given: legacy sequential and time-ordered root runs of the selected thread
@@ -681,7 +708,7 @@ fn the_context_view_orders_sequential_and_time_ordered_runs_by_age() {
     screen
         .get_by_role_and_label(Role::Button, "Context")
         .click();
-    let asked_first = asked(&mut screen);
+    let asked_first = asked_context(&mut screen);
     assert_eq!(
         context_of(&asked_first[0]).run.as_str(),
         "run-01k0000000000000000000000a"
@@ -707,7 +734,7 @@ fn a_page_of_an_evicted_context_operation_reads_the_run_afresh() {
     screen
         .get_by_role_and_label(Role::Button, "Context")
         .click();
-    let asked_first = asked(&mut screen);
+    let asked_first = asked_context(&mut screen);
     let get = context_of(&asked_first[0]).clone();
     answer(
         &mut screen,
@@ -719,7 +746,7 @@ fn a_page_of_an_evicted_context_operation_reads_the_run_afresh() {
         ),
     );
     // The end of the one message is in view, so the next page is asked for by itself.
-    let more = asked(&mut screen);
+    let more = asked_context(&mut screen);
     assert_eq!(more.len(), 1);
     answer(
         &mut screen,
@@ -731,7 +758,7 @@ fn a_page_of_an_evicted_context_operation_reads_the_run_afresh() {
             }),
         )))),
     );
-    let again = asked(&mut screen);
+    let again = asked_context(&mut screen);
     assert_eq!(again.len(), 1);
     let fresh = context_of(&again[0]);
     assert_eq!(fresh.run.as_str(), "run-1");
@@ -755,7 +782,7 @@ fn the_context_view_says_when_there_is_no_thread_run_or_checkpoint() {
     screen.get_by_label(context::NO_RUNS);
 
     add_run(&mut screen, "run-1", None, "orchestrator");
-    let asked_now = asked(&mut screen);
+    let asked_now = asked_context(&mut screen);
     let get = context_of(&asked_now[0]).clone();
     answer(
         &mut screen,

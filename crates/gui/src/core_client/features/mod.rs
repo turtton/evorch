@@ -910,6 +910,7 @@ impl Features {
             fronted: Vec::new(),
             visible_cards: BTreeSet::new(),
             selector_drawn: false,
+            context_maintained: false,
             minimized,
         }
     }
@@ -1380,6 +1381,9 @@ pub struct DockPass<'a> {
     fronted: Vec<FeatureId>,
     visible_cards: BTreeSet<RunId>,
     selector_drawn: bool,
+    /// The Context tab maintained the diagnostics feature this pass (its body is drawn apart
+    /// from the Usage tab, which would otherwise maintain it a second time).
+    context_maintained: bool,
     minimized: bool,
 }
 
@@ -1611,7 +1615,9 @@ impl<'a> DockPass<'a> {
             frame: &mut self.frame,
             data: self.data,
         };
-        maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
+        if !(feature == FeatureId::Diagnostics && self.context_maintained) {
+            maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
+        }
         layout::in_pane(ui, max_height, |ui| {
             if let Some(execution) = entry.as_execution_mut() {
                 let diagnostics = read_metrics
@@ -1631,6 +1637,44 @@ impl<'a> DockPass<'a> {
         if let Some(execution) = entry.as_execution_mut() {
             execution.send_agent_reads(&mut ctx);
         }
+        true
+    }
+
+    /// Draw the Context tab: the Context view of the diagnostics feature. It is maintained once
+    /// a pass, by whichever of this and the Usage tab is drawn first, and it is not marked as
+    /// drawn, so the Usage tab can still draw its own body in the same pass. Returns `false`
+    /// when nothing was drawn: the feature is unavailable or the window is minimized.
+    pub fn render_context_tab(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.minimized || !self.is_available(FeatureId::Diagnostics) {
+            return false;
+        }
+        let Some(entry) = self
+            .features
+            .iter_mut()
+            .find(|feature| feature.id() == FeatureId::Diagnostics)
+        else {
+            return false;
+        };
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Diagnostics,
+            view: self.view,
+            frame: &mut self.frame,
+            data: self.data,
+        };
+        if !self.drawn.contains(&FeatureId::Diagnostics) && !self.context_maintained {
+            self.context_maintained = true;
+            let visibility = Visibility {
+                available: true,
+                expanded: true,
+                minimized: false,
+            };
+            maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
+        }
+        layout::in_pane(ui, None, |ui| {
+            if let Some(diagnostics) = entry.as_diagnostics_mut() {
+                diagnostics.render_context_tab(ui, &mut ctx);
+            }
+        });
         true
     }
 
@@ -1678,7 +1722,8 @@ impl<'a> DockPass<'a> {
         }
         for feature in self.features.iter_mut() {
             let id = feature.id();
-            if self.drawn.contains(&id) {
+            if self.drawn.contains(&id) || (id == FeatureId::Diagnostics && self.context_maintained)
+            {
                 continue;
             }
             // A tab in front stays expanded while its area is unavailable, as an open

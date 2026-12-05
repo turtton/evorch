@@ -21,7 +21,7 @@ use crate::rules;
 use crate::skill::{SkillLoadError, render_skills_section};
 
 pub use preview::{BaseContextReport, BaseContextRequest};
-pub use run_view::RunContextView;
+pub use run_view::{RunContextView, RunContextWindow, RunWindowSource};
 
 const BYTES_PER_TOKEN: u64 = 4;
 const WORKSPACE_NOTE_PREFIX: &str = "Current workspace (evorch): ";

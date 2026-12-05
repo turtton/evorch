@@ -160,6 +160,10 @@
             "snapshot_revision": "3"
           },
           "overview": {
+            "compaction": {
+              "enabled": true,
+              "threshold_percent": 75
+            },
             "compaction_checkpoints": 0,
             "message_count": 2,
             "phase": "checkpoint",
@@ -176,7 +180,11 @@
               "read"
             ],
             "tools_omitted": 0,
-            "updated_at_ms": 1700000000000
+            "updated_at_ms": 1700000000000,
+            "window": {
+              "source": "catalog",
+              "tokens": 200000
+            }
           }
         },
         "operation": {

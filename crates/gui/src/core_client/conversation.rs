@@ -19,7 +19,7 @@ use super::features::diagnostics::metrics::{
     RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
     context_metric, rate_text, ttft_text, wall_text,
 };
-use super::features::diagnostics::{WallSample, cost_hint, cost_text, total_cost};
+use super::features::diagnostics::{ContextTarget, WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
 use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView, lane_body};
@@ -796,6 +796,10 @@ fn descends_from(cache: &Cache, run: &RunSummary, root: &RunId) -> bool {
     false
 }
 
+/// The header row width from which the Agent context icon sits in it. Below it the row, which
+/// fills a narrow pane to the edge without the icon, would overflow.
+const CONTEXT_ICON_MIN_WIDTH: f32 = 280.0;
+
 #[allow(clippy::too_many_arguments)]
 fn header(
     ui: &mut Ui,
@@ -818,9 +822,18 @@ fn header(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(ROW_COMPACT - 2.0 * SP_2);
+                // The row is already as wide as a narrow pane: a further icon there would push the
+                // whole conversation out of it, so a pane too narrow for it offers the action in More.
+                let room_for_context = ui.available_width() >= CONTEXT_ICON_MIN_WIDTH;
                 phase_circle(ui, thread_phase(io.cache, thread, root, activity));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button(icons::DOTS_THREE, |ui| {
+                        if !room_for_context && ui.button("Agent context").clicked() {
+                            effects.push(Effect::OpenContext(ContextTarget::LatestOf(
+                                thread.clone(),
+                            )));
+                            ui.close();
+                        }
                         if ui.button("Deliver queued follow-ups next turn").clicked() {
                             effects.push(Effect::send(command(Command::Conversation(
                                 ConversationCommand::DeliverFollowUpsNextTurn(ThreadTarget {
@@ -843,6 +856,15 @@ fn header(
                         .clicked()
                     {
                         effects.push(Effect::Reveal(FeatureId::Artifacts));
+                    }
+                    if room_for_context
+                        && icon_button(ui, icons::STACK, "Agent context")
+                            .on_hover_text("Context this thread's run received")
+                            .clicked()
+                    {
+                        effects.push(Effect::OpenContext(ContextTarget::LatestOf(
+                            thread.clone(),
+                        )));
                     }
                     if let Some(stop) = stop.filter(|stop| stop.expected == ObservedStop::RootOnly) {
                         if ui

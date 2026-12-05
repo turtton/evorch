@@ -3722,6 +3722,7 @@ mod band_eval;
 mod band_modes;
 mod branching;
 mod composer;
+mod context_nav;
 mod conversation_links;
 mod delivery_stalled;
 mod english_panes;
