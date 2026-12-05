@@ -88,6 +88,23 @@ impl AgentRuntime {
         )
     }
 
+    /// [`Self::mountable_thread_read_only_directories`] for a screen that only reads: the tool
+    /// output root is named, not created, so looking at a run's boundary starts nothing.
+    pub(crate) fn viewed_thread_read_only_directories(
+        &self,
+        thread_id: &str,
+        workspace_root: &Path,
+        scratch: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        self.mountable_declared_directories_with(
+            thread_id,
+            self.thread_read_only_directories(thread_id),
+            workspace_root,
+            scratch,
+            tools::output::output_root_path,
+        )
+    }
+
     /// [`Self::mountable_thread_read_only_directories`] for an already read declaration.
     fn mountable_declared_directories(
         &self,
@@ -95,6 +112,23 @@ impl AgentRuntime {
         declared: Vec<PathBuf>,
         workspace_root: &Path,
         scratch: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        self.mountable_declared_directories_with(
+            thread_id,
+            declared,
+            workspace_root,
+            scratch,
+            tools::output::output_root,
+        )
+    }
+
+    fn mountable_declared_directories_with(
+        &self,
+        thread_id: &str,
+        declared: Vec<PathBuf>,
+        workspace_root: &Path,
+        scratch: Option<&Path>,
+        output_root: impl FnOnce() -> std::io::Result<PathBuf>,
     ) -> Vec<PathBuf> {
         let declared = declared
             .into_iter()
@@ -113,7 +147,7 @@ impl AgentRuntime {
         if declared.is_empty() {
             return declared;
         }
-        let outputs = tools::output::output_root().ok();
+        let outputs = output_root().ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         mountable_thread_read_dirs(
             &declared,

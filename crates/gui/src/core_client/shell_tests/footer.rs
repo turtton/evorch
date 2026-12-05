@@ -556,6 +556,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "Config file",
         "Restart / Stop core…",
         "Usage",
+        "Agent context",
         "Evaluations",
         "Panels",
         "Reset layout",

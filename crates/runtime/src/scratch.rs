@@ -696,6 +696,15 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scratch);
     }
 
+    /// The scratch the runtime already has; none is created for a caller that only looks.
+    pub(crate) fn existing_thread_scratch(&self) -> Option<Arc<ThreadScratch>> {
+        self.shared
+            .thread_scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn thread_scratch(&self) -> io::Result<Arc<ThreadScratch>> {
         let mut scratch = self
             .shared

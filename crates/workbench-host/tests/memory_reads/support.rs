@@ -55,6 +55,15 @@ pub fn world_with(
     tune: impl Fn(&mut storage::StorageConfig),
     areas: impl FnOnce(Parts) -> Areas,
 ) -> World {
+    world_with_runtime(tune, |runtime| runtime, areas)
+}
+
+/// A [`world_with`] whose runtime `configure` has set up (skills, rules, ...) before the host is built.
+pub fn world_with_runtime(
+    tune: impl Fn(&mut storage::StorageConfig),
+    configure: impl FnOnce(AgentRuntime) -> AgentRuntime,
+    areas: impl FnOnce(Parts) -> Areas,
+) -> World {
     let config = |path: &std::path::Path| {
         let mut config = storage::StorageConfig {
             db_path: path.to_owned(),
@@ -77,6 +86,7 @@ pub fn world_with(
         }),
     )
     .with_run_store(runtime::RunStore::open(&config(&database), store.handle()).unwrap());
+    let runtime = configure(runtime);
     let mut projects = StaticProjects::default();
     projects.insert(&project(), dir.path().to_path_buf());
     let host = CommandHost::new(CommandService::new(runtime.clone(), rt.handle().clone()))
