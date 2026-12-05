@@ -999,3 +999,73 @@ mod tests {
         );
     }
 }
+
+/// The summary boundary a run holds whose session was not sent its first request (B), or was
+/// refused it for certain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentBoundary {
+    pub boundary_id: String,
+    pub checkpoint: String,
+}
+
+/// Why a run's boundary state could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum UnsentError {
+    #[error("{run_id} has a request in flight on its SDK session")]
+    Busy { run_id: String },
+    #[error("the SDK boundary record of {run_id} could not be read: {source}")]
+    Unreadable {
+        run_id: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// The boundary of `run_id` that has not been sent its first request: held by an idle session
+/// that took the run over, or recorded after such a session was reclaimed. `None` when the run
+/// holds none. Nothing is changed; what cannot be read is an error, never "none".
+///
+/// # Errors
+/// See [`UnsentError`].
+pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentError> {
+    {
+        let guard = table();
+        match guard.as_ref().and_then(|slots| slots.get(run_id)) {
+            Some(Slot::Busy) => {
+                return Err(UnsentError::Busy {
+                    run_id: run_id.to_owned(),
+                });
+            }
+            Some(Slot::Idle(session)) => {
+                return Ok(session.unsent.as_ref().map(|key| UnsentBoundary {
+                    boundary_id: session
+                        .transition
+                        .as_ref()
+                        .map(|transition| transition.boundary_id.clone())
+                        .unwrap_or_default(),
+                    checkpoint: key.checkpoint.clone(),
+                }));
+            }
+            None => {}
+        }
+    }
+    let Some(host) = host_services() else {
+        return Ok(None);
+    };
+    let run_dir = host.run_dir(run_id);
+    if !run_dir.0.exists() {
+        return Ok(None);
+    }
+    let record = run_dir
+        .read_intent()
+        .map_err(|error| UnsentError::Unreadable {
+            run_id: run_id.to_owned(),
+            source: Box::new(error),
+        })?;
+    Ok(record
+        .filter(|intent| intent.unsent)
+        .map(|intent| UnsentBoundary {
+            boundary_id: intent.boundary_id,
+            checkpoint: intent.key.checkpoint,
+        }))
+}

@@ -242,6 +242,8 @@ pub(super) enum IntentRefusal {
     NotSaved(#[source] Cause),
     #[error("the run's session record could not be removed: {0}")]
     NotRemoved(#[source] Cause),
+    #[error("the run's session record could not be read: {0}")]
+    BindingUnreadable(#[source] Cause),
     #[error(
         "the boundary record {path} names no {what}, so it cannot be told which boundary it is"
     )]
@@ -293,18 +295,25 @@ impl RunDir {
                 });
             }
         };
-        let intent: Intent =
-            serde_json::from_slice(&bytes).map_err(|error| IntentRefusal::Unparsable {
-                path: shown.clone(),
-                source: Cause::new(error),
-            })?;
-        if intent.format != INTENT_FORMAT {
+        let unparsable = |error: serde_json::Error| IntentRefusal::Unparsable {
+            path: shown.clone(),
+            source: Cause::new(error),
+        };
+        // The format is read before anything else: a record of another format is told apart
+        // from a broken one even when its fields differ from this format's.
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(unparsable)?;
+        let found = raw
+            .get("format")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|format| u32::try_from(format).ok());
+        if let Some(found) = found.filter(|found| *found != INTENT_FORMAT) {
             return Err(IntentRefusal::OtherFormat {
                 path: shown,
-                found: intent.format,
+                found,
                 expected: INTENT_FORMAT,
             });
         }
+        let intent: Intent = serde_json::from_value(raw).map_err(unparsable)?;
         // A key over nothing would match any conversation (the digest of an empty list is
         // one value like any other): such a record is not the record of a boundary.
         let empty = |what| IntentRefusal::Incomplete {
@@ -548,6 +557,38 @@ pub(super) fn close_unsent(
         return Ok(None);
     };
     confirm_gone(source, &intent.tree)?;
+    let mismatch = |detail: &str| IntentRefusal::Mismatch {
+        held: intent.key.checkpoint.clone(),
+        detail: detail.to_owned(),
+    };
+    // What is removed is the run's own record only if it is the one this boundary reclaimed. A
+    // run that went on (another session of the boundary took over and its first request was
+    // answered) keeps its copy: only the stale record goes.
+    let binding = run_dir
+        .read()
+        .map_err(|error| {
+            IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+        })?
+        .ok_or_else(|| mismatch("the run's session record is gone"))?;
+    if binding.run_id != intent.run_id {
+        return Err(mismatch("the session record belongs to another run"));
+    }
+    let transition = binding.transition.as_ref();
+    let same_boundary = transition.is_some_and(|transition| {
+        transition.boundary_id == intent.boundary_id
+            && transition.checkpoint.as_deref() == Some(intent.key.checkpoint.as_str())
+    });
+    if !same_boundary {
+        return Err(mismatch(
+            "the session record names another boundary than the one reclaimed",
+        ));
+    }
+    if intent.old_session.as_deref() != Some(binding.session_id.as_str()) {
+        run_dir
+            .clear_intent()
+            .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
+        return Ok(None);
+    }
     run_dir
         .remove()
         .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;

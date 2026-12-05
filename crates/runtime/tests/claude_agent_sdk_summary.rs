@@ -915,7 +915,9 @@ fn expected_b_of(checkpoint_id: &str, call_id: &str, position: usize, latest: &s
 //       resumes from its copy after the stop, and the neighbour was not touched
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_checkpoint() {
-    let rig = Rig::start_configured(two_members).await.with_storage();
+    let rig = Rig::start_observing_mcp_configured(two_members)
+        .await
+        .with_storage();
     let mut events = rig.bus.subscribe();
     let mut audit = rig.bus.subscribe();
     let neighbour = chain_chat(&rig, "sdk-neighbour");
@@ -945,6 +947,8 @@ async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_che
     let (started, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
     assert_eq!(tool_started(&started), std::slice::from_ref(&call_id));
+    let old_list = mcp_lists(&copy);
+    let host_tools = host_tools_of_run(&rig, run);
     let position = raw_before
         .iter()
         .filter(|message| message["role"] != "system")
@@ -976,6 +980,46 @@ async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_che
     let expected_b = expected_b_of(&checkpoint_id, &call_id, position, "third question");
     assert_eq!(host_texts(refused), std::slice::from_ref(&expected_b));
     assert_eq!(host_texts(resent), [expected_b]);
+
+    // The tool catalog, each against the one the host's own tool specs give: what the old
+    // session's CLI listed, what the refused B and the resent B carried on their wires, and what
+    // the MCP server listed to the CLI of the session that was started for the resend.
+    let listed = mcp_tools(&host_tools);
+    let expected = sorted(listed.clone());
+    assert!(listed.len() > 4, "the host tools and the runtime's own");
+    assert_eq!(old_list.last(), Some(&Value::Array(listed.clone())));
+    let names = |list: &[Value]| -> Vec<String> {
+        list.iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let fixture_tools = |list: Vec<Value>| -> Vec<Value> {
+        list.into_iter()
+            .filter(|tool| [READ, SHOT, BIG, FAIL].contains(&tool["name"].as_str().unwrap()))
+            .collect()
+    };
+    for request in [refused, resent] {
+        let wire = wire_catalog(request);
+        assert_eq!(names(&wire), names(&expected), "the same tools");
+        assert_eq!(
+            fixture_tools(wire),
+            fixture_tools(expected.clone()),
+            "the host's own tools reach the wire as the host specified them"
+        );
+    }
+    let resent_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let new_lists = mcp_lists(&copy.join("stage").join(&resent_session));
+    assert!(
+        !new_lists.is_empty(),
+        "the resent session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(
+            list,
+            &Value::Array(listed.clone()),
+            "the same tools in the same order"
+        );
+    }
 
     // One summary: the checkpoint is the one the boundary made, and the raw history only grew.
     let checkpoints = stored_checkpoints(&rig, run);
@@ -1231,4 +1275,213 @@ async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_r
     assert_eq!(rig.executed.count(), 1, "no call was run again");
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+}
+
+const NOTE: &str = "WORKING-NOTE-OF-THE-RUN-4711";
+
+/// Counts how often `needle` occurs in the texts of a request's host input.
+fn occurrences(request: &Recorded, needle: &str) -> usize {
+    host_texts(request)
+        .iter()
+        .map(|text| text.matches(needle).count())
+        .sum()
+}
+
+// Given: a chat on the two-member worker chain with a working note written by the run and a
+//        tool call in its history, a manual compaction (the note is in the checkpoint), and a
+//        429 that answers B
+// When: routing moves the request to the next member
+// Then: the committed checkpoint is kept and the note is not attached again: it reaches each B
+//       exactly once, there is one checkpoint and one `Compacted`, and nothing was compacted for
+//       the switch
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_after_a_confirmed_429_does_not_attach_the_working_note_again() {
+    let rig = Rig::start_configured(two_members).await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-note");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"note it [call-tool:working_note_write:{{"body":"{NOTE}"}}]"#),
+    )
+    .await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let sent = rig.mock.requests().len();
+    let (before, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let started = tool_started(&before);
+    assert_eq!(started.len(), 2, "the note and the read ran once each");
+
+    rig.mock.rate_limit_response(sent + 1);
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 2, "B twice and nothing else");
+    let (refused, resent) = (&requests[sent], &requests[sent + 1]);
+    assert_eq!(
+        (refused.model.as_str(), resent.model.as_str()),
+        (MODEL, OPUS)
+    );
+    for request in [refused, resent] {
+        assert_eq!(
+            occurrences(request, NOTE),
+            1,
+            "the note reaches B once: {:?}",
+            host_texts(request)
+        );
+    }
+    let checkpoints = stored_checkpoints(&rig, run);
+    assert_eq!(checkpoints.len(), 1, "the switch made no checkpoint");
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(tool_started(&seen), Vec::<String>::new(), "no call again");
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+/// The two-member chain whose second member shows the other editing interface (`apply_patch`
+/// instead of `edit` and `write`).
+fn then_the_other_editing_interface(config: &mut config::Config) {
+    two_members(config);
+    let models = &mut config.providers.get_mut(PROFILE).unwrap().models;
+    let opus = models.iter_mut().find(|model| model.id == OPUS).unwrap();
+    opus.edit_tool = Some(config::EditToolConfig::ApplyPatch);
+}
+
+// Given: the same chain, but the second member shows another editing interface, and a 429 that
+//        answers B
+// When: routing moves the request to that member
+// Then: the move is refused with its reason before any history changes: the checkpoint is the
+//       one the boundary made (one `Compacted`, no second checkpoint), nothing reached the
+//       second member, and no call was
+//       dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_after_a_confirmed_429_to_another_editing_interface_is_refused_without_a_second_checkpoint()
+ {
+    refused_move_after_a_429(then_the_other_editing_interface, None, "editing interface").await;
+}
+
+/// A tiny context window for the second member, which the checkpoint does not fit.
+fn tiny_window_of_the_second_member(rig: &mut Rig) {
+    let mut settings = config::CompactionConfig::default();
+    settings
+        .model_overrides
+        .insert(format!("{PROFILE}/{OPUS}"), 50);
+    rig.runtime = rig.runtime.clone().with_compaction(settings);
+}
+
+// Given: the same chain, but the second member's context window is too small for the checkpoint
+// When: routing moves the request to that member after the 429
+// Then: as above, with the window as the reason
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_after_a_confirmed_429_to_a_window_too_small_is_refused_without_a_second_checkpoint()
+ {
+    refused_move_after_a_429(
+        two_members,
+        Some(tiny_window_of_the_second_member),
+        "context window",
+    )
+    .await;
+}
+
+async fn refused_move_after_a_429(
+    configure: fn(&mut config::Config),
+    adjust: Option<fn(&mut Rig)>,
+    reason_names: &str,
+) {
+    let mut rig = Rig::start_configured(configure).await.with_storage();
+    if let Some(adjust) = adjust {
+        adjust(&mut rig);
+    }
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-edit-interface");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let raw_before = stored_messages(&rig, run);
+    let sent = rig.mock.requests().len();
+    let (before, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let [call_id] = tool_started(&before).try_into().unwrap();
+
+    rig.mock.rate_limit_response(sent + 1);
+    rig.runtime.compact(run).unwrap();
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    let ended = until_step_ended(&mut events, run).await;
+    assert_eq!(ended, AgentRunPhase::Error, "the move was refused");
+    rig.settle().await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 1, "only the refused B was sent");
+    assert_eq!(requests[sent].model, MODEL);
+    let checkpoints = stored_checkpoints(&rig, run);
+    assert_eq!(checkpoints.len(), 1, "no second checkpoint");
+    assert_eq!(checkpoints[0]["id"], format!("ckpt-{run}-0"));
+    let raw_after = stored_messages(&rig, run);
+    assert_eq!(raw_after[..raw_before.len()], raw_before[..]);
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1,
+        "one summary"
+    );
+    assert_eq!(
+        tool_started(&seen),
+        Vec::<String>::new(),
+        "the call of {call_id} was not dispatched again"
+    );
+    let reasons: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error,
+                reason: Some(reason),
+                ..
+            }) => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("cannot move to") && reason.contains(reason_names)),
+        "{reasons:?}"
+    );
+    assert_eq!(rig.executed.count(), 1);
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
