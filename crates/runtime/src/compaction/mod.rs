@@ -77,6 +77,8 @@ pub(crate) enum CompactionError {
     PrepareFailed(String),
     #[error("cannot prepare durable context boundary: {0}")]
     SdkBoundary(#[from] providers::sdk_boundary::BoundaryError),
+    #[error("cannot prepare durable context boundary: {0}")]
+    UnsentBoundary(#[from] providers::provider::claude_agent_sdk::UnsentError),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
     #[error(transparent)]
@@ -1116,7 +1118,7 @@ pub(crate) async fn prepare_model_switch(
                 .await;
             }
             Ok(None) => {}
-            Err(error) => return Err(CompactionError::PrepareFailed(error.to_string())),
+            Err(error) => return Err(error.into()),
         }
     }
     prepare_candidate(state, selected, resummarize, candidate, marks).await
