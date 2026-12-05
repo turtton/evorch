@@ -90,6 +90,8 @@ const INNER: Proc = Proc {
     start: 42,
 };
 
+const INTENT_FORMAT_NEXT: u32 = INTENT_FORMAT + 1;
+
 fn tree() -> TreeRecord {
     TreeRecord {
         root: Some(ROOT),
@@ -126,6 +128,7 @@ fn intent(resumable: bool, tree: TreeRecord) -> Intent {
         key_over(&before, &after),
         Some(("old-session", &["call-1".to_owned()], resumable)),
         tree,
+        false,
     )
 }
 
@@ -298,7 +301,7 @@ fn a_broken_record_refuses_its_own_run_alone() {
     std::fs::write(unparsable.0.join(INTENT_FILE), b"{not json").unwrap();
     let (_b, other_format) = dir();
     let mut stale = intent(true, tree());
-    stale.format = INTENT_FORMAT + 1;
+    stale.format = INTENT_FORMAT_NEXT;
     std::fs::write(
         other_format.0.join(INTENT_FILE),
         serde_json::to_vec(&stale).unwrap(),
@@ -311,7 +314,8 @@ fn a_broken_record_refuses_its_own_run_alone() {
 
     let table = Table::default();
     let settle_request = |run: &RunDir| {
-        settle(run, None, &table, &Purpose::Request).map(|settled| format!("{settled:?}"))
+        settle(run, None, &table, &Purpose::Request { after: &[] })
+            .map(|settled| format!("{settled:?}"))
     };
     assert!(matches!(
         settle_request(&unparsable),
@@ -320,8 +324,8 @@ fn a_broken_record_refuses_its_own_run_alone() {
     assert!(matches!(
         settle_request(&other_format),
         Err(IntentRefusal::OtherFormat {
-            found: 2,
-            expected: 1,
+            found: INTENT_FORMAT_NEXT,
+            expected: INTENT_FORMAT,
             ..
         })
     ));
@@ -348,7 +352,7 @@ fn a_completed_copy_resumes_once_the_old_tree_is_seen_gone() {
     run.write_intent(&intent(true, tree())).unwrap();
     let running = Table::default().running(INNER.pid, INNER.start);
     assert!(matches!(
-        settle(&run, None, &running, &Purpose::Request),
+        settle(&run, None, &running, &Purpose::Request { after: &[] }),
         Err(IntentRefusal::TreeStillRunning(_))
     ));
     let blind = Table {
@@ -356,7 +360,7 @@ fn a_completed_copy_resumes_once_the_old_tree_is_seen_gone() {
         ..Table::default()
     };
     assert!(matches!(
-        settle(&run, None, &blind, &Purpose::Request),
+        settle(&run, None, &blind, &Purpose::Request { after: &[] }),
         Err(IntentRefusal::TreeUnobservable(_))
     ));
     assert!(
@@ -364,7 +368,13 @@ fn a_completed_copy_resumes_once_the_old_tree_is_seen_gone() {
         "kept while not proven"
     );
 
-    let settled = settle(&run, None, &Table::default(), &Purpose::Request).unwrap();
+    let settled = settle(
+        &run,
+        None,
+        &Table::default(),
+        &Purpose::Request { after: &[] },
+    )
+    .unwrap();
     assert!(matches!(settled, Settled::Dropped));
     assert_eq!(run.read_intent().unwrap(), None);
 }
@@ -379,7 +389,13 @@ fn a_session_killed_with_a_call_waiting_is_never_resumed_by_a_request() {
     run.write_intent(&intent(false, tree())).unwrap();
     for _ in 0..2 {
         assert_eq!(
-            settle(&run, None, &Table::default(), &Purpose::Request).map(drop),
+            settle(
+                &run,
+                None,
+                &Table::default(),
+                &Purpose::Request { after: &[] }
+            )
+            .map(drop),
             Err(IntentRefusal::Held {
                 boundary_id: "boundary-1".into(),
                 checkpoint: "checkpoint-1".into(),
@@ -528,7 +544,13 @@ fn a_record_of_a_boundary_the_binding_already_names_is_removed_only_over_a_tree_
     let refused = |tree: TreeRecord, table: &Table| {
         let (_temp, run) = dir();
         run.write_intent(&intent(false, tree)).unwrap();
-        let result = settle(&run, Some(&adopted), table, &Purpose::Request).map(drop);
+        let result = settle(
+            &run,
+            Some(&adopted),
+            table,
+            &Purpose::Request { after: &[] },
+        )
+        .map(drop);
         assert!(run.read_intent().unwrap().is_some(), "the record stays");
         result
     };
@@ -577,7 +599,13 @@ fn a_record_of_a_boundary_the_binding_already_names_is_removed_only_over_a_tree_
 
     let (_temp, run) = dir();
     run.write_intent(&intent(false, tree())).unwrap();
-    let settled = settle(&run, Some(&adopted), &Table::default(), &Purpose::Request).unwrap();
+    let settled = settle(
+        &run,
+        Some(&adopted),
+        &Table::default(),
+        &Purpose::Request { after: &[] },
+    )
+    .unwrap();
     assert!(matches!(settled, Settled::Clear));
     assert_eq!(run.read_intent().unwrap(), None);
 }
@@ -630,7 +658,7 @@ fn a_record_whose_key_covers_nothing_is_never_the_boundary_asked_for() {
         };
         let held = binding("old-session", &["call-1"]);
         for purpose in [
-            Purpose::Request,
+            Purpose::Request { after: &[] },
             restage(&before_refs, &after_refs, checkpoint),
         ] {
             let result = settle(&run, Some(&held), &table, &purpose).map(drop);
@@ -708,5 +736,367 @@ fn a_refresh_keeps_the_pinned_init() {
         run.read_intent().unwrap().unwrap().tree,
         extended,
         "a look that found nothing does not erase what was pinned"
+    );
+}
+
+fn unsent_intent(tree: TreeRecord) -> Intent {
+    let (before, after) = conversations();
+    Intent::new(
+        "run-1",
+        "boundary-1",
+        key_over(&before, &after),
+        Some(("old-session", &[], false)),
+        tree,
+        true,
+    )
+}
+
+fn refs(messages: &[Message]) -> Vec<&Message> {
+    messages.iter().collect()
+}
+
+// Given: the record of a boundary whose session took the run over and was reclaimed before its
+//        first request (the binding still names that session), the old tree gone
+// When: the run's next request, whose conversation starts from the projection, settles it
+// Then: the boundary is held for a new session, whatever follows the projection, and the record
+//       stays until that session takes over
+#[test]
+fn a_reclaimed_unsent_boundary_is_completed_by_a_request_over_its_projection() {
+    let (_temp, run) = dir();
+    run.write_intent(&unsent_intent(tree())).unwrap();
+    let (_, after) = conversations();
+    let mut later = after.clone();
+    later.push(text(Role::Assistant, "an answer"));
+    later.push(text(Role::User, "typed since"));
+    let reclaimed = binding("old-session", &[]);
+    for conversation in [&after, &later] {
+        let settled = settle(
+            &run,
+            Some(&reclaimed),
+            &Table::default(),
+            &Purpose::Request {
+                after: &refs(conversation),
+            },
+        )
+        .unwrap();
+        let Settled::Held(held) = settled else {
+            panic!("a reclaimed unsent boundary is held, not dropped: {settled:?}");
+        };
+        assert_eq!(*held, unsent_intent(tree()));
+        assert_eq!(run.read_intent().unwrap(), Some(unsent_intent(tree())));
+    }
+}
+
+// Given: the same record
+// When: the request differs by one thing: its projection (a changed, a missing or an empty
+//       first message), the run's session record (another session, one that waits on a call, or
+//       none), a tree still running or not observable, or the record is not an unsent one
+// Then: each is refused with its own typed reason and the record stays; a restage of an unsent
+//       boundary is refused too
+#[test]
+fn a_reclaimed_unsent_boundary_is_refused_for_every_single_difference() {
+    let (_, after) = conversations();
+    let changed = vec![text(Role::User, "checkpoint and another input")];
+    let reclaimed = binding("old-session", &[]);
+    let waiting = binding("old-session", &["call-1"]);
+    let other = binding("another-session", &[]);
+    let running = Table::default().running(INNER.pid, INNER.start);
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    let none: Vec<Message> = Vec::new();
+    type Case<'a> = (&'a str, &'a [Message], Option<&'a Binding>, &'a Table, bool);
+    let cases: [Case<'_>; 8] = [
+        (
+            "changed projection",
+            &changed,
+            Some(&reclaimed),
+            &Table::default(),
+            false,
+        ),
+        (
+            "empty projection",
+            &none,
+            Some(&reclaimed),
+            &Table::default(),
+            false,
+        ),
+        (
+            "other session",
+            &after,
+            Some(&other),
+            &Table::default(),
+            false,
+        ),
+        (
+            "session waiting on a call",
+            &after,
+            Some(&waiting),
+            &Table::default(),
+            false,
+        ),
+        ("no record", &after, None, &Table::default(), false),
+        ("tree running", &after, Some(&reclaimed), &running, false),
+        ("tree unobservable", &after, Some(&reclaimed), &blind, false),
+        (
+            "not unsent",
+            &after,
+            Some(&reclaimed),
+            &Table::default(),
+            true,
+        ),
+    ];
+    for (name, conversation, record, table, held_for_a_call) in cases {
+        let (_temp, run) = dir();
+        let stored = if held_for_a_call {
+            intent(false, tree())
+        } else {
+            unsent_intent(tree())
+        };
+        run.write_intent(&stored).unwrap();
+        let result = settle(
+            &run,
+            record,
+            table,
+            &Purpose::Request {
+                after: &refs(conversation),
+            },
+        )
+        .map(drop);
+        let expected = match name {
+            "tree running" => Err(IntentRefusal::TreeStillRunning(vec![INNER])),
+            "tree unobservable" => {
+                assert!(
+                    matches!(result, Err(IntentRefusal::TreeUnobservable(_))),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(run.read_intent().unwrap(), Some(stored));
+                continue;
+            }
+            "not unsent" => Err(IntentRefusal::Held {
+                boundary_id: "boundary-1".into(),
+                checkpoint: "checkpoint-1".into(),
+            }),
+            _ => {
+                assert!(
+                    matches!(result, Err(IntentRefusal::Mismatch { .. })),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(run.read_intent().unwrap(), Some(stored));
+                continue;
+            }
+        };
+        assert_eq!(result, expected, "{name}");
+        assert_eq!(run.read_intent().unwrap(), Some(stored), "{name}");
+    }
+    let (_temp, run) = dir();
+    run.write_intent(&unsent_intent(tree())).unwrap();
+    let (before, after) = conversations();
+    let (before, after) = (refs(&before), refs(&after));
+    assert!(matches!(
+        settle(
+            &run,
+            Some(&reclaimed),
+            &Table::default(),
+            &restage(&before, &after, "checkpoint-1")
+        )
+        .map(drop),
+        Err(IntentRefusal::Mismatch { .. })
+    ));
+}
+
+/// The run's session record as a boundary leaves it: naming `session`, the boundary and its
+/// checkpoint.
+fn named(session: &str, boundary: &str, checkpoint: &str) -> Binding {
+    let mut record = binding(session, &[]);
+    record.transition = Some(store::Transition {
+        boundary_id: boundary.into(),
+        method: store::Method::HostSummary,
+        reasons: vec!["compaction".into()],
+        old_build: None,
+        new_build: None,
+        old_catalog: None,
+        new_catalog: None,
+        old_catalog_digest: "cat".into(),
+        new_catalog_digest: "cat".into(),
+        session_id: session.into(),
+        host_messages: 0,
+        sdk_entries: None,
+        member: None,
+        old_model: None,
+        new_model: None,
+        old_system_digest: None,
+        new_system_digest: None,
+        replaced: None,
+        checkpoint: Some(checkpoint.into()),
+    });
+    record
+}
+
+// Given: the record of an unsent boundary, the run's session record that names the session it
+//        reclaimed, and a run directory
+// When: the run's next request goes to a destination that is not the SDK backend
+// Then: with the tree seen gone the directory and the record are removed and the record is
+//       returned; while a recorded process runs, or the table cannot be read, nothing is removed;
+//       a record of any other kind, or none, is left as it is
+#[test]
+fn closing_an_unsent_boundary_removes_the_records_only_over_a_tree_seen_gone() {
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    let running = Table::default().running(ROOT.pid, ROOT.start);
+    let reclaimed = named("old-session", "boundary-1", "checkpoint-1");
+    for (name, table) in [("running", &running), ("unobservable", &blind)] {
+        let (_temp, run) = dir();
+        run.write_intent(&unsent_intent(tree())).unwrap();
+        run.write(&reclaimed).unwrap();
+        assert!(close_unsent(&run, table).is_err(), "{name}");
+        assert_eq!(
+            run.read_intent().unwrap(),
+            Some(unsent_intent(tree())),
+            "{name}: nothing was removed"
+        );
+        assert!(run.read().unwrap().is_some(), "{name}: the binding stays");
+    }
+    let (_temp, run) = dir();
+    run.write_intent(&unsent_intent(tree())).unwrap();
+    run.write(&reclaimed).unwrap();
+    assert_eq!(
+        close_unsent(&run, &Table::default()).unwrap(),
+        Some(unsent_intent(tree()))
+    );
+    assert!(!run.0.exists(), "the run's directory is gone");
+
+    let (_temp, run) = dir();
+    assert_eq!(close_unsent(&run, &Table::default()).unwrap(), None);
+    run.write_intent(&intent(false, tree())).unwrap();
+    assert_eq!(close_unsent(&run, &Table::default()).unwrap(), None);
+    assert_eq!(
+        run.read_intent().unwrap(),
+        Some(intent(false, tree())),
+        "a held boundary of a stopped session is not an unsent one"
+    );
+}
+
+// Given: the record of an unsent boundary (its tree seen gone) beside a run's session record that
+//        is, in turn: the reclaimed session's; another session's of the same boundary (it took
+//        over and its first request was answered, and only the stale record was left); one of
+//        another boundary, another checkpoint, no boundary, another run; none; and one that
+//        cannot be read
+// When: the run's next request goes to a destination that is not the SDK backend
+// Then: only the reclaimed session's record is removed with the directory; the session of the
+//       same boundary that took over keeps its record and directory and loses only the stale
+//       record; every other case is refused with its own typed reason and nothing is removed
+#[test]
+fn closing_an_unsent_boundary_never_removes_a_record_the_boundary_did_not_reclaim() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Outcome {
+        Removed,
+        OnlyTheRecord,
+        Mismatch,
+        Unreadable,
+    }
+    let mut other_run = named("old-session", "boundary-1", "checkpoint-1");
+    other_run.run_id = "run-2".into();
+    let mut no_boundary = named("old-session", "boundary-1", "checkpoint-1");
+    no_boundary.transition = None;
+    let cases: [(&str, Option<Binding>, Outcome); 8] = [
+        (
+            "the reclaimed session's",
+            Some(named("old-session", "boundary-1", "checkpoint-1")),
+            Outcome::Removed,
+        ),
+        (
+            "another session of the same boundary",
+            Some(named("new-session", "boundary-1", "checkpoint-1")),
+            Outcome::OnlyTheRecord,
+        ),
+        (
+            "another boundary",
+            Some(named("old-session", "boundary-9", "checkpoint-1")),
+            Outcome::Mismatch,
+        ),
+        (
+            "another checkpoint",
+            Some(named("old-session", "boundary-1", "checkpoint-9")),
+            Outcome::Mismatch,
+        ),
+        ("no boundary", Some(no_boundary), Outcome::Mismatch),
+        ("another run", Some(other_run), Outcome::Mismatch),
+        ("none", None, Outcome::Mismatch),
+        ("unreadable", None, Outcome::Unreadable),
+    ];
+    for (name, record, expected) in cases {
+        let (_temp, run) = dir();
+        run.write_intent(&unsent_intent(tree())).unwrap();
+        if let Some(record) = &record {
+            run.write(record).unwrap();
+        }
+        if name == "unreadable" {
+            std::fs::write(run.0.join("binding.json"), b"{not json").unwrap();
+        }
+        let before = std::fs::read(run.0.join("binding.json")).ok();
+        let result = close_unsent(&run, &Table::default());
+        let seen = match &result {
+            Ok(Some(_)) => Outcome::Removed,
+            Ok(None) => Outcome::OnlyTheRecord,
+            Err(IntentRefusal::Mismatch { .. }) => Outcome::Mismatch,
+            Err(IntentRefusal::BindingUnreadable(_)) => Outcome::Unreadable,
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(seen, expected, "{name}: {result:?}");
+        match expected {
+            Outcome::Removed => assert!(!run.0.exists(), "{name}"),
+            Outcome::OnlyTheRecord => {
+                assert_eq!(run.read_intent().unwrap(), None, "{name}");
+                assert_eq!(
+                    std::fs::read(run.0.join("binding.json")).ok(),
+                    before,
+                    "{name}: the binding is as it was"
+                );
+            }
+            Outcome::Mismatch | Outcome::Unreadable => {
+                assert_eq!(
+                    run.read_intent().unwrap(),
+                    Some(unsent_intent(tree())),
+                    "{name}: the record stays"
+                );
+                assert_eq!(
+                    std::fs::read(run.0.join("binding.json")).ok(),
+                    before,
+                    "{name}: the binding is as it was"
+                );
+            }
+        }
+    }
+}
+
+// Given: a record of format 1 as the previous build wrote it (it has no `unsent`), a record of
+//        the current format, and a neighbour run's directory
+// When: each is read
+// Then: the old one is refused as another format, not as a broken one, naming both formats; the
+//       neighbour's current record reads
+#[test]
+fn a_record_of_the_previous_format_is_another_format_not_a_broken_one() {
+    let (_a, old) = dir();
+    let mut value = serde_json::to_value(intent(true, tree())).unwrap();
+    value["format"] = serde_json::json!(1);
+    value.as_object_mut().unwrap().remove("unsent");
+    std::fs::write(old.0.join(INTENT_FILE), serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(matches!(
+        old.read_intent(),
+        Err(IntentRefusal::OtherFormat {
+            found: 1,
+            expected: INTENT_FORMAT,
+            ..
+        })
+    ));
+    let (_b, neighbour) = dir();
+    neighbour.write_intent(&intent(false, tree())).unwrap();
+    assert_eq!(
+        neighbour.read_intent().unwrap(),
+        Some(intent(false, tree()))
     );
 }
