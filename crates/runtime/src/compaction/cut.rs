@@ -86,6 +86,34 @@ pub(crate) fn select_cut(
         })
 }
 
+/// The cut of a restarted run's summary: everything after the goal, the last tool results
+/// included, so that nothing raw is left for a session that is given user input only. It is
+/// refused while any call has no result, whatever the rest of the history looks like.
+pub(crate) fn select_whole_cut(messages: &[Message], protected_prefix: usize) -> Option<CutPlan> {
+    let prefix = protected_floor(messages, protected_prefix);
+    let answered: HashSet<&String> = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id),
+            _ => None,
+        })
+        .collect();
+    let all_answered =
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .all(|block| match block {
+                ContentBlock::ToolUse { id, .. } => answered.contains(id),
+                _ => true,
+            });
+    (messages.len() > prefix && all_answered).then_some(CutPlan {
+        start: prefix,
+        end: messages.len(),
+        boundary: CutBoundary::ToolRound,
+    })
+}
+
 fn is_tool_round(message: &Message) -> bool {
     message.role == Role::Assistant
         && message
@@ -279,6 +307,38 @@ mod tests {
 
     fn select_cut(messages: &[Message], keep: u64, prefix: usize) -> Option<CutPlan> {
         super::select_cut(messages, keep, prefix, BoundaryMode::UserOnly, 0)
+    }
+
+    // Given: a history that ends in a tool round whose results the host holds, one whose last
+    //        call has no result, one with only the protected prefix, and one that is empty
+    // When: the cut of a restarted run's summary is selected
+    // Then: the whole history after the protected prefix is cut, results included, while a
+    //       call without a result, or nothing after the prefix, is no cut at all
+    #[test]
+    fn a_restart_summary_cut_takes_the_whole_history_only_once_every_call_has_its_result() {
+        let answered = [
+            text(Role::System, "system"),
+            text(Role::User, "goal"),
+            tool_use("a"),
+            tool_results(&["a"]),
+            tool_use("b"),
+            tool_results(&["b"]),
+        ];
+        assert_eq!(
+            super::select_whole_cut(&answered, 1),
+            Some(CutPlan {
+                start: 2,
+                end: answered.len(),
+                boundary: CutBoundary::ToolRound,
+            })
+        );
+        assert_eq!(
+            super::select_whole_cut(&answered[..5], 1),
+            None,
+            "the last call has no result"
+        );
+        assert_eq!(super::select_whole_cut(&answered[..2], 1), None);
+        assert_eq!(super::select_whole_cut(&[], 0), None);
     }
 
     // Given: 保護 prefix と古い会話と直近会話 / When: tail から直近予算を確保 / Then: prefix 後から直近会話前までを切る

@@ -217,11 +217,7 @@ impl ClaudeAgentSdkClient {
         if boundary.run_id() != run_id {
             return Err(unavailable("the boundary belongs to another run"));
         }
-        let [BoundaryFact::Compaction { checkpoint }] = boundary.facts() else {
-            return Err(unavailable(
-                "only a host compaction can replace a session's history in this build",
-            ));
-        };
+        let facts = SummaryFacts::of(boundary)?;
         let step = self.step_of(request, run_id, generation, None);
         if step.system.trim().is_empty() {
             return Err(unavailable("the request carries no instructions"));
@@ -237,10 +233,12 @@ impl ClaudeAgentSdkClient {
         let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
         let summary = Summary {
             boundary_id: boundary.id(),
-            checkpoint,
+            checkpoint: facts.checkpoint,
             before: &before,
             after: &after,
             open_batch,
+            seal: facts.seal,
+            reasons: facts.reasons,
         };
         stage(&step, launchable, reservation, taken, Some(summary), proc).await
     }
@@ -256,6 +254,52 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
     ) -> Result<StagedCandidate, ProviderError> {
         self.stage_summary(request, before, boundary, false, &LinuxProc)
             .await
+    }
+}
+
+/// What a boundary the host asks to stage names. A host compaction is one fact. The restart of a
+/// run that stopped sealed on a tool wait is three: the restart that found it, the seal (the
+/// calls of the wait) and the checkpoint the host summary commits. Nothing else is a reason to
+/// replace a session's history in this build.
+struct SummaryFacts<'a> {
+    checkpoint: &'a str,
+    /// The calls of the wait the run was sealed on, for a restart's summary.
+    seal: Option<&'a [String]>,
+    reasons: Vec<String>,
+}
+
+impl<'a> SummaryFacts<'a> {
+    fn of(boundary: &'a SdkBoundary) -> Result<Self, ProviderError> {
+        let (mut checkpoint, mut seal, mut restart) = (None, None, false);
+        for fact in boundary.facts() {
+            match fact {
+                BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
+                BoundaryFact::Seal { calls } if !calls.is_empty() => seal = Some(calls.as_slice()),
+                BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => restart = true,
+                BoundaryFact::Seal { .. } | BoundaryFact::Member { .. } => {
+                    return Err(unavailable(
+                        "only a host compaction or the restart of a sealed tool wait can replace a session's history in this build",
+                    ));
+                }
+            }
+        }
+        let checkpoint = checkpoint.ok_or_else(|| {
+            unavailable("a summary boundary names the checkpoint the host committed")
+        })?;
+        if restart != seal.is_some() {
+            return Err(unavailable(
+                "a sealed tool wait is summarized only at the restart that found it, and a restart only for its sealed wait in this build",
+            ));
+        }
+        Ok(Self {
+            checkpoint,
+            seal,
+            reasons: boundary
+                .kinds()
+                .into_iter()
+                .map(|kind| kind.as_str().to_owned())
+                .collect(),
+        })
     }
 }
 
@@ -1337,12 +1381,17 @@ async fn start_unsent(
     .await?;
     let key = intent.key.clone();
     let boundary_id = intent.boundary_id.clone();
+    let reasons = named.map_or_else(
+        || vec!["compaction".to_owned()],
+        |transition| transition.reasons.clone(),
+    );
     hub::take_over(
         &mut session,
         &replaced,
         hub::Takeover {
             boundary_id: &boundary_id,
             checkpoint: &checkpoint,
+            reasons: &reasons,
             key: Some(key),
             reclaimed: reclaimed.as_deref(),
         },
@@ -1443,6 +1492,11 @@ struct Summary<'a> {
     /// The old session may wait on the results of its last tool batch (the batch is the last
     /// message the host holds, or is followed by its results).
     open_batch: bool,
+    /// The calls of the tool wait a restarted run was sealed on: the record is then the stopped
+    /// session's, with those calls unanswered and every result held by the host.
+    seal: Option<&'a [String]>,
+    /// The kinds of the boundary's facts.
+    reasons: Vec<String>,
 }
 
 /// A boundary record that stops a launch is a refusal of this run, shown to the user as a
@@ -1479,6 +1533,11 @@ async fn stage(
     proc: &dyn ProcSource,
 ) -> Result<StagedCandidate, ProviderError> {
     let before = summary.as_ref().map(|summary| summary.before);
+    let seal = summary.as_ref().and_then(|summary| summary.seal);
+    let reasons = summary
+        .as_ref()
+        .map(|summary| summary.reasons.clone())
+        .unwrap_or_else(|| vec!["compaction".to_owned()]);
     let key = summary
         .as_ref()
         .map(|summary| intent::IntentKey::of(summary.checkpoint, summary.before, summary.after));
@@ -1495,6 +1554,17 @@ async fn stage(
     let active;
     let stopped = match taken {
         Taken::Session(mut old) => {
+            if let Some(summary) = &summary
+                && summary.seal.is_some()
+            {
+                // A restart's summary replaces the record of a session that is gone. A live
+                // session of the run is not that record, and nothing is stopped for it.
+                reservation.put(old);
+                return Err(unavailable(format!(
+                    "{} has a live session, so the restart of a sealed tool wait is not summarized; nothing was stopped",
+                    step.run_id
+                )));
+            }
             if let Some(summary) = &summary
                 && let Err(error) = verify_live(
                     step,
@@ -1587,6 +1657,18 @@ async fn stage(
                 match intent::settle(run_dir, binding, proc, &purpose) {
                     Err(refusal) => return Err(intent_error(step, &refusal)),
                     Ok(intent::Settled::Held(mut intent)) => {
+                        if seal.is_some() {
+                            // The record of an unfinished boundary of this run is not the
+                            // evidence of a restart's sealed wait, and is left as it is.
+                            return Err(intent_error(
+                                step,
+                                &intent::IntentRefusal::Mismatch {
+                                    held: intent.key.checkpoint.clone(),
+                                    detail: "the run holds an unfinished boundary, which a restart's summary of a sealed tool wait does not complete"
+                                        .to_owned(),
+                                },
+                            ));
+                        }
                         // The completion of the boundary that was held: the same checkpoint, cut
                         // and projection, under the identity of this request.
                         intent.boundary_id = summary.boundary_id.to_owned();
@@ -1615,7 +1697,8 @@ async fn stage(
             if held.is_none()
                 && let Some(before) = before
             {
-                let (id, digest) = verify_record(step, before, &system_digest, &catalog_digest)?;
+                let (id, digest) =
+                    verify_record(step, before, &system_digest, &catalog_digest, seal)?;
                 replaced.session_id = id;
                 replaced.catalog_digest = digest;
             }
@@ -1638,6 +1721,7 @@ async fn stage(
         replaced,
         guard,
         key,
+        reasons,
     ))
 }
 
@@ -1712,11 +1796,17 @@ fn ends_in_batch(old: &RunSession, before: &[&crate::Message]) -> bool {
 /// the same judgement as a resume, so that a run nobody has proven the history of is not
 /// summarized. Returns the session and catalog digest the record names. A run with neither a
 /// record nor history has nothing to replace.
+///
+/// With `seal` (the restart of a sealed tool wait) the record is instead the one judgement
+/// that says: the stopped session's calls are unanswered in the SDK, they are those of the
+/// wait, and the host holds every result of that batch in order. Anything else the judgement
+/// found (another catalog, version, profile, account or setting) is a refusal with it.
 fn verify_record(
     step: &Step,
     before: &[&crate::Message],
     system_digest: &str,
     catalog_digest: &str,
+    seal: Option<&[String]>,
 ) -> Result<(Option<String>, Option<String>), ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -1732,19 +1822,43 @@ fn verify_record(
         }
         return Ok((None, None));
     };
-    judge_record(
+    let judged = judge_with_seal(
         step,
         &binding,
         &run_dir.home_of(&binding),
         before,
         system_digest,
         catalog_digest,
+        seal,
     )?;
+    let pending: &[String] = match (seal, judged) {
+        (None, judged) => {
+            judged.map_err(|refusal| refused(step, refusal))?;
+            &[]
+        }
+        (
+            Some(_),
+            Err(store::Refusal {
+                cause:
+                    store::Cause::SealedWait {
+                        results_confirmed: true,
+                    },
+                ..
+            }),
+        ) => &binding.pending,
+        (Some(_), Err(refusal)) => return Err(refused(step, refusal)),
+        (Some(_), Ok(_)) => {
+            return Err(unavailable(format!(
+                "{} holds no sealed tool wait in its session record, so a restart's summary has nothing to replace",
+                step.run_id
+            )));
+        }
+    };
     let shapes: Vec<String> = before.iter().map(|m| convert::shape(m)).collect();
     convert::plan(
         before,
         &shapes[..binding.host.messages.min(shapes.len())],
-        &[],
+        pending,
     )
     .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
     Ok((Some(binding.session_id), Some(binding.catalog_digest)))
@@ -1759,6 +1873,29 @@ fn judge_record(
     system_digest: &str,
     catalog_digest: &str,
 ) -> Result<store::Resume, ProviderError> {
+    judge_with_seal(
+        step,
+        binding,
+        home,
+        conversation,
+        system_digest,
+        catalog_digest,
+        None,
+    )?
+    .map_err(|refusal| refused(step, refusal))
+}
+
+/// The judgement itself, with its refusal left to the caller. `seal` is the sealed wait a
+/// restart's summary names; without it the request's own boundary says whether there is one.
+fn judge_with_seal(
+    step: &Step,
+    binding: &store::Binding,
+    home: &store::RunDir,
+    conversation: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+    seal: Option<&[String]>,
+) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
     let bundle = open_pinned_bundle(&step.settings.bundle_dir)
         .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
     let versions = store::Versions::of(&bundle);
@@ -1776,10 +1913,12 @@ fn judge_record(
         own_pid: std::process::id(),
         holder_alive: &alive,
     };
-    let seal: Option<Vec<String>> = step.boundary.as_ref().and_then(|boundary| {
-        boundary.facts().iter().find_map(|fact| match fact {
-            crate::sdk_boundary::BoundaryFact::Seal { calls } => Some(calls.clone()),
-            _ => None,
+    let seal: Option<Vec<String>> = seal.map(<[String]>::to_vec).or_else(|| {
+        step.boundary.as_ref().and_then(|boundary| {
+            boundary.facts().iter().find_map(|fact| match fact {
+                crate::sdk_boundary::BoundaryFact::Seal { calls } => Some(calls.clone()),
+                _ => None,
+            })
         })
     });
     let restart_tool_change = step
@@ -1794,11 +1933,9 @@ fn judge_record(
             .map(|(old, new)| store::CatalogChange { old, new }),
         member_switch: boundary_member(step).is_some(),
     };
-    binding
-        .judge(&now, &evidence, || {
-            store::read_transcript(&home.config_dir(), &binding.session_id)
-        })
-        .map_err(|refusal| refused(step, refusal))
+    Ok(binding.judge(&now, &evidence, || {
+        store::read_transcript(&home.config_dir(), &binding.session_id)
+    }))
 }
 
 async fn start_session(
@@ -2664,5 +2801,71 @@ mod tests {
                 && error.contains("no tool was run again"),
             "{error}"
         );
+    }
+
+    // Given: every combination of the facts a boundary can declare (both restarts, a sealed
+    //        wait with and without calls, the checkpoint, a member), in the order given and
+    //        reversed
+    // When: the boundary is read as the one a summary stages
+    // Then: only a host compaction alone, or a restart with a sealed wait that names its calls
+    //       and the checkpoint, is a summary boundary, and it names the checkpoint, the calls
+    //       and the facts' kinds in order; every other combination is refused
+    #[test]
+    fn only_a_compaction_or_a_restarts_sealed_wait_is_a_summary_boundary() {
+        let pool = [
+            BoundaryFact::Planned(RestartFact::default()),
+            BoundaryFact::Cold(RestartFact::default()),
+            BoundaryFact::Seal {
+                calls: vec!["toolu_1".into()],
+            },
+            BoundaryFact::Seal { calls: Vec::new() },
+            BoundaryFact::Compaction {
+                checkpoint: "ckpt-1".into(),
+            },
+            BoundaryFact::Member { to: "m".into() },
+        ];
+        let mut accepted = 0;
+        for mask in 1_u32..(1 << pool.len()) {
+            let chosen: Vec<BoundaryFact> = pool
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, fact)| fact.clone())
+                .collect();
+            for facts in [chosen.clone(), chosen.iter().rev().cloned().collect()] {
+                let Ok(boundary) = SdkBoundary::new("b", "run-1", facts.clone()) else {
+                    continue;
+                };
+                let has = |wanted: &dyn Fn(&BoundaryFact) -> bool| facts.iter().any(wanted);
+                let restart =
+                    has(&|f| matches!(f, BoundaryFact::Planned(_) | BoundaryFact::Cold(_)));
+                let sealed =
+                    has(&|f| matches!(f, BoundaryFact::Seal { calls } if !calls.is_empty()));
+                let compaction = has(&|f| matches!(f, BoundaryFact::Compaction { .. }));
+                let others = has(&|f| {
+                    matches!(f, BoundaryFact::Member { .. })
+                        || matches!(f, BoundaryFact::Seal { calls } if calls.is_empty())
+                });
+                let expected = compaction && !others && restart == sealed;
+                let read = SummaryFacts::of(&boundary);
+                assert_eq!(read.is_ok(), expected, "{facts:?}");
+                if let Ok(read) = read {
+                    accepted += 1;
+                    assert_eq!(read.checkpoint, "ckpt-1");
+                    assert_eq!(read.seal.is_some(), sealed);
+                    if sealed {
+                        assert_eq!(read.seal, Some(&["toolu_1".to_owned()][..]));
+                    }
+                    let kinds: Vec<String> = facts
+                        .iter()
+                        .map(|fact| fact.kind().as_str().to_owned())
+                        .collect();
+                    assert_eq!(read.reasons, kinds);
+                }
+            }
+        }
+        // The compaction alone and each restart with its sealed wait and the checkpoint, each
+        // read in both orders.
+        assert_eq!(accepted, 6);
     }
 }

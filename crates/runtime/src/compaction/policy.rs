@@ -182,6 +182,10 @@ pub(crate) struct CompactionLoopState {
     /// Build checkpoints with the SDK projection (1B-b2 H-2). Off by default; no product
     /// path turns it on until the destination is resolved (S2-A), so only tests do.
     pub sdk_projection: bool,
+    /// The compaction in flight is the summary of a restarted run's sealed tool wait, not one of
+    /// the run's own compactions: the rules that hold compactions back (the setting, the
+    /// cooldown, the same-boundary and per-run limits) and the per-run count do not apply to it.
+    pub restart_summary: bool,
 }
 
 impl CompactionLoopState {
@@ -308,6 +312,7 @@ mod tests {
             consecutive_failures: 0,
             retry_after_turn: 0,
             sdk_projection: false,
+            restart_summary: false,
         }
     }
 

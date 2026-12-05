@@ -620,6 +620,8 @@ pub struct StagedCandidate {
     /// The boundary's identity for a reclaim, kept on the session once it is adopted.
     key: Option<IntentKey>,
     replaced: Replaced,
+    /// The kinds of the boundary's facts the record and the notice name.
+    reasons: Vec<String>,
     slot: Reservation,
 }
 
@@ -654,6 +656,8 @@ pub(super) enum ReclaimError {
 pub(super) struct Takeover<'a> {
     pub boundary_id: &'a str,
     pub checkpoint: &'a str,
+    /// The kinds of the boundary's facts, as the record and the notice name them.
+    pub reasons: &'a [String],
     pub key: Option<IntentKey>,
     pub reclaimed: Option<&'a str>,
 }
@@ -674,6 +678,7 @@ pub(super) fn take_over(
     let Takeover {
         boundary_id,
         checkpoint,
+        reasons,
         key,
         reclaimed,
     } = takeover;
@@ -682,7 +687,7 @@ pub(super) fn take_over(
     session.transition = Some(super::store::Transition {
         boundary_id: boundary_id.to_owned(),
         method: super::store::Method::HostSummary,
-        reasons: vec!["compaction".to_owned()],
+        reasons: reasons.to_vec(),
         old_build: None,
         new_build: None,
         old_catalog: None,
@@ -764,7 +769,8 @@ pub(super) fn take_over(
             severity: event_bus::DiagnosticSeverity::Info,
             code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
             detail: format!(
-                "boundary {boundary_id} of {run_id} (compaction): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                "boundary {boundary_id} of {run_id} ({}): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                reasons.join("+"),
                 session.run_dir.0.display(),
             ),
             run_id: Some(run_id.clone()),
@@ -782,6 +788,7 @@ impl StagedCandidate {
         replaced: Replaced,
         intent: Option<super::intent::IntentGuard>,
         key: Option<IntentKey>,
+        reasons: Vec<String>,
     ) -> Self {
         Self {
             session,
@@ -789,6 +796,7 @@ impl StagedCandidate {
             replaced,
             intent,
             key,
+            reasons,
         }
     }
 
@@ -809,6 +817,7 @@ impl StagedCandidate {
             replaced,
             intent,
             key,
+            reasons,
         } = self;
         take_over(
             &mut session,
@@ -816,6 +825,7 @@ impl StagedCandidate {
             Takeover {
                 boundary_id,
                 checkpoint,
+                reasons: &reasons,
                 key,
                 reclaimed: None,
             },

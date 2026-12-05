@@ -170,6 +170,13 @@ impl PendingBoundary {
         self.declare_committed(marks, checkpoint);
     }
 
+    /// The restart that activated the run and the seal on its tool wait, when it carries both:
+    /// the evidence of a restart whose wait has ended (ADR 0048 b2 5a). One of them alone is
+    /// not.
+    pub(crate) fn sealed_restart(&self) -> Option<Vec<BoundaryFact>> {
+        Some(vec![self.restart.clone()?, self.seal.clone()?])
+    }
+
     fn facts(&self) -> Vec<BoundaryFact> {
         [&self.restart, &self.seal, &self.compaction, &self.member]
             .into_iter()
