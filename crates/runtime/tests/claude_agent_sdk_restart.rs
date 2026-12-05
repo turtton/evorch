@@ -105,6 +105,8 @@ struct Restarted {
     reason: &'static str,
     old_build: String,
     new_build: String,
+    /// The stopped process's last input of the run, as its runtime held it.
+    old_input: Option<runtime::quiesce::ProviderInput>,
     /// Locks and guards of the new process that must outlive the test body.
     _keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -350,6 +352,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         reason: "planned",
         old_build,
         new_build: NEW_BUILD.into(),
+        old_input: Some(old_input),
         _keep: Vec::new(),
     }
 }
@@ -397,6 +400,129 @@ fn mcp_tools(tools: &[providers::ToolSpec]) -> Value {
     )
 }
 
+/// The host's own input of the run's last request, as the runtime holds it for a restart: what
+/// the model loop built (before the provider turns it into a wire request).
+fn host_input(process: &Process, run: RunId) -> runtime::quiesce::ProviderInput {
+    process
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .and_then(|intent| intent.provider_input)
+        .expect("the run's last provider input is held")
+}
+
+/// The host's input before the restart (`O`), right after the boundary (`B`) and at the next
+/// normal turn (`N`), held against each other and the host fixtures, apart from the wire:
+/// the same logical identity (affinity key, profile, model, every setting), the earlier history
+/// and its call/result pair kept as a prefix, only what each turn added appended, and a tool
+/// list in which only `read`'s schema changed (to the one the new build ships).
+fn assert_host_inputs(
+    run: RunId,
+    [before, after, next]: [&runtime::quiesce::ProviderInput; 3],
+    new_tools: &[providers::ToolSpec],
+    [original, answered]: [&Recorded; 2],
+) {
+    let settings = |input: &runtime::quiesce::ProviderInput| {
+        let mut kept = input.clone();
+        kept.request.messages.clear();
+        kept.request.tools.clear();
+        kept
+    };
+    assert_eq!(before.affinity_key, run.to_string());
+    for input in [after, next] {
+        assert_eq!(
+            input.affinity_key, before.affinity_key,
+            "the logical affinity is the run's, across the boundary"
+        );
+        assert_eq!(
+            settings(input),
+            settings(before),
+            "profile, protocol, model and every request setting are unchanged"
+        );
+    }
+
+    let messages = |input: &runtime::quiesce::ProviderInput| {
+        serde_json::to_value(&input.request.messages)
+            .unwrap()
+            .as_array()
+            .cloned()
+            .unwrap()
+    };
+    let (old, boundary, following) = (messages(before), messages(after), messages(next));
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let reply = |request: &Recorded| {
+        let text = format!("Mock reply to message {}", request.message_count);
+        json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
+    };
+    assert_eq!(boundary[..old.len()], old[..], "B keeps O's history");
+    assert_eq!(
+        boundary[old.len()..],
+        [reply(original), user("after the restart")],
+        "B adds the unanswered turn's reply and the new message, nothing else"
+    );
+    assert_eq!(
+        following[..boundary.len()],
+        boundary[..],
+        "N keeps B's history"
+    );
+    assert_eq!(
+        following[boundary.len()..],
+        [reply(answered), user("the next normal turn")],
+        "N adds B's reply and the new message, nothing else"
+    );
+    // The call and its result are in the history once, under the ID the model was given.
+    for history in [&old, &boundary, &following] {
+        let blocks: Vec<&Value> = history
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .collect();
+        let calls = blocks
+            .iter()
+            .filter(|block| block["id"] == "toolu_mock1a")
+            .count();
+        let results = blocks
+            .iter()
+            .filter(|block| block["tool_call_id"] == "toolu_mock1a")
+            .count();
+        assert_eq!((calls, results), (1, 1), "{history:#?}");
+    }
+
+    let names = |input: &runtime::quiesce::ProviderInput| -> Vec<String> {
+        input
+            .request
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect()
+    };
+    assert_eq!(
+        names(after),
+        names(before),
+        "the same tools in the same order"
+    );
+    let changed: Vec<_> = before
+        .request
+        .tools
+        .iter()
+        .zip(&after.request.tools)
+        .filter(|(was, now)| was != now)
+        .collect();
+    let [(was, now)] = changed.as_slice() else {
+        panic!("exactly one tool differs, not {changed:#?}")
+    };
+    assert_eq!(was.name, READ);
+    assert_eq!(was.description, now.description);
+    assert_eq!(was.input_schema, host_tool_schema());
+    assert_eq!(now.input_schema, changed_read_schema());
+    assert_eq!(after.request.tools, new_tools, "the new build's catalog");
+    assert_eq!(
+        next.request.tools, after.request.tools,
+        "the next normal turn keeps the new catalog"
+    );
+}
+
 /// The run of a restart that moved it onto another catalog takes its next two normal turns, and
 /// what the model, the MCP server and the host's record show is held against the host's own
 /// messages and tools (a restart is a restart, planned or cold: only its reason differs).
@@ -405,10 +531,22 @@ async fn resumed_with_new_catalog(mut restarted: Restarted) -> Restarted {
     assert!(restarted.boundary_applied);
     let (run, process) = (restarted.run, &restarted.process);
     turn(process, &mut restarted.events, run, "after the restart").await;
+    let host_after = host_input(process, run);
     turn(process, &mut restarted.events, run, "the next normal turn").await;
+    let host_next = host_input(process, run);
+    let host_before = restarted
+        .old_input
+        .clone()
+        .expect("the stopped process's last input was captured");
     let all = restarted.rig.mock.requests();
     assert_eq!(all.len(), 5);
     let (original, after, next) = (&restarted.original, &all[3], &all[4]);
+    assert_host_inputs(
+        run,
+        [&host_before, &host_after, &host_next],
+        &restarted.new_tools,
+        [original, after],
+    );
 
     // The wire the model saw: only `read` has another schema; names, descriptions and order of
     // the catalog, the instructions and every top-level request setting are the old ones.
@@ -764,6 +902,7 @@ async fn a_second_cold_boot_after_the_catalog_change_keeps_the_new_catalog() {
     let before = rig.mock.requests();
     let last = before.last().unwrap().clone();
     assert_eq!(before.len(), 5);
+    let lists_before = mcp_lists(&rig.copy_of(run).unwrap()).len();
     let record = StopRecord {
         id: "sdk-cold-boot-again",
         epoch: 2,
@@ -802,6 +941,10 @@ async fn a_second_cold_boot_after_the_catalog_change_keeps_the_new_catalog() {
 
     let new_list = mcp_tools(&new_tools);
     let listed = mcp_lists(&again.rig.copy_of(run).unwrap());
+    assert!(
+        listed.len() > lists_before && listed[lists_before..].iter().all(|list| *list == new_list),
+        "the third process's session listed the new catalog (and only it): {listed:#?}"
+    );
     let first_new = listed.iter().position(|list| *list == new_list).unwrap();
     assert!(
         listed.len() > first_new + 1 && listed[first_new..].iter().all(|list| *list == new_list),
@@ -1231,6 +1374,7 @@ async fn cold_boot_of(
         new_build: evidence
             .map(|(evidence, _)| evidence.new_build)
             .unwrap_or_default(),
+        old_input: old_intent.and_then(|intent| intent.provider_input),
         _keep: vec![
             Box::new(leases),
             Box::new(instance),
