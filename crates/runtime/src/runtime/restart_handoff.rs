@@ -26,6 +26,11 @@ impl AgentRuntime {
     /// are named; any other run restored in this process is not part of that restart. The
     /// builds are those of the adopted transaction; a transaction that cannot be read names
     /// none, which the record shows as unknown.
+    ///
+    /// The adoption of the last component of a planned handoff completes the transaction, and
+    /// both callers (the activation and the wake of a retained wait) run after it, so the
+    /// transaction is read in any phase it can be in. This reads two build names for the record
+    /// and decides nothing: the authorizing reads of the adopted transaction are unchanged.
     pub(crate) fn note_activated_restart<'a>(
         &self,
         intents: impl IntoIterator<Item = &'a crate::quiesce::ResumeIntent>,
@@ -37,7 +42,7 @@ impl AgentRuntime {
         } else {
             return;
         };
-        let (old_build, new_build) = match self.read_adopted_recovery(false) {
+        let (old_build, new_build) = match self.read_adopted_recovery(true) {
             Ok(tx) => (Some(tx.metadata.old_build), tx.adopted_build),
             Err(error) => {
                 tracing::warn!(%error, "the adopted restart's builds could not be read");

@@ -3,7 +3,7 @@ use crate::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RunConfig, R
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{
     ChatRequest, ChatResponse, ContentBlock, FinishReason, Message, ToolSpec,
-    sdk_boundary::BoundaryFactKind,
+    sdk_boundary::{BoundaryFact, BoundaryFactKind},
 };
 use serde_json::json;
 use std::{
@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore};
 
+/// The old and the new build a restart fact names.
+type RestartBuilds = (Option<String>, Option<String>);
+
 struct WaitModel {
     targets: Mutex<Option<(RunId, Option<RunId>)>>,
     requested_wait: AtomicBool,
@@ -24,6 +27,8 @@ struct WaitModel {
     inputs: Mutex<BTreeMap<String, Vec<ProviderInput>>>,
     /// The continuation boundary each request of a run carried, in request order.
     boundaries: Mutex<BTreeMap<String, Vec<Option<Vec<BoundaryFactKind>>>>>,
+    /// The old and the new build the restart fact of each request named, in request order.
+    restart_builds: Mutex<BTreeMap<String, Vec<Option<RestartBuilds>>>>,
     /// Fails the root's next request after its first, once, as a refused attempt would.
     fail_next: AtomicBool,
 }
@@ -94,6 +99,19 @@ impl AgentModel for WaitModel {
                     .as_ref()
                     .map(|boundary| boundary.kinds()),
             );
+        self.restart_builds
+            .lock()
+            .unwrap()
+            .entry(invocation.run_id.clone())
+            .or_default()
+            .push(invocation.sdk_boundary.as_ref().and_then(|boundary| {
+                boundary.facts().iter().find_map(|fact| match fact {
+                    BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => {
+                        Some((fact.old_build.clone(), fact.new_build.clone()))
+                    }
+                    _ => None,
+                })
+            }));
         let (root, child) = self.targets.lock().unwrap().unwrap();
         let first = invocation.run_id == root.to_string()
             && !self.requested_wait.swap(true, Ordering::SeqCst);
@@ -170,6 +188,23 @@ fn process(
     runtime
 }
 
+fn process_built(
+    config: &storage::StorageConfig,
+    storage: &storage::Storage,
+    model: Arc<WaitModel>,
+    (old_build, successor_build): (&str, &str),
+) -> AgentRuntime {
+    let runtime = process_with_store(config, storage, model);
+    runtime
+        .install_planned_recovery_fixture_with_metadata(
+            old_build,
+            successor_build,
+            Default::default(),
+        )
+        .unwrap();
+    runtime
+}
+
 fn graph_evidence(
     config: &storage::StorageConfig,
 ) -> (
@@ -196,6 +231,8 @@ enum ResumePath {
     RetainedStop,
     RetainedShutdown,
     FailedAttemptThenContinue,
+    /// The planned restart of a build that differs from the one that stopped the run.
+    NamedBuilds,
 }
 
 const ARCHIVED: &str = "archived-wait-cache";
@@ -246,9 +283,15 @@ async fn assert_recovery_cache(path: ResumePath) {
         parent_resumed: Notify::new(),
         inputs: Mutex::default(),
         boundaries: Mutex::default(),
+        restart_builds: Mutex::default(),
         fail_next: AtomicBool::new(matches!(path, ResumePath::FailedAttemptThenContinue)),
     });
-    let runtime = process(&config, &storage, model.clone());
+    let builds = if matches!(path, ResumePath::NamedBuilds) {
+        ("build-that-stopped", "build-that-restored")
+    } else {
+        ("fixture-build", "fixture-build")
+    };
+    let runtime = process_built(&config, &storage, model.clone(), builds);
     let mut events = runtime.shared.bus.subscribe();
     let current = if archived {
         RunConfig {
@@ -413,7 +456,7 @@ async fn assert_recovery_cache(path: ResumePath) {
     storage.close();
     // Reopen the writer, not merely another reader of the same open handle.
     let storage = storage::Storage::open(config.clone()).unwrap();
-    let runtime = process(&config, &storage, model.clone());
+    let runtime = process_built(&config, &storage, model.clone(), builds);
     if let Some(thread) = archive_identity {
         let plan = runtime.recovery_plan().unwrap();
         assert_eq!(plan.components.len(), 1, "{plan:?}");
@@ -684,6 +727,21 @@ async fn assert_recovery_cache(path: ResumePath) {
         Some(vec![BoundaryFactKind::Planned, BoundaryFactKind::Seal])
     };
     assert_eq!(boundaries[&root.to_string()], [None, expected]);
+    // The restart fact of the restored run's first request names the builds of the adopted
+    // transaction, which the last component's adoption had already completed. Nothing but
+    // the transaction's own record can name them: no tool evidence was consumed.
+    let named = matches!(path, ResumePath::NamedBuilds).then(|| {
+        (
+            Some("build-that-stopped".to_owned()),
+            Some("build-that-restored".to_owned()),
+        )
+    });
+    let restart_builds = model.restart_builds.lock().unwrap().clone();
+    if matches!(path, ResumePath::NamedBuilds) {
+        assert_eq!(restart_builds[&root.to_string()], [None, named]);
+    } else {
+        assert_eq!(restart_builds[&root.to_string()][0], None);
+    }
     let after = &inputs[&root.to_string()][1];
     assert_eq!(after.profile, before.profile);
     assert_eq!(after.protocol, before.protocol);
@@ -773,6 +831,16 @@ async fn assert_recovery_cache(path: ResumePath) {
 #[tokio::test]
 async fn tools_waiting_cache_survives_file_close_reopen_and_component_activation() {
     assert_recovery_cache(ResumePath::Activate).await;
+}
+
+// Given: the same planned handoff onto a build named differently from the one that stopped the
+//        run (its last component's adoption completes the restart transaction)
+// When: the restored run's wait ends and its first request is made
+// Then: the restart fact the request carries names the old and the new build of that
+//       transaction, with no catalog evidence behind it
+#[tokio::test]
+async fn a_planned_restart_names_its_builds_after_the_last_component_is_adopted() {
+    assert_recovery_cache(ResumePath::NamedBuilds).await;
 }
 
 #[tokio::test]

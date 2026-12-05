@@ -140,6 +140,9 @@ pub(crate) enum TriggerDecision {
     Suspended,
     /// run あたりの圧縮回数上限に達した。
     BudgetExhausted,
+    /// A restart's summary was committed and the request from its checkpoint (B) is not answered
+    /// yet.
+    AwaitingFirstRequest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +251,9 @@ pub(crate) fn should_trigger(
 
     if state.auto_suspended {
         return TriggerDecision::Suspended;
+    }
+    if state.restart_b_pending {
+        return TriggerDecision::AwaitingFirstRequest;
     }
     match threshold_decision(settings, estimated_tokens, window_tokens) {
         ThresholdDecision::Trigger => TriggerDecision::Trigger,
@@ -377,6 +383,29 @@ mod tests {
     fn trigger_boundary_equality_scales_to_default_window() {
         assert_eq!(
             should_trigger(&state(), &CompactionSettings::default(), 150_000, 200_000),
+            TriggerDecision::Trigger
+        );
+    }
+
+    // Given: a restart's summary committed whose first request (B) is not answered, at, below and
+    //        above the threshold, then B answered
+    // When: the automatic trigger is judged
+    // Then: it never fires before B, whatever the estimate, and judges as usual afterwards
+    #[test]
+    fn no_automatic_compaction_triggers_before_the_restart_summarys_first_request() {
+        let settings = CompactionSettings::default();
+        let mut state = state();
+        state.restart_b_pending = true;
+        for estimate in [0, 749, 750, 1_000, 5_000] {
+            assert_eq!(
+                should_trigger(&state, &settings, estimate, 1_000),
+                TriggerDecision::AwaitingFirstRequest,
+                "{estimate}"
+            );
+        }
+        state.restart_b_pending = false;
+        assert_eq!(
+            should_trigger(&state, &settings, 750, 1_000),
             TriggerDecision::Trigger
         );
     }
