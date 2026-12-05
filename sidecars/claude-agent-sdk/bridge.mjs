@@ -20,7 +20,15 @@ import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
-import { InputAssembler, ToolResultAssembler, summarizeBlocks, summarizeReplay, userContent } from "./result-stream.mjs";
+import {
+  InputAssembler,
+  ToolResultAssembler,
+  protectSlashInput,
+  slashCommandNames,
+  summarizeBlocks,
+  summarizeReplay,
+  userContent,
+} from "./result-stream.mjs";
 
 const BRIDGE_VERSION = "1";
 // The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
@@ -398,8 +406,14 @@ async function startSession(query, start) {
     }
   })();
 
+  // The command list is read once, before any input: an input that begins like one of these
+  // would otherwise run as a CLI command (summary, new session, model change) and not reach the model.
+  let commandNames;
   const init = await Promise.race([
-    q.initializationResult().then(() => q.mcpServerStatus()),
+    q.initializationResult().then((result) => {
+      commandNames = slashCommandNames(result.commands);
+      return q.mcpServerStatus();
+    }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("session did not become ready")), READY_TIMEOUT_MS).unref()),
   ]);
   const servers = init.map((s) => ({ name: s.name, status: s.status, tools: (s.tools ?? []).map((t) => t.name) }));
@@ -434,7 +448,8 @@ async function startSession(query, start) {
         case "input_end": {
           // Nothing reaches the SDK before every declared byte of every block has arrived.
           const input = inputs.end(frame);
-          const content = userContent(input.content);
+          // `input.content` stays what the host sent: the delivery record compares against it.
+          const content = userContent(protectSlashInput(input.content, commandNames));
           if (input.kind === "turn") {
             if (turn) {
               send({ type: "rejected", turn_id: input.id, reason: "turn_in_progress" });

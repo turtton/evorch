@@ -17,6 +17,24 @@ pub const SAMPLES: &[(&str, &str)] = &[
     ("mid-sentence", "please run /compact now"),
 ];
 
+/// Forms around the listed names: another separator, another case, a longer name, an alias
+/// (`/reset` is an alias of `/clear`), and listed commands other than the four of `SAMPLES`.
+pub const EDGE_SAMPLES: &[(&str, &str)] = &[
+    ("compact-newline-args", "/compact\n引数"),
+    ("compact-tab-args", "/compact\t引数"),
+    ("compact-upper", "/COMPACT"),
+    ("compact-longer", "/compactx"),
+    ("alias-reset", "/reset"),
+    ("context", "/context"),
+    ("effort", "/effort high"),
+    ("slash-only", "/"),
+    ("slash-space", "/ compact"),
+    ("trailing-newline", "/compact\n"),
+];
+
+/// Where the sample sits in a block input: beside an image, or another text, first or last.
+pub const BLOCK_SHAPES: [&str; 4] = ["text-image", "image-text", "text-text", "lead-text"];
+
 pub const SHAPES: [&str; 2] = ["string", "blocks"];
 pub const DELIVERIES: [&str; 2] = ["normal", "queue"];
 

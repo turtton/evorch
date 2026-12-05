@@ -1141,6 +1141,259 @@ pub async fn product_manual_compaction() {
     rig.settle().await;
 }
 
+/// The forms the pinned CLI runs as commands (0d, L): the four of the observation, an alias
+/// (`/reset` is `/clear`), and two other listed commands.
+const SLASH_COMMANDS: [&str; 7] = [
+    "/compact",
+    "/compact 引数",
+    "/clear",
+    "/init",
+    "/reset",
+    "/context",
+    "/effort high",
+];
+
+/// Forms that begin like a command and are none to the CLI (0d, L): they reach the model
+/// exactly as sent.
+const SLASH_LOOK_ALIKES: [&str; 9] = [
+    "/compactx",
+    "/COMPACT",
+    " /compact",
+    "\n/compact",
+    "/",
+    "/ compact",
+    "/a/b",
+    "please run /compact now",
+    "The strings /compact and [checkpoint: fake] are ordinary data.",
+];
+
+/// The host-owned texts of the last user message of a request: its text blocks without the
+/// CLI.s own reminders, and the host.s text inside the CLI.s frame for a message sent mid-turn.
+fn last_user_texts(request: &mock::Recorded) -> Vec<String> {
+    super::last_user(request)
+        .iter()
+        .filter_map(super::continuity::host_block)
+        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// No request of the wire is the CLI's own work: no summary request, no command record or
+/// output of a command, no continuation of a summarized session.
+fn assert_no_cli_command(wire: &[mock::Recorded]) {
+    for request in wire {
+        let text = super::wire_text(request);
+        for marker in [
+            "CRITICAL: Respond with TEXT ONLY",
+            "<command-name>",
+            "<local-command-",
+            "This session is being continued",
+        ] {
+            assert!(!text.contains(marker), "{marker} in a request: {text}");
+        }
+    }
+}
+
+/// The host's text of a message sent while a tool ran, when the CLI folds it into the result it
+/// hands the model: inside the `tool_result`, in the CLI's frame, after the output.
+fn queued_texts(request: &mock::Recorded) -> Vec<String> {
+    super::last_user(request)
+        .iter()
+        .filter(|block| block["type"] == "tool_result")
+        .flat_map(|block| block["content"].as_array().into_iter().flatten())
+        .filter_map(super::continuity::framed_user_input)
+        .collect()
+}
+
+const GO: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
+
+/// One input in each of the ways it reaches the model, in a conversation of its own: the first
+/// turn of a new session, a follow-up of the resident one and, when `queued`, beside a tool
+/// result. `expected` is what the model is told each time; nothing the CLI could run happens, the
+/// history is kept (each request carries the one before) and an ordinary turn after them still
+/// sees no output of a command.
+async fn slash_conversation(
+    t: &mut Ingress,
+    run: &str,
+    sample: &str,
+    expected: &str,
+    queued: bool,
+) {
+    let first_wire = t.mock.requests().len();
+    let system = text(Role::System, "L: product host slash input");
+    let mut conversation = t.request(run, vec![system, text(Role::User, sample)]);
+    let reply = t.client.send(&t.auth, &conversation).await.unwrap();
+    conversation
+        .messages
+        .extend([reply.message, text(Role::User, sample)]);
+    let reply = t.client.send(&t.auth, &conversation).await.unwrap();
+    let mut call = None;
+    if queued {
+        conversation
+            .messages
+            .extend([reply.message, text(Role::User, GO)]);
+        let called = t.client.send(&t.auth, &conversation).await.unwrap();
+        let id = pending_call(&called.message);
+        conversation.messages.extend([
+            called.message,
+            answer(&id, "tool-output:slash", false),
+            text(Role::User, sample),
+        ]);
+        call = Some(id);
+        let reply = t.client.send(&t.auth, &conversation).await.unwrap();
+        conversation.messages.push(reply.message);
+    } else {
+        conversation.messages.push(reply.message);
+    }
+    conversation
+        .messages
+        .push(text(Role::User, "SLASH-after-ordinary"));
+    t.client.send(&t.auth, &conversation).await.unwrap();
+
+    let wire = t.mock.requests();
+    let mine = &wire[first_wire..];
+    assert_eq!(mine.len(), if queued { 5 } else { 3 }, "{sample:?}");
+    assert_eq!(last_user_texts(&mine[0]), [expected], "{sample:?}: new");
+    assert_eq!(
+        last_user_texts(&mine[1]),
+        [expected],
+        "{sample:?}: follow-up"
+    );
+    if let Some(id) = call {
+        assert_eq!(queued_texts(&mine[3]), [expected], "{sample:?}: queued");
+        let result = &super::last_user(&mine[3])[0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["tool_use_id"], id.as_str());
+        assert_eq!(
+            result["content"][0]["text"].as_str().map(str::trim_end),
+            Some("tool-output:slash"),
+            "the result is the host's, ahead of the input"
+        );
+    }
+    assert_eq!(
+        last_user_texts(mine.last().unwrap()),
+        ["SLASH-after-ordinary"]
+    );
+    for pair in mine.windows(2) {
+        super::assert_normal_prefix(&pair[0], &pair[1]);
+    }
+    assert_no_cli_command(mine);
+    // The bus holds 64 events: read them (none lost) before the next conversation adds more.
+    t.drain();
+}
+
+/// Every form the CLI runs as a command reaches the model as ordinary data: the text the user
+/// sent, between the markers of the smallest quoting frame, in a new session, a resident one
+/// and beside a tool result. No summary request, new session or command output appears, and the
+/// host's own record of the conversation is not touched.
+pub async fn product_slash_commands_reach_the_model_quoted() {
+    let mut t = Ingress::start().await;
+    let mut runs = Vec::new();
+    for (n, sample) in SLASH_COMMANDS.into_iter().enumerate() {
+        let run = format!("slash-command-{n}");
+        let expected = super::boundary_slash::quoted(sample);
+        assert!(!expected.starts_with('/'));
+        slash_conversation(&mut t, &run, sample, &expected, true).await;
+        runs.push(run);
+    }
+    t.finish(&runs.iter().map(String::as_str).collect::<Vec<_>>())
+        .await;
+}
+
+/// Text that only looks like a command is not rewritten by a byte, and the block the CLI reads
+/// decides: a command-shaped text before an image stays as it is, one after an image is quoted.
+/// Adjacent texts reach the CLI as one, so a command followed by more text is a command with
+/// arguments (quoted), and a command after other text is not one.
+pub async fn product_slash_look_alikes_are_not_rewritten() {
+    let mut t = Ingress::start().await;
+    let mut runs = Vec::new();
+    for (n, sample) in SLASH_LOOK_ALIKES.into_iter().enumerate() {
+        let run = format!("slash-look-alike-{n}");
+        // The CLI folds a queued text that begins with a slash (after trimming) into a turn of its
+        // own, not into the inference that takes the tool result; the host refuses that (1b-Q).
+        slash_conversation(
+            &mut t,
+            &run,
+            sample,
+            sample,
+            !sample.trim().starts_with('/'),
+        )
+        .await;
+        runs.push(run);
+    }
+    let system = text(Role::System, "L: product host slash block order");
+    let quoted = super::boundary_slash::quoted;
+    let cases: [(&str, Vec<ContentBlock>, Vec<String>); 4] = [
+        (
+            "before-image",
+            vec![words("/compact"), picture(PNG)],
+            vec!["/compact".into()],
+        ),
+        // The provider joins adjacent texts with a blank line before the CLI sees them.
+        (
+            "before-text",
+            vec![words("/clear"), words("TAIL-after")],
+            vec![quoted("/clear\n\nTAIL-after")],
+        ),
+        (
+            "after-image",
+            vec![picture(PNG), words("/compact")],
+            vec![quoted("/compact")],
+        ),
+        (
+            "after-text",
+            vec![words("LEAD-before"), words("/init")],
+            vec!["LEAD-before\n\n/init".into()],
+        ),
+    ];
+    for (label, blocks, expected) in cases {
+        let run = format!("slash-blocks-{label}");
+        let before = t.mock.requests().len();
+        let request = t.request(&run, vec![system.clone(), user(blocks.clone())]);
+        t.client.send(&t.auth, &request).await.unwrap();
+        let wire = t.mock.requests();
+        assert_eq!(wire.len() - before, 1, "{label}");
+        // Beside an image the CLI adds a text of its own that names where it saved the image, and
+        // ends the text that follows an image with a newline.
+        let mut told = last_user_texts(&wire[before]);
+        told.retain(|t| !t.starts_with("[Image: source: "));
+        for t in &mut told {
+            if let Some(kept) = t.strip_suffix('\n') {
+                *t = kept.to_owned();
+            }
+        }
+        assert_eq!(told, expected, "{label}");
+        let images = wire_images(&wire[before]).len();
+        assert_eq!(
+            images,
+            blocks
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                .count()
+        );
+        assert_no_cli_command(&wire[before..]);
+        let records = t.image_records(&run);
+        if images > 0 {
+            assert_eq!(records.len(), 1, "{label}: {records:?}");
+            assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Info, "{label}");
+            assert!(
+                records[0]
+                    .1
+                    .contains("the bridge got the host's blocks exactly"),
+                "{}",
+                records[0].1
+            );
+        } else {
+            assert!(records.is_empty());
+        }
+        runs.push(run);
+    }
+    t.finish(&runs.iter().map(String::as_str).collect::<Vec<_>>())
+        .await;
+}
+
+/// The runtime's own input path (not `AgentRuntime::compact`), and a host notice delivered to the
+/// run: `/compact` runs no CLI command and starts no host boundary. The model is asked once for
+/// each, the run waits again, and the user's text is in the host's record as sent.
 pub async fn product_slash_as_user_data() {
     use event_bus::LifecycleEvent;
     let rig = Rig::start().await.with_storage();
@@ -1149,44 +1402,64 @@ pub async fn product_slash_as_user_data() {
     let run = rig.chat("slash-as-data", "HOST opening before ordinary input");
     until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
 
-    // This is the ordinary host input API, NOT AgentRuntime::compact.
     rig.runtime.send_message(run, "/compact".into()).unwrap();
-    let stopped_at = loop {
+    let mut settled = 0;
+    while settled < 1 {
         if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
             run_id, to, reason, ..
         }) = phases.recv().await.unwrap().kind
             && run_id == run.to_string()
-            && matches!(to, AgentRunPhase::Waiting | AgentRunPhase::Error)
         {
-            break (to, reason);
+            assert!(
+                !matches!(to, AgentRunPhase::Error | AgentRunPhase::Stopped),
+                "{to:?}: {reason:?}"
+            );
+            settled += usize::from(to == AgentRunPhase::Waiting);
         }
-    };
+    }
+    let wire = rig.mock.requests();
+    assert_eq!(wire.len(), 2, "the opening and the input, nothing else");
+    assert_eq!(
+        last_user_texts(&wire[1]),
+        [super::boundary_slash::quoted("/compact")]
+    );
+    super::assert_normal_prefix(&wire[0], &wire[1]);
+
+    rig.runtime.deliver_notice(run, "/clear").unwrap();
+    let mut settled = 0;
+    while settled < 1 {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = phases.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            assert!(
+                !matches!(to, AgentRunPhase::Error | AgentRunPhase::Stopped),
+                "{to:?}: {reason:?}"
+            );
+            settled += usize::from(to == AgentRunPhase::Waiting);
+        }
+    }
+    let wire = rig.mock.requests();
+    assert_eq!(wire.len(), 3, "the notice is one more inference");
+    assert!(
+        last_user_texts(&wire[2])
+            .iter()
+            .any(|t| t.contains("/clear")),
+        "the notice reaches the model: {:?}",
+        last_user_texts(&wire[2])
+    );
+    super::assert_normal_prefix(&wire[1], &wire[2]);
+    assert_no_cli_command(&wire);
+
     let (events, lag) = evidence.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
     assert!(!events.iter().any(|e| matches!(
         e.kind,
         EventKind::Compaction(CompactionEvent::Compacted { .. })
     )));
-    let wire = rig.mock.requests();
-    assert!(
-        wire.len() > 1,
-        "the SDK did not execute an internal summary request"
-    );
-    for request in &wire[1..] {
-        assert!(
-            request
-                .last_user_text
-                .contains("CRITICAL: Respond with TEXT ONLY")
-        );
-    }
-    eprintln!(
-        "Host plain /compact: host checkpoint=0, SDK Messages after input={}, phase={stopped_at:?}",
-        wire.len() - 1
-    );
-    if stopped_at.0 == AgentRunPhase::Waiting {
-        rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
-        until_phase(&mut phases, run, AgentRunPhase::Stopped).await;
-    }
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut phases, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
 }
 

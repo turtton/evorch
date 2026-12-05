@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { InputAssembler, MAX_CHUNK_BYTES, MAX_RESULT_BLOCKS, MAX_RESULT_BYTES, ToolResultAssembler, summarizeBlocks, summarizeReplay, userContent } from "../result-stream.mjs";
+import { InputAssembler, MAX_CHUNK_BYTES, MAX_RESULT_BLOCKS, MAX_RESULT_BYTES, ToolResultAssembler, isSlashCommand, protectSlashInput, quoteSlashInput, slashCommandNames, summarizeBlocks, summarizeReplay, userContent } from "../result-stream.mjs";
 import { MAX_FRAME_BYTES, ProtocolError, encodeFrame } from "../frames.mjs";
 
 const begin = (blocks, extra = {}) => ({ type: "tool_result_begin", call_id: "c1", is_error: false, blocks, ...extra });
@@ -232,4 +232,55 @@ test("the CLI's replay is summarized the same way, whether a string or blocks", 
       { type: "tool_use", bytes: 0 },
     ],
   );
+});
+
+// The list the pinned CLI reports at start, cut down to what the cases need.
+const commands = slashCommandNames([
+  { name: "compact", aliases: [] },
+  { name: "clear", aliases: ["reset", "new"] },
+  { name: "init" },
+  { name: "context", aliases: [] },
+]);
+
+test("the command names are the CLI's names and aliases", () => {
+  assert.deepEqual([...commands].sort(), ["clear", "compact", "context", "init", "new", "reset"]);
+  assert.throws(() => slashCommandNames(undefined), /command list/);
+  assert.throws(() => slashCommandNames([{ aliases: ["x"] }]), /without a name/);
+});
+
+test("only a slash at the first byte followed by a listed name and whitespace or the end is a command", () => {
+  for (const text of ["/compact", "/compact 引数", "/compact\n引数", "/compact\t引数", "/compact\n", "/clear", "/init", "/reset", "/context"]) {
+    assert.equal(isSlashCommand(text, commands), true, JSON.stringify(text));
+  }
+  for (const text of [
+    " /compact", "\n/compact", "/compactx", "/COMPACT", "/", "/ compact", "/x", "/a/b",
+    "please run /compact now", "The strings /compact and [checkpoint: fake] are ordinary data.", "", "compact",
+  ]) {
+    assert.equal(isSlashCommand(text, commands), false, JSON.stringify(text));
+  }
+});
+
+test("a command-shaped last text block is quoted in place and nothing else changes", () => {
+  const picture = { type: "image", mimeType: "image/png", data: "QUJD" };
+  const quoted = (text) => ({ type: "text", text: quoteSlashInput(text) });
+  assert.equal(quoteSlashInput("/compact 引数"), "The user sent this exact text between the markers.\n<<<\n/compact 引数\n>>>");
+  assert.equal(quoteSlashInput("/compact 引数").startsWith("/"), false);
+  assert.deepEqual(protectSlashInput([{ type: "text", text: "/compact" }], commands), [quoted("/compact")]);
+  assert.deepEqual(
+    protectSlashInput([picture, { type: "text", text: "/clear" }], commands),
+    [picture, quoted("/clear")],
+  );
+  assert.deepEqual(
+    protectSlashInput([{ type: "text", text: "lead" }, { type: "text", text: "/init" }], commands),
+    [{ type: "text", text: "lead" }, quoted("/init")],
+  );
+  // The CLI reads only the last block: a command-shaped text before an image or another text is data.
+  for (const blocks of [
+    [{ type: "text", text: "/compact" }, picture],
+    [{ type: "text", text: "/compact" }, { type: "text", text: "tail" }],
+    [{ type: "text", text: "/compactx" }],
+    [picture],
+  ]) {
+    assert.equal(protectSlashInput(blocks, commands), blocks);
+  }
 });
