@@ -11,6 +11,11 @@
 //! The core does not know which cost the reader looks at (the recorded one or the one at
 //! current prices), so the groups it lists are the ones that rank among the first by either:
 //! the client ranks them again by the cost it shows.
+//!
+//! The same read answers the latency of the period ([`UsageLatency`]): percentiles of the
+//! first-token time and a scatter of it against the duration. They come from the individual
+//! requests the ledger still retains, as a rolled-up day keeps no request to rank, so they are
+//! reported with the number of requests they are computed from.
 use super::{UsageDay, UsageFilter, UsageModel, UsageModelRef, UsageRange, UsageTotals};
 use crate::{
     ids::OperationId,
@@ -30,6 +35,9 @@ pub const MAX_ANALYSIS_SERIES_DAYS: usize = 120;
 /// the fold-in of the rest.
 pub const MAX_ANALYSIS_MATRIX_ROWS: usize = 24;
 pub const MAX_ANALYSIS_MATRIX_COLUMNS: usize = 16;
+/// Most points of the TTFT-vs-duration scatter. When more requests qualify, the same
+/// requests are always drawn (see [`UsageLatency::scatter`]).
+pub const MAX_LATENCY_POINTS: usize = 2_000;
 
 /// The analysis of a period. It is its own read operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +79,11 @@ pub struct UsageGroup {
 #[serde(deny_unknown_fields)]
 pub struct UsageGroups {
     pub groups: Vec<UsageGroup>,
+    /// The first-token percentiles of each listed group, in the order of `groups`; none for a
+    /// group without an observed request. Empty (not a list of nones) when the read has no
+    /// latency at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ttft: Vec<Option<TtftQuantiles>>,
     /// How many groups are folded into `omitted_totals`.
     pub omitted: u32,
     pub omitted_totals: UsageTotals,
@@ -81,6 +94,9 @@ pub struct UsageGroups {
 #[serde(deny_unknown_fields)]
 pub struct UsageModelGroups {
     pub models: Vec<UsageModel>,
+    /// As [`UsageGroups::ttft`], in the order of `models`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ttft: Vec<Option<TtftQuantiles>>,
     pub omitted: u32,
     pub omitted_totals: UsageTotals,
 }
@@ -121,6 +137,56 @@ impl UsageMatrix {
     }
 }
 
+/// The first-token time of a set of requests, by nearest rank: the `p`-th percentile of `n`
+/// observations is the value at rank `ceil(p * n / 100)` (1-based) of the sorted values, so it
+/// is always an observed time and a single observation is every percentile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TtftQuantiles {
+    /// How many requests the percentiles are computed from (at least 1).
+    pub samples: u32,
+    pub p50_ms: u32,
+    pub p95_ms: u32,
+}
+
+/// One day of the latency: its percentiles over the requests of that day alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageDayLatency {
+    /// Local `YYYY-MM-DD`.
+    pub day: String,
+    pub ttft: TtftQuantiles,
+}
+
+/// A request: its first-token time and its whole duration, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyPoint(pub u32, pub u32);
+
+/// The latency of the requests the ledger still retains, under the period and the filter of
+/// the question.
+///
+/// Only the individual requests that observed a first-token time are ranked. The days the
+/// roll-up folded keep a sum and a count of the observations but no individual value, so they
+/// have no percentile: `period.samples` is at most `totals.ttft_count`, and the client says
+/// how many observations are not ranked. A percentile of the period is computed from every
+/// retained observation, never from an average of the daily ones and never from the scatter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageLatency {
+    /// The whole period; none without an observation.
+    pub period: Option<TtftQuantiles>,
+    /// The days that have an observation, oldest first; at most [`super::MAX_USAGE_DAYS`] (the
+    /// newest).
+    pub days: Vec<UsageDayLatency>,
+    /// How many requests qualify for the scatter: the retained ones with an observed
+    /// first-token time and a duration.
+    pub scatter_population: u32,
+    /// At most [`MAX_LATENCY_POINTS`] of them, `(ttft_ms, duration_ms)`, ascending. When more
+    /// qualify, the ones whose request id hashes lowest are kept, so the same ledger always
+    /// draws the same points, whatever the order the rows were read in.
+    pub scatter: Vec<LatencyPoint>,
+}
+
 /// The usage of a period, by dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +216,7 @@ pub struct UsageAnalysis {
     /// so a client says that the series start here instead of drawing them as zero.
     pub model_days_from: String,
     pub matrix: UsageMatrix,
+    pub latency: UsageLatency,
     /// As in the summary: what a thread filter leaves out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rolled_up_requests_excluded: u64,
@@ -161,9 +228,57 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+impl TtftQuantiles {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.samples == 0 || self.p50_ms > self.p95_ms {
+            return Err(ValidationError::Inconsistent {
+                field: "ttft",
+                reason: "must rank at least one request, and p50 may not exceed p95",
+            });
+        }
+        Ok(())
+    }
+}
+
+fn validate_ttft(
+    field: &'static str,
+    ttft: &[Option<TtftQuantiles>],
+    listed: usize,
+) -> Result<(), ValidationError> {
+    if !ttft.is_empty() && ttft.len() != listed {
+        return Err(ValidationError::Inconsistent {
+            field,
+            reason: "must be empty or hold one entry per listed group",
+        });
+    }
+    ttft.iter().flatten().try_for_each(TtftQuantiles::validate)
+}
+
+impl UsageLatency {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(period) = &self.period {
+            period.validate()?;
+        }
+        check_count("latency days", self.days.len(), super::MAX_USAGE_DAYS)?;
+        for day in &self.days {
+            check_line("day", &day.day, 16, false)?;
+            day.ttft.validate()?;
+        }
+        check_count("scatter", self.scatter.len(), MAX_LATENCY_POINTS)?;
+        if self.scatter.len() != (self.scatter_population as usize).min(MAX_LATENCY_POINTS) {
+            return Err(ValidationError::Inconsistent {
+                field: "scatter",
+                reason: "must hold every qualifying request, or the most points when more qualify",
+            });
+        }
+        Ok(())
+    }
+}
+
 impl UsageGroups {
     fn validate(&self, field: &'static str) -> Result<(), ValidationError> {
         check_count(field, self.groups.len(), MAX_ANALYSIS_GROUPS)?;
+        validate_ttft(field, &self.ttft, self.groups.len())?;
         for group in &self.groups {
             if let UsageGroupKey::Value(value) = &group.key {
                 check_line(field, value, MAX_NAME_BYTES, true)?;
@@ -187,6 +302,8 @@ impl UsageAnalysis {
         self.roles.validate("roles")?;
         self.purposes.validate("purposes")?;
         check_count("models", self.models.models.len(), MAX_ANALYSIS_GROUPS)?;
+        validate_ttft("models", &self.models.ttft, self.models.models.len())?;
+        self.latency.validate()?;
         for model in &self.models.models {
             check_line("provider", &model.provider, MAX_NAME_BYTES, true)?;
             check_line("model", &model.model, MAX_NAME_BYTES, true)?;

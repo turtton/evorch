@@ -50,9 +50,10 @@ pub use usage::{
 };
 mod usage_analysis;
 pub use usage_analysis::{
-    GetUsageAnalysis, MAX_ANALYSIS_GROUPS, MAX_ANALYSIS_MATRIX_COLUMNS, MAX_ANALYSIS_MATRIX_ROWS,
-    MAX_ANALYSIS_SERIES, MAX_ANALYSIS_SERIES_DAYS, UsageAnalysis, UsageGroup, UsageGroupKey,
-    UsageGroups, UsageMatrix, UsageModelDays, UsageModelGroups,
+    GetUsageAnalysis, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_ANALYSIS_MATRIX_COLUMNS,
+    MAX_ANALYSIS_MATRIX_ROWS, MAX_ANALYSIS_SERIES, MAX_ANALYSIS_SERIES_DAYS, MAX_LATENCY_POINTS,
+    TtftQuantiles, UsageAnalysis, UsageDayLatency, UsageGroup, UsageGroupKey, UsageGroups,
+    UsageLatency, UsageMatrix, UsageModelDays, UsageModelGroups,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];
@@ -206,6 +207,11 @@ pub struct UsageTotals {
     pub ttft_sum_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ttft_count: u64,
+    /// Sum of the durations (ms) of the requests. Every request of the ledger has a duration
+    /// (a request that ended at once has a very short one), so the average is
+    /// `duration_sum_ms / requests`. A roll-up carries the same sum.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duration_sum_ms: u64,
     /// The same requests priced at today's prices. Only a read that prices them (the usage
     /// summary and the live usage) fills it; every other read leaves it out, never as zeros.
     #[serde(default, skip_serializing_if = "Option::is_none")]

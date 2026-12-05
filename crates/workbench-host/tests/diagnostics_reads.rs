@@ -1890,6 +1890,12 @@ fn a_row_names_the_thread_its_run_belongs_to_without_the_attribution_table() {
 /// | recent-5 | ledger-child (known only from the ledger, child of root-o) | p2 |
 /// | recent-6 | stray (no saved run, no parent: no thread owns it) | Unknown |
 fn canonical_world() -> World {
+    canonical_world_timed(|_| None)
+}
+
+/// [`canonical_world`] whose requests observed the first-token time `ttft` gives by request id
+/// (and a duration ten times as long).
+fn canonical_world_timed(ttft: impl Fn(&str) -> Option<u64>) -> World {
     let w = diagnostics_world_keeping(90);
     let writer = w.store.handle();
     let created = now_ns();
@@ -1906,16 +1912,24 @@ fn canonical_world() -> World {
         writer.upsert_run_context(&run).unwrap();
     }
     let at = now_ns();
-    let mut ledger_child = request_of("recent-5", Some("ledger-child"), Some(1.0), at);
+    let timed = |id: &str, run: Option<&str>| {
+        let mut one = request_of(id, run, Some(1.0), at);
+        if let Some(ms) = ttft(id) {
+            one.ttft_ms = Some(ms);
+            one.duration_ms = ms * 10;
+        }
+        one
+    };
+    let mut ledger_child = timed("recent-5", Some("ledger-child"));
     ledger_child.parent_run_id = Some("root-o".into());
     writer
         .record_usage_requests(vec![
-            request_of("recent-1", Some("root-1"), Some(1.0), at),
-            request_of("recent-2", Some("child-1"), Some(1.0), at),
-            request_of("recent-3", Some("root-o"), Some(1.0), at),
-            request_of("recent-4", None, Some(1.0), at),
+            timed("recent-1", Some("root-1")),
+            timed("recent-2", Some("child-1")),
+            timed("recent-3", Some("root-o")),
+            timed("recent-4", None),
             ledger_child,
-            request_of("recent-6", Some("stray"), Some(1.0), at),
+            timed("recent-6", Some("stray")),
         ])
         .unwrap();
     writer.flush_usage_now().unwrap();
@@ -2129,4 +2143,70 @@ fn a_named_thread_owns_the_last_ninety_days_in_the_analysis_with_or_without_a_fi
             None
         );
     }
+}
+
+// Given: a ledger whose requests observed first-token times of 100, 300, 500, 700 and 900 ms (one
+//        observed none), owned through the canonical run ownership
+// When: the analysis is read whole and under a project
+// Then: the percentiles rank the retained requests the filter counts, by nearest rank, for the
+//       period and for each thread; the scatter has one point per request with a duration
+#[test]
+fn the_analysis_ranks_the_retained_requests_the_filter_counts() {
+    use workbench_protocol::namespaces::diagnostics::{LatencyPoint, TtftQuantiles};
+    let w = canonical_world_timed(|id| match id {
+        "recent-1" => Some(100),
+        "recent-2" => Some(300),
+        "recent-3" => Some(500),
+        "recent-5" => Some(700),
+        "recent-6" => Some(900),
+        _ => None,
+    });
+    let quantiles = |samples, p50_ms, p95_ms| TtftQuantiles {
+        samples,
+        p50_ms,
+        p95_ms,
+    };
+    let all = analysed(&w, "latency-all", UsageFilter::default());
+    assert_eq!(all.latency.period, Some(quantiles(5, 500, 900)));
+    assert_eq!(all.totals.ttft_count, 5);
+    assert_eq!(all.latency.scatter_population, 5);
+    assert_eq!(all.latency.scatter.len(), 5);
+    assert!(all.latency.scatter.iter().all(|p| p.1 == p.0 * 10));
+    assert_eq!(all.latency.days.len(), 1);
+    assert_eq!(all.latency.days[0].ttft, quantiles(5, 500, 900));
+    let thread = |name: &str| {
+        let index = all
+            .threads
+            .groups
+            .iter()
+            .position(|group| group.key == UsageGroupKey::Value(name.to_owned()))
+            .expect("thread listed");
+        all.threads.ttft[index]
+    };
+    assert_eq!(thread("t"), Some(quantiles(2, 100, 300)));
+    assert_eq!(thread("other"), Some(quantiles(2, 500, 700)));
+    let unknown = all
+        .threads
+        .groups
+        .iter()
+        .position(|group| group.key == UsageGroupKey::Unknown)
+        .unwrap();
+    assert_eq!(
+        all.threads.ttft[unknown],
+        Some(quantiles(1, 900, 900)),
+        "the request of no thread, the one that observed nothing left out"
+    );
+    all.validate().expect("the analysis is within its bounds");
+
+    let under_p1 = analysed(
+        &w,
+        "latency-p1",
+        only(|f| f.project = ProjectId::new("p1").ok()),
+    );
+    assert_eq!(under_p1.latency.period, Some(quantiles(2, 100, 300)));
+    assert_eq!(
+        under_p1.latency.scatter,
+        [LatencyPoint(100, 1_000), LatencyPoint(300, 3_000)]
+    );
+    assert_eq!(under_p1.totals.ttft_count, 2);
 }

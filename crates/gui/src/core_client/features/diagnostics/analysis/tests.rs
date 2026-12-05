@@ -1,7 +1,7 @@
 use super::*;
 use workbench_protocol::namespaces::diagnostics::{
-    CurrentCost, UsageDay, UsageGroup, UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups,
-    UsageRange,
+    CurrentCost, LatencyPoint, TtftQuantiles, UsageDay, UsageDayLatency, UsageGroup, UsageLatency,
+    UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups, UsageRange,
 };
 
 fn totals(requests: u64, recorded: u64, current: u64) -> UsageTotals {
@@ -57,6 +57,7 @@ fn day(label: &str, totals: UsageTotals) -> UsageDay {
 fn groups(groups: Vec<UsageGroup>) -> UsageGroups {
     UsageGroups {
         groups,
+        ttft: Vec::new(),
         omitted: 0,
         omitted_totals: UsageTotals::default(),
     }
@@ -111,8 +112,12 @@ fn analysis() -> UsageAnalysis {
         totals: whole,
         days: vec![day("2026-10-14", first_day), day("2026-10-15", second_day)],
         days_omitted: 0,
-        providers: groups(vec![value("p", sum(&[&owned, &unowned]))]),
+        providers: UsageGroups {
+            ttft: vec![Some(quantiles(5, 400, 2_000))],
+            ..groups(vec![value("p", sum(&[&owned, &unowned]))])
+        },
         models: UsageModelGroups {
+            ttft: vec![Some(quantiles(2, 250, 250)), None, None, None, None, None],
             models,
             omitted: 0,
             omitted_totals: UsageTotals::default(),
@@ -144,8 +149,25 @@ fn analysis() -> UsageAnalysis {
             projects_omitted: 0,
             models_omitted: 0,
         },
+        latency: UsageLatency {
+            period: Some(quantiles(5, 400, 2_000)),
+            days: vec![UsageDayLatency {
+                day: "2026-10-14".into(),
+                ttft: quantiles(3, 300, 900),
+            }],
+            scatter_population: 2,
+            scatter: vec![LatencyPoint(100, 900), LatencyPoint(2_000, 7_000)],
+        },
         rolled_up_requests_excluded: 0,
         older_requests_excluded: 0,
+    }
+}
+
+fn quantiles(samples: u32, p50_ms: u32, p95_ms: u32) -> TtftQuantiles {
+    TtftQuantiles {
+        samples,
+        p50_ms,
+        p95_ms,
     }
 }
 
@@ -462,4 +484,141 @@ fn a_column_ranks_by_its_total_including_the_projects_that_are_not_rows() {
     data.matrix.projects_omitted = 1;
     let view = AnalysisData::new(data, CostBasis::Recorded).matrix_view(&names);
     assert_eq!(view.columns[0], "m2", "{:?}", view.columns);
+}
+
+fn p95s(rows: &[TableRow]) -> Vec<(String, Option<u64>)> {
+    rows.iter()
+        .map(|row| (row.label.clone(), row.cells.ttft_p95_ms))
+        .collect()
+}
+
+// Given: days where only some have a ranked request, and groups with and without one
+// Then: a day row, a group row and the Total row carry the p95 of their own requests and how many
+//       were ranked; a week or a month is blank (daily percentiles cannot be combined) and so is a
+//       group nothing was observed in; the Total is the period's, not the days' average
+#[test]
+fn the_table_reads_the_p95_of_a_day_a_group_and_the_period_and_blanks_what_cannot_be_ranked() {
+    let cache = Cache::default();
+    let names = Names(&cache);
+    let mut spread = analysis();
+    spread.days = vec![
+        day("2026-10-13", totals(1, 0, 0)),
+        day("2026-10-14", totals(2, 0, 0)),
+    ];
+    spread.latency.days = vec![UsageDayLatency {
+        day: "2026-10-14".into(),
+        ttft: quantiles(3, 300, 900),
+    }];
+    let data = AnalysisData::new(spread, CostBasis::Recorded);
+
+    let days = data.rows(Dimension::Day, &names);
+    assert_eq!(
+        p95s(&days),
+        [
+            ("2026-10-14".into(), Some(900)),
+            ("2026-10-13".into(), None)
+        ],
+        "a day nothing ranked is blank, not zero"
+    );
+    assert_eq!(days[0].cells.ttft_ranked, 3);
+    for dimension in [Dimension::Week, Dimension::Month] {
+        assert!(
+            data.rows(dimension, &names)
+                .iter()
+                .all(|row| row.cells.ttft_p95_ms.is_none()),
+            "{dimension:?} would have to combine daily percentiles"
+        );
+    }
+
+    let providers = data.rows(Dimension::Provider, &names);
+    assert_eq!(p95s(&providers), [("p".into(), Some(2_000))]);
+    let models = data.rows(Dimension::Model, &names);
+    let by_label: BTreeMap<_, _> = models
+        .iter()
+        .map(|row| (row.label.as_str(), row.cells.ttft_p95_ms))
+        .collect();
+    assert_eq!(by_label["m1"], Some(250));
+    assert_eq!(
+        by_label["m2"], None,
+        "no request of m2 observed a first token"
+    );
+    let children = &data.rows(Dimension::Provider, &names)[0].children;
+    assert_eq!(
+        children
+            .iter()
+            .filter_map(|(_, cells)| cells.ttft_p95_ms)
+            .collect::<Vec<_>>(),
+        [250],
+        "a provider's models carry their own p95"
+    );
+
+    let total = data.total_cells();
+    assert_eq!((total.ttft_p95_ms, total.ttft_ranked), (Some(2_000), 5));
+    let average_of_days = (900 + 2_000) / 2;
+    assert_ne!(total.ttft_p95_ms, Some(average_of_days));
+}
+
+// Given: more first-token observations than the percentiles rank, and a week grouping
+// Then: the notes say that the rest are in rolled-up days and that a week has no p95
+#[test]
+fn the_p95_notes_say_what_is_not_ranked() {
+    let mut data = analysis();
+    data.totals.ttft_count = 5;
+    let data = AnalysisData::new(data, CostBasis::Recorded);
+    assert_eq!(data.unranked_observations(), None, "all five are ranked");
+    assert_eq!(data.p95_note(Dimension::Day), None);
+    assert!(
+        data.p95_note(Dimension::Week)
+            .is_some_and(|note| note.contains("weeks and months"))
+    );
+
+    let mut older = analysis();
+    older.totals.ttft_count = 12;
+    let data = AnalysisData::new(older, CostBasis::Recorded);
+    assert_eq!(data.unranked_observations(), Some(7));
+    let note = data.p95_note(Dimension::Provider).unwrap();
+    assert!(
+        note.contains("7 more observations are in rolled-up days"),
+        "{note}"
+    );
+}
+
+// Given: days where only one was ranked / Then: the chart's series follows the days of the other
+// charts, a gap where nothing was ranked
+#[test]
+fn the_day_percentiles_follow_the_charts_days_with_gaps() {
+    let mut spread = analysis();
+    spread.days = vec![
+        day("2026-10-14", totals(1, 0, 0)),
+        day("2026-10-16", totals(1, 0, 0)),
+    ];
+    spread.latency.days = vec![UsageDayLatency {
+        day: "2026-10-16".into(),
+        ttft: quantiles(4, 200, 700),
+    }];
+    spread.to_day = "2026-10-16".into();
+    let data = AnalysisData::new(spread, CostBasis::Recorded);
+    assert_eq!(
+        data.day_quantiles(),
+        [
+            None,
+            None,
+            Some(Quantiles {
+                samples: 4,
+                p50_ms: 200,
+                p95_ms: 700
+            })
+        ],
+        "the day without a request between them is a gap too"
+    );
+}
+
+#[test]
+fn the_scatter_says_how_much_of_the_population_it_draws() {
+    assert_eq!(scatter_caption(3, 3), "All 3 requests drawn.");
+    let caption = scatter_caption(2_000, 6_005);
+    assert!(
+        caption.starts_with("2000 of 6005 requests drawn") && caption.contains("rank all of them"),
+        "{caption}"
+    );
 }

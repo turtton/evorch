@@ -92,6 +92,12 @@ pub(super) fn cells_on(totals: &UsageTotals, basis: CostBasis) -> UsageCells {
         cost_unknown,
         ttft_ms: totals.ttft_sum_ms.checked_div(totals.ttft_count),
         ttft_count: totals.ttft_count,
+        duration_ms: totals
+            .duration_sum_ms
+            .checked_div(totals.requests)
+            .filter(|_| totals.duration_sum_ms > 0),
+        ttft_p95_ms: None,
+        ttft_ranked: 0,
     }
 }
 
@@ -108,6 +114,7 @@ pub(super) fn add(into: &mut UsageTotals, other: &UsageTotals) {
     into.unreported_requests += other.unreported_requests;
     into.ttft_sum_ms += other.ttft_sum_ms;
     into.ttft_count += other.ttft_count;
+    into.duration_sum_ms += other.duration_sum_ms;
     if let Some(current) = &other.current {
         let into = into.current.get_or_insert_default();
         into.cost_micro_usd += current.cost_micro_usd;
@@ -154,6 +161,7 @@ pub(super) fn subtract(from: &UsageTotals, part: &UsageTotals) -> UsageTotals {
             .saturating_sub(part.unreported_requests),
         ttft_sum_ms: from.ttft_sum_ms.saturating_sub(part.ttft_sum_ms),
         ttft_count: from.ttft_count.saturating_sub(part.ttft_count),
+        duration_sum_ms: from.duration_sum_ms.saturating_sub(part.duration_sum_ms),
         current: from
             .current
             .as_ref()
@@ -593,19 +601,32 @@ mod tests {
             requests: 5,
             ttft_sum_ms: 3_000,
             ttft_count: 4,
+            duration_sum_ms: 20_000,
             ..Default::default()
         };
         let mean = cells(&observed);
         assert_eq!((mean.ttft_ms, mean.ttft_count), (Some(750), 4));
+        assert_eq!(
+            mean.duration_ms,
+            Some(4_000),
+            "the mean duration is over every request"
+        );
         let none = cells(&UsageTotals {
             requests: 5,
             ..Default::default()
         });
         assert_eq!(none.ttft_ms, None, "no observation is not zero");
+        assert_eq!(none.duration_ms, None, "no recorded duration is not 0 ms");
+        assert_eq!(
+            cells(&UsageTotals::default()).duration_ms,
+            None,
+            "no request is no mean"
+        );
         // The two parts of a split add up to the whole, whatever the basis.
         let mut whole = observed.clone();
         add(&mut whole, &observed);
         assert_eq!((whole.ttft_sum_ms, whole.ttft_count), (6_000, 8));
+        assert_eq!(whole.duration_sum_ms, 40_000);
         let rest = subtract(&whole, &observed);
         assert_eq!(rest, observed);
     }

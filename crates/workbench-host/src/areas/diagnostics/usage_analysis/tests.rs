@@ -4,7 +4,9 @@ use super::*;
 use crate::areas::diagnostics::{UsageSummary, reduce};
 use config::{ModelEntryConfig, ProviderProfileConfig};
 use storage::usage::{UsageRequestRecord, UsageStatus};
-use workbench_protocol::namespaces::diagnostics::{CurrentCost, MAX_ANALYSIS_GROUPS};
+use workbench_protocol::namespaces::diagnostics::{
+    CurrentCost, LatencyPoint, MAX_ANALYSIS_GROUPS, MAX_LATENCY_POINTS, UsageDayLatency,
+};
 
 const TODAY: &str = "2026-01-07";
 
@@ -224,6 +226,7 @@ fn every_dimension_adds_up_to_the_totals_of_the_summary() {
                 totals: model.totals.clone(),
             })
             .collect(),
+        ttft: Vec::new(),
         omitted: analysis.models.omitted,
         omitted_totals: analysis.models.omitted_totals.clone(),
     };
@@ -415,7 +418,8 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
     let models: Vec<String> = (0..60).map(|n| long("model", n)).collect();
     let mut requests = Vec::new();
     for back in 0..400_u32 {
-        let day = format!("2025-{:02}-{:02}", 1 + back / 28 % 12, 1 + back % 28);
+        // 400 different days, as many as the wire lists.
+        let day = day_label(day_number("2026-01-07").unwrap() - i64::from(back));
         for (index, model) in models.iter().enumerate() {
             let n = (back as usize * 7 + index) % 100;
             let mut one = request(&Row {
@@ -426,6 +430,12 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
                 role: None,
                 recorded_micro_usd: 1_000 + ((index * 37) % 61) as u64 * 1_000,
             });
+            // Every request is a distinct scatter point of the widest width, so that the
+            // percentiles of the days and of the groups, and the 2,000 points, are all at
+            // their longest.
+            one.record.request_id = format!("request-{back}-{index}");
+            one.record.ttft_ms = Some(4_000_000_000 + (back as u64 * 61 + index as u64) % 100_000);
+            one.record.duration_ms = 4_200_000_000 + (back as u64 * 59 + index as u64) % 90_000;
             one.project_id = Some(long("project", n));
             one.thread_id = Some(long("thread", n));
             one.record.role = Some(long("role", n));
@@ -447,7 +457,9 @@ fn widest() -> (Vec<UsageRequestRow>, Vec<UsageDailyRow>) {
 }
 
 // Given: the widest question / When: its answer is framed as the core sends it
-// Then: it fits the default frame, so no client is disconnected by a large ledger
+// Then: it fits the default frame, so no client is disconnected by a large ledger. It has the
+//       full scatter (2,000 points), a percentile entry for each of 400 days and for every
+//       listed group, and durations as long as the first-token times.
 #[test]
 fn the_widest_answer_fits_one_wire_frame() {
     use workbench_protocol::{
@@ -470,6 +482,20 @@ fn the_widest_answer_fits_one_wire_frame() {
         &Resolved::all(),
     );
     analysis.validate().unwrap();
+    assert_eq!(analysis.latency.scatter.len(), MAX_LATENCY_POINTS);
+    assert_eq!(analysis.days.len(), 400);
+    assert_eq!(analysis.latency.days.len(), 400);
+    assert!(analysis.latency.period.is_some());
+    for dimension in [
+        &analysis.providers,
+        &analysis.projects,
+        &analysis.threads,
+        &analysis.roles,
+        &analysis.purposes,
+    ] {
+        assert_eq!(dimension.ttft.len(), dimension.groups.len());
+    }
+    assert_eq!(analysis.models.ttft.len(), analysis.models.models.len());
     let frame = ServerFrame::Reply(ReplyEnvelope {
         request_id: RequestId::new("request").unwrap(),
         result: ReplyResult::Success(ReplyPayload::Query(QueryReply::Diagnostics(
@@ -577,4 +603,177 @@ fn the_series_cover_the_newest_days_and_lead_by_what_those_days_hold() {
         );
     }
     analysis.validate().unwrap();
+}
+
+fn timed(id: &str, day: &str, model: &str, ttft: Option<u64>, duration: u64) -> UsageRequestRow {
+    let mut one = request(&Row {
+        day,
+        model,
+        project: Some("p1"),
+        thread: Some("t1"),
+        role: Some("worker"),
+        recorded_micro_usd: 1_000,
+    });
+    one.record.request_id = id.into();
+    one.record.ttft_ms = ttft;
+    one.record.duration_ms = duration;
+    one
+}
+
+fn quantiles_of(samples: u32, p50_ms: u32, p95_ms: u32) -> TtftQuantiles {
+    TtftQuantiles {
+        samples,
+        p50_ms,
+        p95_ms,
+    }
+}
+
+// Given: a calm day of 100 requests and a bad day of 10 slow ones
+// When: it is analysed
+// Then: each day has its own nearest-rank percentiles, the period's p95 is the 105th of all 110
+//       requests (a slow one), not the average of the two daily p95s, and the daily rows
+//       (which keep no request) add nothing to the sample count
+#[test]
+fn the_period_percentile_is_ranked_over_all_requests_not_averaged_from_the_days() {
+    let mut requests: Vec<UsageRequestRow> = (1..=100)
+        .map(|n| timed(&format!("calm-{n}"), "2026-01-06", "m-a", Some(n), 1_000))
+        .collect();
+    requests.extend((0..10).map(|n| {
+        timed(
+            &format!("bad-{n}"),
+            "2026-01-07",
+            "m-a",
+            Some(10_000 + n),
+            20_000,
+        )
+    }));
+    let daily = [rolled_up("2026-01-02", "m-a", Some("p1"), Some("worker"))];
+    let (analysis, _) = read(&requests, &daily);
+    let latency = &analysis.latency;
+    assert_eq!(
+        latency.days,
+        vec![
+            UsageDayLatency {
+                day: "2026-01-06".into(),
+                ttft: quantiles_of(100, 50, 95),
+            },
+            UsageDayLatency {
+                day: "2026-01-07".into(),
+                ttft: quantiles_of(10, 10_004, 10_009),
+            },
+        ],
+        "the rolled-up day has no request to rank"
+    );
+    // Of the sorted 110 values, rank 105 (= ceil(0.95 * 110)) is the 5th slow request.
+    assert_eq!(latency.period, Some(quantiles_of(110, 55, 10_004)));
+    let average_of_days = (95 + 10_009) / 2;
+    assert_ne!(latency.period.unwrap().p95_ms, average_of_days);
+    assert_eq!(
+        analysis.totals.ttft_count,
+        110 + 10,
+        "the observation count includes the rolled-up day; the percentile sample does not"
+    );
+    analysis.validate().unwrap();
+}
+
+// Given: requests that observed no first-token time, and one that did
+// Then: without an observation there is no percentile (not zero), and with one that single
+//       observation is every percentile
+#[test]
+fn no_observation_has_no_percentile_and_one_is_all_of_them() {
+    let none = analysed_all(&[
+        timed("a", TODAY, "m-a", None, 500),
+        timed("b", TODAY, "m-a", None, 700),
+    ]);
+    assert_eq!(none.latency.period, None);
+    assert!(none.latency.days.is_empty());
+    assert!(
+        none.providers.ttft.is_empty() && none.models.ttft.is_empty(),
+        "no list of nones when nothing was observed"
+    );
+    assert_eq!(none.latency.scatter_population, 0);
+    assert!(none.latency.scatter.is_empty());
+    assert_eq!(none.totals.ttft_count, 0);
+    none.validate().unwrap();
+
+    let one = analysed_all(&[
+        timed("a", TODAY, "m-a", None, 500),
+        timed("b", TODAY, "m-a", Some(730), 900),
+    ]);
+    assert_eq!(one.latency.period, Some(quantiles_of(1, 730, 730)));
+    assert_eq!(one.latency.days.len(), 1);
+    assert_eq!(one.latency.scatter, vec![LatencyPoint(730, 900)]);
+    one.validate().unwrap();
+}
+
+// Given: two models with different first-token times, one of them with no observation at all
+// Then: every listed group has the percentiles of its own requests, in the order of the list,
+//       and the group without one has none
+#[test]
+fn a_group_has_the_percentiles_of_its_own_requests_in_the_order_it_is_listed() {
+    let mut requests: Vec<UsageRequestRow> = (1..=20)
+        .map(|n| timed(&format!("a-{n}"), TODAY, "m-a", Some(n * 10), 1_000))
+        .collect();
+    requests.extend((1..=4).map(|n| timed(&format!("b-{n}"), TODAY, "m-b", None, 1_000)));
+    let analysis = analysed_all(&requests);
+    assert_eq!(analysis.models.ttft.len(), analysis.models.models.len());
+    for (model, ttft) in analysis.models.models.iter().zip(&analysis.models.ttft) {
+        let expected = (model.model == "m-a").then(|| quantiles_of(20, 100, 190));
+        assert_eq!(*ttft, expected, "{}", model.model);
+    }
+    for dimension in [
+        &analysis.providers,
+        &analysis.projects,
+        &analysis.threads,
+        &analysis.roles,
+    ] {
+        assert_eq!(dimension.ttft, vec![Some(quantiles_of(20, 100, 190))]);
+    }
+    analysis.validate().unwrap();
+}
+
+// Given: more qualifying requests than the scatter holds
+// Then: it holds exactly the bound, says how many qualified, is the same set whichever order
+//       the rows were read in, and a request without a duration is not a point; the percentiles
+//       still rank every request, not the drawn ones
+#[test]
+fn the_scatter_is_bounded_deterministic_and_does_not_decide_the_percentiles() {
+    let total = 3 * MAX_LATENCY_POINTS as u64 + 5;
+    let mut requests: Vec<UsageRequestRow> = (1..=total)
+        .map(|n| timed(&format!("r-{n}"), TODAY, "m-a", Some(n), n + 10))
+        .collect();
+    requests.push(timed("no-duration", TODAY, "m-a", Some(5), 0));
+    let forward = analysed_all(&requests);
+    requests.reverse();
+    let backward = analysed_all(&requests);
+    let latency = &forward.latency;
+    assert_eq!(latency.scatter_population as u64, total);
+    assert_eq!(latency.scatter.len(), MAX_LATENCY_POINTS);
+    assert_eq!(latency.scatter, backward.latency.scatter);
+    assert!(
+        latency
+            .scatter
+            .windows(2)
+            .all(|pair| pair[0].0 <= pair[1].0),
+        "ascending"
+    );
+    assert!(latency.scatter.iter().all(|point| point.1 == point.0 + 10));
+    assert_eq!(latency.period.unwrap().samples as u64, total + 1);
+    assert_eq!(latency.period, backward.latency.period);
+    // Nearest rank over all of them: ceil(0.95 * 6006) = 5706, and the lone 5 ms request
+    // (no duration) is the smallest value, so it shifts every rank by one.
+    assert_eq!(latency.period.unwrap().p95_ms as u64, 5_706 - 1);
+    forward.validate().unwrap();
+}
+
+// Given: retained requests only / Then: the percentiles rank exactly the requests whose
+// first-token time the totals count, so the figures describe the same population
+#[test]
+fn the_ranked_requests_are_the_ones_the_totals_count() {
+    let (requests, _) = mixed();
+    let (analysis, _) = read(&requests, &[]);
+    assert_eq!(
+        u64::from(analysis.latency.period.unwrap().samples),
+        analysis.totals.ttft_count
+    );
 }

@@ -605,6 +605,7 @@ fn add_request(totals: &mut UsageTotals, row: &UsageRequestRow) {
         totals.ttft_sum_ms += ttft;
         totals.ttft_count += 1;
     }
+    totals.duration_sum_ms += record.duration_ms;
 }
 
 fn add_daily(totals: &mut UsageTotals, row: &UsageDailyRow) {
@@ -623,6 +624,7 @@ fn add_daily(totals: &mut UsageTotals, row: &UsageDailyRow) {
     totals.unreported_requests += row.unreported_count;
     totals.ttft_sum_ms += row.ttft_sum_ms;
     totals.ttft_count += row.ttft_count;
+    totals.duration_sum_ms += row.duration_sum_ms;
 }
 
 fn merge(into: &mut UsageTotals, from: &UsageTotals) {
@@ -638,6 +640,7 @@ fn merge(into: &mut UsageTotals, from: &UsageTotals) {
     into.unreported_requests += from.unreported_requests;
     into.ttft_sum_ms += from.ttft_sum_ms;
     into.ttft_count += from.ttft_count;
+    into.duration_sum_ms += from.duration_sum_ms;
     if let Some(current) = &from.current {
         let into = into.current.get_or_insert_default();
         into.cost_micro_usd += current.cost_micro_usd;

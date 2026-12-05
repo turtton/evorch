@@ -330,7 +330,9 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
             "providers": groups, "projects": groups, "threads": groups, "roles": groups,
             "purposes": groups,
             "models": {"models": [], "omitted": 0, "omitted_totals": totals},
-            "model_days": [], "model_days_from": "", "matrix": {"projects": ["unknown"], "models": [],
+            "model_days": [], "model_days_from": "",
+            "latency": {"period": null, "days": [], "scatter_population": 0, "scatter": []},
+            "matrix": {"projects": ["unknown"], "models": [],
                 "cells": [totals], "other_projects": [],
                 "projects_omitted": 0, "models_omitted": 0}}))
         .unwrap()
@@ -383,4 +385,81 @@ fn an_analysis_is_bounded_and_its_matrix_keeps_its_shape() {
     let mut long = analysis();
     long.projects.groups = vec![group(UsageGroupKey::Value("p".repeat(10_000)))];
     assert!(long.validate().is_err());
+}
+
+#[test]
+fn the_latency_of_an_analysis_keeps_its_shape_and_its_bounds() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::diagnostics::{
+        LatencyPoint, MAX_LATENCY_POINTS, TtftQuantiles, UsageAnalysis, UsageDayLatency,
+    };
+
+    let totals = json!({"requests": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+        "recorded_cost_micro_usd": 0, "unpriced_tokens": 0, "unreported_requests": 0});
+    let groups = json!({"groups": [], "omitted": 0, "omitted_totals": totals});
+    let analysis = || -> UsageAnalysis {
+        serde_json::from_value(json!({
+            "range": "today", "from_day": "2026-01-07", "to_day": "2026-01-07",
+            "totals": totals, "days": [], "days_omitted": 0,
+            "providers": groups, "projects": groups, "threads": groups, "roles": groups,
+            "purposes": groups,
+            "models": {"models": [], "omitted": 0, "omitted_totals": totals},
+            "model_days": [], "model_days_from": "",
+            "latency": {"period": null, "days": [], "scatter_population": 0, "scatter": []},
+            "matrix": {"projects": [], "models": [], "cells": [], "other_projects": [],
+                "projects_omitted": 0, "models_omitted": 0}}))
+        .unwrap()
+    };
+    let quantiles = |samples, p50_ms, p95_ms| TtftQuantiles {
+        samples,
+        p50_ms,
+        p95_ms,
+    };
+    analysis().validate().unwrap();
+
+    // The scatter is a list of `[ttft_ms, duration_ms]` pairs, and the percentiles of a day
+    // are an object: the shape the golden file and the client read.
+    let mut shaped = analysis();
+    shaped.latency.period = Some(quantiles(3, 100, 900));
+    shaped.latency.days = vec![UsageDayLatency {
+        day: "2026-01-07".into(),
+        ttft: quantiles(3, 100, 900),
+    }];
+    shaped.latency.scatter_population = 2;
+    shaped.latency.scatter = vec![LatencyPoint(120, 800), LatencyPoint(950, 4_000)];
+    shaped.validate().unwrap();
+    let wire = serde_json::to_value(&shaped.latency).unwrap();
+    assert_eq!(wire["scatter"], json!([[120, 800], [950, 4000]]));
+    assert_eq!(
+        wire["period"],
+        json!({"samples": 3, "p50_ms": 100, "p95_ms": 900})
+    );
+
+    let mut zero = shaped.clone();
+    zero.latency.period = Some(quantiles(0, 0, 0));
+    assert!(zero.validate().is_err(), "a percentile ranks a request");
+    let mut inverted = shaped.clone();
+    inverted.latency.days[0].ttft = quantiles(3, 900, 100);
+    assert!(inverted.validate().is_err(), "p50 does not exceed p95");
+
+    let mut counted = shaped.clone();
+    counted.latency.scatter_population = 5;
+    assert!(
+        counted.validate().is_err(),
+        "the scatter holds every qualifying request while the population is within the bound"
+    );
+    let mut full = analysis();
+    full.latency.scatter_population = 10_000;
+    full.latency.scatter = vec![LatencyPoint(1, 2); MAX_LATENCY_POINTS];
+    full.validate().unwrap();
+    full.latency.scatter.push(LatencyPoint(1, 2));
+    assert!(full.validate().is_err(), "at most 2,000 points");
+
+    let mut listed = analysis();
+    listed.threads.ttft = vec![Some(quantiles(1, 1, 1))];
+    assert!(
+        listed.validate().is_err(),
+        "one entry per listed group, or none at all"
+    );
 }
