@@ -887,6 +887,79 @@ test(
   { dom: true },
 );
 
+test(
+  "a root that starts after the thread was opened, or replaces the old one, is the one the stop button stops",
+  async () => {
+    const store = createStore();
+    const summary = { id: "t1", project: "p1", state: "running", title: "t", updated_at: "0", revision: "1" };
+    // What the core holds as the thread's root: none yet, then the first root, then its successor.
+    let coreRoot = null;
+    store.setThreadView({ summary, root_run: coreRoot, queued_follow_ups: 0 }, store.mark());
+    const sent = [];
+    const ctx = {
+      store,
+      api: {
+        query: async (kind) =>
+          kind === "get_thread"
+            ? { ok: true, value: { summary, root_run: coreRoot, queued_follow_ups: 0 } }
+            : { ok: true, value: { items: [], snapshot_revision: "1" } },
+        sendCommand: async (body) => {
+          sent.push(body.payload.payload.payload);
+          return { ok: true, value: {} };
+        },
+      },
+      queryInto: async () => ({ ok: true, value: { items: [] } }),
+      setTitle() {},
+      setBack() {},
+      maxBodyChunk: () => 65536,
+    };
+    const view = threadView(ctx, "t1");
+    document.body.append(view.el);
+    const stop = view.el.querySelector('button[aria-label="このスレッドの実行を停止"]');
+    const enabled = () =>
+      new Promise((resolve) => {
+        if (!stop.disabled) return resolve();
+        const observer = new MutationObserver(() => {
+          if (stop.disabled) return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(stop, { attributes: true, attributeFilter: ["disabled"] });
+      });
+    const started = (run) => {
+      view.onChange(store.applyEvent({ type: "run_changed", payload: { run } }));
+    };
+    try {
+      // The thread has no root yet: there is nothing to name, so the button cannot send.
+      assert(stop.disabled, "no root to stop yet");
+
+      // The first root starts: the page is not opened again, and the Stop names that root.
+      coreRoot = "r1";
+      started(stopRun("r1", "running"));
+      await enabled();
+      stop.click();
+      stop.click();
+      eq(sent, [{ thread: "t1", expected_root: "r1", expected: { type: "root_only" } }]);
+
+      // Armed for the first root, which is then replaced: the press made after is not its confirmation.
+      stop.click();
+      coreRoot = "r2";
+      started(stopRun("r1", "done"));
+      started(stopRun("r2", "running"));
+      await enabled();
+      stop.click();
+      eq(sent.length, 1, "the arming of the old root does not confirm the new one");
+      stop.click();
+      eq(sent[1], { thread: "t1", expected_root: "r2", expected: { type: "root_only" } });
+      eq(sent.length, 2);
+    } finally {
+      view.destroy();
+      view.el.remove();
+    }
+  },
+  { dom: true },
+);
+
 // ---- reread ----------------------------------------------------------------
 
 /** A clock and timers the test advances by hand. */

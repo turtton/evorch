@@ -213,7 +213,7 @@ export function createStore() {
         case "run_changed":
           clock += 1;
           write("runs", p.run.id, p.run, clock);
-          change = { type: "run", thread: p.run.thread };
+          change = { type: "run", thread: p.run.thread, run: p.run.id };
           break;
         case "question_changed":
           clock += 1;

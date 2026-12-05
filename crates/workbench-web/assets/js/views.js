@@ -505,6 +505,9 @@ export function threadView(ctx, threadId) {
   /** Reading this thread's runs: "loading", "complete" or a failure. */
   let runsLoad = { state: "loading" };
   let runsGeneration = 0;
+  // Set while the thread view is read again because a root run of another identity started.
+  let rootReread = false;
+  let rootRereadFor = null;
   /** The role was chosen by the person or determined from the root run. */
   let roleTouched = false;
   let roleDetermined = false;
@@ -1193,6 +1196,31 @@ export function threadView(ctx, threadId) {
     if (history) requestReread();
   }
 
+  /**
+   * A root run of this thread that is not the one the thread view names has started (the first
+   * root, or a new one in place of the old): the view is read again, since neither a thread nor
+   * a run event says which root the core now means. A Stop armed for the old root is not
+   * confirmed by a press made after this.
+   */
+  function followRoot(runId) {
+    const run = ctx.store.state.runs.get(runId);
+    const known = ctx.store.state.threadViews.get(threadId);
+    if (!run || run.parent_run || !known || known.root_run === runId) return;
+    stop.disarm();
+    // One read at a time; a root that starts while it is in flight is looked at when it ends.
+    if (rootReread) {
+      rootRereadFor = runId;
+      return;
+    }
+    rootReread = true;
+    loadThread().finally(() => {
+      rootReread = false;
+      const next = rootRereadFor;
+      rootRereadFor = null;
+      if (next) followRoot(next);
+    });
+  }
+
   async function loadThread() {
     const issued = ctx.store.mark();
     const result = await ctx.api.query("get_thread", { thread: threadId });
@@ -1250,6 +1278,9 @@ export function threadView(ctx, threadId) {
           break;
         case "receipt":
           if (change.receipt.thread === threadId) renderOutbox();
+          break;
+        case "run":
+          if (change.thread === threadId) followRoot(change.run);
           break;
         default:
           break;

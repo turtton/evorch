@@ -389,8 +389,20 @@ async fn a_stop_refused_for_a_changed_target_leaves_the_restart_preparation_alon
         host.runtime.inspect_agent(target).unwrap().phase,
         event_bus::AgentRunPhase::Waiting
     );
-    core.cancel(id).unwrap();
+    // Once sealing has begun a Stop cancels the preparation, unless it is refused first: a
+    // refused one reaches neither the restore gate nor the terminal dispatch that would do it.
     drop(producer);
+    core.wait_sealed(id).await.unwrap();
+    let sealed = core.snapshot();
+    assert_eq!(sealed.id, Some(id));
+    let refused = host.runtime.stop_subtree_observed(target, &[queued]);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::StopTargetChanged { run_id }) if run_id == target
+    ));
+    assert_eq!(core.snapshot().id, Some(id));
+    assert_eq!(core.snapshot().phase, sealed.phase);
+    core.cancel(id).unwrap();
     host.runtime.stop(target, StopScope::SelfOnly).unwrap();
     assert_eq!(
         host.runtime.wait(target).await.unwrap(),

@@ -207,16 +207,62 @@ async fn stage2_after_stage1_stops_remaining_descendants() {
     );
 }
 
+/// Until `run` is in `phase`: the phase it holds now, or the event that brings it. The
+/// subscription precedes the read of the current phase, so no transition falls between them.
+async fn reach(runtime: &AgentRuntime, run: RunId, phase: AgentRunPhase) {
+    let mut events = runtime.event_bus().subscribe();
+    if runtime
+        .inspect_agent(run)
+        .is_ok_and(|agent| agent.phase == phase)
+    {
+        return;
+    }
+    let id = run.to_string();
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == id
+            && to == phase
+        {
+            return;
+        }
+    }
+}
+
+/// Until `run` is terminal, as the phase `runtime.wait` reports.
+async fn ended(runtime: &AgentRuntime, run: RunId, phase: AgentRunPhase) {
+    assert_eq!(runtime.wait(run).await.unwrap(), phase);
+}
+
 #[tokio::test]
 async fn observed_subtree_stop_refuses_any_other_live_set_and_stops_nothing() {
     let fixture = Fixture::new().await;
-    let (parent, child) = fixture.start().await;
+    let runtime = &fixture.runtime;
+    // A live root that stays between turns, and a child of it whose turn the fixture holds.
+    fixture
+        .model
+        .add_keyed("ROOT", [Ok(text_response("ready", FinishReason::Stop))])
+        .await;
+    let parent = runtime.delegate_background(
+        Role::Orchestrator,
+        "ROOT".into(),
+        RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    );
+    reach(runtime, parent, AgentRunPhase::Waiting).await;
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "CHILD", RunConfig::default())
+        .unwrap();
+    reach(runtime, child, AgentRunPhase::Running).await;
     // An unrelated live run of the same count as the shown set (one).
     fixture
         .model
         .add_keyed("OTHER", [Ok(text_response("ready", FinishReason::Stop))])
         .await;
-    let other = fixture.runtime.delegate_background(
+    let other = runtime.delegate_background(
         Role::Worker,
         "OTHER".into(),
         RunConfig {
@@ -225,6 +271,7 @@ async fn observed_subtree_stop_refuses_any_other_live_set_and_stops_nothing() {
             ..Default::default()
         },
     );
+    reach(runtime, other, AgentRunPhase::Waiting).await;
     let refused = |result: Result<(), runtime::RuntimeError>| {
         assert!(
             matches!(
@@ -237,7 +284,7 @@ async fn observed_subtree_stop_refuses_any_other_live_set_and_stops_nothing() {
     // The root is still live: a Stop shown as "subagents only" is not this one.
     refused(fixture.runtime.stop_subtree_observed(parent, &[child]));
     fixture.runtime.stop(parent, StopScope::SelfOnly).unwrap();
-    fixture.wait(parent, AgentRunPhase::Stopped).await;
+    ended(runtime, parent, AgentRunPhase::Stopped).await;
     // Same count, another run; empty; and a superset of the live set.
     refused(fixture.runtime.stop_subtree_observed(parent, &[other]));
     refused(fixture.runtime.stop_subtree_observed(parent, &[]));
@@ -256,13 +303,13 @@ async fn observed_subtree_stop_refuses_any_other_live_set_and_stops_nothing() {
         .runtime
         .stop_subtree_observed(parent, &[child])
         .unwrap();
-    fixture.wait(child, AgentRunPhase::Stopped).await;
+    ended(runtime, child, AgentRunPhase::Stopped).await;
     assert_ne!(
         fixture.runtime.inspect_agent(other).unwrap().phase,
         AgentRunPhase::Stopped
     );
     fixture.runtime.stop(other, StopScope::SelfOnly).unwrap();
-    fixture.wait(other, AgentRunPhase::Stopped).await;
+    ended(runtime, other, AgentRunPhase::Stopped).await;
 }
 
 #[tokio::test]

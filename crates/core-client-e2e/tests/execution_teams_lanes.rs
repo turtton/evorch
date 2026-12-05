@@ -2728,10 +2728,32 @@ struct Tree {
     other: runtime::RunId,
 }
 
+/// Until `run` is in `phase`: the phase it holds now, or the event that brings it (the
+/// subscription precedes the read, so no transition falls between them).
+async fn reached(runtime: &runtime::AgentRuntime, run: runtime::RunId, phase: AgentRunPhase) {
+    let mut events = runtime.event_bus().subscribe();
+    if runtime
+        .inspect_agent(run)
+        .is_ok_and(|agent| agent.phase == phase)
+    {
+        return;
+    }
+    let id = run.to_string();
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == id
+            && to == phase
+        {
+            return;
+        }
+    }
+}
+
 async fn running_tree(world: &World) -> Tree {
     world.model.1.send_replace(false);
     let other = start_chat(&world.backend, &world.project, "other");
-    running(&world.boot.runtime, other).await;
+    reached(&world.boot.runtime, other, AgentRunPhase::Running).await;
     let config = || runtime::RunConfig {
         project_root: Some(world._dir.path().canonicalize().unwrap()),
         ..Default::default()
@@ -2746,8 +2768,8 @@ async fn running_tree(world: &World) -> Tree {
         .runtime
         .delegate_background_as_child(child, runtime::Role::Worker, "grandchild", config())
         .unwrap();
-    running(&world.boot.runtime, child).await;
-    running(&world.boot.runtime, grandchild).await;
+    reached(&world.boot.runtime, child, AgentRunPhase::Running).await;
+    reached(&world.boot.runtime, grandchild, AgentRunPhase::Running).await;
     cached(&world.shared, &[child, grandchild, other]).await;
     Tree {
         child,
