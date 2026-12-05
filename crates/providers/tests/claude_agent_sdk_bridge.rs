@@ -1034,6 +1034,20 @@ async fn an_unrepresentable_catalog_is_refused_at_start() {
 
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_cannot_opt_out_of_a_saved_snapshot() {
+    // Only a resume has a saved system prompt and catalog to opt out of: the bridge refuses the
+    // start before the CLI is launched, and nothing of the sandbox stays behind.
+    let result = rig_with(|config| config.system_snapshot = false).await;
+    let Err((BridgeError::Fatal { code, message, .. }, ledger)) = result else {
+        panic!("a fresh start without a snapshot must be refused");
+    };
+    assert_eq!(code, "protocol");
+    assert!(message.contains("system_snapshot"), "{message}");
+    assert_ledger_clean(&ledger).await;
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_bubblewrap_refuses_to_start_and_spawns_nothing() {
     let result =
         rig_with(|config| config.bwrap_program = Some(PathBuf::from("/nonexistent/bwrap"))).await;

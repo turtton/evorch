@@ -450,6 +450,9 @@ pub mod diagnostic_codes {
     pub const DELEGATION_RETRACTED: &str = "DelegationRetracted";
     /// No verified provider is available for execution.
     pub const PROVIDER_UNAVAILABLE: &str = "ProviderUnavailable";
+    /// The Claude Agent SDK backend continued a run's session across a boundary (a restart that
+    /// changed the tool catalog): which boundary, and what changed. Record-only; the run goes on.
+    pub const PROVIDER_SESSION_BOUNDARY: &str = "ProviderSessionBoundary";
     /// A provider sent a model on wire settings other than requested: the role's
     /// reasoning effort was not applied, or the model's route was guessed because
     /// the account catalog did not provide it.
@@ -607,6 +610,7 @@ pub mod diagnostic_codes {
         IDENTICAL_TOOL_CALLS,
         DELEGATION_RETRACTED,
         PROVIDER_UNAVAILABLE,
+        PROVIDER_SESSION_BOUNDARY,
         PROVIDER_MODEL_ROUTE,
         CURSOR_TOOL_OBSERVATION,
         PROVIDER_CATALOG_FETCH,

@@ -122,6 +122,40 @@ pub(super) struct Binding {
     pub turns: u64,
     /// The core process that owns the session. A core that is gone owns nothing.
     pub holder: u32,
+    /// The latest boundary this session was continued through, kept by every later save. A
+    /// record without one (every record before this field) is read as having none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
+}
+
+/// How a session was continued across a boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Method {
+    /// The same SDK session resumed with the current system prompt and tool catalog in place of
+    /// the ones saved in its transcript copy (`snapshot: false`).
+    ResumeCurrentCatalog,
+}
+
+/// What a boundary changed and where, recorded when it was crossed. The session ID is the
+/// same before and after: nothing about this method replaces the session or its history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Transition {
+    pub boundary_id: String,
+    pub method: Method,
+    /// The kinds of the boundary's facts (`planned`, ...).
+    pub reasons: Vec<String>,
+    pub old_build: Option<String>,
+    pub new_build: Option<String>,
+    /// The runtime's fingerprints of the compiled catalogs, as its consumed evidence names them.
+    pub old_catalog: Option<String>,
+    pub new_catalog: Option<String>,
+    /// The digests of the catalog the session was sent with, before and after.
+    pub old_catalog_digest: String,
+    pub new_catalog_digest: String,
+    pub session_id: String,
+    pub host_messages: usize,
+    pub sdk_entries: Option<u64>,
 }
 
 /// Why a record is not resumed in place. Each case a restore can meet is its own variant, so
@@ -138,8 +172,8 @@ pub(super) enum Cause {
     ForeignHolder,
     ProfileChanged,
     AccountChanged,
-    /// Only the tool catalog differs. A same-session continuation with the new catalog is a
-    /// later path; until then it is refused.
+    /// Only the tool catalog differs, and nothing proves why (a restart's consumed evidence
+    /// would): a resumed Claude Code would keep the saved catalog.
     CatalogChanged,
     /// The model, instructions, output limit or reasoning effort differ.
     SettingsChanged,
@@ -326,6 +360,18 @@ pub(super) struct Evidence<'a> {
     pub conversation: &'a [&'a Message],
     /// The calls of the request boundary's seal fact, when the restart declared one.
     pub seal: Option<&'a [String]>,
+    /// The request's boundary carries a planned restart's consumed tool evidence: another build
+    /// ran the run's last step, and the evidence names the effective catalog of that step and the
+    /// one this request is to send. Only a record and a request that are those two catalogs have
+    /// their difference explained (see [`Resume::catalog_changed`]).
+    pub catalog_change: Option<CatalogChange<'a>>,
+}
+
+/// The old and new effective catalog digests a restart's consumed tool evidence names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CatalogChange<'a> {
+    pub old: &'a str,
+    pub new: &'a str,
 }
 
 /// A record that may be resumed in place, under its own SDK session.
@@ -334,6 +380,13 @@ pub(super) struct Resume {
     /// The frame protocol the record was written under, when it is not the current one. It
     /// says nothing about the copy; the next save records the current one.
     pub earlier_protocol: Option<u32>,
+    /// The tool catalog differs from the saved one and the boundary proves why: the session
+    /// resumes with the current catalog and prompt rather than the ones its copy saved.
+    pub catalog_changed: bool,
+    /// The session starts with the current system prompt and tool catalog instead of the saved
+    /// ones: this resume carries a changed catalog, or an earlier one did (the copy may still
+    /// hold the catalog it was resumed away from).
+    pub current_system: bool,
 }
 
 impl Binding {
@@ -385,9 +438,25 @@ impl Binding {
             }
             Ok(()) => {}
         }
+        // A differing catalog that is the only difference, and that the boundary explains, is
+        // carried by the resume itself. With anything else wrong, or without the evidence, it
+        // stays part of the refusal.
+        let catalog_changed = evidence.catalog_change.is_some_and(|change| {
+            self.catalog_digest == change.old && now.catalog_digest == change.new
+        }) && !found.is_empty()
+            && found.iter().all(|r| r.cause == Cause::CatalogChanged);
+        if catalog_changed {
+            found.clear();
+        }
         conclude(found).map(|()| Resume {
             earlier_protocol: (self.versions.protocol != now.versions.protocol)
                 .then_some(self.versions.protocol),
+            catalog_changed,
+            current_system: catalog_changed
+                || self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|t| t.method == Method::ResumeCurrentCatalog),
         })
     }
 
@@ -1176,6 +1245,7 @@ mod tests {
             pending: Vec::new(),
             turns: 1,
             holder: 0,
+            transition: None,
         }
     }
 
@@ -1221,6 +1291,7 @@ mod tests {
             &Evidence {
                 conversation: &refs,
                 seal,
+                catalog_change: None,
             },
             || transcript,
         )
@@ -1253,6 +1324,171 @@ mod tests {
         })
     }
 
+    // Given: a record saved under another catalog digest, judged with and without the boundary
+    // proving the catalog change
+    // When: each is judged, with the transcript copy matching, missing or holding another tail
+    // Then: proven and alone, it resumes carrying the catalog (and says so); unproven it is
+    // refused as before; proven beside any other difference it stays part of that refusal; a
+    // matching catalog needs no carrying even with the proof
+    #[test]
+    fn a_proven_catalog_change_alone_is_carried_by_the_resume() {
+        let alive = |_: u32| false;
+        let v = versions();
+        let conversation = history()[..2].to_vec();
+        let mut changed = settled();
+        changed.catalog_digest = "other".into();
+        let proof = Some(("other", "cat"));
+        let run =
+            |b: &Binding, change: Option<(&str, &str)>, v: &Versions, transcript: Transcript| {
+                let refs: Vec<&Message> = conversation.iter().collect();
+                b.judge(
+                    &now(v, &alive),
+                    &Evidence {
+                        conversation: &refs,
+                        seal: None,
+                        catalog_change: change.map(|(old, new)| CatalogChange { old, new }),
+                    },
+                    || transcript,
+                )
+            };
+        assert_eq!(
+            run(&changed, proof, &v, Transcript::Found(confirmed())),
+            Ok(Resume {
+                earlier_protocol: None,
+                catalog_changed: true,
+                current_system: true
+            })
+        );
+        assert_eq!(
+            run(&changed, None, &v, Transcript::Found(confirmed()))
+                .unwrap_err()
+                .cause,
+            Cause::CatalogChanged
+        );
+        // The copy is still held to the confirmed position: the proof explains the catalog only.
+        let mut altered = confirmed();
+        altered.fingerprint = "other-fp".into();
+        assert_eq!(
+            run(&changed, proof, &v, Transcript::Found(altered))
+                .unwrap_err()
+                .cause,
+            Cause::Composite(vec![Cause::CatalogChanged, Cause::ContentAltered])
+        );
+        let missing = run(&changed, proof, &v, Transcript::Missing).unwrap_err();
+        assert_eq!(
+            missing.cause,
+            Cause::Candidate(Candidate {
+                reason: Reason::CopyMissing,
+                catalog_changed: true,
+            })
+        );
+        let other_writer = Versions {
+            claude_code: "9".into(),
+            ..versions()
+        };
+        assert!(matches!(
+            run(
+                &changed,
+                proof,
+                &other_writer,
+                Transcript::Found(confirmed())
+            )
+            .unwrap_err()
+            .cause,
+            Cause::Candidate(Candidate {
+                reason: Reason::VersionDifference(_),
+                catalog_changed: true,
+            })
+        ));
+        let mut other_account = changed.clone();
+        other_account.account = "acct-b".into();
+        assert_eq!(
+            run(&other_account, proof, &v, Transcript::Found(confirmed()))
+                .unwrap_err()
+                .cause,
+            Cause::Composite(vec![Cause::AccountChanged, Cause::CatalogChanged])
+        );
+        let mut other_model = changed.clone();
+        other_model.model = "n".into();
+        assert!(matches!(
+            run(&other_model, proof, &v, Transcript::Found(confirmed()))
+                .unwrap_err()
+                .cause,
+            Cause::Composite(causes) if causes.contains(&Cause::SettingsChanged)
+        ));
+        // Evidence that is empty, or valid for another pair of catalogs (the record's or the
+        // request's catalog is not the one it names, or the pair is the wrong way round), explains
+        // nothing: the difference stays a refusal.
+        for other in [
+            Some(("", "cat")),
+            Some(("other", "")),
+            Some(("", "")),
+            Some(("elsewhere", "cat")),
+            Some(("other", "elsewhere")),
+            Some(("cat", "other")),
+        ] {
+            assert_eq!(
+                run(&changed, other, &v, Transcript::Found(confirmed()))
+                    .unwrap_err()
+                    .cause,
+                Cause::CatalogChanged,
+                "{other:?}"
+            );
+        }
+        // Nothing to carry: the proof alone changes nothing.
+        assert_eq!(
+            run(&settled(), proof, &v, Transcript::Found(confirmed())),
+            Ok(Resume {
+                earlier_protocol: None,
+                catalog_changed: false,
+                current_system: false
+            })
+        );
+    }
+
+    // Given: a record whose last transition resumed with the current catalog, and the same
+    // record once the transition is gone
+    // When: each is judged with an unchanged catalog
+    // Then: the first keeps handing the CLI the current prompt and catalog (the copy may still
+    // hold the old ones); the other resumes with the saved ones. The transition survives a save
+    // and a record that predates the field still reads
+    #[test]
+    fn a_later_resume_keeps_the_current_catalog_after_a_carried_change() {
+        let mut carried = settled();
+        carried.transition = Some(Transition {
+            boundary_id: "b-1".into(),
+            method: Method::ResumeCurrentCatalog,
+            reasons: vec!["planned".into()],
+            old_build: Some("old".into()),
+            new_build: Some("new".into()),
+            old_catalog: Some("fp-old".into()),
+            new_catalog: Some("fp-new".into()),
+            old_catalog_digest: "before".into(),
+            new_catalog_digest: "cat".into(),
+            session_id: "s".into(),
+            host_messages: 2,
+            sdk_entries: Some(4),
+        });
+        let resume = judge_plain(&carried, &history()[..2]).unwrap();
+        assert!(!resume.catalog_changed && resume.current_system);
+        let mut plain = carried.clone();
+        plain.transition = None;
+        assert!(!judge_plain(&plain, &history()[..2]).unwrap().current_system);
+        let saved = serde_json::to_string(&carried).unwrap();
+        assert_eq!(serde_json::from_str::<Binding>(&saved).unwrap(), carried);
+        let mut old_record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        old_record.as_object_mut().unwrap().remove("transition");
+        assert_eq!(
+            serde_json::from_value::<Binding>(old_record).unwrap(),
+            plain
+        );
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("transition")
+        );
+    }
+
     // Given: a record saved at the end of a settled turn and the host history it agreed on
     // When: it is judged with the host ahead by this request's input
     // Then: it resumes under its own session, naming no earlier protocol
@@ -1262,7 +1498,9 @@ mod tests {
         assert_eq!(
             judge_plain(&settled(), &conversation),
             Ok(Resume {
-                earlier_protocol: None
+                earlier_protocol: None,
+                catalog_changed: false,
+                current_system: false
             })
         );
         conversation.push(text(Role::User, "more"));
@@ -1281,7 +1519,9 @@ mod tests {
         assert_eq!(
             judge_plain(&b, &history()[..2]),
             Ok(Resume {
-                earlier_protocol: Some(PROTOCOL_VERSION - 1)
+                earlier_protocol: Some(PROTOCOL_VERSION - 1),
+                catalog_changed: false,
+                current_system: false
             })
         );
         b.account = "acct-b".into();
@@ -1345,6 +1585,7 @@ mod tests {
                     &Evidence {
                         conversation: &refs,
                         seal: None,
+                        catalog_change: None,
                     },
                     || panic!("the copy of another writer is not read"),
                 )

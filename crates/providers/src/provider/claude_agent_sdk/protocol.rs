@@ -13,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// `max_output_tokens` and `effort` in `start`; 3 = `session_id` and `resume` in `start`;
 /// 4 = user input as an ordered block stream (`input_begin`, `input_chunk`, `input_end`) in
 /// place of the text-only `turn` and `queue_input` frames; 5 = `input_observed`, what the CLI
-/// replayed of a turn input. A bundle built for another version
-/// is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// replayed of a turn input; 6 = `system_snapshot` in `start`. A bundle built for another
+/// version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -121,6 +121,11 @@ pub struct StartFrame {
     /// transcript copy that holds it.
     pub session_id: String,
     pub resume: bool,
+    /// Whether a resumed session keeps the system prompt and tool catalog saved in its own
+    /// transcript (`true`, the SDK's default). `false` hands the CLI this start's prompt and
+    /// catalog instead (the SDK's `snapshot: false`), which is how a resume carries a changed
+    /// tool catalog. Only a resume may say `false`: a new session has nothing saved.
+    pub system_snapshot: bool,
     pub cli: CliLaunch,
     pub cwd: String,
     pub config_dir: String,

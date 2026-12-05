@@ -124,6 +124,9 @@ pub struct BridgeConfig {
     /// holds it (`true`) or starts under this ID (`false`).
     pub session_id: String,
     pub resume: bool,
+    /// Whether a resumed session keeps the system prompt and tool catalog saved in its
+    /// transcript (`true`) or takes the ones in this config (`false`; a resume only).
+    pub system_snapshot: bool,
     /// Where the transcript copy lives. `None` keeps it inside `work_dir`; a run that
     /// can be resumed keeps it in its own persistent directory instead.
     pub config_dir: Option<PathBuf>,
@@ -161,6 +164,7 @@ impl BridgeConfig {
             effort: None,
             session_id: uuid::Uuid::new_v4().to_string(),
             resume: false,
+            system_snapshot: true,
             config_dir: None,
             upstream,
             ledger,
@@ -455,6 +459,7 @@ impl BridgeSession {
             effort: config.effort.clone(),
             session_id: config.session_id.clone(),
             resume: config.resume,
+            system_snapshot: config.system_snapshot,
             cli: CliLaunch {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),

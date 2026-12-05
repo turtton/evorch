@@ -26,7 +26,7 @@ use sandbox::SpawnLedger;
 
 use super::{
     session::{BridgeSession, LinuxProc, RetireError, Retired},
-    store::{RunDir, SdkPosition, Versions},
+    store::{RunDir, SdkPosition, Transition, Versions},
 };
 
 /// How long a dropped session's tree is looked at again before the drop gives up (and
@@ -179,6 +179,8 @@ pub(super) struct RunSession {
     pub sdk: Option<SdkPosition>,
     /// The response ending the last step, until its position is confirmed.
     pub confirmed: Option<(String, Vec<String>)>,
+    /// The latest boundary the session was continued through; every save of the binding keeps it.
+    pub transition: Option<Transition>,
 }
 
 impl RunSession {
@@ -200,6 +202,7 @@ impl RunSession {
             turns: 0,
             sdk: None,
             confirmed: None,
+            transition: None,
         }
     }
 
@@ -238,6 +241,7 @@ impl RunSession {
             pending: self.pending.clone(),
             turns: self.turns,
             holder,
+            transition: self.transition.clone(),
         }
     }
 

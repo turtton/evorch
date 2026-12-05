@@ -368,6 +368,35 @@ fn report_boundary_finding(step: &Step) {
     }));
 }
 
+/// Tells the user that a session was continued across a boundary, and how. A diagnostic
+/// event, never part of anything the model reads.
+fn report_transition(step: &Step, transition: &store::Transition) {
+    let Some(bus) = step.event_bus.as_ref() else {
+        return;
+    };
+    let named = |value: &Option<String>| value.clone().unwrap_or_else(|| "unknown".to_owned());
+    bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+        source: "providers.claude_agent_sdk".into(),
+        severity: event_bus::DiagnosticSeverity::Info,
+        code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+        detail: format!(
+            "boundary {} of {} ({}): session {} resumed in place with the current tool catalog \
+             (build {} -> {}, catalog {} -> {}); history, permissions and settings are unchanged",
+            transition.boundary_id,
+            step.run_id,
+            transition.reasons.join("+"),
+            transition.session_id,
+            named(&transition.old_build),
+            named(&transition.new_build),
+            named(&transition.old_catalog),
+            named(&transition.new_catalog),
+        ),
+        run_id: Some(step.run_id.clone()),
+        thread_id: None,
+        call_id: None,
+    }));
+}
+
 async fn drive(
     step: Step,
     reservation: Reservation,
@@ -467,7 +496,7 @@ async fn run_step(
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<(Box<RunSession>, ChatResponse), ProviderError> {
     let catalog = convert::catalog_of(&step.tools);
-    let catalog_digest = convert::digest(&[&serde_json::to_string(&catalog).unwrap_or_default()]);
+    let catalog_digest = convert::catalog_digest(&step.tools);
     if step.system.trim().is_empty() {
         return Err(unavailable("the request carries no instructions"));
     }
@@ -617,9 +646,16 @@ async fn open_session(
             _ => None,
         })
     });
+    let restart_tool_change = step
+        .boundary
+        .as_ref()
+        .and_then(ClaimedBoundary::planned_tool_change);
     let evidence = store::Evidence {
         conversation,
         seal: seal.as_deref(),
+        catalog_change: restart_tool_change
+            .and_then(|change| change.effective_catalogs())
+            .map(|(old, new)| store::CatalogChange { old, new }),
     };
     // Whatever this finds, a refusal ends the request here: nothing has been launched, sent
     // or dispatched, and the next request of the run is judged again from the record.
@@ -644,13 +680,43 @@ async fn open_session(
         catalog,
         catalog_digest,
         system_digest,
-        Launch::Resume(&binding.session_id),
+        Launch::Resume {
+            id: &binding.session_id,
+            current_system: resume.current_system,
+        },
     )
     .await?;
     session.history = shapes[..binding.host.messages].to_vec();
     session.contents = contents[..binding.host.messages].to_vec();
     session.turns = binding.turns;
     session.sdk = binding.sdk.clone();
+    session.transition = binding.transition.clone();
+    if let (true, Some(change), Some(boundary)) = (
+        resume.catalog_changed,
+        restart_tool_change,
+        step.boundary.as_ref(),
+    ) {
+        let transition = store::Transition {
+            boundary_id: boundary.id().to_owned(),
+            method: store::Method::ResumeCurrentCatalog,
+            reasons: boundary
+                .facts()
+                .iter()
+                .map(|fact| fact.kind().as_str().to_owned())
+                .collect(),
+            old_build: change.old_build.clone(),
+            new_build: change.new_build.clone(),
+            old_catalog: change.old_catalog.clone(),
+            new_catalog: change.new_catalog.clone(),
+            old_catalog_digest: binding.catalog_digest.clone(),
+            new_catalog_digest: catalog_digest.to_owned(),
+            session_id: binding.session_id.clone(),
+            host_messages: binding.host.messages,
+            sdk_entries: binding.sdk.as_ref().map(|position| position.entries),
+        };
+        report_transition(step, &transition);
+        session.transition = Some(transition);
+    }
     // Ownership moves to this core as soon as the session is up.
     persist(&mut session, false);
     Ok(session)
@@ -658,7 +724,12 @@ async fn open_session(
 
 enum Launch<'a> {
     Fresh,
-    Resume(&'a str),
+    /// The run's own session under its own ID. `current_system` hands the CLI this start's
+    /// system prompt and tool catalog instead of the ones its transcript copy saved.
+    Resume {
+        id: &'a str,
+        current_system: bool,
+    },
     /// A new session on its own ID and private directory, next to the run's own copy and
     /// binding, which it leaves as they are (unlike `Fresh`, which starts from nothing).
     Candidate(#[expect(dead_code, reason = "a witness: only its presence is required")] Stopped),
@@ -737,7 +808,7 @@ async fn stage(
         Taken::Absent => Stopped::NoLiveSession,
     };
     let catalog = convert::catalog_of(&step.tools);
-    let catalog_digest = convert::digest(&[&serde_json::to_string(&catalog).unwrap_or_default()]);
+    let catalog_digest = convert::catalog_digest(&step.tools);
     let system_digest = convert::digest(&[&step.system]);
     let session = launch_session(
         step,
@@ -798,7 +869,7 @@ async fn launch_session(
             })?;
             (uuid::Uuid::new_v4().to_string(), false)
         }
-        Launch::Resume(id) => (id.to_owned(), true),
+        Launch::Resume { id, .. } => (id.to_owned(), true),
         Launch::Candidate(_) => {
             // What an earlier stage of this run left behind (a crash before it could be
             // collected) belongs to no live candidate: this run's slot is ours.
@@ -844,6 +915,13 @@ async fn launch_session(
     config.effort = step.generation.effort.clone();
     config.session_id = session_id.clone();
     config.resume = resume;
+    config.system_snapshot = !matches!(
+        launch,
+        Launch::Resume {
+            current_system: true,
+            ..
+        }
+    );
     config.config_dir = Some(run_dir.config_dir());
     let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
     discard.started();
