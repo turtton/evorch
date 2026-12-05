@@ -263,6 +263,17 @@ async fn one_unmatched_copy_stops_only_its_own_run(
     prepare: impl FnOnce(&std::path::Path, &std::path::Path),
     expect: &[&str],
 ) {
+    one_unmatched_copy_stops_only_its_own_run_keeping(prepare, expect, false).await;
+}
+
+// `unreadable`: the damaged record cannot be read, so ending the run removes nothing of it (it
+// cannot be told whether a first request of a boundary had started on it); only the deletion of
+// the thread removes it.
+async fn one_unmatched_copy_stops_only_its_own_run_keeping(
+    prepare: impl FnOnce(&std::path::Path, &std::path::Path),
+    expect: &[&str],
+    unreadable: bool,
+) {
     let rig = Rig::start().await.with_storage();
     let mut events = rig.bus.subscribe();
     let broken = rig.chat("sdk-broken", &opening("AAAA-1111"));
@@ -318,6 +329,16 @@ async fn one_unmatched_copy_stops_only_its_own_run(
 
     stop(&rig, &mut events, neighbour).await;
     rig.settle().await;
+    if unreadable {
+        assert_eq!(
+            rig.copy_dirs().len(),
+            1,
+            "the unreadable record is not removed: {:?}",
+            rig.copy_dirs()
+        );
+        sdk::forget_run(&broken.to_string());
+        sdk::wait_retired().await;
+    }
     assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
@@ -445,9 +466,10 @@ async fn a_copy_cut_in_the_middle_of_a_line_is_refused_for_that_run_alone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_binding_that_cannot_be_read_is_refused_for_that_run_alone() {
-    one_unmatched_copy_stops_only_its_own_run(
+    one_unmatched_copy_stops_only_its_own_run_keeping(
         |dir, _| std::fs::write(dir.join("binding.json"), b"{ not json").unwrap(),
         &["cannot be parsed"],
+        true,
     )
     .await;
 }
