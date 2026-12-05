@@ -255,6 +255,7 @@ mod tests {
                 result: None,
             },
             data: Some(RunUsage {
+                measured: None,
                 run: request.run.clone(),
                 total: UsageValue::default(),
                 latest: Default::default(),

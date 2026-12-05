@@ -25,7 +25,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::Project,
         Self::Thread,
         Self::Model,
@@ -269,5 +269,6 @@ pub(super) fn thread_note(
 pub(super) const ACCOUNT_WIDE_NOTE: &str =
     "Provider quotas and subscription windows are account-wide: the filter does not apply to them.";
 
-/// What the Context view says when a filter is set: a run's saved context is not narrowed.
-pub(super) const CONTEXT_NOTE: &str = "Usage filters do not apply to the saved context of a run.";
+/// What the Context view says when a filter is set: only the chart is narrowed.
+pub(super) const CONTEXT_NOTE: &str =
+    "Usage filters narrow only the request trend, not the saved context, window or measured size.";

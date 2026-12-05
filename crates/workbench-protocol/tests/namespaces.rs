@@ -465,9 +465,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 25 core (it reads only `thread`) would drop silently, so a version 26 client refuses it.
 // Version 27 added the settings query `get_project_discord_status` and its event, which a version 26
 // core cannot parse, so a version 27 client refuses to talk to it at the handshake.
+// Version 28 added `RunUsage::measured` (`get_run_usage` carries the size the provider measured of a
+// run) and the window and compaction of `RunContextOverview`, which a version 27 client (it denies
+// unknown fields) cannot decode, so a version 28 client refuses a version 27 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(27));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(28));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -496,6 +499,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(24),
         ProtocolVersion(25),
         ProtocolVersion(26),
+        ProtocolVersion(27),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

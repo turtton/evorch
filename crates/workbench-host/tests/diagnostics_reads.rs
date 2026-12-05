@@ -203,6 +203,17 @@ fn a_run_context_is_an_overview_and_one_summary_line_per_message() {
     assert!(data.overview.message_count >= 1, "{:?}", data);
     assert!(data.overview.tools.iter().any(|tool| tool == "send"));
     assert!(!data.overview.segments.is_empty());
+    // A live run reports the window its last request used, and the threshold in force is a whole percent.
+    let window = data
+        .overview
+        .window
+        .expect("a live run has an observed window");
+    assert!(
+        window.tokens > 0 && !window.source.resolved_from_settings(),
+        "{window:?}"
+    );
+    assert!(data.overview.compaction.enabled);
+    assert!((1..=100).contains(&data.overview.compaction.threshold_percent));
     assert_eq!(data.messages.items.len(), 1);
 
     let mut roles = vec![];
@@ -2214,4 +2225,208 @@ fn the_analysis_ranks_the_retained_requests_the_filter_counts() {
         [LatencyPoint(100, 1_000), LatencyPoint(300, 3_000)]
     );
     assert_eq!(under_p1.totals.ttft_count, 2);
+}
+
+mod measured_size {
+    use super::*;
+    use workbench_protocol::namespaces::diagnostics::UsageContextSource;
+
+    /// A request of `run` at `at_ns`: `context` is what the provider reported as occupied,
+    /// `input` the input it reported (placeholder zeros when `reported` is false).
+    #[allow(clippy::too_many_arguments)]
+    fn seen(
+        id: &str,
+        run: &str,
+        at_ns: i64,
+        status: UsageStatus,
+        context: Option<u64>,
+        input: u64,
+        reported: bool,
+        purpose: Option<&str>,
+    ) -> UsageRequestRecord {
+        let mut one = request_of(id, Some(run), Some(1.0), at_ns);
+        one.status = status;
+        one.context_tokens = context;
+        one.input_tokens = if reported { input } else { 0 };
+        one.usage_reported = reported;
+        one.purpose = purpose.map(str::to_owned);
+        one
+    }
+
+    fn measured_of(rows: Vec<UsageRequestRecord>, run: &str) -> RunUsage {
+        let w = diagnostics_world();
+        w.store.handle().record_usage_requests(rows).unwrap();
+        w.read(|| ask_run_usage(&w, "measured", run))
+            .data
+            .expect("the run's usage is read")
+    }
+
+    /// One fixed instant in the last minute, `n` nanoseconds on: the order of the requests is
+    /// the test's own, not the clock's.
+    fn at(n: i64) -> i64 {
+        static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *BASE.get_or_init(|| now_ns() - 1_000_000_000) + n
+    }
+
+    // Given: the newest 200 requests of a run are side requests and the conversation's own
+    //        request is the 201st
+    // Then: the core picks that request: the card does not depend on a page of the newest ones
+    #[test]
+    fn a_conversation_request_behind_two_hundred_side_requests_is_still_chosen() {
+        let mut rows = vec![seen(
+            "conversation",
+            "m",
+            at(0),
+            UsageStatus::Ok,
+            Some(777),
+            1,
+            true,
+            Some("agent"),
+        )];
+        for n in 1..=200 {
+            rows.push(seen(
+                &format!("title-{n:03}"),
+                "m",
+                at(n),
+                UsageStatus::Ok,
+                Some(5),
+                5,
+                true,
+                Some("title"),
+            ));
+        }
+        let usage = measured_of(rows, "m");
+        let measured = usage
+            .measured
+            .expect("the 201st request is the newest of the conversation");
+        assert_eq!(measured.tokens, 777);
+        assert_eq!(measured.source, UsageContextSource::ProviderContext);
+        assert_eq!(measured.local_time.len(), 19, "{}", measured.local_time);
+    }
+
+    // Given: the newest request reported nothing, then a success that reported a placeholder
+    //        zero, then a success that reported 80K
+    // Then: nothing is measured: no older request stands in for the unreported ones
+    #[test]
+    fn an_unreported_success_is_not_walked_past_to_an_older_one() {
+        let rows = vec![
+            seen("c", "m", at(3), UsageStatus::Failed, None, 0, false, None),
+            seen("b", "m", at(2), UsageStatus::Ok, None, 0, false, None),
+            seen("a", "m", at(1), UsageStatus::Ok, None, 80_000, true, None),
+        ];
+        assert_eq!(measured_of(rows, "m").measured, None);
+    }
+
+    // Given: the same, but the middle success reported 55
+    // Then: that input is the size, and the 80K before it is not
+    #[test]
+    fn the_newest_success_that_reported_input_is_the_size_when_the_newest_request_has_none() {
+        let rows = vec![
+            seen("c", "m", at(3), UsageStatus::Failed, None, 0, false, None),
+            seen("b", "m", at(2), UsageStatus::Ok, None, 55, true, None),
+            seen("a", "m", at(1), UsageStatus::Ok, None, 80_000, true, None),
+        ];
+        let measured = measured_of(rows, "m").measured.unwrap();
+        assert_eq!(measured.tokens, 55);
+        assert_eq!(measured.source, UsageContextSource::ReportedInput);
+    }
+
+    // Given: the newest request failed after the provider reported a context, flagged as
+    //        reporting no usage
+    // Then: that context is the size, and the run's latest figures are still the success's
+    #[test]
+    fn a_failed_attempts_context_is_the_size_and_the_latest_figures_stay_the_successs() {
+        let rows = vec![
+            seen(
+                "c",
+                "m",
+                at(3),
+                UsageStatus::Failed,
+                Some(60_000),
+                0,
+                false,
+                None,
+            ),
+            seen(
+                "b",
+                "m",
+                at(2),
+                UsageStatus::Ok,
+                Some(50_000),
+                80_000,
+                true,
+                None,
+            ),
+        ];
+        let usage = measured_of(rows, "m");
+        let measured = usage.measured.unwrap();
+        assert_eq!(measured.tokens, 60_000);
+        assert_eq!(measured.source, UsageContextSource::ProviderContext);
+        assert_eq!(usage.latest.input_tokens, Some(80_000));
+    }
+
+    // Given: a newest request with no context, behind a success that has a context and an input
+    // Then: the input is the size, as the cache-included input the provider reported
+    #[test]
+    fn the_input_of_the_success_is_chosen_over_its_own_context() {
+        let rows = vec![
+            seen("c", "m", at(3), UsageStatus::Failed, None, 0, false, None),
+            seen(
+                "b",
+                "m",
+                at(2),
+                UsageStatus::Ok,
+                Some(50_000),
+                80_000,
+                true,
+                None,
+            ),
+        ];
+        let measured = measured_of(rows, "m").measured.unwrap();
+        assert_eq!(measured.tokens, 80_000);
+        assert_eq!(measured.source, UsageContextSource::ReportedInput);
+    }
+
+    // Given: a success that reported an input of zero
+    // Then: zero is a measurement, which is not the same as none
+    #[test]
+    fn a_reported_zero_is_a_size_and_not_the_absence_of_one() {
+        let rows = vec![seen("a", "m", at(1), UsageStatus::Ok, None, 0, true, None)];
+        let measured = measured_of(rows, "m").measured.expect("a reported zero");
+        assert_eq!(measured.tokens, 0);
+        assert_eq!(measured.source, UsageContextSource::ReportedInput);
+        let rows = vec![seen("a", "m", at(1), UsageStatus::Ok, None, 0, false, None)];
+        assert_eq!(measured_of(rows, "m").measured, None);
+    }
+
+    // Given: two requests that ended at the same instant
+    // Then: the greater request id is the newest, as for the run's latest figures
+    #[test]
+    fn requests_that_ended_together_are_ordered_by_their_id() {
+        let rows = vec![
+            seen("b", "m", at(1), UsageStatus::Ok, Some(2), 2, true, None),
+            seen("a", "m", at(1), UsageStatus::Ok, Some(1), 1, true, None),
+        ];
+        assert_eq!(measured_of(rows, "m").measured.unwrap().tokens, 2);
+    }
+
+    // Given: a newer request of another run
+    // Then: it is not mixed into this run's size
+    #[test]
+    fn another_runs_newer_request_is_not_mixed_in() {
+        let rows = vec![
+            seen(
+                "n",
+                "other",
+                at(9),
+                UsageStatus::Ok,
+                Some(999),
+                999,
+                true,
+                None,
+            ),
+            seen("a", "m", at(1), UsageStatus::Ok, Some(1), 1, true, None),
+        ];
+        assert_eq!(measured_of(rows, "m").measured.unwrap().tokens, 1);
+    }
 }

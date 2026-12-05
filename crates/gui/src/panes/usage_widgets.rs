@@ -25,6 +25,8 @@ pub use analysis::{
     CostSeries, MatrixRow, MatrixView, ShareRow, cache_hit_chart, donut, matrix, model_cost_chart,
     ranking,
 };
+mod context;
+pub use context::{Occupancy, PointKind, TrendPoint, occupancy_bar, trend_chart};
 mod latency;
 pub use latency::{Quantiles, percentile_chart, scatter_chart};
 

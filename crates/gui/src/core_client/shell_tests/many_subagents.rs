@@ -421,6 +421,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
             DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
                 operation: metrics_ready(get.operation_id),
                 data: Some(RunUsage {
+                    measured: None,
                     wall_ms: 0,
                     running: false,
                     run: get.run,
@@ -477,6 +478,7 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
                     DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
                         operation: metrics_ready(get.operation_id),
                         data: Some(RunUsage {
+                            measured: None,
                             wall_ms: 0,
                             running: false,
                             run: get.run,
@@ -726,6 +728,7 @@ fn the_status_line_and_a_card_show_their_own_running_wall_time_moving_with_the_c
                     DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
                         operation: metrics_ready(get.operation_id),
                         data: Some(RunUsage {
+                            measured: None,
                             wall_ms: 12_000,
                             running: true,
                             run: get.run,

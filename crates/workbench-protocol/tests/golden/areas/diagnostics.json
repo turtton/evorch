@@ -160,6 +160,10 @@
             "snapshot_revision": "3"
           },
           "overview": {
+            "compaction": {
+              "enabled": true,
+              "threshold_percent": 75
+            },
             "compaction_checkpoints": 0,
             "message_count": 2,
             "phase": "checkpoint",
@@ -176,7 +180,11 @@
               "read"
             ],
             "tools_omitted": 0,
-            "updated_at_ms": 1700000000000
+            "updated_at_ms": 1700000000000,
+            "window": {
+              "source": "catalog",
+              "tokens": 200000
+            }
           }
         },
         "operation": {
@@ -335,6 +343,11 @@
           "latest": {
             "tokens_per_second_x10": 333,
             "ttft_ms": null
+          },
+          "measured": {
+            "local_time": "2026-01-07 12:34:56",
+            "source": "provider_context",
+            "tokens": 96000
           },
           "run": "run-1",
           "running": false,

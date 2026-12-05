@@ -37,13 +37,13 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::diagnostics::{
-        ContextMessage, ContextMessageRole, ContextSegment, CurrentCost, DiagnosticsEvent,
-        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageAnalysis,
-        GetUsageRequests, GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS,
-        MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS,
-        ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage, UsageAnalysis,
-        UsageDay, UsageFilter, UsageModel, UsageRange, UsageRequestPage, UsageSummary, UsageTotals,
-        day_label, day_number,
+        ContextCompaction, ContextMessage, ContextMessageRole, ContextSegment, ContextWindow,
+        ContextWindowSource, CurrentCost, DiagnosticsEvent, GetLiveUsage, GetRunContext,
+        GetRunUsage, GetThreadUsage, GetUsageAnalysis, GetUsageRequests, GetUsageSummary,
+        LiveUsage, MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS,
+        MAX_USAGE_DAYS, MAX_USAGE_MODELS, ReadOutcome, RunContext, RunContextOverview, RunUsage,
+        ThreadUsage, UsageAnalysis, UsageDay, UsageFilter, UsageModel, UsageRange,
+        UsageRequestPage, UsageSummary, UsageTotals, day_label, day_number,
     },
     operation::OperationView,
 };
@@ -478,7 +478,10 @@ impl DiagnosticsArea {
                     .run_context_view(run)
                     .map_err(|_| error(ErrorCode::StorageUnavailable, "the run cannot be read"))?
                     .ok_or_else(|| error(ErrorCode::NotFound, "this run has no saved context"))?;
-                Ok(context_read(wire_run, &view))
+                let window = wired
+                    .runtime
+                    .run_context_window(run, view.selected_model.as_deref());
+                Ok(context_read(wire_run, &view, window))
             },
         )?;
         let data = match snapshot.data {
@@ -847,9 +850,29 @@ fn context_message(index: usize, message: &Message) -> ContextMessage {
     }
 }
 
+fn window_source(source: runtime::base_context::RunWindowSource) -> ContextWindowSource {
+    use runtime::base_context::RunWindowSource;
+    match source {
+        RunWindowSource::Observed => ContextWindowSource::Observed,
+        RunWindowSource::Override => ContextWindowSource::Override,
+        RunWindowSource::Catalog => ContextWindowSource::Catalog,
+        RunWindowSource::Default => ContextWindowSource::Default,
+    }
+}
+
+/// The threshold as a whole percent in `1..=100`: the settings keep a share in `(0, 1]`, and a
+/// share below a hundredth is the smallest figure the wire can say.
+fn threshold_percent(threshold: f64) -> u32 {
+    if !threshold.is_finite() {
+        return 100;
+    }
+    (threshold * 100.0).round().clamp(1.0, 100.0) as u32
+}
+
 fn context_read(
     run: workbench_protocol::ids::RunId,
     view: &runtime::base_context::RunContextView,
+    window: runtime::base_context::RunContextWindow,
 ) -> DiagnosticsRead {
     let messages: Vec<ContextMessage> = view
         .messages
@@ -896,6 +919,14 @@ fn context_read(
             compaction_checkpoints: u32::try_from(view.compaction_checkpoint_count)
                 .unwrap_or(u32::MAX),
             segments,
+            window: window.window.map(|(tokens, source)| ContextWindow {
+                tokens,
+                source: window_source(source),
+            }),
+            compaction: ContextCompaction {
+                enabled: window.compaction_enabled,
+                threshold_percent: threshold_percent(window.threshold),
+            },
         }),
         messages,
     }

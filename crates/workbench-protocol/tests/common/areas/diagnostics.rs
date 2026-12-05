@@ -134,7 +134,9 @@ pub fn samples() -> AreaSamples {
                                  "selected_model": "openai/gpt", "updated_at_ms": 1700000000000u64,
                                  "tools": ["read"], "tools_omitted": 0, "message_count": 2,
                                  "compaction_checkpoints": 0,
-                                 "segments": [{"label": "user", "tokens": 20}]},
+                                 "segments": [{"label": "user", "tokens": 20}],
+                                 "window": {"tokens": 200000, "source": "catalog"},
+                                 "compaction": {"enabled": true, "threshold_percent": 75}},
                     "messages": {"items": [
                         {"index": 0, "role": "user", "summary": "hello", "tokens": 20, "listed": true}],
                         "snapshot_revision": "3"}}}),
@@ -159,6 +161,8 @@ pub fn samples() -> AreaSamples {
                     "run": "run-1", "total": {"totals": totals(), "incomplete": false},
                     "latest": {"tokens_per_second_x10": 333, "ttft_ms": null},
                     "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
+                    "measured": {"tokens": 96_000, "source": "provider_context",
+                        "local_time": "2026-01-07 12:34:56"},
                     "wall_ms": 12_345, "running": false}}),
             ),
             reply(

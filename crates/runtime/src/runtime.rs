@@ -118,6 +118,20 @@ pub(crate) struct ModelSettings {
     resolution: Option<Arc<crate::model_resolve::ModelResolution>>,
 }
 
+impl ModelSettings {
+    /// The compaction settings a run starts with, and whether the lookups that complete them
+    /// (the model catalog, the providers' own limits) were already made. They are applied only
+    /// when they were; this never starts one, so a read of it has no cost.
+    pub(crate) fn compaction_snapshot(&self) -> (CompactionSettings, bool) {
+        let mut settings = self.compaction.clone().unwrap_or_default();
+        let resolved = self
+            .resolution
+            .as_ref()
+            .is_none_or(|resolution| resolution.apply_if_resolved(&mut settings));
+        (settings, resolved)
+    }
+}
+
 #[cfg(test)]
 mod model_settings_tests;
 
