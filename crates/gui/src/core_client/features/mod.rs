@@ -800,6 +800,9 @@ impl Features {
                 SettingsEvent::SettingsSnapshotChanged { .. } => {
                     workspace.invalidate_role_profiles();
                 }
+                SettingsEvent::ProjectDiscordStatusChanged { project, revision } => {
+                    workspace.discord_changed(project.as_str(), *revision);
+                }
             }
         }
     }

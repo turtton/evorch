@@ -7,6 +7,7 @@ use egui::{Align, Layout, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
+use super::discord::{self, row_mark};
 use super::plan_bar;
 use super::tree::{self, ThreadRow};
 use super::{Dialog, Intent, Requests, SidebarModel, WorkspaceFeature};
@@ -22,12 +23,13 @@ use crate::panes::sidebar_widgets::{
     FAMILY_GAP, FAMILY_PAGE, Hidden, LEGACY_SORT_CHOICES, ProjectRowView, ToolbarAction,
     ToolbarView, TrailingView, TreeRails, TreeRowLead, attention_note, family_gap_before,
     family_limit_id, hidden_count_badge, limit_families, project_row, restore_button, roll_up,
-    sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead, tree_row_lead,
+    row_chip, sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead, tree_row_lead,
 };
 use crate::theme::text::muted;
 use crate::theme::tokens::{SP_1, SP_2, palette};
 use crate::theme::widgets::{accessible, compact_row_with, empty_state, ghost, reason_label};
 use workbench_protocol::lane_management::LaneManagementAction;
+use workbench_protocol::namespaces::settings::DiscordBindingStatus;
 
 /// The orders the core client offers: the core does not say in which order projects
 /// were registered, so that one is left out.
@@ -44,6 +46,8 @@ struct Scope<'a> {
     pull_requests: Option<&'a PullRequestMenu>,
     reminders: &'a crate::core_client::reminders::Model,
     learning: &'a super::learning::Learning,
+    /// The intake thread of this project's Discord binding while its sync is incomplete.
+    sync_incomplete: Option<&'a str>,
 }
 
 struct Rename<'a> {
@@ -72,6 +76,7 @@ impl WorkspaceFeature {
             pull_request_menu,
             reminders,
             learning,
+            discord,
             ..
         } = self;
         let cache = ctx.cache();
@@ -146,6 +151,7 @@ impl WorkspaceFeature {
                 }
                 for project in &order {
                     let id = project.id.as_str();
+                    let discord_mark = discord::mark(discord.get(id));
                     let open = !view.collapsed_projects.contains(&project.id);
                     let clicks = ui
                         .push_id(id, |ui| {
@@ -159,6 +165,7 @@ impl WorkspaceFeature {
                                     count: tree::live_count(cache, model, id),
                                     search: false,
                                     settings: true,
+                                    discord: row_mark(&discord_mark),
                                 },
                             )
                         })
@@ -180,7 +187,7 @@ impl WorkspaceFeature {
                             .navigations
                             .push(Navigation::NewConversation(project.id.clone()));
                     }
-                    if clicks.settings {
+                    if clicks.settings || clicks.discord {
                         // Opening the settings is the person asking for the access again.
                         absent_access.remove(id);
                         *dialog = Some(Dialog::Settings(project.id.clone()));
@@ -195,6 +202,13 @@ impl WorkspaceFeature {
                             pull_requests: pull_request_menu.as_ref(),
                             reminders,
                             learning,
+                            sync_incomplete: match discord.get(id) {
+                                Some(discord::DiscordState::Ready {
+                                    status: DiscordBindingStatus::Binding(view),
+                                    ..
+                                }) if view.sync_incomplete => Some(view.intake_thread.as_str()),
+                                _ => None,
+                            },
                         };
                         let mut rename = Rename {
                             editing: renaming,
@@ -510,6 +524,14 @@ fn draw_tree(
                     }
                     if let Some(menu) = scope.lanes {
                         lane_close_row(ui, menu, &row, requests);
+                    }
+                    if !archived && scope.sync_incomplete == Some(row.id()) {
+                        row_chip(
+                            ui,
+                            "Sync incomplete",
+                            palette().WARNING_FG,
+                            "Some Discord messages may not have been collected. Open this thread and send a message to acknowledge.",
+                        );
                     }
                     title(
                         ui,
