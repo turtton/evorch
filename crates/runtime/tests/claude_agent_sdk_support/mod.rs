@@ -382,6 +382,12 @@ impl Rig {
         Self::start_inner(false, bundle_dir(), |_, _| {}, adjust).await
     }
 
+    /// [`Self::start_observing_mcp`] with `adjust` changing the configuration before the model
+    /// is composed from it.
+    pub async fn start_observing_mcp_configured(adjust: impl FnOnce(&mut Config)) -> Self {
+        Self::start_inner(false, observed_bundle_dir(), |_, _| {}, adjust).await
+    }
+
     /// The same rig on the bundle that records the MCP server's `tools/list` replies.
     pub async fn start_observing_mcp() -> Self {
         Self::start_inner(false, observed_bundle_dir(), |_, _| {}, |_| {}).await
