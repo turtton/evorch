@@ -99,9 +99,7 @@ pub(crate) fn call_values(
             ToolResultContent::Image { .. } => None,
         })
         .ok_or("the result has no text part")?;
-    // The output layer ends a body it cut before storing with an artifact token on its own
-    // line; a whole payload (compact JSON, a bare ID) has no raw line break.
-    if tools::output::artifact_reference(payload).is_some() {
+    if cut_before_storing(payload) {
         return Ok(None);
     }
     let fields = match name {
@@ -115,6 +113,57 @@ pub(crate) fn call_values(
         _ => return Ok(None),
     };
     Ok((!fields.is_empty()).then_some(CallValues { fields }))
+}
+
+/// Whether the output layer cut this body before it was stored: its text ends with the
+/// token `tools::output::artifact_result` writes (a saved artifact, or the failure form
+/// when saving failed). The token is checked as a whole, not by its first characters, so a
+/// lookalike or empty one is no cut and the payload is checked as a complete one. A whole
+/// payload (compact JSON, a bare ID) has no raw line break, so it cannot be mistaken for
+/// a cut body.
+fn cut_before_storing(payload: &str) -> bool {
+    tools::output::artifact_reference(payload).is_some_and(issued_artifact_token)
+        || unavailable_artifact_notice(payload)
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `[Output artifact: <path>; captured <n> of <m> bytes; <status>; redacted spans: <k>. Use
+/// read with offset/limit or grep. Temporary logs can expire.]`, each part present.
+fn issued_artifact_token(token: &str) -> bool {
+    let Some(body) = token.strip_prefix("[Output artifact: ").and_then(|body| {
+        body.strip_suffix(". Use read with offset/limit or grep. Temporary logs can expire.]")
+    }) else {
+        return false;
+    };
+    let Some((path, rest)) = body.split_once("; captured ") else {
+        return false;
+    };
+    let Some((counts, rest)) = rest.split_once(" bytes; ") else {
+        return false;
+    };
+    let Some((status, spans)) = rest.rsplit_once("; redacted spans: ") else {
+        return false;
+    };
+    let counted = counts
+        .split_once(" of ")
+        .is_some_and(|(captured, original)| digits(captured) && digits(original));
+    !blank(path) && counted && !blank(status) && digits(spans)
+}
+
+/// `\n[Output truncated; <n> bytes produced. Artifact unavailable: <error>]`: the cut body
+/// the output layer returns as a success when it could not save the artifact.
+fn unavailable_artifact_notice(payload: &str) -> bool {
+    const MARKER: &str = "\n[Output truncated; ";
+    let Some(index) = payload.rfind(MARKER) else {
+        return false;
+    };
+    payload[index + MARKER.len()..]
+        .strip_suffix(']')
+        .and_then(|rest| rest.split_once(" bytes produced. Artifact unavailable: "))
+        .is_some_and(|(produced, error)| digits(produced) && !blank(error))
 }
 
 const LISTED_TOOLS: &[&str] = &[
@@ -177,10 +226,16 @@ fn group(fields: Fields) -> FieldValue {
     FieldValue::Group(fields)
 }
 
-/// A non-empty string at `key`.
+/// Nothing but whitespace: not a value anyone could use as an ID or a reference. A value
+/// that is accepted is kept exactly as written, never trimmed.
+fn blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
+/// A non-blank string at `key`.
 fn id_at<'a>(object: &'a Map<String, Value>, key: &str, at: &str) -> Result<&'a str, String> {
     match object.get(key) {
-        Some(Value::String(value)) if !value.is_empty() => Ok(value),
+        Some(Value::String(value)) if !blank(value) => Ok(value),
         _ => Err(format!("{at}.{key} is missing, empty or not a string")),
     }
 }
@@ -193,7 +248,7 @@ fn optional_id_at<'a>(
 ) -> Result<Option<&'a str>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value)),
+        Some(Value::String(value)) if !blank(value) => Ok(Some(value)),
         _ => Err(format!("{at}.{key} is empty or not a string")),
     }
 }
@@ -248,7 +303,7 @@ fn id_list_at<'a>(object: &'a Map<String, Value>, key: &str) -> Result<Vec<&'a s
     let mut ids = Vec::new();
     for (index, item) in array_at(object, key)?.iter().enumerate() {
         match item {
-            Value::String(id) if !id.is_empty() => ids.push(id.as_str()),
+            Value::String(id) if !blank(id) => ids.push(id.as_str()),
             _ => return Err(format!("{key}[{index}] is empty or not a string")),
         }
     }
@@ -277,6 +332,9 @@ struct Snapshot {
     turn_generation: Option<u64>,
     output_ref: Option<String>,
     output_bytes: Option<u64>,
+    /// The snapshot's own status names a run that has not finished (still running, waiting,
+    /// saved and not restored).
+    unfinished: bool,
 }
 
 impl Snapshot {
@@ -285,7 +343,7 @@ impl Snapshot {
         let run = run_id_of(&run_text).map_err(|error| format!("{at}.run_id: {error}"))?;
         let output_ref = match object.get("output_ref") {
             None => None,
-            Some(Value::String(reference)) if !reference.is_empty() => Some(reference.clone()),
+            Some(Value::String(reference)) if !blank(reference) => Some(reference.clone()),
             Some(_) => return Err(format!("{at}.output_ref is empty or not a string")),
         };
         let output_bytes = count_at(object, "output_bytes", at, false)?;
@@ -300,6 +358,10 @@ impl Snapshot {
             turn_generation: count_at(object, "turn_generation", at, false)?,
             output_ref,
             output_bytes,
+            unfinished: object
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| !COMPLETED_STATUSES.contains(&status)),
         })
     }
 
@@ -328,6 +390,14 @@ impl Snapshot {
 
 fn delegate(input: &Value, payload: &str) -> Result<Fields, String> {
     let args = normalized("delegate", input)?;
+    // The call's target is a required object with a role; the child it started is not
+    // checked against it.
+    match args.get("target") {
+        Some(Value::Object(target))
+            if matches!(target.get("role"), Some(Value::String(role)) if !blank(role))
+                && matches!(target.get("category"), None | Some(Value::String(_))) => {}
+        _ => return Err("args.target is missing or has no role".into()),
+    }
     let background = match args.get("background") {
         None => false,
         Some(Value::Bool(background)) => *background,
@@ -454,8 +524,15 @@ fn completion_fields(
             .and_then(|run| {
                 run_id_of(run).map_err(|error| format!("completed_run_ids[{index}]: {error}"))
             })?;
-        if row_of(run).is_none() {
+        let Some(row) = row_of(run) else {
             return Err(format!("completed_run_ids lists {run}, which runs[] lacks"));
+        };
+        // The producer builds this list from the snapshots themselves, so a row whose own
+        // status says it is unfinished cannot be in it.
+        if row.unfinished {
+            return Err(format!(
+                "completed_run_ids lists {run}, whose snapshot says it is unfinished"
+            ));
         }
         if completed.contains(&run) {
             return Err(format!("completed_run_ids lists {run} twice"));
@@ -654,7 +731,10 @@ impl<'a> Envelope<'a> {
         let object = object_at(value, at)?;
         let envelope = Self {
             message_id: id_at(object, "message_id", at)?,
-            kind: id_at(object, "kind", at)?,
+            kind: match id_at(object, "kind", at)? {
+                kind @ ("send" | "reply" | "steering") => kind,
+                other => return Err(format!("{at}.kind {other:?} is not a message kind")),
+            },
             sender_run_id: id_at(object, "sender_run_id", at)?,
             recipient_run_id: id_at(object, "recipient_run_id", at)?,
             reply_to: optional_id_at(object, "reply_to", at)?,
@@ -685,17 +765,14 @@ fn envelope_list(envelopes: &[Envelope<'_>]) -> FieldValue {
     FieldValue::List(envelopes.iter().map(Envelope::value).collect())
 }
 
-/// A returned message ID: the whole first text part, one bare token of the characters
-/// the allocator writes (`msg-12`), never JSON or a line of prose.
+/// A returned message ID: the whole first text part, in the form the allocator writes
+/// (`msg-12`), never JSON or a line of prose.
 fn message_id_of(payload: &str) -> Result<&str, String> {
-    let token = !payload.is_empty()
-        && payload
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'));
-    if !token {
-        return Err("the returned message ID is empty or not a single token".into());
+    if payload.strip_prefix("msg-").is_some_and(digits) {
+        Ok(payload)
+    } else {
+        Err("the returned message ID is not msg-<number>".into())
     }
-    Ok(payload)
 }
 
 fn recipient_of(args: &Map<String, Value>) -> Result<RunId, String> {
@@ -727,7 +804,7 @@ fn send(input: &Value, payload: &str) -> Result<Fields, String> {
     };
     let reply_to = match args.get("reply_to") {
         None => None,
-        Some(Value::String(reply_to)) if !reply_to.is_empty() => Some(reply_to.as_str()),
+        Some(Value::String(reply_to)) if !blank(reply_to) => Some(reply_to.as_str()),
         Some(_) => return Err("args.reply_to is empty or not a string".into()),
     };
     if kind == "reply" && reply_to.is_none() {

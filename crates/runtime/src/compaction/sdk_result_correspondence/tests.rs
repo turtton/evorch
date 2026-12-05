@@ -125,6 +125,7 @@ fn a_foreground_delegate_keeps_its_child_and_output_reference() {
                 drop_key(v, "", "output_ref");
             }),
             ("an empty ref", &|v| v["output_ref"] = json!("")),
+            ("a blank ref", &|v| v["output_ref"] = json!(" \t ")),
             ("a numeric ref", &|v| v["output_ref"] = json!(7)),
             ("a textual byte count", &|v| v["output_bytes"] = json!("4")),
             ("a null generation", &|v| v["turn_generation"] = json!(null)),
@@ -368,6 +369,7 @@ fn run_output_matches_the_queried_run_and_keeps_every_reference_value() {
                 drop_key(v, "", "output_ref");
             }),
             ("an empty ref", &|v| v["output_ref"] = json!("")),
+            ("a blank ref", &|v| v["output_ref"] = json!("\u{a0} ")),
             ("a ref of the wrong type", &|v| {
                 v["output_ref"] = json!(["x"])
             }),
@@ -615,6 +617,15 @@ fn a_wait_refuses_each_one_sided_change() {
             ("a snapshot ref that is empty", &|v| {
                 v["runs"][1]["output_ref"] = json!("");
             }),
+            ("a snapshot ref that is blank", &|v| {
+                v["runs"][1]["output_ref"] = json!("  ");
+            }),
+            ("a still-running run listed as completed", &|v| {
+                v["completed_run_ids"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("run-8"));
+            }),
             ("a run row without its ID", &|v| {
                 drop_key(v, "/runs/2", "run_id");
             }),
@@ -691,6 +702,12 @@ fn a_wait_refuses_each_one_sided_change() {
             }),
             ("an empty reply_to", &|v| {
                 v["messages"][1]["reply_to"] = json!("")
+            }),
+            ("a reply whose reply_to is blank", &|v| {
+                v["messages"][0]["reply_to"] = json!(" \t");
+            }),
+            ("a kind that is not a message kind", &|v| {
+                v["messages"][1]["kind"] = json!("shout");
             }),
             ("a sender of the wrong type", &|v| {
                 v["messages"][1]["sender_run_id"] = json!(5);
@@ -903,6 +920,26 @@ fn a_send_keeps_its_message_id_recipient_kind_and_reply_target() {
         ("an ID with a line break", "send", reply.clone(), "msg-9\n"),
         ("an ID with a space", "send", reply.clone(), "msg 9"),
         (
+            "an ID that is only the prefix",
+            "send",
+            reply.clone(),
+            "msg-",
+        ),
+        ("an ID that is prose", "send", reply.clone(), "okay"),
+        ("an ID with a suffix", "send", reply.clone(), "msg-9x"),
+        (
+            "a send_message ID that is prose",
+            "send_message",
+            json!({"run_id": "run-4", "message": "m"}),
+            "okay",
+        ),
+        (
+            "a send_message ID that is only the prefix",
+            "send_message",
+            json!({"run_id": "run-4", "message": "m"}),
+            "msg-",
+        ),
+        (
             "a JSON object where the ID is",
             "send",
             reply.clone(),
@@ -1006,6 +1043,12 @@ fn an_inbox_keeps_each_envelope_whole() {
             ("a reply whose reply_to is gone", &|v| {
                 drop_key(v, "/0", "reply_to");
             }),
+            ("a reply whose reply_to is blank", &|v| {
+                v[0]["reply_to"] = json!(" \t");
+            }),
+            ("a kind that is not a message kind", &|v| {
+                v[1]["kind"] = json!("shout");
+            }),
             ("a message delivered twice", &|v| v[1] = v[0].clone()),
             ("an envelope without its ID", &|v| {
                 drop_key(v, "/1", "message_id");
@@ -1092,6 +1135,9 @@ fn ask_user_pairs_each_asked_question_with_its_created_id() {
             }),
             ("an empty ID", &|v| {
                 v["questions"][0]["question_id"] = json!("")
+            }),
+            ("a blank ID", &|v| {
+                v["questions"][0]["question_id"] = json!(" ");
             }),
             ("an ID that is gone", &|v| {
                 drop_key(v, "/questions/0", "question_id");
@@ -1393,6 +1439,12 @@ fn typed_values_survive_the_tightest_rendering_of_a_whole_batch() {
         .filter(|l| l.starts_with("### "))
         .collect();
     assert_eq!(rows.len(), 9);
+    for covered in [1, 2, 6] {
+        assert!(
+            section.entries[covered].shown_bytes < 4,
+            "row {covered} keeps next to none of its body at the tightest budget"
+        );
+    }
     assert_eq!(
         row_json(rows[0], "記録値="),
         None,
@@ -1512,4 +1564,292 @@ fn hostile_identifiers_stay_on_their_row() {
     let recorded = row_json(outside_quote[2], "記録値=").unwrap();
     assert_eq!(recorded["messages"][1]["reply_to"], json!(hostile));
     assert_eq!(recorded["shell_jobs"][0]["call_id"], json!(hostile));
+}
+
+// Given: values with blanks around real text
+// When: the values are extracted
+// Then: they are accepted and kept exactly as written; only a value of nothing but whitespace
+//       is refused
+#[test]
+fn accepted_values_are_kept_as_written_never_trimmed() {
+    let mut output = run_output_result();
+    output["output_ref"] = json!(" out-v1-sha256:0f ");
+    assert_eq!(
+        accepted("run_output", &json!({"run_id": "run-7"}), &output)[1],
+        f("output_ref", t(" out-v1-sha256:0f "))
+    );
+    let inbox = json!([envelope("msg-3", "reply", "run-6", "run-1", Some(" msg-1"))]);
+    let fields = accepted("inbox", &json!({}), &inbox);
+    assert_eq!(
+        fields,
+        vec![f(
+            "messages",
+            l(vec![g(vec![
+                f("message_id", t("msg-3")),
+                f("kind", t("reply")),
+                f("sender_run_id", t("run-6")),
+                f("recipient_run_id", t("run-1")),
+                f("reply_to", t(" msg-1")),
+            ])])
+        )]
+    );
+    let mut ask = ask_result();
+    ask["questions"][0]["question_id"] = json!(" q 1 ");
+    assert_eq!(
+        accepted("ask_user", &ask_args(), &ask)[0],
+        f(
+            "questions",
+            l(vec![
+                g(vec![
+                    f("question_id", t(" q 1 ")),
+                    f("blocking", FieldValue::Flag(true))
+                ]),
+                g(vec![
+                    f("question_id", t("q-2")),
+                    f("blocking", FieldValue::Flag(false))
+                ]),
+            ])
+        )
+    );
+}
+
+// Given: a result whose run ID contradicts its argument, with a trailer after it that looks
+//        like the output layer's artifact token but is empty, partial or malformed
+// When: the values are extracted
+// Then: none of those is a cut body, so the contradiction is not demoted to a generic row; the
+//       two forms the output layer really writes are cuts
+#[test]
+fn an_empty_or_lookalike_artifact_trailer_is_no_cut() {
+    let args = json!({"run_id": "run-7"});
+    let wrong = json!({"run_id": "run-8", "phase": "done", "status": "completed", "output": "o"})
+        .to_string();
+    let tail = ". Use read with offset/limit or grep. Temporary logs can expire.]";
+    for (label, trailer) in [
+        ("an empty token", "\n[Output artifact: ]".to_string()),
+        (
+            "a token without a path",
+            format!(
+                "\n[Output artifact: ; captured 1 of 2 bytes; complete; redacted spans: 0{tail}"
+            ),
+        ),
+        (
+            "a token with a blank path",
+            format!(
+                "\n[Output artifact:  ; captured 1 of 2 bytes; complete; redacted spans: 0{tail}"
+            ),
+        ),
+        (
+            "a token without counts",
+            format!(
+                "\n[Output artifact: /p; captured x of y bytes; complete; redacted spans: 0{tail}"
+            ),
+        ),
+        (
+            "a token without a status",
+            format!("\n[Output artifact: /p; captured 1 of 2 bytes; ; redacted spans: 0{tail}"),
+        ),
+        (
+            "a token without the span count",
+            format!(
+                "\n[Output artifact: /p; captured 1 of 2 bytes; complete; redacted spans: {tail}"
+            ),
+        ),
+        (
+            "a token without its closing text",
+            "\n[Output artifact: /p; captured 1 of 2 bytes; complete; redacted spans: 0.]"
+                .to_string(),
+        ),
+        (
+            "a failure notice without a reason",
+            "\n[Output truncated; 9 bytes produced. Artifact unavailable: ]".to_string(),
+        ),
+        (
+            "a failure notice without a count",
+            "\n[Output truncated; many bytes produced. Artifact unavailable: disk]".to_string(),
+        ),
+    ] {
+        let body = format!("{wrong}{trailer}");
+        assert!(
+            call_values("run_output", &args, false, &[text(body)]).is_err(),
+            "{label} is no cut, so the payload is checked and refused"
+        );
+    }
+    let saved = format!(
+        "{wrong}\n[Output artifact: /var/tmp/evorch-output-1000/04/c2d3.txt; captured 8 of 9 bytes; complete; redacted spans: 0{tail}"
+    );
+    assert_eq!(
+        call_values("run_output", &args, false, &[text(saved)]).unwrap(),
+        None
+    );
+    let unsaved = format!(
+        "{wrong}\n[Output truncated; 90000 bytes produced. Artifact unavailable: No space left on device (os error 28)]"
+    );
+    assert_eq!(
+        call_values("run_output", &args, false, &[text(unsaved)]).unwrap(),
+        None
+    );
+}
+
+// Run `name` again in a child whose output store is `directory`; the store is process-global.
+fn in_child_with_output_dir(name: &str, marker: &str, directory: &std::path::Path) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(marker, "1")
+        .env("EVORCH_OUTPUT_DIR", directory)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    false
+}
+
+/// What the real output layer returns for a result far larger than the model is given.
+fn returned_by_the_output_layer() -> String {
+    struct LargeOutput;
+
+    #[async_trait::async_trait]
+    impl tools::Tool for LargeOutput {
+        fn name(&self) -> &'static str {
+            "read"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+
+        fn permissions(&self) -> tools::Permissions {
+            tools::Permissions::read_only()
+        }
+
+        async fn execute(&self, _args: Value) -> Result<tools::ToolResult, tools::ToolError> {
+            Ok(tools::ToolResult::success("build log line\n".repeat(4000)))
+        }
+    }
+    let bus = std::sync::Arc::new(event_bus::EventBus::new(16));
+    let mut executor = tools::ToolExecutor::new(bus);
+    executor.register(std::sync::Arc::new(LargeOutput)).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(executor.execute(
+            &tools::ToolExecutionContext {
+                run_id: "run-1".into(),
+                ..Default::default()
+            },
+            "read",
+            "call-1",
+            json!({}),
+        ))
+        .unwrap()
+        .content
+}
+
+// Given: a body the real output layer cut and saved as an artifact
+// When: a listed call has it as its result
+// Then: it is a cut body: no values, no error
+#[test]
+fn a_token_the_output_layer_really_wrote_is_a_cut() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = "compaction::sdk_result_correspondence::tests::a_token_the_output_layer_really_wrote_is_a_cut";
+    if !in_child_with_output_dir(
+        name,
+        "EVORCH_SDK_CORRESPONDENCE_REAL_TOKEN",
+        directory.path(),
+    ) {
+        return;
+    }
+    let content = returned_by_the_output_layer();
+    assert!(content.contains("[Output artifact: "), "{content}");
+    for tool in ["run_output", "wait", "inbox"] {
+        assert_eq!(
+            call_values(
+                tool,
+                &json!({"run_id": "run-7"}),
+                false,
+                &[text(content.clone())]
+            )
+            .unwrap(),
+            None,
+            "{tool}"
+        );
+    }
+}
+
+// Given: a body the real output layer cut when it could not save the artifact
+// When: a listed call has it as its result
+// Then: it is a cut body as well: no values, no error
+#[test]
+fn a_cut_body_whose_artifact_could_not_be_saved_is_a_cut() {
+    let name = "compaction::sdk_result_correspondence::tests::a_cut_body_whose_artifact_could_not_be_saved_is_a_cut";
+    // A store root that cannot be created.
+    if !in_child_with_output_dir(
+        name,
+        "EVORCH_SDK_CORRESPONDENCE_UNSAVED",
+        std::path::Path::new("/proc/evorch-no-such-base"),
+    ) {
+        return;
+    }
+    let content = returned_by_the_output_layer();
+    assert!(content.contains("Artifact unavailable"), "{content}");
+    for tool in ["run_output", "wait", "inbox"] {
+        assert_eq!(
+            call_values(
+                tool,
+                &json!({"run_id": "run-7"}),
+                false,
+                &[text(content.clone())]
+            )
+            .unwrap(),
+            None,
+            "{tool}"
+        );
+    }
+}
+
+// Given: successful delegates whose recorded `target` is missing or malformed
+// When: the values are extracted
+// Then: they are refused; the child is not checked against the role
+#[test]
+fn a_delegate_needs_its_recorded_target() {
+    let result = finished_child();
+    accepted("delegate", &delegate_args(json!(false)), &result);
+    let with_category = json!({"target": {"role": "worker", "category": "deep"}, "prompt": "p"});
+    accepted("delegate", &with_category, &result);
+    for (label, args) in [
+        ("no target", json!({"prompt": "p"})),
+        (
+            "a target that is not an object",
+            json!({"target": "worker", "prompt": "p"}),
+        ),
+        (
+            "a target without a role",
+            json!({"target": {}, "prompt": "p"}),
+        ),
+        (
+            "a blank role",
+            json!({"target": {"role": " "}, "prompt": "p"}),
+        ),
+        (
+            "a numeric role",
+            json!({"target": {"role": 3}, "prompt": "p"}),
+        ),
+        (
+            "a category that is not a string",
+            json!({"target": {"role": "worker", "category": 3}, "prompt": "p"}),
+        ),
+    ] {
+        assert!(
+            call_values("delegate", &args, false, &[text(result.to_string())]).is_err(),
+            "{label}"
+        );
+    }
 }
