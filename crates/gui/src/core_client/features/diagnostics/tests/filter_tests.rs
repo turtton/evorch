@@ -948,12 +948,59 @@ fn requests_reply(
     )))
 }
 
+/// What the Context view asked of the size the provider measured of a run.
+fn measure_reads(
+    actions: &[FeatureAction],
+) -> Vec<(
+    u64,
+    workbench_protocol::namespaces::diagnostics::GetRunUsage,
+)> {
+    actions
+        .iter()
+        .filter_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetRunUsage(get)) => {
+                Some((action.tag, get.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The core's answer to the read of a run's measured size: `measured` tokens as the provider's
+/// context of the request that ended at `time`, or no observation.
+fn measure_reply(
+    get: &workbench_protocol::namespaces::diagnostics::GetRunUsage,
+    measured: Option<(u64, &str)>,
+) -> FeatureReply {
+    use workbench_protocol::namespaces::diagnostics::{
+        RunContextObservation, RunUsage, UsageContextSource, UsageValue,
+    };
+    FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::RunUsage(
+        Box::new(ReadOutcome {
+            operation: view(&get.operation_id, OperationState::Ready),
+            data: Some(RunUsage {
+                run: get.run.clone(),
+                total: UsageValue::default(),
+                latest: Default::default(),
+                average: Default::default(),
+                measured: measured.map(|(tokens, time)| RunContextObservation {
+                    tokens,
+                    source: UsageContextSource::ProviderContext,
+                    local_time: time.to_owned(),
+                }),
+                wall_ms: 0,
+                running: false,
+            }),
+        }),
+    ))))
+}
+
 // Given: a model filter on the Usage tab, whose period is the last 7 days
 // When: its Context view opens on a run
-// Then: the run's requests are read twice: under no period or filter, for the size the card
-//       says, and under the tab's period and filter, for the chart, which says so; the card
-//       is not narrowed. Leaving for the Overview, dropping the filter and coming back reads
-//       the chart again under the new conditions, and the size not at all
+// Then: the chart reads the run's requests under the tab's period and filter and says so, the
+//       size the card says is read apart (one read of the run, under no period or filter) and is
+//       not narrowed. Leaving for the Overview, dropping the filter and coming back reads the
+//       chart again under the new conditions, and the size not at all
 #[test]
 fn the_usage_tabs_context_chart_follows_its_period_and_filter_and_the_size_does_not() {
     let mut screen = with_facets();
@@ -966,48 +1013,30 @@ fn the_usage_tabs_context_chart_follows_its_period_and_filter_and_the_size_does_
     button(&mut screen, "Context");
     let now = asked(&mut screen);
     let reads = run_requests(&now);
-    assert_eq!(reads.len(), 2, "{now:?}");
-    let (own_tag, own) = reads
-        .iter()
-        .find(|(_, get)| get.range == UsageRange::AllTime)
-        .expect("the run's own newest requests");
-    assert!(own.filter.is_empty());
-    let (scoped_tag, scoped) = reads
-        .iter()
-        .find(|(_, get)| get.range != UsageRange::AllTime)
-        .expect("the requests under the tab's conditions");
+    assert_eq!(reads.len(), 1, "{now:?}");
+    let (scoped_tag, scoped) = &reads[0];
     assert_eq!(scoped.range, UsageRange::Last7Days);
     assert_eq!(scoped.filter.model.as_deref(), Some("gpt"));
-    assert_eq!(scoped.run, own.run);
     assert_eq!(scoped.page.limit, 200);
+    let measures = measure_reads(&now);
+    assert_eq!(measures.len(), 1, "{now:?}");
+    assert_eq!(measures[0].1.run, scoped.run.clone().unwrap());
 
-    answer(
-        &mut screen,
-        *own_tag,
-        requests_reply(
-            own,
-            vec![
-                request_row("02", Some(150_000)),
-                request_row("01", Some(40_000)),
-            ],
-        ),
-    );
     answer(
         &mut screen,
         *scoped_tag,
         requests_reply(scoped, vec![request_row("01", Some(40_000))]),
     );
+    answer(
+        &mut screen,
+        measures[0].0,
+        measure_reply(&measures[0].1, Some((150_000, "2026-01-02 10:00:00"))),
+    );
     screen.get_by_label("150.0K tokens");
     screen.get_by_label_contains(
         "Under the Usage period and filters: Last 7 days · Model: openai / gpt.",
     );
-    screen.get_by_label_contains("All 1 retained requests of this run");
-    assert!(
-        screen
-            .query_by_label_contains("All 2 retained requests of this run")
-            .is_none(),
-        "the chart is the narrowed read, not the run's own"
-    );
+    screen.get_by_label_contains("All 1 retained matching requests of this run");
     screen.get_by_label(filter::CONTEXT_NOTE);
 
     button(&mut screen, "Overview");
@@ -1017,8 +1046,8 @@ fn the_usage_tabs_context_chart_follows_its_period_and_filter_and_the_size_does_
     button(&mut screen, "Context");
     let now = asked(&mut screen);
     assert!(
-        context_reads(&now).is_empty(),
-        "the saved context is not read again"
+        context_reads(&now).is_empty() && measure_reads(&now).is_empty(),
+        "the saved context and the size are not read again: {now:?}"
     );
     let again = run_requests(&now);
     assert_eq!(again.len(), 1, "{now:?}");
@@ -1041,10 +1070,10 @@ fn context_reads(actions: &[FeatureAction]) -> Vec<&FeatureAction> {
 
 // Given: the Usage tab on All time with no filter
 // When: its Context view opens on a run
-// Then: nothing narrows the chart, so the run's own read serves it and is the only one made,
-//       with no note of narrowing
+// Then: nothing narrows the chart, so the run's own read of its newest requests serves it, with
+//       no note of narrowing, next to the one read of the measured size
 #[test]
-fn without_a_period_or_filter_the_one_read_of_the_run_serves_the_chart() {
+fn without_a_period_or_filter_the_run_is_read_once_for_the_chart() {
     let mut screen = with_facets();
     pick(&mut screen, 0, "All time");
     asked(&mut screen);
@@ -1055,12 +1084,12 @@ fn without_a_period_or_filter_the_one_read_of_the_run_serves_the_chart() {
     assert_eq!(reads.len(), 1, "{now:?}");
     assert_eq!(reads[0].1.range, UsageRange::AllTime);
     assert!(reads[0].1.filter.is_empty());
+    assert_eq!(measure_reads(&now).len(), 1, "{now:?}");
     answer(
         &mut screen,
         reads[0].0,
         requests_reply(&reads[0].1, vec![request_row("01", Some(40_000))]),
     );
-    screen.get_by_label("40.0K tokens");
     screen.get_by_label_contains("All 1 retained requests of this run");
     assert!(
         screen

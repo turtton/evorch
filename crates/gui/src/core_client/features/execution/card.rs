@@ -267,6 +267,7 @@ mod tests {
     #[test]
     fn a_wrapped_metric_row_shows_averages_and_hovers_the_latest_request() {
         let usage = RunUsage {
+            measured: None,
             wall_ms: 0,
             running: false,
             run: RunId::new("child").unwrap(),
@@ -370,6 +371,7 @@ mod tests {
     #[test]
     fn the_ttft_hover_names_the_latest_request_and_a_missing_one_is_a_dash() {
         let usage = |latest_ttft_ms| RunUsage {
+            measured: None,
             wall_ms: 0,
             running: false,
             run: RunId::new("child").unwrap(),

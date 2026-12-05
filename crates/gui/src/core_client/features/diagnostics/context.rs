@@ -13,7 +13,8 @@ use workbench_protocol::{
 };
 
 use super::read::Phase;
-use super::run_trend::{Measured, Summary};
+use super::run_measure::Measured;
+use super::run_trend::Summary;
 use crate::core_client::cache::Cache;
 use crate::format::compact_count as compact_tokens;
 use crate::panes::usage_widgets::{
@@ -183,11 +184,8 @@ fn window_detail(window: Option<ContextWindow>, overview: bool) -> String {
 /// What the Context size panel says of a run, each figure with what it is.
 pub(super) struct Sizes<'a> {
     pub measured: Option<&'a Measured>,
-    /// How the read of the run's requests stands, which says why nothing was measured.
-    pub trend: &'a Phase,
-    pub requests_read: usize,
-    /// Requests older than the ones read are retained.
-    pub older: bool,
+    /// How the read of the run's usage stands, which says why nothing was measured.
+    pub measure: &'a Phase,
     pub overview: Option<&'a RunContextOverview>,
 }
 
@@ -240,16 +238,12 @@ pub(super) fn size_panel(ui: &mut egui::Ui, sizes: &Sizes<'_>) {
                         ui,
                         "Provider-measured",
                         NONE,
-                        match sizes.trend {
-                            Phase::Waiting | Phase::Idle => "Reading the run's requests…",
-                            Phase::Failed(_) => "The run's requests could not be read",
-                            Phase::Ready if sizes.requests_read == 0 => {
-                                "No request of this run is retained"
+                        match sizes.measure {
+                            Phase::Waiting | Phase::Idle => "Reading the run's usage…",
+                            Phase::Failed(_) => "The run's usage could not be read",
+                            Phase::Ready => {
+                                "No retained request of the conversation reported a context size"
                             }
-                            Phase::Ready if sizes.older => {
-                                "None in the newest requests read; older ones are not loaded"
-                            }
-                            Phase::Ready => "No request of the conversation reported a context size",
                         },
                     ),
                 }
@@ -367,14 +361,15 @@ pub(super) fn trend_section(
         }));
         return retry;
     };
+    let matching = if scope.is_some() { " matching" } else { "" };
     ui.label(muted(if summary.older {
         format!(
-            "The newest {} requests of this run, {from} to {to}. Older requests are not loaded.",
+            "The newest {}{matching} requests of this run, {from} to {to}. Older requests are not loaded.",
             summary.read
         )
     } else {
         format!(
-            "All {} retained requests of this run, {from} to {to}.",
+            "All {} retained{matching} requests of this run, {from} to {to}.",
             summary.read
         )
     }));

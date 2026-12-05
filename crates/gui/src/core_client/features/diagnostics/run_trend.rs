@@ -1,6 +1,7 @@
 //! The request trend of the run the Context view shows: the newest page of its retained
-//! requests (`list_usage_requests` with the run), from which the context size the provider
-//! measured and the chart of it over time are made.
+//! requests (`list_usage_requests` with the run), from which the chart of its context sizes over
+//! time is made. The size the card says is not taken from these rows: the core chooses it
+//! among every retained request of the run (see `run_measure`).
 //!
 //! Only the newest page is read, at most [`PAGE`] requests: no older page is asked for, and the
 //! chart says how many requests it draws and which period they cover. The read does not repeat
@@ -22,19 +23,9 @@ use crate::panes::usage_widgets::{PointKind, TrendPoint};
 /// How many of the newest requests the trend reads.
 pub(super) const PAGE: u32 = MAX_PAGE_SIZE;
 
-/// The context size of the latest request of the conversation that reported one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Measured {
-    pub tokens: u64,
-    pub source: UsageContextSource,
-    /// When the request ended, on the ledger's local clock.
-    pub time: String,
-}
-
 /// What the requests read say, for the screen to draw.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Summary {
-    pub measured: Option<Measured>,
     /// The requests of the conversation that reported a context size, oldest first.
     pub points: Vec<TrendPoint>,
     /// Requests read.
@@ -187,32 +178,6 @@ impl RunTrend {
         self.read.fail(generation, text);
     }
 
-    /// The size the card says, picked apart from the points the chart draws: the context the
-    /// provider reported for the newest request of the conversation (a failed attempt's too);
-    /// without one, the input the newest successful request of the conversation reported, the
-    /// cached part included; without that, none. An older request's context is never taken in
-    /// place of the newest one's.
-    fn measured(&self) -> Option<Measured> {
-        let newest = self.rows.iter().find(|event| conversation(event))?;
-        if let Some(context) = newest.context
-            && context.source == UsageContextSource::ProviderContext
-        {
-            return Some(Measured {
-                tokens: context.tokens,
-                source: context.source,
-                time: newest.local_time.clone(),
-            });
-        }
-        self.rows
-            .iter()
-            .find(|event| conversation(event) && !event.failed && event.usage_reported)
-            .map(|event| Measured {
-                tokens: event.usage.input_tokens,
-                source: UsageContextSource::ReportedInput,
-                time: event.local_time.clone(),
-            })
-    }
-
     pub(super) fn summary(&self) -> Summary {
         let mut summary = Summary {
             read: self.rows.len(),
@@ -240,7 +205,6 @@ impl RunTrend {
             });
         }
         summary.points.reverse();
-        summary.measured = self.measured();
         if let (Some(newest), Some(oldest)) = (self.rows.first(), self.rows.last()) {
             summary.period = Some((oldest.local_time.clone(), newest.local_time.clone()));
         }
@@ -333,10 +297,10 @@ mod tests {
     // Given: a newest-first page with a title request and requests of the conversation, the
     //        newest of which failed after the provider reported its context
     // When: it is summarised
-    // Then: that newest request's context is the measured one with its source and time (a failed
-    //       attempt's too), side requests never are, and the left-out requests are counted
+    // Then: the chart draws the conversation's requests that reported a size, oldest first (a
+    //       failed attempt's too), side requests are left out and counted
     #[test]
-    fn the_measured_size_is_the_context_of_the_newest_conversation_request() {
+    fn the_chart_draws_the_conversation_requests_that_reported_a_size() {
         let summary = read(
             vec![
                 row(
@@ -352,10 +316,6 @@ mod tests {
             true,
         )
         .summary();
-        let measured = summary.measured.expect("a size was measured");
-        assert_eq!(measured.tokens, 60_000);
-        assert_eq!(measured.source, UsageContextSource::ProviderContext);
-        assert_eq!(measured.time, "12:00:05");
         assert_eq!(
             (summary.read, summary.auxiliary, summary.unreported),
             (4, 1, 1)
@@ -371,61 +331,16 @@ mod tests {
         assert_eq!(summary.points[1].kind, PointKind::Failed);
     }
 
-    // Given: the newest request of the conversation reported nothing, and an older one failed
-    //        after reporting a context
-    // When: it is summarised
-    // Then: the card says the input the newest successful request reported, never the older
-    //       failed row's context, while the chart still draws both points
+    // Given: a page of the newest requests that are all side requests
+    // Then: the chart has no point, the page is counted as read, and an empty page has no period
     #[test]
-    fn an_older_failed_rows_context_is_not_taken_for_the_newest_request() {
-        let summary = read(
-            vec![
-                unreported(row("05", None, None, false)),
-                row("04", None, Some((60_000, "provider_context")), true),
-                reported("03", 70_000),
-            ],
-            false,
-        )
-        .summary();
-        let measured = summary.measured.expect("the input of the success is used");
-        assert_eq!(measured.tokens, 70_000);
-        assert_eq!(measured.source, UsageContextSource::ReportedInput);
-        assert_eq!(measured.time, "12:00:03");
-        let points: Vec<_> = summary.points.iter().map(|point| point.tokens).collect();
-        assert_eq!(points, [70_000, 60_000]);
-    }
-
-    // Given: the newest request reported nothing and the successful one before it has both a
-    //        provider context (50K) and a reported input (80K)
-    // When: it is summarised
-    // Then: the input is the measured size, as when the newest request has no context
-    #[test]
-    fn the_reported_input_of_the_latest_success_is_chosen_over_its_own_context() {
-        let mut success = row("04", None, Some((50_000, "provider_context")), false);
-        success.usage.input_tokens = 80_000;
-        let summary = read(
-            vec![unreported(row("05", None, None, false)), success],
-            false,
-        )
-        .summary();
-        let measured = summary.measured.expect("a size was measured");
-        assert_eq!(measured.tokens, 80_000);
-        assert_eq!(measured.source, UsageContextSource::ReportedInput);
-        assert_eq!(measured.time, "12:00:04");
-    }
-
-    // Given: no successful request of the conversation that reported anything
-    // Then: nothing is measured, not zero; and a page of side requests alone measures nothing
-    #[test]
-    fn without_a_reported_size_nothing_is_measured() {
-        let summary = read(vec![unreported(row("01", None, None, false))], false).summary();
-        assert!(summary.measured.is_none() && summary.points.is_empty());
-        assert_eq!(summary.unreported, 1);
-        assert!(read(Vec::new(), false).summary().period.is_none());
+    fn a_page_of_side_requests_alone_draws_no_point() {
         let mut side = reported("02", 9);
         side.purpose = Some("title".into());
-        let aux = read(vec![side], true).summary();
-        assert!(aux.measured.is_none() && aux.older);
+        let summary = read(vec![side], true).summary();
+        assert!(summary.points.is_empty() && summary.older);
+        assert_eq!((summary.read, summary.auxiliary), (1, 1));
+        assert!(read(Vec::new(), false).summary().period.is_none());
     }
 
     // Given: a read run / When: a notice names that run, then another

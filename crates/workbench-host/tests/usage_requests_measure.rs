@@ -367,3 +367,86 @@ fn measure_run_context_reads() {
         "RESULT rows={rows} run_requests={read} scoped_requests={scoped} run_context_ms={context_ms:.1} run_trend_ms={trend_ms:.1} scoped_trend_ms={scoped_ms:.1}"
     );
 }
+
+fn run_usage_read(w: &World, id: &str, run: &str) -> u64 {
+    let outcome = w.read(|| {
+        w.query(Query::Diagnostics(DiagnosticsQuery::GetRunUsage(
+            workbench_protocol::namespaces::diagnostics::GetRunUsage {
+                operation_id: operation(id),
+                run: workbench_protocol::ids::RunId::new(run).unwrap(),
+            },
+        )))
+    });
+    match outcome {
+        QueryReply::Diagnostics(DiagnosticsReply::RunUsage(outcome)) => {
+            outcome
+                .data
+                .expect("the run's usage is read")
+                .total
+                .totals
+                .requests
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The read that the Context card's size comes from, on one run that holds a large part of
+/// the ledger: `USAGE_MEASURE_ROWS` rows over many runs, and as many more again in `run-0`.
+#[test]
+#[ignore = "manual performance measurement"]
+fn measure_run_usage_of_a_large_run() {
+    let rows: usize = std::env::var("USAGE_MEASURE_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(100_000);
+    let w = measured_world();
+    seed(&w, rows);
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let writer = w.store.handle();
+    let mut batch = Vec::new();
+    for n in 0..rows {
+        let tick = n as u64;
+        batch.push(UsageRequestRecord {
+            context_tokens: Some(1_000 + tick % 90_000),
+            request_id: format!("big-{n:08}"),
+            at_ns: now - i64::try_from(n).unwrap() * 1_000_000,
+            provider: "main".into(),
+            profile: None,
+            model: "model-0".into(),
+            run_id: Some("run-0".into()),
+            parent_run_id: None,
+            role: Some("Worker".into()),
+            purpose: (n % 7 == 0).then(|| "title".into()),
+            status: UsageStatus::Ok,
+            failure: None,
+            finish_reason: Some("stop".into()),
+            input_tokens: 1_000 + tick % 5_000,
+            output_tokens: 200 + tick % 700,
+            cache_read_tokens: 500,
+            cache_write_tokens: 0,
+            reasoning_tokens: None,
+            ttft_ms: Some(300 + tick % 1_500),
+            duration_ms: 2_000 + tick % 9_000,
+            cost_usd: Some(0.01),
+            usage_reported: true,
+            service_tier: None,
+        });
+        if batch.len() == 5_000 {
+            writer
+                .record_usage_requests(std::mem::take(&mut batch))
+                .unwrap();
+        }
+    }
+    writer.record_usage_requests(batch).unwrap();
+    run_usage_read(&w, "usage-warm", "run-0");
+    let at = Instant::now();
+    let requests = run_usage_read(&w, "usage", "run-0");
+    let usage_ms = ms(at);
+    println!("RESULT rows={rows} run_requests={requests} run_usage_ms={usage_ms:.1}");
+}

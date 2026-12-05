@@ -6,9 +6,9 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::diagnostics::{
         ContextCompaction, ContextMessage, ContextMessageRole, ContextSegment, ContextWindow,
-        ContextWindowSource, DiagnosticsQuery, DiagnosticsReply, GetRunContext, GetUsageRequests,
-        ReadOutcome, RunContext, RunContextOverview, UsageRange, UsageRequestEvent,
-        UsageRequestPage,
+        ContextWindowSource, DiagnosticsQuery, DiagnosticsReply, GetRunContext, GetRunUsage,
+        GetUsageRequests, ReadOutcome, RunContext, RunContextObservation, RunContextOverview,
+        RunUsage, UsageContextSource, UsageRange, UsageRequestEvent, UsageRequestPage, UsageValue,
     },
     operation::{OperationState, OperationView},
 };
@@ -77,6 +77,43 @@ fn trends(asked: &[(u64, DiagnosticsQuery)]) -> Vec<(u64, GetUsageRequests)> {
             _ => None,
         })
         .collect()
+}
+
+fn measures(asked: &[(u64, DiagnosticsQuery)]) -> Vec<(u64, GetRunUsage)> {
+    asked
+        .iter()
+        .filter_map(|(tag, query)| match query {
+            DiagnosticsQuery::GetRunUsage(get) => Some((*tag, get.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn one_measure(asked: &[(u64, DiagnosticsQuery)]) -> (u64, GetRunUsage) {
+    let mut found = measures(asked);
+    assert_eq!(found.len(), 1, "one size read was expected: {asked:?}");
+    found.remove(0)
+}
+
+/// The core's answer to the read of a run's measured size: the provider's context of the
+/// request that ended at `time`, or none.
+fn measure_reply(get: &GetRunUsage, measured: Option<(u64, &str)>) -> DiagnosticsReply {
+    DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
+        operation: ready(get.operation_id.clone()),
+        data: Some(RunUsage {
+            run: get.run.clone(),
+            total: UsageValue::default(),
+            latest: Default::default(),
+            average: Default::default(),
+            measured: measured.map(|(tokens, time)| RunContextObservation {
+                tokens,
+                source: UsageContextSource::ProviderContext,
+                local_time: time.to_owned(),
+            }),
+            wall_ms: 0,
+            running: false,
+        }),
+    }))
 }
 
 fn answer_with(screen: &mut Screen, tag: u64, reply: DiagnosticsReply) {
@@ -209,7 +246,14 @@ fn opened_on_thr_1() -> Screen {
     // The tab has no Usage period or filter of its own: its read is the run's own.
     assert_eq!(trend.range, UsageRange::AllTime);
     assert!(trend.filter.is_empty());
+    let (measure_tag, measure) = one_measure(&now);
+    assert_eq!(measure.run.as_str(), "run-1b");
     answer_with(&mut screen, tag, context_of(&get, A_MESSAGE, 340));
+    answer_with(
+        &mut screen,
+        measure_tag,
+        measure_reply(&measure, Some((96_000, "2026-01-07 12:00:02"))),
+    );
     answer_with(
         &mut screen,
         *trend_tag,
@@ -380,6 +424,12 @@ fn an_unreadable_checkpoint_shows_its_reason_and_leaves_the_other_runs_alone() {
         .with_code(workbench_protocol::errors::ErrorCode::StorageUnavailable))),
     );
     screen.harness.run_steps(2);
+    let (measure_tag, measure) = one_measure(&now);
+    answer_with(
+        &mut screen,
+        measure_tag,
+        measure_reply(&measure, Some((64_000, "2026-01-07 12:00:01"))),
+    );
     answer_with(
         &mut screen,
         *trend_tag,
@@ -453,6 +503,13 @@ fn a_requests_open_context_opens_its_run_and_both_surfaces_share_one_read() {
     let (tag, get) = one_context(&now);
     assert_eq!(get.run.as_str(), "run-6");
     assert_eq!(trends(&now).len(), 1, "{now:?}");
+    let (measure_tag, measure) = one_measure(&now);
+    assert_eq!(measure.run.as_str(), "run-6");
+    answer_with(
+        &mut screen,
+        measure_tag,
+        measure_reply(&measure, Some((50_000, "2026-01-07 12:00:05"))),
+    );
     assert_eq!(
         screen.harness.state().selected,
         Some(ThreadId::new("thr-6").unwrap())
@@ -474,7 +531,11 @@ fn a_requests_open_context_opens_its_run_and_both_surfaces_share_one_read() {
         .click();
     screen.harness.run_steps(2);
     screen.harness.get_by_label(B_MESSAGE);
-    assert!(contexts(&asked(&mut screen)).is_empty());
+    let now = asked(&mut screen);
+    assert!(
+        contexts(&now).is_empty() && measures(&now).is_empty(),
+        "the saved context and the size are read once for both surfaces: {now:?}"
+    );
 }
 
 // Given: the Context tab opened from the header
@@ -494,7 +555,13 @@ fn the_context_tab_reads_at_both_widths() {
         let [(trend_tag, trend)] = &trends(&now)[..] else {
             panic!("one trend read was expected: {now:?}");
         };
+        let (measure_tag, measure) = one_measure(&now);
         answer_with(&mut screen, tag, context_of(&get, A_MESSAGE, 340));
+        answer_with(
+            &mut screen,
+            measure_tag,
+            measure_reply(&measure, Some((120_000, "2026-01-07 12:00:03"))),
+        );
         answer_with(
             &mut screen,
             *trend_tag,
@@ -554,15 +621,29 @@ fn a_late_answer_for_the_thread_left_is_not_drawn() {
     let (late_tag, late_get) = one_context(&first);
     let late_trends = trends(&first);
     assert_eq!(late_trends.len(), 1);
+    let (late_measure_tag, late_measure) = one_measure(&first);
 
     select(&mut screen, "Rebuild the search index");
     let now = asked(&mut screen);
     let (tag, get) = one_context(&now);
     assert_eq!(get.run.as_str(), "run-6");
+    let (measure_tag, measure) = one_measure(&now);
+    assert_eq!(measure.run.as_str(), "run-6");
     answer_with(&mut screen, tag, context_of(&get, B_MESSAGE, 120));
+    answer_with(
+        &mut screen,
+        measure_tag,
+        measure_reply(&measure, Some((50_000, "2026-01-07 12:00:05"))),
+    );
     screen.harness.get_by_label(B_MESSAGE);
+    assert!(has(&screen, "50.0K tokens"));
 
     answer_with(&mut screen, late_tag, context_of(&late_get, A_MESSAGE, 340));
+    answer_with(
+        &mut screen,
+        late_measure_tag,
+        measure_reply(&late_measure, Some((111_000, "2026-01-07 12:00:09"))),
+    );
     answer_with(
         &mut screen,
         late_trends[0].0,
@@ -574,12 +655,16 @@ fn a_late_answer_for_the_thread_left_is_not_drawn() {
     screen.harness.get_by_label(B_MESSAGE);
     assert!(!has(&screen, A_MESSAGE));
     assert!(!has(&screen, "111.0K tokens"));
+    assert!(
+        has(&screen, "50.0K tokens"),
+        "thr-6's size is still the one shown"
+    );
 }
 
 // Given: the Usage tab, whose period is the last 7 days
-// When: its Context view opens on thr-1's latest run and its three reads are answered
-// Then: the card reads the run's own newest request while the chart is the request of the
-//       period, and says it is; the standalone tab, not open here, is not asked for
+// When: its Context view opens on thr-1's latest run and its reads are answered
+// Then: the card says what the core measured of the run, whatever the period, while the chart is
+//       the requests of the period and says it is; the standalone tab, not open here, is not asked
 #[test]
 fn the_usage_tabs_context_view_says_its_chart_is_under_the_usage_period() {
     let mut screen = screen(SIZE);
@@ -596,36 +681,26 @@ fn the_usage_tabs_context_view_says_its_chart_is_under_the_usage_period() {
     let (tag, get) = one_context(&now);
     assert_eq!(get.run.as_str(), "run-1b");
     let reads = trends(&now);
-    assert_eq!(reads.len(), 2, "{now:?}");
-    let own = reads
-        .iter()
-        .find(|(_, g)| g.range == UsageRange::AllTime)
-        .unwrap();
-    let period = reads
-        .iter()
-        .find(|(_, g)| g.range == UsageRange::Last7Days)
-        .unwrap();
+    let [(period_tag, period)] = &reads[..] else {
+        panic!("one chart read was expected: {now:?}");
+    };
+    assert_eq!(period.range, UsageRange::Last7Days);
+    let (measure_tag, measure) = one_measure(&now);
+    assert_eq!(measure.run.as_str(), "run-1b");
     answer_with(&mut screen, tag, context_of(&get, A_MESSAGE, 340));
     answer_with(
         &mut screen,
-        own.0,
-        trend_reply(
-            &own.1,
-            vec![
-                request("req-03", "run-1b", "thr-1", Some(120_000)),
-                request("req-02", "run-1b", "thr-1", Some(96_000)),
-                request("req-01", "run-1b", "thr-1", Some(64_000)),
-            ],
-        ),
+        measure_tag,
+        measure_reply(&measure, Some((120_000, "2026-01-07 12:00:03"))),
     );
     answer_with(
         &mut screen,
-        period.0,
+        *period_tag,
         trend_reply(
-            &period.1,
+            period,
             vec![
-                request("req-03", "run-1b", "thr-1", Some(120_000)),
                 request("req-02", "run-1b", "thr-1", Some(96_000)),
+                request("req-01", "run-1b", "thr-1", Some(64_000)),
             ],
         ),
     );
@@ -634,6 +709,99 @@ fn the_usage_tabs_context_view_says_its_chart_is_under_the_usage_period() {
         &screen,
         "Under the Usage period and filters: Last 7 days."
     ));
-    assert!(has(&screen, "All 2 retained requests of this run"));
+    assert!(has(&screen, "All 2 retained matching requests of this run"));
     screen.capture("usage-context");
+}
+
+// Given: a run whose newest page of requests holds no request of the conversation at all (the
+//        200 newest are side requests), and no saved checkpoint
+// When: its Context tab is read
+// Then: the chart has no point and asks for no older page, while the card says the size the core
+//       chose among every retained request, with its source and time, and the checkpoint's
+//       absence does not hide it
+#[test]
+fn the_size_is_shown_when_the_newest_page_holds_no_conversation_request() {
+    let mut screen = opened_on_thr_1();
+    select(&mut screen, "Rebuild the search index");
+    let now = asked(&mut screen);
+    let (tag, get) = one_context(&now);
+    let [(trend_tag, trend)] = &trends(&now)[..] else {
+        panic!("one chart read was expected: {now:?}");
+    };
+    let (measure_tag, measure) = one_measure(&now);
+    let side = |n: usize| {
+        let mut event = request(&format!("aux-{n:03}"), "run-6", "thr-6", Some(1_000));
+        event.purpose = Some("title".into());
+        event
+    };
+    answer_with(
+        &mut screen,
+        tag,
+        DiagnosticsReply::Context(Box::new(ReadOutcome {
+            operation: ready(get.operation_id.clone()),
+            data: None,
+        })),
+    );
+    answer_with(
+        &mut screen,
+        *trend_tag,
+        DiagnosticsReply::UsageRequests(Box::new(ReadOutcome {
+            operation: ready(trend.operation_id.clone()),
+            data: Some(UsageRequestPage {
+                items: (0..200).map(side).collect(),
+                next_cursor: Some(workbench_protocol::ids::PageCursor::new("older").unwrap()),
+            }),
+        })),
+    );
+    answer_with(
+        &mut screen,
+        measure_tag,
+        measure_reply(&measure, Some((88_000, "2025-12-01 09:00:00"))),
+    );
+    assert!(has(&screen, "88.0K tokens"));
+    assert!(has(&screen, "Provider context · 2025-12-01 09:00:00"));
+    assert!(has(&screen, "0 points drawn"));
+    assert!(
+        !has(&screen, "older ones are not loaded"),
+        "the card does not depend on the page"
+    );
+    let now = asked(&mut screen);
+    assert!(
+        trends(&now).is_empty() && measures(&now).is_empty(),
+        "no older page and no second read: {now:?}"
+    );
+}
+
+// Given: a run whose size read fails
+// When: the failure is shown and Retry is pressed, and the new read says no request reported one
+// Then: the card says the usage could not be read, then that nothing was reported; the saved
+//       context and the chart of the run are not read again
+#[test]
+fn the_card_tells_a_missing_observation_from_a_failed_read() {
+    let mut screen = opened_on_thr_1();
+    select(&mut screen, "Rebuild the search index");
+    let now = asked(&mut screen);
+    let (measure_tag, _) = one_measure(&now);
+    assert!(has(&screen, "Reading the run's usage…"));
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Diagnostics,
+        measure_tag,
+        FeatureReply::Query(Err(FeatureError::new("The storage could not be read.")
+            .with_code(workbench_protocol::errors::ErrorCode::StorageUnavailable))),
+    );
+    screen.harness.run_steps(2);
+    assert!(has(&screen, "The run's usage could not be read"));
+
+    screen.harness.get_by_label("Retry the size").click();
+    let now = asked(&mut screen);
+    assert!(
+        contexts(&now).is_empty() && trends(&now).is_empty(),
+        "only the size is read again: {now:?}"
+    );
+    let (measure_tag, measure) = one_measure(&now);
+    answer_with(&mut screen, measure_tag, measure_reply(&measure, None));
+    assert!(has(
+        &screen,
+        "No retained request of the conversation reported a context size"
+    ));
 }

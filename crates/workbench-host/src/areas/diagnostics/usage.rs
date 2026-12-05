@@ -22,7 +22,8 @@ use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     ids::{RunId, ThreadId},
     namespaces::diagnostics::{
-        LaneUsage, RequestTiming, RootTiming, RunUsage, ThreadUsage, UsageTotals, UsageValue,
+        LaneUsage, RequestTiming, RootTiming, RunContextObservation, RunUsage, ThreadUsage,
+        UsageContextSource, UsageTotals, UsageValue,
     },
 };
 
@@ -103,6 +104,66 @@ impl<'a> Timing<'a> {
             ttft_ms: rounded_ratio(self.ttft_ms, self.ttft_count),
             ..RequestTiming::default()
         }
+    }
+}
+
+/// The two requests a run's measured size is chosen from, among the run's own model requests
+/// (not a title or a routing request): the newest of any status and the newest successful
+/// one. They are picked by the same order as [`Timing`]'s latest, `(at_ns, request_id)`, and
+/// whether a request reported anything is not a condition of the pick: a newer request that
+/// reported nothing is the newest, and nothing older stands in for it.
+#[derive(Default)]
+struct Observed<'a> {
+    newest: Option<&'a UsageRequestRow>,
+    newest_success: Option<&'a UsageRequestRow>,
+}
+
+impl<'a> Observed<'a> {
+    fn add(&mut self, row: &'a UsageRequestRow) {
+        let record = &row.record;
+        if !matches!(record.purpose.as_deref(), None | Some("agent")) {
+            return;
+        }
+        let newer = |held: Option<&UsageRequestRow>| {
+            held.is_none_or(|held| {
+                (record.at_ns, &record.request_id) > (held.record.at_ns, &held.record.request_id)
+            })
+        };
+        if newer(self.newest) {
+            self.newest = Some(row);
+        }
+        if record.status == UsageStatus::Ok && newer(self.newest_success) {
+            self.newest_success = Some(row);
+        }
+    }
+
+    /// The size of the conversation as the provider measured it: the context the newest
+    /// request reported (a failed attempt's too); without one, the input the newest
+    /// successful request reported, the cached part included; without that, none (a
+    /// placeholder zero is not a measurement, and no older request is taken in its place).
+    fn measured(&self) -> Option<RunContextObservation> {
+        let observation = |row: &UsageRequestRow, tokens, source| RunContextObservation {
+            tokens,
+            source,
+            local_time: format!("{} {}", row.day, row.time),
+        };
+        if let Some(row) = self.newest
+            && let Some(tokens) = row.record.context_tokens
+        {
+            return Some(observation(
+                row,
+                tokens,
+                UsageContextSource::ProviderContext,
+            ));
+        }
+        let row = self.newest_success?;
+        row.record.usage_reported.then(|| {
+            observation(
+                row,
+                row.record.input_tokens,
+                UsageContextSource::ReportedInput,
+            )
+        })
     }
 }
 
@@ -273,8 +334,10 @@ pub(super) fn run_usage(
     }
     let incomplete = may_be_rolled_up(created_at_ns, now_ns, retention_days);
     let mut timing = Timing::default();
+    let mut observed = Observed::default();
     for row in &rows {
         timing.add(&row.record);
+        observed.add(row);
     }
     let history = database
         .run_state_history(run.as_str())
@@ -288,6 +351,7 @@ pub(super) fn run_usage(
         },
         latest: timing.latest(),
         average: timing.average(),
+        measured: observed.measured(),
         wall_ms: wall.wall_ms,
         running: wall.running,
     })

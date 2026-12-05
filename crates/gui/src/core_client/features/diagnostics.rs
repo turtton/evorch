@@ -46,6 +46,7 @@ pub(crate) mod metrics;
 pub mod quota;
 pub(crate) mod read;
 mod request_events;
+mod run_measure;
 mod run_trend;
 mod run_usage;
 mod thread_usage;
@@ -133,6 +134,7 @@ enum Pending {
     Requests { generation: u64 },
     Context { generation: u64, append: bool },
     Trend { generation: u64, scoped: bool },
+    Measure { generation: u64 },
 }
 
 pub struct DiagnosticsFeature {
@@ -171,7 +173,10 @@ pub struct DiagnosticsFeature {
     /// A thread link of the request log was followed: the shell brings the conversation to the front.
     open_conversation: bool,
     run: Option<RunId>,
-    /// The newest requests of `run`, for the size the provider measured and the chart of it.
+    /// What the provider measured of `run`'s context, chosen by the core among every retained
+    /// request of the run: the card's figure, whatever the chart reads.
+    measure: run_measure::RunMeasure,
+    /// The newest requests of `run`, for the chart.
     trend: run_trend::RunTrend,
     /// The same run's requests under the Usage tab's period and filters, which only the Usage
     /// tab's Context view asks for, and only while they differ from the trend's own.
@@ -235,6 +240,7 @@ impl Default for DiagnosticsFeature {
             requests: request_events::RequestLog::default(),
             open_conversation: false,
             run: None,
+            measure: run_measure::RunMeasure::default(),
             trend: run_trend::RunTrend::default(),
             scoped: run_trend::RunTrend::default(),
             open_context: false,
@@ -589,6 +595,7 @@ impl DiagnosticsFeature {
     }
 
     fn forget_context(&mut self) {
+        self.measure.forget();
         self.trend.forget();
         self.scoped.forget();
         self.context_read.forget();
@@ -620,10 +627,18 @@ impl DiagnosticsFeature {
             Query::Diagnostics(DiagnosticsQuery::GetRunContext(request.clone())),
         );
         self.context_request = Some(request);
-        let trend = self
-            .trend
-            .begin(run, UsageRange::AllTime, UsageFilter::default());
-        self.send_trend(ctx, trend, false);
+        let request = self.measure.begin(run);
+        self.send_measure(ctx, request);
+    }
+
+    fn send_measure(&mut self, ctx: &mut FeatureContext<'_>, request: GetRunUsage) {
+        let tag = self.tag(Pending::Measure {
+            generation: self.measure.generation(),
+        });
+        ctx.query(
+            tag,
+            Query::Diagnostics(DiagnosticsQuery::GetRunUsage(request)),
+        );
     }
 
     fn send_trend(
@@ -1038,7 +1053,14 @@ impl DiagnosticsFeature {
             let request = self.scoped.begin(run, range, filter);
             self.send_trend(ctx, request, true);
         }
-        self.keep_scoped(ctx, scope);
+        if let Some(request) = self.measure.ask_again() {
+            self.send_measure(ctx, request);
+        }
+        if let Some(run) = self.measure.take_retry() {
+            let request = self.measure.begin(run);
+            self.send_measure(ctx, request);
+        }
+        self.keep_chart(ctx, scope);
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the context again from its first page.
         if std::mem::take(&mut self.more_requested)
@@ -1062,17 +1084,27 @@ impl DiagnosticsFeature {
         .then(|| (self.range, self.filter.clone()))
     }
 
-    /// Reads the run's requests under the Usage tab's conditions when the chart is to follow
-    /// them and the read in hand is not for exactly these. With none to apply, the trend that
-    /// the measured size is read from serves the chart too, and nothing more is asked.
-    fn keep_scoped(&mut self, ctx: &mut FeatureContext<'_>, scope: ContextScope) {
-        let (Some(run), Some((range, filter))) = (self.run.clone(), self.scoped_condition(scope))
-        else {
+    /// Reads the run's newest requests for the chart when the read in hand is not for exactly
+    /// the conditions it is drawn under: the Usage tab's period and filters when they narrow
+    /// anything, else the run's own requests, which the Usage tab and the Context tab share.
+    fn keep_chart(&mut self, ctx: &mut FeatureContext<'_>, scope: ContextScope) {
+        let Some(run) = self.run.clone() else {
             return;
         };
-        if !self.scoped.is_for(&run, range, &filter) {
-            let request = self.scoped.begin(run, range, filter);
-            self.send_trend(ctx, request, true);
+        match self.scoped_condition(scope) {
+            Some((range, filter)) => {
+                if !self.scoped.is_for(&run, range, &filter) {
+                    let request = self.scoped.begin(run, range, filter);
+                    self.send_trend(ctx, request, true);
+                }
+            }
+            None => {
+                let filter = UsageFilter::default();
+                if !self.trend.is_for(&run, UsageRange::AllTime, &filter) {
+                    let request = self.trend.begin(run, UsageRange::AllTime, filter);
+                    self.send_trend(ctx, request, false);
+                }
+            }
         }
     }
 
@@ -1092,8 +1124,8 @@ impl DiagnosticsFeature {
             ui.label(context::NO_CHECKPOINT);
         }
         match self.context_read.phase() {
-            // Only the run's own saved context failed: its requests, and what they measured,
-            // are read apart, so a failure of one is not the other's.
+            // Only the run's own saved context failed: its usage and its requests are read
+            // apart, so a failure of one is not the other's.
             Phase::Failed(text) if !self.context_missing => {
                 crate::theme::widgets::reason_label(
                     ui,
@@ -1109,17 +1141,16 @@ impl DiagnosticsFeature {
         if let Some(overview) = &self.overview {
             context::summary(ui, overview);
         }
-        // The card and the bar read the run's own newest requests whatever the Usage tab
+        // The card and the bar read what the core measured of the run whatever the Usage tab
         // narrows; only the chart follows the tab's period and filters.
-        let newest = self.trend.summary();
         let sizes = context::Sizes {
-            measured: newest.measured.as_ref(),
-            trend: self.trend.phase(),
-            requests_read: newest.read,
-            older: newest.older,
+            measured: self.measure.measured(),
+            measure: self.measure.phase(),
             overview: self.overview.as_ref(),
         };
         context::size_panel(ui, &sizes);
+        let retry_measure = matches!(self.measure.phase(), Phase::Failed(_))
+            && ui.button("Retry the size").clicked();
         let scoped = scope_note.is_some();
         let chart_source = if scoped { &self.scoped } else { &self.trend };
         let chart = chart_source.summary();
@@ -1127,10 +1158,13 @@ impl DiagnosticsFeature {
             ui,
             &chart,
             chart_source.phase(),
-            chart_source.stale(),
+            chart_source.stale() || self.measure.stale(),
             &sizes,
             scope_note,
         );
+        if retry_measure {
+            self.measure.retry();
+        }
         if retry {
             if scoped {
                 self.scoped.retry();
@@ -1274,6 +1308,7 @@ impl Feature for DiagnosticsFeature {
                 self.run_usage.event(view);
                 self.live_read.event(view);
                 self.requests.event(view);
+                self.measure.event(view);
                 self.trend.event(view);
                 self.scoped.event(view);
                 self.choices.read().event(view);
@@ -1283,6 +1318,7 @@ impl Feature for DiagnosticsFeature {
                 // when the notice names it, which needs the cache and is decided when asking.
                 self.live_due = true;
                 self.requests.notice();
+                self.measure.notice(change);
                 self.trend.notice(change);
                 self.scoped.notice(change);
                 self.thread_usage.notice(change);
@@ -1349,6 +1385,9 @@ impl Feature for DiagnosticsFeature {
                     Pending::Context { generation, .. } => {
                         self.context_read.fail(generation, error.message);
                     }
+                    Pending::Measure { generation } => {
+                        self.measure.fail(generation, error.message);
+                    }
                     Pending::Trend { generation, scoped } => {
                         if scoped {
                             self.scoped.fail(generation, error.message);
@@ -1379,6 +1418,10 @@ impl Feature for DiagnosticsFeature {
                     self.choices.observe_day(&analysis.to_day);
                     self.analysis = Some(AnalysisData::new(analysis, self.basis));
                 }
+            }
+            (Pending::Measure { generation }, DiagnosticsReply::RunUsage(outcome)) => {
+                self.measure
+                    .adopt(generation, &outcome.operation, outcome.data);
             }
             (Pending::Trend { generation, scoped }, DiagnosticsReply::UsageRequests(outcome)) => {
                 let trend = if scoped {

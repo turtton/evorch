@@ -109,6 +109,16 @@ pub struct RequestTiming {
     pub cache_read_tokens: Option<u64>,
 }
 
+/// The size of a run's conversation as the provider measured it, and the request that says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunContextObservation {
+    pub tokens: u64,
+    pub source: UsageContextSource,
+    /// When that request ended, on the ledger's local clock, `YYYY-MM-DD HH:MM:SS`.
+    pub local_time: String,
+}
+
 /// The usage of one run alone: the runs it started are not included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +129,14 @@ pub struct RunUsage {
     pub latest: RequestTiming,
     /// Average over retained successful response requests of this run.
     pub average: RequestTiming,
+    /// The size of the conversation as of the newest retained request among the run's own model
+    /// requests (not a title or a routing request): the context that request reported (a
+    /// failed attempt's too), else the input the newest successful one reported, the cached
+    /// part included; none when neither reported one. Chosen among every retained request of
+    /// the run, however many there are, and never from an older request in place of a newer
+    /// one that reported nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<RunContextObservation>,
     /// How long this run alone was running, in milliseconds (the runs it started are not
     /// included). An interval still open when the core answered is included up to that
     /// moment. A lower bound, like [`ThreadUsage::wall_ms`].

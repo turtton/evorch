@@ -43,12 +43,20 @@ fn is_trend(action: &FeatureAction) -> bool {
     )
 }
 
-/// What the Context view asked of the run itself. The read of the run's requests that goes with
-/// each first page of it is asserted apart (see the trend tests).
+fn is_measure(action: &FeatureAction) -> bool {
+    matches!(
+        query_of(action),
+        Query::Diagnostics(DiagnosticsQuery::GetRunUsage(_))
+    )
+}
+
+/// What the Context view asked of the run itself. The reads of the run's requests and of the
+/// size the provider measured that go with each first page of it are asserted apart (see the
+/// trend tests).
 fn asked_context(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
     asked(screen)
         .into_iter()
-        .filter(|action| !is_trend(action))
+        .filter(|action| !is_trend(action) && !is_measure(action))
         .collect()
 }
 

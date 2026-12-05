@@ -44,8 +44,8 @@ mod usage;
 pub use usage::{
     GetLiveUsage, GetRunUsage, GetThreadUsage, GetUsageRequests, LIVE_USAGE_MINUTES, LaneUsage,
     LiveUsage, MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, MAX_USAGE_FACETS, QuotaWindowUsage,
-    RequestTiming, RootTiming, RunUsage, THREAD_USAGE_DAYS, ThreadUsage, UsageChange,
-    UsageContextSource, UsageFacets, UsageFilter, UsageModelRef, UsageRequestContext,
+    RequestTiming, RootTiming, RunContextObservation, RunUsage, THREAD_USAGE_DAYS, ThreadUsage,
+    UsageChange, UsageContextSource, UsageFacets, UsageFilter, UsageModelRef, UsageRequestContext,
     UsageRequestEvent, UsageRequestPage, UsageRequestStatus, UsageValue,
 };
 mod calendar;
