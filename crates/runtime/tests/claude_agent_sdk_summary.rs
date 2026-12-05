@@ -717,3 +717,123 @@ async fn a_candidate_that_cannot_start_after_the_old_session_stopped_leaves_it_t
     std::fs::remove_file(fault.rig.copy_of(fault.run).unwrap().join("stage")).unwrap();
     fault.assert_old_session_still_holds_the_run().await;
 }
+
+// Given: a manual compaction whose host commit succeeded and whose first request on the new
+//        session (B) was sent but is never answered (the outcome is unknown), subscribed to the
+//        bus before the compaction
+// When: the session's processes are killed while B is open (no reply, no ACK), the step fails,
+//       and the held reply is then released
+// Then: B was sent once and is not sent again by anything (not on this session, not on the old
+//       one, not on a new one): the mock saw exactly B and nothing after it; the checkpoint
+//       stays committed once (no second summary); no call was dispatched again (no
+//       `ToolStarted`, lag 0); no second candidate session was started
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = rig.chat("sdk-summary-unknown", GOAL);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.executed.count(), 1);
+    assert_eq!(rig.mock.requests().len(), 3);
+    let (before, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let [call_id] = tool_started(&before).try_into().unwrap();
+
+    let b_ordinal = rig.mock.requests().len() + 1;
+    rig.mock.hold_response(b_ordinal);
+    rig.runtime.compact(run).unwrap();
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    rig.mock.wait_requests(b_ordinal).await;
+    let sent = rig.mock.requests();
+    assert_eq!(sent.len(), b_ordinal, "B was sent once");
+    assert_eq!(sent[b_ordinal - 1].message_count, 1, "B opened the session");
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1, "the commit held");
+
+    // The bridge and the CLI die with B open: the step fails with no answer for B, as a crash
+    // of the session's processes does. The ledger signals only the children it registered.
+    assert!(rig.ledger.stop_all_children() > 0);
+    let ended = until_step_ended(&mut events, run).await;
+    assert_ne!(ended, AgentRunPhase::Done);
+    let (mut seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    rig.mock.release();
+    rig.settle().await;
+    sdk::suspend_all().await;
+    rig.settle().await;
+
+    let all = rig.mock.requests();
+    assert_eq!(
+        all.len(),
+        b_ordinal,
+        "nothing was sent after the request whose outcome is unknown"
+    );
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1, "no second summary");
+    let (later, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    seen.extend(later);
+    assert_eq!(
+        tool_started(&seen),
+        Vec::<String>::new(),
+        "the call of {call_id} was not dispatched again"
+    );
+    let model_requests =
+        |kind: fn(&EventKind) -> bool| seen.iter().filter(|e| kind(&e.kind)).count();
+    assert_eq!(
+        model_requests(|kind| matches!(
+            kind,
+            EventKind::Provider(event_bus::ProviderEvent::RequestStarted { .. })
+        )),
+        1,
+        "B was the only request the provider layer started"
+    );
+    assert_eq!(
+        model_requests(|kind| matches!(
+            kind,
+            EventKind::Message(event_bus::MessageEvent::StreamRetried { .. })
+        )),
+        0,
+        "the failed request was not retried"
+    );
+    assert_eq!(rig.executed.count(), 1);
+    assert!(
+        rig.copy_dirs().is_empty(),
+        "no session was started in its place: {:?}",
+        rig.copy_dirs()
+    );
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// Waits until the run's step ended one way or another and returns how.
+async fn until_step_ended(events: &mut event_bus::EventReceiver, run: RunId) -> AgentRunPhase {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+            && matches!(
+                to,
+                AgentRunPhase::Waiting
+                    | AgentRunPhase::Done
+                    | AgentRunPhase::Error
+                    | AgentRunPhase::Stopped
+            )
+        {
+            return *to;
+        }
+    }
+}

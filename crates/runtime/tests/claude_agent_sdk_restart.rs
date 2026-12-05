@@ -112,13 +112,32 @@ struct Restarted {
     new_build: String,
     /// The stopped process's last input of the run, as its runtime held it.
     old_input: Option<runtime::quiesce::ProviderInput>,
+    /// The tools-only evidence the successor compared and the candidate input it consumed it for
+    /// (a planned handoff only).
+    consumed: Option<(
+        storage::recovery::restart::tools::RestartToolsEvidence,
+        runtime::quiesce::ProviderInput,
+    )>,
     /// Locks and guards of the new process that must outlive the test body.
     _keep: Vec<Box<dyn std::any::Any>>,
 }
 
+/// What the successor does with the result of the one consumption of the tools-only evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ack {
+    /// It applies the capability it was granted.
+    Seen,
+    /// The result was lost: the store holds the consumption, the capability was dropped unseen.
+    Lost,
+}
+
+async fn planned_handoff(changed_read: bool) -> Restarted {
+    planned_handoff_with(changed_read, Ack::Seen).await
+}
+
 /// A chat with a tool call and result in its history, planned-restarted into a build whose
 /// `read` has `changed_read`'s schema. Returns once the run is active again in the new process.
-async fn planned_handoff(changed_read: bool) -> Restarted {
+async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
     // A changed catalog is compared with what the MCP server really lists: that run uses the
     // bundle that records it (the same bridge otherwise).
     let rig = if changed_read {
@@ -303,14 +322,18 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         .unwrap();
     let boundary_applied = boundary.is_some();
     if let Some(boundary) = boundary {
-        assert_eq!(boundary.apply(&old_input).unwrap(), candidate);
-        assert!(
-            restarted
-                .consume_restart_tool_boundary(evidence, candidate)
-                .unwrap()
-                .is_none(),
-            "the evidence is consumed once"
-        );
+        if ack == Ack::Seen {
+            assert_eq!(boundary.apply(&old_input).unwrap(), candidate);
+        }
+        for attempt in 0..3 {
+            assert!(
+                restarted
+                    .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
+                    .unwrap()
+                    .is_none(),
+                "the evidence is consumed once (asked again: {attempt})"
+            );
+        }
     }
 
     // Recovery activation of the run, as the core does after Ready.
@@ -357,6 +380,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         reason: "planned",
         old_build,
         new_build: NEW_BUILD.into(),
+        consumed: Some((evidence, candidate)),
         old_input: Some(old_input),
         _keep: Vec::new(),
     }
@@ -1374,6 +1398,7 @@ async fn cold_boot_of(
         boundary_applied: evidence
             .as_ref()
             .is_some_and(|(evidence, consumed)| evidence.boundary && *consumed),
+        consumed: None,
         reason: "cold",
         old_build: record.old_build.into(),
         new_build: evidence
@@ -1828,5 +1853,210 @@ async fn a_cold_boot_after_a_summary_boundary_restores_the_checkpoint_and_resume
     assert_eq!(binding["session_id"], session_before);
     assert_eq!(binding["home"], session_before);
     assert_eq!(binding["transition"]["method"], "host_summary");
+    finish(restarted).await;
+}
+
+// ---- S2-F1: one-use evidence is never consumed again, changed, expired or lost ----
+
+type Evidence = storage::recovery::restart::tools::RestartToolsEvidence;
+
+/// What the store holds of the run's tools-only evidence: the saved comparison and whether it
+/// was consumed.
+fn stored_evidence(restarted: &Restarted, evidence: &Evidence) -> (Evidence, bool) {
+    storage::Database::open(&storage::StorageConfig {
+        db_path: restarted.rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap()
+    .restart_tools_evidence("sdk-restart", &evidence.run_id, &evidence.incarnation)
+    .unwrap()
+    .expect("the comparison was saved")
+}
+
+/// Every single change of the comparison a successor made, one at a time: each field of the
+/// evidence, and each part of each of its three snapshots.
+fn changed_evidence(evidence: &Evidence) -> Vec<(String, Evidence)> {
+    let mut all = Vec::new();
+    let mut with = |name: &str, change: &dyn Fn(&mut Evidence)| {
+        let mut changed = evidence.clone();
+        change(&mut changed);
+        assert_ne!(&changed, evidence, "{name} must differ");
+        all.push((name.to_owned(), changed));
+    };
+    with("run_id", &|e| e.run_id.push('x'));
+    with("incarnation", &|e| e.incarnation.push('x'));
+    with("old_build", &|e| e.old_build.push('x'));
+    with("new_build", &|e| e.new_build.push('x'));
+    with("old_catalog_fingerprint", &|e| {
+        e.old_catalog_fingerprint.push('x');
+    });
+    with("new_catalog_fingerprint", &|e| {
+        e.new_catalog_fingerprint.push('x');
+    });
+    with("old_effective_fingerprint", &|e| {
+        e.old_effective_fingerprint.push('x');
+    });
+    with("new_effective_fingerprint", &|e| {
+        e.new_effective_fingerprint.push('x');
+    });
+    with("boundary", &|e| e.boundary = !e.boundary);
+    with("withheld", &|e| {
+        e.withheld.insert("a-tool-the-role-never-had".into());
+    });
+    with("old.stable_context", &|e| e.old.stable_context.push('x'));
+    with("old.effective", &|e| e.old.effective.push(json!({})));
+    with("old.builtins", &|e| e.old.builtins.push(json!({})));
+    with("old_wire.stable_context", &|e| {
+        e.old_wire.stable_context.push('x');
+    });
+    with("old_wire.effective", &|e| {
+        e.old_wire.effective.push(json!({}));
+    });
+    with("old_wire.builtins", &|e| {
+        e.old_wire.builtins.push(json!({}));
+    });
+    with("new.stable_context", &|e| e.new.stable_context.push('x'));
+    with("new.effective", &|e| e.new.effective.push(json!({})));
+    with("new.builtins", &|e| e.new.builtins.push(json!({})));
+    all
+}
+
+/// The same input with one thing changed, one at a time.
+fn changed_candidates(
+    candidate: &runtime::quiesce::ProviderInput,
+) -> Vec<(&'static str, runtime::quiesce::ProviderInput)> {
+    let mut all = Vec::new();
+    let mut with = |name: &'static str, change: &dyn Fn(&mut runtime::quiesce::ProviderInput)| {
+        let mut changed = candidate.clone();
+        change(&mut changed);
+        assert_ne!(&changed, candidate, "{name} must differ");
+        all.push((name, changed));
+    };
+    with("a tool dropped", &|input| {
+        input.request.tools.pop();
+    });
+    with("a tool's description", &|input| {
+        input.request.tools[0].description.push('x');
+    });
+    with("another model", &|input| input.request.model.push('x'));
+    with("one more message", &|input| {
+        let last = input.request.messages.last().cloned().unwrap();
+        input.request.messages.push(last);
+    });
+    all
+}
+
+/// Every consumption the run's process can still attempt after its recovery completed: the
+/// evidence as it was, each field of it changed, each part of the candidate changed. None
+/// grants a capability; each is refused as an error (the restart is no longer the adopted
+/// one), and the stored comparison and its consumed mark stay as they were.
+fn assert_expired(restarted: &Restarted) {
+    let (evidence, candidate) = restarted.consumed.clone().unwrap();
+    let runtime = &restarted.process.runtime;
+    let saved = stored_evidence(restarted, &evidence);
+    assert_eq!(
+        saved,
+        (evidence.clone(), true),
+        "consumed once, as compared"
+    );
+    let mut attempts: Vec<(String, Evidence, runtime::quiesce::ProviderInput)> =
+        vec![("as it was".into(), evidence.clone(), candidate.clone())];
+    for (name, changed) in changed_evidence(&evidence) {
+        attempts.push((name, changed, candidate.clone()));
+    }
+    for (name, changed) in changed_candidates(&candidate) {
+        attempts.push((name.into(), evidence.clone(), changed));
+    }
+    for (name, evidence, candidate) in attempts {
+        let result = runtime.consume_restart_tool_boundary(evidence, candidate);
+        let granted = result.as_ref().map(|granted| granted.is_some());
+        assert!(
+            matches!(result, Err(runtime::RuntimeError::Model { .. })),
+            "{name}: expired evidence must be refused, got {granted:?}"
+        );
+    }
+    assert_eq!(stored_evidence(restarted, &evidence), saved);
+}
+
+// Given: a planned handoff onto another catalog whose evidence the successor consumed once
+//        (asked again and again before the recovery completed, each time with nothing granted)
+// When: the recovery has completed, and the same evidence, each field of it changed one at a
+//       time and each part of the candidate input changed one at a time are consumed
+// Then: every attempt is refused as an error and never grants a capability; the stored
+//       comparison and its consumed mark do not change; the run still resumes the same session
+//       with the new catalog and nothing was run again
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_or_consumed_restart_evidence_is_refused_and_never_granted_again() {
+    let restarted = planned_handoff(true).await;
+    assert!(restarted.boundary_applied);
+    assert_expired(&restarted);
+    finish(resumed_with_new_catalog(restarted).await).await;
+}
+
+// Given: a planned handoff whose consumption the successor never saw the result of (the store
+//        holds it as consumed, the capability was dropped unseen), retried before and after
+//        the recovery completed
+// When: the run is activated and takes two turns
+// Then: no retry grants anything; the run's first request after the restart is sent once and
+//       carries the one boundary of the consumed evidence (same session, no call run again);
+//       the next request carries no boundary and nothing is sent twice
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consumption_whose_result_was_lost_is_not_granted_again_and_nothing_is_resent() {
+    let mut restarted = planned_handoff_with(true, Ack::Lost).await;
+    assert!(
+        restarted.boundary_applied,
+        "the first consumption granted it"
+    );
+    assert_expired(&restarted);
+    let (run, session) = (restarted.run, restarted.session_before.clone());
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        3,
+        "nothing was sent yet"
+    );
+
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "after the restart",
+    )
+    .await;
+    let first = binding_of(&restarted.rig.copy_of(run).unwrap());
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        4,
+        "sent once, not again"
+    );
+    assert_eq!(first["session_id"], session, "the same session");
+    assert_eq!(first["transition"]["method"], "resume_current_catalog");
+    let boundary = first["transition"]["boundary_id"].clone();
+    assert!(boundary.is_string());
+    assert_expired(&restarted);
+
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "the next normal turn",
+    )
+    .await;
+    let next = binding_of(&restarted.rig.copy_of(run).unwrap());
+    assert_eq!(restarted.rig.mock.requests().len(), 5);
+    assert_eq!(
+        next["transition"]["boundary_id"], boundary,
+        "no new boundary: the evidence went with the first request only"
+    );
+    assert_expired(&restarted);
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { .. })
+        )),
+        "no call was dispatched again"
+    );
+    assert_eq!(restarted.rig.executed.count(), 1);
     finish(restarted).await;
 }
