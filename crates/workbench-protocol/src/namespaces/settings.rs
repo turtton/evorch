@@ -38,10 +38,12 @@
 //!   itself belongs to the `auth` namespace.
 mod bindings;
 mod discord;
+mod discord_settings;
 mod feature_options;
 mod project_profile;
 pub use bindings::*;
 pub use discord::*;
+pub use discord_settings::*;
 pub use feature_options::*;
 pub use project_profile::*;
 
@@ -71,6 +73,8 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "create_role_profile",
     "delete_role_profile",
     "set_project_role_profile",
+    "save_project_discord_settings",
+    "set_project_discord_enabled",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "model_choices",
@@ -83,6 +87,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_binding_settings",
     "get_project_role_profile",
     "get_project_discord_status",
+    "get_project_discord_settings",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "settings_snapshot_changed",
@@ -379,6 +384,8 @@ pub enum SettingsOperationKind {
     CreateRoleProfile,
     DeleteRoleProfile,
     SetProjectRoleProfile,
+    SaveProjectDiscordSettings,
+    SetProjectDiscordEnabled,
 }
 
 /// An operation with what a settings client needs to explain its end. The
@@ -724,6 +731,8 @@ pub enum SettingsCommand {
     CreateRoleProfile(CreateRoleProfile),
     DeleteRoleProfile(DeleteRoleProfile),
     SetProjectRoleProfile(SetProjectRoleProfile),
+    SaveProjectDiscordSettings(SaveProjectDiscordSettings),
+    SetProjectDiscordEnabled(SetProjectDiscordEnabled),
 }
 
 impl SettingsCommand {
@@ -750,6 +759,8 @@ impl SettingsCommand {
             Self::CreateRoleProfile(c) => &c.operation_id,
             Self::DeleteRoleProfile(c) => &c.operation_id,
             Self::SetProjectRoleProfile(c) => &c.operation_id,
+            Self::SaveProjectDiscordSettings(c) => &c.operation_id,
+            Self::SetProjectDiscordEnabled(c) => &c.operation_id,
         }
     }
 
@@ -771,6 +782,10 @@ impl SettingsCommand {
             Self::CreateRoleProfile(_) => SettingsOperationKind::CreateRoleProfile,
             Self::DeleteRoleProfile(_) => SettingsOperationKind::DeleteRoleProfile,
             Self::SetProjectRoleProfile(_) => SettingsOperationKind::SetProjectRoleProfile,
+            Self::SaveProjectDiscordSettings(_) => {
+                SettingsOperationKind::SaveProjectDiscordSettings
+            }
+            Self::SetProjectDiscordEnabled(_) => SettingsOperationKind::SetProjectDiscordEnabled,
         }
     }
 
@@ -802,6 +817,8 @@ impl SettingsCommand {
             Self::CreateRoleProfile(c) => c.validate(),
             Self::DeleteRoleProfile(c) => c.validate(),
             Self::SetProjectRoleProfile(c) => c.validate(),
+            Self::SaveProjectDiscordSettings(c) => c.validate(),
+            Self::SetProjectDiscordEnabled(_) => Ok(()),
         }
     }
 }
@@ -881,6 +898,11 @@ pub enum SettingsQuery {
     GetProjectDiscordStatus {
         project: crate::ids::ProjectId,
     },
+    /// The Discord form of a registered project: the values of its binding, where it is defined
+    /// and the keyring account of its token. Read-only; no secret and no keyring access.
+    GetProjectDiscordSettings {
+        project: crate::ids::ProjectId,
+    },
 }
 
 impl SettingsQuery {
@@ -919,6 +941,7 @@ pub enum SettingsReply {
     BindingSettings(Box<BindingSettingsView>),
     ProjectRoleProfile(ProjectRoleProfileReply),
     ProjectDiscordStatus(ProjectDiscordStatus),
+    ProjectDiscordSettings(Box<ProjectDiscordSettingsReply>),
 }
 
 /// A bounded, credential-free view. The host alone holds the proposed bytes.
@@ -1117,6 +1140,7 @@ impl SettingsReply {
             Self::BindingSettings(view) => view.validate(),
             Self::ProjectRoleProfile(reply) => reply.validate(),
             Self::ProjectDiscordStatus(status) => status.validate(),
+            Self::ProjectDiscordSettings(reply) => reply.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {
                 check_count("operations", operations.len(), MAX_OPERATIONS)?;

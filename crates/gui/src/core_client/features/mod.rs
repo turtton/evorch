@@ -796,13 +796,31 @@ impl Features {
                 SettingsEvent::SettingsOperationCompleted { operation } => {
                     workspace.role_profile_ended(operation);
                     workspace.invalidate_role_profiles();
+                    workspace.discord_settings_ended(operation);
                 }
                 SettingsEvent::SettingsSnapshotChanged { .. } => {
                     workspace.invalidate_role_profiles();
+                    workspace.discord_settings_changed();
                 }
                 SettingsEvent::ProjectDiscordStatusChanged { project, revision } => {
                     workspace.discord_changed(project.as_str(), *revision);
                 }
+            }
+        }
+        // The Discord token operations of the project dialog are auth operations, which only the
+        // auth feature receives: the workspace form waits for them too.
+        if let UiEvent::Auth(auth_event) = event
+            && let Some(workspace) = self.workspace_mut()
+        {
+            use workbench_protocol::namespaces::auth::AuthEvent;
+            match auth_event {
+                AuthEvent::AuthOperationCompleted { operation } => {
+                    workspace.discord_auth_ended(operation);
+                }
+                AuthEvent::ProjectDiscordCredentialChanged { project } => {
+                    workspace.discord_credential_changed(project.as_str());
+                }
+                _ => {}
             }
         }
     }

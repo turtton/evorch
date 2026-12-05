@@ -11,6 +11,7 @@
 mod body_search;
 mod dialogs;
 mod discord;
+mod discord_form;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
 mod search;
@@ -118,6 +119,22 @@ enum Inflight {
     Search(u64),
     /// A project's Discord status, with the generation it was asked in.
     Discord(String, u64),
+    /// The Discord form's settings, read for the open dialog (with the editor's generation).
+    DiscordSettings(String, u64),
+    /// The keyring state of the open dialog's Discord token.
+    DiscordCredential(String, u64),
+    /// The settings read between the two saves of Resume replies, with the connection
+    /// generation.
+    DiscordResumeRead(String, u64),
+    /// A command of the Discord form; its end is an operation event.
+    DiscordCommand {
+        kind: discord_form::Kind,
+        id: String,
+    },
+    /// The lookup of the operation of a command whose reply was lost.
+    DiscordLookup {
+        id: String,
+    },
 }
 
 /// What the user asked for on a project's access, to be sent once its revision is known.
@@ -273,6 +290,12 @@ struct Requests {
     reminder_hover: Option<(ProjectId, ThreadId)>,
     /// The `(thread, root)` of each Done row drawn in sight.
     learning: Vec<(ThreadId, workbench_protocol::ids::RunId)>,
+    /// What the Discord form asked for.
+    discord: Vec<discord_form::Action>,
+    /// Save was pressed this frame (applied after the draft is updated).
+    discord_save: bool,
+    /// A Config file link was pressed.
+    config_file: bool,
 }
 
 /// A project's role configuration as the dialog shows it. A project without an entry is still
@@ -329,6 +352,8 @@ pub struct WorkspaceFeature {
     /// Bumped by a reset: an answer asked on an earlier connection is dropped, and its
     /// revision is never compared with one of this connection.
     discord_generation: u64,
+    /// The Discord form of the open settings dialog.
+    discord_form: discord_form::Editor,
     forms: ProjectForms,
     /// What the last project operation did, once the core said it was applied.
     confirmation: Option<String>,
@@ -1166,6 +1191,9 @@ impl WorkspaceFeature {
             self.on_search_reply(epoch, reply);
             return;
         }
+        if self.discord_form_reply(&what, &reply) {
+            return;
+        }
         match (what, reply) {
             (
                 Inflight::Discord(project, generation),
@@ -1419,6 +1447,9 @@ impl WorkspaceFeature {
         if self.retry_busy_read(what, error) {
             return;
         }
+        if self.discord_form_failed(what, error) {
+            return;
+        }
         // A read that stayed Busy through every retry ends here: it is shown, and not
         // asked for again by a pass of the sidebar until the core reports a change.
         let gave_up = busy_refusal(error);
@@ -1566,6 +1597,7 @@ impl Feature for WorkspaceFeature {
         self.discord.clear();
         self.discord_noticed.clear();
         self.discord_generation += 1;
+        self.discord_form.reset();
         // Replies can queue reads between frames. Keep those not-yet-sent
         // requests with their tags, otherwise want_detail/want_access would
         // wait forever for a request discarded here. A command in this outbox
@@ -1656,6 +1688,7 @@ impl Feature for WorkspaceFeature {
 
     fn disconnected(&mut self) {
         self.reminders.reset();
+        self.discord_form.disconnected();
     }
 
     fn render(&mut self, _ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
@@ -1690,6 +1723,7 @@ impl Feature for WorkspaceFeature {
         }
         let mut requests = Requests::default();
         self.ensure_role_profile();
+        self.ensure_discord_form();
         self.draw_sidebar(ui, ctx, &mut requests);
         if ui.is_visible() {
             // A modal is drawn over the whole window, so the hidden pass that only
@@ -1706,7 +1740,16 @@ impl Feature for WorkspaceFeature {
             pull_requests,
             reminder_hover,
             learning,
+            discord,
+            discord_save: _,
+            config_file,
         } = requests;
+        for action in discord {
+            self.discord_action(action);
+        }
+        if config_file {
+            ctx.settings(super::settings::SettingsIntent::ConfigFile);
+        }
         for (thread, root) in &learning {
             self.learning.want(thread, root);
         }
@@ -1763,6 +1806,7 @@ mod tests {
         wire::Revision,
     };
 
+    pub(super) mod discord_form_tests;
     pub(super) mod discord_tests;
 
     fn thread(id: &str) -> ThreadId {

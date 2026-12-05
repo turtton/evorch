@@ -474,9 +474,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 30 added the diagnostics queries `get_context_preview` and `get_context_section`, which a
 // version 29 client (it denies unknown fields) cannot decode, so a version 30 client refuses a
 // version 29 core at the handshake.
+// Version 31 added the settings commands and query that edit a project's Discord settings and the
+// `auth` commands that store and remove its bot token, which a version 30 core cannot parse, so a
+// version 31 client refuses to talk to it at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(30));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(31));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -508,6 +511,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(27),
         ProtocolVersion(28),
         ProtocolVersion(29),
+        ProtocolVersion(30),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

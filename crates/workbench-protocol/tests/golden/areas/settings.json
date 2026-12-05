@@ -162,6 +162,22 @@
     },
     "type": "settings"
   },
+  "command/settings/save_project_discord_settings": {
+    "payload": {
+      "payload": {
+        "auto_reply": false,
+        "channel_id": "222222222222222222",
+        "content_disclosure_confirmed": true,
+        "expected_revision": "2222222222222222222222222222222222222222222222222222222222222222",
+        "guild_id": "111111111111111111",
+        "intake_thread": "thread-intake",
+        "operation_id": "op-discord-save",
+        "project": "project-1"
+      },
+      "type": "save_project_discord_settings"
+    },
+    "type": "settings"
+  },
   "command/settings/save_provider": {
     "payload": {
       "payload": {
@@ -282,6 +298,18 @@
     },
     "type": "settings"
   },
+  "command/settings/set_project_discord_enabled": {
+    "payload": {
+      "payload": {
+        "enabled": true,
+        "expected_revision": "2222222222222222222222222222222222222222222222222222222222222222",
+        "operation_id": "op-discord-enable",
+        "project": "project-1"
+      },
+      "type": "set_project_discord_enabled"
+    },
+    "type": "settings"
+  },
   "command/settings/set_project_role_profile": {
     "payload": {
       "payload": {
@@ -316,6 +344,15 @@
         "operation_id": "op-prepare"
       },
       "type": "get_initial_routing_preview"
+    },
+    "type": "settings"
+  },
+  "query/settings/get_project_discord_settings": {
+    "payload": {
+      "payload": {
+        "project": "project-1"
+      },
+      "type": "get_project_discord_settings"
     },
     "type": "settings"
   },
@@ -701,6 +738,39 @@
         ]
       },
       "type": "operations"
+    },
+    "type": "settings"
+  },
+  "query_reply/settings/project_discord_settings": {
+    "payload": {
+      "payload": {
+        "project": "project-1",
+        "view": {
+          "account": "discord-abc",
+          "account_shared": false,
+          "binding": {
+            "auto_reply": false,
+            "bot_user_id": "333333333333333333",
+            "channel_id": "222222222222222222",
+            "content_disclosure_confirmed": true,
+            "enabled": true,
+            "guild_id": "111111111111111111",
+            "intake_thread": "thread-intake",
+            "roles": 1,
+            "users": 2
+          },
+          "definition": {
+            "payload": {
+              "files": [
+                "/settings/discord.toml"
+              ]
+            },
+            "state": "included_files"
+          },
+          "revision": "2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      },
+      "type": "project_discord_settings"
     },
     "type": "settings"
   },

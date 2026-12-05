@@ -17,6 +17,7 @@
 //! I/O, it never waits for a person.
 mod bindings;
 pub(crate) use bindings::claude_subscription_effort_levels;
+mod discord;
 pub mod feature_options;
 pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
@@ -108,6 +109,8 @@ struct Inner {
     /// Where the read-only Discord status of a project comes from; absent when this core runs
     /// without its Discord connection.
     discord_status: std::sync::OnceLock<Arc<dyn crate::discord::StatusSource>>,
+    /// Names the targets and bots of the Discord form; absent in a core that cannot edit it.
+    discord_editor: std::sync::OnceLock<Arc<crate::discord::editor::DiscordEditor>>,
     state: Mutex<State>,
     quota_changed: tokio::sync::watch::Sender<u64>,
     /// One writer at a time, held across compare, check and write.
@@ -318,6 +321,7 @@ impl SettingsArea {
                 model_fetch: parts.model_fetch,
                 project_models: std::sync::OnceLock::new(),
                 discord_status: std::sync::OnceLock::new(),
+                discord_editor: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,
@@ -766,6 +770,24 @@ impl Inner {
             SettingsCommand::SetProjectRoleProfile(set) => {
                 self.set_project_role_profile(set, project).await
             }
+            SettingsCommand::SaveProjectDiscordSettings(save) => {
+                let Some(root) = project else {
+                    return Err(Failure {
+                        code: ErrorCode::UnsupportedCapability,
+                        message: "this core cannot resolve the project of a Discord setting".into(),
+                    });
+                };
+                self.save_project_discord(save, root, verified).await
+            }
+            SettingsCommand::SetProjectDiscordEnabled(set) => {
+                let Some(root) = project else {
+                    return Err(Failure {
+                        code: ErrorCode::UnsupportedCapability,
+                        message: "this core cannot resolve the project of a Discord setting".into(),
+                    });
+                };
+                self.set_project_discord_enabled(set, root, verified).await
+            }
         }
     }
 
@@ -1060,5 +1082,7 @@ impl Inner {
     }
 }
 
+#[cfg(test)]
+mod discord_tests;
 #[cfg(test)]
 mod tests;

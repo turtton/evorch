@@ -67,7 +67,11 @@ impl ProtocolVersion {
     /// not decode. Version 30 adds the diagnostics queries `get_context_preview` and `get_context_section` (the base
     /// context a new run would start with, and the text of one section of it), which an earlier client could not
     /// decode.
-    pub const CURRENT: Self = Self(30);
+    /// Version 31 adds the editing of a project's Discord settings
+    /// (`GetProjectDiscordSettings`, `SaveProjectDiscordSettings`, `SetProjectDiscordEnabled`) and of its
+    /// bot token in the `auth` namespace (`StoreProjectDiscordToken`, `RemoveProjectDiscordToken`,
+    /// `RefreshProjectDiscordCredential`, `GetProjectDiscordCredential`).
+    pub const CURRENT: Self = Self(31);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

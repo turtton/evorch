@@ -491,6 +491,32 @@ fn included_role_profiles_are_reported_with_their_file() {
     );
 }
 
+// Given: two included files, one that adds a field of the binding `shared` and one that defines
+//        another binding, and a main file with a binding of its own
+// When: the files defining each binding are asked for
+// Then: an included file is named for the binding it defines even in part, and the main
+//       file's own binding names none
+#[test]
+fn included_discord_bindings_are_reported_with_their_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    write(
+        &user.join("part.toml"),
+        "[discord.bindings.shared]\nauto_reply = true\n",
+    );
+    write(
+        &user.join("whole.toml"),
+        "[discord.bindings.other]\nenabled = false\n",
+    );
+    let main = "include = [\"part.toml\", \"whole.toml\"]\n[discord.bindings.mine]\nenabled = false\n[discord.bindings.shared]\nenabled = false\n";
+    let defining =
+        |name| config::discord_binding_defining_files(&options(user), main, name).unwrap();
+    assert_eq!(defining("shared"), [user.join("part.toml")]);
+    assert_eq!(defining("other"), [user.join("whole.toml")]);
+    assert!(defining("mine").is_empty());
+    assert!(defining("absent").is_empty());
+}
+
 /// The cases the window's own keybind reader (`gui` `ui_settings`) also runs.
 #[test]
 fn the_shared_parity_cases_hold_for_the_core_loader() {

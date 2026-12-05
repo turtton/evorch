@@ -22,10 +22,32 @@ impl CommandHost {
         verified: Option<crate::issue_submission::VerifiedLocal>,
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
-        let submitted = if let SettingsCommand::SetProjectRoleProfile(set) = &command {
+        let project = match &command {
+            SettingsCommand::SetProjectRoleProfile(set) => Some(set.project.clone()),
+            SettingsCommand::SaveProjectDiscordSettings(save) => Some(save.project.clone()),
+            SettingsCommand::SetProjectDiscordEnabled(set) => Some(set.project.clone()),
+            _ => None,
+        };
+        if matches!(
+            command,
+            SettingsCommand::SaveProjectDiscordSettings(_)
+                | SettingsCommand::SetProjectDiscordEnabled(_)
+        ) && !verified
+            .as_ref()
+            .is_some_and(crate::issue_submission::VerifiedLocal::is_live)
+        {
+            // The Discord form names where messages are read from and replied to: only the
+            // verified local human, over a connection that is still there, may write it.
+            return Err(WorkbenchError::new(
+                workbench_protocol::errors::ErrorCode::PermissionDenied,
+                "Discord settings require a verified local human",
+                workbench_protocol::errors::RetryAdvice::Never,
+            ));
+        }
+        let submitted = if let Some(project) = project {
             // The root comes from the registered project, never from the client; a reserved
             // workspace is refused before this by the setup classification.
-            let root = self.project_root(&set.project)?;
+            let root = self.project_root(&project)?;
             self.areas
                 .settings
                 .submit_for_project(command, root, Some(restart), verified)?
@@ -144,6 +166,15 @@ impl CommandHost {
                 // Only a registered project has a status; the root is never asked of the client.
                 self.project_root(project)?;
                 SettingsReply::ProjectDiscordStatus(settings.project_discord_status(project))
+            }
+            SettingsQuery::GetProjectDiscordSettings { project } => {
+                let root = self.project_root(project)?;
+                SettingsReply::ProjectDiscordSettings(Box::new(
+                    workbench_protocol::namespaces::settings::ProjectDiscordSettingsReply {
+                        project: project.clone(),
+                        view: settings.project_discord_settings(&root),
+                    },
+                ))
             }
             SettingsQuery::GetSettingsOperation { operation_id } => {
                 SettingsReply::Operation(settings.operation(operation_id)?)

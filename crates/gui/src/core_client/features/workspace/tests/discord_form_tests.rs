@@ -1,0 +1,1350 @@
+//! The Discord form of Project settings, driven end to end in one harness: the real
+//! workspace feature draws the real dialog, a small fake core answers what the feature sends
+//! (queries, commands, operation ends), and the checks are on what the person sees and on what
+//! left the feature. No real token, Discord or keyring is involved; the "token" is a marker.
+use super::discord_tests::{answer, binding, capture};
+use super::*;
+use crate::core_client::features::{FeatureAction, FeatureRequest};
+use egui_kittest::kittest::{NodeT, Queryable};
+use workbench_protocol::{
+    commands::{CommandReply, CommandResult},
+    errors::ErrorCode,
+    ids::OperationId,
+    namespaces::{
+        auth::{
+            AuthCommand, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply, AuthResult,
+            DiscordTokenState, ProjectDiscordCredential,
+        },
+        settings::{
+            DiscordBindingSettings, DiscordBindingStatus, DiscordBindingView,
+            DiscordConnectionState, DiscordDefinition, DiscordReplyPause, DiscordReplyState,
+            ProjectDiscordSettingsReply, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
+            SettingsOperationKind, SettingsOperationView, SettingsRevision,
+        },
+    },
+    operation::{OperationState, OperationView},
+};
+
+const MARKER: &str = "SECRETMARKER-4f2a9c";
+
+fn token_of(bot: &str) -> String {
+    format!("FAKE.{bot}.{MARKER}")
+}
+
+fn bot_of(token: &str) -> String {
+    token.split('.').nth(1).unwrap_or_default().to_owned()
+}
+
+fn revision(n: u8) -> SettingsRevision {
+    SettingsRevision::from_bytes(&[n; 32])
+}
+
+fn operation(id: &OperationId, state: OperationState) -> OperationView {
+    OperationView {
+        operation_id: id.clone(),
+        state,
+        revision: Revision(1),
+        result: None,
+    }
+}
+
+fn failed(code: ErrorCode) -> OperationState {
+    OperationState::Failed { code }
+}
+
+fn bound(enabled: bool, consent: bool) -> DiscordBindingSettings {
+    DiscordBindingSettings {
+        enabled,
+        guild_id: "111".into(),
+        channel_id: "222".into(),
+        bot_user_id: "333".into(),
+        intake_thread: "intake".into(),
+        content_disclosure_confirmed: consent,
+        auto_reply: false,
+        users: 2,
+        roles: 1,
+    }
+}
+
+/// The fake core: what the host would hold and decide, and a log of what reached it.
+struct Core {
+    rev: u8,
+    definition: DiscordDefinition,
+    binding: Option<DiscordBindingSettings>,
+    account: String,
+    shared: bool,
+    credential: DiscordTokenState,
+    status: DiscordBindingStatus,
+    status_rev: u64,
+    unreadable: bool,
+    saves: Vec<SaveProjectDiscordSettings>,
+    stored: Vec<String>,
+    removed: Vec<String>,
+    enabled: Vec<bool>,
+    refreshes: usize,
+    fail_store: Option<&'static str>,
+    /// The configuration changes under the form between the two saves of Resume.
+    bump_before_enable: bool,
+    /// An end event reaches the feature before the reply that names its operation.
+    end_first: bool,
+}
+
+impl Core {
+    fn new() -> Self {
+        Self {
+            rev: 1,
+            definition: DiscordDefinition::None,
+            binding: None,
+            account: "discord-p1abc".into(),
+            shared: false,
+            credential: DiscordTokenState::Missing,
+            status: DiscordBindingStatus::NotConfigured,
+            status_rev: 1,
+            unreadable: false,
+            saves: Vec::new(),
+            stored: Vec::new(),
+            removed: Vec::new(),
+            enabled: Vec::new(),
+            refreshes: 0,
+            fail_store: None,
+            bump_before_enable: false,
+            end_first: false,
+        }
+    }
+
+    fn with_binding(enabled: bool, consent: bool) -> Self {
+        let mut core = Self::new();
+        core.definition = DiscordDefinition::MainFile;
+        core.binding = Some(bound(enabled, consent));
+        core.credential = DiscordTokenState::Present;
+        core.status = binding(DiscordReplyState::Approval, false);
+        core
+    }
+
+    fn view(&self) -> ProjectDiscordSettingsView {
+        ProjectDiscordSettingsView {
+            revision: revision(self.rev),
+            definition: self.definition.clone(),
+            binding: self.binding.clone(),
+            account: self.account.clone(),
+            account_shared: self.shared,
+        }
+    }
+
+    fn settings_end(
+        &self,
+        screen: &mut Screen,
+        id: &OperationId,
+        kind: SettingsOperationKind,
+        state: OperationState,
+        message: Option<&str>,
+        tag: u64,
+    ) {
+        let view = |state| SettingsOperationView {
+            operation: operation(id, state),
+            kind,
+            revision: None,
+            message: message.map(str::to_owned),
+        };
+        let reply = |view| {
+            FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Settings(
+                SettingsResult::Operation(view),
+            ))))
+        };
+        if self.end_first {
+            screen.feature.discord_settings_ended(&view(state));
+            screen
+                .feature
+                .on_reply(tag, reply(view(OperationState::Pending)));
+        } else {
+            screen
+                .feature
+                .on_reply(tag, reply(view(OperationState::Pending)));
+            screen.feature.discord_settings_ended(&view(state));
+        }
+    }
+
+    fn auth_end(
+        &self,
+        screen: &mut Screen,
+        id: &OperationId,
+        kind: AuthOperationKind,
+        state: OperationState,
+        message: Option<&str>,
+        tag: u64,
+    ) {
+        let view = |state| AuthOperationView {
+            operation: operation(id, state),
+            kind,
+            profile: None,
+            message: message.map(str::to_owned),
+        };
+        let reply = |view| {
+            FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+                AuthResult::Operation(view),
+            ))))
+        };
+        screen
+            .feature
+            .on_reply(tag, reply(view(OperationState::Pending)));
+        screen.feature.discord_auth_ended(&view(state));
+    }
+
+    fn answer(&mut self, screen: &mut Screen, action: FeatureAction) {
+        let tag = action.tag;
+        match action.request {
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetProjectDiscordStatus {
+                project,
+            })) => screen.feature.on_reply(
+                tag,
+                answer(project.as_str(), self.status_rev, self.status.clone()),
+            ),
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetProjectDiscordSettings {
+                project,
+            })) => screen.feature.on_reply(
+                tag,
+                FeatureReply::Query(Ok(QueryReply::Settings(
+                    SettingsReply::ProjectDiscordSettings(Box::new(ProjectDiscordSettingsReply {
+                        project,
+                        view: (!self.unreadable).then(|| self.view()),
+                    })),
+                ))),
+            ),
+            FeatureRequest::Query(Query::Auth(AuthQuery::GetProjectDiscordCredential {
+                project,
+            })) => screen.feature.on_reply(
+                tag,
+                FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::ProjectDiscordCredential(
+                    ProjectDiscordCredential {
+                        project,
+                        account: self.account.clone(),
+                        state: self.credential,
+                    },
+                )))),
+            ),
+            FeatureRequest::Command(Command::Auth(command)) => self.auth(screen, command, tag),
+            FeatureRequest::Command(Command::Settings(command)) => {
+                self.settings(screen, command, tag);
+            }
+            FeatureRequest::Query(_) => {}
+            other @ FeatureRequest::Command(_) => {
+                panic!("the form sent something unexpected: {other:?}")
+            }
+        }
+    }
+
+    fn auth(&mut self, screen: &mut Screen, command: AuthCommand, tag: u64) {
+        match command {
+            AuthCommand::RefreshProjectDiscordCredential(c) => {
+                self.refreshes += 1;
+                self.auth_end(
+                    screen,
+                    &c.operation_id,
+                    AuthOperationKind::RefreshDiscordCredential,
+                    OperationState::Ready,
+                    None,
+                    tag,
+                );
+            }
+            AuthCommand::StoreProjectDiscordToken(c) => {
+                let token = c.value.expose().to_owned();
+                self.stored.push(token.clone());
+                let (state, message) = if let Some(message) = self.fail_store {
+                    (failed(ErrorCode::InvalidRequest), Some(message))
+                } else if self
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.bot_user_id != bot_of(&token))
+                {
+                    (
+                        failed(ErrorCode::InvalidRequest),
+                        Some(
+                            "that token belongs to another bot than this project's binding; nothing was changed. To use another bot, edit the binding in the Config file",
+                        ),
+                    )
+                } else {
+                    self.credential = DiscordTokenState::Present;
+                    (OperationState::Ready, None)
+                };
+                if matches!(state, OperationState::Failed { .. }) {
+                    // A refused token is not kept.
+                    self.stored.pop();
+                    self.stored.push(format!("refused:{}", bot_of(&token)));
+                }
+                self.auth_end(
+                    screen,
+                    &c.operation_id,
+                    AuthOperationKind::StoreDiscordToken,
+                    state,
+                    message,
+                    tag,
+                );
+            }
+            AuthCommand::RemoveProjectDiscordToken(c) => {
+                let ok = c.account == self.account;
+                if ok {
+                    self.removed.push(c.account.clone());
+                    self.credential = DiscordTokenState::Missing;
+                }
+                self.auth_end(
+                    screen,
+                    &c.operation_id,
+                    AuthOperationKind::RemoveDiscordToken,
+                    if ok {
+                        OperationState::Ready
+                    } else {
+                        failed(ErrorCode::InvalidRequest)
+                    },
+                    None,
+                    tag,
+                );
+            }
+            other => panic!("unexpected auth command {other:?}"),
+        }
+    }
+
+    fn settings(&mut self, screen: &mut Screen, command: SettingsCommand, tag: u64) {
+        match command {
+            SettingsCommand::SaveProjectDiscordSettings(c) => {
+                let (state, message) = self.save(&c);
+                self.saves.push(c.clone());
+                self.settings_end(
+                    screen,
+                    &c.operation_id,
+                    SettingsOperationKind::SaveProjectDiscordSettings,
+                    state,
+                    message,
+                    tag,
+                );
+            }
+            SettingsCommand::SetProjectDiscordEnabled(c) => {
+                if std::mem::take(&mut self.bump_before_enable) {
+                    self.rev += 1;
+                }
+                let (state, message) = if c.expected_revision != revision(self.rev) {
+                    (failed(ErrorCode::StaleRevision), None)
+                } else if matches!(self.definition, DiscordDefinition::IncludedFiles { .. }) {
+                    (failed(ErrorCode::InvalidRequest), Some("read-only"))
+                } else if let Some(binding) = &mut self.binding {
+                    if c.enabled && !binding.content_disclosure_confirmed {
+                        (
+                            failed(ErrorCode::InvalidRequest),
+                            Some("confirm the disclosure first"),
+                        )
+                    } else {
+                        binding.enabled = c.enabled;
+                        self.enabled.push(c.enabled);
+                        self.rev += 1;
+                        (OperationState::Ready, None)
+                    }
+                } else {
+                    (failed(ErrorCode::InvalidRequest), Some("no binding"))
+                };
+                self.settings_end(
+                    screen,
+                    &c.operation_id,
+                    SettingsOperationKind::SetProjectDiscordEnabled,
+                    state,
+                    message,
+                    tag,
+                );
+            }
+            other => panic!("unexpected settings command {other:?}"),
+        }
+        self.follow_status(screen);
+    }
+
+    /// What the core's own status does after a save: a new binding shows as turned off, and turning
+    /// it on or off moves that one fact. The notice makes the feature read the status again.
+    fn follow_status(&mut self, screen: &mut Screen) {
+        let Some(bound) = &self.binding else {
+            return;
+        };
+        let moved = match &mut self.status {
+            DiscordBindingStatus::NotConfigured => {
+                self.status = binding(DiscordReplyState::Approval, false);
+                true
+            }
+            DiscordBindingStatus::Binding(view) => {
+                let off = view.connection == DiscordConnectionState::Disabled;
+                if bound.enabled == off {
+                    view.connection = if bound.enabled {
+                        DiscordConnectionState::Connected {
+                            verified_at_ms: None,
+                        }
+                    } else {
+                        DiscordConnectionState::Disabled
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            DiscordBindingStatus::Unobserved { .. } => false,
+        };
+        if let (true, DiscordBindingStatus::Binding(view)) = (moved, &mut self.status)
+            && !bound.enabled
+        {
+            view.connection = DiscordConnectionState::Disabled;
+        }
+        if moved {
+            self.status_rev += 1;
+            screen.feature.discord_changed("p", self.status_rev);
+        }
+    }
+
+    fn save(&mut self, c: &SaveProjectDiscordSettings) -> (OperationState, Option<&'static str>) {
+        if c.expected_revision != revision(self.rev) {
+            return (failed(ErrorCode::StaleRevision), None);
+        }
+        if matches!(self.definition, DiscordDefinition::IncludedFiles { .. }) {
+            return (failed(ErrorCode::InvalidRequest), Some("read-only"));
+        }
+        match &mut self.binding {
+            Some(binding) => {
+                binding.guild_id = c.guild_id.clone();
+                binding.channel_id = c.channel_id.clone();
+                binding.intake_thread = c.intake_thread.clone();
+                binding.content_disclosure_confirmed = c.content_disclosure_confirmed;
+                binding.auto_reply = c.auto_reply;
+            }
+            None => {
+                if self.credential != DiscordTokenState::Present {
+                    return (
+                        failed(ErrorCode::InvalidRequest),
+                        Some("store a token first"),
+                    );
+                }
+                self.binding = Some(DiscordBindingSettings {
+                    enabled: false,
+                    guild_id: c.guild_id.clone(),
+                    channel_id: c.channel_id.clone(),
+                    bot_user_id: "333".into(),
+                    intake_thread: c.intake_thread.clone(),
+                    content_disclosure_confirmed: c.content_disclosure_confirmed,
+                    auto_reply: false,
+                    users: 0,
+                    roles: 0,
+                });
+                self.definition = DiscordDefinition::MainFile;
+            }
+        }
+        self.rev += 1;
+        (OperationState::Ready, None)
+    }
+}
+
+fn open_form(width: f32) -> egui_kittest::Harness<'static, Screen> {
+    let mut cache = Cache::default();
+    cache.projects.insert("p".into(), project("p", "evorch"));
+    cache.projects.insert("q".into(), project("q", "dotnix"));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(width, 2000.0))
+        .build_ui_state(
+            draw,
+            Screen {
+                feature: WorkspaceFeature::default(),
+                cache,
+                selection: showing(None),
+                frame: crate::core_client::features::FeatureFrame::default(),
+                data: crate::core_client::features::DataInbox::default(),
+                invisible: false,
+            },
+        );
+    give_access(harness.state_mut());
+    harness.state_mut().feature.dialog = Some(Dialog::Settings(ProjectId::new("p").unwrap()));
+    harness
+}
+
+/// What a new connection reads again before the settings can be drawn.
+fn give_access(screen: &mut Screen) {
+    use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
+    for (id, root) in [("p", "/src/evorch"), ("q", "/src/dotnix")] {
+        screen.feature.model.access.insert(
+            id.into(),
+            ProjectAccessView {
+                project: ProjectId::new(id).unwrap(),
+                name: id.into(),
+                root: root.into(),
+                trust: TrustLevel::Approved,
+                allowed_directories: Vec::new(),
+                revision: Revision(1),
+            },
+        );
+    }
+}
+
+/// Runs frames, answering what the feature sends, until it asks for nothing more.
+fn serve(harness: &mut egui_kittest::Harness<'static, Screen>, core: &mut Core) {
+    for _ in 0..12 {
+        harness.run_steps(2);
+        let actions = std::mem::take(&mut harness.state_mut().frame.actions);
+        if actions.is_empty() {
+            // The modal is centered by the size it had one frame ago: let it settle before a click.
+            harness.run_steps(4);
+            return;
+        }
+        for action in actions {
+            core.answer(harness.state_mut(), action);
+        }
+    }
+    panic!("the form keeps asking");
+}
+
+/// Opens the form of a project that has no binding yet, past the empty state.
+fn set_up(harness: &mut egui_kittest::Harness<'static, Screen>, core: &mut Core) {
+    press(harness, "Set up");
+    serve(harness, core);
+}
+
+fn opened(core: &mut Core) -> egui_kittest::Harness<'static, Screen> {
+    let mut harness = open_form(900.0);
+    serve(&mut harness, core);
+    harness
+}
+
+/// The text field named `label` (its caption is a label of the same name).
+fn edit<'a>(
+    harness: &'a egui_kittest::Harness<'static, Screen>,
+    label: &'a str,
+) -> egui_kittest::Node<'a> {
+    harness
+        .get_all_by_label(label)
+        .find(|node| {
+            matches!(
+                node.accesskit_node().role(),
+                egui::accesskit::Role::TextInput | egui::accesskit::Role::PasswordInput
+            )
+        })
+        .unwrap_or_else(|| panic!("no text field {label:?}"))
+}
+
+fn type_into(harness: &mut egui_kittest::Harness<'static, Screen>, label: &str, text: &str) {
+    edit(harness, label).click();
+    harness.run_steps(5);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run_steps(2);
+    edit(harness, label).type_text(text);
+    harness.run_steps(5);
+}
+
+/// The button, check box or field whose name contains `label` (not a caption that mentions it).
+fn control<'a>(
+    harness: &'a egui_kittest::Harness<'static, Screen>,
+    label: &'a str,
+) -> egui_kittest::Node<'a> {
+    use egui::accesskit::Role;
+    harness
+        .get_all_by_label_contains(label)
+        .find(|node| {
+            matches!(
+                node.accesskit_node().role(),
+                Role::Button | Role::CheckBox | Role::TextInput | Role::PasswordInput
+            )
+        })
+        .unwrap_or_else(|| panic!("no control named {label:?}"))
+}
+
+fn press(harness: &mut egui_kittest::Harness<'static, Screen>, label: &str) {
+    control(harness, label).click();
+    // The press lands a frame late and the modal re-centers a frame after its content changed.
+    harness.run_steps(5);
+}
+
+fn disabled(harness: &egui_kittest::Harness<'static, Screen>, label: &str) -> bool {
+    control(harness, label).accesskit_node().is_disabled()
+}
+
+fn shown(harness: &egui_kittest::Harness<'static, Screen>, text: &str) -> bool {
+    harness.query_all_by_label_contains(text).next().is_some()
+}
+
+/// Every label and value the screen exposes to the accessibility tree.
+fn screen_text(harness: &egui_kittest::Harness<'static, Screen>) -> String {
+    let mut all = String::new();
+    for node in harness.root().children_recursive() {
+        let node = node.accesskit_node();
+        all.push_str(node.label().as_deref().unwrap_or_default());
+        all.push('\n');
+        all.push_str(node.value().as_deref().unwrap_or_default());
+        all.push('\n');
+    }
+    all
+}
+
+fn text_value(harness: &egui_kittest::Harness<'static, Screen>, label: &str) -> String {
+    edit(harness, label)
+        .accesskit_node()
+        .value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+// Given: a project with no binding, an empty keyring and a window of the settings
+// When: the owner presses Set up, stores a token, fills the fields, saves and turns Enabled on
+// Then: the token goes to the core once and is gone from the field, the bot ID appears read-only
+//       from what the core resolved, Save is disabled until the token is stored and the fields
+//       are valid, the first save has automatic replies off and Enabled is a separate save
+#[test]
+fn a_first_setup_stores_the_token_then_saves_disabled_then_enables() {
+    let mut core = Core::new();
+    let mut harness = opened(&mut core);
+    harness.get_by_label("Set up");
+    capture(&mut harness, "discord-form-empty");
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    assert!(disabled(&harness, "Save Discord settings"));
+    assert!(disabled(&harness, "Enabled"), "nothing is saved to turn on");
+    assert!(disabled(&harness, "Store in keyring"), "no token typed");
+
+    type_into(&mut harness, "Guild ID", "111");
+    type_into(&mut harness, "Channel ID", "222");
+    type_into(&mut harness, "Intake thread", "intake-1");
+    press(&mut harness, "accept that text");
+    assert!(
+        disabled(&harness, "Save Discord settings"),
+        "the bot's token is not stored yet"
+    );
+    harness.get_by_label_contains("Store the bot token first");
+
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    assert!(!disabled(&harness, "Store in keyring"));
+    capture(&mut harness, "discord-form-token-typed");
+    press(&mut harness, "Store in keyring");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.stored, [token_of("333")]);
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    harness.get_by_label_contains("Stored in OS keyring");
+    harness.get_by_label_contains("evorch / discord-p1abc");
+    assert!(!screen_text(&harness).contains(MARKER));
+    assert!(
+        !disabled(&harness, "Save Discord settings"),
+        "typed fields and a stored token"
+    );
+    capture(&mut harness, "discord-form-token-stored");
+
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    let [save] = core.saves.as_slice() else {
+        panic!("{:?}", core.saves)
+    };
+    assert_eq!(
+        (
+            save.guild_id.as_str(),
+            save.channel_id.as_str(),
+            save.intake_thread.as_str()
+        ),
+        ("111", "222", "intake-1")
+    );
+    assert!(save.content_disclosure_confirmed && !save.auto_reply);
+    assert_eq!(save.expected_revision, revision(1));
+    assert_eq!(text_value(&harness, "Bot user ID"), "333");
+    assert!(
+        edit(&harness, "Bot user ID").accesskit_node().is_disabled(),
+        "the bot's ID is read-only"
+    );
+    assert_eq!(core.enabled, [] as [bool; 0], "saving never turns it on");
+    assert!(!disabled(&harness, "Enabled"));
+    assert!(
+        disabled(&harness, "Save Discord settings"),
+        "nothing changed"
+    );
+    assert!(
+        harness.query_by_label_contains("Not set up").is_none(),
+        "the card follows the saved binding (the core's notice made the feature read it again)"
+    );
+    capture(&mut harness, "discord-form-saved-disabled");
+
+    press(&mut harness, "Enabled");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.enabled, [true]);
+    assert_eq!(core.saves.len(), 1, "Enabled is its own save");
+    capture(&mut harness, "discord-form-enabled");
+}
+
+// Given: the empty form
+// When: the intake thread is looked at
+// Then: it is a text field for an evorch thread ID with the create-copy-paste guidance; there is
+//       no create button and no candidate list
+#[test]
+fn the_intake_thread_is_typed_and_a_new_one_is_explained_not_offered() {
+    let mut core = Core::new();
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    edit(&harness, "Intake thread");
+    harness.get_by_label_contains("Copy thread ID");
+    assert!(!shown(&harness, "New intake thread"));
+    assert!(!shown(&harness, "Open intake thread"));
+}
+
+// Given: a saved binding with a stored token and an empty form of a typed bad ID
+// When: an ID with letters is typed
+// Then: Save stays disabled and says what an ID is; fixing it enables Save; Discard returns to
+//       the saved value
+#[test]
+fn an_invalid_id_cannot_be_saved_and_discard_restores_the_saved_values() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    assert!(disabled(&harness, "Save Discord settings"));
+    type_into(&mut harness, "Guild ID", "x");
+    assert!(disabled(&harness, "Save Discord settings"));
+    harness.get_by_label_contains("digits only");
+    assert!(
+        disabled(&harness, "Enabled"),
+        "unsaved changes block Enabled"
+    );
+    assert!(shown(&harness, "Save or discard the changes"));
+    press(&mut harness, "Discard");
+    assert_eq!(text_value(&harness, "Guild ID"), "111");
+    assert!(!disabled(&harness, "Enabled"));
+}
+
+// Given: a stored token of the bound bot
+// When: Replace is pressed and a token of another bot is stored
+// Then: the core refuses it, the old token stays, the field is empty, and the message points to
+//       the Config file; a token of the same bot is accepted
+#[test]
+fn replacing_with_another_bots_token_fails_and_keeps_the_old_one() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    harness.get_by_label_contains("Stored in OS keyring");
+    press(&mut harness, "Replace");
+    type_into(&mut harness, "Bot token", &token_of("999"));
+    press(&mut harness, "Store replacement");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.stored, ["refused:999"]);
+    assert_eq!(core.credential, DiscordTokenState::Present);
+    harness.get_by_label_contains("The token was not stored");
+    harness.get_by_label_contains("edit the binding in the Config file");
+    harness.get_by_label_contains("Stored in OS keyring");
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    assert!(!screen_text(&harness).contains(MARKER));
+    capture(&mut harness, "discord-form-replace-refused");
+
+    press(&mut harness, "Replace");
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store replacement");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        core.stored.last().map(String::as_str),
+        Some(token_of("333").as_str())
+    );
+    harness.get_by_label_contains("The token is stored in the OS keyring");
+}
+
+// Given: a stored token
+// When: Remove is pressed and then Keep, and later Remove and Remove token
+// Then: Keep sends nothing; the confirmed removal names the account the confirmation showed and
+//       the form offers a new token afterwards
+#[test]
+fn removing_the_token_asks_first_and_names_the_account() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Remove");
+    harness.get_by_label_contains("Remove the bot token evorch / discord-p1abc");
+    capture(&mut harness, "discord-form-remove-confirm");
+    press(&mut harness, "Keep");
+    serve(&mut harness, &mut core);
+    assert!(core.removed.is_empty());
+    press(&mut harness, "Remove");
+    press(&mut harness, "Remove token");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.removed, ["discord-p1abc"]);
+    harness.get_by_label_contains("No bot token is stored");
+    edit(&harness, "Bot token");
+}
+
+// Given: a binding an included file defines
+// When: the form is drawn, and a same-bot and another bot's token are stored
+// Then: the file is named, the fields, Enabled and Save are read-only or absent, a same-bot token
+//       is accepted and another bot's is refused by the core
+#[test]
+fn an_included_binding_is_read_only_except_for_a_same_bot_token() {
+    let mut core = Core::with_binding(true, true);
+    core.definition = DiscordDefinition::IncludedFiles {
+        files: vec!["config.d/discord.toml".into()],
+    };
+    let mut harness = opened(&mut core);
+    harness.get_by_label_contains("Defined in config.d/discord.toml");
+    capture(&mut harness, "discord-form-included");
+    assert!(edit(&harness, "Guild ID").accesskit_node().is_disabled());
+    assert!(
+        edit(&harness, "Intake thread")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(disabled(&harness, "Enabled"));
+    harness.get_by_label_contains("Defined in an included file; change it there");
+    assert!(!shown(&harness, "Save Discord settings"));
+
+    press(&mut harness, "Replace");
+    type_into(&mut harness, "Bot token", &token_of("999"));
+    press(&mut harness, "Store replacement");
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("The token was not stored");
+    press(&mut harness, "Replace");
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store replacement");
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("The token is stored in the OS keyring");
+    assert!(core.saves.is_empty() && core.enabled.is_empty());
+}
+
+fn stopped() -> DiscordBindingStatus {
+    DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
+        binding: "p-1abc".into(),
+        channel_id: "222".into(),
+        intake_thread: "intake".into(),
+        connection: DiscordConnectionState::Connected {
+            verified_at_ms: None,
+        },
+        replies: DiscordReplyState::Paused {
+            reason: DiscordReplyPause::Unauthorized,
+        },
+        sync_incomplete: false,
+    }))
+}
+
+// Given: replies stopped for a binding that is on and defined in config.toml
+// When: Resume replies is pressed and confirmed
+// Then: Enabled is saved off, nothing else is sent until that ended and the project was read
+//       again, and then Enabled is saved on with the revision that read returned
+#[test]
+fn resume_is_two_ordinary_saves_in_order() {
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    let mut harness = opened(&mut core);
+    assert!(shown(
+        &harness,
+        "Replies stopped · bot token rejected (401)"
+    ));
+    harness.get_by_label_contains("Then press Resume replies");
+    capture(&mut harness, "discord-form-stopped");
+    press(&mut harness, "Resume replies…");
+    harness.get_by_label_contains("saves Enabled off and then on again");
+    assert!(core.enabled.is_empty(), "the confirmation sends nothing");
+    press(&mut harness, "Resume replies");
+    // Only the first save has left; the second waits for its end and a fresh read.
+    harness.run_steps(2);
+    let first = std::mem::take(&mut harness.state_mut().frame.actions);
+    let enables: Vec<_> = first
+        .iter()
+        .filter_map(|a| match &a.request {
+            FeatureRequest::Command(Command::Settings(
+                SettingsCommand::SetProjectDiscordEnabled(c),
+            )) => Some(c.enabled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(enables, [false]);
+    for action in first {
+        core.answer(harness.state_mut(), action);
+    }
+    serve(&mut harness, &mut core);
+    assert_eq!(core.enabled, [false, true]);
+    harness.get_by_label_contains("turned off and on again");
+}
+
+// Given: a resume whose second save finds the configuration changed meanwhile
+// When: the second save is refused as stale
+// Then: nothing is sent again, the form says it did not finish, and it shows Enabled as the core
+//       holds it (off)
+#[test]
+fn a_resume_whose_second_save_is_stale_stops_and_shows_the_current_value() {
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Resume replies…");
+    harness.run_steps(2);
+    core.bump_before_enable = false;
+    press(&mut harness, "Resume replies");
+    // The first save goes through; the configuration then changes before the second.
+    harness.run_steps(2);
+    let first = std::mem::take(&mut harness.state_mut().frame.actions);
+    for action in first {
+        core.answer(harness.state_mut(), action);
+    }
+    core.bump_before_enable = true;
+    serve(&mut harness, &mut core);
+    assert_eq!(core.enabled, [false], "the second save was refused");
+    harness.get_by_label_contains("changed elsewhere");
+    assert!(!harness.state().feature.discord_busy("p"));
+    let enabled = harness.get_by_label("Enabled").accesskit_node().toggled();
+    assert_eq!(enabled, Some(egui::accesskit::Toggled::False));
+}
+
+// Given: a resume whose first save ended and whose read has not answered yet
+// When: the connection is replaced
+// Then: the late read of the old connection does not send the second save
+#[test]
+fn a_resume_does_not_continue_on_another_connection() {
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Resume replies…");
+    press(&mut harness, "Resume replies");
+    harness.run_steps(2);
+    let first = std::mem::take(&mut harness.state_mut().frame.actions);
+    for action in first {
+        core.answer(harness.state_mut(), action);
+    }
+    harness.run_steps(2);
+    let reads = std::mem::take(&mut harness.state_mut().frame.actions);
+    assert!(
+        reads.iter().any(|a| matches!(
+            &a.request,
+            FeatureRequest::Query(Query::Settings(
+                SettingsQuery::GetProjectDiscordSettings { .. }
+            ))
+        )),
+        "the project is read again"
+    );
+    harness.state_mut().feature.reset();
+    for action in reads {
+        core.answer(harness.state_mut(), action);
+    }
+    serve(&mut harness, &mut core);
+    assert_eq!(core.enabled, [false], "never turned on again by itself");
+}
+
+// Given: the stop card with Resume, and a field typed
+// When: the form has unsaved changes
+// Then: Resume and Enabled cannot be pressed and the reason is shown; discarding returns both
+#[test]
+fn unsaved_changes_block_resume_and_enabled() {
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    let mut harness = opened(&mut core);
+    assert!(!disabled(&harness, "Resume replies…"));
+    type_into(&mut harness, "Channel ID", "223");
+    assert!(disabled(&harness, "Resume replies…"));
+    assert!(disabled(&harness, "Enabled"));
+    assert!(shown(&harness, "Save or discard the changes"));
+    press(&mut harness, "Discard");
+    assert!(!disabled(&harness, "Resume replies…"));
+    assert!(!disabled(&harness, "Enabled"));
+}
+
+// Given: a binding defined in an included file, replies stopped
+// When: the card is drawn
+// Then: no Resume button is offered and the guidance names the file that defines it
+#[test]
+fn an_included_binding_offers_no_resume() {
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    core.definition = DiscordDefinition::IncludedFiles {
+        files: vec!["config.d/discord.toml".into()],
+    };
+    let harness = opened(&mut core);
+    assert!(!shown(&harness, "Resume replies"));
+    harness.get_by_label_contains("in the file that defines it");
+}
+
+// Given: a form with a typed draft against revision 1
+// When: another window saves (revision 2) and the core says the configuration changed
+// Then: the form shows the new values, drops what was typed and says so; a save quoting the old
+//       revision is never sent
+#[test]
+fn a_change_made_elsewhere_replaces_the_draft_instead_of_overwriting_it() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Channel ID", "999");
+    core.rev = 2;
+    core.binding.as_mut().unwrap().channel_id = "444".into();
+    harness.state_mut().feature.discord_settings_changed();
+    serve(&mut harness, &mut core);
+    assert_eq!(text_value(&harness, "Channel ID"), "444");
+    harness.get_by_label_contains("changed elsewhere");
+    assert!(core.saves.is_empty());
+}
+
+// Given: a save that finds the revision moved (two windows)
+// When: the core refuses it as stale
+// Then: the form says so, shows the current values and the typed draft is gone
+#[test]
+fn a_stale_save_is_refused_and_the_form_shows_what_is_saved() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Channel ID", "999");
+    core.rev = 2;
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("changed elsewhere");
+    assert_eq!(text_value(&harness, "Channel ID"), "222");
+    assert_eq!(core.binding.as_ref().unwrap().channel_id, "222");
+}
+
+// Given: a save whose end arrives before the reply that names its operation
+// When: both arrive
+// Then: the form settles once and the saved values are shown
+#[test]
+fn an_end_that_arrives_before_its_reply_still_settles_the_form() {
+    let mut core = Core::with_binding(false, true);
+    core.end_first = true;
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Channel ID", "999");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(text_value(&harness, "Channel ID"), "999");
+    assert!(!harness.state().feature.discord_busy("p"));
+    harness.get_by_label_contains("Saved.");
+}
+
+// Given: an account that another binding or a provider also uses
+// When: the form is drawn
+// Then: it says the token is not changed here and offers no way to store or remove it
+#[test]
+fn a_shared_account_is_not_touched() {
+    let mut core = Core::with_binding(false, true);
+    core.shared = true;
+    let harness = opened(&mut core);
+    harness.get_by_label_contains("Not changed here");
+    assert!(!shown(&harness, "Store in keyring"));
+    assert!(!shown(&harness, "Remove"));
+}
+
+// Given: a core whose user configuration cannot be read
+// When: the form is drawn and the Config file link is pressed
+// Then: it says the settings cannot be edited here, offers no field, and the link opens the
+//       Config file screen
+#[test]
+fn unreadable_settings_offer_no_form_and_a_way_to_the_config_file() {
+    let mut core = Core::new();
+    core.unreadable = true;
+    let mut harness = opened(&mut core);
+    harness.get_by_label_contains("cannot be edited here");
+    assert!(!shown(&harness, "Set up"));
+    press(&mut harness, "Open Config file");
+    assert!(matches!(
+        harness.state().frame.settings.as_slice(),
+        [crate::core_client::features::settings::SettingsIntent::ConfigFile]
+    ));
+}
+
+// Given: the settings of a project and a typed token that was never sent
+// When: the dialog closes, the connection goes, a new connection starts, or another project's
+//       dialog opens
+// Then: the token field is empty each time
+#[test]
+fn a_typed_token_does_not_outlive_the_dialog_the_connection_or_the_project() {
+    let mut core = Core::with_binding(false, true);
+    core.credential = DiscordTokenState::Missing;
+    let mut harness = opened(&mut core);
+    let typed = |harness: &mut egui_kittest::Harness<'static, Screen>| {
+        type_into(harness, "Bot token", &token_of("333"));
+        assert_eq!(
+            harness.state().feature.discord_form.token_text(),
+            token_of("333")
+        );
+    };
+    typed(&mut harness);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+
+    harness.state_mut().feature.dialog = Some(Dialog::Settings(ProjectId::new("p").unwrap()));
+    serve(&mut harness, &mut core);
+    typed(&mut harness);
+    harness.state_mut().feature.disconnected();
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+
+    serve(&mut harness, &mut core);
+    typed(&mut harness);
+    harness.state_mut().feature.reset();
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    give_access(harness.state_mut());
+
+    serve(&mut harness, &mut core);
+    typed(&mut harness);
+    harness.state_mut().feature.dialog = Some(Dialog::Settings(ProjectId::new("q").unwrap()));
+    harness.run_steps(2);
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    assert!(!screen_text(&harness).contains(MARKER));
+}
+
+// Given: a token stored through the form
+// When: every place the client keeps or shows something is looked at
+// Then: the marker is in the one command that carried it and nowhere else: not in the debug text
+//       of the request, in a note, in the draft, nor in anything the screen exposes
+#[test]
+fn the_token_is_in_the_store_command_only() {
+    let mut core = Core::new();
+    let mut harness = opened(&mut core);
+    set_up(&mut harness, &mut core);
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    harness.run_steps(2);
+    let actions = std::mem::take(&mut harness.state_mut().frame.actions);
+    let carried: Vec<_> = actions
+        .iter()
+        .filter(|a| match &a.request {
+            FeatureRequest::Command(Command::Auth(AuthCommand::StoreProjectDiscordToken(c))) => {
+                c.value.expose() == token_of("333")
+            }
+            _ => false,
+        })
+        .collect();
+    assert_eq!(carried.len(), 1, "the token leaves once");
+    assert!(
+        !format!("{actions:?}").contains(MARKER),
+        "the debug text of a request does not carry it"
+    );
+    for action in actions {
+        core.answer(harness.state_mut(), action);
+    }
+    serve(&mut harness, &mut core);
+    let screen = harness.state();
+    assert!(!format!("{:?}", screen.feature.discord_form.token_text()).contains(MARKER));
+    assert!(!format!("{:?}", screen.feature.notice).contains(MARKER));
+    assert!(!format!("{:?}", screen.feature.confirmation).contains(MARKER));
+    assert!(!screen_text(&harness).contains(MARKER));
+    assert_eq!(core.stored, [token_of("333")], "stored exactly once");
+}
+
+// Given: a Store whose reply was lost with the connection
+// When: the feature learns the outcome is unknown
+// Then: the command is not sent again; the operation is looked up by its id; the answer settles
+//       the form, and an operation the core no longer knows is shown as not confirmed
+#[test]
+fn a_lost_store_is_looked_up_and_never_sent_again() {
+    let mut core = Core::new();
+    let mut harness = opened(&mut core);
+    set_up(&mut harness, &mut core);
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    harness.run_steps(2);
+    let actions = std::mem::take(&mut harness.state_mut().frame.actions);
+    let (tag, id) = actions
+        .iter()
+        .find_map(|a| match &a.request {
+            FeatureRequest::Command(Command::Auth(AuthCommand::StoreProjectDiscordToken(c))) => {
+                Some((a.tag, c.operation_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the store was sent");
+    assert!(harness.state().feature.discord_busy("p"));
+    harness.state_mut().feature.on_reply(
+        tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("the connection went"))),
+    );
+    harness.run_steps(2);
+    let after = std::mem::take(&mut harness.state_mut().frame.actions);
+    assert!(
+        !after.iter().any(|a| matches!(
+            &a.request,
+            FeatureRequest::Command(Command::Auth(AuthCommand::StoreProjectDiscordToken(_)))
+        )),
+        "never sent again"
+    );
+    let lookup =
+        after
+            .iter()
+            .find_map(|a| match &a.request {
+                FeatureRequest::Query(Query::Auth(AuthQuery::GetAuthOperation {
+                    operation_id,
+                })) if *operation_id == id => Some(a.tag),
+                _ => None,
+            })
+            .expect("the operation is looked up by its id");
+    harness.state_mut().feature.on_reply(
+        lookup,
+        FeatureReply::Query(Err(FeatureError {
+            code: Some(ErrorCode::NotFound),
+            ..FeatureError::new("unknown operation")
+        })),
+    );
+    serve(&mut harness, &mut core);
+    assert!(!harness.state().feature.discord_busy("p"));
+    harness.get_by_label_contains("result is not known");
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    assert!(!screen_text(&harness).contains(MARKER));
+}
+
+// Given: the workspace feature inside the feature set, as the window has it
+// When: a Store was accepted and the core's events arrive through the feature set
+// Then: the auth operation end and the credential change reach the form: it stops waiting and
+//       asks for the keyring state again
+#[test]
+fn auth_events_reach_the_form_through_the_feature_set() {
+    use workbench_protocol::namespaces::auth::AuthEvent;
+    let mut features = crate::core_client::features::Features::default();
+    let project = ProjectId::new("p").unwrap();
+    let workspace = features.workspace_mut().unwrap();
+    workspace.dialog = Some(Dialog::Settings(project.clone()));
+    workspace.ensure_discord_form();
+    let first = workspace.take_outbox();
+    let credential_tag = first
+        .iter()
+        .find_map(|o| match o {
+            Outgoing::Query(tag, Query::Auth(AuthQuery::GetProjectDiscordCredential { .. })) => {
+                Some(*tag)
+            }
+            _ => None,
+        })
+        .expect("the keyring state is read");
+    let settings_tag = first
+        .iter()
+        .find_map(|o| match o {
+            Outgoing::Query(
+                tag,
+                Query::Settings(SettingsQuery::GetProjectDiscordSettings { .. }),
+            ) => Some(*tag),
+            _ => None,
+        })
+        .expect("the settings are read");
+    workspace.on_reply(
+        settings_tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(
+            SettingsReply::ProjectDiscordSettings(Box::new(ProjectDiscordSettingsReply {
+                project: project.clone(),
+                view: Some(Core::new().view()),
+            })),
+        ))),
+    );
+    workspace.on_reply(
+        credential_tag,
+        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::ProjectDiscordCredential(
+            ProjectDiscordCredential {
+                project: project.clone(),
+                account: "discord-p1abc".into(),
+                state: DiscordTokenState::Missing,
+            },
+        )))),
+    );
+    workspace.discord_action(discord_form::Action::Refresh);
+    let sent = workspace.take_outbox();
+    let [Outgoing::Command(tag, Command::Auth(AuthCommand::RefreshProjectDiscordCredential(c)))] =
+        sent.as_slice()
+    else {
+        panic!("a refresh is sent")
+    };
+    let id = c.operation_id.clone();
+    let tag = *tag;
+    assert!(workspace.discord_busy("p"));
+    workspace.on_reply(
+        tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+            AuthResult::Operation(AuthOperationView {
+                operation: operation(&id, OperationState::Pending),
+                kind: AuthOperationKind::RefreshDiscordCredential,
+                profile: None,
+                message: None,
+            }),
+        )))),
+    );
+    assert!(workspace.discord_busy("p"), "waiting for the end");
+    features.event(&UiEvent::Auth(AuthEvent::AuthOperationCompleted {
+        operation: AuthOperationView {
+            operation: operation(&id, OperationState::Ready),
+            kind: AuthOperationKind::RefreshDiscordCredential,
+            profile: None,
+            message: None,
+        },
+    }));
+    let workspace = features.workspace_mut().unwrap();
+    assert!(!workspace.discord_busy("p"));
+    workspace.ensure_discord_form();
+    let tag = workspace
+        .take_outbox()
+        .iter()
+        .find_map(|o| match o {
+            Outgoing::Query(tag, Query::Auth(AuthQuery::GetProjectDiscordCredential { .. })) => {
+                Some(*tag)
+            }
+            _ => None,
+        })
+        .expect("the keyring state is read again");
+    workspace.on_reply(
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::ProjectDiscordCredential(
+            ProjectDiscordCredential {
+                project: project.clone(),
+                account: "discord-p1abc".into(),
+                state: DiscordTokenState::Present,
+            },
+        )))),
+    );
+    features.event(&UiEvent::Auth(AuthEvent::ProjectDiscordCredentialChanged {
+        project,
+    }));
+    let workspace = features.workspace_mut().unwrap();
+    workspace.ensure_discord_form();
+    assert!(
+        workspace.take_outbox().iter().any(|o| matches!(
+            o,
+            Outgoing::Query(
+                _,
+                Query::Auth(AuthQuery::GetProjectDiscordCredential { .. })
+            )
+        )),
+        "a credential notice reads the keyring state again"
+    );
+}
+
+// Given: a narrow window
+// When: the empty form, the set-up form, the stored-token form and the stop card are drawn
+// Then: the buttons that matter stay inside the window and can be pressed
+#[test]
+fn the_form_stays_inside_a_narrow_window() {
+    let width = 560.0;
+    let mut core = Core::new();
+    let mut harness = open_form(width);
+    serve(&mut harness, &mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    for label in [
+        "Store in keyring",
+        "Save Discord settings",
+        "Discard",
+        "Edit in Config file",
+    ] {
+        let rect = control(&harness, label).rect();
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= width + 0.5,
+            "{label} reaches past the window: {rect:?}"
+        );
+    }
+    capture(&mut harness, "discord-form-narrow");
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    serve(&mut harness, &mut core);
+    for label in ["Replace", "Remove"] {
+        let rect = control(&harness, label).rect();
+        assert!(rect.right() <= width + 0.5, "{label}: {rect:?}");
+    }
+
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    let mut harness = open_form(width);
+    serve(&mut harness, &mut core);
+    press(&mut harness, "Resume replies…");
+    for label in ["Resume replies", "Cancel"] {
+        let rect = control(&harness, label).rect();
+        assert!(rect.right() <= width + 0.5, "{label}: {rect:?}");
+    }
+    capture(&mut harness, "discord-form-stopped-narrow");
+}
+
+// Given: two projects, only the first with a binding
+// When: the dialog of the second project is opened after the first
+// Then: it shows its own empty state and nothing of the first project's binding or draft
+#[test]
+fn another_projects_dialog_shows_its_own_form() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Channel ID", "999");
+    let mut other = Core::new();
+    harness.state_mut().feature.dialog = Some(Dialog::Settings(ProjectId::new("q").unwrap()));
+    serve(&mut harness, &mut other);
+    harness.get_by_label("Set up");
+    assert!(!shown(&harness, "Channel ID"));
+    harness.state_mut().feature.dialog = Some(Dialog::Settings(ProjectId::new("p").unwrap()));
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        text_value(&harness, "Channel ID"),
+        "222",
+        "the draft did not come back"
+    );
+}

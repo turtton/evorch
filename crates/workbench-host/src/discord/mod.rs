@@ -9,11 +9,14 @@
 
 pub mod adapter;
 pub mod credential;
+pub mod editor;
 pub mod host;
+pub mod identity;
 pub mod read;
 pub mod reply;
 pub mod rest;
 pub mod status;
+pub(crate) mod target;
 
 #[cfg(test)]
 mod adapter_tests;
@@ -21,6 +24,8 @@ mod adapter_tests;
 mod host_cache_tests;
 #[cfg(test)]
 mod host_tests;
+#[cfg(test)]
+mod identity_tests;
 #[cfg(test)]
 mod reply_tests;
 #[cfg(test)]

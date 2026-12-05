@@ -560,6 +560,25 @@ impl Screen {
                         answered = true;
                     }
                     Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace, tag,
+                        request: FeatureRequest::Query(Query::Settings(workbench_protocol::namespaces::settings::SettingsQuery::GetProjectDiscordSettings { project })),
+                    }) => {
+                        use workbench_protocol::namespaces::settings::{DiscordDefinition, ProjectDiscordSettingsReply, ProjectDiscordSettingsView, SettingsReply, SettingsRevision};
+                        let view = ProjectDiscordSettingsView { revision: SettingsRevision::from_bytes(&[1; 32]), definition: DiscordDefinition::None, binding: None, account: "discord-p1".into(), account_shared: false };
+                        let reply = FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectDiscordSettings(Box::new(ProjectDiscordSettingsReply { project, view: Some(view) })))));
+                        self.shared.lock().unwrap().features.reply(FeatureId::Workspace, tag, reply);
+                        answered = true;
+                    }
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace, tag,
+                        request: FeatureRequest::Query(Query::Auth(workbench_protocol::namespaces::auth::AuthQuery::GetProjectDiscordCredential { project })),
+                    }) => {
+                        use workbench_protocol::namespaces::auth::{AuthReply, DiscordTokenState, ProjectDiscordCredential};
+                        let reply = FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::ProjectDiscordCredential(ProjectDiscordCredential { project, account: "discord-p1".into(), state: DiscordTokenState::Unchecked }))));
+                        self.shared.lock().unwrap().features.reply(FeatureId::Workspace, tag, reply);
+                        answered = true;
+                    }
+                    Action::Feature(FeatureAction {
                         feature: FeatureId::Lanes,
                         tag,
                         request: FeatureRequest::Query(query),

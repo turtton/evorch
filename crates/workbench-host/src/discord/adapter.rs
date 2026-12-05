@@ -419,6 +419,41 @@ fn id(text: &str) -> Result<DiscordId, RestError> {
     DiscordId::try_from(text).map_err(|_| RestError::Malformed)
 }
 
+/// Who a token belongs to: Discord's `GET /users/@me`.
+pub(super) struct Me {
+    pub id: DiscordId,
+    pub bot: bool,
+}
+
+/// The one call that names the owner of a token. A connection checks it against its binding;
+/// storing a new token asks it of a candidate before anything is saved, so both read the answer
+/// the same way.
+pub(super) fn me_call() -> Call {
+    Call {
+        route: "GET /users/@me".into(),
+        method: Method::GET,
+        path: "/users/@me".into(),
+        query: Vec::new(),
+        body: None,
+        max_response: SMALL_BYTES,
+        success_body_optional: false,
+    }
+}
+
+pub(super) fn parse_me(bytes: &[u8]) -> Result<Me, RestError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        id: String,
+        #[serde(default)]
+        bot: bool,
+    }
+    let raw: Raw = parse(bytes)?;
+    Ok(Me {
+        id: id(&raw.id)?,
+        bot: raw.bot,
+    })
+}
+
 /// The connection of one binding to its Discord channel.
 ///
 /// The rate-limit state, including a global `429` and a latched `401`, belongs to this
@@ -513,12 +548,6 @@ impl DiscordAdapter {
     /// [`VerifyError`] naming the first fact that does not hold.
     pub async fn verify(&self) -> Result<(), VerifyError> {
         #[derive(Deserialize)]
-        struct Me {
-            id: String,
-            #[serde(default)]
-            bot: bool,
-        }
-        #[derive(Deserialize)]
         struct Channel {
             id: String,
             #[serde(rename = "type")]
@@ -532,18 +561,8 @@ impl DiscordAdapter {
             #[serde(default)]
             flags: u64,
         }
-        let me: Me = parse(
-            &self
-                .rest
-                .execute(self.call(
-                    "GET /users/@me".into(),
-                    Method::GET,
-                    "/users/@me".into(),
-                    SMALL_BYTES,
-                ))
-                .await?,
-        )?;
-        if !me.bot || id(&me.id)? != self.bot {
+        let me = parse_me(&self.rest.execute(me_call()).await?)?;
+        if !me.bot || me.id != self.bot {
             return Err(VerifyError::BotMismatch);
         }
         let channel: Channel = parse(

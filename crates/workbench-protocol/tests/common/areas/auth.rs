@@ -5,7 +5,7 @@
 use super::AreaSamples;
 use workbench_protocol::commands::Command;
 use workbench_protocol::events::UiEvent;
-use workbench_protocol::ids::OperationId;
+use workbench_protocol::ids::{OperationId, ProjectId};
 use workbench_protocol::namespaces::auth::*;
 use workbench_protocol::namespaces::settings::{CredentialRef, ProviderKind};
 use workbench_protocol::operation::{CancelReason, OperationState, OperationView};
@@ -115,6 +115,26 @@ pub fn samples() -> AreaSamples {
             Command::Auth(AuthCommand::CancelLogin(CancelLogin {
                 login_id: op("login-1"),
             })),
+            Command::Auth(AuthCommand::StoreProjectDiscordToken(
+                StoreProjectDiscordToken {
+                    operation_id: op("op-discord-store"),
+                    project: ProjectId::new("project-1").unwrap(),
+                    value: SecretValue::new("placeholder-bot-token"),
+                },
+            )),
+            Command::Auth(AuthCommand::RemoveProjectDiscordToken(
+                RemoveProjectDiscordToken {
+                    operation_id: op("op-discord-remove"),
+                    project: ProjectId::new("project-1").unwrap(),
+                    account: "discord-abc".into(),
+                },
+            )),
+            Command::Auth(AuthCommand::RefreshProjectDiscordCredential(
+                RefreshProjectDiscordCredential {
+                    operation_id: op("op-discord-refresh"),
+                    project: ProjectId::new("project-1").unwrap(),
+                },
+            )),
         ],
         queries: vec![
             Query::Auth(AuthQuery::GetCredentialStatus {}),
@@ -125,6 +145,9 @@ pub fn samples() -> AreaSamples {
                 operation_id: op("op-1"),
             }),
             Query::Auth(AuthQuery::ListAuthOperations {}),
+            Query::Auth(AuthQuery::GetProjectDiscordCredential {
+                project: ProjectId::new("project-1").unwrap(),
+            }),
         ],
         ui_events: vec![
             UiEvent::Auth(AuthEvent::CredentialStatusChanged {
@@ -141,6 +164,9 @@ pub fn samples() -> AreaSamples {
                     AuthOperationKind::Login,
                 ),
             }),
+            UiEvent::Auth(AuthEvent::ProjectDiscordCredentialChanged {
+                project: ProjectId::new("project-1").unwrap(),
+            }),
         ],
         query_replies: vec![
             QueryReply::Auth(AuthReply::Status(status())),
@@ -149,6 +175,13 @@ pub fn samples() -> AreaSamples {
                 OperationState::Pending,
                 AuthOperationKind::Login,
             ))),
+            QueryReply::Auth(AuthReply::ProjectDiscordCredential(
+                ProjectDiscordCredential {
+                    project: ProjectId::new("project-1").unwrap(),
+                    account: "discord-abc".into(),
+                    state: DiscordTokenState::Locked,
+                },
+            )),
             QueryReply::Auth(AuthReply::Operations {
                 operations: vec![
                     operation(OperationState::Ready, AuthOperationKind::SaveApiKey),

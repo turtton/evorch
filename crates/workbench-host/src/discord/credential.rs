@@ -76,6 +76,12 @@ impl BotToken {
         self.0.expose()
     }
 
+    /// The value, for a fake Discord in a test that names the owner of a token by its value.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expose_for_test(&self) -> &str {
+        self.expose()
+    }
+
     /// A token for tests that run against a mock Discord.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(value: &str) -> Self {

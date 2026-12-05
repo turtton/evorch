@@ -8,7 +8,7 @@ use workbench_protocol::namespaces::settings::{
     DiscordReplyState, ProjectDiscordStatus,
 };
 
-fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> DiscordBindingStatus {
+pub(super) fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> DiscordBindingStatus {
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: "main".into(),
         channel_id: "222".into(),
@@ -21,7 +21,11 @@ fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> DiscordBindingS
     }))
 }
 
-fn answer(project: &str, revision: u64, binding_status: DiscordBindingStatus) -> FeatureReply {
+pub(super) fn answer(
+    project: &str,
+    revision: u64,
+    binding_status: DiscordBindingStatus,
+) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Settings(
         SettingsReply::ProjectDiscordStatus(ProjectDiscordStatus {
             project: ProjectId::new(project).unwrap(),

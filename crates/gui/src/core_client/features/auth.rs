@@ -272,7 +272,10 @@ impl AuthFeature {
                 AuthOperationKind::Login => "Signed in.".into(),
                 AuthOperationKind::SaveApiKey => "API key saved.".into(),
                 AuthOperationKind::DeleteCredential => "Credential deleted.".into(),
-                AuthOperationKind::RefreshStatus => String::new(),
+                AuthOperationKind::RefreshStatus
+                | AuthOperationKind::StoreDiscordToken
+                | AuthOperationKind::RemoveDiscordToken
+                | AuthOperationKind::RefreshDiscordCredential => String::new(),
             },
             OperationState::Failed { code } => match detail {
                 Some(detail) if code != ErrorCode::StaleRevision => {

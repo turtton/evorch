@@ -394,6 +394,26 @@ pub fn samples() -> AreaSamples {
                     expected_project_config_revision: revision(0x22),
                 },
             )),
+            Command::Settings(SettingsCommand::SaveProjectDiscordSettings(
+                SaveProjectDiscordSettings {
+                    operation_id: op("op-discord-save"),
+                    project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                    expected_revision: revision(0x22),
+                    guild_id: "111111111111111111".into(),
+                    channel_id: "222222222222222222".into(),
+                    intake_thread: "thread-intake".into(),
+                    content_disclosure_confirmed: true,
+                    auto_reply: false,
+                },
+            )),
+            Command::Settings(SettingsCommand::SetProjectDiscordEnabled(
+                SetProjectDiscordEnabled {
+                    operation_id: op("op-discord-enable"),
+                    project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                    expected_revision: revision(0x22),
+                    enabled: true,
+                },
+            )),
         ],
         queries: vec![
             Query::Settings(SettingsQuery::ModelChoices {
@@ -418,6 +438,9 @@ pub fn samples() -> AreaSamples {
                 project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
             }),
             Query::Settings(SettingsQuery::GetProjectDiscordStatus {
+                project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+            }),
+            Query::Settings(SettingsQuery::GetProjectDiscordSettings {
                 project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
             }),
         ],
@@ -481,6 +504,30 @@ pub fn samples() -> AreaSamples {
                     sync_incomplete: true,
                 })),
             })),
+            QueryReply::Settings(SettingsReply::ProjectDiscordSettings(Box::new(
+                ProjectDiscordSettingsReply {
+                    project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                    view: Some(ProjectDiscordSettingsView {
+                        revision: revision(0x22),
+                        definition: DiscordDefinition::IncludedFiles {
+                            files: vec!["/settings/discord.toml".into()],
+                        },
+                        binding: Some(DiscordBindingSettings {
+                            enabled: true,
+                            guild_id: "111111111111111111".into(),
+                            channel_id: "222222222222222222".into(),
+                            bot_user_id: "333333333333333333".into(),
+                            intake_thread: "thread-intake".into(),
+                            content_disclosure_confirmed: true,
+                            auto_reply: false,
+                            users: 2,
+                            roles: 1,
+                        }),
+                        account: "discord-abc".into(),
+                        account_shared: false,
+                    }),
+                },
+            ))),
             QueryReply::Settings(SettingsReply::Operation(saved_initial_routing_failure())),
             QueryReply::Settings(SettingsReply::InitialRoutingPreview(
                 InitialRoutingPreview {

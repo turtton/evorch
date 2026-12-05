@@ -72,7 +72,12 @@ impl CommandHost {
                 context.and_then(crate::issue_submission::verified_local),
                 restart,
             ),
-            Command::Auth(c) => self.auth_command(c, provenance, restart),
+            Command::Auth(c) => self.auth_command(
+                c,
+                provenance,
+                context.and_then(crate::issue_submission::verified_local),
+                restart,
+            ),
             Command::Mcp(c) => self.mcp_command(c, provenance, restart),
             Command::Diagnostics(c) => self.diagnostics_command(c, provenance, restart),
             Command::Memory(c) => self.memory_command(c, provenance, restart),
