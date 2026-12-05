@@ -14,10 +14,11 @@
 //! copy and the binding, see [`super::store`]). Dropping a session kills its
 //! processes and keeps that directory, so a run that was only stopped for a restart
 //! can be resumed. Only the end of the run ([`release_run`]) and the deletion of its
-//! thread remove it, and both go through [`release_run`].
+//! thread ([`forget_run`]) remove it; a run that only ended keeps the two records of a summary
+//! boundary that is not finished, so that its next request settles it as a restart does.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError, RwLock},
 };
@@ -27,7 +28,7 @@ use sandbox::SpawnLedger;
 use super::{
     intent::{self, IntentKey},
     session::{BridgeSession, LinuxProc, ProcSource, RetireError, Retired},
-    store::{RunDir, SdkPosition, Transition, Versions},
+    store::{End, RunDir, SdkPosition, Transition, Versions},
 };
 
 /// How long a dropped session's tree is looked at again before the drop gives up (and
@@ -83,12 +84,12 @@ static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
-static ENDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn ended() -> MutexGuard<'static, Option<HashSet<String>>> {
+fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
     ENDED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -111,8 +112,9 @@ pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Resul
 }
 
 /// Where `run_id`'s SDK transcript copy and binding live, once the core has installed its
-/// services. Nothing is created there until the run's first session starts; the path is
-/// what a deletion or a terminal end has to leave empty.
+/// services. Nothing is created there until the run's first session starts. A deletion leaves it
+/// empty; a terminal end leaves it empty too, unless a summary boundary of the run is not
+/// finished, and then only `binding.json` and `intent.json` stay (see [`release_run`]).
 pub fn run_copy_dir(run_id: &str) -> Option<PathBuf> {
     host_services().map(|host| host.run_dir(run_id).0)
 }
@@ -132,6 +134,22 @@ impl Drop for WorkDir {
         {
             tracing::warn!(path = %self.0.display(), %error, "could not remove a Claude Agent SDK session directory");
         }
+    }
+}
+
+/// Ends a run's directory like [`RunDir::reclaim`], trying again a few times for the same
+/// reason as [`remove_with_retries`]. A directory that cannot be read ends nothing.
+async fn reclaim_with_retries(dir: &RunDir, end: End) {
+    let mut last = None;
+    for _ in 0..10 {
+        match dir.reclaim(end) {
+            Ok(()) => return,
+            Err(error) => last = Some(error),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Some(error) = last {
+        tracing::warn!(path = %dir.0.display(), %error, "could not end a Claude Agent SDK run directory");
     }
 }
 
@@ -198,7 +216,11 @@ pub(super) struct RunSession {
     /// Set for a session that took the run over at a summary boundary and has not been sent
     /// its first request (B): the boundary's identity, which is all that a reclaim needs to
     /// keep the same boundary on another session. Cleared when B begins to be written.
-    pub unsent: Option<IntentKey>,
+    pub unsent: Option<intent::Awaiting>,
+    /// The same record once B's send was started (durably recorded, see
+    /// [`Self::begin_first_request`]), until its answer is confirmed: what a save in between
+    /// still says of the session.
+    pub started: Option<intent::Awaiting>,
 }
 
 impl RunSession {
@@ -223,6 +245,7 @@ impl RunSession {
             confirmed: None,
             transition: None,
             unsent: None,
+            started: None,
         }
     }
 
@@ -293,7 +316,30 @@ impl RunSession {
             holder,
             transition: self.transition.clone(),
             home: self.adopted.then(|| identity.session_id.clone()),
+            awaiting: self.unsent.clone().or_else(|| self.started.clone()),
         }
+    }
+
+    /// The start of B's send, for a session that has not been sent the boundary's first request:
+    /// the session record is made to say so durably (see [`intent::begin_first_request`]) before
+    /// anything is written to the session. Returns the boundary's key, or `None` for a session
+    /// that awaits nothing (an ordinary request).
+    ///
+    /// # Errors
+    /// The record could not be made: nothing was written, and the session still awaits the
+    /// request.
+    pub(super) fn begin_first_request(
+        &mut self,
+    ) -> Result<Option<IntentKey>, intent::IntentRefusal> {
+        let Some(awaiting) = self.unsent.as_ref() else {
+            return Ok(None);
+        };
+        intent::begin_first_request(self.record_dir(), &self.identity.session_id, awaiting)?;
+        let mut started = self.unsent.take().expect("checked above");
+        started.sent = true;
+        let key = started.key.clone();
+        self.started = Some(started);
+        Ok(Some(key))
     }
 
     /// Kill-first retirement of the old session at a summary boundary: its input is closed,
@@ -437,14 +483,17 @@ impl Drop for RunSession {
         };
         let run_ended = ended()
             .as_mut()
-            .is_some_and(|set| set.remove(&self.identity.run_id));
+            .and_then(|ended| ended.remove(&self.identity.run_id));
         // A candidate that was never adopted takes its own directory with it; the run's
         // directory goes only when the run itself ended.
         let discard = (self.staged_for.is_some() && !self.adopted).then(|| self.run_dir.clone());
-        let purge = run_ended.then(|| {
-            self.staged_for
-                .clone()
-                .unwrap_or_else(|| self.run_dir.clone())
+        let purge = run_ended.map(|end| {
+            (
+                self.staged_for
+                    .clone()
+                    .unwrap_or_else(|| self.run_dir.clone()),
+                end,
+            )
         });
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -461,8 +510,8 @@ impl Drop for RunSession {
                     if let Some(discard) = discard {
                         remove_with_retries(&discard.0).await;
                     }
-                    if let Some(run_dir) = purge {
-                        remove_with_retries(&run_dir.0).await;
+                    if let Some((run_dir, end)) = purge {
+                        reclaim_with_retries(&run_dir, end).await;
                     }
                 });
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -472,10 +521,15 @@ impl Drop for RunSession {
             Err(_) => {
                 drop(bridge);
                 drop(work);
-                for dir in [discard, purge].into_iter().flatten() {
-                    if let Err(error) = dir.remove() {
-                        tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
-                    }
+                if let Some(dir) = discard
+                    && let Err(error) = dir.remove()
+                {
+                    tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
+                }
+                if let Some((dir, end)) = purge
+                    && let Err(error) = dir.reclaim(end)
+                {
+                    tracing::warn!(%error, "could not end a Claude Agent SDK run directory");
                 }
             }
         }
@@ -646,17 +700,44 @@ pub(super) fn take_over(
         replaced: replaced.session_id.clone(),
         checkpoint: Some(checkpoint.to_owned()),
     });
+    // The checkpoint is committed, so a failure from here on leaves the record of the boundary as
+    // it is (see `IntentGuard::keep_committed`): the run goes on by completing it.
+    let awaiting = match key {
+        Some(key) => match session.take_tree(&LinuxProc) {
+            Ok(tree) => Some(intent::Awaiting {
+                key,
+                tree,
+                sent: false,
+            }),
+            Err(refusal) => {
+                if let Some(guard) = intent {
+                    guard.keep_committed();
+                }
+                return Err(AdoptError {
+                    run_id,
+                    detail: format!(
+                        "the new session's processes cannot be recorded, so it is not made the run's: {refusal}"
+                    ),
+                });
+            }
+        },
+        None => None,
+    };
     session.adopted = true;
+    session.unsent = awaiting;
     let binding = session.binding(std::process::id());
-    if let Err(error) = session.record_dir().write(&binding) {
+    if let Err(error) = session.record_dir().write_durable(&binding) {
         // Disposable again: it never held the run.
         session.adopted = false;
+        session.unsent = None;
+        if let Some(guard) = intent {
+            guard.keep_committed();
+        }
         return Err(AdoptError {
             run_id,
             detail: format!("the session record could not be saved: {error}"),
         });
     }
-    session.unsent = key;
     if let Some(own) = session.staged_for.as_ref()
         && let Err(error) = super::client::clear_stage_root(own, Some(&session_id))
     {
@@ -768,40 +849,63 @@ impl Drop for Reservation {
             }
             drop(guard);
             // The run ended while this request had no session left to carry that out.
-            if ended().as_mut().is_some_and(|set| set.remove(&self.run_id)) {
-                remove_run_dir(&self.run_id);
+            if let Some(end) = ended()
+                .as_mut()
+                .and_then(|ended| ended.remove(&self.run_id))
+            {
+                end_run_dir(&self.run_id, end);
             }
         }
     }
 }
 
-fn remove_run_dir(run_id: &str) {
+fn end_run_dir(run_id: &str, end: End) {
     if let Some(host) = host_services()
-        && let Err(error) = host.run_dir(run_id).remove()
+        && let Err(error) = host.run_dir(run_id).reclaim(end)
     {
-        tracing::warn!(%error, run = run_id, "could not remove a Claude Agent SDK run directory");
+        tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
 }
 
-/// The run ended (a terminal phase) or its thread was deleted: end its session and
-/// Claude Code process group, and remove its transcript copy and binding. Safe for a
-/// run that never used the SDK. For a run that only stopped for a restart, nothing
+/// The run reached a terminal phase: end its session and Claude Code process group, and remove
+/// its transcript copy and binding, except the records of a summary boundary that is not
+/// finished (see [`RunDir::reclaim`]): the run can be continued under the same ID, and its
+/// next request settles that boundary from them as a restart would: completes it, or, when a
+/// first request had started and its outcome is unknown, is refused and sends nothing again.
+/// Safe for a run that never used the SDK. For a run that only stopped for a restart, nothing
 /// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {
+    end_run(run_id, End::Terminal);
+}
+
+/// The run's thread was deleted: as [`release_run`], and nothing of the run stays.
+pub fn forget_run(run_id: &str) {
+    end_run(run_id, End::Deleted);
+}
+
+fn end_run(run_id: &str, end: End) {
     // Marked before the slot is taken, so that a request that finishes in between and
-    // finds no slot retires its session with the copy.
+    // finds no slot retires its session with the copy. A deletion is never weakened by a
+    // terminal mark that came first.
     ended()
-        .get_or_insert_with(HashSet::new)
-        .insert(run_id.to_owned());
+        .get_or_insert_with(HashMap::new)
+        .entry(run_id.to_owned())
+        .and_modify(|marked| {
+            if end == End::Deleted {
+                *marked = End::Deleted;
+            }
+        })
+        .or_insert(end);
     let slot = table().as_mut().and_then(|slots| slots.remove(run_id));
     if slot.is_some() {
-        // The session's own drop removes the copy once its processes are confirmed gone.
+        // The session's own drop ends the copy once its processes are confirmed gone.
         drop(slot);
     } else {
-        if let Some(set) = ended().as_mut() {
-            set.remove(run_id);
-        }
-        remove_run_dir(run_id);
+        let marked = ended()
+            .as_mut()
+            .and_then(|ended| ended.remove(run_id))
+            .unwrap_or(end);
+        end_run_dir(run_id, marked);
     }
 }
 
@@ -819,6 +923,10 @@ pub struct ClosedBoundary {
 pub enum CloseError {
     #[error("{run_id} has a request in flight on its SDK session")]
     Busy { run_id: String },
+    #[error(
+        "the first request of the summary boundary (checkpoint {checkpoint}) of {run_id} had started when the core stopped, and nothing proves whether the model received it: it is not sent again, and the run does not move on"
+    )]
+    FirstRequestUnknown { run_id: String, checkpoint: String },
     #[error("the SDK boundary of {run_id} could not be closed: {source}")]
     Failed {
         run_id: String,
@@ -848,7 +956,7 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
     })?;
     let mut reclaimed = None;
     if let Taken::Session(session) = taken {
-        let Some(key) = session.unsent.clone() else {
+        let Some(key) = session.unsent.as_ref().map(|awaiting| awaiting.key.clone()) else {
             reservation.put(session);
             return Ok(None);
         };
@@ -858,8 +966,16 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
             .await
             .map_err(|error| failed(Box::new(error)))?;
     }
-    let closed = intent::close_unsent(&host.run_dir(run_id), &LinuxProc)
-        .map_err(|error| failed(Box::new(error)))?;
+    let closed =
+        intent::close_unsent(&host.run_dir(run_id), &LinuxProc).map_err(|error| match error {
+            intent::IntentRefusal::FirstRequestUnknown { checkpoint, .. } => {
+                CloseError::FirstRequestUnknown {
+                    run_id: run_id.to_owned(),
+                    checkpoint,
+                }
+            }
+            other => failed(Box::new(other)),
+        })?;
     drop(reservation);
     Ok(closed.map(|intent| ClosedBoundary {
         boundary_id: intent.boundary_id,
@@ -1013,6 +1129,10 @@ pub struct UnsentBoundary {
 pub enum UnsentError {
     #[error("{run_id} has a request in flight on its SDK session")]
     Busy { run_id: String },
+    #[error(
+        "the first request of the summary boundary (checkpoint {checkpoint}) of {run_id} had started when the core stopped, and nothing proves whether the model received it: it is not sent again, and the run does not move on"
+    )]
+    FirstRequestUnknown { run_id: String, checkpoint: String },
     #[error("the SDK boundary record of {run_id} could not be read: {source}")]
     Unreadable {
         run_id: String,
@@ -1027,6 +1147,16 @@ impl PartialEq for UnsentError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Busy { run_id: left }, Self::Busy { run_id: right }) => left == right,
+            (
+                Self::FirstRequestUnknown {
+                    run_id: left,
+                    checkpoint: left_checkpoint,
+                },
+                Self::FirstRequestUnknown {
+                    run_id: right,
+                    checkpoint: right_checkpoint,
+                },
+            ) => left == right && left_checkpoint == right_checkpoint,
             (
                 Self::Unreadable {
                     run_id: left,
@@ -1058,13 +1188,13 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
                 });
             }
             Some(Slot::Idle(session)) => {
-                return Ok(session.unsent.as_ref().map(|key| UnsentBoundary {
+                return Ok(session.unsent.as_ref().map(|awaiting| UnsentBoundary {
                     boundary_id: session
                         .transition
                         .as_ref()
                         .map(|transition| transition.boundary_id.clone())
                         .unwrap_or_default(),
-                    checkpoint: key.checkpoint.clone(),
+                    checkpoint: awaiting.key.checkpoint.clone(),
                 }));
             }
             None => {}
@@ -1081,8 +1211,27 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
         run_id: run_id.to_owned(),
         source: Box::new(error),
     })?;
-    Ok(record.map(|intent| UnsentBoundary {
-        boundary_id: intent.boundary_id,
-        checkpoint: intent.key.checkpoint,
+    if let Some(intent) = record {
+        return Ok(Some(UnsentBoundary {
+            boundary_id: intent.boundary_id,
+            checkpoint: intent.key.checkpoint,
+        }));
+    }
+    let unreadable = |error: intent::IntentRefusal| UnsentError::Unreadable {
+        run_id: run_id.to_owned(),
+        source: Box::new(error),
+    };
+    let Some((boundary_id, awaiting)) = intent::awaiting_of(&run_dir).map_err(unreadable)? else {
+        return Ok(None);
+    };
+    if awaiting.sent {
+        return Err(UnsentError::FirstRequestUnknown {
+            run_id: run_id.to_owned(),
+            checkpoint: awaiting.key.checkpoint,
+        });
+    }
+    Ok(Some(UnsentBoundary {
+        boundary_id,
+        checkpoint: awaiting.key.checkpoint,
     }))
 }

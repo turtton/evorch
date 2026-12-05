@@ -131,6 +131,12 @@ pub(super) struct Binding {
     /// without one has its copy in the run's own `config/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    /// The session took the run over at a summary boundary and holds no history yet: it has not
+    /// been sent the boundary's first request, or that send had started (see [`Awaiting`]). Saved
+    /// in the write that names the session and cleared by the first save after its answer; a
+    /// record without one (every record before this field) is read as awaiting nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<super::intent::Awaiting>,
 }
 
 /// How a session was continued across a boundary.
@@ -239,6 +245,12 @@ pub(super) enum Cause {
     /// Calls of the last step have no result on the host (or only some): the host's
     /// outcome-unknown handling owns them.
     OutcomeUnknown,
+    /// The boundary's first request had started when the core stopped, and nothing says whether
+    /// the model received it.
+    FirstRequestUnknown,
+    /// The record names a session that was started for the boundary's first request and not
+    /// sent it: it is started again by the request itself, never resumed.
+    AwaitingFirstRequest,
     /// The host's results do not line up with the batch the record names.
     BatchMismatch(BatchFault),
     /// No unanswered call and no confirmed SDK position either: nothing explains it.
@@ -361,6 +373,7 @@ const RECOVER_NEW_RUN: &str = "this run cannot continue on the Claude Agent SDK 
 const RECOVER_VERSION: &str = "run it under the build and bundle that started it, or start a new run or thread; no session is handed to another version or account.";
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
+const RECOVER_FIRST_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. The checkpoint stays committed and no tool was run again.";
 const RECOVER_COMPLETED: &str = "no summary continuation is connected in this build.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
@@ -460,7 +473,15 @@ impl Binding {
         evidence: &Evidence<'_>,
         transcript: impl FnOnce() -> Transcript,
     ) -> Result<Resume, Refusal> {
-        self.check_ownership(now)?;
+        self.check_ownership(now.run_id, now.own_pid, now.holder_alive)?;
+        if let Some(awaiting) = self.awaiting.as_ref() {
+            // A session that awaits the boundary's first request holds no history to resume.
+            return Err(if awaiting.sent {
+                self.first_request_unknown(awaiting)
+            } else {
+                self.awaiting_first_request(awaiting)
+            });
+        }
         let contents: Vec<String> = evidence
             .conversation
             .iter()
@@ -527,29 +548,31 @@ impl Binding {
 
     /// Whose record this is, and whether another core still owns it. Nothing else can be
     /// trusted when this fails, so it ends the judgement at once.
-    fn check_ownership(&self, now: &Current<'_>) -> Result<(), Refusal> {
+    fn check_ownership(
+        &self,
+        run_id: &str,
+        own_pid: u32,
+        holder_alive: &(dyn Fn(u32) -> bool + Sync),
+    ) -> Result<(), Refusal> {
         let run = &self.run_id;
         if self.format != BINDING_FORMAT {
             return Err(refuse(
                 Cause::OtherFormat,
                 format!(
                     "The session record of {} has format {}, this build reads {BINDING_FORMAT}.",
-                    now.run_id, self.format
+                    run_id, self.format
                 ),
                 RECOVER_VERSION,
             ));
         }
-        if *run != now.run_id {
+        if run != run_id {
             return Err(refuse(
                 Cause::OtherRun,
-                format!(
-                    "The session record belongs to {run}, not to {}.",
-                    now.run_id
-                ),
+                format!("The session record belongs to {run}, not to {}.", run_id),
                 RECOVER_NEW_RUN,
             ));
         }
-        if self.holder != 0 && self.holder != now.own_pid && (now.holder_alive)(self.holder) {
+        if self.holder != 0 && self.holder != own_pid && holder_alive(self.holder) {
             return Err(refuse(
                 Cause::ForeignHolder,
                 format!(
@@ -619,6 +642,52 @@ impl Binding {
             ));
         }
         found
+    }
+
+    /// A record whose session awaits the boundary's first request: whose it is, and whether
+    /// that request had started. A session that was not sent it holds no history and is started
+    /// again (the caller's); one whose send had started has an unknown outcome and is refused.
+    /// The target the next request has is the request's own: profile, account and settings may
+    /// have changed since, and that is not a reason to refuse here.
+    ///
+    /// # Errors
+    /// Another core owns the record, or the first request had started.
+    pub(super) fn judge_awaiting(
+        &self,
+        run_id: &str,
+        own_pid: u32,
+        holder_alive: &(dyn Fn(u32) -> bool + Sync),
+    ) -> Result<Option<super::intent::Awaiting>, Refusal> {
+        let Some(awaiting) = self.awaiting.clone() else {
+            return Ok(None);
+        };
+        self.check_ownership(run_id, own_pid, holder_alive)?;
+        if awaiting.sent {
+            return Err(self.first_request_unknown(&awaiting));
+        }
+        Ok(Some(awaiting))
+    }
+
+    fn first_request_unknown(&self, awaiting: &super::intent::Awaiting) -> Refusal {
+        refuse(
+            Cause::FirstRequestUnknown,
+            format!(
+                "{} stopped after the first request of its summary boundary (checkpoint {}) had started; nothing proves whether the model received it, so it is not sent again, to this session or to another.",
+                self.run_id, awaiting.key.checkpoint
+            ),
+            RECOVER_FIRST_REQUEST,
+        )
+    }
+
+    fn awaiting_first_request(&self, awaiting: &super::intent::Awaiting) -> Refusal {
+        refuse(
+            Cause::AwaitingFirstRequest,
+            format!(
+                "{} has a session that was started for its summary boundary (checkpoint {}) and holds no history; it is not resumed.",
+                self.run_id, awaiting.key.checkpoint
+            ),
+            RECOVER_FIRST_REQUEST,
+        )
     }
 
     fn outcome_unknown(&self) -> Refusal {
@@ -939,9 +1008,18 @@ pub(super) fn missing_record(run_id: &str) -> Refusal {
     )
 }
 
+/// How a run's directory is ended: see [`RunDir::reclaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum End {
+    /// The run reached a terminal phase and may be continued under the same ID.
+    Terminal,
+    /// The run's thread was deleted: nothing of it stays.
+    Deleted,
+}
+
 /// The persistent directory of one run: the transcript copy (`config/`) and the
 /// binding. It outlives the core process and the live session; only the end of the run
-/// or the deletion of its thread removes it.
+/// (see [`RunDir::reclaim`]) or the deletion of its thread removes it.
 #[derive(Debug, Clone)]
 pub(super) struct RunDir(pub PathBuf);
 
@@ -1013,6 +1091,73 @@ impl RunDir {
         let bytes = serde_json::to_vec_pretty(binding).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, self.0.join(BINDING_FILE))
+    }
+
+    /// Replaces the record atomically and durably: a reader sees the old record or the new one,
+    /// and a crash that follows this write finds it on disk. For a record whose absence after a
+    /// crash would make the next start unsafe (a first request about to be written).
+    pub(super) fn write_durable(&self, binding: &Binding) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let tmp = self.0.join(format!("{BINDING_FILE}.tmp"));
+        let bytes = serde_json::to_vec_pretty(binding).map_err(std::io::Error::other)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, self.0.join(BINDING_FILE))?;
+        std::fs::File::open(&self.0)?.sync_all()
+    }
+
+    /// Ends a run's directory. A run that is deleted (its thread is gone) leaves nothing.
+    ///
+    /// A run that only ended (it can be continued under the same ID) never has a summary
+    /// boundary classified here: whether a boundary is unfinished, was refused for certain or has
+    /// an unknown outcome is decided by the run's next request, from the records a restart finds.
+    /// So the two records that decision reads, `binding.json` and `intent.json`, stay byte for
+    /// byte when any of these holds: a boundary record exists, the session record says a session
+    /// awaits its first request (started or not), or the session record cannot be read (nothing
+    /// is removed then). A boundary session whose first request was answered awaits nothing and
+    /// is as finished as any run. Everything else (the transcript copy and the scratch
+    /// directories) goes with the processes; with none of those holding, the whole directory
+    /// goes.
+    ///
+    /// # Errors
+    /// What could not be read or removed.
+    pub(super) fn reclaim(&self, end: End) -> std::io::Result<()> {
+        if end == End::Deleted {
+            return self.remove();
+        }
+        let boundary_record = match std::fs::metadata(self.0.join(super::intent::INTENT_FILE)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        let unfinished = match self.read() {
+            Ok(Some(binding)) => binding.awaiting.is_some(),
+            Ok(None) => false,
+            Err(refusal) => return Err(std::io::Error::other(refusal.to_string())),
+        };
+        if !(boundary_record || unfinished) {
+            return self.remove();
+        }
+        let entries = match std::fs::read_dir(&self.0) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == BINDING_FILE || name == super::intent::INTENT_FILE {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes the copy and the record. A missing directory is already done.
@@ -1321,6 +1466,7 @@ mod tests {
             holder: 0,
             transition: None,
             home: None,
+            awaiting: None,
         }
     }
 
@@ -2010,6 +2156,284 @@ mod tests {
         let mut other = settled();
         other.run_id = "run-2".into();
         assert_eq!(cause(judge_plain(&other, conversation)), Cause::OtherRun);
+    }
+
+    // Given: a record whose session awaits the boundary's first request, not started and
+    //        started, held by a live foreign core in one case
+    // When: it is judged for a resume, and for the restart of the awaiting session
+    // Then: it is never resumed: a started send is its own cause (the outcome is unknown, the
+    //       owner's check comes first), a send not started is its own cause, a record of the
+    //       restart's own judgement is returned only for the one not started, and a live
+    //       foreign owner ends every judgement first
+    #[test]
+    fn a_session_that_awaits_its_first_request_is_never_resumed() {
+        let v = versions();
+        let conversation = &history()[..2];
+        let awaiting = |sent: bool| crate::provider::claude_agent_sdk::intent::Awaiting {
+            key: crate::provider::claude_agent_sdk::intent::IntentKey::of("ckpt", &[], &[]),
+            tree: crate::provider::claude_agent_sdk::intent::TreeRecord::of(None),
+            sent,
+        };
+        let record = |sent: bool| Binding {
+            awaiting: Some(awaiting(sent)),
+            ..settled()
+        };
+        assert_eq!(
+            cause(judge_plain(&record(true), conversation)),
+            Cause::FirstRequestUnknown
+        );
+        assert_eq!(
+            cause(judge_plain(&record(false), conversation)),
+            Cause::AwaitingFirstRequest
+        );
+        let alive = |pid: u32| pid == 77;
+        let foreign = Binding {
+            holder: 77,
+            ..record(true)
+        };
+        assert_eq!(
+            cause(judged(
+                &foreign,
+                &now(&v, &alive),
+                conversation,
+                None,
+                Transcript::Found(confirmed())
+            )),
+            Cause::ForeignHolder
+        );
+        assert_eq!(
+            record(false)
+                .judge_awaiting("run-1", 10, &|_| false)
+                .unwrap(),
+            Some(awaiting(false))
+        );
+        assert_eq!(
+            settled().judge_awaiting("run-1", 10, &|_| false).unwrap(),
+            None
+        );
+        let refused = record(true)
+            .judge_awaiting("run-1", 10, &|_| false)
+            .unwrap_err();
+        assert_eq!(refused.cause, Cause::FirstRequestUnknown);
+        let refused = foreign.judge_awaiting("run-1", 10, &alive).unwrap_err();
+        assert_eq!(refused.cause, Cause::ForeignHolder);
+        let other_run = Binding {
+            run_id: "run-2".into(),
+            ..record(false)
+        };
+        let refused = other_run
+            .judge_awaiting("run-1", 10, &|_| false)
+            .unwrap_err();
+        assert_eq!(
+            refused.cause,
+            Cause::OtherRun,
+            "the request's run is checked"
+        );
+        let other_format = Binding {
+            format: BINDING_FORMAT + 1,
+            ..record(false)
+        };
+        let refused = other_format
+            .judge_awaiting("run-1", 10, &|_| false)
+            .unwrap_err();
+        assert_eq!(refused.cause, Cause::OtherFormat);
+    }
+
+    // Given: a run's directory with a transcript copy, scratch directories and temporary files,
+    //        and each state a run can end in, one row at a time: no records; a plain finished
+    //        record; a record that awaits a first request, not started and started; a boundary
+    //        record with and without a session record; a record of a boundary session whose first
+    //        first and its second turn; and a record that cannot be read
+    // When: the run ends as a terminal run (it can be continued) and as a deleted one
+    // Then: for each row the expected outcome is written out here: a boundary that is not
+    //       finished keeps `binding.json` and `intent.json` byte for byte (what a restart would
+    //       find, to be settled by the next request) and nothing else; a finished run, or none,
+    //       leaves nothing; an unreadable record removes nothing and says so; a deletion leaves
+    //       nothing in every row; ending again changes nothing
+    #[test]
+    fn a_terminal_run_keeps_the_records_of_an_unfinished_boundary_and_nothing_else() {
+        use crate::provider::claude_agent_sdk::intent::{Awaiting, IntentKey, TreeRecord};
+        let awaiting = |sent: bool| Awaiting {
+            key: IntentKey::of("ckpt", &[], &[]),
+            tree: TreeRecord::of(None),
+            sent,
+        };
+        let boundary_session = |turns: u64| {
+            let mut record = settled();
+            record.turns = turns;
+            record.transition = Some(Transition {
+                boundary_id: "boundary-1".into(),
+                method: Method::HostSummary,
+                reasons: vec!["compaction".into()],
+                old_build: None,
+                new_build: None,
+                old_catalog: None,
+                new_catalog: None,
+                old_catalog_digest: "cat".into(),
+                new_catalog_digest: "cat".into(),
+                session_id: "session-b".into(),
+                host_messages: 0,
+                sdk_entries: None,
+                member: None,
+                old_model: None,
+                new_model: None,
+                old_system_digest: None,
+                new_system_digest: None,
+                replaced: None,
+                checkpoint: Some("ckpt".into()),
+            });
+            record
+        };
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Outcome {
+            Gone,
+            Kept,
+            Unreadable,
+        }
+        const INTENT: &[u8] = b"{\"opaque\": \"never read by the end of a run\"}";
+        type Row = (
+            &'static str,
+            Option<Binding>,
+            bool,
+            Option<&'static str>,
+            Outcome,
+        );
+        let rows: Vec<Row> = vec![
+            ("no records", None, false, None, Outcome::Gone),
+            (
+                "a finished record",
+                Some(settled()),
+                false,
+                None,
+                Outcome::Gone,
+            ),
+            (
+                "awaiting, not started",
+                Some(Binding {
+                    awaiting: Some(awaiting(false)),
+                    ..settled()
+                }),
+                false,
+                None,
+                Outcome::Kept,
+            ),
+            (
+                "awaiting, started",
+                Some(Binding {
+                    awaiting: Some(awaiting(true)),
+                    ..settled()
+                }),
+                false,
+                None,
+                Outcome::Kept,
+            ),
+            (
+                "a boundary record beside the old session's record",
+                Some(settled()),
+                true,
+                None,
+                Outcome::Kept,
+            ),
+            ("a boundary record alone", None, true, None, Outcome::Kept),
+            (
+                "a boundary session whose first request was answered",
+                Some(boundary_session(1)),
+                false,
+                None,
+                Outcome::Gone,
+            ),
+            (
+                "an unreadable record",
+                None,
+                false,
+                Some("not json"),
+                Outcome::Unreadable,
+            ),
+            (
+                "an unreadable record beside a boundary record",
+                None,
+                true,
+                Some("not json"),
+                Outcome::Unreadable,
+            ),
+        ];
+        let make = |record: Option<&Binding>, intent: bool, raw: Option<&str>| {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = RunDir(temp.path().join("run"));
+            std::fs::create_dir_all(dir.0.join("config/projects")).unwrap();
+            std::fs::create_dir_all(dir.0.join("stage/session-b")).unwrap();
+            std::fs::write(dir.0.join("config/projects/t.jsonl"), b"{}").unwrap();
+            std::fs::write(dir.0.join("binding.json.tmp"), b"x").unwrap();
+            std::fs::write(dir.0.join("intent.json.tmp"), b"x").unwrap();
+            if let Some(record) = record {
+                dir.write(record).unwrap();
+            }
+            if let Some(raw) = raw {
+                std::fs::write(dir.0.join(BINDING_FILE), raw).unwrap();
+            }
+            if intent {
+                std::fs::write(dir.0.join("intent.json"), INTENT).unwrap();
+            }
+            (temp, dir)
+        };
+        let names = |dir: &RunDir| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        let bytes = |dir: &RunDir, name: &str| std::fs::read(dir.0.join(name)).ok();
+        for (name, record, intent, raw, expected) in rows {
+            let (_temp, dir) = make(record.as_ref(), intent, raw);
+            let (binding_before, intent_before) =
+                (bytes(&dir, BINDING_FILE), bytes(&dir, "intent.json"));
+            let before = names(&dir);
+            let ended = dir.reclaim(End::Terminal);
+            match expected {
+                Outcome::Gone => {
+                    ended.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert!(!dir.0.exists(), "{name}: nothing is left");
+                }
+                Outcome::Kept => {
+                    ended.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let mut wanted: Vec<String> = [
+                        binding_before.as_ref().map(|_| BINDING_FILE),
+                        intent_before.as_ref().map(|_| "intent.json"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned)
+                    .collect();
+                    wanted.sort();
+                    assert_eq!(
+                        names(&dir),
+                        wanted,
+                        "{name}: the two records and nothing else"
+                    );
+                    assert_eq!(bytes(&dir, BINDING_FILE), binding_before, "{name}: binding");
+                    assert_eq!(bytes(&dir, "intent.json"), intent_before, "{name}: intent");
+                    dir.reclaim(End::Terminal).unwrap();
+                    assert_eq!(bytes(&dir, BINDING_FILE), binding_before, "{name}: again");
+                    assert_eq!(bytes(&dir, "intent.json"), intent_before, "{name}: again");
+                }
+                Outcome::Unreadable => {
+                    assert!(ended.is_err(), "{name}: said so");
+                    assert_eq!(names(&dir), before, "{name}: nothing was removed");
+                    assert_eq!(bytes(&dir, BINDING_FILE), binding_before, "{name}: binding");
+                }
+            }
+            dir.reclaim(End::Deleted).unwrap();
+            assert!(!dir.0.exists(), "{name}: a deleted run leaves nothing");
+            assert!(
+                RunDir(dir.0.clone()).reclaim(End::Terminal).is_ok(),
+                "{name}: gone is done"
+            );
+        }
     }
 
     // Given: a record the host history has fallen behind, and one it no longer matches

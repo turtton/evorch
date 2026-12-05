@@ -78,7 +78,7 @@ impl TombstoneGuard {
 /// does no I/O).
 fn release_deleted_runs<'a>(runs: impl Iterator<Item = &'a String>) {
     for run in runs {
-        providers::provider::release_agent_sdk_run(run);
+        providers::provider::forget_agent_sdk_run(run);
     }
 }
 

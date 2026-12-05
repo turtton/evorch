@@ -287,7 +287,7 @@ impl AutoArchiveCoordinator {
                 // The thread is gone for good: nothing of its runs may stay behind, so the
                 // SDK sessions and copies of those runs end here, outside the writer's seal.
                 for run in &family.runs {
-                    providers::provider::release_agent_sdk_run(run);
+                    providers::provider::forget_agent_sdk_run(run);
                 }
                 self.snapshot(host, None, now, report); // Later snapshots repair failures.
             }

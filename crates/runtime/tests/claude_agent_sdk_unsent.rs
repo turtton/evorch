@@ -17,7 +17,7 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     SummaryBoundaryHost, ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary,
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary, forget_run,
         install_host_services, live_sessions, release_run, run_copy_dir, unsent_boundary,
         wait_retired,
     },
@@ -36,10 +36,11 @@ const TOLERANCE_TOKENS: usize = 32;
 
 struct Rig {
     mock: Mock,
-    client: ClaudeAgentSdkClient,
+    client: std::sync::Arc<ClaudeAgentSdkClient>,
     ledger: SpawnLedger,
     auth: ProviderAuth,
     _dir: test_socket_dir::SplitDir,
+    bus: std::sync::Arc<event_bus::EventBus>,
 }
 
 impl Rig {
@@ -49,8 +50,9 @@ impl Rig {
         let ca = dir.sockets().join("mock-ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();
         let ledger = SpawnLedger::new();
+        let bus = std::sync::Arc::new(event_bus::EventBus::new(1024));
         install_host_services(ledger.clone(), &dir.sockets().join("sdk")).unwrap();
-        let client = ClaudeAgentSdkClient::new(
+        let client = std::sync::Arc::new(ClaudeAgentSdkClient::new(
             SdkSettings {
                 profile: "claude".into(),
                 account_id: OFFLINE_ACCOUNT_ID.into(),
@@ -59,14 +61,15 @@ impl Rig {
                 upstream_addr: mock.addr,
                 upstream_ca: ca,
             },
-            None,
-        );
+            Some(bus.clone()),
+        ));
         Self {
             mock,
             client,
             ledger,
             auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
             _dir: dir,
+            bus,
         }
     }
 
@@ -377,4 +380,620 @@ async fn closing_an_adopted_unsent_boundary_reclaims_its_live_session_and_leaves
     assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
     assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
     assert_eq!(close_unsent_boundary(RUN).await.unwrap(), None);
+}
+
+/// A run that holds an adopted boundary: its first turn answered, a boundary staged and adopted,
+/// and nothing sent to the new session.
+struct Adopted {
+    run_dir: std::path::PathBuf,
+    old_session: String,
+    adopted: String,
+}
+
+async fn adopt_boundary(rig: &Rig) -> Adopted {
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let old_session = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let before = [message(Role::User, "hello"), answered.message];
+    let staged = rig
+        .client
+        .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
+        .await
+        .unwrap();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let adopted = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(adopted, old_session);
+    assert_eq!(rig.mock.requests().len(), 1, "adopting sent nothing");
+    Adopted {
+        run_dir,
+        old_session,
+        adopted,
+    }
+}
+
+/// The wire texts of one request, from the fixture: the checkpoint and the latest input as one
+/// user message.
+fn expected_b_texts() -> [String; 1] {
+    [format!("{CHECKPOINT_TEXT}\n\n{LATEST}")]
+}
+
+// Given: a run whose boundary was adopted and whose core then stopped before B (a planned stop:
+//        the new session ended, the run's copy and record stayed)
+// When: the run's next request (B) is made after the restart
+// Then: the record said, before the restart, that the session awaits the boundary's first
+//       request and had not started it; B reaches a new session (neither the adopted one nor the
+//       old one) exactly once, with the fixture's input; the reclaimed session received nothing;
+//       the record names the same boundary and checkpoint, no second checkpoint or summary is
+//       made, no record of the boundary or of the wait is left; N reuses B; every process ends
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_b_completes_the_same_boundary_on_a_new_session_and_sends_b_once() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    let awaiting = binding(&held.run_dir)["awaiting"].clone();
+    assert_eq!(awaiting["sent"], false, "the record says B was not started");
+    assert_eq!(awaiting["key"]["checkpoint"], "ckpt-1");
+
+    providers::provider::claude_agent_sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(live_sessions(), 0, "the core stopped");
+    // The core's own look at the old tree is what refuses a start while any of it runs; the
+    // test only waits (bounded, on the condition) until the recorded tree is gone, as a restart
+    // takes time after a stop.
+    wait_tree_gone(&binding(&held.run_dir)["awaiting"]["tree"]).await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+    assert_eq!(
+        binding(&held.run_dir)["awaiting"],
+        awaiting,
+        "the stop kept what the record promised"
+    );
+
+    let b_answer = rig
+        .client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 2, "B reached one session, once");
+    assert_eq!(host_texts(&requests[1]), expected_b_texts());
+    let record = binding(&held.run_dir);
+    let new_session = record["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, held.adopted);
+    assert_ne!(new_session, held.old_session);
+    assert_eq!(record["transition"]["boundary_id"], "boundary-1");
+    assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
+    assert!(record.get("awaiting").is_none(), "B was answered: {record}");
+    assert!(!held.run_dir.join("intent.json").exists());
+    assert!(
+        !held.run_dir.join("stage").join(&held.adopted).exists(),
+        "the session that was never sent B was removed"
+    );
+    let listing = expected_listing();
+    let mut expected_wire = listing;
+    expected_wire.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    let mut seen = wire_catalog(&requests[1]);
+    seen.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    assert_eq!(seen, expected_wire, "B carries the host's catalog");
+
+    next_turn_reuses_b(&rig, &held.run_dir, 1, b_answer.message, &new_session).await;
+
+    release_run(RUN);
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose host committed the boundary's checkpoint and whose adoption failed (the
+//        new session could not take the run over: its record could not be written), so the
+//        run's record is still the old session's
+// When: the failure is gone and the run's next request (B) is made
+// Then: the boundary's record survived the failure; B reaches a new session once, with the
+//       fixture's input, though the old session was a completed one that could have been resumed;
+//       the checkpoint is not made again (no request but B reached the model); the record names
+//       the boundary and no record of it is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_adoption_failed_is_completed_by_the_next_request() {
+    let rig = Rig::new().await;
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let old_session = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let before = [message(Role::User, "hello"), answered.message];
+    let staged = rig
+        .client
+        .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
+        .await
+        .unwrap();
+    let blocker = run_dir.join("binding.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let refused = staged.adopt("boundary-1", "ckpt-1");
+    assert!(refused.is_err(), "the new session could not take the run");
+    assert!(
+        run_dir.join("intent.json").exists(),
+        "the committed boundary is still recorded"
+    );
+    assert_eq!(binding(&run_dir)["session_id"], old_session);
+    std::fs::remove_dir(&blocker).unwrap();
+    rig.settle().await;
+
+    let b_answer = rig
+        .client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 2, "only B reached the model");
+    assert_eq!(host_texts(&requests[1]), expected_b_texts());
+    let record = binding(&run_dir);
+    assert_ne!(record["session_id"], old_session);
+    assert_eq!(record["transition"]["boundary_id"], "boundary-1");
+    assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
+    assert!(record.get("awaiting").is_none(), "{record}");
+    assert!(!run_dir.join("intent.json").exists());
+    let new_session = record["session_id"].as_str().unwrap().to_owned();
+    next_turn_reuses_b(&rig, &run_dir, 1, b_answer.message, &new_session).await;
+
+    release_run(RUN);
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose boundary was adopted, whose B was started (the model has the request but
+//        its answer is held), and whose core then stopped without an answer (the request is
+//        abandoned; the run's record stays), and a neighbour run on the same client
+// When: the run's next request is made, with the same conversation
+// Then: the record said B had started, before anything could answer it; the run is refused with
+//       a typed reason that names the boundary and says nothing is sent again; no request
+//       reached the model after B (not a second B, to this session or to a new one); no new
+//       session was started; the neighbour run's request is answered
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_that_stopped_after_b_started_refuses_the_run_and_sends_nothing_again() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    rig.mock.hold_response(2);
+    let client = rig.client.clone();
+    let auth = rig.auth.clone();
+    let b = after_checkpoint(MODEL);
+    let in_flight = tokio::spawn(async move { client.send(&auth, &b).await });
+    rig.mock.wait_requests(2).await;
+    let record = binding(&held.run_dir);
+    assert_eq!(
+        record["awaiting"]["sent"], true,
+        "the record was durable before B could be answered: {record}"
+    );
+    assert_eq!(record["session_id"], held.adopted);
+    in_flight.abort();
+    let _ = in_flight.await;
+    wait_retired().await;
+
+    let refusal = rig
+        .client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .expect_err("a run whose B has an unknown outcome is not sent again");
+    let text = refusal.to_string();
+    assert!(
+        text.contains("ckpt-1") && text.contains("nothing proves"),
+        "{text}"
+    );
+    assert_eq!(rig.mock.requests().len(), 2, "B was not sent again");
+    assert_eq!(
+        binding(&held.run_dir)["awaiting"]["sent"],
+        true,
+        "the record is left as it is"
+    );
+    assert_eq!(live_sessions(), 0, "no new session was started for it");
+
+    let mut neighbour = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hi")],
+    );
+    neighbour.observation = Some(ObservationContext {
+        run_id: "f2-neighbour".into(),
+        ..Default::default()
+    });
+    rig.mock.release();
+    rig.client.send(&rig.auth, &neighbour).await.unwrap();
+    assert_eq!(rig.mock.requests().len(), 3, "the neighbour was answered");
+
+    release_run(RUN);
+    release_run("f2-neighbour");
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose boundary was adopted and whose B was answered, but whose record could not
+//        be saved afterwards
+// When: B is answered, and then the run's next turn (N) is made once the failure is gone
+// Then: B's answer was delivered to the host; the record on disk still says B had started (it is
+//       never read as "not sent"); N is answered on the same session, reuses B's input, and its
+//       save replaces the record, which no longer says the boundary awaits anything
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_b_whose_record_could_not_be_saved_leaves_the_started_mark_until_a_save_succeeds()
+ {
+    let rig = Rig::new().await;
+    let mut audit = rig.bus.subscribe();
+    let held = adopt_boundary(&rig).await;
+    rig.mock.hold_response(2);
+    let client = rig.client.clone();
+    let auth = rig.auth.clone();
+    let b = after_checkpoint(MODEL);
+    let in_flight = tokio::spawn(async move { client.send(&auth, &b).await });
+    rig.mock.wait_requests(2).await;
+    let blocker = held.run_dir.join("binding.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    rig.mock.release();
+    let b_answer = in_flight.await.unwrap().expect("B's answer is delivered");
+    assert_eq!(
+        binding(&held.run_dir)["awaiting"]["sent"],
+        true,
+        "the failed save left the started mark"
+    );
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    let unsaved: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+                    && diagnostic.severity == event_bus::DiagnosticSeverity::Warning =>
+            {
+                Some(diagnostic)
+            }
+            _ => None,
+        })
+        .collect();
+    let [notice] = unsaved.as_slice() else {
+        panic!("one warning for the unsaved record, apart from the notice: {unsaved:?}");
+    };
+    assert_eq!(notice.severity, event_bus::DiagnosticSeverity::Warning);
+    assert_eq!(notice.run_id.as_deref(), Some(RUN));
+    for part in [
+        "boundary-1",
+        "ckpt-1",
+        held.adopted.as_str(),
+        "not durably complete",
+    ] {
+        assert!(notice.detail.contains(part), "{part}: {}", notice.detail);
+    }
+    for request in rig.mock.requests() {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for part in ["boundary-1", "not durably complete"] {
+            assert!(!wire.contains(part), "{part} reached the model");
+        }
+    }
+    std::fs::remove_dir(&blocker).unwrap();
+
+    next_turn_reuses_b(&rig, &held.run_dir, 1, b_answer.message, &held.adopted).await;
+    let record = binding(&held.run_dir);
+    assert_eq!(record["session_id"], held.adopted);
+    assert!(record.get("awaiting").is_none(), "{record}");
+
+    release_run(RUN);
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+/// Waits until every process of a recorded tree (`{pid, start}` pairs, as the record keeps them)
+/// is gone or a zombie: the condition, not a fixed delay, with a bound that fails the test.
+async fn wait_tree_gone(tree: &Value) {
+    fn procs(tree: &Value) -> Vec<(u64, u64)> {
+        let mut found = Vec::new();
+        let mut visit = |value: &Value| {
+            if let (Some(pid), Some(start)) = (value["pid"].as_u64(), value["start"].as_u64()) {
+                found.push((pid, start));
+            }
+        };
+        visit(&tree["root"]);
+        visit(&tree["init"]);
+        tree["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .for_each(visit);
+        found
+    }
+    fn running(pid: u64, start: u64) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            return false;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        fields.first() != Some(&"Z") && fields.get(19).and_then(|s| s.parse().ok()) == Some(start)
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let all = procs(tree);
+    assert!(!all.is_empty(), "the record names a tree: {tree}");
+    while all.iter().any(|(pid, start)| running(*pid, *start)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the recorded tree is still running: {tree}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+// Given: a run whose boundary was adopted, whose B is open (sent, held unanswered)
+// When: the run ends (a terminal phase) while B is open, the abandoned request is dropped, and
+//       later the run's thread is deleted
+// Then: ending the run left exactly the record, which still says B had started (nothing else of
+//       the directory, no process); a request of the same run is refused for it and nothing is
+//       sent again; deleting the thread removes the record, and then nothing is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_while_b_is_open_keeps_only_the_started_mark_until_its_thread_is_deleted() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    rig.mock.hold_response(2);
+    let client = rig.client.clone();
+    let auth = rig.auth.clone();
+    let b = after_checkpoint(MODEL);
+    let in_flight = tokio::spawn(async move { client.send(&auth, &b).await });
+    rig.mock.wait_requests(2).await;
+
+    release_run(RUN);
+    in_flight.abort();
+    let _ = in_flight.await;
+    wait_retired().await;
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&held.run_dir),
+        ["binding.json"],
+        "only the record stays"
+    );
+    assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], true);
+    assert_eq!(live_sessions(), 0);
+
+    let refusal = rig
+        .client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .expect_err("the continued run is refused for the record");
+    assert!(refusal.to_string().contains("nothing proves"), "{refusal}");
+    assert_eq!(rig.mock.requests().len(), 2, "nothing was sent again");
+
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!held.run_dir.exists(), "a deleted run keeps nothing");
+    rig.mock.release();
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+/// N, the next normal turn after B on the session that took the run over: B's whole input is
+/// reused, checked twice and independently of each other: by the mock's input-derived cache
+/// (within the counting tolerance) and by the host's own prefix (what the model was shown of
+/// the earlier turns is the same on both wires, from the two recorded requests). The tool
+/// catalog of both wires and the MCP listing the new session's CLI was given are compared with
+/// the host's own tool specs, never with anything the product converted.
+async fn next_turn_reuses_b(
+    rig: &Rig,
+    run_dir: &std::path::Path,
+    b_index: usize,
+    b_answer: Message,
+    session: &str,
+) {
+    let mut next = after_checkpoint(MODEL);
+    next.messages.push(b_answer);
+    next.messages.push(message(Role::User, "and the next turn"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), b_index + 2, "N is one request");
+    let (b, n) = (&requests[b_index], &requests[b_index + 1]);
+    assert_eq!(host_continuity_broken(b, n), None, "the host prefix holds");
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= b.prompt_bytes,
+        "N reused {} of {} bytes of B",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert!(
+        n.message_count > b.message_count,
+        "N appends to B's history"
+    );
+    let listing = expected_listing();
+    let mut expected_wire = listing.clone();
+    expected_wire.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    for (name, request) in [("B", b), ("N", n)] {
+        let mut seen = wire_catalog(request);
+        seen.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+        assert_eq!(seen, expected_wire, "{name} carries the host's catalog");
+    }
+    assert_eq!(binding(run_dir)["session_id"], session);
+    let session_dir = run_dir.join("stage").join(session);
+    let lists = mcp_lists(&session_dir);
+    assert!(!lists.is_empty(), "the session's CLI listed the tools");
+    for list in &lists {
+        assert_eq!(
+            list,
+            &Value::Array(listing.clone()),
+            "same tools, same order"
+        );
+    }
+    let calls = std::fs::read_to_string(session_dir.join("config/evorch-observer/mcp-calls.jsonl"))
+        .unwrap_or_default();
+    assert!(calls.trim().is_empty(), "no tool was called: {calls}");
+}
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A run whose host committed the boundary's checkpoint and whose adoption failed (a directory
+/// stands where the record's temporary file goes), with the blocker still in place.
+async fn committed_unadopted(rig: &Rig) -> (std::path::PathBuf, String, std::path::PathBuf) {
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let old_session = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let before = [message(Role::User, "hello"), answered.message];
+    let staged = rig
+        .client
+        .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
+        .await
+        .unwrap();
+    let blocker = run_dir.join("binding.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(staged.adopt("boundary-1", "ckpt-1").is_err());
+    (run_dir, old_session, blocker)
+}
+
+// Given: a run whose adopted boundary has not been sent B, the run ending as a terminal run (it
+//        can be continued under the same ID), and then its next request (B)
+// When: the run ends and B is requested
+// Then: ending left `binding.json` (it says B awaits, not started) byte for byte and nothing
+//       else (no copy, no scratch directory, no process); B reaches a new session once, as the fixture writes it;
+//       no record of the boundary is left afterwards
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ended_before_b_keeps_its_record_and_is_sent_b_once_when_continued() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    let binding_before = std::fs::read(held.run_dir.join("binding.json")).unwrap();
+    release_run(RUN);
+    wait_retired().await;
+    assert_eq!(
+        names_in(&held.run_dir),
+        ["binding.json"],
+        "the record that says B awaits (not started) is the one that stays"
+    );
+    assert_eq!(
+        std::fs::read(held.run_dir.join("binding.json")).unwrap(),
+        binding_before
+    );
+    assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], false);
+    assert_eq!(live_sessions(), 0);
+    wait_tree_gone(&binding(&held.run_dir)["awaiting"]["tree"]).await;
+
+    let b_answer = rig
+        .client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 2, "B reached the model once");
+    assert_eq!(host_texts(&requests[1]), expected_b_texts());
+    let record = binding(&held.run_dir);
+    let new_session = record["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, held.adopted);
+    assert_ne!(new_session, held.old_session);
+    assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
+    assert!(record.get("awaiting").is_none(), "{record}");
+    assert!(!held.run_dir.join("intent.json").exists());
+    next_turn_reuses_b(&rig, &held.run_dir, 1, b_answer.message, &new_session).await;
+    release_run(RUN);
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose host committed the boundary's checkpoint and whose adoption failed, the run
+//        then ending as a terminal run with the failure still in place
+// When: the run ends, and later B is requested, first while the record cannot be written and then
+//       once it can
+// Then: ending left the two records byte for byte (the old session's record and the boundary's);
+//       the request with the unwritable record sent nothing and left both records as they were;
+//       the next request reached the model once with B as the fixture writes it, from the same
+//       checkpoint (no other request), and no record of the boundary is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_boundary_that_was_not_adopted_survives_the_end_of_the_run_and_a_blocked_start_sends_nothing()
+ {
+    let rig = Rig::new().await;
+    let (run_dir, old_session, blocker) = committed_unadopted(&rig).await;
+    std::fs::remove_dir(&blocker).unwrap();
+    let (binding_before, intent_before) = (
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        std::fs::read(run_dir.join("intent.json")).unwrap(),
+    );
+    release_run(RUN);
+    wait_retired().await;
+    assert_eq!(names_in(&run_dir), ["binding.json", "intent.json"]);
+    assert_eq!(
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        binding_before
+    );
+    assert_eq!(
+        std::fs::read(run_dir.join("intent.json")).unwrap(),
+        intent_before
+    );
+
+    std::fs::create_dir(&blocker).unwrap();
+    let refused = rig.client.send(&rig.auth, &after_checkpoint(MODEL)).await;
+    assert!(
+        refused.is_err(),
+        "a start whose record cannot be written is refused"
+    );
+    assert_eq!(rig.mock.requests().len(), 1, "nothing was sent");
+    wait_retired().await;
+    assert_eq!(
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        binding_before
+    );
+    assert_eq!(
+        std::fs::read(run_dir.join("intent.json")).unwrap(),
+        intent_before
+    );
+
+    std::fs::remove_dir(&blocker).unwrap();
+    rig.client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 2, "only B reached the model");
+    assert_eq!(host_texts(&requests[1]), expected_b_texts());
+    let record = binding(&run_dir);
+    assert_ne!(record["session_id"], old_session);
+    assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
+    assert!(!run_dir.join("intent.json").exists());
+    release_run(RUN);
+    rig.settle().await;
+}
+
+// Given: a boundary record whose session record is gone (a run directory with `intent.json`
+//        alone), and a request for the run
+// When: the request is made
+// Then: it is refused and nothing reaches the model; no session is started afresh and both the
+//       record and the directory stay
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_record_without_its_session_record_refuses_the_run_and_starts_nothing() {
+    let rig = Rig::new().await;
+    let (run_dir, _old_session, blocker) = committed_unadopted(&rig).await;
+    std::fs::remove_dir(&blocker).unwrap();
+    release_run(RUN);
+    wait_retired().await;
+    std::fs::remove_file(run_dir.join("binding.json")).unwrap();
+    let intent_before = std::fs::read(run_dir.join("intent.json")).unwrap();
+    let refused = rig.client.send(&rig.auth, &after_checkpoint(MODEL)).await;
+    assert!(refused.is_err(), "refused, not started afresh");
+    assert_eq!(rig.mock.requests().len(), 1, "nothing reached the model");
+    wait_retired().await;
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(names_in(&run_dir), ["intent.json"]);
+    assert_eq!(
+        std::fs::read(run_dir.join("intent.json")).unwrap(),
+        intent_before
+    );
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!run_dir.exists());
+    rig.settle().await;
 }

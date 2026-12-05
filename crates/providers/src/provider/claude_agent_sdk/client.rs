@@ -576,12 +576,20 @@ async fn drive(
 ) {
     observer.emit_started();
     match run_step(&step, taken, &mut observer, &tx).await {
-        Ok((mut session, response)) => {
+        Ok((mut session, response, first_request)) => {
             if !response.usage_reported {
                 observer.mark_usage_missing();
             }
             observer.emit_completed(&response.usage, response.finish_reason.clone());
-            persist(&mut session, true);
+            if let Err(error) = persist(&mut session, true)
+                && first_request
+            {
+                // The answer is the host's and is delivered, never asked for again; what is
+                // left on disk still says the first request had started, so a restart before
+                // the next save refuses this run instead of sending it again. The boundary is
+                // not durably complete, and the lead and the user are told so.
+                report_boundary_record_not_saved(&step, &session, &error);
+            }
             // Idle again before the host sees the response, so its next request
             // finds the session in its place.
             reservation.put(session);
@@ -605,18 +613,18 @@ async fn drive(
 /// Records the position both sides have just confirmed. A failure is logged, not
 /// fatal to the step that already ran: the older record on disk then names a position
 /// the host is past, and a resume from it is refused instead of guessing.
-fn persist(session: &mut RunSession, reread: bool) {
+fn persist(session: &mut RunSession, reread: bool) -> std::io::Result<()> {
     if reread {
         session.sdk = confirm_position(session);
     }
     let binding = session.binding(std::process::id());
-    if let Err(error) = session.record_dir().write(&binding) {
+    session.record_dir().write(&binding).inspect_err(|error| {
         tracing::warn!(
             %error,
             run = %binding.run_id,
             "the Claude Agent SDK session record could not be saved; the run cannot be resumed after a restart"
         );
-    }
+    })
 }
 
 /// The SDK position to record for the step the host has just confirmed. A position is
@@ -670,7 +678,7 @@ async fn run_step(
     taken: Taken,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
-) -> Result<(Box<RunSession>, ChatResponse), StepFailure> {
+) -> Result<(Box<RunSession>, ChatResponse, bool), StepFailure> {
     let catalog = convert::catalog_of(&step.tools);
     let catalog_digest = convert::catalog_digest(&step.tools);
     if step.system.trim().is_empty() {
@@ -744,7 +752,17 @@ async fn run_step(
     };
     // From here the session is written to: the boundary's first request (B) is under way, and a
     // failure that is not a confirmed refusal leaves its outcome unknown.
-    let unsent = session.unsent.take();
+    let unsent = match session.begin_first_request() {
+        Ok(unsent) => unsent,
+        Err(refusal) => {
+            let error = unavailable(format!(
+                "{} could not record that its summary boundary's first request is about to be sent, so nothing was sent: {refusal}",
+                step.run_id
+            ));
+            return Err(untouched(error, session));
+        }
+    };
+    let first_request = unsent.is_some();
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
     let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
@@ -803,7 +821,8 @@ async fn run_step(
         .push(convert::content_digest(&done.response.message));
     session.pending = done.calls;
     session.confirmed = done.confirmed;
-    Ok((session, done.response))
+    session.started = None;
+    Ok((session, done.response, first_request))
 }
 
 fn has_tool_result(message: &crate::Message) -> bool {
@@ -848,7 +867,7 @@ async fn reclaim_for_target(
     session: Box<RunSession>,
     conversation: &[&crate::Message],
 ) -> Result<(), StepFailure> {
-    let Some(key) = session.unsent.clone() else {
+    let Some(key) = session.unsent.as_ref().map(|awaiting| awaiting.key.clone()) else {
         return Ok(());
     };
     if !key.covers_projection(conversation) {
@@ -909,6 +928,38 @@ async fn after_refusal(
         );
     }
     failure
+}
+
+/// The first request of a summary boundary was answered, but the session record that would say
+/// so could not be saved: the boundary is not durably complete. A diagnostic event (never part
+/// of anything the model reads) names the boundary, the checkpoint, the session and what a
+/// restart will do, so that the lead and the user see it apart from a boundary that completed.
+fn report_boundary_record_not_saved(step: &Step, session: &RunSession, error: &std::io::Error) {
+    let Some(bus) = step.event_bus.as_ref() else {
+        return;
+    };
+    let (boundary, checkpoint) = session
+        .transition
+        .as_ref()
+        .map(|transition| {
+            (
+                transition.boundary_id.as_str(),
+                transition.checkpoint.as_deref().unwrap_or(""),
+            )
+        })
+        .unwrap_or_default();
+    bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+        source: "providers.claude_agent_sdk".into(),
+        severity: event_bus::DiagnosticSeverity::Warning,
+        code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+        detail: format!(
+            "boundary {boundary} of {} (checkpoint {checkpoint}) is not durably complete: session {} was answered its first request, but its session record could not be saved ({error}). The answer was delivered and the run goes on; until a later save succeeds, a restart stops this run because the record says the request had started (the outcome is then unknown), and nothing is sent again",
+            step.run_id, session.identity.session_id
+        ),
+        run_id: Some(step.run_id.clone()),
+        thread_id: None,
+        call_id: None,
+    }));
 }
 
 /// A warning for the user: a diagnostic event, never part of anything the model reads.
@@ -1011,6 +1062,23 @@ async fn open_session(
     })?;
     let run_dir = host.run_dir(&step.run_id);
     let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
+    // A boundary's record without the session record it belongs to cannot be settled or
+    // completed: the run is refused, never started afresh (a boundary's first request has no
+    // history in it, so a fresh session would send it as if nothing had happened).
+    if record.is_none()
+        && let Some(orphan) = run_dir
+            .read_intent()
+            .map_err(|refusal| intent_error(step, &refusal))?
+    {
+        return Err(intent_error(
+            step,
+            &intent::IntentRefusal::Mismatch {
+                held: orphan.key.checkpoint,
+                detail: "the run's session record is gone while its boundary record remains"
+                    .to_owned(),
+            },
+        ));
+    }
     // A boundary that began to replace this run's session and did not finish: no new launch
     // (this resume included) goes on before what it recorded of the old tree is seen gone, and
     // a session that was stopped with calls waiting is not resumed at all. The one record that
@@ -1025,7 +1093,7 @@ async fn open_session(
         },
     )
     .map_err(|refusal| intent_error(step, &refusal))?;
-    if let intent::Settled::Held(held) = settled {
+    if let intent::Settled::Held(intent) | intent::Settled::Committed(intent) = settled {
         return start_unsent(
             step,
             catalog,
@@ -1033,7 +1101,7 @@ async fn open_session(
             system_digest,
             &run_dir,
             record.as_ref(),
-            *held,
+            *intent,
         )
         .await;
     }
@@ -1043,6 +1111,39 @@ async fn open_session(
         }
         return start_session(step, catalog, catalog_digest, system_digest, Launch::Fresh).await;
     };
+    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    if let Some(awaiting) = binding
+        .judge_awaiting(&step.run_id, std::process::id(), &alive)
+        .map_err(|refusal| refused(step, refusal))?
+    {
+        // The session that was started for the boundary's first request was not sent it; this
+        // request is that request, on a new session from the same checkpoint.
+        intent::restart_awaiting(&awaiting, &LinuxProc, conversation)
+            .map_err(|refusal| intent_error(step, &refusal))?;
+        let boundary_id = binding
+            .transition
+            .as_ref()
+            .map(|transition| transition.boundary_id.clone())
+            .unwrap_or_default();
+        let intent = intent::Intent::new(
+            &binding.run_id,
+            &boundary_id,
+            awaiting.key,
+            Some((&binding.session_id, &[], false)),
+            awaiting.tree,
+            true,
+        );
+        return start_unsent(
+            step,
+            catalog,
+            catalog_digest,
+            system_digest,
+            &run_dir,
+            Some(&binding),
+            intent,
+        )
+        .await;
+    }
     let shapes: Vec<String> = conversation.iter().map(|m| convert::shape(m)).collect();
     let contents: Vec<String> = conversation
         .iter()
@@ -1157,7 +1258,7 @@ async fn open_session(
         session.transition = Some(transition);
     }
     // Ownership moves to this core as soon as the session is up.
-    persist(&mut session, false);
+    let _ = persist(&mut session, false);
     Ok(session)
 }
 
@@ -1185,22 +1286,43 @@ async fn start_unsent(
             step.run_id
         ))
     };
-    let transition = binding
+    let named = binding
         .and_then(|binding| binding.transition.as_ref())
         .filter(|transition| {
             transition.method == store::Method::HostSummary
                 && transition.boundary_id == intent.boundary_id
-        })
-        .ok_or_else(|| mismatch("the run's session record does not name the boundary"))?;
-    let checkpoint = transition
-        .checkpoint
-        .clone()
-        .unwrap_or_else(|| intent.key.checkpoint.clone());
-    let reclaimed = intent.old_session.clone().unwrap_or_default();
-    let replaced = hub::Replaced {
-        session_id: transition.replaced.clone(),
-        catalog_digest: Some(transition.old_catalog_digest.clone()),
-        event_bus: step.event_bus.clone(),
+        });
+    let (checkpoint, reclaimed, replaced) = if let Some(transition) = named {
+        (
+            transition
+                .checkpoint
+                .clone()
+                .unwrap_or_else(|| intent.key.checkpoint.clone()),
+            Some(intent.old_session.clone().unwrap_or_default()),
+            hub::Replaced {
+                session_id: transition.replaced.clone(),
+                catalog_digest: Some(transition.old_catalog_digest.clone()),
+                event_bus: step.event_bus.clone(),
+            },
+        )
+    } else {
+        // The host committed the checkpoint and the record is still the stopped old session's:
+        // it is the one replaced, and nothing was reclaimed.
+        let old = binding
+            .filter(|binding| {
+                intent.old_session.as_deref() == Some(binding.session_id.as_str())
+                    && intent.old_pending == binding.pending
+            })
+            .ok_or_else(|| mismatch("the run's session record does not name the boundary"))?;
+        (
+            intent.key.checkpoint.clone(),
+            None,
+            hub::Replaced {
+                session_id: Some(old.session_id.clone()),
+                catalog_digest: Some(old.catalog_digest.clone()),
+                event_bus: step.event_bus.clone(),
+            },
+        )
     };
     let active = ActiveHome::Known(binding.and_then(|binding| binding.home.clone()));
     let launchable = preflight(step)?;
@@ -1222,7 +1344,7 @@ async fn start_unsent(
             boundary_id: &boundary_id,
             checkpoint: &checkpoint,
             key: Some(key),
-            reclaimed: Some(&reclaimed),
+            reclaimed: reclaimed.as_deref(),
         },
         Some(intent::IntentGuard::new(run_dir.clone(), intent, true)),
     )
@@ -1475,6 +1597,17 @@ async fn stage(
                         replaced.catalog_digest =
                             binding.map(|binding| binding.catalog_digest.clone());
                         held = Some(intent::IntentGuard::new(run_dir.clone(), *intent, true));
+                    }
+                    Ok(intent::Settled::Committed(committed)) => {
+                        // Only a request is settled to a committed boundary; a restage never is.
+                        return Err(intent_error(
+                            step,
+                            &intent::IntentRefusal::Mismatch {
+                                held: committed.key.checkpoint.clone(),
+                                detail: "a boundary already committed by the host cannot be staged again"
+                                    .to_owned(),
+                            },
+                        ));
                     }
                     Ok(intent::Settled::Clear | intent::Settled::Dropped) => {}
                 }

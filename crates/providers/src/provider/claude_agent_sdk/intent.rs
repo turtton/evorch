@@ -24,7 +24,7 @@ use super::{
 };
 
 const INTENT_FORMAT: u32 = 2;
-const INTENT_FILE: &str = "intent.json";
+pub(super) const INTENT_FILE: &str = "intent.json";
 
 /// A process of the host: PID and start time, so that a reused PID is another process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +145,22 @@ impl IntentKey {
     }
 }
 
+/// A session that took the run over at a summary boundary and holds no history: it has not been
+/// sent the boundary's first request (B), or B's send was started and its outcome is not known.
+/// It is kept in the run's session record, in the same write that names the session, so that
+/// the record that says which session holds the run also says what that session was promised.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Awaiting {
+    /// The boundary's identity: the checkpoint and the projection the session starts from.
+    pub key: IntentKey,
+    /// The session's own processes as they were when it took the run over: a core that reads
+    /// the record again after a restart has lost its pin on the namespace init, so a new
+    /// session is started only if every recorded process is observed not to run.
+    pub tree: TreeRecord,
+    /// B's send was started: the record was made durable before the first byte was written.
+    /// What was written and not answered has an unknown outcome; it is never sent again.
+    pub sent: bool,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Intent {
     format: u32,
@@ -265,6 +281,13 @@ pub(super) enum IntentRefusal {
     },
     #[error("the boundary asked for is not the unfinished one (checkpoint {held}): {detail}")]
     Mismatch { held: String, detail: String },
+    #[error(
+        "the first request of boundary {boundary_id} (checkpoint {checkpoint}) had started when the core stopped, and nothing proves whether the model received it: it is not sent again"
+    )]
+    FirstRequestUnknown {
+        boundary_id: String,
+        checkpoint: String,
+    },
 }
 
 fn listed(procs: &[Proc]) -> String {
@@ -437,6 +460,11 @@ pub(super) enum Settled {
     /// The boundary is held: the old session was stopped with calls waiting, and only this
     /// boundary completes the run.
     Held(Box<Intent>),
+    /// The host committed this boundary's checkpoint (the conversation starts from the projection
+    /// the record names) and the run's own session record is still the old session's: the new
+    /// session never took the run over. The boundary is completed for this request, on a new
+    /// session, without summarizing again.
+    Committed(Box<Intent>),
 }
 
 /// Settles an unsettled boundary before the run is launched again, by a request or a restage.
@@ -466,6 +494,20 @@ pub(super) fn settle(
             tracing::warn!(%error, "the record of a completed boundary could not be removed");
         }
         return Ok(Settled::Clear);
+    }
+    if let Purpose::Request { after } = purpose
+        && !intent.unsent
+        && intent.key.covers_projection(after)
+    {
+        // The host replaced the history with this boundary's checkpoint, so the old session
+        // cannot be resumed (it holds the history that was replaced); what is left is the
+        // boundary's own completion, on a session that takes the run over now.
+        if binding.is_some_and(|record| {
+            intent.old_session.as_deref() == Some(record.session_id.as_str())
+                && intent.old_pending == record.pending
+        }) {
+            return Ok(Settled::Committed(Box::new(intent)));
+        }
     }
     if intent.resumable {
         run_dir
@@ -588,6 +630,26 @@ pub(super) fn pending_unsent(run_dir: &RunDir) -> Result<Option<Intent>, IntentR
     Ok((!took_over(&binding, &intent)).then_some(intent))
 }
 
+/// The boundary the run's session record says its session awaits the first request of, and
+/// whether that request had started. Nothing is changed.
+///
+/// # Errors
+/// The record cannot be read.
+pub(super) fn awaiting_of(run_dir: &RunDir) -> Result<Option<(String, Awaiting)>, IntentRefusal> {
+    let Some(binding) = run_dir.read().map_err(|error| {
+        IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+    })?
+    else {
+        return Ok(None);
+    };
+    let boundary_id = binding
+        .transition
+        .as_ref()
+        .map(|transition| transition.boundary_id.clone())
+        .unwrap_or_default();
+    Ok(binding.awaiting.map(|awaiting| (boundary_id, awaiting)))
+}
+
 /// Removes the run's own copy when its unsent boundary was reclaimed and its old tree is seen
 /// gone; the copy of a run that went on is kept, and only the stale record goes. Returns the
 /// record when the copy was removed.
@@ -599,7 +661,7 @@ pub(super) fn close_unsent(
     source: &dyn ProcSource,
 ) -> Result<Option<Intent>, IntentRefusal> {
     let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
-        return Ok(None);
+        return close_awaiting(run_dir, source);
     };
     confirm_gone(source, &intent.tree)?;
     let binding = binding_of_unsent(run_dir, &intent)?;
@@ -607,12 +669,111 @@ pub(super) fn close_unsent(
         run_dir
             .clear_intent()
             .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
-        return Ok(None);
+        return close_awaiting(run_dir, source);
     }
     run_dir
         .remove()
         .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
     Ok(Some(intent))
+}
+
+/// The run holds no record of a reclaimed boundary, but its session record names a session that
+/// took the run over and awaits the first request (a restart found it so). Closing is as for a
+/// reclaimed one once its processes are seen gone. A send that had started is not closed over: it
+/// has an unknown outcome and the run does not go on elsewhere.
+fn close_awaiting(
+    run_dir: &RunDir,
+    source: &dyn ProcSource,
+) -> Result<Option<Intent>, IntentRefusal> {
+    let Some(binding) = run_dir.read().map_err(|error| {
+        IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(awaiting) = binding.awaiting.clone() else {
+        return Ok(None);
+    };
+    let boundary_id = binding
+        .transition
+        .as_ref()
+        .map(|transition| transition.boundary_id.clone())
+        .unwrap_or_default();
+    if awaiting.sent {
+        return Err(IntentRefusal::FirstRequestUnknown {
+            boundary_id,
+            checkpoint: awaiting.key.checkpoint,
+        });
+    }
+    confirm_gone(source, &awaiting.tree)?;
+    run_dir
+        .remove()
+        .map_err(|error| IntentRefusal::NotRemoved(Cause::new(error)))?;
+    Ok(Some(Intent::new(
+        &binding.run_id,
+        &boundary_id,
+        awaiting.key,
+        Some((&binding.session_id, &[], false)),
+        awaiting.tree,
+        true,
+    )))
+}
+
+/// Records, durably, that B's send is about to begin: the run's session record is read, held to
+/// be the one that names `session_id` and awaits the first request as `expected`, and written
+/// again with the send marked as started. Nothing is written to the session before this
+/// returns; if it does not, nothing was sent and the session still awaits the request.
+///
+/// # Errors
+/// The record cannot be read, is gone, is not the awaiting one, or cannot be saved durably.
+pub(super) fn begin_first_request(
+    run_dir: &RunDir,
+    session_id: &str,
+    expected: &Awaiting,
+) -> Result<(), IntentRefusal> {
+    let mismatch = |detail: &str| IntentRefusal::Mismatch {
+        held: expected.key.checkpoint.clone(),
+        detail: detail.to_owned(),
+    };
+    let mut binding = run_dir
+        .read()
+        .map_err(|error| {
+            IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+        })?
+        .ok_or_else(|| mismatch("the run's session record is gone"))?;
+    if binding.session_id != session_id || binding.awaiting.as_ref() != Some(expected) {
+        return Err(mismatch(
+            "the run's session record is not the one that awaits the boundary's first request",
+        ));
+    }
+    binding.awaiting = Some(Awaiting {
+        sent: true,
+        ..expected.clone()
+    });
+    run_dir
+        .write_durable(&binding)
+        .map_err(|error| IntentRefusal::NotSaved(Cause::new(error)))
+}
+
+/// A session that awaited the boundary's first request is found again after a restart: it is
+/// started again only on a tree observed not to run, and only for a conversation that still
+/// starts from the projection it was started from.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn restart_awaiting(
+    awaiting: &Awaiting,
+    source: &dyn ProcSource,
+    conversation: &[&crate::Message],
+) -> Result<(), IntentRefusal> {
+    confirm_gone(source, &awaiting.tree)?;
+    if !awaiting.key.covers_projection(conversation) {
+        return Err(IntentRefusal::Mismatch {
+            held: awaiting.key.checkpoint.clone(),
+            detail: "the conversation no longer starts from the projection the boundary's session was started from".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Who removes or keeps the record of a boundary as its candidate's fate is decided. Dropped
@@ -651,6 +812,13 @@ impl IntentGuard {
         if let Err(error) = self.run_dir.write_intent(&self.intent) {
             tracing::warn!(%error, "the boundary record could not be refreshed");
         }
+    }
+
+    /// The boundary's checkpoint is committed but no session took the run over: the record
+    /// stays, whatever the old copy was, because the old copy holds the history the checkpoint
+    /// replaced and the run goes on only by completing the boundary.
+    pub(super) fn keep_committed(mut self) {
+        self.done = true;
     }
 
     /// The candidate took the run over: the boundary is complete.

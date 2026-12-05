@@ -28,3 +28,13 @@ pub fn release_agent_sdk_run(run_id: &str) {
     #[cfg(not(target_os = "linux"))]
     let _ = run_id;
 }
+
+/// A run's thread was deleted: as [`release_agent_sdk_run`], and nothing of the run stays,
+/// not even the record that keeps a terminal run from sending again a first request whose
+/// outcome is unknown.
+pub fn forget_agent_sdk_run(run_id: &str) {
+    #[cfg(target_os = "linux")]
+    claude_agent_sdk::forget_run(run_id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = run_id;
+}
