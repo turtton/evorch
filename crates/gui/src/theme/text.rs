@@ -40,3 +40,31 @@ pub fn muted(text: impl Into<String>) -> RichText {
 pub fn badge(text: impl Into<String>) -> RichText {
     medium(text).size(FONT_BADGE).color(palette().TEXT)
 }
+
+/// The width of the widest text a changing number can make, so that what sits beside it can
+/// stay where it is while the number grows. Each template stands for one shape of the text,
+/// with `#` for a digit; the widest digit of the font is put in its place.
+pub fn widest_number_width(ctx: &egui::Context, font: &egui::FontId, templates: &[&str]) -> f32 {
+    ctx.fonts_mut(|fonts| {
+        let digit = ('0'..='9')
+            .max_by(|a, b| {
+                fonts
+                    .glyph_width(font, *a)
+                    .total_cmp(&fonts.glyph_width(font, *b))
+            })
+            .unwrap_or('0');
+        templates
+            .iter()
+            .map(|template| {
+                let text = template
+                    .chars()
+                    .map(|c| if c == '#' { digit } else { c })
+                    .collect::<String>();
+                fonts
+                    .layout_no_wrap(text, font.clone(), egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            })
+            .fold(0.0, f32::max)
+    })
+}

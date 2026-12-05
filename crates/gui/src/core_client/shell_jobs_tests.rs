@@ -402,6 +402,109 @@ fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut
         );
     }
 }
+// Given: a running job with a long command and a clock moved across the places where the
+//        observed time gains a digit or a unit
+// Then: the command starts at the same place and keeps the same room in a wide and in a narrow
+//       panel, and the status and the time stay whole; a job that is no longer running keeps its
+//       time right before the command
+#[test]
+fn a_running_rows_command_does_not_move_with_the_observed_time() {
+    use crate::theme::style::{ThemePreset, visuals_for};
+    let (clock, now) = fake_clock();
+    let start = *now.lock().unwrap();
+    let mut catalog = JobCatalog::with_clock(clock);
+    let mut live = job("run", "live", ShellJobState::Running);
+    live.command = Some("cargo build --workspace --all-targets --release && cargo test".into());
+    catalog.insert(live.clone());
+    let key = key("run", "live");
+    let times = [
+        (400, "seen 400ms"),
+        (999, "seen 999ms"),
+        (1_000, "seen 1.0s"),
+        (9_900, "seen 9.9s"),
+        (10_000, "seen 10.0s"),
+        (59_900, "seen 59.9s"),
+        (60_000, "seen 1m"),
+        (65_000, "seen 1m 5s"),
+        (3_599_000, "seen 59m 59s"),
+        (3_600_000, "seen 1h"),
+        (86_399_000, "seen 23h 59m"),
+    ];
+    let thread = ThreadId::new("thread").unwrap();
+    let catalog = std::sync::Arc::new(catalog);
+    let mut moved = Vec::new();
+    for width in [460.0, 220.0] {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(width, 300.0))
+            .build_ui_state(
+                {
+                    let catalog = catalog.clone();
+                    let thread = thread.clone();
+                    move |ui, panel: &mut ShellJobsPanel| panel.render(ui, Some(&thread), &catalog)
+                },
+                ShellJobsPanel::default(),
+            );
+        let ctx = harness.ctx.clone();
+        let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+        let visuals = visuals_for(ThemePreset::Graphite);
+        let palette = ThemePreset::Graphite.palette();
+        let mut rows = Vec::new();
+        for (ms, text) in times {
+            *now.lock().unwrap() = start + Duration::from_millis(ms);
+            harness.run();
+            if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+                let name = format!("shell_panel_running_{width}_{}.png", text.replace(' ', "_"));
+                harness
+                    .render()
+                    .unwrap()
+                    .save(std::path::Path::new(&dir).join(name))
+                    .unwrap();
+            }
+            let row = Row::layout(
+                &ctx,
+                &font,
+                &|tone| tone_color(&palette, &visuals, tone),
+                egui::Color32::WHITE,
+                &live,
+                catalog.duration(&key),
+                width - 16.0,
+            );
+            assert_eq!(row.seen.rows[0].row.text(), text);
+            assert!(
+                row.tail.is_some() && row.fixed_width() <= width - 16.0,
+                "{text}: status and time do not fit at {width}"
+            );
+            rows.push((
+                text,
+                row.tail_offset(),
+                row.tail.as_ref().map(|tail| tail.size().x),
+                row.height(),
+            ));
+        }
+        let first = rows[0];
+        for row in &rows {
+            if (row.1, row.2, row.3) != (first.1, first.2, first.3) {
+                moved.push(format!("width {width}: at {} against {}", row.0, first.0));
+            }
+        }
+        let mut done = live.clone();
+        done.state = ShellJobState::Completed;
+        let ended = Row::layout(
+            &ctx,
+            &font,
+            &|tone| tone_color(&palette, &visuals, tone),
+            egui::Color32::WHITE,
+            &done,
+            Some(Duration::from_millis(400)),
+            width - 16.0,
+        );
+        assert!(
+            ended.seen_slot == ended.seen.size().x,
+            "a job that ended is given no more room than its time takes"
+        );
+    }
+    assert!(moved.is_empty(), "the command moved:\n{}", moved.join("\n"));
+}
 /// WCAG-style contrast ratio between two opaque colours.
 fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
     let lum = |c: egui::Color32| {

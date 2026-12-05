@@ -19,7 +19,7 @@ use crate::core_client::tool_activity::{LiveTool, Outcome, format_time, is_timed
 use crate::panes::pull_request_widgets::candidate_offer;
 use crate::panes::transcript_widgets::{code_block, diff_block};
 use crate::theme::icons;
-use crate::theme::text::muted;
+use crate::theme::text::{muted, widest_number_width};
 use crate::theme::tokens::*;
 use crate::theme::widgets::soft_frame;
 
@@ -206,7 +206,11 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
             }
             if let Some(time) = head.time {
                 let time = muted(format_time(time)).size(FONT_SMALL);
-                ui.add(Label::new(time).selectable(false));
+                if head.outcome == Outcome::Running {
+                    running_time(ui, time);
+                } else {
+                    ui.add(Label::new(time).selectable(false));
+                }
             }
             if let Some(summary) = head.summary {
                 let summary = muted(summary).size(FONT_SMALL).monospace();
@@ -215,6 +219,22 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
         });
     });
     ui.is_rect_visible(row.response.rect)
+}
+
+/// The time of a running call, right-aligned in a space as wide as its widest form (`59.9s`,
+/// `59m 59s`, `23h 59m`), so the text left of it does not move as it gains a digit or a unit.
+/// It takes no more than what is left of the header.
+fn running_time(ui: &mut Ui, time: RichText) {
+    let font = egui::FontId::proportional(FONT_SMALL);
+    let widest = widest_number_width(ui.ctx(), &font, &["##.#s", "##m ##s", "##h ##m"]);
+    let width = widest.min(ui.available_width());
+    ui.scope_builder(
+        UiBuilder::new().layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.set_width(width);
+            ui.add(Label::new(time).selectable(false));
+        },
+    );
 }
 
 pub(super) fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {

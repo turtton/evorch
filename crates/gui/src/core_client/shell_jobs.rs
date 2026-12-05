@@ -182,6 +182,8 @@ const ROW_GAP: f32 = 8.0;
 struct Row {
     status: std::sync::Arc<egui::Galley>,
     seen: std::sync::Arc<egui::Galley>,
+    /// The width the observed time is given; the command starts after it.
+    seen_slot: f32,
     tail: Option<std::sync::Arc<egui::Galley>>,
     label: String,
 }
@@ -205,7 +207,19 @@ impl Row {
         };
         let status = layout(status, status_color(tone));
         let seen = layout(seen, text_color);
-        let left = width - 2.0 * ROW_PAD - status.size().x - seen.size().x - 2.0 * ROW_GAP;
+        // A running job's time keeps growing: it is given room for the widest form it has
+        // before a day, so the command beside it stays where it is.
+        let seen_slot = if job.state == ShellJobState::Running {
+            let widest = crate::theme::text::widest_number_width(
+                ctx,
+                font,
+                &["seen ###ms", "seen ##.#s", "seen ##m ##s", "seen ##h ##m"],
+            );
+            widest.max(seen.size().x)
+        } else {
+            seen.size().x
+        };
+        let left = width - 2.0 * ROW_PAD - status.size().x - seen_slot - 2.0 * ROW_GAP;
         let tail = (left > 0.0).then(|| {
             let mut job = egui::text::LayoutJob::simple_singleline(tail, font.clone(), text_color);
             job.wrap = egui::text::TextWrapping::truncate_at_width(left);
@@ -214,14 +228,19 @@ impl Row {
         Self {
             status,
             seen,
+            seen_slot,
             tail,
             label,
         }
     }
+    /// Where the command starts, from the left edge of the row.
+    fn tail_offset(&self) -> f32 {
+        ROW_PAD + self.status.size().x + ROW_GAP + self.seen_slot + ROW_GAP
+    }
     /// Width the status and time need, without the elided rest.
     #[cfg(test)]
     fn fixed_width(&self) -> f32 {
-        2.0 * ROW_PAD + self.status.size().x + self.seen.size().x + 2.0 * ROW_GAP
+        2.0 * ROW_PAD + self.status.size().x + self.seen_slot + 2.0 * ROW_GAP
     }
     fn height(&self) -> f32 {
         self.status.size().y
@@ -230,10 +249,18 @@ impl Row {
         let painter = painter.with_clip_rect(rect);
         let mut x = rect.left() + ROW_PAD;
         let galleys = [Some(&self.status), Some(&self.seen), self.tail.as_ref()];
-        for galley in galleys.into_iter().flatten() {
+        for (index, galley) in galleys.into_iter().enumerate() {
+            let Some(galley) = galley else {
+                continue;
+            };
             let y = rect.center().y - galley.size().y / 2.0;
             painter.galley(egui::pos2(x, y), galley.clone(), egui::Color32::PLACEHOLDER);
-            x += galley.size().x + ROW_GAP;
+            let used = if index == 1 {
+                self.seen_slot
+            } else {
+                galley.size().x
+            };
+            x += used + ROW_GAP;
         }
     }
 }
