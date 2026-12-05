@@ -826,9 +826,9 @@ async fn open_session(
         });
     }
     if let (true, Some(boundary)) = (resume.member_changed, step.boundary.as_ref()) {
-        // A member switch that comes with a carried catalog change is one boundary: the record
-        // keeps what the catalog change named and adds the member's.
-        let base = carried.take();
+        debug_assert!(carried.is_none());
+        // The judgement never lets a member switch carry a catalog change, so nothing is
+        // carried here and the record names the member's change alone.
         carried = Some(store::Transition {
             boundary_id: boundary.id().to_owned(),
             method: store::Method::ResumeNewMember,
@@ -837,10 +837,10 @@ async fn open_session(
                 .iter()
                 .map(|fact| fact.kind().as_str().to_owned())
                 .collect(),
-            old_build: base.as_ref().and_then(|t| t.old_build.clone()),
-            new_build: base.as_ref().and_then(|t| t.new_build.clone()),
-            old_catalog: base.as_ref().and_then(|t| t.old_catalog.clone()),
-            new_catalog: base.as_ref().and_then(|t| t.new_catalog.clone()),
+            old_build: None,
+            new_build: None,
+            old_catalog: None,
+            new_catalog: None,
             old_catalog_digest: binding.catalog_digest.clone(),
             new_catalog_digest: catalog_digest.to_owned(),
             session_id: binding.session_id.clone(),

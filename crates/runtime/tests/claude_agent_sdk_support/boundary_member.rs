@@ -9,8 +9,8 @@
 //! run's own confirmed copy under the new member's model and frozen instructions, on the same
 //! SDK session ID and without a `/model` command. A mid-turn fallback does not stand in for it.
 use super::{
-    Executed, MODEL, PROFILE, READ, Rig, bundle_dir, compose_model, config_with, host_tools, mock,
-    sdk_profile_on, until_phase,
+    Executed, HOST_TOOL_DESCRIPTION, MODEL, PROFILE, READ, Rig, compose_model, config_with,
+    host_tool_schema, host_tools, mock, observed_bundle_dir, sdk_profile_on, until_phase,
 };
 use event_bus::{AgentRunPhase, EventBus, EventKind, ProviderEvent, ToolEvent};
 use providers::provider::claude_agent_sdk::install_host_services;
@@ -60,6 +60,118 @@ fn preset_blocks(request: &mock::Recorded, marker: &str) -> Vec<String> {
         .collect()
 }
 
+/// What the bridge's MCP server recorded in the run's copy (observing bundle): every
+/// `tools/list` reply, every `tools/call` received and every response sent, oldest first.
+struct McpSeen {
+    lists: Vec<Value>,
+    calls: Vec<Value>,
+    responses: Vec<Value>,
+}
+
+impl McpSeen {
+    fn read(rig: &Rig, run: runtime::RunId) -> Self {
+        let dir = rig
+            .copy_of(run)
+            .expect("the run's copy exists")
+            .join("config/evorch-observer");
+        let lines = |file: &str| -> Vec<Value> {
+            std::fs::read_to_string(dir.join(file))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        Self {
+            lists: lines("tools-list.jsonl")
+                .into_iter()
+                .map(|list| list["tools"].clone())
+                .collect(),
+            calls: lines("mcp-calls.jsonl"),
+            responses: lines("mcp-responses.jsonl"),
+        }
+    }
+}
+
+/// A message as the host owns it, in one comparable line: its role and its blocks without the
+/// SDK's own reminders and cache markers.
+fn render(message: &Value) -> String {
+    let owned = continuity::host_blocks(message);
+    let text = |block: &Value| {
+        block["text"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_end()
+            .to_owned()
+    };
+    let blocks: Vec<String> = owned["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| match block["type"].as_str().unwrap() {
+            "text" => format!("text:{}", text(block)),
+            "tool_use" => format!(
+                "tool_use:{}:{}:{}",
+                block["id"].as_str().unwrap(),
+                block["name"].as_str().unwrap(),
+                block["input"]
+            ),
+            "tool_result" => format!(
+                "tool_result:{}:{}",
+                block["tool_use_id"].as_str().unwrap(),
+                block["content"]
+                    .as_array()
+                    .map(|inner| inner.iter().map(text).collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_else(|| text(&json!({"text": block["content"]})))
+            ),
+            other => format!("{other}:?"),
+        })
+        .collect();
+    format!("{}|{}", owned["role"].as_str().unwrap(), blocks.join(";"))
+}
+
+fn rendered(request: &mock::Recorded) -> Vec<String> {
+    request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(render)
+        .collect()
+}
+
+/// Why `next` does not keep what the host owns of `previous`, if it does not: the instructions,
+/// the ordered tool catalog, and every earlier message as a prefix of the next request.
+fn prefix_broken(previous: &mock::Recorded, next: &mock::Recorded) -> Option<String> {
+    let system = |request: &mock::Recorded| -> Vec<String> {
+        request.body["system"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .filter(|text| !text.starts_with("x-anthropic-billing-header"))
+            .map(str::to_owned)
+            .collect()
+    };
+    for request in [previous, next] {
+        let hidden = continuity::dropped_texts(request);
+        let host_strings = ["P1-", "call-tool", "contents of fixture"];
+        if hidden
+            .iter()
+            .any(|text| host_strings.iter().any(|host| text.contains(host)))
+        {
+            return Some("host content sits in a reminder the comparison drops".into());
+        }
+    }
+    if system(previous) != system(next) {
+        return Some("the instructions changed".into());
+    }
+    if continuity::catalog(previous) != continuity::catalog(next) {
+        return Some("the tool catalog changed".into());
+    }
+    let (before, after) = (rendered(previous), rendered(next));
+    (after.len() <= before.len() || after[..before.len()] != before[..])
+        .then(|| "an earlier message is not the same prefix of the next request".into())
+}
+
 fn session_binding(rig: &Rig, run: runtime::RunId) -> Value {
     let copy = rig.copy_of(run).expect("the run's copy exists");
     serde_json::from_slice(&std::fs::read(copy.join("binding.json")).unwrap()).unwrap()
@@ -91,13 +203,13 @@ pub async fn product_member_switch() {
         )
         .unwrap();
     }
-    let mut started = config_with(sdk_profile_on(&mock, ca.clone(), bundle_dir()));
+    let mut started = config_with(sdk_profile_on(&mock, ca.clone(), observed_bundle_dir()));
     configure(
         &mut started,
         &[("worker", SONNET_ENTRY), ("opus", OPUS_ENTRY)],
     );
     // The same profile, account and models; the member the run is pinned to is gone.
-    let mut reconfigured = config_with(sdk_profile_on(&mock, ca, bundle_dir()));
+    let mut reconfigured = config_with(sdk_profile_on(&mock, ca, observed_bundle_dir()));
     configure(&mut reconfigured, &[("opus", OPUS_ENTRY)]);
 
     let live = Arc::new(SwitchableModel::new(
@@ -125,7 +237,7 @@ pub async fn product_member_switch() {
         dir,
         work_base,
         db: None,
-        bundle: bundle_dir(),
+        bundle: observed_bundle_dir(),
     }
     .with_storage();
     let mut phases = rig.bus.subscribe();
@@ -140,7 +252,7 @@ pub async fn product_member_switch() {
         .delegate_chat(
             "p1-member",
             Role::Worker,
-            old_text,
+            old_text.clone(),
             RunConfig {
                 conversation: true,
                 interactive: true,
@@ -154,6 +266,32 @@ pub async fn product_member_switch() {
     assert_eq!(before["model"], MODEL);
     assert!(before["transition"].is_null());
     assert_eq!(rig.mock.requests().len(), 2, "O: the call and its result");
+    // What the host itself says the run is given, before anything moves: the member's frozen
+    // instructions and the tools it offers. The expectations below are built from this and from
+    // the fixture, not from any request the SDK sent.
+    let preview = rig
+        .runtime
+        .preview_base_context(runtime::base_context::BaseContextRequest {
+            conversation: true,
+            ..runtime::base_context::BaseContextRequest::new(Role::Worker)
+        })
+        .await
+        .unwrap();
+    let host_system = preview
+        .sections
+        .iter()
+        .filter(|section| section.kind.in_system_message())
+        .map(|section| section.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(host_system.contains(SONNET_PRESET) && !host_system.contains(OPUS_PRESET));
+    let mcp_before = McpSeen::read(&rig, run);
+    assert_eq!(
+        mcp_before.calls.len(),
+        1,
+        "O's one call: {:#?}",
+        mcp_before.calls
+    );
 
     // The reconfiguration is not a request: nothing reaches the SDK or the model for it.
     live.replace(compose_model(&reconfigured, &rig.bus).expect("the SDK profile composes"));
@@ -298,6 +436,167 @@ pub async fn product_member_switch() {
         f.prompt_bytes
     );
     assert!(f.prompt_bytes > 3000 && n.cached_bytes > 3000);
+
+    // The same continuation, compared on what the host owns instead of on counted bytes: all of
+    // F is the prefix of N, and the instructions and the tool catalog are the same. Only the
+    // SDK's own reminders (and the cache markers) are left out of the comparison.
+    assert_eq!(prefix_broken(f, n), None);
+    assert_eq!(prefix_broken(b, f), None);
+    // The oracle is not vacuous: one changed character of F in N, a changed instruction, or a
+    // lost tool is each caught.
+    let tampered = |from: &str, to: &str| {
+        let mut changed = n.clone();
+        changed.body = serde_json::from_str(&n.body.to_string().replace(from, to)).unwrap();
+        changed
+    };
+    for (from, to) in [
+        (
+            "P1-F-follow-up on the next member",
+            "P1-F-follow-uq on the next member",
+        ),
+        (
+            OPUS_PRESET,
+            "MEMBER-OPUS-INSTRUCTIONS: the second member answers in fulL.",
+        ),
+    ] {
+        assert!(prefix_broken(f, &tampered(from, to)).is_some(), "{from}");
+    }
+    let mut lost_tool = n.clone();
+    lost_tool.body["tools"].as_array_mut().unwrap().pop();
+    assert!(prefix_broken(f, &lost_tool).is_some());
+
+    // What the host owns of every request, expected from the fixture's inputs and results (the
+    // user texts, the tool's output, the mock's replies) and from the host's own account of its
+    // instructions and tools. The wire of O is not the source of any of it.
+    let call = (
+        "toolu_mock1a",
+        format!("mcp__evorch__{READ}"),
+        json!({"path": "fixture"}),
+    );
+    let fixture_history = |upto: usize| -> Vec<String> {
+        let user = |text: &str| format!("user|text:{}", text.trim_end());
+        let all = [
+            user(&old_text),
+            format!("assistant|tool_use:{}:{}:{}", call.0, call.1, call.2),
+            format!("user|tool_result:{}:contents of fixture", call.0),
+            "assistant|text:Mock done after tool results".to_owned(),
+            user(&turns[0].1),
+            format!("assistant|text:Mock reply to message {}", b.message_count),
+            user(&turns[1].1),
+            format!("assistant|text:Mock reply to message {}", f.message_count),
+            user(&turns[2].1),
+        ];
+        all[..upto].to_vec()
+    };
+    for (request, upto) in [(o_call, 1), (o_result, 3), (b, 5), (f, 7), (n, 9)] {
+        assert_eq!(rendered(request), fixture_history(upto));
+    }
+    // The tools the run is offered, by the host's own account of them. The fixture's four host
+    // tools are checked in full against the fixture's description and schema. The runtime's own
+    // tools are normalised by the provider (their listed schema is not the host's byte for
+    // byte), so for those the names are the host's and the definition must not move across turns.
+    let host_names: Vec<String> = preview
+        .tools
+        .iter()
+        .filter(|tool| tool.description == HOST_TOOL_DESCRIPTION)
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert_eq!(host_names.len(), 4, "{host_names:?}");
+    assert!(host_names.iter().any(|name| name == READ));
+    let mut expected_names: Vec<String> = preview
+        .tools
+        .iter()
+        .map(|tool| format!("mcp__evorch__{}", tool.name))
+        .collect();
+    expected_names.sort();
+    assert!(preview.tools.iter().any(|tool| tool.name == READ));
+    let system_of = |request: &mock::Recorded| {
+        let blocks = preset_blocks(request, "MEMBER-");
+        assert_eq!(blocks.len(), 1);
+        blocks[0].clone()
+    };
+    for request in [o_call, o_result] {
+        assert_eq!(system_of(request), host_system);
+    }
+    for request in [b, f, n] {
+        assert_eq!(
+            system_of(request),
+            host_system.replace(SONNET_PRESET, OPUS_PRESET)
+        );
+    }
+    for request in &wire {
+        let sent = request.body["tools"].as_array().unwrap();
+        assert_eq!(
+            sent.iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            expected_names
+        );
+        for name in &host_names {
+            let tool = sent
+                .iter()
+                .find(|tool| tool["name"] == format!("mcp__evorch__{name}"))
+                .unwrap();
+            assert_eq!(tool["description"], HOST_TOOL_DESCRIPTION);
+            assert_eq!(tool["input_schema"], host_tool_schema());
+        }
+    }
+
+    // The bridge's own MCP server, as the observing bundle recorded it: it listed exactly the
+    // host's tools to every session (the old one and the resumed one), received the one call of
+    // O and answered it once with the host's result, and received nothing after the switch.
+    let mcp = McpSeen::read(&rig, run);
+    assert!(
+        mcp.lists.len() >= 2,
+        "both sessions listed: {:#?}",
+        mcp.lists
+    );
+    let host_order: Vec<&str> = preview
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    for list in &mcp.lists {
+        let listed = list.as_array().unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            host_order
+        );
+        for name in &host_names {
+            let tool = listed
+                .iter()
+                .find(|tool| tool["name"] == name.as_str())
+                .unwrap();
+            assert_eq!(tool["description"], HOST_TOOL_DESCRIPTION);
+            assert_eq!(tool["inputSchema"], host_tool_schema());
+        }
+        assert_eq!(
+            list, &mcp.lists[0],
+            "every session was offered the same catalog"
+        );
+    }
+    assert_eq!(mcp.calls, mcp_before.calls, "no callback after the switch");
+    assert_eq!(mcp.calls.len(), 1);
+    assert_eq!(mcp.calls[0]["tool_use_id"], call.0);
+    assert_eq!(mcp.calls[0]["name"], READ);
+    assert_eq!(mcp.calls[0]["input"], call.2);
+    // Only a tools/call result has `content`: the one call of O was answered once, by the
+    // host's own output, and nothing else was answered after the switch.
+    let answers: Vec<_> = mcp
+        .responses
+        .iter()
+        .filter(|response| response["result"].get("content").is_some())
+        .collect();
+    assert_eq!(answers.len(), 1, "{:#?}", mcp.responses);
+    assert!(answers[0]["error"].is_null());
+    assert!(
+        answers[0]["result"]["content"]
+            .to_string()
+            .contains("contents of fixture")
+    );
 
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut phases, run, AgentRunPhase::Stopped).await;

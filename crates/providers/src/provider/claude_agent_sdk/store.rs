@@ -483,11 +483,14 @@ impl Binding {
             Ok(()) => {}
         }
         // A differing catalog that is the only difference, and that the boundary explains, is
-        // carried by the resume itself. With anything else wrong, or without the evidence, it
+        // carried by the resume itself. With anything else wrong, without the evidence, or on a
+        // member switch (which changes the instructions and the model, never the tools), it
         // stays part of the refusal.
-        let catalog_changed = evidence.catalog_change.is_some_and(|change| {
-            self.catalog_digest == change.old && now.catalog_digest == change.new
-        }) && !found.is_empty()
+        let catalog_changed = !member_changed
+            && evidence.catalog_change.is_some_and(|change| {
+                self.catalog_digest == change.old && now.catalog_digest == change.new
+            })
+            && !found.is_empty()
             && found.iter().all(|r| r.cause == Cause::CatalogChanged);
         if catalog_changed {
             found.clear();
@@ -2662,6 +2665,38 @@ mod tests {
                 .unwrap_err()
                 .cause;
         assert_ne!(open_cause, Cause::SettingsChanged);
+    }
+
+    // Given: a record of a completed turn, a request for the next member whose catalog also
+    // differs, and both a member fact and a restart's proof of the catalog change
+    // When: it is judged
+    // Then: it is refused for the catalog: a member switch changes the instructions and the
+    // model only, so the one boundary never carries a tool change as well
+    #[test]
+    fn a_member_switch_does_not_carry_a_catalog_change_with_it() {
+        let alive = |_: u32| false;
+        let v = versions();
+        let conversation = history()[..2].to_vec();
+        let refs: Vec<&Message> = conversation.iter().collect();
+        let member = member_now(&v, &alive);
+        let mut other_catalog = settled();
+        other_catalog.catalog_digest = "other".into();
+        let refusal = other_catalog
+            .judge(
+                &member,
+                &Evidence {
+                    conversation: &refs,
+                    seal: None,
+                    catalog_change: Some(CatalogChange {
+                        old: "other",
+                        new: member.catalog_digest,
+                    }),
+                    member_switch: true,
+                },
+                || Transcript::Found(confirmed()),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.cause, Cause::CatalogChanged);
     }
 
     // Given: a record whose last transition moved the session to another member
