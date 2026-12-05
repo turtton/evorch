@@ -85,9 +85,6 @@ pub(crate) enum ProjectionError {
 pub(super) struct Built {
     pub(super) body: String,
     pub(super) data: SdkProjection,
-    /// Raw messages inside the previous checkpoint's range that were read again: they are
-    /// not part of the visible projection that the compaction's secret check covers.
-    pub(super) hidden_reads: Vec<usize>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -104,7 +101,28 @@ pub(super) struct Inputs<'a> {
     pub(super) counted: usize,
 }
 
-pub(super) fn build(inputs: &Inputs<'_>) -> Result<Built, ProjectionError> {
+/// What the projection will read again from inside the previous checkpoint's range,
+/// found before anything reads its values.
+pub(super) struct Located {
+    /// The batch the previous checkpoint's typed data names: its assistant message's index
+    /// and the raw index of its last result message.
+    stored_batch: Option<(usize, usize)>,
+}
+
+impl Located {
+    /// Raw messages inside the previous checkpoint's range that will be read again. They
+    /// are not part of the visible projection that the compaction's secret check covers,
+    /// so the caller checks them before [`build`] reads any value of them.
+    pub(super) fn hidden_reads(&self) -> Vec<usize> {
+        self.stored_batch
+            .map(|(index, last)| (index..=last).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Validates the range and the previous checkpoint and finds the stored batch. Every error
+/// here carries positions only, never a value of the history.
+pub(super) fn locate(inputs: &Inputs<'_>) -> Result<Located, ProjectionError> {
     let (start, end) = inputs.range;
     let messages = inputs.messages;
     if start >= end || end > messages.len() {
@@ -136,15 +154,23 @@ pub(super) fn build(inputs: &Inputs<'_>) -> Result<Built, ProjectionError> {
     let stored = inputs
         .previous
         .and_then(|previous| previous.sdk_projection.as_ref());
-    let after_previous = inputs.previous.map_or(start, |previous| previous.range.1);
-
     let stored_batch = match stored.and_then(|data| data.results_batch) {
         Some(index) => Some(stored_batch(messages, index, (start, end))?),
         None => None,
     };
-    let hidden_reads: Vec<usize> = stored_batch
-        .map(|(index, last)| (index..=last).collect())
-        .unwrap_or_default();
+    Ok(Located { stored_batch })
+}
+
+/// Builds the body and the typed data. `located` is what [`locate`] found for the same
+/// inputs; the values of the history are read only from here on.
+pub(super) fn build(inputs: &Inputs<'_>, located: &Located) -> Result<Built, ProjectionError> {
+    let (start, end) = inputs.range;
+    let messages = inputs.messages;
+    let stored = inputs
+        .previous
+        .and_then(|previous| previous.sdk_projection.as_ref());
+    let after_previous = inputs.previous.map_or(start, |previous| previous.range.1);
+    let stored_batch = located.stored_batch;
     let batch = match latest_batch(messages, (after_previous, end))? {
         Some(fresh) => Some(fresh),
         None => stored_batch,
@@ -216,7 +242,6 @@ pub(super) fn build(inputs: &Inputs<'_>) -> Result<Built, ProjectionError> {
             progress: kept,
             folded,
         },
-        hidden_reads,
     })
 }
 
@@ -332,7 +357,10 @@ fn new_fields(
         for block in &message.content {
             match (message.role, block) {
                 (Role::Assistant, ContentBlock::Text { text }) => {
-                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    let Some(safe) = safe_block(text) else {
+                        continue;
+                    };
+                    for line in safe.lines().map(str::trim).filter(|line| !line.is_empty()) {
                         if let Some(kind) = classify(line) {
                             fields.extend(field(kind, index, line, ProgressField::MAX_TEXT_BYTES));
                         }
@@ -343,7 +371,10 @@ fn new_fields(
                         let ToolResultContent::Text { text } = part else {
                             continue;
                         };
-                        for line in text.lines().map(str::trim) {
+                        let Some(safe) = safe_block(text) else {
+                            continue;
+                        };
+                        for line in safe.lines().map(str::trim) {
                             if line.contains("test result:") || line.contains("passed;") {
                                 fields.extend(field(
                                     ProgressKind::Verification,
@@ -360,6 +391,16 @@ fn new_fields(
         }
     }
     fields
+}
+
+/// A whole text block (or one text part of a result) after the secret redaction, to a
+/// fixed point: the unit the store redacts too. A secret that spans lines (a private key)
+/// is only found in the whole text, so this runs before the text is split into lines or
+/// classified. A block the redaction had to omit gives nothing.
+fn safe_block(text: &str) -> Option<String> {
+    let safe =
+        secret_guard::redact_text_to_fixed_point(&secret_guard::SecretRedactor::from_env(), text);
+    (!safe.omitted).then_some(safe.text)
 }
 
 fn classify(line: &str) -> Option<ProgressKind> {

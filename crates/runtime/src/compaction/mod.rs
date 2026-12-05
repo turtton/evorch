@@ -1393,7 +1393,8 @@ struct SdkParts {
 /// A failure to read the note or to build the body fails the compaction, and so does a
 /// latest checkpoint the projection cannot read: the projection never looks behind it.
 /// The raw messages it reads again from inside the previous range get the secret check
-/// that the visible projection of the compaction does not give them.
+/// that the visible projection of the compaction does not give them, before any of their
+/// values is read (matched, rendered or put in an error).
 fn sdk_parts(
     state: &LoopState,
     context: &crate::AgentContext,
@@ -1430,21 +1431,23 @@ fn sdk_parts(
         }
         .into());
     };
-    let built = sdk_projection::build(&sdk_projection::Inputs {
+    let inputs = sdk_projection::Inputs {
         messages: &context.messages,
         range,
         previous: context.latest_checkpoint(),
         budget,
         counted,
-    })?;
+    };
+    let located = sdk_projection::locate(&inputs)?;
     check_messages(
-        built
-            .hidden_reads
-            .iter()
-            .map(|index| (*index, &context.messages[*index])),
+        located
+            .hidden_reads()
+            .into_iter()
+            .map(|index| (index, &context.messages[index])),
         Boundary::Compaction,
     )
     .map_err(summary::SummarizeError::Model)?;
+    let built = sdk_projection::build(&inputs, &located)?;
     Ok(SdkParts {
         body: built.body,
         data: built.data,
