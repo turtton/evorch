@@ -14,8 +14,10 @@ use super::{
     first_day, first_line, merge, usage_filter::Resolved,
 };
 use crate::queries::storage_error;
+use latency::{Latency, ttft_of};
 use recorder::pricing::UsagePricing;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use storage::{
     Database,
     usage::{UsageDailyRow, UsageRequestRow},
@@ -24,11 +26,13 @@ use workbench_protocol::{
     errors::WorkbenchError,
     namespaces::diagnostics::{
         MAX_ANALYSIS_MATRIX_COLUMNS, MAX_ANALYSIS_MATRIX_ROWS, MAX_ANALYSIS_SERIES_DAYS,
-        MAX_USAGE_DAYS, THREAD_USAGE_DAYS, UsageAnalysis, UsageDay, UsageFilter, UsageGroup,
-        UsageGroupKey, UsageGroups, UsageMatrix, UsageModel, UsageModelDays, UsageModelGroups,
-        UsageModelRef, UsageRange, UsageTotals,
+        MAX_USAGE_DAYS, THREAD_USAGE_DAYS, TtftQuantiles, UsageAnalysis, UsageDay, UsageFilter,
+        UsageGroup, UsageGroupKey, UsageGroups, UsageMatrix, UsageModel, UsageModelDays,
+        UsageModelGroups, UsageModelRef, UsageRange, UsageTotals,
     },
 };
+
+mod latency;
 
 /// Groups of a dimension that rank first by each cost; at most twice this many are listed,
 /// which stays inside the wire's bound (`MAX_ANALYSIS_GROUPS`).
@@ -92,6 +96,8 @@ struct Sums<'a> {
     /// By provider, model and day, so that a model's days come out in order.
     model_days: BTreeMap<(&'a str, &'a str, &'a str), UsageTotals>,
     matrix: HashMap<(Key<'a>, &'a str, &'a str), UsageTotals>,
+    /// The first-token times of the retained requests, for the percentiles.
+    latency: Latency<'a>,
 }
 
 impl<'a> Sums<'a> {
@@ -212,10 +218,15 @@ fn fold<K>(items: Vec<(K, UsageTotals)>, kept: &[usize]) -> Folded<K> {
     }
 }
 
-/// The groups of a dimension, `items` being in key order.
-fn groups(items: Vec<(Key<'_>, UsageTotals)>) -> UsageGroups {
+/// The groups of a dimension, `items` being in key order, with the first-token percentiles of
+/// each listed group from `observed`.
+fn groups<'a>(
+    items: Vec<(Key<'a>, UsageTotals)>,
+    observed: &mut HashMap<Key<'a>, Vec<u32>>,
+) -> UsageGroups {
     let kept = select(&items, RANKED_PER_COST, Key::is_special);
     let folded = fold(items, &kept);
+    let ttft = ttft_list(&folded.listed, observed);
     UsageGroups {
         groups: folded
             .listed
@@ -225,9 +236,25 @@ fn groups(items: Vec<(Key<'_>, UsageTotals)>) -> UsageGroups {
                 totals,
             })
             .collect(),
+        ttft,
         omitted: folded.omitted,
         omitted_totals: folded.omitted_totals,
     }
+}
+
+/// The percentiles of each listed group, in order; empty when no request observed a first-token
+/// time, so that an answer without latency does not carry a list of nones.
+fn ttft_list<K: Hash + Eq>(
+    listed: &[(K, UsageTotals)],
+    observed: &mut HashMap<K, Vec<u32>>,
+) -> Vec<Option<TtftQuantiles>> {
+    if observed.is_empty() {
+        return Vec::new();
+    }
+    listed
+        .iter()
+        .map(|(key, _)| ttft_of(observed, key))
+        .collect()
 }
 
 fn model_ref(&(provider, model): &Model<'_>) -> UsageModelRef {
@@ -307,25 +334,27 @@ fn analyse(
         let mut one = UsageTotals::default();
         add_request(&mut one, row);
         one.current = Some(pricer.request(row));
-        sums.add(
-            &Facts {
-                day: &row.day,
-                provider: &record.provider,
-                model: &record.model,
-                project: optional(row.project_id.as_deref()),
-                thread: if thread_floor
-                    .as_deref()
-                    .is_some_and(|floor| row.day.as_str() < floor)
-                {
-                    Key::RolledUp
-                } else {
-                    optional(row.thread_id.as_deref())
-                },
-                role: optional(record.role.as_deref()),
-                purpose: optional(record.purpose.as_deref()),
+        let facts = Facts {
+            day: &row.day,
+            provider: &record.provider,
+            model: &record.model,
+            project: optional(row.project_id.as_deref()),
+            thread: if thread_floor
+                .as_deref()
+                .is_some_and(|floor| row.day.as_str() < floor)
+            {
+                Key::RolledUp
+            } else {
+                optional(row.thread_id.as_deref())
             },
-            &one,
-        );
+            role: optional(record.role.as_deref()),
+            purpose: optional(record.purpose.as_deref()),
+        };
+        sums.add(&facts, &one);
+        if let Some(ttft) = record.ttft_ms {
+            sums.latency
+                .observe(&facts, &record.request_id, ttft, record.duration_ms);
+        }
     }
     for row in daily {
         first_with_data = earlier(first_with_data, row.day.as_str());
@@ -367,6 +396,7 @@ fn finish(
     let days_omitted = days_total.saturating_sub(MAX_USAGE_DAYS);
     let mut days: Vec<(&str, UsageTotals)> = sums.days.into_iter().collect();
     days.drain(..days_omitted);
+    let listed_days: Vec<&str> = days.iter().map(|(day, _)| *day).collect();
     let oldest_listed = days
         .get(days.len().saturating_sub(MAX_ANALYSIS_SERIES_DAYS))
         .map(|(day, _)| *day);
@@ -419,6 +449,8 @@ fn finish(
 
     let kept = select(&models, RANKED_PER_COST, |_| false);
     let folded = fold(models, &kept);
+    let mut latency = sums.latency;
+    let model_ttft = ttft_list(&folded.listed, &mut latency.models);
     UsageAnalysis {
         range,
         from_day: if range == UsageRange::AllTime {
@@ -436,12 +468,15 @@ fn finish(
             })
             .collect(),
         days_omitted: u32::try_from(days_omitted).unwrap_or(u32::MAX),
-        providers: groups(sorted(
-            sums.providers
-                .into_iter()
-                .map(|(provider, totals)| (Key::Value(provider), totals))
-                .collect(),
-        )),
+        providers: groups(
+            sorted(
+                sums.providers
+                    .into_iter()
+                    .map(|(provider, totals)| (Key::Value(provider), totals))
+                    .collect(),
+            ),
+            &mut latency.providers,
+        ),
         models: UsageModelGroups {
             models: folded
                 .listed
@@ -452,13 +487,14 @@ fn finish(
                     totals,
                 })
                 .collect(),
+            ttft: model_ttft,
             omitted: folded.omitted,
             omitted_totals: folded.omitted_totals,
         },
-        projects: groups(project_items),
-        threads: groups(sorted(sums.threads)),
-        roles: groups(sorted(sums.roles)),
-        purposes: groups(sorted(sums.purposes)),
+        projects: groups(project_items, &mut latency.projects),
+        threads: groups(sorted(sums.threads), &mut latency.threads),
+        roles: groups(sorted(sums.roles), &mut latency.roles),
+        purposes: groups(sorted(sums.purposes), &mut latency.purposes),
         model_days: series
             .iter()
             .filter_map(|model| {
@@ -473,6 +509,7 @@ fn finish(
             .map(|day| first_line(day, 16))
             .unwrap_or_default(),
         matrix,
+        latency: latency.summary(&listed_days),
         rolled_up_requests_excluded,
         older_requests_excluded,
     }

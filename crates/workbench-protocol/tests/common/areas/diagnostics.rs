@@ -26,6 +26,7 @@ fn priced_totals() -> Value {
     let mut value = totals();
     value["ttft_sum_ms"] = json!(2400);
     value["ttft_count"] = json!(2);
+    value["duration_sum_ms"] = json!(9000);
     value["current"] = json!({"cost_micro_usd": 14000, "approx_cost_micro_usd": 3000,
         "approx_requests": 1, "unpriced_tokens": 0, "partial_requests": 0,
         "priced_requests": 3});
@@ -182,8 +183,10 @@ pub fn samples() -> AreaSamples {
                     "totals": priced_totals(),
                     "days": [{"day": "2026-01-07", "totals": priced_totals()}], "days_omitted": 0,
                     "providers": {"groups": [{"key": {"value": "openai"}, "totals": priced_totals()}],
+                        "ttft": [{"samples": 2, "p50_ms": 800, "p95_ms": 1600}],
                         "omitted": 0, "omitted_totals": totals()},
                     "models": {"models": [{"provider": "openai", "model": "gpt", "totals": priced_totals()}],
+                        "ttft": [null],
                         "omitted": 1, "omitted_totals": totals()},
                     "projects": {"groups": [{"key": "unknown", "totals": totals()}],
                         "omitted": 0, "omitted_totals": totals()},
@@ -194,6 +197,11 @@ pub fn samples() -> AreaSamples {
                     "purposes": {"groups": [], "omitted": 0, "omitted_totals": totals()},
                     "model_days_from": "2026-01-05", "model_days": [{"model": {"provider": "openai", "model": "gpt"},
                         "days": [{"day": "2026-01-07", "totals": priced_totals()}]}],
+                    "latency": {"period": {"samples": 2, "p50_ms": 800, "p95_ms": 1600},
+                        "days": [{"day": "2026-01-07", "ttft": {"samples": 2, "p50_ms": 800, "p95_ms": 1600}}],
+                        "weeks": [1600],
+                        "months": [1600],
+                        "scatter_population": 2, "scatter": [[800, 4000], [1600, 9000]]},
                     "matrix": {"projects": [{"value": "project-1"}, "unknown"],
                         "models": [{"provider": "openai", "model": "gpt"}],
                         "cells": [priced_totals(), totals(), totals(), totals()],

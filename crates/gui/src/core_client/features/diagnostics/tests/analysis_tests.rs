@@ -2,9 +2,11 @@
 //! drawn, shows the distribution, the trend and the Project x Model cells of that one answer,
 //! and keeps the old Breakdown as its Table with the dimensions the summary does not carry.
 use super::*;
+use crate::model::local_day::LocalDay;
 use workbench_protocol::namespaces::diagnostics::{
-    UsageAnalysis, UsageGroup, UsageGroupKey, UsageGroups, UsageMatrix, UsageModelDays,
-    UsageModelGroups, UsageModelRef,
+    LatencyPoint, TtftQuantiles, UsageAnalysis, UsageDayLatency, UsageGroup, UsageGroupKey,
+    UsageGroups, UsageLatency, UsageMatrix, UsageModelDays, UsageModelGroups, UsageModelRef,
+    span_starts,
 };
 
 /// A label that the ranking, the chart legends and the matrix may each draw.
@@ -42,6 +44,39 @@ fn sum(parts: &[&UsageTotals]) -> UsageTotals {
     whole
 }
 
+fn quantiles(samples: u32, p50_ms: u32, p95_ms: u32) -> TtftQuantiles {
+    TtftQuantiles {
+        samples,
+        p50_ms,
+        p95_ms,
+    }
+}
+
+/// The latency of the answer: the first two days are ranked, the others observed nothing.
+fn latency_of(summary: &UsageSummary) -> UsageLatency {
+    let (weeks, months) = span_starts(summary.days.iter().map(|day| day.day.as_str())).unwrap();
+    UsageLatency {
+        period: Some(quantiles(6, 400, 2_300)),
+        days: summary
+            .days
+            .iter()
+            .take(2)
+            .map(|day| UsageDayLatency {
+                day: day.day.clone(),
+                ttft: quantiles(3, 300, 900),
+            })
+            .collect(),
+        scatter_population: 3,
+        scatter: vec![
+            LatencyPoint(100, 900),
+            LatencyPoint(500, 4_000),
+            LatencyPoint(2_300, 9_000),
+        ],
+        weeks: vec![Some(900); weeks.len()],
+        months: vec![Some(900); months.len()],
+    }
+}
+
 /// The analysis of the same ledger a summary describes: the first model belongs to one project
 /// and thread, the second to a thread nobody owns, the others to rolled-up days.
 fn analysis_from(summary: UsageSummary) -> UsageAnalysis {
@@ -77,6 +112,7 @@ fn analysis_from(summary: UsageSummary) -> UsageAnalysis {
         },
         models: UsageModelGroups {
             models: summary.models.clone(),
+            ttft: Vec::new(),
             omitted: 0,
             omitted_totals: UsageTotals::default(),
         },
@@ -132,6 +168,7 @@ fn analysis_from(summary: UsageSummary) -> UsageAnalysis {
             projects_omitted: 0,
             models_omitted: 0,
         },
+        latency: latency_of(&summary),
         rolled_up_requests_excluded: 0,
         older_requests_excluded: 0,
     }
@@ -414,6 +451,7 @@ fn showcase(get: &GetUsageAnalysis) -> FeatureReply {
         let rate = [35, 52, 61, 48, 70, 82, 77][index % 7];
         day.totals.cache_read_tokens = day.totals.input_tokens * rate / 100;
     }
+    ranked_latency(&mut analysis);
     reply_with(get, analysis)
 }
 
@@ -575,4 +613,168 @@ fn a_failed_analysis_can_be_retried_by_hand() {
         analysis_of(&again[0]).operation_id,
         analysis_of(&asks[0]).operation_id
     );
+}
+
+// Given: an analysis that ranked six retained requests and drew three / When: the Charts and the
+//        Table are opened
+// Then: the Latency section states the percentiles with the number of requests they rank and
+//       how many dots are drawn; the Table has the Avg TTFT and p95 TTFT columns; nothing more
+//       is asked
+#[test]
+fn the_latency_section_and_the_table_columns_show_the_percentiles_and_their_sample() {
+    let mut screen = analysed(small_summary, plain());
+    for title in ["Latency", "TTFT by day", "TTFT vs duration"] {
+        screen.get_by_label(title);
+    }
+    screen.get_by_label("p50 400ms · p95 2.3s over 6 retained requests");
+    screen.get_by_label_contains("All 3 requests drawn.");
+    assert_english(&screen);
+
+    screen.get_by_role_and_label(Role::Button, "Table").click();
+    steps(&mut screen);
+    for column in ["Avg TTFT", "p95 TTFT"] {
+        screen.get_by_role_and_label(Role::Button, column);
+    }
+    assert!(asked(&mut screen).is_empty());
+    assert_english(&screen);
+}
+
+/// Latency a reader would see: 2,000 drawn requests out of 5,816, a median that drifts, a p95
+/// with a long tail, one day nothing was ranked on (a gap), and percentiles for every group.
+fn ranked_latency(analysis: &mut UsageAnalysis) {
+    // A seeded generator, so the picture is the same every time: log-normal first-token times
+    // and a duration that grows with the length of the answer.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut uniform = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let mut normal = move || (0..6).map(|_| uniform()).sum::<f64>() - 3.0;
+    let mut points = (0..2_000)
+        .map(|_| {
+            let ttft = (440.0 * (0.55 * normal()).exp()).max(60.0);
+            let answer = 3_500.0 * (0.9 * normal()).exp();
+            LatencyPoint(ttft as u32, (ttft + answer) as u32)
+        })
+        .collect::<Vec<_>>();
+    points.sort_by_key(|point| (point.0, point.1));
+    let days: Vec<UsageDayLatency> = analysis
+        .days
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 3)
+        .map(|(index, day)| UsageDayLatency {
+            day: day.day.clone(),
+            ttft: quantiles(
+                700 + index as u32 * 90,
+                430 + index as u32 * 35,
+                1_700 + index as u32 * 240,
+            ),
+        })
+        .collect();
+    // A week or a month ranks its own requests together; here its figure is only made to look
+    // like one: the highest p95 of its days, in the order the host lists the spans.
+    let (week_starts, month_starts) =
+        span_starts(analysis.days.iter().map(|day| day.day.as_str())).unwrap();
+    let spans = |starts: &[String], of: fn(LocalDay) -> LocalDay| -> Vec<Option<u32>> {
+        starts
+            .iter()
+            .map(|start| {
+                days.iter()
+                    .filter(|day| of(LocalDay::parse(&day.day).unwrap()).to_string() == *start)
+                    .map(|day| day.ttft.p95_ms)
+                    .max()
+            })
+            .collect()
+    };
+    analysis.latency = UsageLatency {
+        period: Some(quantiles(5_816, 520, 2_480)),
+        weeks: spans(&week_starts, LocalDay::week_start),
+        months: spans(&month_starts, LocalDay::month_start),
+        days,
+        scatter_population: 5_816,
+        scatter: points,
+    };
+    let listed = |len: usize| {
+        (0..len)
+            .map(|i| {
+                Some(quantiles(
+                    900 - i as u32 * 60,
+                    380 + i as u32 * 70,
+                    1_500 + i as u32 * 420,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    analysis.providers.ttft = listed(analysis.providers.groups.len());
+    analysis.models.ttft = listed(analysis.models.models.len());
+    analysis.projects.ttft = listed(analysis.projects.groups.len());
+    analysis.threads.ttft = listed(analysis.threads.groups.len());
+}
+
+// Given: the showcase ledger with 2,000 drawn requests / When: the Charts page is drawn at the
+//        pane widths 1008 and 720, the pointer rests on a dot near the right edge, and the Table
+//        shows the day rows / Then: the Latency section, the dot's label (complete, inside the
+//        pane) and the TTFT columns can be captured (`EVORCH_CORE_CLIENT_CAPTURE`)
+#[test]
+fn the_latency_section_the_scatter_hover_and_the_ttft_columns_are_drawn_at_both_widths() {
+    for width in [1008.0, 720.0] {
+        let mut screen = showcase_screen(width);
+        screen.set_size(egui::vec2(width, 1700.0));
+        steps(&mut screen);
+        shown(&screen, "Latency");
+        shown(&screen, "TTFT by day");
+        shown(&screen, "TTFT vs duration");
+        screen.get_by_label("p50 520ms · p95 2.5s over 5816 retained requests");
+        capture(&mut screen, &format!("latency-{width}"));
+
+        let slowest = screen
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.radius < 3.0 => Some(circle.center),
+                _ => None,
+            })
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("the dots of the scatter");
+        screen.hover_at(slowest);
+        steps(&mut screen);
+        let label = painted_texts(&screen)
+            .into_iter()
+            .find(|text| text.starts_with("TTFT ") && text.contains(" · duration "))
+            .expect("the label of the dot under the pointer");
+        let shape = screen
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some((text.visual_bounding_rect(), shape.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            shape.1.contains_rect(shape.0),
+            "{label:?} fits {:?} at width {width}",
+            shape.1
+        );
+        capture(&mut screen, &format!("latency-hover-{width}"));
+
+        screen.remove_cursor();
+        screen.get_by_role_and_label(Role::Button, "Table").click();
+        steps(&mut screen);
+        capture(&mut screen, &format!("table-latency-{width}"));
+
+        pick(&mut screen, 1, "Week");
+        steps(&mut screen);
+        capture(&mut screen, &format!("table-latency-week-{width}"));
+        pick(&mut screen, 1, "Month");
+        steps(&mut screen);
+        capture(&mut screen, &format!("table-latency-month-{width}"));
+        assert_english(&screen);
+    }
 }

@@ -25,6 +25,8 @@ pub use analysis::{
     CostSeries, MatrixRow, MatrixView, ShareRow, cache_hit_chart, donut, matrix, model_cost_chart,
     ranking,
 };
+mod latency;
+pub use latency::{Quantiles, percentile_chart, scatter_chart};
 
 /// Categorical slots in fixed order; a ninth entity folds into "Other".
 pub const SERIES: [Color32; 8] = [
@@ -409,6 +411,14 @@ pub struct UsageCells {
     pub ttft_ms: Option<u64>,
     /// How many requests `ttft_ms` is the mean of.
     pub ttft_count: u64,
+    /// Mean duration over the requests; none without a recorded duration.
+    pub duration_ms: Option<u64>,
+    /// 95th percentile (nearest rank) of the first-token time of the retained requests, and how
+    /// many were ranked. Only the Analysis table fills them; rolled-up days are not ranked.
+    pub ttft_p95_ms: Option<u64>,
+    pub ttft_ranked: u64,
+    /// The row folds several groups together (Other), whose percentiles cannot be combined.
+    pub p95_folded: bool,
 }
 
 impl UsageCells {
@@ -497,6 +507,8 @@ pub enum SortColumn {
     Total,
     CacheHit,
     Cost,
+    AvgTtft,
+    P95Ttft,
 }
 
 impl SortColumn {
@@ -512,6 +524,12 @@ impl SortColumn {
                 .cache_hit_rate()
                 .map_or_else(|| "—".into(), |rate| format!("{rate:.1}%")),
             Self::Cost => cells.cost_label(),
+            Self::AvgTtft => cells
+                .ttft_ms
+                .map_or_else(|| "—".into(), |ttft| crate::format::latency(ttft as f64)),
+            Self::P95Ttft => cells
+                .ttft_p95_ms
+                .map_or_else(|| "—".into(), |ttft| crate::format::latency(ttft as f64)),
         }
     }
 
@@ -525,12 +543,14 @@ impl SortColumn {
             Self::Total => cells.total_tokens() as f64,
             Self::CacheHit => cells.cache_hit_rate().unwrap_or_default(),
             Self::Cost => cells.cost,
+            Self::AvgTtft => cells.ttft_ms.unwrap_or_default() as f64,
+            Self::P95Ttft => cells.ttft_p95_ms.unwrap_or_default() as f64,
         }
     }
 }
 
 // Cost and totals first: they stay visible when the tab is narrow.
-pub const COLUMNS: [(&str, SortColumn, &str); 8] = [
+pub const COLUMNS: [(&str, SortColumn, &str); 10] = [
     ("Cost", SortColumn::Cost, "Estimated cost in USD"),
     ("Total", SortColumn::Total, "All input and output tokens"),
     (
@@ -562,6 +582,16 @@ pub const COLUMNS: [(&str, SortColumn, &str); 8] = [
         "Output",
         SortColumn::Output,
         "Output tokens, including reasoning",
+    ),
+    (
+        "Avg TTFT",
+        SortColumn::AvgTtft,
+        "Mean time to first token over the requests that observed one, rolled-up days included",
+    ),
+    (
+        "p95 TTFT",
+        SortColumn::P95Ttft,
+        "95th percentile (nearest rank) of the time to first token over the retained requests; rolled-up days keep no request to rank, and a week or a month does not combine daily percentiles",
     ),
 ];
 
@@ -688,6 +718,8 @@ fn cells_row(
                 && let Some(hint) = cells.cost_hint()
             {
                 response.on_hover_text(hint);
+            } else if column == SortColumn::P95Ttft {
+                response.on_hover_text(p95_hint(cells));
             }
         });
     }
@@ -695,9 +727,28 @@ fn cells_row(
 
 pub const TILE_WIDTH: f32 = 132.0;
 
+/// What a p95 cell is computed from, so that its sample is never hidden.
+fn p95_hint(cells: &UsageCells) -> String {
+    match cells.ttft_p95_ms {
+        Some(_) => format!(
+            "Nearest-rank p95 of {} retained requests; {} observed a first-token time in all.",
+            cells.ttft_ranked, cells.ttft_count
+        ),
+        None if cells.p95_folded => {
+            "Not shown: this row folds several groups together, and percentiles of groups cannot be combined.".to_owned()
+        }
+        None if cells.ttft_count > 0 => format!(
+            "No percentile: none of the {} observations has a retained request to rank (rolled-up days keep only a sum and a count).",
+            cells.ttft_count
+        ),
+        None => "No request observed a first-token time.".to_owned(),
+    }
+}
+
 /// The four cards of the Overview: Requests, Tokens, Cost and Latency. `day_count` is the
 /// number of days `total` covers, which can exceed `days` when older days are left out of
-/// the charts. Latency is the mean first-token time: no other latency is read yet.
+/// the charts. Latency is the mean first-token time and the mean duration, each with the
+/// number of requests it covers; the percentiles are in the Analysis.
 pub fn overview_tiles_over(
     total: &UsageCells,
     days: &[(LocalDay, UsageCells)],
@@ -777,10 +828,22 @@ pub fn overview_tiles_over(
                 .ttft_ms
                 .map_or_else(|| "—".into(), |ttft| crate::format::latency(ttft as f64)),
             detail: "avg time to first token".to_owned(),
-            extra: vec![format!(
-                "{} of {} requests",
-                total.ttft_count, total.requests
-            )],
+            extra: vec![
+                format!("{} of {} requests", total.ttft_count, total.requests),
+                format!(
+                    "avg duration {} · {} requests",
+                    total.duration_ms.map_or_else(
+                        || "—".into(),
+                        |ms| if ms == 0 {
+                            // A real sum under one request-millisecond: not the same as no duration.
+                            "<1ms".to_owned()
+                        } else {
+                            crate::format::latency(ms as f64)
+                        }
+                    ),
+                    total.requests
+                ),
+            ],
             sparkline: Some(daily(|cells| {
                 cells.ttft_ms.map_or(f64::NAN, |ttft| ttft as f64)
             })),
@@ -1020,6 +1083,10 @@ mod tests {
             cost_unknown: false,
             ttft_ms: None,
             ttft_count: 0,
+            duration_ms: None,
+            ttft_p95_ms: None,
+            ttft_ranked: 0,
+            p95_folded: false,
         }
     }
 
@@ -1148,6 +1215,79 @@ mod tests {
     }
 
     #[test]
+    fn the_percentile_hover_label_is_visible_at_the_right_edge_and_a_gap_day_is_no_data() {
+        let day = LocalDay::parse("2026-10-14").unwrap();
+        let days = [
+            None,
+            Some(Quantiles {
+                samples: 3,
+                p50_ms: 300,
+                p95_ms: 900,
+            }),
+        ];
+        let expected = "2026-10-15 · p50 300ms · p95 900ms · 3 requests";
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(320.0, 220.0))
+            .build_ui(|ui| percentile_chart(ui, "ttft-days-hover", day, &days));
+        harness.hover_at(pos2(300.0, 90.0));
+        harness.step();
+        let (label, clip_rect) = hover_labels(&harness, expected)
+            .next()
+            .expect("complete hover label for the last day");
+        assert!(
+            clip_rect.contains_rect(label.visual_bounding_rect()),
+            "{expected:?} must fit within {clip_rect:?}"
+        );
+        assert_eq!(
+            latency::day_label(day, days[0].as_ref()),
+            "2026-10-14 · No data"
+        );
+        harness.remove_cursor();
+        harness.step();
+        assert!(hover_labels(&harness, expected).next().is_none());
+    }
+
+    #[test]
+    fn the_scatter_names_the_two_times_of_the_request_under_the_pointer_even_at_the_edge() {
+        let points = [(100, 900), (2_300, 9_000)];
+        let expected = "TTFT 2.3s · duration 9.0s";
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(320.0, 300.0))
+            .build_ui(|ui| scatter_chart(ui, "ttft-scatter-hover", &points));
+        harness.step();
+        let (dot, plot_clip) = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.radius < 3.0 => {
+                    Some((circle.center, shape.clip_rect))
+                }
+                _ => None,
+            })
+            .max_by(|(a, _), (b, _)| a.x.total_cmp(&b.x))
+            .expect("a dot for the slowest request");
+        assert!(hover_labels(&harness, expected).next().is_none());
+        harness.hover_at(dot);
+        harness.step();
+        let (label, clip_rect) = hover_labels(&harness, expected)
+            .next()
+            .expect("the label of the request under the pointer");
+        assert!(
+            clip_rect
+                .intersect(plot_clip)
+                .contains_rect(label.visual_bounding_rect()),
+            "{expected:?} must fit within the visible plot {plot_clip:?}"
+        );
+        harness.hover_at(pos2(dot.x - 60.0, dot.y + 60.0));
+        harness.step();
+        assert!(
+            hover_labels(&harness, expected).next().is_none(),
+            "far from every dot nothing is named"
+        );
+    }
+
+    #[test]
     fn a_day_without_requests_says_no_data_on_hover_at_the_edge() {
         check_rightmost_bar_hover(
             daily_request_health_chart,
@@ -1256,10 +1396,104 @@ mod tests {
                 "Requests | 4 | 1 failed · 25.0% failure rate | ",
                 "Tokens | 430 | in 400 · out 30 | cache hit 25.0% | 7 reasoning",
                 "Cost | $1.50* | $0.75 / day* | $3488.37* per 1M tokens",
-                "Latency | — | avg time to first token | 0 of 4 requests",
+                "Latency | — | avg time to first token | 0 of 4 requests | avg duration — · 4 requests",
             ]
         );
         assert_eq!(tiles[2].sparkline.as_deref(), Some(&[1.5, 0.0][..]));
         assert_eq!(tiles[0].sparkline.as_deref(), Some(&[4.0, 0.0][..]));
+    }
+
+    #[test]
+    fn the_latency_card_reads_the_mean_duration_with_the_requests_it_covers() {
+        let total = UsageCells {
+            ttft_ms: Some(840),
+            ttft_count: 3,
+            duration_ms: Some(3_200),
+            ..cells(400, 100, 1.5, false)
+        };
+        let tiles = overview_tiles_over(&total, &[], 1, "Cost");
+        assert_eq!(tiles[3].value, "840ms");
+        assert_eq!(
+            tiles[3].extra,
+            ["3 of 4 requests", "avg duration 3.2s · 4 requests"]
+        );
+        // A real sum below one request-millisecond is not the same as no duration at all.
+        let tiny = UsageCells {
+            duration_ms: Some(0),
+            ..total
+        };
+        assert_eq!(
+            overview_tiles_over(&tiny, &[], 1, "Cost")[3].extra[1],
+            "avg duration <1ms · 4 requests"
+        );
+        let none = UsageCells {
+            duration_ms: None,
+            ..total
+        };
+        assert_eq!(
+            overview_tiles_over(&none, &[], 1, "Cost")[3].extra[1],
+            "avg duration — · 4 requests"
+        );
+    }
+
+    #[test]
+    fn the_ttft_columns_read_a_mean_and_a_p95_and_a_missing_one_is_a_dash_not_zero() {
+        let some = UsageCells {
+            ttft_ms: Some(840),
+            ttft_count: 4,
+            ttft_p95_ms: Some(2_300),
+            ttft_ranked: 3,
+            ..cells(400, 100, 1.5, false)
+        };
+        assert_eq!(SortColumn::AvgTtft.format(&some), "840ms");
+        assert_eq!(SortColumn::P95Ttft.format(&some), "2.3s");
+        assert_eq!(SortColumn::P95Ttft.value(&some), 2_300.0);
+        let zero = UsageCells {
+            ttft_p95_ms: Some(0),
+            ttft_ranked: 1,
+            ttft_count: 1,
+            ..cells(400, 100, 1.5, false)
+        };
+        assert_eq!(
+            SortColumn::P95Ttft.format(&zero),
+            "0ms",
+            "0 ms is a value, not a dash"
+        );
+        assert!(
+            p95_hint(&zero).contains("1 retained requests"),
+            "{}",
+            p95_hint(&zero)
+        );
+        let none = cells(400, 100, 1.5, false);
+        assert_eq!(SortColumn::AvgTtft.format(&none), "—");
+        assert_eq!(SortColumn::P95Ttft.format(&none), "—");
+        assert!(
+            p95_hint(&some).contains("3 retained requests")
+                && p95_hint(&some).contains("4 observed"),
+            "{}",
+            p95_hint(&some)
+        );
+        let in_rolled_up_days = UsageCells {
+            ttft_count: 9,
+            ..none
+        };
+        assert!(
+            p95_hint(&in_rolled_up_days)
+                .contains("none of the 9 observations has a retained request"),
+            "{}",
+            p95_hint(&in_rolled_up_days)
+        );
+        let folded = UsageCells {
+            p95_folded: true,
+            ttft_count: 9,
+            ..none
+        };
+        let hint = p95_hint(&folded);
+        assert!(hint.contains("folds several groups"), "{hint}");
+        assert!(
+            !hint.contains("rolled-up"),
+            "a folded row is not a rolled-up one: {hint}"
+        );
+        assert!(p95_hint(&none).contains("No request observed"));
     }
 }

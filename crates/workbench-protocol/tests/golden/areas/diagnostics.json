@@ -497,6 +497,7 @@
                   "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
+                "duration_sum_ms": 9000,
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
@@ -544,6 +545,7 @@
                   "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
+                "duration_sum_ms": 9000,
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
@@ -573,6 +575,7 @@
               "priced_requests": 3,
               "unpriced_tokens": 0
             },
+            "duration_sum_ms": 9000,
             "failed": 1,
             "input_tokens": 1000,
             "output_tokens": 200,
@@ -615,6 +618,7 @@
                   "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
+                "duration_sum_ms": 9000,
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
@@ -630,6 +634,40 @@
           ],
           "days_omitted": 0,
           "from_day": "2026-01-01",
+          "latency": {
+            "days": [
+              {
+                "day": "2026-01-07",
+                "ttft": {
+                  "p50_ms": 800,
+                  "p95_ms": 1600,
+                  "samples": 2
+                }
+              }
+            ],
+            "months": [
+              1600
+            ],
+            "period": {
+              "p50_ms": 800,
+              "p95_ms": 1600,
+              "samples": 2
+            },
+            "scatter": [
+              [
+                800,
+                4000
+              ],
+              [
+                1600,
+                9000
+              ]
+            ],
+            "scatter_population": 2,
+            "weeks": [
+              1600
+            ]
+          },
           "matrix": {
             "cells": [
               {
@@ -643,6 +681,7 @@
                   "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
+                "duration_sum_ms": 9000,
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
@@ -748,6 +787,7 @@
                       "priced_requests": 3,
                       "unpriced_tokens": 0
                     },
+                    "duration_sum_ms": 9000,
                     "failed": 1,
                     "input_tokens": 1000,
                     "output_tokens": 200,
@@ -784,6 +824,7 @@
                     "priced_requests": 3,
                     "unpriced_tokens": 0
                   },
+                  "duration_sum_ms": 9000,
                   "failed": 1,
                   "input_tokens": 1000,
                   "output_tokens": 200,
@@ -809,7 +850,10 @@
               "requests": 3,
               "unpriced_tokens": 0,
               "unreported_requests": 0
-            }
+            },
+            "ttft": [
+              null
+            ]
           },
           "older_requests_excluded": 4,
           "projects": {
@@ -861,6 +905,7 @@
                     "priced_requests": 3,
                     "unpriced_tokens": 0
                   },
+                  "duration_sum_ms": 9000,
                   "failed": 1,
                   "input_tokens": 1000,
                   "output_tokens": 200,
@@ -886,7 +931,14 @@
               "requests": 3,
               "unpriced_tokens": 0,
               "unreported_requests": 0
-            }
+            },
+            "ttft": [
+              {
+                "p50_ms": 800,
+                "p95_ms": 1600,
+                "samples": 2
+              }
+            ]
           },
           "purposes": {
             "groups": [],
@@ -982,6 +1034,7 @@
               "priced_requests": 3,
               "unpriced_tokens": 0
             },
+            "duration_sum_ms": 9000,
             "failed": 1,
             "input_tokens": 1000,
             "output_tokens": 200,
@@ -1044,6 +1097,7 @@
                   "priced_requests": 3,
                   "unpriced_tokens": 0
                 },
+                "duration_sum_ms": 9000,
                 "failed": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,

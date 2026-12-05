@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::Ui;
 use workbench_protocol::namespaces::diagnostics::{
-    THREAD_USAGE_DAYS, UsageAnalysis, UsageGroupKey, UsageGroups, UsageModelRef, UsageTotals,
+    THREAD_USAGE_DAYS, TtftQuantiles, UsageAnalysis, UsageGroupKey, UsageGroups, UsageModelRef,
+    UsageTotals, span_starts,
 };
 
 use super::usage::{
@@ -22,8 +23,8 @@ use super::usage::{
 use crate::core_client::cache::Cache;
 use crate::model::local_day::LocalDay;
 use crate::panes::usage_widgets::{
-    self, CostSeries, MatrixRow, MatrixView, SERIES, ShareRow, SortColumn, TableRow, UsageCells,
-    breakdown_table, other_color, section,
+    self, CostSeries, MatrixRow, MatrixView, Quantiles, SERIES, ShareRow, SortColumn, TableRow,
+    UsageCells, breakdown_table, other_color, section,
 };
 use crate::theme::text::muted;
 use crate::theme::tokens::palette;
@@ -134,6 +135,9 @@ struct Entry {
     label: String,
     kind: Kind,
     totals: UsageTotals,
+    ttft: Option<TtftQuantiles>,
+    /// The folded rest of a dimension: its percentiles cannot be combined.
+    folded: bool,
 }
 
 /// A dimension as the core listed it.
@@ -257,7 +261,10 @@ impl AnalysisData {
     }
 
     fn total_cells(&self) -> UsageCells {
-        cells_on(&self.analysis.totals, self.basis)
+        with_p95(
+            cells_on(&self.analysis.totals, self.basis),
+            self.analysis.latency.period,
+        )
     }
 
     /// Whether a day of the series has a cost that is a lower bound or unknown, which the
@@ -333,25 +340,33 @@ impl AnalysisData {
         groups: &UsageGroups,
         names: &Names<'_>,
     ) -> Listing {
+        let ttft_of = |index: usize| groups.ttft.get(index).copied().flatten();
         Listing {
             entries: groups
                 .groups
                 .iter()
-                .map(|group| match &group.key {
+                .enumerate()
+                .map(|(index, group)| match &group.key {
                     UsageGroupKey::Value(value) => Entry {
                         label: names.label(dimension, value),
                         kind: Kind::Named,
                         totals: group.totals.clone(),
+                        ttft: ttft_of(index),
+                        folded: false,
                     },
                     UsageGroupKey::Unknown => Entry {
                         label: "Unknown".to_owned(),
                         kind: Kind::Unknown,
                         totals: group.totals.clone(),
+                        ttft: ttft_of(index),
+                        folded: false,
                     },
                     UsageGroupKey::RolledUp => Entry {
                         label: "Rolled up".to_owned(),
                         kind: Kind::RolledUp,
                         totals: group.totals.clone(),
+                        ttft: ttft_of(index),
+                        folded: false,
                     },
                 })
                 .collect(),
@@ -368,13 +383,16 @@ impl AnalysisData {
                     .models
                     .models
                     .iter()
-                    .map(|model| Entry {
+                    .enumerate()
+                    .map(|(index, model)| Entry {
                         label: self.model_name(&UsageModelRef {
                             provider: model.provider.clone(),
                             model: model.model.clone(),
                         }),
                         kind: Kind::Named,
                         totals: model.totals.clone(),
+                        ttft: analysis.models.ttft.get(index).copied().flatten(),
+                        folded: false,
                     })
                     .collect(),
                 omitted: analysis.models.omitted,
@@ -410,6 +428,8 @@ impl AnalysisData {
                 label: format!("Other ({omitted} more)"),
                 kind: Kind::Named,
                 totals: omitted_totals,
+                ttft: None,
+                folded: true,
             });
         }
         let mut special = special;
@@ -461,6 +481,8 @@ impl AnalysisData {
                 label: "Other".to_owned(),
                 kind: Kind::Named,
                 totals: rest,
+                ttft: None,
+                folded: true,
             };
             rows.push(row(
                 other,
@@ -491,35 +513,96 @@ impl AnalysisData {
         }
     }
 
+    /// For the rows of a day, week or month table, by the day each starts on: its p95 of the
+    /// first-token time (none when nothing of it was ranked) and how many requests that ranks.
+    /// A day has its own percentiles. The host ranks a week and a month over their own
+    /// requests (never from the days' percentiles) and answers one p95 per week or month the
+    /// listed days fall in, in ascending order, so they are paired with their starts here
+    /// rather than with the order of the rows; the number of requests they rank is the sum of
+    /// the ranked requests of their days.
+    fn span_percentiles(
+        &self,
+        dimension: Dimension,
+    ) -> (BTreeMap<String, Option<u32>>, BTreeMap<String, u64>) {
+        let latency = &self.analysis.latency;
+        let start_of = |day: LocalDay| match dimension {
+            Dimension::Week => day.week_start(),
+            Dimension::Month => day.month_start(),
+            _ => day,
+        };
+        let mut ranked: BTreeMap<String, u64> = BTreeMap::new();
+        for day in &latency.days {
+            if let Some(parsed) = LocalDay::parse(&day.day) {
+                *ranked.entry(start_of(parsed).to_string()).or_default() +=
+                    u64::from(day.ttft.samples);
+            }
+        }
+        let p95: BTreeMap<String, Option<u32>> = match dimension {
+            Dimension::Day => latency
+                .days
+                .iter()
+                .map(|day| (day.day.clone(), Some(day.ttft.p95_ms)))
+                .collect(),
+            _ => {
+                let (weeks, months) =
+                    span_starts(self.analysis.days.iter().map(|day| day.day.as_str()))
+                        .unwrap_or_default();
+                let (starts, values) = if dimension == Dimension::Week {
+                    (weeks, &latency.weeks)
+                } else {
+                    (months, &latency.months)
+                };
+                starts.into_iter().zip(values.iter().copied()).collect()
+            }
+        };
+        (p95, ranked)
+    }
+
     /// The rows of the table grouped by `dimension`.
     pub(super) fn rows(&self, dimension: Dimension, names: &Names<'_>) -> Vec<TableRow> {
         if dimension.is_time() {
-            let mut groups: BTreeMap<String, UsageTotals> = BTreeMap::new();
+            let (p95_of, ranked_of) = self.span_percentiles(dimension);
+            // Label -> (the span's starting day, its totals).
+            let mut groups: BTreeMap<String, (String, UsageTotals)> = BTreeMap::new();
             for (day, totals) in &self.listed {
-                let key = match dimension {
-                    Dimension::Week => format!("Week of {}", day.week_start()),
-                    Dimension::Month => day.month_label(),
-                    _ => day.to_string(),
+                let (key, start) = match dimension {
+                    Dimension::Week => (
+                        format!("Week of {}", day.week_start()),
+                        day.week_start().to_string(),
+                    ),
+                    Dimension::Month => (day.month_label(), day.month_start().to_string()),
+                    _ => (day.to_string(), day.to_string()),
                 };
-                add(groups.entry(key).or_default(), totals);
+                add(
+                    &mut groups
+                        .entry(key)
+                        .or_insert_with(|| (start, UsageTotals::default()))
+                        .1,
+                    totals,
+                );
             }
             return groups
                 .into_iter()
                 .rev()
-                .map(|(label, totals)| TableRow {
+                .map(|(label, (start, totals))| TableRow {
+                    cells: UsageCells {
+                        ttft_p95_ms: p95_of.get(&start).copied().flatten().map(u64::from),
+                        ttft_ranked: ranked_of.get(&start).copied().unwrap_or(0),
+                        ..cells_on(&totals, self.basis)
+                    },
                     label,
-                    cells: cells_on(&totals, self.basis),
                     children: Vec::new(),
                 })
                 .collect();
         }
-        let mut models: BTreeMap<&str, Vec<(String, UsageTotals)>> = BTreeMap::new();
+        let mut models: BTreeMap<&str, Vec<ModelRow>> = BTreeMap::new();
         if dimension == Dimension::Provider {
-            for model in &self.analysis.models.models {
-                models
-                    .entry(&model.provider)
-                    .or_default()
-                    .push((model.model.clone(), model.totals.clone()));
+            for (index, model) in self.analysis.models.models.iter().enumerate() {
+                models.entry(&model.provider).or_default().push((
+                    model.model.clone(),
+                    model.totals.clone(),
+                    self.analysis.models.ttft.get(index).copied().flatten(),
+                ));
             }
         }
         let providers = dimension == Dimension::Provider;
@@ -529,11 +612,16 @@ impl AnalysisData {
                 let mut children = models.remove(entry.label.as_str()).unwrap_or_default();
                 children.sort_by(|a, b| cost_order(self.basis, (&a.0, &a.1), (&b.0, &b.1)));
                 TableRow {
-                    cells: cells_on(&entry.totals, self.basis),
+                    cells: UsageCells {
+                        p95_folded: entry.folded,
+                        ..with_p95(cells_on(&entry.totals, self.basis), entry.ttft)
+                    },
                     children: children
                         .iter()
                         .filter(|_| providers)
-                        .map(|(model, totals)| (model.clone(), cells_on(totals, self.basis)))
+                        .map(|(model, totals, ttft)| {
+                            (model.clone(), with_p95(cells_on(totals, self.basis), *ttft))
+                        })
                         .collect(),
                     label: entry.label,
                 }
@@ -570,6 +658,56 @@ impl AnalysisData {
             notes.push(format!("Rolled up: {}", rolled_up_hint()));
         }
         (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    /// What the p95 TTFT column is computed from and where it is blank, under the table.
+    fn p95_note(&self, dimension: Dimension) -> Option<String> {
+        let mut notes = Vec::new();
+        if matches!(dimension, Dimension::Week | Dimension::Month) {
+            notes.push(
+                "A week or a month ranks its own retained requests together; a span with none is blank."
+                    .to_owned(),
+            );
+        }
+        if let Some(unranked) = self.unranked_observations() {
+            notes.push(format!(
+                "p95 TTFT ranks the retained requests; {unranked} more observations are in rolled-up days, which keep no individual request."
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    /// How many first-token observations the percentiles do not rank: the ones in rolled-up
+    /// days, which keep a sum and a count but no individual request.
+    fn unranked_observations(&self) -> Option<u64> {
+        let ranked = self
+            .analysis
+            .latency
+            .period
+            .map_or(0, |period| u64::from(period.samples));
+        let unranked = self.analysis.totals.ttft_count.saturating_sub(ranked);
+        (unranked > 0).then_some(unranked)
+    }
+
+    /// The percentiles of each day of the day charts, in the order of `self.days`.
+    fn day_quantiles(&self) -> Vec<Option<Quantiles>> {
+        let by_day: BTreeMap<&str, TtftQuantiles> = self
+            .analysis
+            .latency
+            .days
+            .iter()
+            .map(|day| (day.day.as_str(), day.ttft))
+            .collect();
+        self.days
+            .iter()
+            .map(|(day, _)| {
+                by_day.get(day.to_string().as_str()).map(|q| Quantiles {
+                    samples: q.samples,
+                    p50_ms: q.p50_ms,
+                    p95_ms: q.p95_ms,
+                })
+            })
+            .collect()
     }
 
     /// The Project x Model cells, projects and models dearest first on the basis in use, a
@@ -687,6 +825,100 @@ const fn unknown_hint(dimension: Dimension) -> &'static str {
     }
 }
 
+/// A model of a provider, with the percentiles of its first-token times.
+type ModelRow = (String, UsageTotals, Option<TtftQuantiles>);
+
+/// What a p95 cell says: the figure and how many requests it ranks.
+fn with_p95(cells: UsageCells, ttft: Option<TtftQuantiles>) -> UsageCells {
+    UsageCells {
+        ttft_p95_ms: ttft.map(|q| u64::from(q.p95_ms)),
+        ttft_ranked: ttft.map_or(0, |q| u64::from(q.samples)),
+        ..cells
+    }
+}
+
+/// The Latency section of the Charts page: the percentiles of the period, of each day, and a
+/// scatter of the first-token time against the duration. The percentiles rank every retained
+/// request that observed a first-token time, never the scatter's sample.
+fn render_latency(ui: &mut Ui, data: &AnalysisData) {
+    let latency = &data.analysis.latency;
+    section(
+        ui,
+        "Latency",
+        "Time to first token (TTFT) of the retained requests; percentiles are nearest rank",
+    );
+    let Some(period) = latency.period else {
+        let observed = data.analysis.totals.ttft_count;
+        ui.label(muted(if observed > 0 {
+            format!(
+                "{observed} requests observed a first-token time, all in rolled-up days; those keep no individual request, so there is no percentile."
+            )
+        } else {
+            "No request observed a first-token time in this period.".to_owned()
+        }));
+        return;
+    };
+    ui.label(format!(
+        "p50 {} · p95 {} over {} retained requests",
+        crate::format::latency(f64::from(period.p50_ms)),
+        crate::format::latency(f64::from(period.p95_ms)),
+        period.samples
+    ));
+    if let Some(unranked) = data.unranked_observations() {
+        ui.label(muted(format!(
+            "{unranked} more observations are in rolled-up days, which keep no individual request, so they are not ranked."
+        )));
+    }
+    let days = |ui: &mut Ui| {
+        section(
+            ui,
+            "TTFT by day",
+            "p50 and p95 of each day; a day without a ranked request is a gap, not zero",
+        );
+        if let Some(first) = data.first {
+            usage_widgets::percentile_chart(
+                ui,
+                "core-usage-analysis-ttft-days",
+                first,
+                &data.day_quantiles(),
+            );
+        }
+    };
+    let scatter = |ui: &mut Ui| {
+        section(
+            ui,
+            "TTFT vs duration",
+            "Each dot is one request: time to first token against its whole duration",
+        );
+        let points: Vec<(u32, u32)> = latency.scatter.iter().map(|p| (p.0, p.1)).collect();
+        usage_widgets::scatter_chart(ui, "core-usage-analysis-ttft-scatter", &points);
+        ui.label(muted(scatter_caption(
+            latency.scatter.len(),
+            latency.scatter_population,
+        )));
+    };
+    if ui.available_width() >= TWO_COLUMNS {
+        ui.columns(2, |columns| {
+            days(&mut columns[0]);
+            scatter(&mut columns[1]);
+        });
+    } else {
+        days(ui);
+        scatter(ui);
+    }
+}
+
+/// How much of the population the scatter draws; the statistics above it are never from it.
+fn scatter_caption(drawn: usize, population: u32) -> String {
+    if (drawn as u64) < u64::from(population) {
+        format!(
+            "{drawn} of {population} requests drawn, always the same ones for the same ledger; the percentiles rank all of them."
+        )
+    } else {
+        format!("All {population} requests drawn.")
+    }
+}
+
 /// The price note and the older-days note, under the charts and the table alike.
 fn notes(ui: &mut Ui, data: &AnalysisData) {
     if let Some(note) = data.price_note() {
@@ -786,6 +1018,7 @@ pub(super) fn render_charts(
             )));
         }
     }
+    render_latency(ui, data);
     section(
         ui,
         "Project × Model",
@@ -839,6 +1072,9 @@ pub(super) fn render_table(
         });
     notes(ui, data);
     if let Some(note) = data.table_note(dimension, names) {
+        ui.label(muted(note));
+    }
+    if let Some(note) = data.p95_note(dimension) {
         ui.label(muted(note));
     }
 }
