@@ -19,6 +19,12 @@ use crate::{
 /// The MCP namespace the bridge serves the host catalog under.
 pub(super) const TOOL_PREFIX: &str = "mcp__evorch__";
 
+/// The digest of the effective catalog a session is started with: the tools in the order the
+/// host sent them, as the bridge is given them. A binding records it; so does restart evidence.
+pub(super) fn catalog_digest(tools: &[ToolSpec]) -> String {
+    digest(&[&serde_json::to_string(&catalog_of(tools)).unwrap_or_default()])
+}
+
 pub(super) fn catalog_of(tools: &[ToolSpec]) -> Vec<CatalogTool> {
     tools
         .iter()

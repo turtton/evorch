@@ -118,6 +118,28 @@ pub fn changed_read_schema() -> Value {
     json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]})
 }
 
+/// The pinned bundle with a loader hook that records every `tools/list` reply of the bridge's
+/// MCP server in the run's copy ([`mcp_lists`]). The product bridge is otherwise the same.
+pub fn observed_bundle_dir() -> PathBuf {
+    std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE")
+        .map(PathBuf::from)
+        .expect(
+            "EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE must name the output of \
+             `nix build .#claude-agent-sdk-bridge-mcp-observed`; these tests never skip",
+        )
+}
+
+/// Every `tools/list` reply the MCP server of the run's sessions has given, oldest first: the
+/// `tools` array as the CLI received it. Empty for a bundle that does not observe.
+pub fn mcp_lists(copy: &std::path::Path) -> Vec<Value> {
+    let file = copy.join("config/evorch-observer/tools-list.jsonl");
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["tools"].clone())
+        .collect()
+}
+
 pub fn bundle_dir() -> PathBuf {
     std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE")
         .map(PathBuf::from)
@@ -242,10 +264,16 @@ pub struct Rig {
     pub dir: test_socket_dir::SplitDir,
     pub work_base: PathBuf,
     pub db: Option<storage::Storage>,
+    /// The bundle the run's sessions start from, for the process a restart brings up too.
+    pub bundle: PathBuf,
 }
 
 /// The profile config of the SDK backend against a loopback mock.
 pub fn sdk_profile(mock: &mock::Mock, ca: PathBuf) -> ProviderProfileConfig {
+    sdk_profile_on(mock, ca, bundle_dir())
+}
+
+pub fn sdk_profile_on(mock: &mock::Mock, ca: PathBuf, bundle: PathBuf) -> ProviderProfileConfig {
     ProviderProfileConfig {
         provider_type: ProviderTypeConfig::AnthropicSubscription,
         api_protocol: ApiProtocolConfig::AnthropicMessages,
@@ -257,7 +285,7 @@ pub fn sdk_profile(mock: &mock::Mock, ca: PathBuf) -> ProviderProfileConfig {
         default_model: MODEL.into(),
         backend: Some(ProviderBackendConfig::AgentSdk {
             offline_mock: AgentSdkOfflineMock {
-                bundle: bundle_dir(),
+                bundle,
                 address: mock.addr,
                 ca_file: ca,
             },
@@ -346,22 +374,28 @@ impl Rig {
 
     /// `configure` may add an approval gate or a policy to the executor.
     pub async fn start_with(configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>)) -> Self {
-        Self::start_inner(false, configure, |_| {}).await
+        Self::start_inner(false, bundle_dir(), configure, |_| {}).await
     }
 
     /// `adjust` may change the configuration before the model is composed from it.
     pub async fn start_configured(adjust: impl FnOnce(&mut Config)) -> Self {
-        Self::start_inner(false, |_, _| {}, adjust).await
+        Self::start_inner(false, bundle_dir(), |_, _| {}, adjust).await
+    }
+
+    /// The same rig on the bundle that records the MCP server's `tools/list` replies.
+    pub async fn start_observing_mcp() -> Self {
+        Self::start_inner(false, observed_bundle_dir(), |_, _| {}, |_| {}).await
     }
 
     /// The product's own instructions (the real prompt catalog) and tools (the standard
     /// tool set plus the runtime's meta operations) instead of the test tools.
     pub async fn start_product() -> Self {
-        Self::start_inner(true, |_, _| {}, |_| {}).await
+        Self::start_inner(true, bundle_dir(), |_, _| {}, |_| {}).await
     }
 
     async fn start_inner(
         product: bool,
+        bundle: PathBuf,
         configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
         adjust: impl FnOnce(&mut Config),
     ) -> Self {
@@ -374,7 +408,7 @@ impl Rig {
         providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), &work_base)
             .unwrap();
         let bus = Arc::new(EventBus::new(1024));
-        let mut config = config_with(sdk_profile(&mock, ca));
+        let mut config = config_with(sdk_profile_on(&mock, ca, bundle.clone()));
         adjust(&mut config);
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
         let executed = Arc::new(Executed::default());
@@ -414,6 +448,7 @@ impl Rig {
             dir,
             work_base,
             db: None,
+            bundle,
         }
     }
 
@@ -428,7 +463,7 @@ impl Rig {
     pub fn next_process(&self, changed_read: bool) -> Process {
         let bus = Arc::new(EventBus::new(1024));
         let ca = self.dir.sockets().join("mock-ca.pem");
-        let config = config_with(sdk_profile(&self.mock, ca));
+        let config = config_with(sdk_profile_on(&self.mock, ca, self.bundle.clone()));
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
         let mut executor = ToolExecutor::new(bus.clone());
         for tool in host_tools_of(&self.executed, changed_read) {

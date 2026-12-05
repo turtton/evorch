@@ -927,6 +927,12 @@
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # ADR 0048: the pinned Node + Claude Agent SDK + Claude Code bridge.
           claude-agent-sdk-bridge = claudeAgentSdkBridge;
+          # Test only: the same bridge behind a loader hook that records the MCP server's
+          # `tools/list` replies (sidecars/claude-agent-sdk/test/mcp-observed-bundle.nix).
+          claude-agent-sdk-bridge-mcp-observed = import ./sidecars/claude-agent-sdk/test/mcp-observed-bundle.nix {
+            inherit pkgs;
+            original = claudeAgentSdkBridge;
+          };
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # CI only: the attic client for the push step (see atticClient).
           attic-client = atticClient;

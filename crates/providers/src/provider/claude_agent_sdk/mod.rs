@@ -32,3 +32,12 @@ pub use session::{
     LoopbackUpstream, ProcId, ProcSource, ProcStat, RETIRE_DEADLINE, ReadyInfo, RetireError,
     Retired, StartupTimings, TreeWatch,
 };
+
+/// The digest of the effective tool catalog a session is started with (the tools, in order, as
+/// the bridge is given them). A run's binding records it, and a restart's consumed tool
+/// evidence names the old and the new one, so the SDK client can tie the evidence to the
+/// catalogs it actually resumes from and sends.
+#[must_use]
+pub fn effective_catalog_digest(tools: &[crate::ToolSpec]) -> String {
+    convert::catalog_digest(tools)
+}

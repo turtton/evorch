@@ -25,7 +25,7 @@ use event_bus::AgentRunPhase;
 use providers::provider::claude_agent_sdk as sdk;
 use runtime::quiesce::{HostRestartGate, HostRestartPhase, RecoveryRecipe, ResumePolicy};
 use runtime::{CurrentRecoveryAuthority, RunConfig, RunId};
-use serde_json::Value;
+use serde_json::{Value, json};
 use storage::recovery::restart::RestartMutation;
 
 const TOLERANCE_TOKENS: usize = 32;
@@ -97,6 +97,9 @@ struct Restarted {
     /// The run's binding as the old process left it.
     binding_before: Value,
     boundary_applied: bool,
+    /// The host's tools of the request before the restart and of the one after it.
+    old_tools: Vec<providers::ToolSpec>,
+    new_tools: Vec<providers::ToolSpec>,
     /// Locks and guards of the new process that must outlive the test body.
     _keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -104,7 +107,14 @@ struct Restarted {
 /// A chat with a tool call and result in its history, planned-restarted into a build whose
 /// `read` has `changed_read`'s schema. Returns once the run is active again in the new process.
 async fn planned_handoff(changed_read: bool) -> Restarted {
-    let rig = Rig::start().await.with_storage();
+    // A changed catalog is compared with what the MCP server really lists: that run uses the
+    // bundle that records it (the same bridge otherwise).
+    let rig = if changed_read {
+        Rig::start_observing_mcp().await
+    } else {
+        Rig::start().await
+    }
+    .with_storage();
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -243,6 +253,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
             .unwrap()
             .input_schema = changed_read_schema();
     }
+    let candidate_tools = candidate.request.tools.clone();
     let new_catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
     let evidence = restarted
         .prepare_restart_tool_evidence(
@@ -328,6 +339,8 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         session_before,
         binding_before,
         boundary_applied,
+        old_tools: old_input.request.tools.clone(),
+        new_tools: candidate_tools,
         _keep: Vec::new(),
     }
 }
@@ -398,6 +411,59 @@ async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_th
     };
     assert_eq!(settings(after), settings(original));
 
+    // The host's input and the MCP catalog, each from the host fixtures (the `Message`s the host
+    // sent and the `ToolSpec`s of each side), apart from the wire above. The old process's
+    // request is the last one before the restart; "Mock reply to message N" is the one reply the
+    // mock gives a request of N messages.
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let assistant = |request: &Recorded| {
+        let text = format!("Mock reply to message {}", request.message_count);
+        json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
+    };
+    assert_eq!(
+        host_messages(after)[host_messages(original).len()..],
+        [assistant(original), user("after the restart")],
+        "the input B added after the restart: the unanswered turn's reply and the new message"
+    );
+    assert_eq!(
+        host_messages(next)[host_messages(after).len()..],
+        [assistant(after), user("the next normal turn")],
+        "the input N added"
+    );
+    let mcp_tools = |tools: &[providers::ToolSpec]| {
+        Value::Array(
+            tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "inputSchema": tool.input_schema,
+                    })
+                })
+                .collect(),
+        )
+    };
+    let (old_list, new_list) = (
+        mcp_tools(&restarted.old_tools),
+        mcp_tools(&restarted.new_tools),
+    );
+    assert_ne!(old_list, new_list, "the two catalogs differ in `read` only");
+    let listed = mcp_lists(&restarted.rig.copy_of(run).unwrap());
+    let changed_at = listed.iter().position(|list| *list == new_list);
+    assert!(
+        listed.first() == Some(&old_list)
+            && changed_at.is_some_and(|at| listed[..at].iter().all(|list| *list == old_list)
+                && listed[at..].iter().all(|list| *list == new_list)),
+        "the MCP server listed the old catalog for the old session and the new one, in the same \
+         order with the same descriptions and schemas, after the restart: {listed:#?}"
+    );
+    let digest = sdk::effective_catalog_digest;
+    assert_eq!(
+        restarted.binding_before["catalog_digest"],
+        digest(&restarted.old_tools)
+    );
+    assert_ne!(digest(&restarted.old_tools), digest(&restarted.new_tools));
     // The history the model saw: the earlier messages are a prefix of the first request after
     // the restart, with the same calls and results under the same IDs.
     let (before, following) = (host_messages(original), host_messages(after));
@@ -436,6 +502,7 @@ async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_th
         binding["catalog_digest"],
         restarted.binding_before["catalog_digest"]
     );
+    assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
     let transition = &binding["transition"];
     assert_eq!(transition["method"], "resume_current_catalog");
     assert_eq!(transition["reasons"], serde_json::json!(["planned"]));
@@ -890,6 +957,8 @@ async fn cold_boot_of(
     assert_eq!(activated, expected);
     publication.release();
     Restarted {
+        old_tools: Vec::new(),
+        new_tools: Vec::new(),
         rig,
         process,
         events,

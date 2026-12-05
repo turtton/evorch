@@ -867,6 +867,12 @@ impl AgentRuntime {
             new_build: Some(evidence.new_build.clone()),
             old_catalog: Some(evidence.old_catalog_fingerprint.clone()),
             new_catalog: Some(evidence.new_catalog_fingerprint.clone()),
+            old_effective: Some(
+                providers::provider::claude_agent_sdk::effective_catalog_digest(&old.request.tools),
+            ),
+            new_effective: Some(
+                providers::provider::claude_agent_sdk::effective_catalog_digest(&new.request.tools),
+            ),
         };
         let mutation = match self.shared.cold_adoption.get() {
             Some(cold) => RestartMutation::ConsumeColdTools {

@@ -496,7 +496,7 @@ async fn run_step(
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<(Box<RunSession>, ChatResponse), ProviderError> {
     let catalog = convert::catalog_of(&step.tools);
-    let catalog_digest = convert::digest(&[&serde_json::to_string(&catalog).unwrap_or_default()]);
+    let catalog_digest = convert::catalog_digest(&step.tools);
     if step.system.trim().is_empty() {
         return Err(unavailable("the request carries no instructions"));
     }
@@ -653,7 +653,9 @@ async fn open_session(
     let evidence = store::Evidence {
         conversation,
         seal: seal.as_deref(),
-        catalog_change_proven: restart_tool_change.is_some(),
+        catalog_change: restart_tool_change
+            .and_then(|change| change.effective_catalogs())
+            .map(|(old, new)| store::CatalogChange { old, new }),
     };
     // Whatever this finds, a refusal ends the request here: nothing has been launched, sent
     // or dispatched, and the next request of the run is judged again from the record.
@@ -806,7 +808,7 @@ async fn stage(
         Taken::Absent => Stopped::NoLiveSession,
     };
     let catalog = convert::catalog_of(&step.tools);
-    let catalog_digest = convert::digest(&[&serde_json::to_string(&catalog).unwrap_or_default()]);
+    let catalog_digest = convert::catalog_digest(&step.tools);
     let system_digest = convert::digest(&[&step.system]);
     let session = launch_session(
         step,

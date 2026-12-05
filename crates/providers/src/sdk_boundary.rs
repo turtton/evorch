@@ -40,18 +40,29 @@ pub struct RestartFact {
     pub old_catalog: Option<String>,
     /// Fingerprint of the tool catalog the restored run sends.
     pub new_catalog: Option<String>,
+    /// Digest of the ordered effective tool catalog the run's last step was sent with, and of
+    /// the one the restored run is to send (`effective_catalog_digest` of the evidence's old and
+    /// new tool lists). The SDK client holds them against its own binding and request.
+    pub old_effective: Option<String>,
+    pub new_effective: Option<String>,
+}
+
+fn named(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|text| !text.is_empty())
 }
 
 impl RestartFact {
-    /// Whether this fact is the runtime's consumed tool evidence for a change of build: both
-    /// builds and both catalog fingerprints are named, and the builds differ. A fact the runtime
-    /// filled in from nothing (every field `None`), or one of a run that stayed on its build,
-    /// proves no tool change.
+    /// The old and new effective catalog digests, when this fact is the runtime's consumed tool
+    /// evidence for a change of build: both builds named and different, and every fingerprint
+    /// and digest present and not empty. A fact the runtime filled in from nothing, one with an
+    /// empty value, or one of a run that stayed on its build names no pair.
     #[must_use]
-    pub fn proves_tool_change(&self) -> bool {
-        matches!((&self.old_build, &self.new_build), (Some(old), Some(new)) if old != new)
-            && self.old_catalog.is_some()
-            && self.new_catalog.is_some()
+    pub fn effective_catalogs(&self) -> Option<(&str, &str)> {
+        let (old_build, new_build) = (named(&self.old_build)?, named(&self.new_build)?);
+        named(&self.old_catalog)?;
+        named(&self.new_catalog)?;
+        (old_build != new_build).then_some(())?;
+        Some((named(&self.old_effective)?, named(&self.new_effective)?))
     }
 }
 
@@ -458,12 +469,15 @@ impl ClaimedBoundary {
         self.boundary.diagnosis()
     }
 
-    /// The planned restart's consumed tool evidence, when the boundary carries one that proves
-    /// a tool change. A cold restart's fact is never this: no handoff proof stands behind it.
+    /// The planned restart's consumed tool evidence, when the boundary carries one that names a
+    /// change of build and the old and new effective catalogs. A cold restart's fact is never
+    /// this: no handoff proof stands behind it.
     #[must_use]
     pub fn planned_tool_change(&self) -> Option<&RestartFact> {
         self.facts().iter().find_map(|fact| match fact {
-            BoundaryFact::Planned(restart) if restart.proves_tool_change() => Some(restart),
+            BoundaryFact::Planned(restart) if restart.effective_catalogs().is_some() => {
+                Some(restart)
+            }
             _ => None,
         })
     }
@@ -625,6 +639,8 @@ mod tests {
             new_build: Some(new.into()),
             old_catalog: Some("fp-old".into()),
             new_catalog: Some("fp-new".into()),
+            old_effective: Some("eff-old".into()),
+            new_effective: Some("eff-new".into()),
         };
         let claimed = |fact: BoundaryFact| {
             let b = boundary(vec![fact]);
@@ -639,6 +655,10 @@ mod tests {
             Some(&evidence("a", "b")),
             "another build, both catalogs named"
         );
+        assert_eq!(
+            evidence("a", "b").effective_catalogs(),
+            Some(("eff-old", "eff-new"))
+        );
         for fact in [
             BoundaryFact::Planned(evidence("a", "a")),
             BoundaryFact::Planned(RestartFact::default()),
@@ -648,6 +668,22 @@ mod tests {
             }),
             BoundaryFact::Planned(RestartFact {
                 new_build: None,
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                old_effective: None,
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                new_effective: Some(String::new()),
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                new_catalog: Some(String::new()),
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                old_build: Some(String::new()),
                 ..evidence("a", "b")
             }),
             BoundaryFact::Cold(evidence("a", "b")),

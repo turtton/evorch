@@ -361,9 +361,17 @@ pub(super) struct Evidence<'a> {
     /// The calls of the request boundary's seal fact, when the restart declared one.
     pub seal: Option<&'a [String]>,
     /// The request's boundary carries a planned restart's consumed tool evidence: another build
-    /// ran the run's last step and the evidence names the catalog change, so a differing tool
-    /// catalog is explained and the session may carry it (see [`Resume::catalog_changed`]).
-    pub catalog_change_proven: bool,
+    /// ran the run's last step, and the evidence names the effective catalog of that step and the
+    /// one this request is to send. Only a record and a request that are those two catalogs have
+    /// their difference explained (see [`Resume::catalog_changed`]).
+    pub catalog_change: Option<CatalogChange<'a>>,
+}
+
+/// The old and new effective catalog digests a restart's consumed tool evidence names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CatalogChange<'a> {
+    pub old: &'a str,
+    pub new: &'a str,
 }
 
 /// A record that may be resumed in place, under its own SDK session.
@@ -433,8 +441,9 @@ impl Binding {
         // A differing catalog that is the only difference, and that the boundary explains, is
         // carried by the resume itself. With anything else wrong, or without the evidence, it
         // stays part of the refusal.
-        let catalog_changed = evidence.catalog_change_proven
-            && !found.is_empty()
+        let catalog_changed = evidence.catalog_change.is_some_and(|change| {
+            self.catalog_digest == change.old && now.catalog_digest == change.new
+        }) && !found.is_empty()
             && found.iter().all(|r| r.cause == Cause::CatalogChanged);
         if catalog_changed {
             found.clear();
@@ -1282,7 +1291,7 @@ mod tests {
             &Evidence {
                 conversation: &refs,
                 seal,
-                catalog_change_proven: false,
+                catalog_change: None,
             },
             || transcript,
         )
@@ -1328,20 +1337,22 @@ mod tests {
         let conversation = history()[..2].to_vec();
         let mut changed = settled();
         changed.catalog_digest = "other".into();
-        let run = |b: &Binding, proven: bool, v: &Versions, transcript: Transcript| {
-            let refs: Vec<&Message> = conversation.iter().collect();
-            b.judge(
-                &now(v, &alive),
-                &Evidence {
-                    conversation: &refs,
-                    seal: None,
-                    catalog_change_proven: proven,
-                },
-                || transcript,
-            )
-        };
+        let proof = Some(("other", "cat"));
+        let run =
+            |b: &Binding, change: Option<(&str, &str)>, v: &Versions, transcript: Transcript| {
+                let refs: Vec<&Message> = conversation.iter().collect();
+                b.judge(
+                    &now(v, &alive),
+                    &Evidence {
+                        conversation: &refs,
+                        seal: None,
+                        catalog_change: change.map(|(old, new)| CatalogChange { old, new }),
+                    },
+                    || transcript,
+                )
+            };
         assert_eq!(
-            run(&changed, true, &v, Transcript::Found(confirmed())),
+            run(&changed, proof, &v, Transcript::Found(confirmed())),
             Ok(Resume {
                 earlier_protocol: None,
                 catalog_changed: true,
@@ -1349,7 +1360,7 @@ mod tests {
             })
         );
         assert_eq!(
-            run(&changed, false, &v, Transcript::Found(confirmed()))
+            run(&changed, None, &v, Transcript::Found(confirmed()))
                 .unwrap_err()
                 .cause,
             Cause::CatalogChanged
@@ -1358,12 +1369,12 @@ mod tests {
         let mut altered = confirmed();
         altered.fingerprint = "other-fp".into();
         assert_eq!(
-            run(&changed, true, &v, Transcript::Found(altered))
+            run(&changed, proof, &v, Transcript::Found(altered))
                 .unwrap_err()
                 .cause,
             Cause::Composite(vec![Cause::CatalogChanged, Cause::ContentAltered])
         );
-        let missing = run(&changed, true, &v, Transcript::Missing).unwrap_err();
+        let missing = run(&changed, proof, &v, Transcript::Missing).unwrap_err();
         assert_eq!(
             missing.cause,
             Cause::Candidate(Candidate {
@@ -1378,7 +1389,7 @@ mod tests {
         assert!(matches!(
             run(
                 &changed,
-                true,
+                proof,
                 &other_writer,
                 Transcript::Found(confirmed())
             )
@@ -1392,7 +1403,7 @@ mod tests {
         let mut other_account = changed.clone();
         other_account.account = "acct-b".into();
         assert_eq!(
-            run(&other_account, true, &v, Transcript::Found(confirmed()))
+            run(&other_account, proof, &v, Transcript::Found(confirmed()))
                 .unwrap_err()
                 .cause,
             Cause::Composite(vec![Cause::AccountChanged, Cause::CatalogChanged])
@@ -1400,14 +1411,33 @@ mod tests {
         let mut other_model = changed.clone();
         other_model.model = "n".into();
         assert!(matches!(
-            run(&other_model, true, &v, Transcript::Found(confirmed()))
+            run(&other_model, proof, &v, Transcript::Found(confirmed()))
                 .unwrap_err()
                 .cause,
             Cause::Composite(causes) if causes.contains(&Cause::SettingsChanged)
         ));
+        // Evidence that is empty, or valid for another pair of catalogs (the record's or the
+        // request's catalog is not the one it names, or the pair is the wrong way round), explains
+        // nothing: the difference stays a refusal.
+        for other in [
+            Some(("", "cat")),
+            Some(("other", "")),
+            Some(("", "")),
+            Some(("elsewhere", "cat")),
+            Some(("other", "elsewhere")),
+            Some(("cat", "other")),
+        ] {
+            assert_eq!(
+                run(&changed, other, &v, Transcript::Found(confirmed()))
+                    .unwrap_err()
+                    .cause,
+                Cause::CatalogChanged,
+                "{other:?}"
+            );
+        }
         // Nothing to carry: the proof alone changes nothing.
         assert_eq!(
-            run(&settled(), true, &v, Transcript::Found(confirmed())),
+            run(&settled(), proof, &v, Transcript::Found(confirmed())),
             Ok(Resume {
                 earlier_protocol: None,
                 catalog_changed: false,
@@ -1555,7 +1585,7 @@ mod tests {
                     &Evidence {
                         conversation: &refs,
                         seal: None,
-                        catalog_change_proven: false,
+                        catalog_change: None,
                     },
                     || panic!("the copy of another writer is not read"),
                 )
