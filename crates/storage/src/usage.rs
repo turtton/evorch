@@ -77,7 +77,8 @@ pub struct RunAttribution {
     pub project_id: Option<String>,
 }
 
-/// A ledger row joined with its run attribution.
+/// A ledger row with the thread and project that own its run, resolved from the canonical run
+/// ownership (none when no thread owns the run), not from [`RunAttribution`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageRequestRow {
     pub record: UsageRequestRecord,
@@ -97,7 +98,7 @@ pub struct UsageRequestRow {
 pub struct UsageRequestPageQuery<'a> {
     pub from_day: &'a str,
     pub to_day: &'a str,
-    /// The project of the owner the ledger joins in.
+    /// The project of the thread that owns the run, resolved as [`UsageRequestRow::project_id`] is.
     pub project_id: Option<&'a str>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
