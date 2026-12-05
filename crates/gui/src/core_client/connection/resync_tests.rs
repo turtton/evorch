@@ -4,13 +4,14 @@
 use super::*;
 use workbench_client::fake::FakeServer;
 use workbench_protocol::{
-    envelope::{ReplyPayload, ReplyResult, RequestBody},
+    envelope::{Control, ReplyPayload, ReplyResult, RequestBody},
     errors::{RetryAdvice, WorkbenchError},
     events::{CloseReason, EventCursor, ResyncReason, SnapshotItem, SubscriptionStarted},
+    handshake::WireLimits,
     ids::{PageCursor, SnapshotId, SubscriptionId},
-    namespaces::{WorkspaceEvent, projection::ProjectionQuery},
+    namespaces::{ExecutionEvent, WorkspaceEvent, projection::ProjectionQuery},
     queries::SnapshotPage,
-    views::{Page, ThreadState, ThreadSummary},
+    views::{Page, RunPhase, ThreadState, ThreadSummary},
     wire::{InstanceEpoch, Revision, Sequence, UnixMillis},
 };
 
@@ -418,6 +419,86 @@ fn stop_chat(thread: &str) -> Action {
         ),
         draft: Some((thread.into(), 1)),
     }
+}
+
+#[tokio::test]
+async fn a_stop_from_the_backlog_of_an_ended_subscription_cannot_reach_dispatch() {
+    let (client, mut core) = tests::connect_with_limits(
+        7,
+        WireLimits {
+            subscription_queue_events: 2,
+            ..WireLimits::default()
+        },
+    )
+    .await;
+    let mut stream = subscription(&client, &mut core, 1, None).await;
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    let (cache, caps, delivered) = new_cut();
+    shared
+        .lock()
+        .unwrap()
+        .begin_session(cache, caps, &delivered, Vec::new());
+
+    let run = |sequence, phase| EventEnvelope {
+        subscription_id: stream.id().clone(),
+        cursor: cursor(sequence),
+        caused_by_request_id: None,
+        event: UiEvent::Execution(ExecutionEvent::RunChanged {
+            run: serde_json::from_value(serde_json::json!({
+                "id": "r",
+                "thread": "first-0",
+                "role": "worker",
+                "phase": phase,
+                "revision": sequence.to_string(),
+            }))
+            .unwrap(),
+        }),
+    };
+    // The reader receives the stopped root before the GUI drains the active one.
+    for (offset, phase) in [(1, "running"), (2, "cancelled"), (3, "cancelled")] {
+        core.event(run(CUT + offset, phase));
+    }
+    let unsubscribe = core.recv_request().await.unwrap();
+    assert_eq!(
+        unsubscribe.body,
+        RequestBody::Control(Control::Unsubscribe {
+            subscription_id: stream.id().clone()
+        })
+    );
+    core.reply(
+        &unsubscribe.request_id,
+        ReplyResult::Success(ReplyPayload::Unsubscribed {
+            subscription_id: stream.id().clone(),
+        }),
+    );
+
+    // The oldest delta can still be on screen, and the resync marker is behind
+    // another delta. An action selected between these updates must not get through.
+    let first = stream.next().await.unwrap();
+    assert_eq!(first.cursor, cursor(CUT + 1));
+    assert!(shared.lock().unwrap().deliver_event(first));
+    assert_eq!(
+        shared.lock().unwrap().cache.runs["r"].phase,
+        RunPhase::Running
+    );
+    assert!(admit_live_action(&stream, &shared, &ctx, stop_chat("first-0")).is_none());
+    let second = stream.next().await.unwrap();
+    assert_eq!(second.cursor, cursor(CUT + 2));
+    assert!(matches!(
+        stream.next().await.unwrap().event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::SlowSubscriber
+        })
+    ));
+
+    let fresh = subscription(&client, &mut core, 1, None).await;
+    let (cache, caps, delivered) = new_cut();
+    shared
+        .lock()
+        .unwrap()
+        .begin_session(cache, caps, &delivered, Vec::new());
+    assert!(admit_live_action(&fresh, &shared, &ctx, stop_chat("first-0")).is_some());
 }
 
 fn new_cut() -> (

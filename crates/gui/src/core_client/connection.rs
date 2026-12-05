@@ -730,7 +730,11 @@ pub async fn serve(
                 }
             };
             loop {
-                let upload = next_upload(&shared, &uncertain);
+                let upload = if stream.end().is_none() {
+                    next_upload(&shared, &uncertain)
+                } else {
+                    None
+                };
                 tokio::select! {
                     _ = client.closed() => break,
                     change = stop.changed() => {
@@ -745,8 +749,11 @@ pub async fn serve(
                     }
                     completion = html.next() => update(&shared, &ctx, |s| deliver_html(s, completion)),
                     () = std::future::ready(()), if upload.is_some() => {
-                        let (command, pending) = upload.expect("upload branch enabled");
-                        send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
+                        // The reader can end the stream after this upload was selected.
+                        if stream.end().is_none() {
+                            let (command, pending) = upload.expect("upload branch enabled");
+                            send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
+                        }
                     }
                     event = stream.next() => {
                         let Some(event) = event else { break };
@@ -799,6 +806,7 @@ pub async fn serve(
                         let Some(action) = action else { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return };
                         if matches!(action, Action::Reconnect) { reconnect_requested = true; break 'session; }
                         if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return; }
+                        let Some(action) = admit_live_action(&stream, &shared, &ctx, action) else { continue };
                         match action {
                             Action::CleanStop { projection, observation } => {
                                 let followup = observation.is_some();
@@ -1942,6 +1950,23 @@ pub(super) fn refuse_while_disconnected(
     action: Action,
 ) {
     update(shared, ctx, |s| refuse_in(s, action));
+}
+
+/// The reader can already know the subscription is over while `next` still
+/// returns queued events. They retain their order (including restart evidence),
+/// but the cut they describe must no longer authorize actions.
+fn admit_live_action(
+    stream: &Subscription,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    action: Action,
+) -> Option<Action> {
+    if stream.end().is_none() {
+        Some(action)
+    } else {
+        refuse_while_disconnected(shared, ctx, action);
+        None
+    }
 }
 
 /// Install a new cut. When it replaces one that is still on screen (`replacing`), what the
