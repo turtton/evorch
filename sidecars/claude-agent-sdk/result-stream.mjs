@@ -169,6 +169,43 @@ export function userContent(blocks) {
   );
 }
 
+// The names a `/name` at the start of a user input runs as a command of the CLI: every name
+// and alias of the list the CLI reports at start. The pinned CLI matches them exactly (case
+// included), so nothing is normalized here.
+export function slashCommandNames(commands) {
+  if (!Array.isArray(commands)) throw new Error("the CLI did not report its command list");
+  const names = new Set();
+  for (const command of commands) {
+    if (typeof command?.name !== "string") throw new Error("the CLI reported a command without a name");
+    names.add(command.name);
+    for (const alias of command.aliases ?? []) if (typeof alias === "string") names.add(alias);
+  }
+  return names;
+}
+
+// The CLI reads a user input as a command when its last block is text that begins, at its first
+// byte, with `/` and a listed name followed by whitespace or the end (`/compact`, `/compact args`,
+// `/clear`, `/init`, `/reset`; not ` /compact`, `/compactx`, `/COMPACT`, `/`, `/a/b`). Text in
+// any other block, and a last block that is an image, is data to it (0d, L).
+export function isSlashCommand(text, names) {
+  if (!text.startsWith("/")) return false;
+  return names.has(text.slice(1).split(/\s/u, 1)[0]);
+}
+
+// What the model is told instead of a command-shaped text: the smallest frame that says the
+// user sent this text, byte for byte between the markers, and that cannot itself begin with `/`.
+export function quoteSlashInput(text) {
+  return `The user sent this exact text between the markers.\n<<<\n${text}\n>>>`;
+}
+
+// The blocks to hand the SDK: the last text block quoted when the CLI would run it as a command,
+// everything else exactly as received. The block count and order never change.
+export function protectSlashInput(blocks, names) {
+  const last = blocks.at(-1);
+  if (last?.type !== "text" || !isSlashCommand(last.text, names)) return blocks;
+  return [...blocks.slice(0, -1), { type: "text", text: quoteSlashInput(last.text) }];
+}
+
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 // What each block comes to: kind, MIME type, bytes (an image's decoded bytes, not its base64

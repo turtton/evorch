@@ -255,8 +255,18 @@ async function crash() {
   await exit;
 }
 
+// The sample as the string a text-only client sends, or as ordered blocks: alone, beside an
+// image or another text, first or last.
 function slashContent() {
-  return spec.shape === "string" ? spec.sample : [text(spec.sample)];
+  switch (spec.shape) {
+    case "string": return spec.sample;
+    case "blocks": return [text(spec.sample)];
+    case "text-image": return [text(spec.sample), image(spec.png)];
+    case "image-text": return [image(spec.png), text(spec.sample)];
+    case "text-text": return [text(spec.sample), text("TAIL-after")];
+    case "lead-text": return [text("LEAD-before"), text(spec.sample)];
+    default: throw new Error(`no such shape: ${spec.shape}`);
+  }
 }
 
 // What the stream says about one event, for the slash observations: which events exist,
@@ -457,7 +467,7 @@ try {
     }
     case "slash-list": {
       const init = await q.initializationResult();
-      trace.push({ type: "slash-list", commands: init.commands.map((c) => ({ name: c.name, argumentHint: c.argumentHint })) });
+      trace.push({ type: "slash-list", commands: init.commands.map((c) => ({ name: c.name, argumentHint: c.argumentHint, aliases: c.aliases ?? [] })) });
       break;
     }
     case "slash": {

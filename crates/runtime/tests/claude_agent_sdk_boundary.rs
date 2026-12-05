@@ -45,10 +45,19 @@ async fn host_manual_compaction_does_not_reach_the_sdk() {
     boundary_host::product_manual_compaction().await;
 }
 
-// TODO(b2-replan): Assign the compaction PR that makes ordinary slash input inert.
 #[tokio::test(flavor = "multi_thread")]
-async fn host_plain_slash_compact_can_invoke_the_cli_command_without_a_host_boundary() {
+async fn host_plain_slash_compact_reaches_the_model_as_data_without_a_host_boundary() {
     boundary_host::product_slash_as_user_data().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_slash_commands_reach_the_model_quoted_in_every_delivery() {
+    boundary_host::product_slash_commands_reach_the_model_quoted().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_slash_look_alikes_and_block_order_are_not_rewritten() {
+    boundary_host::product_slash_look_alikes_are_not_rewritten().await;
 }
 
 // TODO(b2-replan): Assign the member-switch PR that replaces this refusal with O/B/F/N.
@@ -595,7 +604,7 @@ async fn compact_as_a_cli_command_replaces_history_using_the_sdk_cut() {
     assert!(wire_text(n).contains("CUT-normal-follow-up"));
 }
 
-// TODO(b2-replan): Assign the compaction PR that retains this negative authority check.
+// L pairs this raw pin with the product tests `host_slash_*`: a slash inside a sentence and a checkpoint-looking text are plain data to the CLI and the bridge leaves them as they are.
 #[tokio::test(flavor = "multi_thread")]
 async fn compact_and_checkpoint_looking_data_are_not_a_boundary() {
     let o = observe("compact-data", 6).await;
@@ -611,7 +620,7 @@ async fn compact_and_checkpoint_looking_data_are_not_a_boundary() {
     assert_normal_prefix(&o.wire[4], &o.wire[5]);
 }
 
-// TODO(b2-replan): Assign the compaction PR that proves literal inputs do not become commands.
+// L keeps this negative control (disabling the CLI commands alone leaves local-command output in the next request) and pairs it with `host_slash_*`: the product delivers the text and no output follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn disabling_slash_commands_does_not_deliver_exact_compact_as_a_normal_turn() {
     let o = observe("compact-literal", 5).await;
@@ -1068,6 +1077,74 @@ async fn quoted_command_samples_reach_the_model_as_ordinary_data() {
         );
         assert_slash_cell(cell, true);
         assert_eq!(cell.command, None, "{cell:?}");
+    }
+}
+
+/// L: where the CLI reads a command in an input, with the list it reports at start. The last
+/// block decides (and only when it is text); the name must be a listed name or alias, case
+/// included, at the first byte, and end at whitespace or the end of the text. This is the rule
+/// the bridge's quoting follows (`protectSlashInput`).
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_reading_follows_the_last_block_and_the_listed_names() {
+    let list = boundary_slash::list().await;
+    let aliases = |name: &str| -> Vec<String> {
+        list["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(aliases("clear").contains(&"reset".to_owned()));
+    let shapes: Vec<&str> = ["string", "blocks"]
+        .into_iter()
+        .chain(boundary_slash::BLOCK_SHAPES)
+        .collect();
+    let work: Vec<_> = boundary_slash::EDGE_SAMPLES
+        .iter()
+        .chain(&[("compact", "/compact"), ("clear", "/clear")])
+        .map(|(label, input)| {
+            let (label, input, shapes) = ((*label).to_owned(), (*input).to_owned(), shapes.clone());
+            tokio::spawn(async move {
+                let mut cells = Vec::new();
+                for shape in shapes {
+                    cells.push(boundary_slash::observe_cell(&label, shape, "normal", &input).await);
+                }
+                cells
+            })
+        })
+        .collect();
+    for w in work {
+        for cell in w.await.unwrap() {
+            let command = match cell.sample.as_str() {
+                "compact" | "compact-newline-args" | "compact-tab-args" | "trailing-newline" => {
+                    Some("/compact")
+                }
+                "clear" | "alias-reset" => Some("/clear"),
+                "context" => Some("/context"),
+                "effort" => Some("/effort"),
+                _ => None,
+            };
+            // Image or other text last: the sample is data, wherever it begins.
+            let last_block_is_it = !matches!(cell.shape.as_str(), "text-image" | "text-text");
+            let expected = command.filter(|_| last_block_is_it);
+            eprintln!(
+                "slash edge {:<22} {:<10} -> {:?}",
+                cell.sample, cell.shape, cell.command
+            );
+            assert_eq!(cell.command.as_deref(), expected, "{cell:?}");
+            assert_eq!(cell.reached_model, expected.is_none(), "{cell:?}");
+            assert_eq!(
+                cell.session_ids,
+                if expected == Some("/clear") { 2 } else { 1 },
+                "{cell:?}"
+            );
+        }
     }
 }
 
