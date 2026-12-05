@@ -93,7 +93,9 @@ impl ClaudeClient {
         Ok(self.inner.clone().with_claude_account_id(account))
     }
 
-    async fn messages_auth(&self) -> Result<(AnthropicClient, ProviderAuth), ProviderError> {
+    async fn messages_auth(
+        &self,
+    ) -> Result<(AnthropicClient, ProviderAuth, ClaudeTokenBundle), ProviderError> {
         let lock = self.store.refresh_lock();
         let _guard = lock.lock().await;
         let bundle = load_bundle(self.store.as_ref())?;
@@ -107,7 +109,8 @@ impl ClaudeClient {
         let bundle = freshen_bundle(self.store.as_ref(), &self.oauth, bundle).await?;
         Ok((
             self.messages_client(&bundle)?,
-            ProviderAuth::new(bundle.access_token),
+            ProviderAuth::new(bundle.access_token.clone()),
+            bundle,
         ))
     }
 }
@@ -130,22 +133,22 @@ impl ProviderClient for ClaudeClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
-        let (client, auth) = self.messages_auth().await?;
+        let (client, auth, bundle) = self.messages_auth().await?;
         client
             .send(&auth, request)
             .await
-            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), error))
+            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), &bundle, error))
     }
     async fn stream(
         &self,
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
-        let (client, auth) = self.messages_auth().await?;
+        let (client, auth, bundle) = self.messages_auth().await?;
         client
             .stream(&auth, request)
             .await
-            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), error))
+            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), &bundle, error))
     }
     async fn list_models(
         &self,
@@ -153,9 +156,9 @@ impl ProviderClient for ClaudeClient {
     ) -> Result<Option<Vec<String>>, ProviderError> {
         let bundle = self.access_token().await?;
         self.inner
-            .list_models(&ProviderAuth::new(bundle.access_token))
+            .list_models(&ProviderAuth::new(bundle.access_token.clone()))
             .await
-            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), error))
+            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), &bundle, error))
     }
 }
 
@@ -170,7 +173,7 @@ impl crate::HostedWebSearch for ClaudeClient {
         _auth: &ProviderAuth,
         request: &crate::HostedWebSearchRequest,
     ) -> Result<crate::HostedWebSearchResponse, crate::HostedWebSearchError> {
-        let (client, auth) = self
+        let (client, auth, bundle) = self
             .messages_auth()
             .await
             .map_err(super::anthropic::web_search::sanitize)?;
@@ -178,7 +181,7 @@ impl crate::HostedWebSearch for ClaudeClient {
             .await
             .inspect_err(|error| {
                 if let crate::HostedWebSearchError::Provider(error) = error {
-                    invalidate_on_auth_rejection(self.store.as_ref(), error);
+                    invalidate_on_auth_rejection(self.store.as_ref(), &bundle, error);
                 }
             })
     }
@@ -228,7 +231,7 @@ async fn freshen_bundle(
             .refresh(&bundle)
             .await
             .map_err(provider_auth_error)
-            .inspect_err(|error| invalidate_on_auth_rejection(store, error))?;
+            .inspect_err(|error| invalidate_on_auth_rejection(store, &bundle, error))?;
         store.save(&refreshed)?;
         Ok(refreshed)
     } else {
@@ -236,8 +239,13 @@ async fn freshen_bundle(
     }
 }
 
-/// A 401/403 may mean the store's in-memory copy of the credentials is outdated.
-fn invalidate_on_auth_rejection(store: &dyn ClaudeTokenStore, error: &ProviderError) {
+/// A 401/403 may mean the store's in-memory copy of exactly the credentials used for the
+/// request is outdated.
+fn invalidate_on_auth_rejection(
+    store: &dyn ClaudeTokenStore,
+    rejected: &ClaudeTokenBundle,
+    error: &ProviderError,
+) {
     if matches!(
         error,
         ProviderError::Http {
@@ -245,7 +253,7 @@ fn invalidate_on_auth_rejection(store: &dyn ClaudeTokenStore, error: &ProviderEr
             ..
         }
     ) {
-        store.invalidate_cache();
+        store.invalidate_cache(rejected);
     }
 }
 

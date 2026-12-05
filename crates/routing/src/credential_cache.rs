@@ -4,7 +4,7 @@
 //! Reads always try the backing store first and remember what they got, so a live store
 //! is never shadowed by an outdated copy. The copy is served only for a confirmed
 //! session-absent failure; locks, cancelled prompts and every other failure pass through.
-//! Retrying is left to the provider layer, which waits asynchronously.
+//! Nothing is retried: without a copy the failure is reported at once (user decision on #1422).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -76,31 +76,37 @@ impl SecretCache {
         key: &str,
         value: &Secret,
     ) -> Result<(), CredentialError> {
-        self.forget();
+        let started = self.forget();
         store.set(key, value)?;
         let mut state = self.state();
-        state.generation += 1;
-        state.rejected = None;
-        state.value = Some(value.clone());
+        // A rejection or replacement that raced with this write is newer than the value.
+        if state.generation == started {
+            state.generation += 1;
+            state.rejected = None;
+            state.value = Some(value.clone());
+        }
         Ok(())
     }
 
-    /// The server rejected the cached credentials: stop serving them and never re-cache
-    /// the same value.
-    pub(crate) fn reject(&self) {
+    /// The server rejected the credentials a request used. Only if the cache still holds
+    /// exactly those (`is_rejected`) stop serving them and never re-cache the same value;
+    /// a newer value stays.
+    pub(crate) fn reject_matching(&self, is_rejected: impl Fn(&Secret) -> bool) {
         let mut state = self.state();
-        state.generation += 1;
-        if let Some(value) = state.value.take() {
+        if state.value.as_ref().is_some_and(is_rejected) {
+            state.generation += 1;
+            let value = state.value.take().expect("checked above");
             state.rejected = Some(fingerprint(&value));
         }
     }
 
     /// The stored credential was replaced or removed by someone else.
-    pub(crate) fn forget(&self) {
+    pub(crate) fn forget(&self) -> u64 {
         let mut state = self.state();
         state.generation += 1;
         state.value = None;
         state.rejected = None;
+        state.generation
     }
 
     fn remember(&self, value: Option<&Secret>, observed: u64) {
@@ -345,7 +351,7 @@ mod tests {
     #[test]
     fn a_rejected_value_is_not_served_again_until_it_changes() {
         let (store, cache) = primed("rejected");
-        cache.reject();
+        cache.reject_matching(|_| true);
 
         assert_eq!(read(&cache, &store).as_deref(), Some("rejected"));
         store.outage(1);
@@ -356,7 +362,7 @@ mod tests {
         store.outage(1);
         assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
 
-        cache.reject();
+        cache.reject_matching(|_| true);
         cache
             .write(&store, "claude", &Secret::from("rejected".to_owned()))
             .unwrap();
@@ -392,6 +398,50 @@ mod tests {
         let observed = cache.state().generation;
         cache.forget();
         cache.remember(Some(&stale), observed);
+        assert!(cache.state().value.is_none());
+    }
+
+    // Given: キャッシュ済みの値と、別の（すでに置き換わった）値に対する拒否 / When: 拒否を通知する
+    // Then: 一致しない場合は新しい値を捨てない
+    #[test]
+    fn a_rejection_of_an_older_value_keeps_the_newer_cached_value() {
+        let (store, cache) = primed("current");
+
+        cache.reject_matching(|secret| secret.expose() == "outdated");
+        store.outage(1);
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("current"));
+    }
+
+    struct ForgetsDuringSet<'a>(&'a SecretCache);
+
+    impl CredentialStore for ForgetsDuringSet<'_> {
+        fn get(&self, _key: &str) -> Result<Option<Secret>, CredentialError> {
+            unreachable!("only writes are exercised")
+        }
+        fn set(&self, _key: &str, _value: &Secret) -> Result<(), CredentialError> {
+            self.0.forget();
+            Ok(())
+        }
+        fn delete(&self, _key: &str) -> Result<(), CredentialError> {
+            unreachable!("only writes are exercised")
+        }
+    }
+
+    // Given: 書き込み中に別の経路が値を破棄した / When: 書き込みが成功する
+    // Then: その書き込みはキャッシュへ反映されない
+    #[test]
+    fn a_write_that_raced_with_an_invalidation_is_not_cached() {
+        let cache = SecretCache::default();
+
+        cache
+            .write(
+                &ForgetsDuringSet(&cache),
+                "claude",
+                &Secret::from("new".to_owned()),
+            )
+            .unwrap();
+
         assert!(cache.state().value.is_none());
     }
 

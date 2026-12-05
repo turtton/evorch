@@ -119,8 +119,11 @@ impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
             .map_err(credential_store_failure)
     }
 
-    fn invalidate_cache(&self) {
-        self.cache.reject();
+    fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
+        self.cache.reject_matching(|secret| {
+            serde_json::from_str::<ClaudeTokenBundle>(secret.expose())
+                .is_ok_and(|cached| cached == *rejected)
+        });
     }
 }
 
@@ -548,14 +551,16 @@ pub fn forget_claude_credential_cache(store: &Arc<dyn CredentialStore>, key: &st
 
 /// [`CredentialError`] を provider 契約のエラーへ写像する。
 fn credential_store_failure(error: sandbox::error::CredentialError) -> ProviderError {
-    // A vanished keyring session recovers by itself, so the provider layer may retry it.
+    // Deliberately not retryable (user decision on #1422): without a cached login the run
+    // fails at once with a message that names the cause.
     if matches!(
         error,
         sandbox::error::CredentialError::KeychainSessionUnavailable { .. }
     ) {
-        return ProviderError::Transport {
-            message: "credential store session unavailable".into(),
-        };
+        return ProviderError::Request(
+            "OS の資格情報サービスに接続できません（Secret Service のセッションがありません）"
+                .into(),
+        );
     }
     ProviderError::Request(format!("credential store 操作に失敗しました: {error}"))
 }

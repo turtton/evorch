@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use providers::ProviderError;
@@ -12,10 +12,12 @@ struct Keyring {
     value: Mutex<Option<Secret>>,
     session_lost: AtomicBool,
     locked: AtomicBool,
+    gets: AtomicUsize,
 }
 
 impl CredentialStore for Keyring {
     fn get(&self, _key: &str) -> Result<Option<Secret>, CredentialError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
         if self.locked.load(Ordering::SeqCst) {
             return Err(CredentialError::KeychainLocked);
         }
@@ -72,19 +74,65 @@ fn claude_login_survives_a_lost_session_across_adapters() {
     assert_eq!(first.load().unwrap().unwrap().access_token, "rotated");
 }
 
+const FIXED_MESSAGE: &str =
+    "OS の資格情報サービスに接続できません（Secret Service のセッションがありません）";
+
 // Given: キャッシュのない Claude token store / When: セッション喪失
-// Then: provider 層が再試行できる一時エラーになり、バックエンドの詳細を含まない
+// Then: 再試行も fallback の対象にもならない、原因が分かる固定文言のエラーがすぐ返り、backend の詳細は含まない
 #[test]
-fn an_uncached_lost_session_becomes_a_retryable_provider_error_without_details() {
+fn an_uncached_lost_session_fails_at_once_with_a_fixed_non_retryable_error() {
     let (keyring, store) = adapter();
     keyring.session_lost.store(true, Ordering::SeqCst);
     let adapter = CredentialStoreClaudeTokenStore::new(store, "claude".into());
 
     let error = adapter.load().unwrap_err();
 
-    assert!(providers::retry::is_retryable(&error));
-    assert!(matches!(error, ProviderError::Transport { .. }));
+    assert_eq!(keyring.gets.load(Ordering::SeqCst), 1);
+    assert!(matches!(&error, ProviderError::Request(message) if message == FIXED_MESSAGE));
+    assert!(!providers::retry::is_retryable(&error));
+    assert!(!routing::is_transient(&error));
     assert!(!format!("{error:?} {error}").contains("SENTINEL"));
+}
+
+// Given: キャッシュのない Claude client / When: run がストリーミング送信する
+// Then: 既存の再試行経路に乗らず、keyring の読み取りは 1 回だけでエラーになる
+#[tokio::test]
+async fn a_run_with_a_lost_session_and_no_cache_is_not_retried() {
+    use providers::provider::anthropic::AnthropicConfig;
+    use providers::provider::claude::ClaudeClient;
+    use providers::{ChatRequest, ProviderAuth, ProviderClient};
+
+    let (keyring, store) = adapter();
+    keyring.session_lost.store(true, Ordering::SeqCst);
+    let tokens = Arc::new(CredentialStoreClaudeTokenStore::new(store, "claude".into()));
+    let client = ClaudeClient::new(AnthropicConfig::default(), tokens).unwrap();
+    let request: ChatRequest = serde_json::from_value(serde_json::json!({
+        "model": "claude-test", "max_tokens": 16,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    }))
+    .unwrap();
+    let bus = event_bus::EventBus::new(16);
+
+    let error = client
+        .send_streaming(&ProviderAuth::new("unused"), &request, &bus)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(&error, ProviderError::Request(message) if message == FIXED_MESSAGE));
+    assert_eq!(keyring.gets.load(Ordering::SeqCst), 1);
+}
+
+// Given: キャッシュ済みの Claude 認証情報 / When: 新しい値への置換後に古い値の拒否が通知される
+// Then: 新しい値はフォールバックに残る
+#[test]
+fn rejecting_an_older_login_keeps_the_newer_cached_one() {
+    let (keyring, store) = adapter();
+    let adapter = CredentialStoreClaudeTokenStore::new(store, "claude".into());
+    adapter.save(&bundle("newer")).unwrap();
+    adapter.invalidate_cache(&bundle("older"));
+    keyring.session_lost.store(true, Ordering::SeqCst);
+
+    assert_eq!(adapter.load().unwrap().unwrap().access_token, "newer");
 }
 
 // Given: キャッシュ済みの Claude 認証情報 / When: ロック中になる
@@ -106,7 +154,7 @@ fn rejected_or_replaced_credentials_are_not_served_during_an_outage() {
     let (keyring, store) = adapter();
     let adapter = CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
     adapter.save(&bundle("first")).unwrap();
-    adapter.invalidate_cache();
+    adapter.invalidate_cache(&bundle("first"));
     keyring.session_lost.store(true, Ordering::SeqCst);
     assert!(adapter.load().is_err());
 

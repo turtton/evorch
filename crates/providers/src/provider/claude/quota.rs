@@ -110,7 +110,7 @@ impl ClaudeQuotaClient {
                 })?;
         let snapshot = self.fetch_quota(&bundle).await;
         if matches!(snapshot, Err(QuotaError::ReauthenticationRequired)) {
-            store.invalidate_cache();
+            store.invalidate_cache(&bundle);
         }
         snapshot
     }

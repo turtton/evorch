@@ -1008,6 +1008,7 @@ async fn request_started_records_the_effort_actually_sent() {
 struct InvalidationSpy {
     inner: InMemoryClaudeTokenStore,
     invalidations: std::sync::atomic::AtomicUsize,
+    rejected_access_tokens: std::sync::Mutex<Vec<String>>,
 }
 impl InvalidationSpy {
     fn count(&self) -> usize {
@@ -1021,7 +1022,11 @@ impl ClaudeTokenStore for InvalidationSpy {
     fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), providers::ProviderError> {
         self.inner.save(bundle)
     }
-    fn invalidate_cache(&self) {
+    fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
+        self.rejected_access_tokens
+            .lock()
+            .unwrap()
+            .push(rejected.access_token.clone());
         self.invalidations
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1066,6 +1071,11 @@ async fn claude_auth_rejection_invalidates_the_store_cache_but_other_failures_do
         .unwrap();
     client.send(&auth, &request()).await.unwrap_err();
     assert_eq!(store.count(), 1);
+    // The rejected credentials are exactly the ones the request carried.
+    assert_eq!(
+        *store.rejected_access_tokens.lock().unwrap(),
+        ["access-secret"]
+    );
 
     // A server error is not an authentication failure.
     let server = MockServer::start().await;
@@ -1107,60 +1117,4 @@ async fn claude_model_list_and_quota_auth_rejections_invalidate_the_store_cache(
         .await
         .unwrap_err();
     assert_eq!(store.count(), 2);
-}
-
-/// Fails every load with the retryable error a vanished keyring session produces.
-struct SessionLostStore {
-    loads: std::sync::atomic::AtomicUsize,
-    other_task_progress: Arc<std::sync::atomic::AtomicUsize>,
-    progress_seen_at_load: std::sync::Mutex<Vec<usize>>,
-}
-impl ClaudeTokenStore for SessionLostStore {
-    fn load(&self) -> Result<Option<ClaudeTokenBundle>, providers::ProviderError> {
-        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.progress_seen_at_load.lock().unwrap().push(
-            self.other_task_progress
-                .load(std::sync::atomic::Ordering::SeqCst),
-        );
-        Err(providers::ProviderError::Transport {
-            message: "credential store session unavailable".into(),
-        })
-    }
-    fn save(&self, _bundle: &ClaudeTokenBundle) -> Result<(), providers::ProviderError> {
-        Ok(())
-    }
-}
-
-// Given: keyring session is gone and nothing is cached / When: a run streams a request
-// Then: the provider layer retries a bounded number of times, waiting asynchronously so
-// another task on the same single-threaded runtime keeps running between the attempts
-#[tokio::test(start_paused = true)]
-async fn a_lost_credential_session_is_retried_without_blocking_the_runtime() {
-    use std::sync::atomic::Ordering;
-    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let store = Arc::new(SessionLostStore {
-        loads: Default::default(),
-        other_task_progress: progress.clone(),
-        progress_seen_at_load: Default::default(),
-    });
-    let client = ClaudeClient::new(AnthropicConfig::default(), store.clone()).unwrap();
-    let bus = event_bus::EventBus::new(16);
-    let auth = ProviderAuth::new("unused");
-    let input = request();
-    let other = async {
-        for _ in 0..1000 {
-            progress.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-        }
-    };
-
-    let (result, ()) = tokio::join!(client.send_streaming(&auth, &input, &bus), other);
-
-    assert!(matches!(
-        result,
-        Err(providers::ProviderError::RetriesExhausted { attempts: 3, .. })
-    ));
-    assert_eq!(store.loads.load(Ordering::SeqCst), 3);
-    let seen = store.progress_seen_at_load.lock().unwrap().clone();
-    assert!(seen[1] > seen[0], "{seen:?}");
 }
