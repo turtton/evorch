@@ -234,7 +234,7 @@ async fn releasing_deleted_runs_ends_their_sessions_and_copies_and_spares_the_ot
     assert_eq!(sdk::live_sessions(), 2);
 
     for deleted in [a, d] {
-        sdk::release_run(&deleted.to_string());
+        sdk::forget_run(&deleted.to_string());
     }
     // The other sessions are still alive, so only the ended ones can be waited for.
     sdk::wait_retired().await;

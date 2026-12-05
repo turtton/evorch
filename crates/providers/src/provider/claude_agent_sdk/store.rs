@@ -654,13 +654,14 @@ impl Binding {
     /// Another core owns the record, or the first request had started.
     pub(super) fn judge_awaiting(
         &self,
+        run_id: &str,
         own_pid: u32,
         holder_alive: &(dyn Fn(u32) -> bool + Sync),
     ) -> Result<Option<super::intent::Awaiting>, Refusal> {
         let Some(awaiting) = self.awaiting.clone() else {
             return Ok(None);
         };
-        self.check_ownership(&self.run_id, own_pid, holder_alive)?;
+        self.check_ownership(run_id, own_pid, holder_alive)?;
         if awaiting.sent {
             return Err(self.first_request_unknown(&awaiting));
         }
@@ -1007,9 +1008,18 @@ pub(super) fn missing_record(run_id: &str) -> Refusal {
     )
 }
 
+/// How a run's directory is ended: see [`RunDir::reclaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum End {
+    /// The run reached a terminal phase and may be continued under the same ID.
+    Terminal,
+    /// The run's thread was deleted: nothing of it stays.
+    Deleted,
+}
+
 /// The persistent directory of one run: the transcript copy (`config/`) and the
 /// binding. It outlives the core process and the live session; only the end of the run
-/// or the deletion of its thread removes it.
+/// (see [`RunDir::reclaim`]) or the deletion of its thread removes it.
 #[derive(Debug, Clone)]
 pub(super) struct RunDir(pub PathBuf);
 
@@ -1095,6 +1105,46 @@ impl RunDir {
         file.sync_all()?;
         std::fs::rename(&tmp, self.0.join(BINDING_FILE))?;
         std::fs::File::open(&self.0)?.sync_all()
+    }
+
+    /// Ends a run's directory. A run that is deleted (its thread is gone) leaves nothing. A run
+    /// that only ended (it can be continued under the same ID) leaves the one fact whose absence
+    /// would let the next request send again what may have reached the model: the record of a
+    /// first request that had started and was not confirmed answered. Everything else goes with
+    /// the processes, and a record that cannot be read removes nothing.
+    ///
+    /// # Errors
+    /// What could not be read or removed.
+    pub(super) fn reclaim(&self, end: End) -> std::io::Result<()> {
+        if end == End::Deleted {
+            return self.remove();
+        }
+        let unknown = match self.read() {
+            Ok(Some(binding)) => binding.awaiting.is_some_and(|awaiting| awaiting.sent),
+            Ok(None) => false,
+            Err(refusal) => return Err(std::io::Error::other(refusal.to_string())),
+        };
+        if !unknown {
+            return self.remove();
+        }
+        let entries = match std::fs::read_dir(&self.0) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() == BINDING_FILE {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes the copy and the record. A missing directory is already done.
@@ -2139,14 +2189,117 @@ mod tests {
             Cause::ForeignHolder
         );
         assert_eq!(
-            record(false).judge_awaiting(10, &|_| false).unwrap(),
+            record(false)
+                .judge_awaiting("run-1", 10, &|_| false)
+                .unwrap(),
             Some(awaiting(false))
         );
-        assert_eq!(settled().judge_awaiting(10, &|_| false).unwrap(), None);
-        let refused = record(true).judge_awaiting(10, &|_| false).unwrap_err();
+        assert_eq!(
+            settled().judge_awaiting("run-1", 10, &|_| false).unwrap(),
+            None
+        );
+        let refused = record(true)
+            .judge_awaiting("run-1", 10, &|_| false)
+            .unwrap_err();
         assert_eq!(refused.cause, Cause::FirstRequestUnknown);
-        let refused = foreign.judge_awaiting(10, &alive).unwrap_err();
+        let refused = foreign.judge_awaiting("run-1", 10, &alive).unwrap_err();
         assert_eq!(refused.cause, Cause::ForeignHolder);
+        let other_run = Binding {
+            run_id: "run-2".into(),
+            ..record(false)
+        };
+        let refused = other_run
+            .judge_awaiting("run-1", 10, &|_| false)
+            .unwrap_err();
+        assert_eq!(
+            refused.cause,
+            Cause::OtherRun,
+            "the request's run is checked"
+        );
+        let other_format = Binding {
+            format: BINDING_FORMAT + 1,
+            ..record(false)
+        };
+        let refused = other_format
+            .judge_awaiting("run-1", 10, &|_| false)
+            .unwrap_err();
+        assert_eq!(refused.cause, Cause::OtherFormat);
+    }
+
+    // Given: a run's directory with a copy, scratch files and a record, whose record says, in
+    //        turn, that a first request had started, that it had not, that it awaits nothing,
+    //        and a record that cannot be read
+    // When: the run ends as a terminal run (it can be continued) and as a deleted one
+    // Then: a terminal run keeps exactly its record when a started first request is on it, and
+    //       the record is the same one; every other record is removed with the directory; a
+    //       deleted run keeps nothing; a record that cannot be read removes nothing
+    #[test]
+    fn a_terminal_run_keeps_only_the_record_of_a_first_request_that_started() {
+        let started = Binding {
+            awaiting: Some(crate::provider::claude_agent_sdk::intent::Awaiting {
+                key: crate::provider::claude_agent_sdk::intent::IntentKey::of("ckpt", &[], &[]),
+                tree: crate::provider::claude_agent_sdk::intent::TreeRecord::of(None),
+                sent: true,
+            }),
+            ..settled()
+        };
+        let mut unsent = started.clone();
+        unsent.awaiting.as_mut().unwrap().sent = false;
+        let plain = settled();
+        let make = |record: Option<&Binding>, raw: Option<&str>| {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = RunDir(temp.path().join("run"));
+            std::fs::create_dir_all(dir.0.join("config/projects")).unwrap();
+            std::fs::create_dir_all(dir.0.join("stage/session-b")).unwrap();
+            std::fs::write(dir.0.join("config/projects/t.jsonl"), b"{}").unwrap();
+            std::fs::write(dir.0.join("intent.json"), b"{}").unwrap();
+            if let Some(record) = record {
+                dir.write(record).unwrap();
+            }
+            if let Some(raw) = raw {
+                std::fs::write(dir.0.join(BINDING_FILE), raw).unwrap();
+            }
+            (temp, dir)
+        };
+        let names = |dir: &RunDir| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        let (_temp, dir) = make(Some(&started), None);
+        dir.reclaim(End::Terminal).unwrap();
+        assert_eq!(names(&dir), [BINDING_FILE], "only the record stays");
+        assert_eq!(
+            dir.read().unwrap(),
+            Some(started.clone()),
+            "the record as it was"
+        );
+        dir.reclaim(End::Terminal).unwrap();
+        assert_eq!(names(&dir), [BINDING_FILE], "ending again changes nothing");
+        dir.reclaim(End::Deleted).unwrap();
+        assert!(!dir.0.exists(), "a deleted run leaves nothing");
+        for (name, record) in [("not started", &unsent), ("awaits nothing", &plain)] {
+            let (_temp, dir) = make(Some(record), None);
+            dir.reclaim(End::Terminal).unwrap();
+            assert!(!dir.0.exists(), "{name}: the directory goes");
+        }
+        let (_temp, dir) = make(None, Some("not json"));
+        let before = names(&dir);
+        assert!(dir.reclaim(End::Terminal).is_err());
+        assert_eq!(names(&dir), before, "an unreadable record removes nothing");
+        let (_temp, dir) = make(Some(&started), None);
+        dir.reclaim(End::Deleted).unwrap();
+        assert!(!dir.0.exists());
+        assert!(
+            RunDir(dir.0.clone()).reclaim(End::Terminal).is_ok(),
+            "gone is done"
+        );
     }
     // Given: a record the host history has fallen behind, and one it no longer matches
     // When: each is judged

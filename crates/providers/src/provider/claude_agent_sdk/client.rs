@@ -586,14 +586,9 @@ async fn drive(
             {
                 // The answer is the host's and is delivered, never asked for again; what is
                 // left on disk still says the first request had started, so a restart before
-                // the next save refuses this run instead of sending it again.
-                report_warning(
-                    &step,
-                    format!(
-                        "{} was answered its summary boundary's first request, but its session record could not be saved ({error}); until a later save succeeds, a restart stops this run because the record says the request had started",
-                        step.run_id
-                    ),
-                );
+                // the next save refuses this run instead of sending it again. The boundary is
+                // not durably complete, and the lead and the user are told so.
+                report_boundary_record_not_saved(&step, &session, &error);
             }
             // Idle again before the host sees the response, so its next request
             // finds the session in its place.
@@ -935,6 +930,38 @@ async fn after_refusal(
     failure
 }
 
+/// The first request of a summary boundary was answered, but the session record that would say
+/// so could not be saved: the boundary is not durably complete. A diagnostic event (never part
+/// of anything the model reads) names the boundary, the checkpoint, the session and what a
+/// restart will do, so that the lead and the user see it apart from a boundary that completed.
+fn report_boundary_record_not_saved(step: &Step, session: &RunSession, error: &std::io::Error) {
+    let Some(bus) = step.event_bus.as_ref() else {
+        return;
+    };
+    let (boundary, checkpoint) = session
+        .transition
+        .as_ref()
+        .map(|transition| {
+            (
+                transition.boundary_id.as_str(),
+                transition.checkpoint.as_deref().unwrap_or(""),
+            )
+        })
+        .unwrap_or_default();
+    bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+        source: "providers.claude_agent_sdk".into(),
+        severity: event_bus::DiagnosticSeverity::Warning,
+        code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
+        detail: format!(
+            "boundary {boundary} of {} (checkpoint {checkpoint}) is not durably complete: session {} was answered its first request, but its session record could not be saved ({error}). The answer was delivered and the run goes on; until a later save succeeds, a restart stops this run because the record says the request had started (the outcome is then unknown), and nothing is sent again",
+            step.run_id, session.identity.session_id
+        ),
+        run_id: Some(step.run_id.clone()),
+        thread_id: None,
+        call_id: None,
+    }));
+}
+
 /// A warning for the user: a diagnostic event, never part of anything the model reads.
 fn report_warning(step: &Step, detail: String) {
     if let Some(bus) = step.event_bus.as_ref() {
@@ -1069,7 +1096,7 @@ async fn open_session(
     };
     let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
     if let Some(awaiting) = binding
-        .judge_awaiting(std::process::id(), &alive)
+        .judge_awaiting(&step.run_id, std::process::id(), &alive)
         .map_err(|refusal| refused(step, refusal))?
     {
         // The session that was started for the boundary's first request was not sent it; this

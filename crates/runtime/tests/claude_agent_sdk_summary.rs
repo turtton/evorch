@@ -25,6 +25,23 @@ fn reuses_previous_input(previous: &Recorded, next: &Recorded) -> bool {
     next.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= previous.prompt_bytes
 }
 
+/// The authority a continued chat is resumed with: the run's own settings.
+fn run_config() -> runtime::RunConfig {
+    runtime::RunConfig {
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        model_preference: Some(runtime::ModelPreference {
+            profile: PROFILE.into(),
+            model: Some(MODEL.into()),
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Default::default()
+    }
+}
+
 fn binding_of(dir: &std::path::Path) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join("binding.json")).unwrap()).unwrap()
 }
@@ -805,13 +822,143 @@ async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
         "the failed request was not retried"
     );
     assert_eq!(rig.executed.count(), 1);
-    assert!(
-        rig.copy_dirs().is_empty(),
-        "no session was started in its place: {:?}",
-        rig.copy_dirs()
+    // The run ended with the step's failure: what stays is the record that B had started and
+    // nothing else (no copy, no scratch directory), so that continuing the run cannot send B again.
+    let [kept] = rig.copy_dirs().try_into().expect("only the record stays");
+    let names: Vec<String> = std::fs::read_dir(&kept)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["binding.json"],
+        "no session was started in its place"
     );
+    assert_eq!(binding_of(&kept)["awaiting"]["sent"], true);
     assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
     assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: a manual compaction whose first request on the new session (B) was sent and is never
+//        answered, a neighbour run on the same runtime, and a bus subscribed before the
+//        compaction
+// When: the user stops the run while B is open (the run ends, its session and directory are
+//       reclaimed) and then continues the same run (the product's own resume, as the chat is
+//       restored after Stop)
+// Then: the record that B had started outlived the run's end, and only it (no copy, no scratch
+//       directory); the continued run is not sent B again, to the old session or to a new
+//       one: the mock saw exactly B, no session was started, no provider request began after
+//       B, no call was dispatched again (no `ToolStarted` for any call, lag 0); the neighbour
+//       goes on and answers; deleting the run's thread then removes the record too
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_run_whose_b_outcome_is_unknown_is_not_sent_b_again_when_it_is_continued() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let neighbour = rig.chat("sdk-summary-neighbour", "neighbour opening");
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let run = rig.chat("sdk-summary-stopped", GOAL);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let before_b = rig.mock.requests().len();
+    let b_ordinal = before_b + 1;
+    rig.mock.hold_response(b_ordinal);
+    rig.runtime.compact(run).unwrap();
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    rig.mock.wait_requests(b_ordinal).await;
+    assert_eq!(rig.mock.requests().len(), b_ordinal, "B was sent once");
+    let copy = rig.copy_of(run).expect("the run's directory");
+    assert_eq!(
+        binding_of(&copy)["awaiting"]["sent"],
+        true,
+        "recorded before B"
+    );
+
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.mock.release();
+    sdk::wait_retired().await;
+    let kept: Vec<String> = std::fs::read_dir(&copy)
+        .expect("the record outlived the end of the run")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept, ["binding.json"], "nothing but the record stays");
+    assert_eq!(binding_of(&copy)["awaiting"]["sent"], true);
+
+    let (earlier, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    let [call_id] = tool_started(&earlier).try_into().unwrap();
+    rig.runtime
+        .resume_chat(run, run_config())
+        .expect("the run is restored from its saved history");
+    let ended = until_step_ended(&mut events, run).await;
+    assert_ne!(ended, AgentRunPhase::Done);
+    sdk::wait_retired().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        b_ordinal,
+        "nothing was sent after the request whose outcome is unknown"
+    );
+    assert_eq!(
+        sdk::live_sessions(),
+        1,
+        "only the neighbour holds a session: none was started for the continued run"
+    );
+    assert_eq!(
+        binding_of(&copy)["awaiting"]["sent"],
+        true,
+        "left as it was"
+    );
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(
+        tool_started(&seen),
+        Vec::<String>::new(),
+        "the call of {call_id} was not dispatched again"
+    );
+    let of_run = |kind: fn(&EventKind) -> bool| seen.iter().filter(|e| kind(&e.kind)).count();
+    assert_eq!(
+        of_run(|kind| matches!(
+            kind,
+            EventKind::Provider(event_bus::ProviderEvent::RequestStarted { run_id, .. })
+                if run_id.is_some()
+        )),
+        1,
+        "the continued run began one provider request, the one that was refused"
+    );
+    assert_eq!(
+        of_run(|kind| matches!(
+            kind,
+            EventKind::Provider(event_bus::ProviderEvent::RequestFailed { .. })
+        )),
+        1,
+        "and it failed before anything reached the model"
+    );
+
+    turn(&rig, &mut events, neighbour, "neighbour goes on").await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        b_ordinal + 1,
+        "the neighbour answered"
+    );
+
+    sdk::forget_run(&run.to_string());
+    sdk::wait_retired().await;
+    assert!(rig.copy_of(run).is_none(), "a deleted run keeps nothing");
+    rig.runtime
+        .stop(neighbour, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut events, neighbour, AgentRunPhase::Stopped).await;
+    rig.settle().await;
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 

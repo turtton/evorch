@@ -14,10 +14,11 @@
 //! copy and the binding, see [`super::store`]). Dropping a session kills its
 //! processes and keeps that directory, so a run that was only stopped for a restart
 //! can be resumed. Only the end of the run ([`release_run`]) and the deletion of its
-//! thread remove it, and both go through [`release_run`].
+//! thread ([`forget_run`]) remove it; a run that only ended keeps the record of a first request
+//! whose outcome is unknown.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError, RwLock},
 };
@@ -27,7 +28,7 @@ use sandbox::SpawnLedger;
 use super::{
     intent::{self, IntentKey},
     session::{BridgeSession, LinuxProc, ProcSource, RetireError, Retired},
-    store::{RunDir, SdkPosition, Transition, Versions},
+    store::{End, RunDir, SdkPosition, Transition, Versions},
 };
 
 /// How long a dropped session's tree is looked at again before the drop gives up (and
@@ -83,12 +84,12 @@ static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
-static ENDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn ended() -> MutexGuard<'static, Option<HashSet<String>>> {
+fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
     ENDED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -132,6 +133,22 @@ impl Drop for WorkDir {
         {
             tracing::warn!(path = %self.0.display(), %error, "could not remove a Claude Agent SDK session directory");
         }
+    }
+}
+
+/// Ends a run's directory like [`RunDir::reclaim`], trying again a few times for the same
+/// reason as [`remove_with_retries`]. A directory that cannot be read ends nothing.
+async fn reclaim_with_retries(dir: &RunDir, end: End) {
+    let mut last = None;
+    for _ in 0..10 {
+        match dir.reclaim(end) {
+            Ok(()) => return,
+            Err(error) => last = Some(error),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Some(error) = last {
+        tracing::warn!(path = %dir.0.display(), %error, "could not end a Claude Agent SDK run directory");
     }
 }
 
@@ -465,14 +482,17 @@ impl Drop for RunSession {
         };
         let run_ended = ended()
             .as_mut()
-            .is_some_and(|set| set.remove(&self.identity.run_id));
+            .and_then(|ended| ended.remove(&self.identity.run_id));
         // A candidate that was never adopted takes its own directory with it; the run's
         // directory goes only when the run itself ended.
         let discard = (self.staged_for.is_some() && !self.adopted).then(|| self.run_dir.clone());
-        let purge = run_ended.then(|| {
-            self.staged_for
-                .clone()
-                .unwrap_or_else(|| self.run_dir.clone())
+        let purge = run_ended.map(|end| {
+            (
+                self.staged_for
+                    .clone()
+                    .unwrap_or_else(|| self.run_dir.clone()),
+                end,
+            )
         });
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -489,8 +509,8 @@ impl Drop for RunSession {
                     if let Some(discard) = discard {
                         remove_with_retries(&discard.0).await;
                     }
-                    if let Some(run_dir) = purge {
-                        remove_with_retries(&run_dir.0).await;
+                    if let Some((run_dir, end)) = purge {
+                        reclaim_with_retries(&run_dir, end).await;
                     }
                 });
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -500,10 +520,15 @@ impl Drop for RunSession {
             Err(_) => {
                 drop(bridge);
                 drop(work);
-                for dir in [discard, purge].into_iter().flatten() {
-                    if let Err(error) = dir.remove() {
-                        tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
-                    }
+                if let Some(dir) = discard
+                    && let Err(error) = dir.remove()
+                {
+                    tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
+                }
+                if let Some((dir, end)) = purge
+                    && let Err(error) = dir.reclaim(end)
+                {
+                    tracing::warn!(%error, "could not end a Claude Agent SDK run directory");
                 }
             }
         }
@@ -823,40 +848,62 @@ impl Drop for Reservation {
             }
             drop(guard);
             // The run ended while this request had no session left to carry that out.
-            if ended().as_mut().is_some_and(|set| set.remove(&self.run_id)) {
-                remove_run_dir(&self.run_id);
+            if let Some(end) = ended()
+                .as_mut()
+                .and_then(|ended| ended.remove(&self.run_id))
+            {
+                end_run_dir(&self.run_id, end);
             }
         }
     }
 }
 
-fn remove_run_dir(run_id: &str) {
+fn end_run_dir(run_id: &str, end: End) {
     if let Some(host) = host_services()
-        && let Err(error) = host.run_dir(run_id).remove()
+        && let Err(error) = host.run_dir(run_id).reclaim(end)
     {
-        tracing::warn!(%error, run = run_id, "could not remove a Claude Agent SDK run directory");
+        tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
 }
 
-/// The run ended (a terminal phase) or its thread was deleted: end its session and
-/// Claude Code process group, and remove its transcript copy and binding. Safe for a
-/// run that never used the SDK. For a run that only stopped for a restart, nothing
+/// The run reached a terminal phase: end its session and Claude Code process group, and remove
+/// its transcript copy and binding, except the record of a first request of a summary
+/// boundary that had started and was not confirmed answered (see [`RunDir::reclaim`]): the run
+/// can be continued under the same ID, and what may have reached the model is not sent again.
+/// Safe for a run that never used the SDK. For a run that only stopped for a restart, nothing
 /// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {
+    end_run(run_id, End::Terminal);
+}
+
+/// The run's thread was deleted: as [`release_run`], and nothing of the run stays.
+pub fn forget_run(run_id: &str) {
+    end_run(run_id, End::Deleted);
+}
+
+fn end_run(run_id: &str, end: End) {
     // Marked before the slot is taken, so that a request that finishes in between and
-    // finds no slot retires its session with the copy.
+    // finds no slot retires its session with the copy. A deletion is never weakened by a
+    // terminal mark that came first.
     ended()
-        .get_or_insert_with(HashSet::new)
-        .insert(run_id.to_owned());
+        .get_or_insert_with(HashMap::new)
+        .entry(run_id.to_owned())
+        .and_modify(|marked| {
+            if end == End::Deleted {
+                *marked = End::Deleted;
+            }
+        })
+        .or_insert(end);
     let slot = table().as_mut().and_then(|slots| slots.remove(run_id));
     if slot.is_some() {
-        // The session's own drop removes the copy once its processes are confirmed gone.
+        // The session's own drop ends the copy once its processes are confirmed gone.
         drop(slot);
     } else {
-        if let Some(set) = ended().as_mut() {
-            set.remove(run_id);
-        }
-        remove_run_dir(run_id);
+        let marked = ended()
+            .as_mut()
+            .and_then(|ended| ended.remove(run_id))
+            .unwrap_or(end);
+        end_run_dir(run_id, marked);
     }
 }
 

@@ -17,7 +17,7 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     SummaryBoundaryHost, ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary,
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary, forget_run,
         install_host_services, live_sessions, release_run, run_copy_dir, unsent_boundary,
         wait_retired,
     },
@@ -475,20 +475,7 @@ async fn a_restart_before_b_completes_the_same_boundary_on_a_new_session_and_sen
     seen.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
     assert_eq!(seen, expected_wire, "B carries the host's catalog");
 
-    let mut next = after_checkpoint(MODEL);
-    next.messages.push(b_answer.message);
-    next.messages.push(message(Role::User, "and the next turn"));
-    rig.client.send(&rig.auth, &next).await.unwrap();
-    let requests = rig.mock.requests();
-    assert_eq!(requests.len(), 3);
-    let (b, n) = (&requests[1], &requests[2]);
-    assert!(
-        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= b.prompt_bytes,
-        "N reused {} of {} bytes of B",
-        n.cached_bytes,
-        b.prompt_bytes
-    );
-    assert_eq!(binding(&held.run_dir)["session_id"], new_session);
+    next_turn_reuses_b(&rig, &held.run_dir, 1, b_answer.message, &new_session).await;
 
     release_run(RUN);
     rig.settle().await;
@@ -531,7 +518,8 @@ async fn a_commit_whose_adoption_failed_is_completed_by_the_next_request() {
     std::fs::remove_dir(&blocker).unwrap();
     rig.settle().await;
 
-    rig.client
+    let b_answer = rig
+        .client
         .send(&rig.auth, &after_checkpoint(MODEL))
         .await
         .unwrap();
@@ -544,6 +532,8 @@ async fn a_commit_whose_adoption_failed_is_completed_by_the_next_request() {
     assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
     assert!(record.get("awaiting").is_none(), "{record}");
     assert!(!run_dir.join("intent.json").exists());
+    let new_session = record["session_id"].as_str().unwrap().to_owned();
+    next_turn_reuses_b(&rig, &run_dir, 1, b_answer.message, &new_session).await;
 
     release_run(RUN);
     rig.settle().await;
@@ -642,15 +632,7 @@ async fn an_answered_b_whose_record_could_not_be_saved_leaves_the_started_mark_u
     );
     std::fs::remove_dir(&blocker).unwrap();
 
-    let mut next = after_checkpoint(MODEL);
-    next.messages.push(b_answer.message);
-    next.messages.push(message(Role::User, "and the next turn"));
-    rig.client.send(&rig.auth, &next).await.unwrap();
-    let requests = rig.mock.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests[2].cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= requests[1].prompt_bytes
-    );
+    next_turn_reuses_b(&rig, &held.run_dir, 1, b_answer.message, &held.adopted).await;
     let record = binding(&held.run_dir);
     assert_eq!(record["session_id"], held.adopted);
     assert!(record.get("awaiting").is_none(), "{record}");
@@ -699,4 +681,110 @@ async fn wait_tree_gone(tree: &Value) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+}
+
+// Given: a run whose boundary was adopted, whose B is open (sent, held unanswered)
+// When: the run ends (a terminal phase) while B is open, the abandoned request is dropped, and
+//       later the run's thread is deleted
+// Then: ending the run left exactly the record, which still says B had started (nothing else of
+//       the directory, no process); a request of the same run is refused for it and nothing is
+//       sent again; deleting the thread removes the record, and then nothing is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_while_b_is_open_keeps_only_the_started_mark_until_its_thread_is_deleted() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    rig.mock.hold_response(2);
+    let client = rig.client.clone();
+    let auth = rig.auth.clone();
+    let b = after_checkpoint(MODEL);
+    let in_flight = tokio::spawn(async move { client.send(&auth, &b).await });
+    rig.mock.wait_requests(2).await;
+
+    release_run(RUN);
+    in_flight.abort();
+    let _ = in_flight.await;
+    wait_retired().await;
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&held.run_dir),
+        ["binding.json"],
+        "only the record stays"
+    );
+    assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], true);
+    assert_eq!(live_sessions(), 0);
+
+    let refusal = rig
+        .client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .expect_err("the continued run is refused for the record");
+    assert!(refusal.to_string().contains("nothing proves"), "{refusal}");
+    assert_eq!(rig.mock.requests().len(), 2, "nothing was sent again");
+
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!held.run_dir.exists(), "a deleted run keeps nothing");
+    rig.mock.release();
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+/// N, the next normal turn after B on the session that took the run over: B's whole input is
+/// reused, checked twice and independently of each other: by the mock's input-derived cache
+/// (within the counting tolerance) and by the host's own prefix (what the model was shown of
+/// the earlier turns is the same on both wires, from the two recorded requests). The tool
+/// catalog of both wires and the MCP listing the new session's CLI was given are compared with
+/// the host's own tool specs, never with anything the product converted.
+async fn next_turn_reuses_b(
+    rig: &Rig,
+    run_dir: &std::path::Path,
+    b_index: usize,
+    b_answer: Message,
+    session: &str,
+) {
+    let mut next = after_checkpoint(MODEL);
+    next.messages.push(b_answer);
+    next.messages.push(message(Role::User, "and the next turn"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), b_index + 2, "N is one request");
+    let (b, n) = (&requests[b_index], &requests[b_index + 1]);
+    assert_eq!(host_continuity_broken(b, n), None, "the host prefix holds");
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= b.prompt_bytes,
+        "N reused {} of {} bytes of B",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert!(
+        n.message_count > b.message_count,
+        "N appends to B's history"
+    );
+    let listing = expected_listing();
+    let mut expected_wire = listing.clone();
+    expected_wire.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    for (name, request) in [("B", b), ("N", n)] {
+        let mut seen = wire_catalog(request);
+        seen.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+        assert_eq!(seen, expected_wire, "{name} carries the host's catalog");
+    }
+    assert_eq!(binding(run_dir)["session_id"], session);
+    let session_dir = run_dir.join("stage").join(session);
+    let lists = mcp_lists(&session_dir);
+    assert!(!lists.is_empty(), "the session's CLI listed the tools");
+    for list in &lists {
+        assert_eq!(
+            list,
+            &Value::Array(listing.clone()),
+            "same tools, same order"
+        );
+    }
+    let calls = std::fs::read_to_string(session_dir.join("config/evorch-observer/mcp-calls.jsonl"))
+        .unwrap_or_default();
+    assert!(calls.trim().is_empty(), "no tool was called: {calls}");
 }
