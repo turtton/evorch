@@ -212,11 +212,6 @@ impl runtime::SandboxFactory for Unisolated {
 }
 
 const LEAD: &str = "lead";
-/// What a list of a tab leaves of the window below it: the list fills its tab down to here at
-/// least, so a row inside the rectangle taken to that point is inside the list.
-const BELOW_LIST: f32 = 80.0;
-/// The vertical inner margin of a Subagents run card (`SP_2`).
-const CARD_PADDING: f32 = 8.0;
 const OBJECTIVE: &str = "e2e objective";
 
 struct World {
@@ -616,6 +611,27 @@ const SETTLE_FRAMES: usize = 10;
 /// names itself as a wait that may never end.
 const FRAMES_BEFORE_NOTICE: usize = 1000;
 
+enum Paging {
+    DetachedLanes,
+    Subagents(RunId),
+}
+
+impl Paging {
+    fn matches_next(&self, query: &Query) -> bool {
+        match (self, query) {
+            (Self::DetachedLanes, Query::Lanes(LanesQuery::ListLanes(list))) => {
+                list.detached && list.lead_thread.as_str() == LEAD && list.page.cursor.is_some()
+            }
+            (Self::Subagents(parent), Query::Execution(ExecutionQuery::ListRunDetails(list))) => {
+                list.thread.as_str() == LEAD
+                    && matches!(&list.scope, RunScope::Children { parent: run } if run == parent)
+                    && list.page.cursor.is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The desktop's feature screens, drawn and clicked with egui_kittest. Every wait is on a
 /// change the connection reported or on a frame the screen asked for at once; a repaint
 /// the screen asked for after a delay (the theme spinner's, a poll's) is not followed, so
@@ -634,6 +650,8 @@ struct Desktop {
     commands: Vec<&'static str>,
     /// The commands the features sent to the core, by name, for a wait's report.
     sent: Vec<String>,
+    page_to_hold: Option<Paging>,
+    held_page: Option<FeatureAction>,
 }
 
 impl Desktop {
@@ -665,6 +683,8 @@ impl Desktop {
             inbox: Some(inbox),
             commands: Vec::new(),
             sent: Vec::new(),
+            page_to_hold: None,
+            held_page: None,
         }
     }
 
@@ -710,6 +730,8 @@ impl Desktop {
             inbox: None,
             commands: Vec::new(),
             sent: Vec::new(),
+            page_to_hold: None,
+            held_page: None,
         }
     }
 
@@ -721,6 +743,18 @@ impl Desktop {
         self.harness.run_steps(FRAMES_PER_FLUSH);
         let asked = std::mem::take(&mut *self.asked.lock().unwrap());
         for action in asked {
+            if let FeatureRequest::Query(query) = &action.request
+                && self
+                    .page_to_hold
+                    .as_ref()
+                    .is_some_and(|page| page.matches_next(query))
+            {
+                assert!(
+                    self.held_page.replace(action).is_none(),
+                    "duplicate page read"
+                );
+                continue;
+            }
             if let FeatureRequest::Command(command) = &action.request {
                 self.sent.push(command_name(command));
             }
@@ -934,20 +968,17 @@ impl Desktop {
         })
     }
 
-    /// The rectangle of the bounded list whose first row is `first_row`: where it starts, and
-    /// how far down the tab it reaches.
-    fn list_of(&self, first_row: &str) -> egui::Rect {
-        let top_left = self
-            .harness
-            .query_all_by_label(first_row)
-            .next()
-            .expect("the list's first row")
-            .rect()
-            .min;
-        egui::Rect::from_min_max(
-            top_left,
-            egui::pos2(top_left.x + 1024.0, Self::window().max.y - BELOW_LIST),
-        )
+    /// A button's accessibility bounds include clipped content. Before sending a real
+    /// pointer click, check that egui's hit-test rectangle for the button covers its centre.
+    fn clickable_center(&self, button: egui_kittest::Node<'_>) -> Option<egui::Pos2> {
+        let rect = button.rect();
+        let center = rect.center();
+        self.harness
+            .ctx
+            .interactive_rects_last_pass()
+            .iter()
+            .any(|hit| rect.contains_rect(*hit) && hit.contains(center))
+            .then_some(center)
     }
 
     /// Whether the first label named `label` lies inside `region` and the window.
@@ -1004,6 +1035,12 @@ impl Desktop {
             }
             self.scroll_event(egui::TouchPhase::Move, dy);
             self.flush().await;
+            // The scroll offset is applied at the end of a frame. Let the resulting
+            // layout and its requests be drawn before deciding to scroll again.
+            while !done(self) && self.wants_frame() {
+                self.flush().await;
+                tokio::task::yield_now().await;
+            }
         }
         let at = self
             .harness
@@ -1011,7 +1048,8 @@ impl Desktop {
             .map(|node| node.rect())
             .collect::<Vec<_>>();
         panic!(
-            "scrolling did not bring \"{control}\" into view: it is at {at:?}, hovering at {:?}",
+            "scrolling did not reach the expected state for \"{control}\": \
+             bounds: {at:?}, hovering at {:?}",
             hover(self)
         );
     }
@@ -1046,19 +1084,37 @@ impl Desktop {
         .await;
     }
 
-    /// Scrolls a list of cards, given the `list` bounds taken before the
-    /// list was scrolled (a scrolled list's first card is above its top): the first card's name
-    /// sits [`CARD_PADDING`] below the list's top, so the list ends that much sooner, and the
-    /// label's centre must also clear the card's bottom edge by a few points.
-    async fn scroll_cards_in(&mut self, list: egui::Rect, label: &str) {
-        let mut cards = list;
-        cards.max.y -= CARD_PADDING + 4.0;
-        self.wheel_until(
-            label,
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| d.within(label, cards),
-        )
-        .await;
+    /// Scroll the inner list to its paging boundary and wait for the requested page,
+    /// without sending more wheel input while it is at its end. egui would otherwise
+    /// pass that input to the outer column until the reply grows the inner list again.
+    async fn scroll_to_next_page(
+        &mut self,
+        first_row: &str,
+        page: Paging,
+        page_drawn: impl Fn(&Desktop) -> bool,
+    ) -> egui::Pos2 {
+        let hover = self
+            .harness
+            .get_all_by_label(first_row)
+            .next()
+            .unwrap()
+            .rect()
+            .center();
+        self.page_to_hold = Some(page);
+        self.wheel_until(first_row, |_| hover, |d| d.held_page.is_some())
+            .await;
+        assert!(
+            !page_drawn(self),
+            "next page rendered before releasing the request"
+        );
+        self.page_to_hold = None;
+        let action = self
+            .held_page
+            .take()
+            .expect("the list asked for the next page");
+        self.actions.send(Action::Feature(action)).await.unwrap();
+        self.until(page_drawn).await;
+        hover
     }
 }
 
@@ -1856,24 +1912,17 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
     // to the list, then the list to the end: the rows it holds are shown, then the far lane is
     // read and drawn last, and its reattach button is clicked likewise.
     desktop.scroll_window_to(&first_row, &["lane"]).await;
-    let list = desktop.list_of(&first_row);
+    let hover = desktop
+        .scroll_to_next_page(&first_row, Paging::DetachedLanes, |d| d.shows(&far_label))
+        .await;
+    let reattach = |d: &Desktop| {
+        d.harness
+            .query_all_by_label("Reattach")
+            .last()
+            .and_then(|button| d.clickable_center(button))
+    };
     desktop
-        .wheel_until(
-            "Reattach",
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| {
-                d.shows(&far_label) && {
-                    let button = d
-                        .harness
-                        .get_all_by_label("Reattach")
-                        .last()
-                        .expect("a reattach button")
-                        .rect()
-                        .center();
-                    list.contains(button) && Desktop::window().contains(button)
-                }
-            },
-        )
+        .wheel_until("Reattach", |_| hover, |d| reattach(d).is_some())
         .await;
     assert_eq!(
         desktop
@@ -1883,12 +1932,8 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
         count
     );
     desktop
-        .harness
-        .get_all_by_label("Reattach")
-        .last()
-        .expect("a reattach button")
-        .click();
-    desktop.flush().await;
+        .press(|d| reattach(d).expect("the far lane's Reattach button is clickable"))
+        .await;
     // The lane is a managed one again: the screen says so only after the core's event.
     desktop.until(|d| d.shows(&far.objective_preview)).await;
     let attached = world.web_lanes("web-attached", false).await;
@@ -1965,7 +2010,8 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The run behind the cursor is the one with a run of its own below it.
     let first = web_children(&world, "web-kids-1", world.lead, None).await;
     assert_eq!(first.items.len(), count - 1);
-    let second = web_children(&world, "web-kids-2", world.lead, first.next_cursor.clone()).await;
+    assert!(first.next_cursor.is_some());
+    let second = web_children(&world, "web-kids-2", world.lead, first.next_cursor).await;
     assert_eq!(second.items.len(), 1);
     let far = second.items[0].clone();
     let grandchild = world
@@ -2001,7 +2047,6 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     let rows = |d: &Desktop| d.harness.query_all_by_label("Open pane").count();
     let before = rows(&desktop);
     desktop.scroll_window_to(&first_row, &["Subagents"]).await;
-    let list = desktop.list_of(&first_row);
     assert_eq!(
         rows(&desktop),
         before,
@@ -2011,25 +2056,42 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The far run's own drill-down button is the only one, and the run is behind the cursor:
     // scrolling the list to it shows the rows the list holds, and once it ends, the next page
     // arrives by itself, with no button for it.
-    desktop.scroll_cards_in(list, "Subagents (1)").await;
-    assert!(rows(&desktop) > before);
-    desktop.click("Subagents (1)").await;
-    // The grandchild's name is a role label also drawn on the cards before the drill: the
-    // drilled level is told by its path and by holding that one card.
-    desktop
-        .until(|d| d.shows(far.summary.id.as_str()) && rows(d) == 1)
+    let hover = desktop
+        .scroll_to_next_page(
+            &first_row,
+            Paging::Subagents(RunId::new(world.lead.to_string()).unwrap()),
+            |d| d.shows("Subagents (1)"),
+        )
         .await;
-    assert!(desktop.shows(&grandchild_name));
+    let drill = |d: &Desktop| {
+        d.harness
+            .query_by_label("Subagents (1)")
+            .and_then(|button| d.clickable_center(button))
+    };
+    desktop
+        .wheel_until("Subagents (1)", |_| hover, |d| drill(d).is_some())
+        .await;
+    assert!(rows(&desktop) > before);
+    desktop
+        .press(|d| drill(d).expect("the far run's Subagents button is clickable"))
+        .await;
     assert!(
         desktop.shows(far.summary.id.as_str()),
-        "the path shows the run that was entered"
+        "the pointer activated the far run's drill-down before waiting for its child page"
     );
+    // The grandchild's role label is not unique; the drilled level must hold that one card.
+    desktop.until(|d| rows(d) == 1).await;
+    assert!(desktop.shows(&grandchild_name));
     // The path leads back to the lead's subagents.
     desktop.scroll_window_up_to("Root", &["Subagents"]).await;
-    desktop.click("Root").await;
     desktop
-        .until(|d| d.shows(&first_row) && !d.shows(far.summary.id.as_str()))
+        .press(|d| {
+            d.clickable_center(d.harness.get_by_label("Root"))
+                .expect("the Root button is clickable")
+        })
         .await;
+    assert!(!desktop.shows("Root"), "the pointer returned to the root");
+    desktop.until(|d| d.shows(&first_row)).await;
 
     for run in kids.values().copied().chain([grandchild, world.lead]) {
         let _ = world.boot.runtime.cancel(run);
