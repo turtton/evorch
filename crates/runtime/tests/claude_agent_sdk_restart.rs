@@ -15,7 +15,10 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use claude_agent_sdk_support::continuity::{catalog, host_continuity_broken};
+use claude_agent_sdk_support::continuity::{
+    HOST_INSTRUCTIONS, catalog, host_continuity_broken, host_messages, instruction_blocks,
+    message_ids,
+};
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
@@ -91,6 +94,8 @@ struct Restarted {
     /// What the SDK received before the restart: the last request of the old process.
     original: Recorded,
     session_before: Value,
+    /// The run's binding as the old process left it.
+    binding_before: Value,
     boundary_applied: bool,
     /// Locks and guards of the new process that must outlive the test body.
     _keep: Vec<Box<dyn std::any::Any>>,
@@ -128,7 +133,8 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         "the call ran once, before the restart"
     );
     let copy = rig.copy_of(run).expect("the run has a copy");
-    let session_before = binding_of(&copy)["session_id"].clone();
+    let binding_before = binding_of(&copy);
+    let session_before = binding_before["session_id"].clone();
 
     // The repository's planned-handoff capture of the old process.
     let recipes = BTreeMap::from([(
@@ -320,6 +326,7 @@ async fn planned_handoff(changed_read: bool) -> Restarted {
         run,
         original,
         session_before,
+        binding_before,
         boundary_applied,
         _keep: Vec::new(),
     }
@@ -338,17 +345,161 @@ async fn finish(restarted: Restarted) {
 }
 
 // Given: a chat with a tool call and result that a planned handoff moves to a build whose `read`
-// has another schema, with the runtime's tools-only evidence consumed once
-// When: the run receives its next turn
-// Then: the run ends before anything is sent, with the reason and a way out: the resumed Claude
-// Code would keep the catalog saved in its own transcript, so the model would not see the new
-// schema the host runs. No request reached the model, no process was started, the call that
-// ran before the restart was not run again.
+// has another schema, with the runtime's tools-only evidence consumed once the successor is Ready
+// When: the run takes its next two normal turns
+// Then: the same SDK session resumes with the new catalog (the CLI is handed the current system
+// prompt and catalog instead of the saved ones): the first request after the restart carries the
+// new `read` schema and nothing else of the catalog or the instructions changed, every earlier
+// message and the call/result pairing is the same prefix, the call is not run again, the user is
+// told by a diagnostic that is not in any request, the binding records the transition, and the
+// next normal turn reuses the whole input of the request before it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_onto_another_catalog_refuses_the_resume_before_anything_is_sent() {
-    let restarted = planned_handoff(true).await;
+async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_the_new_catalog() {
+    let mut restarted = planned_handoff(true).await;
     assert!(restarted.boundary_applied);
-    refused_resume(restarted).await;
+    let (run, process) = (restarted.run, &restarted.process);
+    turn(process, &mut restarted.events, run, "after the restart").await;
+    turn(process, &mut restarted.events, run, "the next normal turn").await;
+    let all = restarted.rig.mock.requests();
+    assert_eq!(all.len(), 5);
+    let (original, after, next) = (&restarted.original, &all[3], &all[4]);
+
+    // The wire the model saw: only `read` has another schema; names, descriptions and order of
+    // the catalog, the instructions and every top-level request setting are the old ones.
+    let read_name = format!("mcp__evorch__{READ}");
+    let mut expected_catalog = catalog(original);
+    let read = expected_catalog
+        .iter_mut()
+        .find(|tool| tool["name"] == read_name)
+        .expect("read is in the catalog");
+    assert_eq!(read["input_schema"], host_tool_schema());
+    read["input_schema"] = changed_read_schema();
+    assert_eq!(
+        catalog(after),
+        expected_catalog,
+        "the new schema, nothing else"
+    );
+    assert_ne!(catalog(after), catalog(original));
+    assert_eq!(catalog(next), expected_catalog);
+    assert_eq!(instruction_blocks(after), [HOST_INSTRUCTIONS]);
+    assert_eq!(instruction_blocks(original), [HOST_INSTRUCTIONS]);
+    let settings = |request: &Recorded| {
+        // The SDK's own per-request bookkeeping (billing header, previous message ID) is left out.
+        [
+            "model",
+            "max_tokens",
+            "metadata",
+            "output_config",
+            "thinking",
+            "stream",
+            "context_management",
+        ]
+        .map(|key| request.body[key].clone())
+    };
+    assert_eq!(settings(after), settings(original));
+
+    // The history the model saw: the earlier messages are a prefix of the first request after
+    // the restart, with the same calls and results under the same IDs.
+    let (before, following) = (host_messages(original), host_messages(after));
+    assert!(following.len() > before.len() && following[..before.len()] == before[..]);
+    assert_eq!(
+        message_ids(original),
+        message_ids(after)[..message_ids(original).len()]
+    );
+    assert_eq!(after.message_count, original.message_count + 2);
+    assert_eq!(next.message_count, after.message_count + 2);
+    assert_eq!(pairing(after), pairing(original));
+    assert_eq!(pairing(next), pairing(original));
+    assert_eq!(host_continuity_broken(after, next), None);
+    assert!(
+        reuses_previous_input(after, next),
+        "the next normal turn reused {} of {} input bytes",
+        next.cached_bytes,
+        after.prompt_bytes
+    );
+
+    // The host's record: the same SDK session, the same settings, and the transition.
+    let binding = binding_of(&restarted.rig.copy_of(run).unwrap());
+    assert_eq!(binding["session_id"], restarted.session_before);
+    for field in [
+        "profile",
+        "account",
+        "model",
+        "system_digest",
+        "max_output_tokens",
+        "effort",
+        "versions",
+    ] {
+        assert_eq!(binding[field], restarted.binding_before[field], "{field}");
+    }
+    assert_ne!(
+        binding["catalog_digest"],
+        restarted.binding_before["catalog_digest"]
+    );
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "resume_current_catalog");
+    assert_eq!(transition["reasons"], serde_json::json!(["planned"]));
+    assert_eq!(transition["session_id"], restarted.session_before);
+    assert_eq!(transition["new_build"], NEW_BUILD);
+    assert_ne!(transition["old_build"], transition["new_build"]);
+    assert!(transition["old_catalog"].is_string() && transition["new_catalog"].is_string());
+    assert_eq!(
+        transition["old_catalog_digest"],
+        restarted.binding_before["catalog_digest"]
+    );
+    assert_eq!(transition["new_catalog_digest"], binding["catalog_digest"]);
+    assert_eq!(
+        transition["host_messages"],
+        restarted.binding_before["host"]["messages"]
+    );
+
+    // The user's notice: one diagnostic for this run and boundary. It is not model input, and
+    // the stored call was not dispatched again (the bus was watched from before activation).
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "the audit missed events");
+    let notices: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(d) if d.code == "ProviderSessionBoundary" => Some(d),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let boundary_id = transition["boundary_id"].as_str().unwrap();
+    assert_eq!(notices[0].run_id, Some(run.to_string()));
+    assert_eq!(notices[0].severity, event_bus::DiagnosticSeverity::Info);
+    for needle in [
+        boundary_id,
+        NEW_BUILD,
+        restarted.session_before.as_str().unwrap(),
+        "planned",
+    ] {
+        assert!(
+            notices[0].detail.contains(needle),
+            "{needle:?} in {:?}",
+            notices[0].detail
+        );
+    }
+    for request in &all {
+        let wire = request.body.to_string();
+        assert!(!wire.contains(boundary_id) && !wire.contains("ProviderSessionBoundary"));
+    }
+    for event in &seen {
+        if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) =
+            &event.kind
+        {
+            assert_ne!(
+                call_id, "toolu_mock1a",
+                "the stored call was dispatched again"
+            );
+        }
+    }
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call was not run again"
+    );
+    finish(restarted).await;
 }
 
 async fn refused_resume(restarted: Restarted) {
@@ -651,6 +802,7 @@ async fn cold_boot_of(
     during_stop: impl FnOnce(),
 ) -> Restarted {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
+    let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
         ..Default::default()
@@ -745,6 +897,7 @@ async fn cold_boot_of(
         run,
         original,
         session_before,
+        binding_before,
         boundary_applied: false,
         _keep: vec![
             Box::new(leases),

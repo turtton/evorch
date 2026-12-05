@@ -100,6 +100,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("BudgetWarning", TransientOrExternal),
         ("BudgetExhausted", TransientOrExternal),
         ("ProviderUnavailable", TransientOrExternal),
+        ("ProviderSessionBoundary", Ignored),
         ("ProviderModelRoute", TransientOrExternal),
         ("CursorToolObservation", TransientOrExternal),
         ("ProviderCatalogFetch", TransientOrExternal),

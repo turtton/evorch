@@ -42,6 +42,19 @@ pub struct RestartFact {
     pub new_catalog: Option<String>,
 }
 
+impl RestartFact {
+    /// Whether this fact is the runtime's consumed tool evidence for a change of build: both
+    /// builds and both catalog fingerprints are named, and the builds differ. A fact the runtime
+    /// filled in from nothing (every field `None`), or one of a run that stayed on its build,
+    /// proves no tool change.
+    #[must_use]
+    pub fn proves_tool_change(&self) -> bool {
+        matches!((&self.old_build, &self.new_build), (Some(old), Some(new)) if old != new)
+            && self.old_catalog.is_some()
+            && self.new_catalog.is_some()
+    }
+}
+
 /// One fact behind a boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundaryFact {
@@ -445,6 +458,16 @@ impl ClaimedBoundary {
         self.boundary.diagnosis()
     }
 
+    /// The planned restart's consumed tool evidence, when the boundary carries one that proves
+    /// a tool change. A cold restart's fact is never this: no handoff proof stands behind it.
+    #[must_use]
+    pub fn planned_tool_change(&self) -> Option<&RestartFact> {
+        self.facts().iter().find_map(|fact| match fact {
+            BoundaryFact::Planned(restart) if restart.proves_tool_change() => Some(restart),
+            _ => None,
+        })
+    }
+
     /// Records `finding` against the boundary's restart and returns it. Only the first
     /// finding is kept: it is the one that refused the attempt.
     pub fn diagnose(&self, finding: Finding) -> BoundaryDiagnosis {
@@ -589,6 +612,55 @@ mod tests {
                 .offer("run-2", "m", true)
                 .is_none()
         );
+    }
+
+    // Given: restart facts: the consumed evidence of a change of build, one of a run that
+    // stayed on its build, one with nothing named, and a cold restart carrying the same names
+    // When: the boundary is claimed and asked for the planned tool change
+    // Then: only the planned fact that names both builds (different) and both catalogs proves it
+    #[test]
+    fn only_a_planned_fact_of_another_build_proves_a_tool_change() {
+        let evidence = |old: &str, new: &str| RestartFact {
+            old_build: Some(old.into()),
+            new_build: Some(new.into()),
+            old_catalog: Some("fp-old".into()),
+            new_catalog: Some("fp-new".into()),
+        };
+        let claimed = |fact: BoundaryFact| {
+            let b = boundary(vec![fact]);
+            b.offer("run-1", "m", true)
+                .unwrap()
+                .claim("run-1", Some("m"))
+                .unwrap()
+        };
+        let proven = claimed(BoundaryFact::Planned(evidence("a", "b")));
+        assert_eq!(
+            proven.planned_tool_change(),
+            Some(&evidence("a", "b")),
+            "another build, both catalogs named"
+        );
+        for fact in [
+            BoundaryFact::Planned(evidence("a", "a")),
+            BoundaryFact::Planned(RestartFact::default()),
+            BoundaryFact::Planned(RestartFact {
+                old_catalog: None,
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                new_build: None,
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Cold(evidence("a", "b")),
+            BoundaryFact::Seal {
+                calls: vec!["call-1".into()],
+            },
+        ] {
+            assert_eq!(
+                claimed(fact.clone()).planned_tool_change(),
+                None,
+                "{fact:?}"
+            );
+        }
     }
 
     // Given: a boundary that was never offered, or offered toward one member

@@ -128,6 +128,9 @@ async function startSession(query, start) {
   }
   if (typeof start.session_id !== "string" || !/^[0-9a-f-]{36}$/.test(start.session_id)) throw new ProtocolError("start.session_id must be a UUID");
   if (typeof start.resume !== "boolean") throw new ProtocolError("start.resume is missing");
+  if (typeof start.system_snapshot !== "boolean") throw new ProtocolError("start.system_snapshot is missing");
+  // A new session has no saved prompt or catalog to opt out of.
+  if (!start.system_snapshot && !start.resume) throw new ProtocolError("start.system_snapshot=false needs start.resume");
   const cliConfig = start.cli;
   if (!cliConfig || typeof cliConfig.path !== "string" || !cliConfig.path.startsWith("/")) {
     throw new ProtocolError("start.cli.path must be an absolute path");
@@ -300,7 +303,11 @@ async function startSession(query, start) {
       env,
       model: start.model,
       ...(effort === null ? {} : { effort }),
-      systemPrompt: start.system_prompt,
+      // A resume that must carry a changed catalog hands the CLI the current prompt instead of
+      // the one saved in the transcript copy (`snapshot: false`); everything else keeps the default.
+      systemPrompt: start.system_snapshot
+        ? start.system_prompt
+        : { type: "custom", prompt: start.system_prompt, snapshot: false },
       // No built-in tool, no ambient settings, exactly one MCP server (ADR 0048 §4).
       tools: [],
       strictMcpConfig: true,

@@ -170,6 +170,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         ESCALATION_ADMISSION_FAILED => TransientOrExternal,
         // compose: no verified provider, which is provider/auth/config dependent.
         PROVIDER_UNAVAILABLE => TransientOrExternal,
+        // providers/claude_agent_sdk: a session was continued across a restart boundary; a record of
+        // what the host did on purpose, not a fault.
+        PROVIDER_SESSION_BOUNDARY => Ignored,
         // providers/cursor: the configured effort does not fit the model's fixed
         // variant, or the account catalog was unavailable; config/provider dependent.
         PROVIDER_MODEL_ROUTE => TransientOrExternal,
