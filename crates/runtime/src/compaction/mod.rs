@@ -75,6 +75,8 @@ pub(crate) enum CompactionError {
     SummarizeFailed(String),
     #[error("cannot prepare durable context boundary: {0}")]
     PrepareFailed(String),
+    #[error("cannot prepare durable context boundary: {0}")]
+    SdkBoundary(#[from] providers::sdk_boundary::BoundaryError),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
     #[error(transparent)]
@@ -275,8 +277,7 @@ async fn prepare_sdk_session(
         vec![providers::sdk_boundary::BoundaryFact::Compaction {
             checkpoint: checkpoint.to_owned(),
         }],
-    )
-    .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?;
+    )?;
     let before = state.context.visible_messages();
     let after = candidate.visible_messages();
     let invocation = agent_invocation(state);

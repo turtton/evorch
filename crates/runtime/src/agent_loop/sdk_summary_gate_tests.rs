@@ -11,6 +11,26 @@ use providers::sdk_boundary::BoundaryFact;
 use providers::{Message, Role as MessageRole};
 use std::sync::Mutex;
 
+// Given: an invalid boundary (the typed error of the 3a-I constructor)
+// When: it is converted into a compaction error
+// Then: the message is the one a failed preparation always had, and the typed error stays the
+//       source of the failure instead of being flattened into a string
+#[test]
+fn an_invalid_boundary_keeps_its_message_and_stays_the_source_of_the_failure() {
+    use std::error::Error;
+    let error =
+        crate::compaction::CompactionError::from(providers::sdk_boundary::BoundaryError::EmptyId);
+    assert_eq!(
+        error.to_string(),
+        "cannot prepare durable context boundary: a boundary needs an identity"
+    );
+    let source = error.source().expect("the boundary error is the source");
+    assert_eq!(
+        source.downcast_ref::<providers::sdk_boundary::BoundaryError>(),
+        Some(&providers::sdk_boundary::BoundaryError::EmptyId)
+    );
+}
+
 #[derive(Default)]
 struct Seen {
     boundary_id: String,
