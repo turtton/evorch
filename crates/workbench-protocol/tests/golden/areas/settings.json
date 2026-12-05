@@ -319,6 +319,15 @@
     },
     "type": "settings"
   },
+  "query/settings/get_project_discord_status": {
+    "payload": {
+      "payload": {
+        "project": "project-1"
+      },
+      "type": "get_project_discord_status"
+    },
+    "type": "settings"
+  },
   "query/settings/get_project_role_profile": {
     "payload": {
       "payload": {
@@ -695,6 +704,38 @@
     },
     "type": "settings"
   },
+  "query_reply/settings/project_discord_status": {
+    "payload": {
+      "payload": {
+        "binding_status": {
+          "payload": {
+            "binding": "main",
+            "channel_id": "222222222222222222",
+            "connection": {
+              "payload": {
+                "next_attempt_at_ms": 1700000060000,
+                "reason": "rate_limited"
+              },
+              "state": "retrying"
+            },
+            "intake_thread": "thread-intake",
+            "replies": {
+              "payload": {
+                "reason": "forbidden"
+              },
+              "state": "paused"
+            },
+            "sync_incomplete": true
+          },
+          "state": "binding"
+        },
+        "project": "project-1",
+        "revision": 9
+      },
+      "type": "project_discord_status"
+    },
+    "type": "settings"
+  },
   "query_reply/settings/project_role_profile": {
     "payload": {
       "payload": {
@@ -793,6 +834,16 @@
         "revision": "2222222222222222222222222222222222222222222222222222222222222222"
       },
       "type": "settings"
+    },
+    "type": "settings"
+  },
+  "ui_event/settings/project_discord_status_changed": {
+    "payload": {
+      "payload": {
+        "project": "project-1",
+        "revision": 9
+      },
+      "type": "project_discord_status_changed"
     },
     "type": "settings"
   },

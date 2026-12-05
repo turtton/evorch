@@ -58,8 +58,9 @@ impl ProtocolVersion {
     /// Version 25 adds the settings command `save_provider_request_limit` and `max_concurrent_requests` on
     /// `ProviderView` and `ProviderInput`. Version 26 makes `StopChat` carry the root and the live
     /// subagents the client showed (`StopChat::expected_root`, `StopChat::expected`) and adds the
-    /// refusal `ErrorDetails::StopTargetChanged`.
-    pub const CURRENT: Self = Self(26);
+    /// refusal `ErrorDetails::StopTargetChanged`. Version 27 adds the read-only Discord status of a
+    /// project (`GetProjectDiscordStatus`, `SettingsEvent::ProjectDiscordStatusChanged`).
+    pub const CURRENT: Self = Self(27);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

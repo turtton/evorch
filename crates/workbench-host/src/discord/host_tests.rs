@@ -21,7 +21,9 @@ use workspace_state::{
 };
 
 use super::adapter::DiscordAdapter;
-use super::adapter_tests::{HISTORY, TOKEN, VIEW, mount_guild_access, mount_json};
+use super::adapter_tests::{
+    HISTORY, TOKEN, VIEW, mount_guild_access, mount_guild_access_over, mount_json,
+};
 use super::credential::BotToken;
 use super::host::{
     ConnectFailure, Connected, Connector, CredentialDigest, DiscordHost, DiscordHostParts,
@@ -1064,3 +1066,5 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
         0
     );
 }
+
+mod status_cases;
