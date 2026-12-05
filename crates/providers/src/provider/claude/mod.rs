@@ -131,7 +131,10 @@ impl ProviderClient for ClaudeClient {
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
         let (client, auth) = self.messages_auth().await?;
-        client.send(&auth, request).await
+        client
+            .send(&auth, request)
+            .await
+            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), error))
     }
     async fn stream(
         &self,
@@ -139,7 +142,10 @@ impl ProviderClient for ClaudeClient {
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
         let (client, auth) = self.messages_auth().await?;
-        client.stream(&auth, request).await
+        client
+            .stream(&auth, request)
+            .await
+            .inspect_err(|error| invalidate_on_auth_rejection(self.store.as_ref(), error))
     }
     async fn list_models(
         &self,
@@ -211,11 +217,28 @@ async fn freshen_bundle(
     bundle: ClaudeTokenBundle,
 ) -> Result<ClaudeTokenBundle, ProviderError> {
     if bundle.needs_refresh(unix_now()) {
-        let refreshed = oauth.refresh(&bundle).await.map_err(provider_auth_error)?;
+        let refreshed = oauth
+            .refresh(&bundle)
+            .await
+            .map_err(provider_auth_error)
+            .inspect_err(|error| invalidate_on_auth_rejection(store, error))?;
         store.save(&refreshed)?;
         Ok(refreshed)
     } else {
         Ok(bundle)
+    }
+}
+
+/// A 401/403 may mean the store's in-memory copy of the credentials is outdated.
+fn invalidate_on_auth_rejection(store: &dyn ClaudeTokenStore, error: &ProviderError) {
+    if matches!(
+        error,
+        ProviderError::Http {
+            status: 401 | 403,
+            ..
+        }
+    ) {
+        store.invalidate_cache();
     }
 }
 

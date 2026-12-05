@@ -1002,3 +1002,84 @@ async fn request_started_records_the_effort_actually_sent() {
         [Some("high".to_owned()), Some("high".to_owned()), None]
     );
 }
+
+/// Records how often the client told the store its cached credentials were rejected.
+#[derive(Default)]
+struct InvalidationSpy {
+    inner: InMemoryClaudeTokenStore,
+    invalidations: std::sync::atomic::AtomicUsize,
+}
+impl InvalidationSpy {
+    fn count(&self) -> usize {
+        self.invalidations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl ClaudeTokenStore for InvalidationSpy {
+    fn load(&self) -> Result<Option<ClaudeTokenBundle>, providers::ProviderError> {
+        self.inner.load()
+    }
+    fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), providers::ProviderError> {
+        self.inner.save(bundle)
+    }
+    fn invalidate_cache(&self) {
+        self.invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn claude_auth_rejection_invalidates_the_store_cache_but_other_failures_do_not() {
+    let auth = ProviderAuth::new("unused");
+    let oauth_config = |server: &MockServer| ClaudeOAuthConfig {
+        token_url: format!("{}/token", server.uri()),
+        ..Default::default()
+    };
+
+    // Refresh endpoint rejects the stored refresh token.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(0)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone())
+        .unwrap()
+        .with_oauth_config(oauth_config(&server))
+        .unwrap();
+    client.send(&auth, &request()).await.unwrap_err();
+    assert_eq!(store.count(), 1);
+
+    // Messages endpoint rejects a not-yet-expired access token.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(u64::MAX)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone())
+        .unwrap()
+        .with_oauth_config(oauth_config(&server))
+        .unwrap();
+    client.send(&auth, &request()).await.unwrap_err();
+    assert_eq!(store.count(), 1);
+
+    // A server error is not an authentication failure.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InvalidationSpy::default());
+    store.save(&bundle(u64::MAX)).unwrap();
+    let client = ClaudeClient::new(config(&server), store.clone())
+        .unwrap()
+        .with_oauth_config(oauth_config(&server))
+        .unwrap();
+    client.send(&auth, &request()).await.unwrap_err();
+    assert_eq!(store.count(), 0);
+}

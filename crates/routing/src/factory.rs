@@ -115,6 +115,10 @@ impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
             .set(&self.key, &Secret::from(json))
             .map_err(credential_store_failure)
     }
+
+    fn invalidate_cache(&self) {
+        self.store.invalidate(&self.key);
+    }
 }
 
 /// Native Cursor browser and API key credential storage adapter.

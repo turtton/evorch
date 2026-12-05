@@ -36,6 +36,8 @@ impl fmt::Debug for ClaudeTokenBundle {
 pub trait ClaudeTokenStore: Send + Sync {
     fn load(&self) -> Result<Option<ClaudeTokenBundle>, ProviderError>;
     fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), ProviderError>;
+    /// Called when the server rejected the credentials, so an in-memory copy is not reused.
+    fn invalidate_cache(&self) {}
     /// Implementations may return a per-account lock. Default safely serializes all accounts.
     fn refresh_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         static LOCK: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
