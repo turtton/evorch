@@ -71,6 +71,7 @@ fn provider(
         default_model: models[0].into(),
         show_quota: quota,
         quota_supported: quota,
+        max_concurrent_requests: None,
     }
 }
 
@@ -715,6 +716,7 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         excluded_models,
         default_model,
         show_quota,
+        max_concurrent_requests,
     } = input
     else {
         panic!("a gateway is saved as an API-key provider");
@@ -741,6 +743,7 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         default_model: default_model.clone(),
         show_quota: show_quota.unwrap_or(true),
         quota_supported: true,
+        max_concurrent_requests: *max_concurrent_requests,
     }
 }
 
@@ -1415,6 +1418,7 @@ fn claude_api_add_and_edit() {
             }],
             excluded_models: vec![],
             default_model: "claude-sonnet-4-6".into(),
+            max_concurrent_requests: None,
         }
     );
 
@@ -1491,4 +1495,217 @@ fn claude_api_add_and_edit() {
             .collect::<Vec<_>>(),
         ["claude-sonnet-4-6", "claude-opus-4-7"]
     );
+}
+
+/// Opens the Claude API profile `claude-work` (capped at 3 requests), types `typed` over its Max
+/// concurrent requests (`None` stops at the opened form, `Some("")` empties it) and presses Save. Returns the screen and the provider save the press sent, if any.
+fn save_claude_work_with_cap(
+    typed: Option<&str>,
+) -> (
+    Screen,
+    Option<Box<workbench_protocol::namespaces::settings::SaveProvider>>,
+) {
+    use egui::{Key, accesskit::Role};
+    let existing = ProviderView {
+        base_url: "https://api.anthropic.com/v1".into(),
+        max_concurrent_requests: Some(3),
+        ..provider(
+            "claude-work",
+            ProviderKind::Anthropic,
+            &["claude-sonnet-4-6"],
+            CredentialRef::Env {
+                var: "WORK_ANTHROPIC_KEY".into(),
+            },
+        )
+    };
+    let (mut screen, _) = settings_with(existing);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "claude-work")
+        .click();
+    screen.harness.run_steps(8);
+    match typed {
+        None => return (screen, None),
+        Some("") => {
+            retype(&mut screen, "Max concurrent requests", "");
+            screen.harness.key_press(Key::Backspace);
+            screen.harness.run_steps(4);
+        }
+        Some(text) => retype(&mut screen, "Max concurrent requests", text),
+    }
+    screen
+        .harness
+        .get_by_label("Max concurrent requests")
+        .scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.capture(&format!("request-cap-typed-{}", typed.unwrap_or_default()));
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Save").click();
+    let sent = sent_save(screen.settle());
+    screen.harness.run_steps(6);
+    (screen, sent)
+}
+
+// Given: the edit form of a Claude API profile that is capped at 3 requests
+// When: it is opened, the cap is changed, and the field is emptied
+// Then: the field shows 3 with its help text, the change is sent as the typed number, and an
+//       empty field is sent as no cap (the core removes the key)
+#[test]
+fn the_request_cap_is_shown_changed_and_cleared_in_the_provider_form() {
+    use workbench_protocol::namespaces::settings::ProviderInput;
+    let cap = |sent: Option<Box<workbench_protocol::namespaces::settings::SaveProvider>>| match sent
+        .expect("Save sent a provider")
+        .provider
+    {
+        ProviderInput::Anthropic {
+            max_concurrent_requests,
+            ..
+        } => max_concurrent_requests,
+        other => panic!("an Anthropic API-key provider was expected: {other:?}"),
+    };
+
+    let (screen, sent) = save_claude_work_with_cap(None);
+    screen.harness.get_by_label("Max concurrent requests");
+    screen
+        .harness
+        .get_by_label_contains("Leave empty for no limit");
+    assert!(
+        screen.harness.query_all_by_value("3").next().is_some(),
+        "the field starts from the saved cap"
+    );
+    assert!(sent.is_none(), "nothing is saved until the cap is edited");
+
+    let (_, sent) = save_claude_work_with_cap(Some("12"));
+    assert_eq!(cap(sent), Some(12));
+
+    let (_, sent) = save_claude_work_with_cap(Some(""));
+    assert_eq!(cap(sent), None);
+}
+
+// Given: the same form
+// When: the cap is 0, negative, not a number, a fraction or too large for the core, and Save is pressed
+// Then: nothing is sent and the form says why
+#[test]
+fn a_request_cap_that_is_not_a_positive_whole_number_is_refused_before_saving() {
+    for typed in ["0", "-1", "abc", "2.5", "4 5", "99999999999"] {
+        let (mut screen, sent) = save_claude_work_with_cap(Some(typed));
+        screen.capture(&format!("request-cap-refused-{typed}"));
+        assert!(sent.is_none(), "`{typed}` was sent");
+        screen
+            .harness
+            .get_by_label_contains("a whole number from 1 to");
+    }
+}
+
+fn sent_limit(
+    sent: Vec<Action>,
+) -> Option<workbench_protocol::namespaces::settings::SaveProviderRequestLimit> {
+    use workbench_protocol::{commands::Command, namespaces::settings::SettingsCommand};
+    sent.into_iter().find_map(|action| match action {
+        Action::Feature(FeatureAction {
+            request:
+                FeatureRequest::Command(Command::Settings(SettingsCommand::SaveProviderRequestLimit(
+                    save,
+                ))),
+            ..
+        }) => Some(save),
+        _ => None,
+    })
+}
+
+/// Opens the read-only OpenAI API profile `openai-work` (capped at 3 requests), types `typed`
+/// over its Max concurrent requests when given, presses Save limit, and returns the screen with
+/// the limit command the press sent, if any. No form is opened: the rest stays read-only.
+fn save_openai_limit(
+    typed: Option<&str>,
+) -> (
+    Screen,
+    Option<workbench_protocol::namespaces::settings::SaveProviderRequestLimit>,
+) {
+    use egui::{Key, accesskit::Role};
+    let existing = ProviderView {
+        base_url: "https://api.openai.com/v1".into(),
+        max_concurrent_requests: Some(3),
+        ..provider(
+            "openai-work",
+            ProviderKind::Openai,
+            &["gpt-5"],
+            CredentialRef::Env {
+                var: "OPENAI_API_KEY".into(),
+            },
+        )
+    };
+    let (mut screen, _) = settings_with(existing);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "openai-work")
+        .click();
+    screen.harness.run_steps(8);
+    screen.harness.get_by_label("Open Config file");
+    let Some(typed) = typed else {
+        return (screen, None);
+    };
+    screen
+        .harness
+        .get_by_label("Max concurrent requests")
+        .scroll_to_me();
+    screen.harness.run_steps(4);
+    retype(&mut screen, "Max concurrent requests", typed);
+    if typed.is_empty() {
+        screen.harness.key_press(Key::Backspace);
+        screen.harness.run_steps(4);
+    }
+    screen.capture(&format!("openai-limit-typed-{typed}"));
+    screen.harness.get_by_label("Save limit").click();
+    let sent = sent_limit(screen.settle());
+    screen.harness.run_steps(6);
+    (screen, sent)
+}
+
+// Given: a read-only OpenAI API profile that is capped at 3 requests
+// When: it is opened, the cap is changed and saved, and the field is emptied and saved
+// Then: the field shows 3 beside the read-only detail, only the limit command is sent (quoting
+//       the provider's name and the typed number), and an empty field is sent as no limit
+#[test]
+fn the_limit_of_a_read_only_provider_is_shown_changed_and_cleared() {
+    let (screen, sent) = save_openai_limit(None);
+    screen.harness.get_by_label("Max concurrent requests");
+    screen
+        .harness
+        .get_by_label_contains("Leave empty for no limit");
+    assert!(screen.harness.query_all_by_value("3").next().is_some());
+    assert!(sent.is_none());
+    assert!(
+        screen.harness.query_by_label("Save").is_none(),
+        "the read-only provider has no form to save"
+    );
+
+    let (_, sent) = save_openai_limit(Some("12"));
+    let sent = sent.expect("Save limit sent a command");
+    assert_eq!(sent.name, "openai-work");
+    assert_eq!(sent.max_concurrent_requests, Some(12));
+    assert_eq!(sent.expected_revision.as_str(), "a".repeat(64));
+
+    let (_, sent) = save_openai_limit(Some(""));
+    assert_eq!(
+        sent.expect("Save limit sent a command")
+            .max_concurrent_requests,
+        None
+    );
+}
+
+// Given: the same read-only profile
+// When: the cap is 0, negative, text, a fraction or beyond u32, and Save limit is pressed
+// Then: nothing is sent and the field says why
+#[test]
+fn a_limit_that_is_not_a_whole_number_from_one_is_refused_for_a_read_only_provider() {
+    for typed in ["0", "-1", "abc", "2.5", "4294967296"] {
+        let (mut screen, sent) = save_openai_limit(Some(typed));
+        assert!(sent.is_none(), "`{typed}` was sent");
+        screen.capture(&format!("openai-limit-refused-{typed}"));
+        screen
+            .harness
+            .get_by_label_contains("a whole number from 1 to");
+    }
 }

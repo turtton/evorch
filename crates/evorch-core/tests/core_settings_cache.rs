@@ -237,6 +237,7 @@ fn provider_input(base_url: &str) -> ProviderInput {
         excluded_models: vec![],
         default_model: cache::MODEL.into(),
         show_quota: None,
+        max_concurrent_requests: None,
     }
 }
 

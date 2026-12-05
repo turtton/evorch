@@ -187,6 +187,7 @@ fn provider(name: &str, default_model: &str) -> ProviderInput {
         excluded_models: vec![],
         default_model: default_model.into(),
         show_quota: None,
+        max_concurrent_requests: None,
     }
 }
 
@@ -920,6 +921,7 @@ fn codex(show_quota: Option<bool>) -> ProviderInput {
         models: vec![model("gpt-6-astra", true)],
         default_model: "gpt-6-astra".into(),
         show_quota,
+        max_concurrent_requests: None,
     }
 }
 
@@ -1292,6 +1294,7 @@ fn unedited_codex(view: &ProviderView, show_quota: Option<bool>) -> ProviderInpu
             .collect(),
         default_model: view.default_model.clone(),
         show_quota,
+        max_concurrent_requests: None,
     }
 }
 
@@ -1409,3 +1412,91 @@ mod initial_routing;
 
 #[path = "settings_save/claude_api.rs"]
 mod claude_api;
+
+fn local_view(f: &Fixture) -> ProviderView {
+    f.snapshot()
+        .providers
+        .into_iter()
+        .find(|p| p.name == "local")
+        .unwrap()
+}
+
+fn with_limit(limit: Option<u32>) -> ProviderInput {
+    let mut input = provider("local", "m");
+    if let ProviderInput::OpenaiCompatible {
+        max_concurrent_requests,
+        ..
+    } = &mut input
+    {
+        *max_concurrent_requests = limit;
+    }
+    input
+}
+
+/// The request cap is saved with the provider in one write, read back from the snapshot, removed
+/// by saving none, and refused (writing nothing) when it is not positive. It changes what the
+/// runs use, so a save of it waits for a reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_cap_is_written_read_back_and_removed() {
+    let mut f = Fixture::new(&format!("version = 3\n{PROVIDER}"));
+    assert_eq!(local_view(&f).max_concurrent_requests, None);
+    let reload = f
+        .finish(
+            "reload-0",
+            SettingsCommand::ReloadModels(ReloadModels {
+                operation_id: op("reload-0"),
+            }),
+        )
+        .await;
+    assert_eq!(reload, OperationState::Ready);
+    assert!(applied(&f));
+
+    // When: a cap is saved
+    let revision = f.snapshot().revision;
+    let state = f
+        .finish(
+            "cap-1",
+            edit_provider("cap-1", revision, with_limit(Some(4))),
+        )
+        .await;
+    // Then: the key is in the file, the snapshot reports it and the runs still wait for a reload
+    assert_eq!(state, OperationState::Ready);
+    assert!(
+        f.file().contains("max_concurrent_requests = 4"),
+        "{}",
+        f.file()
+    );
+    assert_eq!(local_view(&f).max_concurrent_requests, Some(4));
+    assert!(f.snapshot().pending_apply());
+
+    // When: it is not positive
+    let revision = f.snapshot().revision;
+    let before = f.file();
+    let refused = f
+        .run(edit_provider(
+            "cap-0",
+            revision.clone(),
+            with_limit(Some(0)),
+        ))
+        .unwrap_err();
+    // Then: the command is refused as invalid and nothing is written
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(f.file(), before);
+    assert_eq!(local_view(&f).max_concurrent_requests, Some(4));
+
+    // When: no cap is saved
+    let state = f
+        .finish("cap-2", edit_provider("cap-2", revision, with_limit(None)))
+        .await;
+    // Then: the key is removed (no limit)
+    assert_eq!(state, OperationState::Ready);
+    assert!(
+        !f.file().contains("max_concurrent_requests"),
+        "{}",
+        f.file()
+    );
+    assert_eq!(local_view(&f).max_concurrent_requests, None);
+}
+
+#[path = "settings_save/request_limit.rs"]
+mod request_limit;

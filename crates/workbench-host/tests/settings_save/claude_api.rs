@@ -10,6 +10,7 @@ fn anthropic(name: &str, base_url: &str, credential: CredentialRef, ids: &[&str]
         models: ids.iter().map(|id| model(id, true)).collect(),
         excluded_models: vec![],
         default_model: ids[0].into(),
+        max_concurrent_requests: None,
     }
 }
 
@@ -66,7 +67,12 @@ default_model = 'claude-sonnet-4-6'\n\
     )
 }
 
-async fn edit(f: &mut Fixture, id: &str, original: &str, input: ProviderInput) -> OperationState {
+pub(super) async fn edit(
+    f: &mut Fixture,
+    id: &str,
+    original: &str,
+    input: ProviderInput,
+) -> OperationState {
     let expected = f.snapshot().revision;
     f.finish(
         id,
@@ -527,7 +533,7 @@ const INCLUDE_ALL: &str = "include = [\"config.d/*.toml\"]\n";
 
 /// Writes the drop-in `name.toml` and has the core read the configuration again, so that the
 /// next snapshot is the one the form would be opened from.
-async fn drop_in(f: &mut Fixture, name: &str, text: &str) {
+pub(super) async fn drop_in(f: &mut Fixture, name: &str, text: &str) {
     let main_file = f.dir.path().join("config.toml");
     let main = std::fs::read_to_string(&main_file).unwrap();
     if !main.starts_with(INCLUDE_ALL) {
@@ -648,6 +654,10 @@ async fn a_claude_api_profile_another_layer_defines_is_not_saved_from_the_screen
         ),
         (
             "[providers.work]\ndefault_model = 'claude-sonnet-4-6'\n",
+            "claude-sonnet-4-6",
+        ),
+        (
+            "[providers.work]\nmax_concurrent_requests = 2\n",
             "claude-sonnet-4-6",
         ),
         (

@@ -330,8 +330,21 @@ max_concurrent_requests = 2
 ```
 
 The value is a positive integer; `0`, negative numbers, fractions and strings
-are configuration errors. It is edited in the TOML file only; the settings
-window keeps a value written by hand when it saves the profile.
+are configuration errors. In the settings window, Providers has a **Max
+concurrent requests** field for every provider: on the edit form of the kinds
+the form writes, and under REQUESTS (with its own **Save limit** button) on the
+read-only detail of the others (OpenAI API, OpenRouter, GitHub Copilot). It
+accepts a whole number from 1 to 4294967295, refuses anything else before
+saving, and an empty field removes the key (no limit). Like any other change to
+a profile it applies at the next configuration reload.
+
+The screen writes the key only when the value it shows differs from the
+effective one: a limit that an included file (or an environment or
+command-line override) gives is never copied into `config.toml`, and changing
+or removing a limit that such a layer defines is refused with a message naming
+the included file; edit it there. The same goes for a provider that only an included file
+defines. A limit the file itself has, with its comment, is kept as it is unless
+the value changes.
 
 - **What counts.** The key is the profile name, not the provider type, account
   or model: every project, role, run and model of the running core that uses

@@ -56,6 +56,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "refresh_settings",
     "save_document",
     "save_provider",
+    "save_provider_request_limit",
     "delete_provider",
     "reload_models",
     "save_feature_settings",
@@ -274,6 +275,9 @@ pub struct ProviderView {
     /// Whether the provider's kind has a quota to show (Codex, Claude
     /// subscription, Cursor, Kimi, OpenCode Go, Neuralwatt).
     pub quota_supported: bool,
+    /// The cap on inference requests this provider has in flight at once; `None` is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<u32>,
 }
 
 /// Most provider templates a snapshot lists.
@@ -355,6 +359,7 @@ pub enum SettingsOperationKind {
     Refresh,
     SaveDocument,
     SaveProvider,
+    SaveProviderRequestLimit,
     DeleteProvider,
     ReloadModels,
     SaveFeatureSettings,
@@ -435,7 +440,8 @@ pub struct ModelInput {
 /// keeps its other settings (preset, prices, effort levels, edit tool); only
 /// what the input names (`enabled`, `kind`, `context_override`) follows it.
 /// `show_quota` is written in the same save: `None` writes nothing, which is
-/// the default of the provider's kind.
+/// the default of the provider's kind. `max_concurrent_requests` is written in the same save too:
+/// `None` removes the key (no limit); `Some(0)` is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderInput {
@@ -451,6 +457,8 @@ pub enum ProviderInput {
         default_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
     /// The Anthropic Messages API with an API key (the `Claude API` entry, not
     /// the Claude subscription): an environment variable or keychain entry as
@@ -462,6 +470,8 @@ pub enum ProviderInput {
         models: Vec<ModelInput>,
         excluded_models: Vec<String>,
         default_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
     /// OpenAI Codex (ChatGPT subscription); the keychain account holds the login.
     Codex {
@@ -472,6 +482,8 @@ pub enum ProviderInput {
         default_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
     /// Claude or Cursor subscription; the keychain account holds the login.
     Subscription {
@@ -484,6 +496,8 @@ pub enum ProviderInput {
         default_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
 }
 
@@ -514,7 +528,30 @@ impl ProviderInput {
         }
     }
 
+    /// The cap on in-flight inference requests the input writes; `None` is unlimited.
+    pub const fn max_concurrent_requests(&self) -> Option<u32> {
+        match self {
+            Self::OpenaiCompatible {
+                max_concurrent_requests,
+                ..
+            }
+            | Self::Anthropic {
+                max_concurrent_requests,
+                ..
+            }
+            | Self::Codex {
+                max_concurrent_requests,
+                ..
+            }
+            | Self::Subscription {
+                max_concurrent_requests,
+                ..
+            } => *max_concurrent_requests,
+        }
+    }
+
     fn validate(&self) -> Result<(), ValidationError> {
+        check_request_limit(self.max_concurrent_requests())?;
         let (name, base_url, models, excluded, default_model) = match self {
             Self::OpenaiCompatible {
                 name,
@@ -532,6 +569,7 @@ impl ProviderInput {
                 models,
                 excluded_models,
                 default_model,
+                ..
             } => {
                 credential.validate()?;
                 (
@@ -605,6 +643,39 @@ pub struct SaveProvider {
     pub provider: ProviderInput,
 }
 
+/// Set or remove `max_concurrent_requests` of the saved provider `name`, whatever its type, and
+/// nothing else of it: this is how a provider the form cannot write back (an OpenAI API,
+/// OpenRouter or GitHub Copilot profile) gets its limit. `None` removes the key (no limit). The
+/// provider must be defined by the file itself, and no other layer may define the key; an
+/// unchanged value writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveProviderRequestLimit {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<u32>,
+}
+
+impl SaveProviderRequestLimit {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_line("name", &self.name, MAX_NAME_BYTES, false)?;
+        check_request_limit(self.max_concurrent_requests)
+    }
+}
+
+/// A cap on in-flight requests is a positive whole number.
+fn check_request_limit(limit: Option<u32>) -> Result<(), ValidationError> {
+    if limit == Some(0) {
+        return Err(invalid(
+            "max_concurrent_requests",
+            "must be a positive whole number",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteProvider {
@@ -633,6 +704,7 @@ pub enum SettingsCommand {
     RefreshSettings(RefreshSettings),
     SaveDocument(SaveDocument),
     SaveProvider(Box<SaveProvider>),
+    SaveProviderRequestLimit(SaveProviderRequestLimit),
     DeleteProvider(DeleteProvider),
     ReloadModels(ReloadModels),
     SaveFeatureSettings(SaveFeatureSettings),
@@ -658,6 +730,7 @@ impl SettingsCommand {
             Self::RefreshSettings(c) => &c.operation_id,
             Self::SaveDocument(c) => &c.operation_id,
             Self::SaveProvider(c) => &c.operation_id,
+            Self::SaveProviderRequestLimit(c) => &c.operation_id,
             Self::DeleteProvider(c) => &c.operation_id,
             Self::ReloadModels(c) => &c.operation_id,
             Self::SaveFeatureSettings(c) => &c.operation_id,
@@ -678,6 +751,7 @@ impl SettingsCommand {
             Self::RefreshSettings(_) => SettingsOperationKind::Refresh,
             Self::SaveDocument(_) => SettingsOperationKind::SaveDocument,
             Self::SaveProvider(_) => SettingsOperationKind::SaveProvider,
+            Self::SaveProviderRequestLimit(_) => SettingsOperationKind::SaveProviderRequestLimit,
             Self::DeleteProvider(_) => SettingsOperationKind::DeleteProvider,
             Self::ReloadModels(_) => SettingsOperationKind::ReloadModels,
             Self::SaveFeatureSettings(_) => SettingsOperationKind::SaveFeatureSettings,
@@ -707,6 +781,7 @@ impl SettingsCommand {
                 }
                 c.provider.validate()
             }
+            Self::SaveProviderRequestLimit(c) => c.validate(),
             Self::DeleteProvider(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
             Self::SaveFeatureSettings(c) => c.changes.validate(),
             Self::FetchProviderModels(c) => c.validate(),
@@ -1086,6 +1161,7 @@ mod tests {
                 excluded_models: vec![],
                 default_model: "m".into(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
             ProviderInput::Anthropic {
                 name: "a".into(),
@@ -1097,6 +1173,7 @@ mod tests {
                 models: vec![],
                 excluded_models: vec![],
                 default_model: "m".into(),
+                max_concurrent_requests: None,
             },
             ProviderInput::Codex {
                 name: "c".into(),
@@ -1105,6 +1182,7 @@ mod tests {
                 models: vec![],
                 default_model: String::new(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
             ProviderInput::Subscription {
                 name: "s".into(),
@@ -1115,6 +1193,7 @@ mod tests {
                 excluded_models: vec![],
                 default_model: "m".into(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
         ] {
             let wire = serde_json::to_value(&input).unwrap();
@@ -1201,6 +1280,7 @@ mod tests {
                     models: vec![],
                     excluded_models: vec![],
                     default_model: "claude-sonnet-4-6".into(),
+                    max_concurrent_requests: None,
                 },
             }))
         };
@@ -1216,5 +1296,44 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_request_limit_must_be_positive() {
+        let save = |limit| {
+            SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                original_name: None,
+                provider: ProviderInput::Codex {
+                    name: "c".into(),
+                    account: "codex".into(),
+                    base_url: "https://x.test".into(),
+                    models: vec![],
+                    default_model: String::new(),
+                    show_quota: None,
+                    max_concurrent_requests: limit,
+                },
+            }))
+        };
+        assert!(save(None).validate().is_ok());
+        assert!(save(Some(1)).validate().is_ok());
+        assert!(save(Some(0)).validate().is_err());
+    }
+
+    #[test]
+    fn a_request_limit_command_is_checked_like_the_provider_input() {
+        let command = |name: &str, limit| {
+            SettingsCommand::SaveProviderRequestLimit(SaveProviderRequestLimit {
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                name: name.into(),
+                max_concurrent_requests: limit,
+            })
+        };
+        assert!(command("openai", None).validate().is_ok());
+        assert!(command("openai", Some(8)).validate().is_ok());
+        assert!(command("openai", Some(0)).validate().is_err());
+        assert!(command("", Some(8)).validate().is_err());
     }
 }

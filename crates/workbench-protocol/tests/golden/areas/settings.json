@@ -177,6 +177,7 @@
           "default_model": "model-a",
           "excluded_models": [],
           "kind": "openai_compatible",
+          "max_concurrent_requests": 4,
           "models": [
             {
               "context_override": 200000,
@@ -195,6 +196,18 @@
         }
       },
       "type": "save_provider"
+    },
+    "type": "settings"
+  },
+  "command/settings/save_provider_request_limit": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "max_concurrent_requests": 3,
+        "name": "openai",
+        "operation_id": "op-limit"
+      },
+      "type": "save_provider_request_limit"
     },
     "type": "settings"
   },
@@ -763,6 +776,7 @@
               "model-z"
             ],
             "kind": "openai_compatible",
+            "max_concurrent_requests": 2,
             "models": [
               {
                 "context_override": 200000,

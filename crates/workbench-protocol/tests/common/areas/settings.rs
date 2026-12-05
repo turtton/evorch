@@ -86,6 +86,7 @@ pub fn snapshot() -> SettingsSnapshot {
             default_model: "model-a".into(),
             show_quota: false,
             quota_supported: true,
+            max_concurrent_requests: Some(2),
         }],
         provider_templates: vec![ProviderTemplate {
             kind: ProviderKind::KimiSubscription,
@@ -276,8 +277,17 @@ pub fn samples() -> AreaSamples {
                     excluded_models: vec![],
                     default_model: "model-a".into(),
                     show_quota: Some(false),
+                    max_concurrent_requests: Some(4),
                 },
             }))),
+            Command::Settings(SettingsCommand::SaveProviderRequestLimit(
+                SaveProviderRequestLimit {
+                    operation_id: op("op-limit"),
+                    expected_revision: revision(0x11),
+                    name: "openai".into(),
+                    max_concurrent_requests: Some(3),
+                },
+            )),
             Command::Settings(SettingsCommand::DeleteProvider(DeleteProvider {
                 operation_id: op("op-delete"),
                 expected_revision: revision(0x11),

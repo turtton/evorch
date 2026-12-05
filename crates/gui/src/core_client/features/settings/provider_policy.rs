@@ -166,6 +166,8 @@ pub(super) struct Activity<'a> {
     pub can_start_login: bool,
     pub signing_in: bool,
     pub auth_busy: bool,
+    /// The Max concurrent requests field of the selected provider holds text that was not saved.
+    pub limit_edited: bool,
 }
 
 pub(super) enum Decision {
@@ -212,7 +214,7 @@ impl<'a> ProviderState<'a> {
                 ..
             } => !edited,
             Orphan => false,
-        };
+        } && !activity.limit_edited;
         if matches!(op, Operation::CloseWithoutConfirmation) {
             return if clean {
                 Decision::Allow

@@ -285,6 +285,31 @@ impl Config {
         text: &str,
         name: &str,
     ) -> Result<bool, ConfigError> {
+        Ok(Self::merged_provider(opts, path, text, name)?.is_some())
+    }
+
+    /// Whether the layers (as for [`Self::layers_define_provider`]) define `key` of the provider
+    /// `name`.
+    ///
+    /// # Errors
+    /// Returns file, syntax or migration errors of a layer, or an error if `path` was not read.
+    pub(crate) fn layers_define_provider_key(
+        opts: &LoadOptions,
+        path: &Path,
+        text: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<bool, ConfigError> {
+        Ok(Self::merged_provider(opts, path, text, name)?
+            .is_some_and(|provider| provider.get(key).is_some()))
+    }
+
+    fn merged_provider(
+        opts: &LoadOptions,
+        path: &Path,
+        text: &str,
+        name: &str,
+    ) -> Result<Option<toml::Value>, ConfigError> {
         let mut merged = migrate::Layer::current(builtin_layer()?);
         let mut source = FileSource {
             replacement: Some((path, text)),
@@ -320,7 +345,8 @@ impl Config {
             .finish()
             .get("providers")
             .and_then(toml::Value::as_table)
-            .is_some_and(|providers| providers.contains_key(name)))
+            .and_then(|providers| providers.get(name))
+            .cloned())
     }
 
     /// Treat this text as the only user layer; never discover home or neighbors.

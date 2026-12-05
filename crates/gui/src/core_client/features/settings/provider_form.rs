@@ -31,6 +31,14 @@ pub(super) enum FormKind {
 
 const KEYRING_SERVICE: &str = "evorch";
 
+/// What the Max concurrent requests field is for, as its help text and tooltip.
+const MAX_CONCURRENT_HELP: &str =
+    "The most inference requests sent to this provider at once. Leave empty for no limit.";
+
+/// Why the Max concurrent requests field refuses its text.
+pub(super) const MAX_CONCURRENT_REASON: &str =
+    "Enter a whole number from 1 to 4294967295, or leave it empty for no limit.";
+
 impl FormKind {
     /// The name of the kind in the Add menu.
     pub(super) const fn menu_title(self) -> &'static str {
@@ -208,6 +216,8 @@ pub(super) struct ProviderForm {
     pub default_model: String,
     /// Whether the footer shows the quota of the provider (only a kind with a quota has the switch).
     pub show_quota: bool,
+    /// The cap on inference requests in flight at once, as typed: empty for no limit.
+    pub max_concurrent: String,
     /// The revision of the settings the form was opened from; a save quotes this one, not the
     /// newest, so a change made since is refused instead of overwritten.
     pub based_on: Option<SettingsRevision>,
@@ -258,6 +268,7 @@ impl ProviderForm {
             excluded: String::new(),
             default_model: defaults.default_model,
             show_quota: true,
+            max_concurrent: String::new(),
             based_on: None,
             saved: false,
             deleted: false,
@@ -281,7 +292,7 @@ impl ProviderForm {
             &self.new_model,
             &self.excluded,
             &self.default_model,
-            self.show_quota,
+            (self.show_quota, &self.max_concurrent),
         ) != (
             source.kind,
             &source.name,
@@ -294,7 +305,7 @@ impl ProviderForm {
             &source.new_model,
             &source.excluded,
             &source.default_model,
-            source.show_quota,
+            (source.show_quota, &source.max_concurrent),
         )
     }
 
@@ -470,6 +481,18 @@ impl ProviderForm {
         true
     }
 
+    /// Whether the form error is the one of the Max concurrent requests field, which is shown
+    /// under that field instead of at the end of the form.
+    pub(super) fn error_is_request_limit(&self) -> bool {
+        self.error.as_deref() == Some(MAX_CONCURRENT_REASON)
+    }
+
+    /// The cap on inference requests the provider has in flight at once; every kind has it.
+    pub(super) fn draw_request_limit(&mut self, ui: &mut egui::Ui) {
+        let error = self.error.clone().filter(|_| self.error_is_request_limit());
+        request_limit_field(ui, &mut self.max_concurrent, true, error.as_deref());
+    }
+
     /// The footer switch of the provider: shown for a kind that has a quota, with what happens
     /// when it is left alone.
     pub(super) fn draw_quota(&mut self, ui: &mut egui::Ui) {
@@ -517,6 +540,10 @@ impl ProviderForm {
         };
         form.models = view.models.iter().map(ModelRow::from_view).collect();
         form.show_quota = view.show_quota;
+        form.max_concurrent = view
+            .max_concurrent_requests
+            .map(|limit| limit.to_string())
+            .unwrap_or_default();
         match &view.credential {
             CredentialRef::Env { var } => {
                 form.env_credential = true;
@@ -562,6 +589,12 @@ impl ProviderForm {
         (self.kind.quota_supported() && !self.show_quota).then_some(false)
     }
 
+    /// The cap the field holds: none for an empty field, else a positive whole number. A reason
+    /// is returned for anything else, so the save is refused before it is sent.
+    fn max_concurrent_input(&self) -> Result<Option<u32>, String> {
+        parse_request_limit(&self.max_concurrent)
+    }
+
     fn excluded_models(&self) -> Vec<String> {
         self.excluded
             .split([',', '\n'])
@@ -592,6 +625,7 @@ impl ProviderForm {
             return Err("An image model cannot be the default chat model.".into());
         }
         let show_quota = self.quota_input();
+        let max_concurrent_requests = self.max_concurrent_input()?;
         let excluded_models = if self.kind.has_excluded_models() {
             self.excluded_models()
         } else {
@@ -628,6 +662,7 @@ impl ProviderForm {
                         models,
                         excluded_models,
                         default_model,
+                        max_concurrent_requests,
                     });
                 }
                 ProviderInput::OpenaiCompatible {
@@ -644,6 +679,7 @@ impl ProviderForm {
                     excluded_models,
                     default_model,
                     show_quota,
+                    max_concurrent_requests,
                 }
             }
             FormKind::Codex => ProviderInput::Codex {
@@ -653,6 +689,7 @@ impl ProviderForm {
                 models,
                 default_model,
                 show_quota,
+                max_concurrent_requests,
             },
             FormKind::ClaudeSubscription | FormKind::Cursor => ProviderInput::Subscription {
                 name,
@@ -667,9 +704,51 @@ impl ProviderForm {
                 excluded_models,
                 default_model,
                 show_quota,
+                max_concurrent_requests,
             },
         })
     }
+}
+
+/// The Max concurrent requests field: its label, the text, the reason the text was refused (when
+/// there is one) and the help. Shared by the provider form and the provider the form cannot write.
+pub(super) fn request_limit_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    enabled: bool,
+    error: Option<&str>,
+) {
+    let width = ui.available_width();
+    let label = ui.label("Max concurrent requests");
+    ui.add_enabled(
+        enabled,
+        egui::TextEdit::singleline(text)
+            .hint_text("Empty for no limit")
+            .desired_width(width)
+            .background_color(palette().INPUT),
+    )
+    .labelled_by(label.id)
+    .on_hover_text(MAX_CONCURRENT_HELP);
+    if let Some(error) = error {
+        crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
+    }
+    ui.label(muted(MAX_CONCURRENT_HELP));
+}
+
+/// The cap a Max concurrent requests text stands for: none for an empty text, else a whole
+/// number from 1 to `u32::MAX`. Anything else gets the reason it is refused for.
+pub(super) fn parse_request_limit(text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse::<u32>().ok())
+        .flatten()
+        .filter(|limit| *limit > 0)
+        .map(Some)
+        .ok_or_else(|| MAX_CONCURRENT_REASON.to_owned())
 }
 
 /// A switch painted as a pill with a knob; its accessible name is `label` and it reads as
@@ -814,6 +893,7 @@ mod tests {
                 default_model: "chat-a".into(),
                 show_quota: true,
                 quota_supported: false,
+                max_concurrent_requests: None,
             };
             let form = ProviderForm::from_view(&view).expect("an editable provider");
             let ProviderInput::OpenaiCompatible {
@@ -918,6 +998,7 @@ mod tests {
                 default_model,
                 show_quota: false,
                 quota_supported: true,
+                max_concurrent_requests: None,
             })
             .expect("a gateway is editable in the form");
             assert_eq!(reopened.kind, kind);
@@ -950,6 +1031,7 @@ mod tests {
             default_model: "claude-sonnet-4-6".into(),
             show_quota: false,
             quota_supported: false,
+            max_concurrent_requests: None,
         };
         for credential in [
             CredentialRef::Env {
@@ -1016,5 +1098,99 @@ mod tests {
             form.to_input().unwrap_err(),
             "Enter the environment variable name."
         );
+    }
+
+    fn cap_of(input: ProviderInput) -> Option<u32> {
+        input.max_concurrent_requests()
+    }
+
+    #[test]
+    fn every_kind_sends_the_request_cap_as_typed_and_none_when_empty() {
+        for kind in [
+            FormKind::OpenaiCompatible,
+            FormKind::ClaudeApi,
+            FormKind::Kimi,
+            FormKind::OpencodeGo,
+            FormKind::Neuralwatt,
+            FormKind::Codex,
+            FormKind::ClaudeSubscription,
+            FormKind::Cursor,
+        ] {
+            let mut form = form(kind);
+            assert_eq!(
+                cap_of(form.to_input().unwrap()),
+                None,
+                "{kind:?}: empty is no cap"
+            );
+            for (typed, cap) in [("1", 1), (" 8 ", 8), ("0042", 42), ("4294967295", u32::MAX)] {
+                form.max_concurrent = typed.into();
+                assert_eq!(
+                    cap_of(form.to_input().unwrap()),
+                    Some(cap),
+                    "{kind:?} {typed:?}"
+                );
+            }
+            form.max_concurrent = "   ".into();
+            assert_eq!(
+                cap_of(form.to_input().unwrap()),
+                None,
+                "{kind:?}: blank is no cap"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_cap_that_is_not_a_positive_whole_number_is_refused_with_a_reason() {
+        let mut form = form(FormKind::OpenaiCompatible);
+        for typed in [
+            "0",
+            "00",
+            "-1",
+            "+3",
+            "abc",
+            "2.5",
+            "1e3",
+            "4 5",
+            "4294967296",
+            "\u{ff11}",
+        ] {
+            form.max_concurrent = typed.into();
+            let reason = form.to_input().unwrap_err();
+            assert!(
+                reason.contains("whole number from 1 to 4294967295"),
+                "{typed:?}: {reason}"
+            );
+            assert!(reason.contains("leave it empty for no limit"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_request_cap_of_a_provider_opens_in_the_form_and_counts_as_an_edit() {
+        let view = ProviderView {
+            name: "p".into(),
+            kind: ProviderKind::Anthropic,
+            base_url: "https://x.test".into(),
+            credential: CredentialRef::Env { var: "KEY".into() },
+            models: Vec::new(),
+            excluded_models: Vec::new(),
+            default_model: "m".into(),
+            show_quota: false,
+            quota_supported: false,
+            max_concurrent_requests: Some(6),
+        };
+        let opened = ProviderForm::from_view(&view).unwrap();
+        assert_eq!(opened.max_concurrent, "6");
+        assert_eq!(cap_of(opened.to_input().unwrap()), Some(6));
+        let mut form = opened.clone();
+        assert!(!form.edited_from(&opened));
+        form.max_concurrent.clear();
+        assert!(form.edited_from(&opened), "emptying the field is an edit");
+        assert_eq!(cap_of(form.to_input().unwrap()), None);
+        let without = ProviderForm::from_view(&ProviderView {
+            max_concurrent_requests: None,
+            ..view
+        })
+        .unwrap();
+        assert_eq!(without.max_concurrent, "");
     }
 }

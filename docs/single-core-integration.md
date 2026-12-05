@@ -31,7 +31,7 @@ is the module documentation of `workbench_protocol::operation`.
 
 The `settings` and `auth` namespaces are implemented in the core
 (`areas/settings.rs`, `areas/auth.rs`), the adapters, the desktop features and
-the Web API at once. Operations (`save_document`, `save_provider`,
+the Web API at once. Operations (`save_document`, `save_provider`, `save_provider_request_limit`,
 `delete_provider`, `reload_models`, `save_api_key`, `start_login`, ...) are
 accepted at once and settle through `settings_operation_completed` /
 `auth_operation_completed`.

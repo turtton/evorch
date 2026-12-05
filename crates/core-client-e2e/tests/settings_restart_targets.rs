@@ -395,6 +395,7 @@ async fn only_the_verified_local_desktop_can_change_the_restart_targets_by_savin
                 excluded_models: vec![],
                 default_model: "m".into(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
         }))),
     )

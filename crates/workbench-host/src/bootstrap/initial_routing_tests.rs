@@ -302,6 +302,7 @@ async fn startup_flow_fixture() {
                         excluded_models: vec![],
                         default_model: MODEL.into(),
                         show_quota: None,
+                        max_concurrent_requests: None,
                     },
                 })),
             )

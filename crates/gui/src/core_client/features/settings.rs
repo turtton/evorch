@@ -53,6 +53,7 @@ mod model_shell;
 mod provider_form;
 mod provider_policy;
 mod providers;
+mod request_limit;
 mod roles;
 mod routing;
 mod rows;
@@ -165,6 +166,8 @@ pub struct SettingsFeature {
     /// The provider form while one is open, and the save it is waiting on.
     form: Option<ProviderForm>,
     provider_saving: Option<PendingProviderSave>,
+    /// The Max concurrent requests field of the selected provider the form cannot write back.
+    limit_edit: Option<request_limit::LimitEdit>,
     /// A provider save that worked, until a snapshot asked after it arrives.
     saved_write: Option<SavedWrite>,
     form_serial: u64,
@@ -223,6 +226,7 @@ impl Default for SettingsFeature {
             snapshot_in_flight: false,
             form: None,
             provider_saving: None,
+            limit_edit: None,
             saved_write: None,
             form_serial: 0,
             features: FeatureOptions::default(),
@@ -403,6 +407,7 @@ impl SettingsFeature {
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;
+        self.limit_edit = None;
         // Typed and not saved in Compaction is dropped with the modal: the next one is made from
         // the saved values. A save still running keeps the draft its answer is for.
         self.compaction_close();
@@ -454,6 +459,7 @@ impl SettingsFeature {
         );
         self.saving.remove(id);
         self.quiet_refreshes.remove(id);
+        self.finish_request_limit_save(id, false);
         self.provider_quoted.remove(id);
         if let Some((epoch, save)) = self.modal_saves.remove(id)
             && epoch == self.modal_epoch
@@ -580,6 +586,7 @@ impl SettingsFeature {
         }
         if state.is_final() {
             self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
+            self.finish_request_limit_save(&id, state == OperationState::Ready);
         }
         match state {
             OperationState::Pending => {}
@@ -594,7 +601,12 @@ impl SettingsFeature {
                     (SettingsOperationKind::Refresh, _) => String::new(),
                     (_, Some(_)) if current_save.is_some() => String::new(),
                     (_, Some(save)) => save.job.notice(),
-                    (SettingsOperationKind::SaveProvider | SettingsOperationKind::DeleteProvider, None) => {
+                    (
+                        SettingsOperationKind::SaveProvider
+                        | SettingsOperationKind::SaveProviderRequestLimit
+                        | SettingsOperationKind::DeleteProvider,
+                        None,
+                    ) => {
                         "Provider settings updated. Reload models to apply them.".into()
                     }
                     _ => "Saved. Reload models to apply it.".into(),
@@ -720,6 +732,10 @@ impl SettingsFeature {
             SettingsCommand::DeleteProvider(delete) => {
                 self.provider_quoted
                     .insert(id.clone(), delete.expected_revision.clone());
+            }
+            SettingsCommand::SaveProviderRequestLimit(save) => {
+                self.provider_quoted
+                    .insert(id.clone(), save.expected_revision.clone());
             }
             _ => {}
         }
@@ -974,6 +990,7 @@ impl Feature for SettingsFeature {
                             modal.refresh_ended(&id, Some(error.message.clone()));
                         }
                         self.finish_provider_save(&id, false, None);
+                        self.finish_request_limit_save(&id, false);
                     }
                 }
             },

@@ -55,7 +55,9 @@ impl ProtocolVersion {
     /// (`ThreadDetail::sandbox_review`, `SetThreadSandboxReview`, `GetNewThreadDefaults`) and the setting a new thread is
     /// created with (`SendChat::thread_review`, `SubmitGoal::thread_review`). Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(24);
+    /// Version 25 adds the settings command `save_provider_request_limit` and `max_concurrent_requests` on
+    /// `ProviderView` and `ProviderInput`.
+    pub const CURRENT: Self = Self(25);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

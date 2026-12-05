@@ -2,21 +2,21 @@
 
 use std::path::Path;
 
-use crate::save::ShowQuotaEdit;
+use crate::save::{MaxConcurrentEdit, ProfileKeyEdits, ShowQuotaEdit};
 use crate::{Config, ConfigError, LoadOptions};
 
 /// A save must be validated in the layers used by its caller, not guessed from a path.
 #[derive(Clone, Copy)]
 pub struct LayeredSaveContext<'a> {
     options: &'a LoadOptions,
-    show_quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
 }
 
 impl<'a> LayeredSaveContext<'a> {
     pub const fn new(options: &'a LoadOptions) -> Self {
         Self {
             options,
-            show_quota: ShowQuotaEdit::Keep,
+            edits: ProfileKeyEdits::KEEP,
         }
     }
 
@@ -24,12 +24,23 @@ impl<'a> LayeredSaveContext<'a> {
     /// write. Without it a save keeps the value the profile had.
     #[must_use]
     pub const fn with_show_quota(mut self, show_quota: Option<bool>) -> Self {
-        self.show_quota = ShowQuotaEdit::Set(show_quota);
+        self.edits.show_quota = ShowQuotaEdit::Set(show_quota);
         self
     }
 
-    const fn show_quota_edit(&self) -> ShowQuotaEdit {
-        self.show_quota
+    /// Provider saves of this context also set `max_concurrent_requests` (`None`: unlimited, the
+    /// key is removed) in the same write. Without it a save keeps the value the profile had.
+    #[must_use]
+    pub const fn with_max_concurrent_requests(
+        mut self,
+        limit: Option<std::num::NonZeroU32>,
+    ) -> Self {
+        self.edits.max_concurrent_requests = MaxConcurrentEdit::Set(limit);
+        self
+    }
+
+    const fn key_edits(&self) -> ProfileKeyEdits {
+        self.edits
     }
 
     /// Refresh the shared save checks after an approval wait without rebuilding
@@ -59,8 +70,8 @@ impl StandaloneSaveContext {
         SaveScope::Standalone
     }
 
-    const fn show_quota_edit(&self) -> ShowQuotaEdit {
-        ShowQuotaEdit::Keep
+    const fn key_edits(&self) -> ProfileKeyEdits {
+        ProfileKeyEdits::KEEP
     }
 }
 
@@ -80,6 +91,22 @@ impl SaveScope<'_> {
     ) -> Result<bool, ConfigError> {
         match self {
             Self::Layered(options) => Config::layers_define_provider(options, path, text, name),
+            Self::Standalone => Ok(false),
+        }
+    }
+
+    /// Whether a layer other than the one `text` stands for defines `key` of the provider `name`.
+    pub(crate) fn defines_provider_key(
+        self,
+        path: &Path,
+        text: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<bool, ConfigError> {
+        match self {
+            Self::Layered(options) => {
+                Config::layers_define_provider_key(options, path, text, name, key)
+            }
             Self::Standalone => Ok(false),
         }
     }
@@ -107,7 +134,7 @@ macro_rules! save_methods {
                 input,
                 original_name,
                 self.scope(),
-                self.show_quota_edit(),
+                self.key_edits(),
             )
         }
 
@@ -126,7 +153,7 @@ macro_rules! save_methods {
                 original_name,
                 self.scope(),
                 intent,
-                self.show_quota_edit(),
+                self.key_edits(),
             )
         }
 
@@ -143,7 +170,7 @@ macro_rules! save_methods {
                 input,
                 original_name,
                 self.scope(),
-                self.show_quota_edit(),
+                self.key_edits(),
             )
         }
 
@@ -151,6 +178,22 @@ macro_rules! save_methods {
         /// Rejects invalid final model kinds or I/O failures before writing.
         pub fn delete_provider(&self, path: &Path, name: &str) -> Result<(), ConfigError> {
             crate::save_codex::delete_provider_in_scope(path, name, self.scope())
+        }
+
+        /// Sets (`None`: removes) `max_concurrent_requests` of the provider `name` and nothing
+        /// else, for a provider of any type. The provider must be defined by `path` itself and
+        /// no other layer may define the key; an unchanged value is for the caller to skip.
+        ///
+        /// # Errors
+        /// Rejects a provider this file does not define, a key another layer defines, or I/O
+        /// failures before writing.
+        pub fn save_provider_request_limit(
+            &self,
+            path: &Path,
+            name: &str,
+            limit: Option<std::num::NonZeroU32>,
+        ) -> Result<(), ConfigError> {
+            crate::save::save_provider_request_limit_in_scope(path, name, limit, self.scope())
         }
 
         /// # Errors
@@ -352,7 +395,7 @@ impl LayeredSaveContext<'_> {
             input,
             original_name,
             self.scope(),
-            self.show_quota_edit(),
+            self.key_edits(),
             unchanged,
         )
     }

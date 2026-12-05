@@ -176,6 +176,7 @@ impl SettingsFeature {
                     .view()
                     .is_some_and(|view| self.auth.login_of(&view.name)),
                 auth_busy: self.auth.busy(),
+                limit_edited: self.limit_edit_dirty(),
             },
         )
     }
@@ -633,12 +634,19 @@ impl SettingsFeature {
             self.fetch_panel(ui, Some(&mut form), &|_| false, busy);
         }
         ui.add_enabled_ui(!busy, |ui| form.draw_models(ui));
+        ui.add_space(SP_2);
+        ui.label(section("REQUESTS"));
+        ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui));
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));
             ui.add_enabled_ui(!busy, |ui| form.draw_quota(ui));
         }
-        if let Some(error) = &form.error {
+        if let Some(error) = form
+            .error
+            .as_ref()
+            .filter(|_| !form.error_is_request_limit())
+        {
             crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
         }
         self.form = Some(form);
@@ -712,6 +720,13 @@ impl SettingsFeature {
             }
         };
         ui.label(format!("Credential: {credential}"));
+        if let Some(list) = state.list {
+            match self.request_limit_section(ui, view, &list.revision) {
+                Some(request_limit::LimitAction::Save) => self.save_request_limit(ctx, &view.name),
+                Some(request_limit::LimitAction::Reopen) => self.limit_edit = None,
+                None => {}
+            }
+        }
         ui.add_space(SP_2);
         let show_fetch = allow(self, Operation::FetchPanel);
         ui.horizontal(|ui| {

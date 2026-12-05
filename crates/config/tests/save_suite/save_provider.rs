@@ -756,3 +756,458 @@ fn profiles_without_a_limit_never_write_the_key() {
             .contains("max_concurrent_requests")
     );
 }
+
+fn limit_of(dir: &Path, name: &str) -> Option<u32> {
+    load(dir).providers[name]
+        .max_concurrent_requests
+        .map(std::num::NonZeroU32::get)
+}
+
+fn layered_options(dir: &Path) -> LoadOptions {
+    LoadOptions {
+        user_config_dir: Some(dir.join(".agents/evorch")),
+        read_env: false,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn max_concurrent_requests_is_kept_by_a_plain_save_and_set_or_removed_by_the_context() {
+    // Given: a profile that has a hand-written limit
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "[providers.local]",
+            "[providers.local]\nmax_concurrent_requests = 2",
+        ),
+    )
+    .unwrap();
+    assert_eq!(limit_of(tmp.path(), "local"), Some(2));
+    // When: a plain save replaces the profile
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    // Then: the hand-written value survives
+    assert_eq!(limit_of(tmp.path(), "local"), Some(2));
+    // When: the context sets it
+    let options = layered_options(tmp.path());
+    config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(7))
+        .save_openai_compatible_provider_edit(&path, &input(), None)
+        .unwrap();
+    assert_eq!(limit_of(tmp.path(), "local"), Some(7));
+    // And setting it leaves the other hand-written key alone
+    config::LayeredSaveContext::new(&options)
+        .with_show_quota(Some(true))
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(7))
+        .save_openai_compatible_provider_edit(&path, &input(), None)
+        .unwrap();
+    assert_eq!(quota_of(tmp.path(), "local"), Some(true));
+    assert_eq!(limit_of(tmp.path(), "local"), Some(7));
+    // And None removes the key: no limit
+    config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(None)
+        .save_openai_compatible_provider_edit(&path, &input(), None)
+        .unwrap();
+    assert_eq!(limit_of(tmp.path(), "local"), None);
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("max_concurrent_requests")
+    );
+}
+
+#[test]
+fn max_concurrent_requests_is_set_by_every_kind_of_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let options = layered_options(tmp.path());
+    let context = config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(3));
+    let none = config::LayeredSaveContext::new(&options).with_max_concurrent_requests(None);
+
+    // An Anthropic API profile that is edited in place keeps the rest of its table.
+    let initial = "version = 3\n\
+[providers.work]\n\
+type = \"anthropic\"\n\
+api_key_env = \"WORK_ANTHROPIC_KEY\"\n\
+base_url = \"https://api.anthropic.com/v1\"\n\
+models = [\"claude-sonnet-4-6\"]\n\
+default_model = \"claude-sonnet-4-6\"\n";
+    std::fs::write(&path, initial).unwrap();
+    let mut anthropic = claude_api_input("work");
+    anthropic.credential = config::ProviderCredentialInput::Env {
+        var: "WORK_ANTHROPIC_KEY".into(),
+    };
+    anthropic.excluded_models = vec![];
+    anthropic.base_url = "https://api.anthropic.com/v1".into();
+    let unchanged = config::UnchangedKeys {
+        base_url: true,
+        credential: true,
+        models: true,
+        excluded_models: false,
+        default_model: true,
+    };
+    context
+        .save_anthropic_provider_edit(&path, &anthropic, Some("work"), unchanged)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{initial}max_concurrent_requests = 3\n")
+    );
+    assert_eq!(limit_of(tmp.path(), "work"), Some(3));
+    none.save_anthropic_provider_edit(&path, &anthropic, Some("work"), unchanged)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+    // A new Anthropic API profile, a Codex profile and a subscription profile.
+    context
+        .save_anthropic_provider_edit(
+            &path,
+            &claude_api_input("fresh"),
+            None,
+            config::UnchangedKeys::default(),
+        )
+        .unwrap();
+    context
+        .save_codex_provider_edit(
+            &path,
+            &config::CodexProviderInput {
+                name: "codex".into(),
+                account: "codex".into(),
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                models: vec![ModelEntryConfig::enabled("gpt-5-codex")],
+                default_model: "gpt-5-codex".into(),
+            },
+            None,
+            config::CodexModelIntent::ExplicitModels,
+        )
+        .unwrap();
+    context
+        .save_subscription_provider_edit(
+            &path,
+            &config::SubscriptionProviderInput {
+                name: "cursor".into(),
+                provider_type: ProviderTypeConfig::Cursor,
+                account: "cursor".into(),
+                base_url: "https://api2.cursor.sh".into(),
+                models: vec![ModelEntryConfig::enabled("auto")],
+                excluded_models: vec![],
+                default_model: "auto".into(),
+            },
+            None,
+        )
+        .unwrap();
+    for name in ["fresh", "codex", "cursor"] {
+        assert_eq!(limit_of(tmp.path(), name), Some(3), "{name}");
+    }
+}
+
+const LIMIT_DROP_IN: &str = "[providers.work]\nmax_concurrent_requests = 2\n";
+
+fn write_drop_in(dir: &Path, text: &str) {
+    // A drop-in is read only when the main file includes it.
+    let main = dir.join(".agents/evorch/config.toml");
+    let include = "include = [\"config.d/*.toml\"]\n";
+    let current = std::fs::read_to_string(&main).unwrap_or_default();
+    if !current.starts_with(include) {
+        std::fs::write(&main, format!("{include}{current}")).unwrap();
+    }
+    let drop_ins = dir.join(".agents/evorch/config.d");
+    std::fs::create_dir_all(&drop_ins).unwrap();
+    std::fs::write(drop_ins.join("limit.toml"), text).unwrap();
+}
+
+/// Every way of saving a provider named `work` from the settings screen, as the host calls it.
+fn save_work_of_every_kind(
+    context: &config::LayeredSaveContext<'_>,
+    path: &Path,
+    kind: &str,
+) -> Result<(), ConfigError> {
+    save_work_as(context, path, kind, "work")
+}
+
+/// The same, as the provider `name` that was `work` before.
+fn save_work_as(
+    context: &config::LayeredSaveContext<'_>,
+    path: &Path,
+    kind: &str,
+    name: &str,
+) -> Result<(), ConfigError> {
+    match kind {
+        "openai-compatible" => {
+            let mut input = input();
+            input.name = name.into();
+            context.save_openai_compatible_provider_edit(path, &input, Some("work"))
+        }
+        "anthropic" => context.save_anthropic_provider_edit(
+            path,
+            &claude_api_input(name),
+            Some("work"),
+            config::UnchangedKeys::default(),
+        ),
+        "codex" => context.save_codex_provider_edit(
+            path,
+            &config::CodexProviderInput {
+                name: name.into(),
+                account: "work".into(),
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                models: vec![ModelEntryConfig::enabled("gpt-5-codex")],
+                default_model: "gpt-5-codex".into(),
+            },
+            Some("work"),
+            config::CodexModelIntent::ExplicitModels,
+        ),
+        "subscription" => context.save_subscription_provider_edit(
+            path,
+            &config::SubscriptionProviderInput {
+                name: name.into(),
+                provider_type: ProviderTypeConfig::Cursor,
+                account: "work".into(),
+                base_url: "https://api2.cursor.sh".into(),
+                models: vec![ModelEntryConfig::enabled("auto")],
+                excluded_models: vec![],
+                default_model: "auto".into(),
+            },
+            Some("work"),
+        ),
+        other => unreachable!("{other}"),
+    }
+}
+
+// Given: a provider of each kind that a drop-in gives a limit of 2 (the file itself has none)
+// When: it is saved without naming the limit, then with a limit that changes it
+// Then: the first save does not copy the drop-in's value into the file, and the second is
+//       refused naming the key and the drop-in, writing nothing
+#[test]
+fn a_limit_that_a_drop_in_defines_is_not_copied_and_not_changed_for_any_kind() {
+    for kind in ["openai-compatible", "anthropic", "codex", "subscription"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".agents/evorch/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let options = layered_options(tmp.path());
+        let plain = config::LayeredSaveContext::new(&options);
+        save_work_of_every_kind(&plain, &path, kind)
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        write_drop_in(tmp.path(), LIMIT_DROP_IN);
+        assert_eq!(limit_of(tmp.path(), "work"), Some(2), "{kind}");
+
+        // When: saved again without a limit edit
+        let _ = save_work_of_every_kind(&plain, &path, kind);
+        // Then: the file does not carry the drop-in's value
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("max_concurrent_requests"), "{kind}: {text}");
+
+        // When: the limit is changed or removed
+        for limit in [std::num::NonZeroU32::new(9), None] {
+            let before = std::fs::read(&path).unwrap();
+            let context =
+                config::LayeredSaveContext::new(&options).with_max_concurrent_requests(limit);
+            let error = save_work_of_every_kind(&context, &path, kind)
+                .unwrap_err()
+                .to_string();
+            // Then: refused, naming the key and the drop-in, and nothing is written
+            assert!(
+                error.contains("providers.work.max_concurrent_requests")
+                    && error.contains("limit.toml"),
+                "{kind}: {error}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{kind}");
+        }
+        assert_eq!(limit_of(tmp.path(), "work"), Some(2), "{kind}");
+    }
+}
+
+// Given: a provider whose file has a limit of its own that no other layer defines
+// When: it is saved without naming the limit, with another one, and with none
+// Then: the first keeps the key, the second replaces it, the third removes it
+#[test]
+fn a_limit_of_the_file_is_kept_replaced_or_removed_when_no_other_layer_defines_it() {
+    for kind in ["openai-compatible", "anthropic", "codex", "subscription"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".agents/evorch/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let options = layered_options(tmp.path());
+        let plain = config::LayeredSaveContext::new(&options);
+        save_work_of_every_kind(&plain, &path, kind).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "[providers.work]",
+                "[providers.work]\nmax_concurrent_requests = 2",
+            ),
+        )
+        .unwrap();
+        save_work_of_every_kind(&plain, &path, kind).unwrap();
+        assert_eq!(limit_of(tmp.path(), "work"), Some(2), "{kind}: kept");
+        for (limit, expected) in [(std::num::NonZeroU32::new(6), Some(6)), (None, None)] {
+            let context =
+                config::LayeredSaveContext::new(&options).with_max_concurrent_requests(limit);
+            save_work_of_every_kind(&context, &path, kind).unwrap();
+            assert_eq!(limit_of(tmp.path(), "work"), expected, "{kind}");
+        }
+    }
+}
+
+// Given: a Claude API profile with a commented limit
+// When: the same limit is saved, a different one, and none
+// Then: the same value leaves the file byte for byte, a different one keeps the comment, and
+//       none removes the key
+#[test]
+fn a_claude_api_limit_is_written_only_when_it_changes_and_keeps_its_comment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let initial = "version = 3\n\
+[providers.work]\n\
+type = \"anthropic\"\n\
+api_key_env = \"WORK_ANTHROPIC_KEY\"\n\
+base_url = \"https://api.anthropic.com/v1\"\n\
+models = [\"claude-sonnet-4-6\"]\n\
+default_model = \"claude-sonnet-4-6\"\n\
+max_concurrent_requests = 3 # keep within the account's rate limit\n";
+    std::fs::write(&path, initial).unwrap();
+    let options = layered_options(tmp.path());
+    let mut input = claude_api_input("work");
+    input.credential = config::ProviderCredentialInput::Env {
+        var: "WORK_ANTHROPIC_KEY".into(),
+    };
+    input.excluded_models = vec![];
+    input.base_url = "https://api.anthropic.com/v1".into();
+    let unchanged = config::UnchangedKeys {
+        base_url: true,
+        credential: true,
+        models: true,
+        excluded_models: false,
+        default_model: true,
+    };
+    let save = |limit: Option<u32>| {
+        config::LayeredSaveContext::new(&options)
+            .with_max_concurrent_requests(limit.and_then(std::num::NonZeroU32::new))
+            .save_anthropic_provider_edit(&path, &input, Some("work"), unchanged)
+            .unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    };
+    // The same value: nothing is rewritten.
+    assert_eq!(save(Some(3)), initial);
+    // A different value: the comment stays on the line.
+    assert_eq!(save(Some(5)), initial.replace("= 3 #", "= 5 #"),);
+    // None: the key is gone, and nothing else is.
+    assert_eq!(
+        save(None),
+        initial.replace(
+            "max_concurrent_requests = 3 # keep within the account's rate limit\n",
+            ""
+        ),
+    );
+}
+
+// Given: a provider of any type in the file
+// When: only its limit is saved, a drop-in defines the key, or a drop-in alone defines the provider
+// Then: only the key changes (comments and other keys stay), and the other two cases are refused
+#[test]
+fn a_request_limit_save_edits_one_key_and_respects_other_layers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let initial = "version = 3\n\
+# the OpenAI profile\n\
+[providers.work]\n\
+type = \"openai\"\n\
+api_key_env = \"OPENAI_API_KEY\" # the key\n\
+models = [\"gpt-5\"]\n\
+default_model = \"gpt-5\"\n";
+    std::fs::write(&path, initial).unwrap();
+    let options = layered_options(tmp.path());
+    let context = config::LayeredSaveContext::new(&options);
+    context
+        .save_provider_request_limit(&path, "work", std::num::NonZeroU32::new(4))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{initial}max_concurrent_requests = 4\n")
+    );
+    assert_eq!(limit_of(tmp.path(), "work"), Some(4));
+    context
+        .save_provider_request_limit(&path, "work", None)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+    // A drop-in that defines the key.
+    write_drop_in(tmp.path(), LIMIT_DROP_IN);
+    let error = context
+        .save_provider_request_limit(&path, "work", std::num::NonZeroU32::new(4))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("limit.toml"), "{error}");
+    let initial = std::fs::read_to_string(&path).unwrap();
+    assert!(initial.starts_with("include = "), "{initial}");
+
+    // A provider that only a drop-in defines.
+    write_drop_in(
+        tmp.path(),
+        "[providers.other]\ntype = \"openai\"\napi_key_env = \"OTHER_KEY\"\nmodels = [\"gpt-5\"]\ndefault_model = \"gpt-5\"\n",
+    );
+    let error = context
+        .save_provider_request_limit(&path, "other", std::num::NonZeroU32::new(4))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("providers.other"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+}
+
+// Given: a provider of each kind that a drop-in gives a limit of 2 under its name
+// When: it is renamed, the value being the one that is effective (so nothing "changes")
+// Then: the rename is refused, naming the key and the drop-in, and the file is untouched; a
+//       provider without another layer's limit keeps the limit of its file through a rename
+#[test]
+fn a_rename_is_refused_while_another_layer_defines_the_limit_under_the_old_name() {
+    for kind in ["openai-compatible", "anthropic", "codex", "subscription"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".agents/evorch/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let options = layered_options(tmp.path());
+        let plain = config::LayeredSaveContext::new(&options);
+        save_work_of_every_kind(&plain, &path, kind).unwrap();
+
+        // A limit of the file itself goes with the profile.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "[providers.work]",
+                "[providers.work]\nmax_concurrent_requests = 5",
+            ),
+        )
+        .unwrap();
+        let same = config::LayeredSaveContext::new(&options)
+            .with_max_concurrent_requests(std::num::NonZeroU32::new(5));
+        save_work_as(&same, &path, kind, "renamed")
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(limit_of(tmp.path(), "renamed"), Some(5), "{kind}");
+
+        // Another layer's limit stays behind under the old name: refused.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text = text.replace("renamed", "work");
+        text = text.replace("max_concurrent_requests = 5\n", "");
+        std::fs::write(&path, text).unwrap();
+        write_drop_in(tmp.path(), LIMIT_DROP_IN);
+        let before = std::fs::read(&path).unwrap();
+        let effective = config::LayeredSaveContext::new(&options)
+            .with_max_concurrent_requests(std::num::NonZeroU32::new(2));
+        let error = save_work_as(&effective, &path, kind, "renamed")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("providers.work.max_concurrent_requests")
+                && error.contains("limit.toml"),
+            "{kind}: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{kind}");
+    }
+}

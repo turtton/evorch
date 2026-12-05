@@ -146,7 +146,7 @@ pub fn save_openai_compatible_provider_edit(
         input,
         original_name,
         SaveScope::Standalone,
-        ShowQuotaEdit::Keep,
+        ProfileKeyEdits::default(),
     )
 }
 
@@ -165,7 +165,7 @@ pub fn save_openai_compatible_provider_edit_with_options(
         input,
         original_name,
         SaveScope::Layered(options),
-        ShowQuotaEdit::Keep,
+        ProfileKeyEdits::default(),
     )
 }
 
@@ -188,14 +188,14 @@ pub(crate) fn save_openai_compatible_provider_edit_inner(
     input: &OpenAiCompatibleProviderInput,
     original_name: Option<&str>,
     scope: SaveScope<'_>,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
 ) -> Result<(), ConfigError> {
     save_provider_edit_keeping(
         path,
         input,
         original_name,
         scope,
-        quota,
+        edits,
         UnchangedKeys::default(),
     )
 }
@@ -205,11 +205,18 @@ pub(crate) fn save_provider_edit_keeping(
     input: &OpenAiCompatibleProviderInput,
     original_name: Option<&str>,
     scope: SaveScope<'_>,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
     unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     validate_openai_compatible_provider_input(input)?;
     let mut doc = read_document(path)?;
+    refuse_limit_defined_in_another_layer(
+        path,
+        &doc,
+        original_name.unwrap_or(&input.name),
+        edits,
+        scope,
+    )?;
 
     if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
         && let Some(original) = original_name
@@ -223,7 +230,7 @@ pub(crate) fn save_provider_edit_keeping(
     // replaced as before, so nothing is carried over from a profile of another type.
     if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
         && let Some(original) = original_name
-        && update_anthropic_profile_in_place(&mut doc, input, original, quota, unchanged)?
+        && update_anthropic_profile_in_place(&mut doc, input, original, edits, unchanged)?
     {
         remove_original_profile(&mut doc, original_name, &input.name);
         return write_provider_edit(
@@ -258,7 +265,7 @@ pub(crate) fn save_provider_edit_keeping(
         );
     }
     profile.insert("default_model", value(input.default_model.as_str()));
-    insert_profile(&mut doc, &input.name, original_name, profile, quota)?;
+    insert_profile(&mut doc, &input.name, original_name, profile, edits)?;
     remove_original_profile(&mut doc, original_name, &input.name);
     write_provider_edit(
         path,
@@ -292,7 +299,7 @@ fn refuse_when_defined_in_another_layer(
     if !scope.defines_provider(path, &without.to_string(), original)? {
         return Ok(());
     }
-    let included = included_files_defining(scope, &without.to_string(), original);
+    let included = included_files_defining(scope, &without.to_string(), original, None);
     let places = if included.is_empty() {
         "another configuration layer (an environment or command-line override)".to_owned()
     } else {
@@ -311,7 +318,12 @@ fn refuse_when_defined_in_another_layer(
 }
 
 /// The files the main file `text` includes that have a `[providers.<name>]` table (names only).
-fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<String> {
+fn included_files_defining(
+    scope: SaveScope<'_>,
+    text: &str,
+    name: &str,
+    key: Option<&str>,
+) -> Vec<String> {
     let SaveScope::Layered(options) = scope else {
         return Vec::new();
     };
@@ -329,11 +341,89 @@ fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<
                     table
                         .get("providers")
                         .and_then(toml::Value::as_table)
-                        .is_some_and(|providers| providers.contains_key(name))
+                        .and_then(|providers| providers.get(name))
+                        .is_some_and(|provider| key.is_none_or(|key| provider.get(key).is_some()))
                 })
         })
         .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
         .collect()
+}
+
+/// Refuses to change `max_concurrent_requests` of the provider `name` when a layer other than this
+/// file also defines it (an included file, or an environment or command-line override): the
+/// effective value would not become what was asked for, and the other definition would stay.
+/// Only an edit that sets the key is checked; whether the value changed is for the caller to
+/// decide (an unchanged one is not written at all). Decided on the merge of the layers with this
+/// file's key removed, so a layer that repeats this file's value is found too. No value is named.
+pub(crate) fn refuse_limit_defined_in_another_layer(
+    path: &Path,
+    doc: &DocumentMut,
+    name: &str,
+    edits: ProfileKeyEdits,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    const KEY: &str = "max_concurrent_requests";
+    if !matches!(edits.max_concurrent_requests, MaxConcurrentEdit::Set(_)) {
+        return Ok(());
+    }
+    let mut without = doc.clone();
+    if let Some(profile) = without
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(name))
+        .and_then(Item::as_table_like_mut)
+    {
+        profile.remove(KEY);
+    }
+    if !scope.defines_provider_key(path, &without.to_string(), name, KEY)? {
+        return Ok(());
+    }
+    let included = included_files_defining(scope, &without.to_string(), name, Some(KEY));
+    let places = if included.is_empty() {
+        "another configuration layer (an environment or command-line override)".to_owned()
+    } else {
+        format!("the included file {}", included.join(", "))
+    };
+    Err(invalid_field(
+        &format!("providers.{name}.{KEY}"),
+        &format!(
+            "this limit is also set in {places}, so it cannot be changed, removed or carried over to a new name from the settings screen without leaving that definition behind; edit it by hand in {} and in the other place",
+            path.file_name().map_or_else(
+                || "the configuration file".into(),
+                |name| name.to_string_lossy()
+            ),
+        ),
+    ))
+}
+
+/// Sets (or, with `None`, removes) `max_concurrent_requests` of the provider `name` in the file
+/// and nothing else of it: the profile is edited in place, so every other key and comment stays.
+/// The profile must be one this file itself defines, and no other layer may define the key.
+pub(crate) fn save_provider_request_limit_in_scope(
+    path: &Path,
+    name: &str,
+    limit: Option<std::num::NonZeroU32>,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let mut doc = read_document(path)?;
+    let edits = ProfileKeyEdits {
+        max_concurrent_requests: MaxConcurrentEdit::Set(limit),
+        ..ProfileKeyEdits::default()
+    };
+    refuse_limit_defined_in_another_layer(path, &doc, name, edits, scope)?;
+    let profile = doc
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(name))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| {
+            invalid_field(
+                &format!("providers.{name}"),
+                "this provider is not defined in the configuration file itself (another layer defines it), so its request limit cannot be saved from the settings screen; edit it where it is defined",
+            )
+        })?;
+    edits.apply(profile);
+    write_document_in_scope(path, &doc, scope)
 }
 
 /// Updates the Anthropic API profile `original` of `doc` to `input` in place. Returns `false`,
@@ -342,12 +432,12 @@ fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<
 /// Only the keys the input owns are written (`base_url`, the credential reference, `models`,
 /// `excluded_models`, `default_model`); the type spelling, `api_protocol`, `edit_tool`,
 /// `backend`, unknown keys and their comments stay. `show_quota` is touched only for an
-/// explicit [`ShowQuotaEdit::Set`].
+/// explicit [`ShowQuotaEdit::Set`]; `max_concurrent_requests` likewise for [`MaxConcurrentEdit::Set`].
 fn update_anthropic_profile_in_place(
     doc: &mut DocumentMut,
     input: &OpenAiCompatibleProviderInput,
     original: &str,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
     unchanged: UnchangedKeys,
 ) -> Result<bool, ConfigError> {
     let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) else {
@@ -371,7 +461,7 @@ fn update_anthropic_profile_in_place(
             .get_mut(original)
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
-        update_anthropic_table(table, input, quota, unchanged)?;
+        update_anthropic_table(table, input, edits, unchanged)?;
         return Ok(true);
     }
     if providers.contains_key(name) {
@@ -386,7 +476,7 @@ fn update_anthropic_profile_in_place(
     let table = item
         .as_table_like_mut()
         .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
-    update_anthropic_table(table, input, quota, unchanged)?;
+    update_anthropic_table(table, input, edits, unchanged)?;
     providers.insert(name, item);
     Ok(true)
 }
@@ -394,7 +484,7 @@ fn update_anthropic_profile_in_place(
 fn update_anthropic_table(
     table: &mut dyn toml_edit::TableLike,
     input: &OpenAiCompatibleProviderInput,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
     unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     let base_url = input.base_url.trim();
@@ -433,12 +523,7 @@ fn update_anthropic_table(
     {
         set_item(table, "default_model", value(input.default_model.as_str()));
     }
-    if let ShowQuotaEdit::Set(quota) = quota {
-        table.remove("show_quota");
-        if let Some(quota) = quota {
-            table.insert("show_quota", value(quota));
-        }
-    }
+    edits.apply(table);
     Ok(())
 }
 
@@ -783,6 +868,61 @@ pub enum ShowQuotaEdit {
     Set(Option<bool>),
 }
 
+/// 保存時の `max_concurrent_requests` の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaxConcurrentEdit {
+    /// 置き換え前の値 (または未指定) を引き継ぐ。
+    #[default]
+    Keep,
+    /// この値にする。`None` は無制限に戻す (キーを書かない)。
+    Set(Option<std::num::NonZeroU32>),
+}
+
+/// 保存入力に現れない手書きキーのうち、同じ保存で書き換えるものの指定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProfileKeyEdits {
+    pub show_quota: ShowQuotaEdit,
+    pub max_concurrent_requests: MaxConcurrentEdit,
+}
+
+impl ProfileKeyEdits {
+    /// 何も書き換えない指定 (`Default` と同じ。`const` で使う)。
+    pub const KEEP: Self = Self {
+        show_quota: ShowQuotaEdit::Keep,
+        max_concurrent_requests: MaxConcurrentEdit::Keep,
+    };
+
+    /// 指定のあるキーだけを `table` に書く (`None` はキーを消す)。
+    fn apply(self, table: &mut dyn toml_edit::TableLike) {
+        if let ShowQuotaEdit::Set(quota) = self.show_quota {
+            table.remove("show_quota");
+            if let Some(quota) = quota {
+                table.insert("show_quota", value(quota));
+            }
+        }
+        if let MaxConcurrentEdit::Set(limit) = self.max_concurrent_requests {
+            set_request_limit(table, limit);
+        }
+    }
+}
+
+/// `max_concurrent_requests` を `limit` にする。同じ値なら何も書き換えず、別の値ならコメントを残して
+/// 差し替え、`None` ならキーを消す。
+pub(crate) fn set_request_limit(
+    table: &mut dyn toml_edit::TableLike,
+    limit: Option<std::num::NonZeroU32>,
+) {
+    const KEY: &str = "max_concurrent_requests";
+    let Some(limit) = limit else {
+        table.remove(KEY);
+        return;
+    };
+    let wanted = i64::from(limit.get());
+    if table.get(KEY).and_then(Item::as_integer) != Some(wanted) {
+        set_item(table, KEY, value(wanted));
+    }
+}
+
 /// `name` のプロファイルを `profile` で置き換える。
 ///
 /// 置き換え前のプロファイル (`original_name`、なければ `name`) にある
@@ -792,7 +932,7 @@ pub(crate) fn insert_profile(
     name: &str,
     original_name: Option<&str>,
     mut profile: Table,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
 ) -> Result<(), ConfigError> {
     if let Some(previous) = doc
         .get("providers")
@@ -806,12 +946,7 @@ pub(crate) fn insert_profile(
             }
         }
     }
-    if let ShowQuotaEdit::Set(quota) = quota {
-        profile.remove("show_quota");
-        if let Some(quota) = quota {
-            profile.insert("show_quota", value(quota));
-        }
-    }
+    edits.apply(&mut profile);
     let providers = doc.entry("providers").or_insert_with(|| {
         let mut table = Table::new();
         table.set_implicit(true);
