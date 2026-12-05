@@ -3469,6 +3469,28 @@ impl AgentRuntime {
         }
     }
 
+    /// Stop the subtree of `run_id` (the run itself included), but only if the run is not live
+    /// and its live descendants are exactly `expected_live` when the targets are enumerated. The
+    /// check precedes the restore gates and terminal dispatch, so a refusal changes nothing,
+    /// a pending restart preparation included.
+    ///
+    /// # Errors
+    /// [`RuntimeError::StopTargetChanged`] when the live set differs (nothing was stopped);
+    /// otherwise as [`Self::stop`].
+    pub fn stop_subtree_observed(
+        &self,
+        run_id: RunId,
+        expected_live: &[RunId],
+    ) -> Result<(), RuntimeError> {
+        let delivery = crate::quiesce::StopDelivery::new(self, run_id, StopScope::Subtree)
+            .expecting_live_descendants(expected_live.to_vec());
+        if let Some(boundary) = self.shared.stop_boundary.get() {
+            boundary.stop(delivery)
+        } else {
+            delivery.deliver()
+        }
+    }
+
     /// The teardown owner has selected shutdown. Wait for any earlier resume
     /// without holding the operator's host/coordinator locks.
     pub fn stop_for_shutdown(&self, run_id: RunId, scope: StopScope) -> Result<(), RuntimeError> {
@@ -3976,27 +3998,34 @@ impl AgentRuntime {
     /// 指定された run 自身を除き、実行中または admission 待機中の全子孫を ID 順で返す。
     pub fn live_descendants(&self, run_id: RunId) -> Vec<RunId> {
         let descendants = self.run_subtree_ids(run_id);
+        let mut live = self.live_among(descendants);
+        live.retain(|id| *id != run_id);
+        live
+    }
+
+    /// `ids` のうち実行中または admission 待機中のものを ID 順で返す。
+    /// [`Self::live_descendants`] と Stop の観測値照合が同じ判定を使う。
+    pub(crate) fn live_among(&self, ids: impl IntoIterator<Item = RunId>) -> Vec<RunId> {
         let admissions = self
             .shared
             .admissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let runs = lock_runs(&self.shared.runs);
-        let mut live: Vec<_> = descendants
+        let mut live: Vec<_> = ids
             .into_iter()
             .filter(|id| {
-                *id != run_id
-                    && (admissions
-                        .get(id)
-                        .is_some_and(|admission| admission.result.borrow().is_none())
-                        || runs.get(id).is_some_and(|entry| {
-                            matches!(
-                                *entry.phase_rx.borrow(),
-                                AgentRunPhase::Pending
-                                    | AgentRunPhase::Running
-                                    | AgentRunPhase::Waiting
-                            )
-                        }))
+                admissions
+                    .get(id)
+                    .is_some_and(|admission| admission.result.borrow().is_none())
+                    || runs.get(id).is_some_and(|entry| {
+                        matches!(
+                            *entry.phase_rx.borrow(),
+                            AgentRunPhase::Pending
+                                | AgentRunPhase::Running
+                                | AgentRunPhase::Waiting
+                        )
+                    })
             })
             .collect();
         live.sort();

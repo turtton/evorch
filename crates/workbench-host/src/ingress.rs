@@ -1537,6 +1537,7 @@ pub fn reject_error(kind: RejectKind, reason: &str) -> WorkbenchError {
                     reason: workbench_protocol::namespaces::lifecycle::restart::RestartRefusalReason::StopUnconfirmed,
                 });
         }
+        RejectKind::StopTargetChanged => return WorkbenchError::stop_target_changed(),
         RejectKind::Unsupported => (ErrorCode::UnsupportedCapability, RetryAdvice::Never),
         RejectKind::Invalid => (ErrorCode::InvalidRequest, RetryAdvice::Never),
         RejectKind::Unavailable => (ErrorCode::StorageUnavailable, RetryAdvice::SameRequest),

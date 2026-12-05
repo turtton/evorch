@@ -173,7 +173,11 @@ pub fn commands() -> Vec<Command> {
             model_preference: None,
         })),
         Command::Conversation(ConversationCommand::CompactChat(target())),
-        Command::Execution(ExecutionCommand::StopChat(target())),
+        Command::Execution(ExecutionCommand::StopChat(StopChat {
+            thread: thread(),
+            expected_root: run(),
+            expected: ObservedStop::RootOnly,
+        })),
         Command::Execution(ExecutionCommand::StopRun(StopRun {
             thread: thread(),
             run: run(),

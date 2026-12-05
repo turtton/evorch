@@ -17,7 +17,7 @@ use workbench_host::{
     provenance::local_desktop,
 };
 use workbench_protocol::{
-    commands::{Command, ComposerRole, ContinueChat, SendChat, ThreadTarget},
+    commands::{Command, ComposerRole, ContinueChat, SendChat, StopChat},
     ids::{ProjectId, SessionId, SubmissionId, ThreadId},
     namespaces::{
         ConversationCommand, ExecutionCommand, WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
@@ -257,9 +257,10 @@ async fn stop(core: &BootstrappedHost, thread: &str, run: RunId) {
         .lock()
         .unwrap()
         .handle_command(
-            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
-                thread: ThreadId::new(thread).unwrap(),
-            })),
+            Command::Execution(ExecutionCommand::StopChat(StopChat::root_only(
+                ThreadId::new(thread).unwrap(),
+                workbench_protocol::ids::RunId::new(run.to_string()).unwrap(),
+            ))),
             local_desktop(),
         )
         .unwrap();

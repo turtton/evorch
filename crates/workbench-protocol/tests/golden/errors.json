@@ -97,6 +97,14 @@
     "message": "message",
     "retry": "after_resync"
   },
+  "stop_target_changed": {
+    "code": "conflict",
+    "details": {
+      "type": "stop_target_changed"
+    },
+    "message": "the run to stop changed since it was shown; nothing was stopped",
+    "retry": "after_resync"
+  },
   "storage_unavailable": {
     "code": "storage_unavailable",
     "message": "message",

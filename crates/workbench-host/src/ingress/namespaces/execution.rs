@@ -1,7 +1,7 @@
 //! Execution namespace adapter: stopping runs, goals, execution settings and
 //! CLI invocations.
 use workbench_protocol::commands::{
-    CommandDisposition, CommandReply, CommandResult, ComposerRole, SendChat,
+    CommandDisposition, CommandReply, CommandResult, ComposerRole, ObservedStop, SendChat,
 };
 use workbench_protocol::envelope::{Actor, Provenance, Surface};
 use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
@@ -14,7 +14,7 @@ use workbench_protocol::namespaces::execution::{ExecutionReply, ExecutionResult}
 use workbench_protocol::queries::QueryReply;
 
 use crate::bootstrap::restart::CommandAccess;
-use crate::commands::{HostCommand, InvocationRun, RejectKind};
+use crate::commands::{HostCommand, InvocationRun, RejectKind, StopExpectation};
 use crate::ingress::{CommandHost, reject_error};
 use crate::invocations::{InvocationError, NewInvocation, SentInput};
 
@@ -26,8 +26,18 @@ impl CommandHost {
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
         let host_command = match command {
-            ExecutionCommand::StopChat(target) => HostCommand::StopChat {
-                thread_id: target.thread.as_str().to_owned(),
+            ExecutionCommand::StopChat(stop) => HostCommand::StopChat {
+                thread_id: stop.thread.as_str().to_owned(),
+                expected_root: stop.expected_root.as_str().to_owned(),
+                expected: match stop.expected {
+                    ObservedStop::RootOnly => StopExpectation::RootOnly,
+                    ObservedStop::Subagents { live_descendants } => StopExpectation::Subagents(
+                        live_descendants
+                            .iter()
+                            .map(|run| run.as_str().to_owned())
+                            .collect(),
+                    ),
+                },
             },
             ExecutionCommand::StopRun(stop) => HostCommand::StopRun {
                 thread_id: stop.thread.as_str().to_owned(),

@@ -410,9 +410,10 @@ async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_aga
 
 fn stop_command(thread: &str) -> Command {
     Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
-        workbench_protocol::commands::ThreadTarget {
-            thread: ThreadId::new(thread).unwrap(),
-        },
+        workbench_protocol::commands::StopChat::root_only(
+            ThreadId::new(thread).unwrap(),
+            RunId::new("run-1").unwrap(),
+        ),
     ))
 }
 
@@ -557,6 +558,85 @@ async fn a_stop_from_the_backlog_of_an_ended_subscription_is_not_sent() {
     let fresh_commands =
         commands_sent_by_stop(&client, &mut core, &fresh, &shared, &ctx, "first-0").await;
     assert_eq!(fresh_commands, [stop_command("first-0")]);
+}
+
+// Given: a Stop the window sent for a root and its drafts, and a core that refuses it as a
+//        target that changed
+// When: the actor handles it
+// Then: the connection is told to read the session again, nothing else is sent (the Stop is
+//       not sent again), the draft is kept, and the reason is the status the new session
+//       shows, once
+#[tokio::test]
+async fn a_stop_refused_for_a_changed_target_rereads_the_session_and_is_not_sent_again() {
+    let (client, mut core) = tests::connect().await;
+    let stream = subscription(&client, &mut core, 1, None).await;
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    let (cache, caps, delivered) = new_cut();
+    {
+        let mut state = shared.lock().unwrap();
+        state.begin_session(cache, caps, &delivered, Vec::new());
+        state.drafts.insert(
+            "first-0".into(),
+            crate::core_client::Draft {
+                text: "keep me".into(),
+                revision: 1,
+                ..Default::default()
+            },
+        );
+    }
+    let handling = async {
+        let handled = dispatch_live_action(
+            &client,
+            &stream,
+            &shared,
+            &ctx,
+            &mut Vec::new(),
+            stop_chat("first-0"),
+        )
+        .await;
+        client.ping(Nonce(1)).await.unwrap();
+        handled
+    };
+    let refusing = async {
+        let mut commands = Vec::new();
+        loop {
+            let request = core.recv_request().await.unwrap();
+            match request.body {
+                RequestBody::Command(command) => {
+                    commands.push(command);
+                    core.reply(
+                        &request.request_id,
+                        ReplyResult::Error(WorkbenchError::stop_target_changed()),
+                    );
+                }
+                RequestBody::Control(Control::Ping { nonce }) => {
+                    core.reply(
+                        &request.request_id,
+                        ReplyResult::Success(ReplyPayload::Pong { nonce }),
+                    );
+                    return commands;
+                }
+                other => panic!("expected the stop command or the fence, got {other:?}"),
+            }
+        }
+    };
+    let (handled, commands) = tokio::join!(handling, refusing);
+    assert!(matches!(handled, Dispatched::StopTargetChanged));
+    assert_eq!(commands, [stop_command("first-0")], "the Stop is sent once");
+    let (cache, caps, delivered) = new_cut();
+    let mut state = shared.lock().unwrap();
+    assert_eq!(state.drafts["first-0"].text, "keep me");
+    assert_eq!(state.status, STOP_TARGET_CHANGED);
+    state.begin_session(cache, caps, &delivered, Vec::new());
+    assert_eq!(
+        state.status, STOP_TARGET_CHANGED,
+        "the reason survives the new session"
+    );
+    assert_eq!(state.refusal_notice, None);
+    let (cache, caps, delivered) = new_cut();
+    state.begin_session(cache, caps, &delivered, Vec::new());
+    assert_eq!(state.status, crate::core_client::CONNECTED);
 }
 
 fn new_cut() -> (

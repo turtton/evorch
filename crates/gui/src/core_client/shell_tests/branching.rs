@@ -568,9 +568,10 @@ async fn a_non_branch_refusal_keeps_the_footer_reason_untranslated() {
             &screen.shared,
             &screen.harness.ctx,
             Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
-                workbench_protocol::commands::ThreadTarget {
-                    thread: ThreadId::new("thr-1").unwrap(),
-                },
+                workbench_protocol::commands::StopChat::root_only(
+                    ThreadId::new("thr-1").unwrap(),
+                    RunId::new("run-1").unwrap(),
+                ),
             )),
             WorkbenchError::new(
                 ErrorCode::RestoreBlocked,

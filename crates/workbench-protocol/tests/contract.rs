@@ -207,11 +207,11 @@ fn malformed_requests_are_invalid_not_unsupported() {
         ),
         request_json(
             "command",
-            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t", "x": 1}}}),
+            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}, "x": 1}}}),
         ),
         request_json(
             "teleport",
-            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t"}}}),
+            json!({"type": "execution", "payload": {"type": "stop_chat", "payload": {"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}}}}),
         ),
         // a known namespace without any operation
         request_json("command", json!({"type": "execution"})),
@@ -224,6 +224,57 @@ fn malformed_requests_are_invalid_not_unsupported() {
     let rejection = decode_request(b"\xff\xfenot json", &WireLimits::default()).unwrap_err();
     assert_eq!(rejection.error.code, ErrorCode::InvalidRequest);
     assert_eq!(rejection.request_id, None);
+}
+
+fn stop_chat_request(payload: serde_json::Value) -> serde_json::Value {
+    request_json(
+        "command",
+        json!({"type": "execution", "payload": {"type": "stop_chat", "payload": payload}}),
+    )
+}
+
+#[test]
+fn a_stop_must_name_the_root_and_scope_it_showed_and_a_malformed_set_is_invalid() {
+    // The shape of version 25 and a payload without the scope are refused, never defaulted.
+    for payload in [
+        json!({"thread": "t"}),
+        json!({"thread": "t", "expected_root": "r"}),
+        json!({"thread": "t", "expected": {"type": "root_only"}}),
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents"}}),
+        // A set that is empty, repeats a run or contains the root is not a Stop anybody saw.
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": []}}}),
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": ["a", "a"]}}}),
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": ["r"]}}}),
+    ] {
+        let rejection = decode(stop_chat_request(payload.clone())).unwrap_err();
+        assert_eq!(rejection.error.code, ErrorCode::InvalidRequest, "{payload}");
+    }
+    let too_many: Vec<String> = (0..=MAX_STOP_DESCENDANTS)
+        .map(|n| format!("run-{n}"))
+        .collect();
+    let payload = json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": too_many}}});
+    let rejection = decode(stop_chat_request(payload)).unwrap_err();
+    assert_eq!(rejection.error.code, ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn a_stop_with_either_scope_round_trips_and_the_set_is_order_free() {
+    for payload in [
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}}),
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": ["b", "a"]}}}),
+    ] {
+        let request = decode(stop_chat_request(payload.clone())).expect("a valid Stop decodes");
+        let RequestBody::Command(Command::Execution(ExecutionCommand::StopChat(stop))) =
+            request.body
+        else {
+            panic!("not a stop_chat: {payload}");
+        };
+        assert_eq!(
+            serde_json::to_value(&stop).unwrap(),
+            payload,
+            "the wire form does not change"
+        );
+    }
 }
 
 #[test]
@@ -1058,7 +1109,7 @@ fn request_diagnostics_do_not_reflect_client_tokens() {
     extra[marker] = json!(true);
     let mut nested = request_json(
         "command",
-        json!({"type":"stop_chat", "payload":{"thread":"t"}}),
+        json!({"type":"stop_chat", "payload":{"thread":"t", "expected_root":"r", "expected":{"type":"root_only"}}}),
     );
     nested["payload"]["payload"][marker] = json!(1);
     let cases = [

@@ -35,7 +35,7 @@ use crate::lane::{BindingTable, ThreadBinding, memory_boundary};
 pub use goal::render_entry_prompt;
 pub use types::{
     ChatInput, ComposerRole, ContinueInput, GoalInput, GroupAnswerInput, HostCommand, HostEvent,
-    NoticeOutcome, PacketReference, ReferenceKind, RejectKind,
+    NoticeOutcome, PacketReference, ReferenceKind, RejectKind, StopExpectation,
 };
 
 /// The sidebar's fallback for a wire send that may have to start a root.
@@ -560,7 +560,11 @@ impl CommandService {
                 self.deliver_follow_ups_next_turn(thread_id)
             }
             HostCommand::StopRun { thread_id, run_id } => self.stop_run(thread_id, run_id),
-            HostCommand::StopChat { thread_id } => self.stop_chat(thread_id),
+            HostCommand::StopChat {
+                thread_id,
+                expected_root,
+                expected,
+            } => self.stop_chat(thread_id, expected_root, expected),
             HostCommand::SubmitGoal(submission) => self.submit_goal(submission),
             HostCommand::SetGoalReview {
                 thread_id,
@@ -607,7 +611,7 @@ impl CommandService {
     fn compaction_excluded_thread(command: &HostCommand) -> Option<&str> {
         match command {
             HostCommand::CompactChat { thread_id }
-            | HostCommand::StopChat { thread_id }
+            | HostCommand::StopChat { thread_id, .. }
             | HostCommand::StopRun { thread_id, .. } => Some(thread_id),
             HostCommand::ContinueChat(chat) => Some(&chat.thread_id),
             HostCommand::SendChat(chat) => Some(&chat.thread_id),

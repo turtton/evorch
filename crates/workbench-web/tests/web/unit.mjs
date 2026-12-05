@@ -11,7 +11,7 @@ import { approvalCard, approvalReady } from "../../assets/js/cards.js";
 import { HistoryWindow, messageKey } from "../../assets/js/history.js";
 import { parseInline, parseMarkdown, renderMarkdown, safeHref } from "../../assets/js/markdown.js";
 import { backoffDelay, EventStream, MAX_BACKOFF_MS } from "../../assets/js/sse.js";
-import { composerRoleFor, createStore } from "../../assets/js/store.js";
+import { composerRoleFor, createStore, MAX_STOP_DESCENDANTS, stopTargetOf } from "../../assets/js/store.js";
 import { fetchAllPages } from "../../assets/js/paging.js";
 import { RereadScheduler } from "../../assets/js/reread.js";
 import { adminCommands } from "../../assets/js/restart.js";
@@ -162,11 +162,11 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 25);
-  assert(protocolMismatch({ protocol_version: 25 }) === null);
-  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26]) {
+  assert(PROTOCOL_VERSION === 26);
+  assert(protocolMismatch({ protocol_version: 26 }) === null);
+  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27]) {
     const message = protocolMismatch({ protocol_version: version });
-    assert(message !== null && message.includes("v25") && message.includes(`v${version}`));
+    assert(message !== null && message.includes("v26") && message.includes(`v${version}`));
   }
 });
 
@@ -749,6 +749,212 @@ test(
         ok: true,
         value: { items: [], snapshot_revision: "1" },
       });
+    }
+  },
+  { dom: true },
+);
+
+// ---- stop target -----------------------------------------------------------
+
+const stopRun = (id, phase, parent_run) => ({ id, thread: "t1", parent_run, role: "worker", phase, revision: "1" });
+const runMap = (...runs) => new Map(runs.map((run) => [run.id, run]));
+
+test("an active root is stopped alone and its subagents are not compared", () => {
+  const runs = runMap(stopRun("r1", "waiting_for_user"), stopRun("c1", "running", "r1"));
+  eq(stopTargetOf("r1", runs), { expected_root: "r1", expected: { type: "root_only" } });
+});
+
+test("a stopped root offers every live descendant, grandchildren included, in order", () => {
+  const runs = runMap(
+    stopRun("r1", "cancelled"),
+    stopRun("c2", "running", "r1"),
+    stopRun("c1", "done", "r1"),
+    stopRun("g1", "waiting_for_approval", "c1"),
+    stopRun("old", "cancelled"),
+    stopRun("old-child", "running", "old"),
+  );
+  eq(stopTargetOf("r1", runs), {
+    expected_root: "r1",
+    expected: { type: "subagents", payload: { live_descendants: ["c2", "g1"] } },
+  });
+});
+
+test("a root that is not known, finished, or stopped with nothing live offers no stop", () => {
+  eq(stopTargetOf(undefined, runMap(stopRun("r1", "running"))), null);
+  eq(stopTargetOf("r1", runMap()), null);
+  eq(stopTargetOf("r1", runMap(stopRun("r1", "done"), stopRun("c1", "running", "r1"))), null);
+  eq(stopTargetOf("r1", runMap(stopRun("r1", "cancelled"), stopRun("c1", "done", "r1"))), null);
+});
+
+test("a set too large to send whole is not truncated: there is no stop to send", () => {
+  const children = Array.from({ length: MAX_STOP_DESCENDANTS + 1 }, (_, n) => stopRun(`c${n}`, "running", "r1"));
+  eq(stopTargetOf("r1", runMap(stopRun("r1", "cancelled"), ...children)), null);
+  const fits = children.slice(0, MAX_STOP_DESCENDANTS);
+  eq(
+    stopTargetOf("r1", runMap(stopRun("r1", "cancelled"), ...fits)).expected.payload.live_descendants.length,
+    MAX_STOP_DESCENDANTS,
+  );
+});
+
+test(
+  "the stop button sends what it was armed with, nothing for a target that changed, and reads again on a typed refusal",
+  async () => {
+    const store = createStore();
+    const put = (...runs) => store.mergePage("runs", runs, store.mark());
+    put(stopRun("r1", "running"));
+    store.setThreadView(
+      {
+        summary: { id: "t1", project: "p1", state: "running", title: "t", updated_at: "0", revision: "1" },
+        root_run: "r1",
+        queued_follow_ups: 0,
+      },
+      store.mark(),
+    );
+    const sent = [];
+    let refusal = null;
+    let threadReads = 0;
+    const ctx = {
+      store,
+      api: {
+        query: async (kind) => {
+          if (kind === "get_thread") {
+            threadReads += 1;
+            return { ok: true, value: store.state.threadViews.get("t1") };
+          }
+          return { ok: true, value: { items: [], snapshot_revision: "1" } };
+        },
+        sendCommand: async (body) => {
+          sent.push(body.payload.payload.payload);
+          return refusal ?? { ok: true, value: {} };
+        },
+      },
+      queryInto: async () => ({ ok: true, value: { items: [] } }),
+      setTitle() {},
+      setBack() {},
+      maxBodyChunk: () => 65536,
+    };
+    const view = threadView(ctx, "t1");
+    document.body.append(view.el);
+    const stop = view.el.querySelector('button[aria-label="このスレッドの実行を停止"]');
+    const status = view.el.querySelector(".composer-status");
+    const enabled = () =>
+      new Promise((resolve) => {
+        if (!stop.disabled) return resolve();
+        const observer = new MutationObserver(() => {
+          if (stop.disabled) return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(stop, { attributes: true, attributeFilter: ["disabled"] });
+      });
+    try {
+      // Until the runs of the thread are read, the button has no target to send.
+      assert(stop.disabled, "disabled while the runs are being read");
+      await enabled();
+      stop.click();
+      stop.click();
+      eq(sent, [{ thread: "t1", expected_root: "r1", expected: { type: "root_only" } }]);
+
+      // Armed for one subagent; another one has taken its place before the second press.
+      put(stopRun("r1", "cancelled"), stopRun("c1", "running", "r1"));
+      view.onChange({ type: "page", kind: "runs" });
+      stop.click();
+      put(stopRun("c1", "done", "r1"), stopRun("c2", "running", "r1"));
+      stop.click();
+      eq(sent.length, 1, "the changed target is not stopped by the earlier press");
+      assert(status.textContent.includes("停止対象が変わった"));
+
+      // A typed refusal reads the thread again and is shown; nothing is sent again.
+      view.onChange({ type: "page", kind: "runs" });
+      refusal = { ok: false, error: { code: "conflict", message: "x", retry: "after_resync", details: { type: "stop_target_changed" } } };
+      const reads = threadReads;
+      stop.click();
+      stop.click();
+      await new Promise(requestAnimationFrame);
+      eq(sent.length, 2);
+      eq(sent[1], {
+        thread: "t1",
+        expected_root: "r1",
+        expected: { type: "subagents", payload: { live_descendants: ["c2"] } },
+      });
+      assert(threadReads > reads, "the thread is read again");
+      assert(status.textContent.includes("停止対象が変わった"));
+    } finally {
+      view.destroy();
+      view.el.remove();
+    }
+  },
+  { dom: true },
+);
+
+test(
+  "a root that starts after the thread was opened, or replaces the old one, is the one the stop button stops",
+  async () => {
+    const store = createStore();
+    const summary = { id: "t1", project: "p1", state: "running", title: "t", updated_at: "0", revision: "1" };
+    // What the core holds as the thread's root: none yet, then the first root, then its successor.
+    let coreRoot = null;
+    store.setThreadView({ summary, root_run: coreRoot, queued_follow_ups: 0 }, store.mark());
+    const sent = [];
+    const ctx = {
+      store,
+      api: {
+        query: async (kind) =>
+          kind === "get_thread"
+            ? { ok: true, value: { summary, root_run: coreRoot, queued_follow_ups: 0 } }
+            : { ok: true, value: { items: [], snapshot_revision: "1" } },
+        sendCommand: async (body) => {
+          sent.push(body.payload.payload.payload);
+          return { ok: true, value: {} };
+        },
+      },
+      queryInto: async () => ({ ok: true, value: { items: [] } }),
+      setTitle() {},
+      setBack() {},
+      maxBodyChunk: () => 65536,
+    };
+    const view = threadView(ctx, "t1");
+    document.body.append(view.el);
+    const stop = view.el.querySelector('button[aria-label="このスレッドの実行を停止"]');
+    const enabled = () =>
+      new Promise((resolve) => {
+        if (!stop.disabled) return resolve();
+        const observer = new MutationObserver(() => {
+          if (stop.disabled) return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(stop, { attributes: true, attributeFilter: ["disabled"] });
+      });
+    const started = (run) => {
+      view.onChange(store.applyEvent({ type: "run_changed", payload: { run } }));
+    };
+    try {
+      // The thread has no root yet: there is nothing to name, so the button cannot send.
+      assert(stop.disabled, "no root to stop yet");
+
+      // The first root starts: the page is not opened again, and the Stop names that root.
+      coreRoot = "r1";
+      started(stopRun("r1", "running"));
+      await enabled();
+      stop.click();
+      stop.click();
+      eq(sent, [{ thread: "t1", expected_root: "r1", expected: { type: "root_only" } }]);
+
+      // Armed for the first root, which is then replaced: the press made after is not its confirmation.
+      stop.click();
+      coreRoot = "r2";
+      started(stopRun("r1", "done"));
+      started(stopRun("r2", "running"));
+      await enabled();
+      stop.click();
+      eq(sent.length, 1, "the arming of the old root does not confirm the new one");
+      stop.click();
+      eq(sent[1], { thread: "t1", expected_root: "r2", expected: { type: "root_only" } });
+      eq(sent.length, 2);
+    } finally {
+      view.destroy();
+      view.el.remove();
     }
   },
   { dom: true },

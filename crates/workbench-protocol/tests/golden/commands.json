@@ -299,6 +299,10 @@
   "execution/stop_chat": {
     "payload": {
       "payload": {
+        "expected": {
+          "type": "root_only"
+        },
+        "expected_root": "run-1",
         "thread": "thr-1"
       },
       "type": "stop_chat"

@@ -389,9 +389,10 @@ fn a_stop_names_one_thread_and_never_reaches_a_run_of_another() {
     // Stopping thread-1 stops its own run and leaves thread-2's alone.
     host.handle_command(
         Command::Execution(ExecutionCommand::StopChat(
-            workbench_protocol::commands::ThreadTarget {
-                thread: ThreadId::new("thread-1").unwrap(),
-            },
+            workbench_protocol::commands::StopChat::root_only(
+                ThreadId::new("thread-1").unwrap(),
+                started[0].clone(),
+            ),
         )),
         common::web(),
     )

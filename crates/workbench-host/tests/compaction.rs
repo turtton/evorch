@@ -8,7 +8,9 @@ use runtime::{AgentRuntime, Role, RunConfig, RunId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use workbench_host::CommandHost;
-use workbench_host::commands::{ChatInput, CommandService, ContinueInput, HostCommand, HostEvent};
+use workbench_host::commands::{
+    ChatInput, CommandService, ContinueInput, HostCommand, HostEvent, StopExpectation,
+};
 
 fn submit_as_desktop(host: &mut CommandHost, command: HostCommand) -> Vec<HostEvent> {
     host.submit_local(command, &workbench_host::provenance::local_desktop())
@@ -122,6 +124,8 @@ async fn saved_command_reports_completion_or_failure_and_never_starts_an_agent_t
                 },
                 HostCommand::StopChat {
                     thread_id: "thread".into(),
+                    expected_root: run.to_string(),
+                    expected: StopExpectation::RootOnly,
                 },
                 HostCommand::ContinueChat(ContinueInput {
                     project_root: None,

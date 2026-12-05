@@ -13,13 +13,18 @@ const FOLD_CHARS = 400;
 /**
  * A button that needs a second press within a short time. The first press
  * changes its label to `confirmText`; leaving it (blur) or waiting resets it.
+ * `onArm` runs at the first press and what it returns is handed to `onConfirm`, so the
+ * second press acts on what the first one showed. `button.disarm()` resets it from outside and `button.shown()` is what the
+ * armed button was armed with (`undefined` while it is not armed).
  */
-export function confirmButton({ text, confirmText, className, ariaLabel, onConfirm, resetMs = 4000 }) {
+export function confirmButton({ text, confirmText, className, ariaLabel, onArm, onConfirm, resetMs = 4000 }) {
   let armed = false;
+  let armedWith;
   let timer = null;
   const button = h("button", { type: "button", class: className, text, attrs: { "aria-label": ariaLabel } });
   const reset = () => {
     armed = false;
+    armedWith = undefined;
     button.textContent = text;
     button.classList.remove("armed");
     if (timer !== null) clearTimeout(timer);
@@ -28,15 +33,19 @@ export function confirmButton({ text, confirmText, className, ariaLabel, onConfi
   button.addEventListener("click", () => {
     if (!armed) {
       armed = true;
+      armedWith = onArm?.();
       button.textContent = confirmText;
       button.classList.add("armed");
       timer = setTimeout(reset, resetMs);
       return;
     }
+    const shown = armedWith;
     reset();
-    onConfirm();
+    onConfirm(shown);
   });
   button.addEventListener("blur", reset);
+  button.disarm = reset;
+  button.shown = () => armedWith;
   return button;
 }
 

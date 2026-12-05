@@ -77,6 +77,9 @@ pub enum ErrorDetails {
     },
     /// The new thread's project default differs from the one the client showed.
     NewThreadReviewDefaultChanged,
+    /// A Stop named a root or a set of live subagents the core no longer sees. Nothing was
+    /// stopped; read the state again and decide again.
+    StopTargetChanged,
 }
 
 /// The error a core returns for a failed request.
@@ -149,6 +152,15 @@ impl WorkbenchError {
         .with_details(ErrorDetails::NewThreadReviewDefaultChanged)
     }
 
+    pub fn stop_target_changed() -> Self {
+        Self::new(
+            ErrorCode::Conflict,
+            "the run to stop changed since it was shown; nothing was stopped",
+            RetryAdvice::AfterResync,
+        )
+        .with_details(ErrorDetails::StopTargetChanged)
+    }
+
     pub fn stale_epoch(expected: InstanceEpoch, actual: InstanceEpoch) -> Self {
         Self::new(
             ErrorCode::StaleEpoch,
@@ -190,7 +202,8 @@ impl WorkbenchError {
                 | ErrorDetails::Epoch { .. }
                 | ErrorDetails::Limit { .. }
                 | ErrorDetails::RestartRefusal { .. }
-                | ErrorDetails::NewThreadReviewDefaultChanged,
+                | ErrorDetails::NewThreadReviewDefaultChanged
+                | ErrorDetails::StopTargetChanged,
             )
             | None => Ok(()),
         }

@@ -58,7 +58,7 @@ async fn echoes_input_to_owner_clients(
     unknown_field[&secret] = true.into();
     let mut nested_field = serde_json::json!({
         "request_id":"bad-request", "session_id":"raw-session", "kind":"command",
-        "payload":{"type":"execution", "payload":{"type":"stop_chat", "payload":{"thread":"t"}}}
+        "payload":{"type":"execution", "payload":{"type":"stop_chat", "payload":{"thread":"t", "expected_root":"r", "expected":{"type":"root_only"}}}}
     });
     nested_field["payload"]["payload"]["payload"][&secret] = true.into();
     let mut reflected_id = base.clone();
