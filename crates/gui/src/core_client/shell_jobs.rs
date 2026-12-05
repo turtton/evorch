@@ -247,20 +247,22 @@ impl Row {
     }
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let painter = painter.with_clip_rect(rect);
-        let mut x = rect.left() + ROW_PAD;
-        let galleys = [Some(&self.status), Some(&self.seen), self.tail.as_ref()];
-        for (index, galley) in galleys.into_iter().enumerate() {
+        let seen_at = ROW_PAD + self.status.size().x + ROW_GAP;
+        let galleys = [
+            (ROW_PAD, Some(&self.status)),
+            (seen_at, Some(&self.seen)),
+            (self.tail_offset(), self.tail.as_ref()),
+        ];
+        for (x, galley) in galleys {
             let Some(galley) = galley else {
                 continue;
             };
             let y = rect.center().y - galley.size().y / 2.0;
-            painter.galley(egui::pos2(x, y), galley.clone(), egui::Color32::PLACEHOLDER);
-            let used = if index == 1 {
-                self.seen_slot
-            } else {
-                galley.size().x
-            };
-            x += used + ROW_GAP;
+            painter.galley(
+                egui::pos2(rect.left() + x, y),
+                galley.clone(),
+                egui::Color32::PLACEHOLDER,
+            );
         }
     }
 }
