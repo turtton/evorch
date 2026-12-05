@@ -141,6 +141,7 @@ fn dir() -> (tempfile::TempDir, RunDir) {
 
 fn binding(session: &str, pending: &[&str]) -> Binding {
     Binding {
+        awaiting: None,
         format: store::BINDING_FORMAT,
         run_id: "run-1".into(),
         profile: "sdk".into(),
@@ -1193,4 +1194,349 @@ fn a_record_of_the_previous_format_is_another_format_not_a_broken_one() {
         neighbour.read_intent().unwrap(),
         Some(intent(false, tree()))
     );
+}
+
+fn awaiting(sent: bool) -> Awaiting {
+    let (before, after) = conversations();
+    Awaiting {
+        key: key_over(&before, &after),
+        tree: tree(),
+        sent,
+    }
+}
+
+fn awaiting_binding(session: &str, awaiting: Option<Awaiting>) -> Binding {
+    let mut record = named(session, "boundary-1", "checkpoint-1");
+    record.awaiting = awaiting;
+    record
+}
+
+fn committed_intent(old_pending: &[String], resumable: bool, unsent: bool) -> Intent {
+    let (before, after) = conversations();
+    Intent::new(
+        "run-1",
+        "boundary-1",
+        key_over(&before, &after),
+        Some(("old-session", old_pending, resumable)),
+        tree(),
+        unsent,
+    )
+}
+
+// Given: the record of a boundary whose old session was stopped (with a call waiting, or
+//        resumable after a completed turn) and a request whose conversation starts from the
+//        boundary's projection, i.e. after the host committed the checkpoint
+// When: the request is settled, once for the agreeing facts and once for each single difference
+// Then: only the agreeing facts complete the boundary as committed, and the expected results are
+//       written out from the fixture: a changed projection, another session, other pending
+//       calls and an unsent record are not committed; a running tree refuses; the record is
+//       never removed by the settling
+#[test]
+fn a_committed_boundary_is_completed_only_when_every_fact_agrees() {
+    let gone = Table::default();
+    let (_, after) = conversations();
+    let changed = vec![text(Role::User, "checkpoint and another input")];
+    let waiting_record = binding("old-session", &["call-1"]);
+    let completed_record = binding("old-session", &[]);
+    let other_session = binding("another-session", &["call-1"]);
+    let other_pending = binding("old-session", &["call-2"]);
+    let running = Table::default().running(INNER.pid, INNER.start);
+    let waiting = ["call-1".to_owned()];
+    #[derive(Debug, PartialEq)]
+    enum Out {
+        Committed,
+        Held,
+        Dropped,
+        Refused,
+    }
+    type Case<'a> = (&'a str, Intent, &'a [Message], &'a Binding, &'a Table, Out);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "a killed session with a call waiting",
+            committed_intent(&waiting, false, false),
+            &after,
+            &waiting_record,
+            &gone,
+            Out::Committed,
+        ),
+        (
+            "a completed session that could have been resumed",
+            committed_intent(&[], true, false),
+            &after,
+            &completed_record,
+            &gone,
+            Out::Committed,
+        ),
+        (
+            "changed projection, killed",
+            committed_intent(&waiting, false, false),
+            &changed,
+            &waiting_record,
+            &gone,
+            Out::Held,
+        ),
+        (
+            "changed projection, completed",
+            committed_intent(&[], true, false),
+            &changed,
+            &completed_record,
+            &gone,
+            Out::Dropped,
+        ),
+        (
+            "another session",
+            committed_intent(&waiting, false, false),
+            &after,
+            &other_session,
+            &gone,
+            Out::Held,
+        ),
+        (
+            "other pending calls",
+            committed_intent(&waiting, false, false),
+            &after,
+            &other_pending,
+            &gone,
+            Out::Held,
+        ),
+        (
+            "a boundary reclaimed unsent",
+            committed_intent(&[], false, true),
+            &after,
+            &completed_record,
+            &gone,
+            Out::Held,
+        ),
+        (
+            "tree running",
+            committed_intent(&waiting, false, false),
+            &after,
+            &waiting_record,
+            &running,
+            Out::Refused,
+        ),
+    ];
+    for (name, stored, conversation, record, table, expected) in cases {
+        let (_temp, run) = dir();
+        run.write_intent(&stored).unwrap();
+        let settled = settle(
+            &run,
+            Some(record),
+            table,
+            &Purpose::Request {
+                after: &refs(conversation),
+            },
+        );
+        let seen = match &settled {
+            Ok(Settled::Committed(intent)) => {
+                assert_eq!(**intent, stored, "{name}: the record itself");
+                Out::Committed
+            }
+            Ok(Settled::Dropped) => Out::Dropped,
+            Ok(Settled::Held(_) | Settled::Clear) => Out::Held,
+            Err(IntentRefusal::Held { .. } | IntentRefusal::Mismatch { .. }) => Out::Held,
+            Err(IntentRefusal::TreeStillRunning(_)) => Out::Refused,
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(seen, expected, "{name}");
+        let left = run.read_intent().unwrap();
+        if matches!(expected, Out::Dropped) {
+            assert_eq!(left, None, "{name}: a record not committed is dropped");
+        } else {
+            assert_eq!(left, Some(stored), "{name}: the record stays");
+        }
+    }
+}
+
+// Given: a run's session record that names a session awaiting the boundary's first request,
+//        and, in turn, one difference at a time: no record, another session, another awaited
+//        boundary, an awaited tree that differs, a send already started, a record that awaits
+//        nothing, and a directory in the way of the write
+// When: the start of B's send is recorded
+// Then: only the agreeing record is rewritten, with the same fields and the send marked as
+//       started (the expectation built from the fixture, whole); every other case is refused
+//       with its own typed reason and the record on disk is exactly what it was
+#[test]
+fn the_start_of_b_is_recorded_before_anything_is_sent_and_only_over_the_agreeing_record() {
+    let expected_record = |sent: bool| awaiting_binding("session-b", Some(awaiting(sent)));
+    let (_temp, run) = dir();
+    run.write(&expected_record(false)).unwrap();
+    begin_first_request(&run, "session-b", &awaiting(false)).unwrap();
+    assert_eq!(run.read().unwrap(), Some(expected_record(true)));
+    assert!(
+        !run.0.join("binding.json.tmp").exists(),
+        "no temporary file is left"
+    );
+
+    let mut other_tree = awaiting(false);
+    other_tree.tree.members.push(Proc { pid: 999, start: 9 });
+    let mut other_key = awaiting(false);
+    other_key.key = {
+        let (before, _) = conversations();
+        key_over(&before, &[text(Role::User, "another projection")])
+    };
+    enum Disk {
+        None,
+        Record(Binding),
+        Blocked(Binding),
+    }
+    type Case = (&'static str, Disk, &'static str, Awaiting);
+    let cases: Vec<Case> = vec![
+        ("no record", Disk::None, "session-b", awaiting(false)),
+        (
+            "another session",
+            Disk::Record(expected_record(false)),
+            "session-c",
+            awaiting(false),
+        ),
+        (
+            "another boundary",
+            Disk::Record(expected_record(false)),
+            "session-b",
+            other_key,
+        ),
+        (
+            "another tree",
+            Disk::Record(expected_record(false)),
+            "session-b",
+            other_tree,
+        ),
+        (
+            "already started",
+            Disk::Record(expected_record(true)),
+            "session-b",
+            awaiting(false),
+        ),
+        (
+            "awaits nothing",
+            Disk::Record(awaiting_binding("session-b", None)),
+            "session-b",
+            awaiting(false),
+        ),
+        (
+            "a directory in the way",
+            Disk::Blocked(expected_record(false)),
+            "session-b",
+            awaiting(false),
+        ),
+    ];
+    for (name, disk, session, wanted) in cases {
+        let (_temp, run) = dir();
+        let before = match &disk {
+            Disk::None => None,
+            Disk::Record(record) | Disk::Blocked(record) => {
+                run.write(record).unwrap();
+                Some(record.clone())
+            }
+        };
+        if matches!(disk, Disk::Blocked(_)) {
+            std::fs::create_dir(run.0.join("binding.json.tmp")).unwrap();
+        }
+        let result = begin_first_request(&run, session, &wanted);
+        match name {
+            "a directory in the way" => {
+                assert!(matches!(result, Err(IntentRefusal::NotSaved(_))), "{name}");
+            }
+            _ => assert!(
+                matches!(result, Err(IntentRefusal::Mismatch { .. })),
+                "{name}"
+            ),
+        }
+        assert_eq!(
+            run.read().unwrap(),
+            before,
+            "{name}: the record is as it was"
+        );
+    }
+}
+
+// Given: a session that awaited the boundary's first request and was found again after a restart
+// When: it is decided whether a new session may be started for the same boundary
+// Then: only a tree seen gone and a conversation that starts from the recorded projection allow
+//       it; a running or unobservable tree, an unrecorded tree and another projection are each
+//       refused with their own typed reason
+#[test]
+fn an_awaiting_session_is_started_again_only_over_a_tree_seen_gone_for_the_same_projection() {
+    let gone = Table::default();
+    let (_, after) = conversations();
+    let changed = vec![text(Role::User, "checkpoint and another input")];
+    let running = Table::default().running(INIT.pid, INIT.start);
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    assert_eq!(
+        restart_awaiting(&awaiting(false), &gone, &refs(&after)),
+        Ok(())
+    );
+    assert_eq!(
+        restart_awaiting(&awaiting(false), &running, &refs(&after)),
+        Err(IntentRefusal::TreeStillRunning(vec![INIT]))
+    );
+    assert!(matches!(
+        restart_awaiting(&awaiting(false), &blind, &refs(&after)),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
+    let mut unrecorded = awaiting(false);
+    unrecorded.tree = TreeRecord::of(None);
+    assert_eq!(
+        restart_awaiting(&unrecorded, &gone, &refs(&after)),
+        Err(IntentRefusal::TreeUnrecorded)
+    );
+    assert!(matches!(
+        restart_awaiting(&awaiting(false), &gone, &refs(&changed)),
+        Err(IntentRefusal::Mismatch { .. })
+    ));
+}
+
+// Given: a run whose session record names a session that awaits the boundary's first request
+//        (not started, and started), and a run directory
+// When: the run's next request goes to a destination that is not the SDK backend
+// Then: with the tree seen gone and B not started, the directory is removed and the record of
+//       the boundary is returned (built from the fixture); while the tree runs or cannot be
+//       observed nothing is removed; with B started the run is refused as an unknown outcome
+//       and nothing is removed
+#[test]
+fn closing_a_session_that_awaits_its_first_request_never_closes_over_a_started_send() {
+    let blind = Table {
+        unlistable: Some("no /proc".into()),
+        ..Table::default()
+    };
+    let running = Table::default().running(INIT.pid, INIT.start);
+    for (name, table) in [("running", &running), ("unobservable", &blind)] {
+        let (_temp, run) = dir();
+        let record = awaiting_binding("session-b", Some(awaiting(false)));
+        run.write(&record).unwrap();
+        assert!(close_unsent(&run, table).is_err(), "{name}");
+        assert_eq!(run.read().unwrap(), Some(record), "{name}: nothing removed");
+    }
+    let (_temp, run) = dir();
+    let record = awaiting_binding("session-b", Some(awaiting(true)));
+    run.write(&record).unwrap();
+    assert_eq!(
+        close_unsent(&run, &Table::default()),
+        Err(IntentRefusal::FirstRequestUnknown {
+            boundary_id: "boundary-1".into(),
+            checkpoint: "checkpoint-1".into(),
+        })
+    );
+    assert_eq!(run.read().unwrap(), Some(record), "a started send is kept");
+
+    let (_temp, run) = dir();
+    run.write(&awaiting_binding("session-b", Some(awaiting(false))))
+        .unwrap();
+    let (before, after) = conversations();
+    let expected = Intent::new(
+        "run-1",
+        "boundary-1",
+        key_over(&before, &after),
+        Some(("session-b", &[], false)),
+        tree(),
+        true,
+    );
+    assert_eq!(
+        close_unsent(&run, &Table::default()).unwrap(),
+        Some(expected)
+    );
+    assert!(!run.0.exists(), "the run's directory is gone");
 }

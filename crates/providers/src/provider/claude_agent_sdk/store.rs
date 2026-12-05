@@ -131,6 +131,12 @@ pub(super) struct Binding {
     /// without one has its copy in the run's own `config/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    /// The session took the run over at a summary boundary and holds no history yet: it has not
+    /// been sent the boundary's first request, or that send had started (see [`Awaiting`]). Saved
+    /// in the write that names the session and cleared by the first save after its answer; a
+    /// record without one (every record before this field) is read as awaiting nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<super::intent::Awaiting>,
 }
 
 /// How a session was continued across a boundary.
@@ -239,6 +245,12 @@ pub(super) enum Cause {
     /// Calls of the last step have no result on the host (or only some): the host's
     /// outcome-unknown handling owns them.
     OutcomeUnknown,
+    /// The boundary's first request had started when the core stopped, and nothing says whether
+    /// the model received it.
+    FirstRequestUnknown,
+    /// The record names a session that was started for the boundary's first request and not
+    /// sent it: it is started again by the request itself, never resumed.
+    AwaitingFirstRequest,
     /// The host's results do not line up with the batch the record names.
     BatchMismatch(BatchFault),
     /// No unanswered call and no confirmed SDK position either: nothing explains it.
@@ -361,6 +373,7 @@ const RECOVER_NEW_RUN: &str = "this run cannot continue on the Claude Agent SDK 
 const RECOVER_VERSION: &str = "run it under the build and bundle that started it, or start a new run or thread; no session is handed to another version or account.";
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
+const RECOVER_FIRST_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. The checkpoint stays committed and no tool was run again.";
 const RECOVER_COMPLETED: &str = "no summary continuation is connected in this build.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
@@ -460,7 +473,15 @@ impl Binding {
         evidence: &Evidence<'_>,
         transcript: impl FnOnce() -> Transcript,
     ) -> Result<Resume, Refusal> {
-        self.check_ownership(now)?;
+        self.check_ownership(now.run_id, now.own_pid, now.holder_alive)?;
+        if let Some(awaiting) = self.awaiting.as_ref() {
+            // A session that awaits the boundary's first request holds no history to resume.
+            return Err(if awaiting.sent {
+                self.first_request_unknown(awaiting)
+            } else {
+                self.awaiting_first_request(awaiting)
+            });
+        }
         let contents: Vec<String> = evidence
             .conversation
             .iter()
@@ -527,29 +548,31 @@ impl Binding {
 
     /// Whose record this is, and whether another core still owns it. Nothing else can be
     /// trusted when this fails, so it ends the judgement at once.
-    fn check_ownership(&self, now: &Current<'_>) -> Result<(), Refusal> {
+    fn check_ownership(
+        &self,
+        run_id: &str,
+        own_pid: u32,
+        holder_alive: &(dyn Fn(u32) -> bool + Sync),
+    ) -> Result<(), Refusal> {
         let run = &self.run_id;
         if self.format != BINDING_FORMAT {
             return Err(refuse(
                 Cause::OtherFormat,
                 format!(
                     "The session record of {} has format {}, this build reads {BINDING_FORMAT}.",
-                    now.run_id, self.format
+                    run_id, self.format
                 ),
                 RECOVER_VERSION,
             ));
         }
-        if *run != now.run_id {
+        if run != run_id {
             return Err(refuse(
                 Cause::OtherRun,
-                format!(
-                    "The session record belongs to {run}, not to {}.",
-                    now.run_id
-                ),
+                format!("The session record belongs to {run}, not to {}.", run_id),
                 RECOVER_NEW_RUN,
             ));
         }
-        if self.holder != 0 && self.holder != now.own_pid && (now.holder_alive)(self.holder) {
+        if self.holder != 0 && self.holder != own_pid && holder_alive(self.holder) {
             return Err(refuse(
                 Cause::ForeignHolder,
                 format!(
@@ -619,6 +642,51 @@ impl Binding {
             ));
         }
         found
+    }
+
+    /// A record whose session awaits the boundary's first request: whose it is, and whether
+    /// that request had started. A session that was not sent it holds no history and is started
+    /// again (the caller's); one whose send had started has an unknown outcome and is refused.
+    /// The target the next request has is the request's own: profile, account and settings may
+    /// have changed since, and that is not a reason to refuse here.
+    ///
+    /// # Errors
+    /// Another core owns the record, or the first request had started.
+    pub(super) fn judge_awaiting(
+        &self,
+        own_pid: u32,
+        holder_alive: &(dyn Fn(u32) -> bool + Sync),
+    ) -> Result<Option<super::intent::Awaiting>, Refusal> {
+        let Some(awaiting) = self.awaiting.clone() else {
+            return Ok(None);
+        };
+        self.check_ownership(&self.run_id, own_pid, holder_alive)?;
+        if awaiting.sent {
+            return Err(self.first_request_unknown(&awaiting));
+        }
+        Ok(Some(awaiting))
+    }
+
+    fn first_request_unknown(&self, awaiting: &super::intent::Awaiting) -> Refusal {
+        refuse(
+            Cause::FirstRequestUnknown,
+            format!(
+                "{} stopped after the first request of its summary boundary (checkpoint {}) had started; nothing proves whether the model received it, so it is not sent again, to this session or to another.",
+                self.run_id, awaiting.key.checkpoint
+            ),
+            RECOVER_FIRST_REQUEST,
+        )
+    }
+
+    fn awaiting_first_request(&self, awaiting: &super::intent::Awaiting) -> Refusal {
+        refuse(
+            Cause::AwaitingFirstRequest,
+            format!(
+                "{} has a session that was started for its summary boundary (checkpoint {}) and holds no history; it is not resumed.",
+                self.run_id, awaiting.key.checkpoint
+            ),
+            RECOVER_FIRST_REQUEST,
+        )
     }
 
     fn outcome_unknown(&self) -> Refusal {
@@ -1015,6 +1083,20 @@ impl RunDir {
         std::fs::rename(&tmp, self.0.join(BINDING_FILE))
     }
 
+    /// Replaces the record atomically and durably: a reader sees the old record or the new one,
+    /// and a crash that follows this write finds it on disk. For a record whose absence after a
+    /// crash would make the next start unsafe (a first request about to be written).
+    pub(super) fn write_durable(&self, binding: &Binding) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let tmp = self.0.join(format!("{BINDING_FILE}.tmp"));
+        let bytes = serde_json::to_vec_pretty(binding).map_err(std::io::Error::other)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, self.0.join(BINDING_FILE))?;
+        std::fs::File::open(&self.0)?.sync_all()
+    }
+
     /// Removes the copy and the record. A missing directory is already done.
     pub(super) fn remove(&self) -> std::io::Result<()> {
         match std::fs::remove_dir_all(&self.0) {
@@ -1321,6 +1403,7 @@ mod tests {
             holder: 0,
             transition: None,
             home: None,
+            awaiting: None,
         }
     }
 
@@ -2012,6 +2095,59 @@ mod tests {
         assert_eq!(cause(judge_plain(&other, conversation)), Cause::OtherRun);
     }
 
+    // Given: a record whose session awaits the boundary's first request, not started and
+    //        started, held by a live foreign core in one case
+    // When: it is judged for a resume, and for the restart of the awaiting session
+    // Then: it is never resumed: a started send is its own cause (the outcome is unknown, the
+    //       owner's check comes first), a send not started is its own cause, a record of the
+    //       restart's own judgement is returned only for the one not started, and a live
+    //       foreign owner ends every judgement first
+    #[test]
+    fn a_session_that_awaits_its_first_request_is_never_resumed() {
+        let v = versions();
+        let conversation = &history()[..2];
+        let awaiting = |sent: bool| crate::provider::claude_agent_sdk::intent::Awaiting {
+            key: crate::provider::claude_agent_sdk::intent::IntentKey::of("ckpt", &[], &[]),
+            tree: crate::provider::claude_agent_sdk::intent::TreeRecord::of(None),
+            sent,
+        };
+        let record = |sent: bool| Binding {
+            awaiting: Some(awaiting(sent)),
+            ..settled()
+        };
+        assert_eq!(
+            cause(judge_plain(&record(true), conversation)),
+            Cause::FirstRequestUnknown
+        );
+        assert_eq!(
+            cause(judge_plain(&record(false), conversation)),
+            Cause::AwaitingFirstRequest
+        );
+        let alive = |pid: u32| pid == 77;
+        let foreign = Binding {
+            holder: 77,
+            ..record(true)
+        };
+        assert_eq!(
+            cause(judged(
+                &foreign,
+                &now(&v, &alive),
+                conversation,
+                None,
+                Transcript::Found(confirmed())
+            )),
+            Cause::ForeignHolder
+        );
+        assert_eq!(
+            record(false).judge_awaiting(10, &|_| false).unwrap(),
+            Some(awaiting(false))
+        );
+        assert_eq!(settled().judge_awaiting(10, &|_| false).unwrap(), None);
+        let refused = record(true).judge_awaiting(10, &|_| false).unwrap_err();
+        assert_eq!(refused.cause, Cause::FirstRequestUnknown);
+        let refused = foreign.judge_awaiting(10, &alive).unwrap_err();
+        assert_eq!(refused.cause, Cause::ForeignHolder);
+    }
     // Given: a record the host history has fallen behind, and one it no longer matches
     // When: each is judged
     // Then: each is its own cause

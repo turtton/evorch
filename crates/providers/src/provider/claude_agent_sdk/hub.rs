@@ -198,7 +198,11 @@ pub(super) struct RunSession {
     /// Set for a session that took the run over at a summary boundary and has not been sent
     /// its first request (B): the boundary's identity, which is all that a reclaim needs to
     /// keep the same boundary on another session. Cleared when B begins to be written.
-    pub unsent: Option<IntentKey>,
+    pub unsent: Option<intent::Awaiting>,
+    /// The same record once B's send was started (durably recorded, see
+    /// [`Self::begin_first_request`]), until its answer is confirmed: what a save in between
+    /// still says of the session.
+    pub started: Option<intent::Awaiting>,
 }
 
 impl RunSession {
@@ -223,6 +227,7 @@ impl RunSession {
             confirmed: None,
             transition: None,
             unsent: None,
+            started: None,
         }
     }
 
@@ -293,7 +298,30 @@ impl RunSession {
             holder,
             transition: self.transition.clone(),
             home: self.adopted.then(|| identity.session_id.clone()),
+            awaiting: self.unsent.clone().or_else(|| self.started.clone()),
         }
+    }
+
+    /// The start of B's send, for a session that has not been sent the boundary's first request:
+    /// the session record is made to say so durably (see [`intent::begin_first_request`]) before
+    /// anything is written to the session. Returns the boundary's key, or `None` for a session
+    /// that awaits nothing (an ordinary request).
+    ///
+    /// # Errors
+    /// The record could not be made: nothing was written, and the session still awaits the
+    /// request.
+    pub(super) fn begin_first_request(
+        &mut self,
+    ) -> Result<Option<IntentKey>, intent::IntentRefusal> {
+        let Some(awaiting) = self.unsent.as_ref() else {
+            return Ok(None);
+        };
+        intent::begin_first_request(self.record_dir(), &self.identity.session_id, awaiting)?;
+        let mut started = self.unsent.take().expect("checked above");
+        started.sent = true;
+        let key = started.key.clone();
+        self.started = Some(started);
+        Ok(Some(key))
     }
 
     /// Kill-first retirement of the old session at a summary boundary: its input is closed,
@@ -646,17 +674,44 @@ pub(super) fn take_over(
         replaced: replaced.session_id.clone(),
         checkpoint: Some(checkpoint.to_owned()),
     });
+    // The checkpoint is committed, so a failure from here on leaves the record of the boundary as
+    // it is (see `IntentGuard::keep_committed`): the run goes on by completing it.
+    let awaiting = match key {
+        Some(key) => match session.take_tree(&LinuxProc) {
+            Ok(tree) => Some(intent::Awaiting {
+                key,
+                tree,
+                sent: false,
+            }),
+            Err(refusal) => {
+                if let Some(guard) = intent {
+                    guard.keep_committed();
+                }
+                return Err(AdoptError {
+                    run_id,
+                    detail: format!(
+                        "the new session's processes cannot be recorded, so it is not made the run's: {refusal}"
+                    ),
+                });
+            }
+        },
+        None => None,
+    };
     session.adopted = true;
+    session.unsent = awaiting;
     let binding = session.binding(std::process::id());
-    if let Err(error) = session.record_dir().write(&binding) {
+    if let Err(error) = session.record_dir().write_durable(&binding) {
         // Disposable again: it never held the run.
         session.adopted = false;
+        session.unsent = None;
+        if let Some(guard) = intent {
+            guard.keep_committed();
+        }
         return Err(AdoptError {
             run_id,
             detail: format!("the session record could not be saved: {error}"),
         });
     }
-    session.unsent = key;
     if let Some(own) = session.staged_for.as_ref()
         && let Err(error) = super::client::clear_stage_root(own, Some(&session_id))
     {
@@ -819,6 +874,10 @@ pub struct ClosedBoundary {
 pub enum CloseError {
     #[error("{run_id} has a request in flight on its SDK session")]
     Busy { run_id: String },
+    #[error(
+        "the first request of the summary boundary (checkpoint {checkpoint}) of {run_id} had started when the core stopped, and nothing proves whether the model received it: it is not sent again, and the run does not move on"
+    )]
+    FirstRequestUnknown { run_id: String, checkpoint: String },
     #[error("the SDK boundary of {run_id} could not be closed: {source}")]
     Failed {
         run_id: String,
@@ -848,7 +907,7 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
     })?;
     let mut reclaimed = None;
     if let Taken::Session(session) = taken {
-        let Some(key) = session.unsent.clone() else {
+        let Some(key) = session.unsent.as_ref().map(|awaiting| awaiting.key.clone()) else {
             reservation.put(session);
             return Ok(None);
         };
@@ -858,8 +917,16 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
             .await
             .map_err(|error| failed(Box::new(error)))?;
     }
-    let closed = intent::close_unsent(&host.run_dir(run_id), &LinuxProc)
-        .map_err(|error| failed(Box::new(error)))?;
+    let closed =
+        intent::close_unsent(&host.run_dir(run_id), &LinuxProc).map_err(|error| match error {
+            intent::IntentRefusal::FirstRequestUnknown { checkpoint, .. } => {
+                CloseError::FirstRequestUnknown {
+                    run_id: run_id.to_owned(),
+                    checkpoint,
+                }
+            }
+            other => failed(Box::new(other)),
+        })?;
     drop(reservation);
     Ok(closed.map(|intent| ClosedBoundary {
         boundary_id: intent.boundary_id,
@@ -1013,6 +1080,10 @@ pub struct UnsentBoundary {
 pub enum UnsentError {
     #[error("{run_id} has a request in flight on its SDK session")]
     Busy { run_id: String },
+    #[error(
+        "the first request of the summary boundary (checkpoint {checkpoint}) of {run_id} had started when the core stopped, and nothing proves whether the model received it: it is not sent again, and the run does not move on"
+    )]
+    FirstRequestUnknown { run_id: String, checkpoint: String },
     #[error("the SDK boundary record of {run_id} could not be read: {source}")]
     Unreadable {
         run_id: String,
@@ -1027,6 +1098,16 @@ impl PartialEq for UnsentError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Busy { run_id: left }, Self::Busy { run_id: right }) => left == right,
+            (
+                Self::FirstRequestUnknown {
+                    run_id: left,
+                    checkpoint: left_checkpoint,
+                },
+                Self::FirstRequestUnknown {
+                    run_id: right,
+                    checkpoint: right_checkpoint,
+                },
+            ) => left == right && left_checkpoint == right_checkpoint,
             (
                 Self::Unreadable {
                     run_id: left,
@@ -1058,13 +1139,13 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
                 });
             }
             Some(Slot::Idle(session)) => {
-                return Ok(session.unsent.as_ref().map(|key| UnsentBoundary {
+                return Ok(session.unsent.as_ref().map(|awaiting| UnsentBoundary {
                     boundary_id: session
                         .transition
                         .as_ref()
                         .map(|transition| transition.boundary_id.clone())
                         .unwrap_or_default(),
-                    checkpoint: key.checkpoint.clone(),
+                    checkpoint: awaiting.key.checkpoint.clone(),
                 }));
             }
             None => {}
@@ -1081,8 +1162,27 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
         run_id: run_id.to_owned(),
         source: Box::new(error),
     })?;
-    Ok(record.map(|intent| UnsentBoundary {
-        boundary_id: intent.boundary_id,
-        checkpoint: intent.key.checkpoint,
+    if let Some(intent) = record {
+        return Ok(Some(UnsentBoundary {
+            boundary_id: intent.boundary_id,
+            checkpoint: intent.key.checkpoint,
+        }));
+    }
+    let unreadable = |error: intent::IntentRefusal| UnsentError::Unreadable {
+        run_id: run_id.to_owned(),
+        source: Box::new(error),
+    };
+    let Some((boundary_id, awaiting)) = intent::awaiting_of(&run_dir).map_err(unreadable)? else {
+        return Ok(None);
+    };
+    if awaiting.sent {
+        return Err(UnsentError::FirstRequestUnknown {
+            run_id: run_id.to_owned(),
+            checkpoint: awaiting.key.checkpoint,
+        });
+    }
+    Ok(Some(UnsentBoundary {
+        boundary_id,
+        checkpoint: awaiting.key.checkpoint,
     }))
 }
