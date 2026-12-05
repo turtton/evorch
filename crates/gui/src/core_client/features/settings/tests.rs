@@ -3665,6 +3665,46 @@ fn a_limit_of_a_read_only_provider_saves_against_the_revision_it_was_opened_from
     assert_eq!(limit_save(&sent[0]).expected_revision, revision('b'));
 }
 
+#[test]
+fn an_equivalent_leading_zero_request_limit_is_not_dirty() {
+    let mut screen = loaded_with_read_only_limit();
+    type_limit(&mut screen, "03");
+
+    assert!(
+        screen
+            .get_by_label("Save limit")
+            .accesskit_node()
+            .is_disabled(),
+        "a numerically unchanged limit has nothing to save"
+    );
+    assert!(
+        screen
+            .get_by_label("Discard limit")
+            .accesskit_node()
+            .is_disabled(),
+        "a numerically unchanged limit has nothing to discard"
+    );
+    assert!(
+        !screen
+            .get_by_role_and_label(Role::Button, "other")
+            .accesskit_node()
+            .is_disabled(),
+        "an equivalent value does not block provider selection"
+    );
+
+    let feature = screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .expect("the settings feature");
+    feature.request_close();
+    assert!(!feature.confirm_close);
+    assert!(
+        feature.modal.is_none(),
+        "an equivalent value closes at once"
+    );
+}
+
 // Given: a limit typed into the field of a read-only provider and not saved
 // When: another provider is chosen, the modal is closed, and the text is discarded
 // Then: the list stays on the provider and the close asks first, as for an edited form; after

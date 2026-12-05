@@ -26,7 +26,16 @@ pub(super) struct LimitEdit {
 impl LimitEdit {
     /// Whether something was typed and not saved.
     pub(super) fn dirty(&self) -> bool {
-        !self.written && self.text.trim() != self.opened.trim()
+        if self.written {
+            return false;
+        }
+        match (
+            parse_request_limit(&self.text),
+            parse_request_limit(&self.opened),
+        ) {
+            (Ok(current), Ok(opened)) => current != opened,
+            _ => self.text.trim() != self.opened.trim(),
+        }
     }
 }
 

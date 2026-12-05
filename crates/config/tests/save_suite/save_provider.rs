@@ -922,6 +922,14 @@ fn write_drop_in(dir: &Path, text: &str) {
     std::fs::write(drop_ins.join("limit.toml"), text).unwrap();
 }
 
+fn write_explicit_limit_file(dir: &Path, text: &str) {
+    let main = dir.join(".agents/evorch/config.toml");
+    let current = std::fs::read_to_string(&main).unwrap();
+    let include = "include = [\"limits.toml\"]\n";
+    std::fs::write(&main, format!("{include}{current}")).unwrap();
+    std::fs::write(main.parent().unwrap().join("limits.toml"), text).unwrap();
+}
+
 /// Every way of saving a provider named `work` from the settings screen, as the host calls it.
 fn save_work_of_every_kind(
     context: &config::LayeredSaveContext<'_>,
@@ -1020,6 +1028,70 @@ fn a_limit_that_a_drop_in_defines_is_not_copied_and_not_changed_for_any_kind() {
         }
         assert_eq!(limit_of(tmp.path(), "work"), Some(2), "{kind}");
     }
+}
+
+#[test]
+fn an_explicit_include_refuses_changes_removals_and_renames_of_its_request_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let options = layered_options(tmp.path());
+    let plain = config::LayeredSaveContext::new(&options);
+    save_work_of_every_kind(&plain, &path, "openai-compatible").unwrap();
+    write_explicit_limit_file(tmp.path(), LIMIT_DROP_IN);
+    assert_eq!(limit_of(tmp.path(), "work"), Some(2));
+
+    let before = std::fs::read(&path).unwrap();
+    for limit in [std::num::NonZeroU32::new(9), None] {
+        let context = config::LayeredSaveContext::new(&options).with_max_concurrent_requests(limit);
+        let error = save_work_of_every_kind(&context, &path, "openai-compatible")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("providers.work.max_concurrent_requests")
+                && error.contains("limits.toml"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    let effective = config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(2));
+    let error = save_work_as(&effective, &path, "openai-compatible", "renamed")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("providers.work.max_concurrent_requests") && error.contains("limits.toml"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn an_unincluded_config_d_file_does_not_refuse_a_request_limit_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let options = layered_options(tmp.path());
+    let plain = config::LayeredSaveContext::new(&options);
+    save_work_of_every_kind(&plain, &path, "openai-compatible").unwrap();
+
+    let drop_ins = path.parent().unwrap().join("config.d");
+    std::fs::create_dir_all(&drop_ins).unwrap();
+    let ignored = drop_ins.join("limit.toml");
+    std::fs::write(&ignored, LIMIT_DROP_IN).unwrap();
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("include = "),
+        "the main file does not include config.d"
+    );
+
+    config::LayeredSaveContext::new(&options)
+        .save_provider_request_limit(&path, "work", std::num::NonZeroU32::new(4))
+        .expect("an unreferenced config.d file is not a conflicting layer");
+    assert_eq!(limit_of(tmp.path(), "work"), Some(4));
+    assert_eq!(std::fs::read_to_string(ignored).unwrap(), LIMIT_DROP_IN);
 }
 
 // Given: a provider whose file has a limit of its own that no other layer defines
