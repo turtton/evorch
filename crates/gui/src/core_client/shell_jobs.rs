@@ -177,13 +177,25 @@ fn seen(duration: Option<Duration>) -> String {
 }
 const ROW_PAD: f32 = 4.0;
 const ROW_GAP: f32 = 8.0;
+/// The narrowest gap between the columns of a running row, which gives way to the room its
+/// handle needs.
+const ROW_GAP_MIN: f32 = 2.0;
 /// A list row laid out for one width. The status and the observed time are whole, never cut;
-/// only what is left of the width goes to the handle and the command, which are elided.
+/// only what is left of the width goes to the handle and the command, the command first. A row
+/// that is not running reads status, time, then handle and command, the time as long as it is.
+/// A running row reads status, then handle and command, then the time at the right edge: the
+/// time keeps growing, so it is given room for the widest form it has before ten days, and the
+/// handle and command stay where they are as it does. A width that cannot give that room and a
+/// handle with it takes the room from the gaps and then from the time's spare room, never from
+/// the time that is shown.
 struct Row {
     status: std::sync::Arc<egui::Galley>,
     seen: std::sync::Arc<egui::Galley>,
-    /// The width the observed time is given; the command starts after it.
+    /// The width the observed time is given.
     seen_slot: f32,
+    /// The gap between the columns.
+    gap: f32,
+    running: bool,
     tail: Option<std::sync::Arc<egui::Galley>>,
     label: String,
 }
@@ -207,9 +219,8 @@ impl Row {
         };
         let status = layout(status, status_color(tone));
         let seen = layout(seen, text_color);
-        // A running job's time keeps growing: it is given room for the widest form it has
-        // before ten days, so the command beside it stays where it is.
-        let seen_slot = if job.state == ShellJobState::Running {
+        let running = job.state == ShellJobState::Running;
+        let (seen_slot, gap) = if running {
             let widest = crate::theme::text::widest_number_width(
                 ctx,
                 font,
@@ -220,11 +231,16 @@ impl Row {
                     "seen #d ##h ##m",
                 ],
             );
-            widest.max(seen.size().x)
+            // What the handle needs to be told apart, with the mark that the command goes on.
+            let handle = layout(format!("{} · …", job.handle), text_color).size().x;
+            let room = width - 2.0 * ROW_PAD - status.size().x - handle;
+            let gap = ((room - widest) / 2.0).clamp(ROW_GAP_MIN, ROW_GAP);
+            let spare = (room - 2.0 * gap).max(0.0);
+            (widest.min(spare).max(seen.size().x), gap)
         } else {
-            seen.size().x
+            (seen.size().x, ROW_GAP)
         };
-        let left = width - 2.0 * ROW_PAD - status.size().x - seen_slot - 2.0 * ROW_GAP;
+        let left = width - 2.0 * ROW_PAD - status.size().x - seen_slot - 2.0 * gap;
         let tail = (left > 0.0).then(|| {
             let mut job = egui::text::LayoutJob::simple_singleline(tail, font.clone(), text_color);
             job.wrap = egui::text::TextWrapping::truncate_at_width(left);
@@ -234,40 +250,47 @@ impl Row {
             status,
             seen,
             seen_slot,
+            gap,
+            running,
             tail,
             label,
         }
     }
-    /// Where the command starts, from the left edge of the row.
+    /// Where the handle and the command start, from the left edge of the row.
     fn tail_offset(&self) -> f32 {
-        ROW_PAD + self.status.size().x + ROW_GAP + self.seen_slot + ROW_GAP
+        let after_status = ROW_PAD + self.status.size().x + self.gap;
+        if self.running {
+            after_status
+        } else {
+            after_status + self.seen_slot + self.gap
+        }
     }
     /// Width the status and time need, without the elided rest.
     #[cfg(test)]
     fn fixed_width(&self) -> f32 {
-        2.0 * ROW_PAD + self.status.size().x + self.seen_slot + 2.0 * ROW_GAP
+        2.0 * ROW_PAD + self.status.size().x + self.seen_slot + 2.0 * self.gap
     }
     fn height(&self) -> f32 {
         self.status.size().y
     }
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let painter = painter.with_clip_rect(rect);
-        let seen_at = ROW_PAD + self.status.size().x + ROW_GAP;
+        let seen_at = if self.running {
+            rect.right() - ROW_PAD - self.seen.size().x
+        } else {
+            rect.left() + ROW_PAD + self.status.size().x + self.gap
+        };
         let galleys = [
-            (ROW_PAD, Some(&self.status)),
+            (rect.left() + ROW_PAD, Some(&self.status)),
             (seen_at, Some(&self.seen)),
-            (self.tail_offset(), self.tail.as_ref()),
+            (rect.left() + self.tail_offset(), self.tail.as_ref()),
         ];
         for (x, galley) in galleys {
             let Some(galley) = galley else {
                 continue;
             };
             let y = rect.center().y - galley.size().y / 2.0;
-            painter.galley(
-                egui::pos2(rect.left() + x, y),
-                galley.clone(),
-                egui::Color32::PLACEHOLDER,
-            );
+            painter.galley(egui::pos2(x, y), galley.clone(), egui::Color32::PLACEHOLDER);
         }
     }
 }

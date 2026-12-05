@@ -402,14 +402,16 @@ fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut
         );
     }
 }
-// Given: a running job with a long command and a clock moved across the places where the
-//        observed time gains a digit or a unit
-// Then: the command starts at the same place and keeps the same room in a wide and in a narrow
-//       panel, and the status and the time stay whole; a job that is no longer running keeps its
-//       time right before the command
+// Given: a running job with a long command, a clock moved across the places where the observed
+//        time gains a digit or a unit (up to ten days), at the width of a wide and of a narrow
+//        (220 pt) panel, in the fonts egui brings and in the ones the app installs
+// Then: the handle and the command start at the same place and the row is as high at every
+//       time; the status and the time are whole, and neither the time nor the status overlaps
+//       the handle; while the time fits in what the width leaves it besides the handle, the
+//       command is elided at the same place too; a job that ended keeps its time right before
+//       the command
 #[test]
 fn a_running_rows_command_does_not_move_with_the_observed_time() {
-    use crate::theme::style::{ThemePreset, visuals_for};
     let (clock, now) = fake_clock();
     let start = *now.lock().unwrap();
     let mut catalog = JobCatalog::with_clock(clock);
@@ -432,30 +434,55 @@ fn a_running_rows_command_does_not_move_with_the_observed_time() {
         (86_400_000, "seen 1d"),
         (90_000_000, "seen 1d 1h"),
         (863_999_000, "seen 9d 23h 59m"),
+        (950_399_000, "seen 10d 23h 59m"),
     ];
     let thread = ThreadId::new("thread").unwrap();
     let catalog = std::sync::Arc::new(catalog);
     let mut moved = Vec::new();
-    for width in [460.0, 220.0] {
+    for (width, product) in [(460.0, false), (220.0, false), (460.0, true), (220.0, true)] {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(width, 300.0))
             .build_ui_state(
                 {
                     let catalog = catalog.clone();
                     let thread = thread.clone();
-                    move |ui, panel: &mut ShellJobsPanel| panel.render(ui, Some(&thread), &catalog)
+                    move |ui, panel: &mut ShellJobsPanel| {
+                        if product {
+                            crate::theme::install(ui.ctx());
+                        }
+                        panel.render(ui, Some(&thread), &catalog)
+                    }
                 },
                 ShellJobsPanel::default(),
             );
+        harness.run_steps(3);
         let ctx = harness.ctx.clone();
         let font = egui::TextStyle::Button.resolve(&ctx.global_style());
-        let visuals = visuals_for(ThemePreset::Graphite);
-        let palette = ThemePreset::Graphite.palette();
+        let palette = crate::theme::style::ThemePreset::Graphite.palette();
+        let visuals = crate::theme::style::visuals_for(crate::theme::style::ThemePreset::Graphite);
+        let layout = |view: &ShellJobView, duration, row_width| {
+            Row::layout(
+                &ctx,
+                &font,
+                &|tone| tone_color(&palette, &visuals, tone),
+                egui::Color32::WHITE,
+                view,
+                duration,
+                row_width,
+            )
+        };
+        // The width the list gives a row, as drawn.
+        let row_width = harness
+            .get_by_label_contains("running · seen")
+            .rect()
+            .width();
         let mut rows = Vec::new();
         for (ms, text) in times {
             *now.lock().unwrap() = start + Duration::from_millis(ms);
             harness.run();
-            if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+            if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR")
+                && !product
+            {
                 let name = format!("shell_panel_running_{width}_{}.png", text.replace(' ', "_"));
                 harness
                     .render()
@@ -463,50 +490,139 @@ fn a_running_rows_command_does_not_move_with_the_observed_time() {
                     .save(std::path::Path::new(&dir).join(name))
                     .unwrap();
             }
-            let row = Row::layout(
-                &ctx,
-                &font,
-                &|tone| tone_color(&palette, &visuals, tone),
-                egui::Color32::WHITE,
-                &live,
-                catalog.duration(&key),
-                width - 16.0,
-            );
+            let row = layout(&live, catalog.duration(&key), row_width);
             assert_eq!(row.seen.rows[0].row.text(), text);
-            assert!(
-                row.tail.is_some() && row.fixed_width() <= width - 16.0,
-                "{text}: status and time do not fit at {width}"
-            );
+            let seen_left = row_width - ROW_PAD - row.seen.size().x;
+            let status_right = ROW_PAD + row.status.size().x;
+            let tail_right = row.tail_offset() + row.tail.as_ref().map_or(0.0, |t| t.size().x);
+            let case = format!("width {width} (app fonts: {product}), {text}");
+            if status_right > row.tail_offset()
+                || tail_right > seen_left
+                || seen_left < status_right
+            {
+                moved.push(format!("{case}: the columns overlap or are cut"));
+            }
             rows.push((
                 text,
                 row.tail_offset(),
                 row.tail.as_ref().map(|tail| tail.size().x),
                 row.height(),
+                row.fixed_width() <= row_width,
+                row.seen_slot,
             ));
         }
         let first = rows[0];
         for row in &rows {
-            if (row.1, row.2, row.3) != (first.1, first.2, first.3) {
-                moved.push(format!("width {width}: at {} against {}", row.0, first.0));
+            if (row.1, row.3) != (first.1, first.3) {
+                moved.push(format!(
+                    "width {width} (app fonts: {product}): at {} the command starts at {} and the row is {} high, at {} {} and {}",
+                    row.0, row.1, row.3, first.0, first.1, first.3
+                ));
+            }
+            // The elision moves only once the time is wider than the room it was given.
+            let given = rows.iter().map(|r| r.5).fold(f32::MAX, f32::min);
+            if row.5 <= given && row.2 != first.2 {
+                moved.push(format!(
+                    "width {width} (app fonts: {product}): at {} the command is elided at {:?}, at {} at {:?}",
+                    row.0, row.2, first.0, first.2
+                ));
+            }
+            if !row.4 {
+                moved.push(format!(
+                    "width {width} (app fonts: {product}): at {} the status and time do not fit the row",
+                    row.0
+                ));
             }
         }
+
         let mut done = live.clone();
         done.state = ShellJobState::Completed;
-        let ended = Row::layout(
-            &ctx,
-            &font,
-            &|tone| tone_color(&palette, &visuals, tone),
-            egui::Color32::WHITE,
-            &done,
-            Some(Duration::from_millis(400)),
-            width - 16.0,
-        );
+        let ended = layout(&done, Some(Duration::from_millis(400)), row_width);
         assert!(
-            ended.seen_slot == ended.seen.size().x,
+            ended.seen_slot == ended.seen.size().x && !ended.running,
             "a job that ended is given no more room than its time takes"
         );
     }
     assert!(moved.is_empty(), "the command moved:\n{}", moved.join("\n"));
+}
+
+// Given: the 220 pt panel, in the fonts the app installs and in egui's, and two running jobs
+//        with the same long command whose handles differ in their last digit
+// Then: the handle of each is whole and tells the jobs apart in what the row draws (the
+//       command is what is elided), from a fraction of a second to a day and an hour (a job
+//       observed for days leaves the 220 pt row no room for the handle beside its time, which
+//       stays whole); the status and the time are whole
+#[test]
+fn in_a_narrow_panel_a_running_rows_handle_can_be_told_apart() {
+    for product in [false, true] {
+        let (clock, now) = fake_clock();
+        let start = *now.lock().unwrap();
+        let mut catalog = JobCatalog::with_clock(clock);
+        let command = "cargo build --workspace --all-targets --release && cargo test";
+        let mut views = Vec::new();
+        for (uid, handle) in [("a", "job-1"), ("b", "job-2")] {
+            let mut view = job("run", uid, ShellJobState::Running);
+            view.handle = handle.into();
+            view.command = Some(command.into());
+            catalog.insert(view.clone());
+            views.push(view);
+        }
+        let thread = ThreadId::new("thread").unwrap();
+        let catalog = std::sync::Arc::new(catalog);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(220.0, 300.0))
+            .build_ui_state(
+                {
+                    let catalog = catalog.clone();
+                    move |ui, panel: &mut ShellJobsPanel| {
+                        if product {
+                            crate::theme::install(ui.ctx());
+                        }
+                        panel.render(ui, Some(&thread), &catalog)
+                    }
+                },
+                ShellJobsPanel::default(),
+            );
+        harness.run_steps(3);
+        let row_width = harness
+            .get_by_label_contains("job-1 · cargo")
+            .rect()
+            .width();
+        let ctx = harness.ctx.clone();
+        let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+        let palette = crate::theme::style::ThemePreset::Graphite.palette();
+        let visuals = crate::theme::style::visuals_for(crate::theme::style::ThemePreset::Graphite);
+        for ms in [
+            400, 9_900, 65_000, 3_599_000, 7_200_000, 43_140_000, 86_399_000, 86_400_000,
+            90_000_000,
+        ] {
+            *now.lock().unwrap() = start + Duration::from_millis(ms);
+            for view in &views {
+                let key = (view.run.clone(), view.job_uid.clone());
+                let row = Row::layout(
+                    &ctx,
+                    &font,
+                    &|tone| tone_color(&palette, &visuals, tone),
+                    egui::Color32::WHITE,
+                    view,
+                    catalog.duration(&key),
+                    row_width,
+                );
+                let drawn = row
+                    .tail
+                    .as_ref()
+                    .map(|tail| tail.rows[0].row.text())
+                    .unwrap_or_default();
+                assert!(
+                    drawn.starts_with(&view.handle),
+                    "app fonts {product}, {ms} ms, width {row_width}: the row draws `{drawn}` for {}",
+                    view.handle
+                );
+                assert_eq!(row.status.rows[0].row.text(), "running");
+                assert!(row.fixed_width() <= row_width);
+            }
+        }
+    }
 }
 /// WCAG-style contrast ratio between two opaque colours.
 fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
