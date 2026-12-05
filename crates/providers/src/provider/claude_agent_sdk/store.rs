@@ -135,6 +135,19 @@ pub(super) enum Method {
     /// The same SDK session resumed with the current system prompt and tool catalog in place of
     /// the ones saved in its transcript copy (`snapshot: false`).
     ResumeCurrentCatalog,
+    /// The same SDK session resumed for another role-chain member of the same profile and account
+    /// (b2 plan P1): started with that member's model, generation settings and frozen instructions
+    /// in place of the saved ones, on the confirmed copy of a completed turn. No `/model`
+    /// command is ever written into the transcript.
+    ResumeNewMember,
+}
+
+impl Method {
+    /// Whether a session continued this way must be handed the current system prompt (and tool
+    /// catalog) at every later resume: its copy may still hold the ones it was resumed away from.
+    const fn holds_current_system(self) -> bool {
+        matches!(self, Self::ResumeCurrentCatalog | Self::ResumeNewMember)
+    }
 }
 
 /// What a boundary changed and where, recorded when it was crossed. The session ID is the
@@ -156,6 +169,21 @@ pub(super) struct Transition {
     pub session_id: String,
     pub host_messages: usize,
     pub sdk_entries: Option<u64>,
+    /// The role-chain member the session moved to (an opaque routing identity), for a member
+    /// switch. A record written before this field reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    /// The model before and after a member switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_model: Option<String>,
+    /// The digests of the instructions the session was sent with, before and after a member
+    /// switch (the member's frozen family baseline and model preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_system_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_system_digest: Option<String>,
 }
 
 /// Why a record is not resumed in place. Each case a restore can meet is its own variant, so
@@ -365,6 +393,12 @@ pub(super) struct Evidence<'a> {
     /// that step and the one this request is to send. Only a record and a request that are
     /// those two catalogs have their difference explained (see [`Resume::catalog_changed`]).
     pub catalog_change: Option<CatalogChange<'a>>,
+    /// The request's boundary names a move to another role-chain member of this profile (the
+    /// runtime's member fact, claimed for exactly this request and member). Only with it is a
+    /// differing model, instruction text, output limit or reasoning effort the member's own
+    /// settings rather than a change nothing explains; the copy is still held to the confirmed
+    /// position.
+    pub member_switch: bool,
 }
 
 /// The old and new effective catalog digests a restart's consumed tool evidence names.
@@ -387,6 +421,9 @@ pub(super) struct Resume {
     /// ones: this resume carries a changed catalog, or an earlier one did (the copy may still
     /// hold the catalog it was resumed away from).
     pub current_system: bool,
+    /// The model, instructions, output limit or reasoning effort differ from the saved ones and
+    /// the boundary's member switch explains it: the session resumes as the new member.
+    pub member_changed: bool,
 }
 
 impl Binding {
@@ -414,6 +451,13 @@ impl Binding {
             .map(|message| super::convert::content_digest(message))
             .collect();
         let mut found = self.differences(now);
+        // A member switch is what explains the member's own settings. Anything else that
+        // differs stays part of the refusal, and the copy below is still held to the position.
+        let member_changed =
+            evidence.member_switch && found.iter().any(|r| r.cause == Cause::SettingsChanged);
+        if member_changed {
+            found.retain(|r| r.cause != Cause::SettingsChanged);
+        }
         let host = self.check_host(&contents);
         if !self.pending.is_empty() {
             found.push(if host.is_ok() {
@@ -439,11 +483,14 @@ impl Binding {
             Ok(()) => {}
         }
         // A differing catalog that is the only difference, and that the boundary explains, is
-        // carried by the resume itself. With anything else wrong, or without the evidence, it
+        // carried by the resume itself. With anything else wrong, without the evidence, or on a
+        // member switch (which changes the instructions and the model, never the tools), it
         // stays part of the refusal.
-        let catalog_changed = evidence.catalog_change.is_some_and(|change| {
-            self.catalog_digest == change.old && now.catalog_digest == change.new
-        }) && !found.is_empty()
+        let catalog_changed = !member_changed
+            && evidence.catalog_change.is_some_and(|change| {
+                self.catalog_digest == change.old && now.catalog_digest == change.new
+            })
+            && !found.is_empty()
             && found.iter().all(|r| r.cause == Cause::CatalogChanged);
         if catalog_changed {
             found.clear();
@@ -453,10 +500,12 @@ impl Binding {
                 .then_some(self.versions.protocol),
             catalog_changed,
             current_system: catalog_changed
+                || member_changed
                 || self
                     .transition
                     .as_ref()
-                    .is_some_and(|t| t.method == Method::ResumeCurrentCatalog),
+                    .is_some_and(|t| t.method.holds_current_system()),
+            member_changed,
         })
     }
 
@@ -1292,6 +1341,7 @@ mod tests {
                 conversation: &refs,
                 seal,
                 catalog_change: None,
+                member_switch: false,
             },
             || transcript,
         )
@@ -1347,6 +1397,7 @@ mod tests {
                         conversation: &refs,
                         seal: None,
                         catalog_change: change.map(|(old, new)| CatalogChange { old, new }),
+                        member_switch: false,
                     },
                     || transcript,
                 )
@@ -1356,7 +1407,8 @@ mod tests {
             Ok(Resume {
                 earlier_protocol: None,
                 catalog_changed: true,
-                current_system: true
+                current_system: true,
+                member_changed: false
             })
         );
         assert_eq!(
@@ -1441,7 +1493,8 @@ mod tests {
             Ok(Resume {
                 earlier_protocol: None,
                 catalog_changed: false,
-                current_system: false
+                current_system: false,
+                member_changed: false
             })
         );
     }
@@ -1468,6 +1521,11 @@ mod tests {
             session_id: "s".into(),
             host_messages: 2,
             sdk_entries: Some(4),
+            member: None,
+            old_model: None,
+            new_model: None,
+            old_system_digest: None,
+            new_system_digest: None,
         });
         let resume = judge_plain(&carried, &history()[..2]).unwrap();
         assert!(!resume.catalog_changed && resume.current_system);
@@ -1500,7 +1558,8 @@ mod tests {
             Ok(Resume {
                 earlier_protocol: None,
                 catalog_changed: false,
-                current_system: false
+                current_system: false,
+                member_changed: false
             })
         );
         conversation.push(text(Role::User, "more"));
@@ -1521,7 +1580,8 @@ mod tests {
             Ok(Resume {
                 earlier_protocol: Some(PROTOCOL_VERSION - 1),
                 catalog_changed: false,
-                current_system: false
+                current_system: false,
+                member_changed: false
             })
         );
         b.account = "acct-b".into();
@@ -1586,6 +1646,7 @@ mod tests {
                         conversation: &refs,
                         seal: None,
                         catalog_change: None,
+                        member_switch: false,
                     },
                     || panic!("the copy of another writer is not read"),
                 )
@@ -2477,5 +2538,213 @@ mod tests {
         run.remove().unwrap();
         run.remove().unwrap();
         assert!(!run.exists());
+    }
+
+    /// The request of the next member: its own model, instructions, output limit and effort.
+    fn member_now<'a>(v: &'a Versions, alive: &'a (dyn Fn(u32) -> bool + Sync)) -> Current<'a> {
+        Current {
+            model: "n",
+            system_digest: "sys-2",
+            max_output_tokens: Some(128),
+            effort: Some("high"),
+            ..now(v, alive)
+        }
+    }
+
+    fn judged_as_member(
+        binding: &Binding,
+        now: &Current<'_>,
+        member_switch: bool,
+        conversation: &[Message],
+        transcript: Transcript,
+    ) -> Result<Resume, Refusal> {
+        let refs: Vec<&Message> = conversation.iter().collect();
+        binding.judge(
+            now,
+            &Evidence {
+                conversation: &refs,
+                seal: None,
+                catalog_change: None,
+                member_switch,
+            },
+            || transcript,
+        )
+    }
+
+    // Given: a record of a completed turn and a request for the next role-chain member, whose
+    // model, instructions, output limit and effort all differ
+    // When: it is judged with and without the boundary's member switch, and beside anything
+    // else that differs or is unconfirmed
+    // Then: with the member switch and a copy that is the confirmed one, it resumes as the new
+    // member under the current instructions; without it, with another difference, with a copy
+    // that is not the confirmed one or with an open batch, it is refused for that reason
+    #[test]
+    fn a_member_switch_explains_the_members_own_settings_and_nothing_else() {
+        let alive = |_: u32| false;
+        let v = versions();
+        let conversation = history()[..2].to_vec();
+        let member = member_now(&v, &alive);
+        let found = || Transcript::Found(confirmed());
+        assert_eq!(
+            judged_as_member(&settled(), &member, true, &conversation, found()),
+            Ok(Resume {
+                earlier_protocol: None,
+                catalog_changed: false,
+                current_system: true,
+                member_changed: true
+            })
+        );
+        assert_eq!(
+            judged_as_member(&settled(), &member, false, &conversation, found())
+                .unwrap_err()
+                .cause,
+            Cause::SettingsChanged
+        );
+        // Nothing differs: the member fact carries nothing and the saved prompt is kept.
+        assert_eq!(
+            judged_as_member(&settled(), &now(&v, &alive), true, &conversation, found()),
+            Ok(Resume {
+                earlier_protocol: None,
+                catalog_changed: false,
+                current_system: false,
+                member_changed: false
+            })
+        );
+        // The copy is still held to the confirmed position.
+        let mut altered = confirmed();
+        altered.fingerprint = "other-fp".into();
+        assert_eq!(
+            judged_as_member(
+                &settled(),
+                &member,
+                true,
+                &conversation,
+                Transcript::Found(altered)
+            )
+            .unwrap_err()
+            .cause,
+            Cause::ContentAltered
+        );
+        assert_eq!(
+            judged_as_member(
+                &settled(),
+                &member,
+                true,
+                &conversation,
+                Transcript::Missing
+            )
+            .unwrap_err()
+            .cause,
+            candidate_of(Reason::CopyMissing)
+        );
+        // Another account, another catalog, or another host history is not the member's.
+        let mut other_account = settled();
+        other_account.account = "acct-b".into();
+        assert_eq!(
+            judged_as_member(&other_account, &member, true, &conversation, found())
+                .unwrap_err()
+                .cause,
+            Cause::AccountChanged
+        );
+        let mut other_catalog = settled();
+        other_catalog.catalog_digest = "other".into();
+        assert_eq!(
+            judged_as_member(&other_catalog, &member, true, &conversation, found())
+                .unwrap_err()
+                .cause,
+            Cause::CatalogChanged
+        );
+        let rewritten = [text(Role::User, "another opening"), history()[1].clone()];
+        assert!(
+            judged_as_member(&settled(), &member, true, &rewritten, found()).is_err(),
+            "a history the record never confirmed is refused"
+        );
+        // An open tool batch is not a completed turn: its calls stay with the host.
+        let open_cause =
+            judged_as_member(&open(), &member, true, &history()[..4], Transcript::Missing)
+                .unwrap_err()
+                .cause;
+        assert_ne!(open_cause, Cause::SettingsChanged);
+    }
+
+    // Given: a record of a completed turn, a request for the next member whose catalog also
+    // differs, and both a member fact and a restart's proof of the catalog change
+    // When: it is judged
+    // Then: it is refused for the catalog: a member switch changes the instructions and the
+    // model only, so the one boundary never carries a tool change as well
+    #[test]
+    fn a_member_switch_does_not_carry_a_catalog_change_with_it() {
+        let alive = |_: u32| false;
+        let v = versions();
+        let conversation = history()[..2].to_vec();
+        let refs: Vec<&Message> = conversation.iter().collect();
+        let member = member_now(&v, &alive);
+        let mut other_catalog = settled();
+        other_catalog.catalog_digest = "other".into();
+        let refusal = other_catalog
+            .judge(
+                &member,
+                &Evidence {
+                    conversation: &refs,
+                    seal: None,
+                    catalog_change: Some(CatalogChange {
+                        old: "other",
+                        new: member.catalog_digest,
+                    }),
+                    member_switch: true,
+                },
+                || Transcript::Found(confirmed()),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.cause, Cause::CatalogChanged);
+    }
+
+    // Given: a record whose last transition moved the session to another member
+    // When: it is judged again with unchanged settings, and when it is saved and read back
+    // Then: the CLI is handed the current prompt again (the copy still holds the one it was
+    // resumed away from); the member and what it changed survive a save, and a record without
+    // those fields still reads
+    #[test]
+    fn a_later_resume_keeps_the_members_prompt_and_the_transition_is_recorded() {
+        let mut moved = settled();
+        moved.transition = Some(Transition {
+            boundary_id: "b-2".into(),
+            method: Method::ResumeNewMember,
+            reasons: vec!["member".into()],
+            old_build: None,
+            new_build: None,
+            old_catalog: None,
+            new_catalog: None,
+            old_catalog_digest: "cat".into(),
+            new_catalog_digest: "cat".into(),
+            session_id: "s".into(),
+            host_messages: 2,
+            sdk_entries: Some(4),
+            member: Some("claude/opus".into()),
+            old_model: Some("m".into()),
+            new_model: Some("n".into()),
+            old_system_digest: Some("sys".into()),
+            new_system_digest: Some("sys-2".into()),
+        });
+        let resume = judge_plain(&moved, &history()[..2]).unwrap();
+        assert!(resume.current_system && !resume.member_changed && !resume.catalog_changed);
+        let saved = serde_json::to_string(&moved).unwrap();
+        assert_eq!(serde_json::from_str::<Binding>(&saved).unwrap(), moved);
+        assert!(saved.contains("resume_new_member") && saved.contains("claude/opus"));
+        let mut record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let transition = record["transition"].as_object_mut().unwrap();
+        for field in [
+            "member",
+            "old_model",
+            "new_model",
+            "old_system_digest",
+            "new_system_digest",
+        ] {
+            transition.remove(field);
+        }
+        let read: Binding = serde_json::from_value(record).unwrap();
+        let read = read.transition.unwrap();
+        assert_eq!(read.member, None);
+        assert_eq!(read.new_model, None);
     }
 }

@@ -262,6 +262,24 @@ impl RunSession {
         bridge.retire().await
     }
 
+    /// Retires the session so that the run's own copy can resume as another role-chain member
+    /// (b2 plan P1). Kill-first like [`Self::retire_for_boundary`]; then everything the session
+    /// held on disk goes before the next session reuses the run's names: the bridge is dropped
+    /// (its relay unlinks its socket) and the scratch directory removed. Doing that here, and not
+    /// on the drop task, is what keeps the old relay from unlinking the new session's socket. The
+    /// run's copy and binding stay.
+    ///
+    /// # Errors
+    /// See [`RetireError`]; the session is then dropped and reaped by its own drop.
+    pub(super) async fn retire_for_member_switch(mut self: Box<Self>) -> Result<(), RetireError> {
+        self.retire_for_boundary().await?;
+        drop(self.bridge.take());
+        if let Some(work) = self.work.take() {
+            remove_with_retries(&work.0).await;
+        }
+        Ok(())
+    }
+
     /// Stops the session's processes for good but keeps the run's copy, recording that
     /// no core owns it any more: a planned stop of the whole core.
     async fn suspend(mut self) {

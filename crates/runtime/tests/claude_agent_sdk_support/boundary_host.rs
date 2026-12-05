@@ -1535,11 +1535,15 @@ pub async fn product_role_chain_boundary() {
     );
     assert_eq!(transitions, 1, "actual same-profile member transition");
     assert_eq!(opus_failures.len(), 1);
+    // The turn was opened on the first member before it failed: the SDK's copy holds an entry
+    // the host never confirmed, so it is not a completed copy to resume as the next member (P1
+    // needs one). The refusal stays until the summary continuation (7b) replaces it.
     assert!(
         opus_failures[0]
             .as_ref()
             .unwrap()
-            .contains("differ from the session's")
+            .contains("is not the one the host confirmed"),
+        "{opus_failures:?}"
     );
     assert_eq!(
         wire.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),

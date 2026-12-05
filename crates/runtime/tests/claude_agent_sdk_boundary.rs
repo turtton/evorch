@@ -5,6 +5,8 @@
 mod boundary;
 #[path = "claude_agent_sdk_support/boundary_host.rs"]
 mod boundary_host;
+#[path = "claude_agent_sdk_support/boundary_member.rs"]
+mod boundary_member;
 #[path = "claude_agent_sdk_support/boundary_slash.rs"]
 mod boundary_slash;
 #[path = "claude_agent_sdk_support/boundary_swap.rs"]
@@ -60,10 +62,19 @@ async fn host_slash_look_alikes_and_block_order_are_not_rewritten() {
     boundary_host::product_slash_look_alikes_are_not_rewritten().await;
 }
 
-// TODO(b2-replan): Assign the member-switch PR that replaces this refusal with O/B/F/N.
+// TODO(b2-replan): Assign the member-switch PR that replaces this refusal with a summary
+// continuation after a real 429 attempt (7b). A completed-turn member switch is the positive
+// case below (`host_ingress_moves_a_run_to_the_next_member_between_completed_turns`).
 #[tokio::test(flavor = "multi_thread")]
 async fn host_role_chain_transition_is_refused_before_opus_wire() {
     boundary_host::product_role_chain_boundary().await;
+}
+
+/// 7a: a real route/member transition between completed turns resumes the run's confirmed
+/// copy on the same SDK session under the new member (P1); see `boundary_member`.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_ingress_moves_a_run_to_the_next_member_between_completed_turns() {
+    boundary_member::product_member_switch().await;
 }
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -658,7 +669,10 @@ async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook(
     assert!(attempts.iter().all(|e| e["trigger"] == "auto"));
 }
 
-// TODO(b2-replan): Assign the member-switch PR that proves the new prompt and prefix.
+// The raw SDK control: `setModel` keeps the history but not the member's prompt, and the default
+// snapshot resume keeps the old prompt. The product (P1: same ID, the new member's model and
+// frozen instructions from the session's start, no `/model`) is
+// `host_ingress_moves_a_run_to_the_next_member_between_completed_turns`.
 #[tokio::test(flavor = "multi_thread")]
 async fn model_control_keeps_history_but_not_the_required_member_prompt() {
     let o = observe("switch", 7).await;
