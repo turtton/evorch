@@ -1021,6 +1021,27 @@ pub enum UnsentError {
     },
 }
 
+/// Two errors are equal when they name the same run and the same cause, which is all a comparison
+/// of the errors a compaction may end in needs.
+impl PartialEq for UnsentError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Busy { run_id: left }, Self::Busy { run_id: right }) => left == right,
+            (
+                Self::Unreadable {
+                    run_id: left,
+                    source: left_source,
+                },
+                Self::Unreadable {
+                    run_id: right,
+                    source: right_source,
+                },
+            ) => left == right && left_source.to_string() == right_source.to_string(),
+            _ => false,
+        }
+    }
+}
+
 /// The boundary of `run_id` that has not been sent its first request: held by an idle session
 /// that took the run over, or recorded after such a session was reclaimed. `None` when the run
 /// holds none. Nothing is changed; what cannot be read is an error, never "none".
