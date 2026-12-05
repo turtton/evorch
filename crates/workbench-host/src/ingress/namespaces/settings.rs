@@ -140,6 +140,11 @@ impl CommandHost {
                     },
                 )
             }
+            SettingsQuery::GetProjectDiscordStatus { project } => {
+                // Only a registered project has a status; the root is never asked of the client.
+                self.project_root(project)?;
+                SettingsReply::ProjectDiscordStatus(settings.project_discord_status(project))
+            }
             SettingsQuery::GetSettingsOperation { operation_id } => {
                 SettingsReply::Operation(settings.operation(operation_id)?)
             }

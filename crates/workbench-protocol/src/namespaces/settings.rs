@@ -37,9 +37,11 @@
 //!   (environment variable name, keychain service and account); the secret
 //!   itself belongs to the `auth` namespace.
 mod bindings;
+mod discord;
 mod feature_options;
 mod project_profile;
 pub use bindings::*;
+pub use discord::*;
 pub use feature_options::*;
 pub use project_profile::*;
 
@@ -80,8 +82,13 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_initial_routing_preview",
     "get_binding_settings",
     "get_project_role_profile",
+    "get_project_discord_status",
 ];
-pub const EVENT_TYPES: &[&str] = &["settings_snapshot_changed", "settings_operation_completed"];
+pub const EVENT_TYPES: &[&str] = &[
+    "settings_snapshot_changed",
+    "settings_operation_completed",
+    "project_discord_status_changed",
+];
 /// The tagged choice inside `save_provider`'s payload that classification names.
 pub const PROVIDER_INPUT_KINDS: &[&str] =
     &["openai_compatible", "anthropic", "codex", "subscription"];
@@ -869,6 +876,11 @@ pub enum SettingsQuery {
     GetProjectRoleProfile {
         project: crate::ids::ProjectId,
     },
+    /// The Discord connection, reply and sync status of a registered project. Read-only: it
+    /// starts no check and changes nothing.
+    GetProjectDiscordStatus {
+        project: crate::ids::ProjectId,
+    },
 }
 
 impl SettingsQuery {
@@ -906,6 +918,7 @@ pub enum SettingsReply {
     InitialRoutingPreview(InitialRoutingPreview),
     BindingSettings(Box<BindingSettingsView>),
     ProjectRoleProfile(ProjectRoleProfileReply),
+    ProjectDiscordStatus(ProjectDiscordStatus),
 }
 
 /// A bounded, credential-free view. The host alone holds the proposed bytes.
@@ -1103,6 +1116,7 @@ impl SettingsReply {
             Self::InitialRoutingPreview(preview) => preview.validate(),
             Self::BindingSettings(view) => view.validate(),
             Self::ProjectRoleProfile(reply) => reply.validate(),
+            Self::ProjectDiscordStatus(status) => status.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {
                 check_count("operations", operations.len(), MAX_OPERATIONS)?;
@@ -1133,13 +1147,21 @@ pub enum SettingsEvent {
     },
     /// An operation ended; also readable with `get_operation`.
     SettingsOperationCompleted { operation: SettingsOperationView },
+    /// The Discord status of a project may have changed; query it again. Ordered by `revision`
+    /// within one core connection only.
+    ProjectDiscordStatusChanged {
+        project: crate::ids::ProjectId,
+        revision: u64,
+    },
 }
 
 impl SettingsEvent {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::SettingsOperationCompleted { operation } => operation.validate(),
-            Self::SettingsSnapshotChanged { .. } => Ok(()),
+            Self::SettingsSnapshotChanged { .. } | Self::ProjectDiscordStatusChanged { .. } => {
+                Ok(())
+            }
         }
     }
 }

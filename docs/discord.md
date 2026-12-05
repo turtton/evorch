@@ -276,10 +276,47 @@ Behavior worth knowing:
 - **Errors while polling.** `429` is honored (`retry_after`). `401` stops replies for
   that bot and channel and marks the sync incomplete. `403` or an unreadable history
   marks the sync incomplete and re-checks the bot's permissions before reading again.
-- **Where failures show up.** The core logs warnings such as `a Discord connection
-  could not be made` (with a coarse reason: locked, denied, unavailable, missing,
-  malformed) and `a Discord connection was not verified`. Logs never contain the
-  token or keyring detail. See **Unverified** below for what the GUI shows.
+- **Where failures show up.** Project settings (DISCORD) and the sidebar show the
+  state, see [Status in the GUI](#status-in-the-gui). The core also logs warnings such
+  as `a Discord connection could not be made` (with a coarse reason: locked, denied,
+  unavailable, missing, malformed) and `a Discord connection was not verified`. Logs
+  never contain the token or keyring detail.
+
+### Status in the GUI
+
+The GUI shows what the core itself observed for a project's binding. It is **read-only**:
+opening it never connects, verifies, asks the keyring, writes the configuration or the
+ledger, or marks anything read, and nothing in it changes settings, tokens or a stop.
+To change something, use the Config file as described above.
+
+- **Project row.** A project with a binding shows a Discord icon (its tooltip and
+  accessible name give the reason). A colored dot appears only when something needs
+  attention: retrying, stopped replies, an unusable intake thread or an incomplete sync.
+  A project without a binding shows nothing. Clicking the icon opens that project's
+  settings.
+- **Intake thread row.** The thread named by `intake_thread` carries a **Sync
+  incomplete** chip while the channel's sync is known to be incomplete for that thread
+  on the current connection. Sending a message in that thread clears it, as before.
+- **Project settings → DISCORD.** A card with separate lines for the connection, the
+  replies and the sync, because they can hold together (for example connected, replies
+  stopped, sync incomplete). A stop shows its cause, where to look, and the re-enable
+  steps. **Open intake thread** only selects that existing thread; it sends nothing.
+
+| Shown | Meaning |
+|---|---|
+| Not set up / Disabled | No binding names this project's root, or it has `enabled = false`. A status that could not be read is shown as such, never as "not set up". |
+| Waiting for a usable intake thread | The thread does not exist, belongs to another project, is not a plain root conversation, or already has work history; or another binding names the same project. Create a new thread, copy its ID with **Copy thread ID** and paste it into `intake_thread` in the Config file. |
+| Connecting / Connected | The core is verifying the bot, channel and permissions, or has verified them on the current connection. |
+| Retrying / action needed | Network or Discord error, a rate limit (`429`, not a reply stop), a keyring problem (missing, locked, denied, unavailable, malformed, not a keyring entry), a rejected token, a missing permission or intent, or a bot or channel mismatch. |
+| Replies: approval / automatic / stopped | The stored stop for the bot and channel: token rejected (`401`), missing permission (`403` on a reply), bot or channel mismatch, or a reply whose outcome is unknown. A `403` while polling is a sync problem, not a reply stop. |
+| Sync incomplete | More than 100 notices were pending, or the history was unreadable. |
+
+**Known limit: only bindings whose root matches a registered project are shown.** The
+GUI matches a binding to a project only when the binding's `project_root`, after
+resolving to its canonical path, equals the project's canonical root. A binding whose
+path does not resolve, or does not belong to a registered project, appears in no
+project's status, and its problems are visible only in the core log. Check
+`project_root` if a binding you wrote does not show up.
 
 ## 7. `ignore` and `blocked`
 
@@ -369,7 +406,8 @@ The 3-per-10-minutes budget is not a stop. When it is spent the tool returns
 `paused` and it is judged again on a **new** call after the window passes. Nothing
 is queued and nothing is turned into an approval request.
 
-**Re-enabling.** There is no button or command. A stop is lifted only when **you save
+**Re-enabling.** There is no button or command. Project settings (DISCORD) shows the
+cause and these steps, but only the Config file lifts a stop. A stop is lifted only when **you save
 the settings from the GUI** (Config file → **Save file**) and, comparing the *effective*
 configuration before and after the save, the binding for that bot and channel
 went from not enabled to enabled, or `auto_reply` went from `false` to `true`.
@@ -486,13 +524,11 @@ the stop causes and the re-enable condition; the data-not-instructions handling.
 1. All behavior against a real Discord server, token and keyring.
 2. Whether `secret-tool store` keeps a trailing newline; the exact macOS command;
    whether Windows works.
-3. **Owner-facing status.** The code has no GUI display of the connection state, of why
-   replies are stopped, or of the "sync incomplete" state. A diagnostic event
-   `discord_sync_incomplete` is emitted for the intake thread on `403` or an
-   unreadable history, but whether the GUI shows it is unverified. ADR 0047 §2 says the
-   client shows "同期不完全" and §3 says the stopped state and target are shown to you;
-   no such display was found in the code. In practice you learn of a stop from
-   `paused` in the agent's results, the core log and a missing reply.
+3. **Owner-facing status against real services.** The GUI status
+   ([Status in the GUI](#status-in-the-gui)) is covered by tests with fake connectors
+   and a loopback server; how each state looks against a real Discord server and keyring
+   is unverified. A binding whose root does not match a registered project is not shown
+   anywhere in the GUI.
 4. How the GUI presents the `discord_reply` approval (it uses the generic
    tool-approval path, `DecideToolApproval`).
 5. Whether Discord's member lookup used for role rules needs the **Server Members**

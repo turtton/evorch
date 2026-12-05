@@ -105,6 +105,9 @@ struct Inner {
     model_fetch: ModelFetch,
     /// How a saved project selection reaches the models the project's new runs use.
     project_models: std::sync::OnceLock<super::ProjectModelsHook>,
+    /// Where the read-only Discord status of a project comes from; absent when this core runs
+    /// without its Discord connection.
+    discord_status: std::sync::OnceLock<Arc<dyn crate::discord::StatusSource>>,
     state: Mutex<State>,
     quota_changed: tokio::sync::watch::Sender<u64>,
     /// One writer at a time, held across compare, check and write.
@@ -237,6 +240,52 @@ impl SettingsArea {
         self
     }
 
+    /// Where the Discord status of a project comes from. Set once, by the bootstrap, when
+    /// this core runs its Discord connection.
+    pub fn set_discord_status(&self, source: Arc<dyn crate::discord::StatusSource>) {
+        if let Some(inner) = &self.inner {
+            let _ = inner.discord_status.set(source);
+        }
+    }
+
+    /// What the core knows of the Discord connection of `project`. A core without its Discord
+    /// connection says so; it never answers as if nothing were configured.
+    pub fn project_discord_status(
+        &self,
+        project: &workbench_protocol::ids::ProjectId,
+    ) -> workbench_protocol::namespaces::settings::ProjectDiscordStatus {
+        use workbench_protocol::namespaces::settings::{
+            DiscordBindingStatus, DiscordObservationFailure, ProjectDiscordStatus,
+        };
+        match self
+            .inner
+            .as_ref()
+            .and_then(|inner| inner.discord_status.get())
+        {
+            Some(source) => source.status(project),
+            None => ProjectDiscordStatus {
+                project: project.clone(),
+                revision: 0,
+                binding_status: DiscordBindingStatus::Unobserved {
+                    reason: DiscordObservationFailure::DiscordUnavailable,
+                },
+            },
+        }
+    }
+
+    /// Publishes that a project's Discord status changed. It holds the area weakly, so the
+    /// Discord host that keeps it does not keep the area alive.
+    pub fn discord_status_publisher(&self) -> Option<crate::discord::StatusPublisher> {
+        let weak = self.downgrade()?;
+        Some(Arc::new(move |project, revision| {
+            if let Some(area) = weak.upgrade()
+                && let Some(inner) = &area.inner
+            {
+                inner.publish(SettingsEvent::ProjectDiscordStatusChanged { project, revision });
+            }
+        }))
+    }
+
     /// The role configuration the project at `root` selects, for its access view. One bounded
     /// read of the project's own small file; the names come from the last read of the user
     /// configuration. `None` when the file cannot be shown.
@@ -268,6 +317,7 @@ impl SettingsArea {
                 features: parts.features,
                 model_fetch: parts.model_fetch,
                 project_models: std::sync::OnceLock::new(),
+                discord_status: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,

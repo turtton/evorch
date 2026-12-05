@@ -172,6 +172,9 @@ struct Inner {
     /// The ledger could not record a result: nothing is sent until the owner re-enables.
     faulted: AtomicBool,
     stop: watch::Sender<bool>,
+    /// Raised after what the replies show may have changed. It only stores a permit: nothing
+    /// waits for the poll, its gate or a shutdown behind it.
+    status: std::sync::OnceLock<super::status::StatusSignal>,
     outcomes: broadcast::Sender<ApprovedReplyOutcome>,
 }
 
@@ -233,6 +236,7 @@ impl ReplyService {
                 faulted: AtomicBool::new(false),
                 stop: watch::channel(false).0,
                 outcomes: broadcast::channel(16).0,
+                status: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -309,6 +313,7 @@ impl ReplyService {
             current.binding.channel_id.to_string(),
         )?;
         self.inner.faulted.store(false, Ordering::Release);
+        self.inner.raise_status();
         Ok(reenabled)
     }
 
@@ -325,12 +330,29 @@ impl ReplyService {
             reason,
             self.inner.clock.now_ms(),
         )?;
+        self.inner.raise_status();
         Ok(())
     }
 
     /// Hears what became of each reply the owner approved.
     pub fn approved_outcomes(&self) -> broadcast::Receiver<ApprovedReplyOutcome> {
         self.inner.outcomes.subscribe()
+    }
+
+    /// Where the service says that what it shows may have changed. Set once.
+    pub fn set_status_signal(&self, signal: super::status::StatusSignal) {
+        let _ = self.inner.status.set(signal);
+    }
+
+    /// The ledger could not record a result: nothing is sent until the owner re-enables.
+    pub fn is_faulted(&self) -> bool {
+        self.inner.faulted.load(Ordering::Acquire)
+    }
+
+    /// The service is told to stop (and `shutdown` has begun) once this turns true.
+    #[cfg(test)]
+    pub(super) fn stopping(&self) -> watch::Receiver<bool> {
+        self.inner.stop.subscribe()
     }
 
     /// Replies waiting for the owner.
@@ -480,6 +502,9 @@ impl Inner {
                 target_message_id: reply.target().clone(),
                 status,
             });
+            // What the replies show may have changed. This stores a permit and returns: the
+            // task `shutdown` waits for never waits for the poll, its gate or a connection.
+            inner.raise_status();
         });
         let mut tasks = self
             .tasks
@@ -516,6 +541,24 @@ impl Inner {
     /// and nothing is posted for a reply that is not current, a stopped bot, a spent budget
     /// or a message already answered.
     async fn send(
+        &self,
+        reply: &ConfirmedReply,
+        mode: DiscordReplyMode,
+        approval: Option<&ApprovalId>,
+        live: Option<&CallLive>,
+    ) -> ReplyStatus {
+        let status = self.send_recorded(reply, mode, approval, live).await;
+        self.raise_status();
+        status
+    }
+
+    fn raise_status(&self) {
+        if let Some(signal) = self.status.get() {
+            signal.raise();
+        }
+    }
+
+    async fn send_recorded(
         &self,
         reply: &ConfirmedReply,
         mode: DiscordReplyMode,

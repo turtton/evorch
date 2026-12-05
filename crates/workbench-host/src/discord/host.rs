@@ -35,7 +35,10 @@ use storage::discord_notice::DiscordPageProgress;
 use storage::discord_reply::DiscordReplyPause;
 use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
-use workbench_protocol::ids::ClientId;
+use workbench_protocol::ids::{ClientId, ProjectId};
+use workbench_protocol::namespaces::settings::{
+    DiscordBindingStatus, DiscordObservationFailure, DiscordProblem, ProjectDiscordStatus,
+};
 use workspace_state::SidebarStore;
 
 use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, VerifyError};
@@ -43,6 +46,10 @@ use super::credential::{CredentialFailure, open_keyring, resolve_token};
 use super::read::{self, Floor};
 use super::reply::{Clock, CurrentBinding, ReplyCall, ReplyService};
 use super::rest::RestError;
+use super::status::{
+    Composed, Facts, ObservationBook, StatusHub, StatusSource, problem_of_credential,
+    problem_of_rest, problem_of_verify,
+};
 use crate::discord_binding::{ResolvedBinding, resolve_all};
 use crate::discord_epoch_store::DiscordEpochStore;
 
@@ -257,6 +264,9 @@ pub struct DiscordHost {
     connector: Arc<dyn Connector>,
     connections: Mutex<HashMap<String, Arc<Connection>>>,
     retry_at_ms: Mutex<HashMap<String, i64>>,
+    /// What the supervisor last saw of each binding, for the read-only status.
+    observations: ObservationBook,
+    status: Arc<StatusHub>,
     /// One tick at a time.
     tick_gate: tokio::sync::Mutex<()>,
     closing: AtomicBool,
@@ -294,6 +304,8 @@ impl DiscordHost {
             connector: parts.connector,
             connections: Mutex::default(),
             retry_at_ms: Mutex::default(),
+            observations: ObservationBook::default(),
+            status: Arc::default(),
             tick_gate: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
             wake: Notify::new(),
@@ -320,6 +332,7 @@ impl DiscordHost {
     pub fn observe_saved(&self) {
         let _ = self.observed();
         self.wake.notify_one();
+        self.status.signal().raise();
     }
 
     /// Every binding that resolves now, judged afresh.
@@ -381,6 +394,12 @@ impl DiscordHost {
         name: &str,
     ) -> Option<tokio::sync::broadcast::Receiver<super::reply::ApprovedReplyOutcome>> {
         Some(self.connection(name)?.reply.approved_outcomes())
+    }
+
+    /// Turns true once the reply service of the named connection is told to stop.
+    #[cfg(test)]
+    pub(super) fn reply_stopping(&self, name: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.connection(name)?.reply.stopping())
     }
 
     fn connection(&self, name: &str) -> Option<Arc<Connection>> {
@@ -456,6 +475,7 @@ impl DiscordHost {
             }
         }
         self.wake.notify_one();
+        self.status.signal().raise();
     }
 
     /// End the host with the core: connections stop and their replies are settled.
@@ -499,6 +519,11 @@ impl DiscordHost {
             return;
         }
         let live = self.live();
+        let names: Vec<(String, ConnectionGeneration)> = live
+            .iter()
+            .map(|l| (l.resolved.name.clone(), l.resolved.generation))
+            .collect();
+        self.observations.retain_live(&names);
         let stale: Vec<Arc<Connection>> = {
             let mut connections = self
                 .connections
@@ -531,6 +556,7 @@ impl DiscordHost {
             };
             self.poll(&connection, l).await;
         }
+        self.status.signal().raise();
     }
 
     async fn bring_up(self: &Arc<Self>, live: &Live) -> Option<Arc<Connection>> {
@@ -551,10 +577,26 @@ impl DiscordHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(name.clone(), now + CONNECT_RETRY_MS);
         };
+        let generation = live.resolved.generation;
+        if self.observations.connecting(&name, generation) {
+            self.status.signal().raise();
+        }
+        let failed = |host: &Self, problem| {
+            host.observations
+                .problem(&name, generation, problem, Some(now + CONNECT_RETRY_MS));
+            host.status.signal().raise();
+        };
         let (adapter, credential) = match self.connector.connect(&live.binding).await {
             Ok(connected) => (Arc::new(connected.adapter), connected.credential),
             Err(failure) => {
                 tracing::warn!(?failure, "a Discord connection could not be made");
+                failed(
+                    self,
+                    match failure {
+                        ConnectFailure::Credential(failure) => problem_of_credential(failure),
+                        ConnectFailure::Transport => DiscordProblem::Network,
+                    },
+                );
                 later(self);
                 return None;
             }
@@ -579,6 +621,7 @@ impl DiscordHost {
                 }
                 _ => {}
             }
+            failed(self, problem_of_verify(error));
             later(self);
             return None;
         }
@@ -602,7 +645,12 @@ impl DiscordHost {
             self.clock.clone(),
         )
         .map_err(|error| tracing::warn!(%error, "the Discord reply ledger could not be used"))
-        .ok()?;
+        .ok();
+        let Some(reply) = reply else {
+            failed(self, DiscordProblem::LedgerUnavailable);
+            return None;
+        };
+        reply.set_status_signal(self.status.signal());
         let connection = Arc::new(Connection {
             credential,
             credential_valid,
@@ -617,6 +665,9 @@ impl DiscordHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(name, connection.clone());
+        self.observations
+            .connected(&connection.name, connection.generation, self.clock.now_ms());
+        self.status.signal().raise();
         Some(connection)
     }
 
@@ -662,16 +713,43 @@ impl DiscordHost {
         connection: &Arc<Connection>,
         binding: &DiscordBinding,
     ) -> bool {
-        if self
-            .connector
-            .credential(binding)
-            .await
-            .is_ok_and(|now| now == connection.credential)
-        {
-            return true;
-        }
+        let problem = match self.connector.credential(binding).await {
+            Ok(now) if now == connection.credential => return true,
+            Ok(_) => DiscordProblem::CredentialChanged,
+            Err(ConnectFailure::Credential(failure)) => problem_of_credential(failure),
+            Err(ConnectFailure::Transport) => DiscordProblem::Network,
+        };
+        self.note_problem(
+            connection,
+            problem,
+            Some(self.clock.now_ms() + CONNECT_RETRY_MS),
+        );
         self.end_connection(connection).await;
         false
+    }
+
+    fn is_current(&self, connection: &Arc<Connection>) -> bool {
+        self.connection(&connection.name)
+            .is_some_and(|held| Arc::ptr_eq(&held, connection))
+    }
+
+    /// Record what went wrong with `connection`, unless a newer connection of the binding
+    /// has taken its place: a late result of an old one never rewrites the current view.
+    fn note_problem(
+        &self,
+        connection: &Arc<Connection>,
+        problem: DiscordProblem,
+        next_attempt_at_ms: Option<i64>,
+    ) {
+        if self.is_current(connection) {
+            self.observations.problem(
+                &connection.name,
+                connection.generation,
+                problem,
+                next_attempt_at_ms,
+            );
+            self.status.signal().raise();
+        }
     }
 
     /// Walk the channel from the stored position, a bounded number of pages.
@@ -791,6 +869,12 @@ impl DiscordHost {
         }
         if let Err(error) = outcome {
             self.on_poll_error(connection, live, error, now);
+        } else if self.is_current(connection)
+            && self
+                .observations
+                .poll_succeeded(&connection.name, connection.generation)
+        {
+            self.status.signal().raise();
         }
     }
 
@@ -834,12 +918,19 @@ impl DiscordHost {
         match error {
             RestError::RateLimited { retry_after, .. } => {
                 let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
+                let until = now.saturating_add(wait);
                 *connection
                     .backoff_until_ms
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = now.saturating_add(wait);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = until;
+                self.note_problem(connection, DiscordProblem::RateLimited, Some(until));
             }
             RestError::Unauthorized => {
+                self.note_problem(
+                    connection,
+                    DiscordProblem::TokenRejected,
+                    Some(now + CONNECT_RETRY_MS),
+                );
                 let _ = self.storage.pause_discord_replies(
                     live.binding.bot_user_id.to_string(),
                     channel.clone(),
@@ -852,6 +943,15 @@ impl DiscordHost {
                 self.drop_connection(connection);
             }
             RestError::Forbidden | RestError::HistoryUnavailable => {
+                self.note_problem(
+                    connection,
+                    if error == RestError::Forbidden {
+                        DiscordProblem::PermissionDenied
+                    } else {
+                        DiscordProblem::HistoryPermissionMissing
+                    },
+                    Some(now + CONNECT_RETRY_MS),
+                );
                 let _ = self
                     .storage
                     .mark_discord_sync_incomplete(channel, generation);
@@ -861,7 +961,9 @@ impl DiscordHost {
                 // The bot's permissions are looked at again before anything else is read.
                 self.drop_connection(connection);
             }
-            _ => {}
+            other => {
+                self.note_problem(connection, problem_of_rest(other), None);
+            }
         }
     }
 }
@@ -935,6 +1037,119 @@ impl DiscordToolSink for DiscordHost {
             })
             .await;
         DiscordToolAnswer::Json(json!({"status": status.as_str()}).to_string())
+    }
+
+    fn attention_changed(&self) {
+        self.status.signal().raise();
+    }
+}
+
+impl DiscordHost {
+    /// The prepared status views and where their changes go.
+    pub fn status_hub(&self) -> Arc<StatusHub> {
+        self.status.clone()
+    }
+
+    /// The status of every registered project, composed from what the host holds. It reads
+    /// and never writes: no ledger observation, no verification, no keyring, no read mark.
+    fn compose_status(&self) -> Composed {
+        let Some(runtime) = self.runtime() else {
+            return Err(DiscordObservationFailure::DiscordUnavailable);
+        };
+        let discord = config::Config::load_discord_settings(&self.config_dir)
+            .map_err(|_| DiscordObservationFailure::SettingsUnreadable)?;
+        let document = SidebarStore::new(self.sidebar.clone())
+            .read_unlocked()
+            .map_err(|_| DiscordObservationFailure::StateUnreadable)?;
+        let ledger = self.epochs.snapshot();
+        let facts = Facts {
+            discord: &discord,
+            ledger: &ledger,
+            projects: &document.sidebar.projects,
+            threads: &document.sidebar.threads,
+            stored_thread: &|thread| {
+                runtime
+                    .with_storage_reader(|db| db.thread(thread))
+                    .ok()
+                    .flatten()
+                    .flatten()
+            },
+            intake_run: &|run| runtime.is_saved_discord_intake(run),
+            observations: &self.observations,
+            reply_pause: &|binding| {
+                self.storage
+                    .discord_reply_pause(
+                        binding.bot_user_id.to_string(),
+                        binding.channel_id.to_string(),
+                    )
+                    .map_err(|_| ())
+            },
+            scan_state: &|binding| {
+                self.storage
+                    .discord_scan_state(binding.channel_id.to_string())
+                    .map_err(|_| ())
+            },
+            reply_faulted: &|name, generation| {
+                self.connection(name)
+                    .filter(|connection| connection.generation == generation)
+                    .is_some_and(|connection| connection.reply.is_faulted())
+            },
+        };
+        Ok(super::status::compose(&facts))
+    }
+
+    /// Compose the views again and publish the projects whose view changed.
+    pub fn refresh_status(&self) {
+        let _one = self
+            .status
+            .composing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let composed = self.compose_status();
+        self.status.apply(composed);
+    }
+
+    /// The status of one registered project. The prepared view is read as it is; a project
+    /// that has none yet is composed once, without publishing anything.
+    pub fn project_status(&self, project: &ProjectId) -> ProjectDiscordStatus {
+        if let Some(status) = self.status.get(project) {
+            return status;
+        }
+        let _one = self
+            .status
+            .composing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let composed = self.compose_status();
+        self.status.fill_missing(&composed, project);
+        self.status.get(project).unwrap_or(ProjectDiscordStatus {
+            project: project.clone(),
+            revision: 0,
+            binding_status: DiscordBindingStatus::Unobserved {
+                reason: DiscordObservationFailure::StateUnreadable,
+            },
+        })
+    }
+
+    /// Keep the status views current until `stop` completes. Its own signal wakes it, never
+    /// the poll's `wake`, so a status update starts no poll and waits for no tick.
+    pub async fn run_status(self: Arc<Self>, stop: tokio::sync::oneshot::Receiver<()>) {
+        tokio::pin!(stop);
+        let signal = self.status.signal();
+        loop {
+            let host = self.clone();
+            let _ = tokio::task::spawn_blocking(move || host.refresh_status()).await;
+            tokio::select! {
+                _ = &mut stop => break,
+                () = signal.raised() => {}
+            }
+        }
+    }
+}
+
+impl StatusSource for DiscordHost {
+    fn status(&self, project: &ProjectId) -> ProjectDiscordStatus {
+        self.project_status(project)
     }
 }
 
