@@ -463,9 +463,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // cannot parse, so a version 25 client refuses to talk to it at the handshake.
 // Version 26 made `stop_chat` carry the root and the live subagents the client showed, which a
 // version 25 core (it reads only `thread`) would drop silently, so a version 26 client refuses it.
+// Version 27 added the settings query `get_project_discord_status` and its event, which a version 26
+// core cannot parse, so a version 27 client refuses to talk to it at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(26));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(27));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -492,6 +494,8 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(22),
         ProtocolVersion(23),
         ProtocolVersion(24),
+        ProtocolVersion(25),
+        ProtocolVersion(26),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

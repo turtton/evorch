@@ -982,6 +982,12 @@ impl BootstrappedHost {
             handle.clone(),
             Arc::new(crate::discord::KeyringConnector),
         );
+        if let Some(discord) = &discord {
+            areas.settings.set_discord_status(discord.clone());
+            if let Some(publisher) = areas.settings.discord_status_publisher() {
+                discord.status_hub().set_publisher(publisher);
+            }
+        }
         crate::setup::install(
             &runtime,
             &options.config_dir,
@@ -1313,6 +1319,14 @@ impl BootstrappedHost {
             // never woken by what this loop finds.
             self.services.start("discord", |stop| async move {
                 discord.run(stop).await;
+                Ok(())
+            });
+        }
+        if let Some(discord) = self.discord.clone() {
+            // Read-only: it composes the status views and publishes their changes. It has its
+            // own wake, so it neither starts a poll nor waits for one.
+            self.services.start("discord-status", |stop| async move {
+                discord.run_status(stop).await;
                 Ok(())
             });
         }

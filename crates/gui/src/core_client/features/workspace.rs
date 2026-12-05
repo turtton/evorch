@@ -10,6 +10,7 @@
 //! client state (`Selection`, drafts).
 mod body_search;
 mod dialogs;
+mod discord;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
 mod search;
@@ -38,8 +39,9 @@ use workbench_protocol::{
     namespaces::{
         WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
         settings::{
-            ProjectRoleProfileView, SetProjectRoleProfile, SettingsCommand, SettingsOperationKind,
-            SettingsOperationView, SettingsQuery, SettingsReply, SettingsResult,
+            ProjectDiscordStatus, ProjectRoleProfileView, SetProjectRoleProfile, SettingsCommand,
+            SettingsOperationKind, SettingsOperationView, SettingsQuery, SettingsReply,
+            SettingsResult,
         },
         workspace::{
             AllowedDirectoryAction, FamilyIdentity, FamilyView, ProjectAccessView, RegisterProject,
@@ -114,6 +116,8 @@ enum Inflight {
     Register,
     /// The thread search's request, with the epoch it was asked in.
     Search(u64),
+    /// A project's Discord status, with the generation it was asked in.
+    Discord(String, u64),
 }
 
 /// What the user asked for on a project's access, to be sent once its revision is known.
@@ -137,6 +141,9 @@ struct ProjectForms {
     rename: String,
     directory: String,
     directory_approved: bool,
+    /// The settings were opened from the project row's Discord icon: the DISCORD section is
+    /// scrolled into view once, as soon as it is drawn.
+    scroll_to_discord: bool,
 }
 
 /// A request waiting to leave with the next frame.
@@ -314,6 +321,14 @@ pub struct WorkspaceFeature {
     role_profile_generation: u64,
     /// The project whose dialog the role configuration was last asked for.
     role_profile_shown: Option<String>,
+    /// What the core said about each project's Discord binding on this connection. One shared
+    /// view feeds the project row, the intake thread row and the settings card.
+    discord: BTreeMap<String, discord::DiscordState>,
+    /// The highest revision a change notice named, per project, on this connection.
+    discord_noticed: BTreeMap<String, u64>,
+    /// Bumped by a reset: an answer asked on an earlier connection is dropped, and its
+    /// revision is never compared with one of this connection.
+    discord_generation: u64,
     forms: ProjectForms,
     /// What the last project operation did, once the core said it was applied.
     confirmation: Option<String>,
@@ -521,6 +536,114 @@ impl WorkspaceFeature {
         self.role_profile_generation += 1;
     }
 
+    /// What the core said about the project's Discord binding, if it has said anything yet.
+    pub(super) fn discord_state(&self, project: &str) -> Option<&discord::DiscordState> {
+        self.discord.get(project)
+    }
+
+    fn discord_asked(&self, project: &str) -> bool {
+        let generation = self.discord_generation;
+        self.inflight
+            .values()
+            .any(|f| matches!(f, Inflight::Discord(p, g) if p == project && *g == generation))
+    }
+
+    fn ask_discord(&mut self, project: &str) {
+        let Ok(id) = ProjectId::new(project) else {
+            return;
+        };
+        let tag = self.tag(Inflight::Discord(
+            project.to_owned(),
+            self.discord_generation,
+        ));
+        self.outbox.push(Outgoing::Query(
+            tag,
+            Query::Settings(SettingsQuery::GetProjectDiscordStatus { project: id }),
+        ));
+    }
+
+    /// Reads the status of a project the view has nothing for yet. Called each frame; it
+    /// sends nothing while an answer is awaited or already here, so a pass of the sidebar
+    /// never asks twice.
+    fn want_discord(&mut self, project: &str) {
+        if !self.discord.contains_key(project) && !self.discord_asked(project) {
+            self.ask_discord(project);
+        }
+    }
+
+    /// The settings dialog opening is the person asking again for a status that could not be
+    /// read.
+    fn reread_unavailable_discord(&mut self, project: &str) {
+        if matches!(
+            self.discord.get(project),
+            Some(discord::DiscordState::Unavailable)
+        ) {
+            self.discord.remove(project);
+        }
+    }
+
+    /// The core said a project's Discord status may have changed.
+    pub(super) fn discord_changed(&mut self, project: &str, revision: u64) {
+        let noticed = self.discord_noticed.entry(project.to_owned()).or_default();
+        *noticed = (*noticed).max(revision);
+        match self.discord.get(project) {
+            // Not read yet: the first read sees the change.
+            None => {}
+            Some(discord::DiscordState::Unavailable) => {
+                self.discord.remove(project);
+            }
+            Some(discord::DiscordState::Ready {
+                revision: shown, ..
+            }) if *shown < revision && !self.discord_asked(project) => {
+                self.ask_discord(project);
+            }
+            Some(discord::DiscordState::Ready { .. }) => {}
+        }
+    }
+
+    fn discord_answered(
+        &mut self,
+        project: &str,
+        generation: u64,
+        answer: Option<ProjectDiscordStatus>,
+    ) {
+        if generation != self.discord_generation {
+            return;
+        }
+        let Some(answer) = answer.filter(|a| a.project.as_str() == project) else {
+            self.discord
+                .insert(project.to_owned(), discord::DiscordState::Unavailable);
+            return;
+        };
+        let newer = match self.discord.get(project) {
+            Some(discord::DiscordState::Ready { revision, .. }) => answer.revision >= *revision,
+            _ => true,
+        };
+        let revision = answer.revision;
+        if newer {
+            self.discord.insert(
+                project.to_owned(),
+                discord::DiscordState::Ready {
+                    revision,
+                    status: answer.binding_status,
+                },
+            );
+        }
+        // A change was named while this answer was on its way: read once more.
+        let shown = match self.discord.get(project) {
+            Some(discord::DiscordState::Ready { revision, .. }) => *revision,
+            _ => 0,
+        };
+        if self
+            .discord_noticed
+            .get(project)
+            .is_some_and(|n| *n > shown)
+            && !self.discord_asked(project)
+        {
+            self.ask_discord(project);
+        }
+    }
+
     /// Asks for the role configuration of the project whose dialog is open. The dialog opening
     /// is the person asking again, so what an earlier opening read is not reused. Called each
     /// frame; it sends nothing while the answer is awaited or already here.
@@ -533,6 +656,7 @@ impl WorkspaceFeature {
             if let Some(project) = &open {
                 self.role_profiles.remove(project);
                 self.role_profile_generation += 1;
+                self.reread_unavailable_discord(project);
             }
             self.role_profile_shown = open.clone();
         }
@@ -1044,6 +1168,12 @@ impl WorkspaceFeature {
         }
         match (what, reply) {
             (
+                Inflight::Discord(project, generation),
+                FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectDiscordStatus(
+                    answer,
+                )))),
+            ) => self.discord_answered(&project, generation, Some(answer)),
+            (
                 Inflight::RoleProfile(project, generation),
                 FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectRoleProfile(
                     answer,
@@ -1307,6 +1437,11 @@ impl WorkspaceFeature {
         if let Inflight::NewDefaults(project, _) = what {
             self.absent_defaults.insert(project.clone());
         }
+        if let Inflight::Discord(project, generation) = what {
+            // Not asked again every frame: the card says it could not be read until the
+            // settings are opened again or the core reports a change.
+            self.discord_answered(project, *generation, None);
+        }
         if let Inflight::RoleProfile(project, generation) = what
             && *generation == self.role_profile_generation
         {
@@ -1426,6 +1561,11 @@ impl Feature for WorkspaceFeature {
         self.role_profile_ops.clear();
         self.role_profile_ended.clear();
         self.invalidate_role_profiles();
+        // A revision is only comparable on the connection it was read on: a new core starts
+        // again from a small number, so nothing of the old view is kept.
+        self.discord.clear();
+        self.discord_noticed.clear();
+        self.discord_generation += 1;
         // Replies can queue reads between frames. Keep those not-yet-sent
         // requests with their tags, otherwise want_detail/want_access would
         // wait forever for a request discarded here. A command in this outbox
@@ -1546,6 +1686,7 @@ impl Feature for WorkspaceFeature {
             if !self.absent_access.contains(project) {
                 self.want_access(project);
             }
+            self.want_discord(project);
         }
         let mut requests = Requests::default();
         self.ensure_role_profile();
@@ -1621,6 +1762,8 @@ mod tests {
         views::{Page, RunPhase, RunRole, RunSummary, ThreadState},
         wire::Revision,
     };
+
+    pub(super) mod discord_tests;
 
     fn thread(id: &str) -> ThreadId {
         ThreadId::new(id).unwrap()

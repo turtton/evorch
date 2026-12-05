@@ -299,6 +299,9 @@ impl AgentRuntime {
     /// Tell the owner's client that the sync of `thread`'s channel is not complete.
     pub fn report_discord_sync_incomplete(&self, thread: &str) {
         self.lane_delivery_diagnostic(None, "discord_sync_incomplete", thread);
+        if let Some(sink) = self.shared.discord_tools.get() {
+            sink.attention_changed();
+        }
     }
 
     /// Fire and forget [`Self::drive_discord_delivery`] for `thread`.
@@ -357,6 +360,10 @@ impl AgentRuntime {
         }
         match store.handle.reset_discord_attention(thread.to_owned()) {
             Ok(changed) => {
+                // What the owner sees is read from the state after the reset succeeded.
+                if let Some(sink) = self.shared.discord_tools.get() {
+                    sink.attention_changed();
+                }
                 if changed
                     || matches!(store.handle.discord_delivery_state(thread.to_owned()), Ok(Some(s)) if s.pending > 0)
                 {
