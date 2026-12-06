@@ -39,11 +39,15 @@ mod strict;
 pub mod types;
 
 pub use discord_contract::{
-    AuthorKind, ConfirmedReply, DetectedMessage, NoticeCandidate, RefKind, RefUnavailable,
-    ReplyRejected, ScopedRef, current_visibility,
+    AuthorKind, ConfirmedReply, DetectedMessage, IntakeKey, IntakeService, NoticeCandidate,
+    REF_TABLE_CAPACITY, REF_TTL_MS, RefKind, RefTable, RefUnavailable, ReplyRejected, ScopedRef,
+    current_visibility,
 };
 pub use discord_epoch::{ConnectionGeneration, DiscordEpochLedger, DiscordEpochs, PolicyVersion};
-pub use discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
+pub use discord_trust::{
+    GuildRoleOrder, MessageMentions, RankedDecision, RoleResolution, TopRole, TrustDecision,
+    Visibility,
+};
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
 pub use include::{IncludeReport, legacy_step as legacy_include_step};

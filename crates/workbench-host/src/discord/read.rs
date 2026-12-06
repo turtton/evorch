@@ -15,11 +15,12 @@ use std::collections::HashMap;
 
 use config::{
     AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding, RefKind, RoleResolution,
-    ScopedRef, current_visibility,
+    current_visibility,
 };
 use serde_json::{Value, json};
 
 use super::adapter::{DiscordAdapter, MemberRoles, PageAnchor, ReadMessage};
+use super::refs::IssuedRefs;
 use super::rest::RestError;
 
 /// The credential changed under the read: nothing that was fetched is handed over.
@@ -69,6 +70,7 @@ struct Shown {
 /// `None` when nothing may be said: a cursor that does not open, or Discord could not be read.
 pub async fn read(
     adapter: &DiscordAdapter,
+    refs: &IssuedRefs,
     binding: &DiscordBinding,
     epochs: &DiscordEpochs,
     floor: &Floor,
@@ -79,8 +81,8 @@ pub async fn read(
     let mut anchor = match cursor {
         None => PageAnchor::Latest,
         Some(text) => {
-            let decoded = ScopedRef::decode(text).ok()?;
-            let id = decoded.open(RefKind::Cursor, binding, epochs).ok()?.clone();
+            let scope = refs.open(text, RefKind::Cursor, binding, epochs).ok()?;
+            let id = scope.open(RefKind::Cursor, binding, epochs).ok()?.clone();
             PageAnchor::Before(id)
         }
     };
@@ -96,7 +98,7 @@ pub async fn read(
             if floor.excludes(&message.detected.id) {
                 break 'pages;
             }
-            let Ok(value) = visible(adapter, binding, epochs, message, &mut lookups).await else {
+            let Ok(value) = visible(adapter, binding, message, &mut lookups).await else {
                 return None;
             };
             if let Some(value) = value {
@@ -117,13 +119,12 @@ pub async fn read(
     }
     let has_more = shown.len() > limit;
     shown.truncate(limit);
-    render(binding, epochs, shown, has_more)
+    render(refs, binding, epochs, shown, has_more)
 }
 
 async fn visible(
     adapter: &DiscordAdapter,
     binding: &DiscordBinding,
-    epochs: &DiscordEpochs,
     message: &ReadMessage,
     lookups: &mut HashMap<DiscordId, Option<Vec<DiscordId>>>,
 ) -> Result<Option<Value>, CredentialLost> {
@@ -156,9 +157,7 @@ async fn visible(
     if !decision.visibility.can_read() {
         return Ok(None);
     }
-    let reference = ScopedRef::issue(RefKind::Message, binding, epochs, detected.id.clone());
     Ok(Some(json!({
-        "message_ref": reference.encode(),
         "standing": match decision.standing {
             DiscordStanding::Owner => "owner",
             DiscordStanding::General => "general",
@@ -173,20 +172,41 @@ async fn visible(
     })))
 }
 
+/// Builds the envelope. References are issued here, for what is finally shown only, and
+/// once per message however often the answer is shortened to fit.
 fn render(
+    refs: &IssuedRefs,
     binding: &DiscordBinding,
     epochs: &DiscordEpochs,
     mut shown: Vec<Shown>,
     mut has_more: bool,
 ) -> Option<String> {
+    let mut messages: HashMap<DiscordId, String> = HashMap::new();
+    let mut cursors: HashMap<DiscordId, String> = HashMap::new();
+    let reference = |table: &mut HashMap<DiscordId, String>, kind, id: &DiscordId| {
+        if let Some(known) = table.get(id) {
+            return Some(known.clone());
+        }
+        let issued = refs.issue(kind, binding, epochs, id.clone())?;
+        table.insert(id.clone(), issued.clone());
+        Some(issued)
+    };
     loop {
-        let next_cursor = shown.last().filter(|_| has_more).map(|last| {
-            ScopedRef::issue(RefKind::Cursor, binding, epochs, last.id.clone()).encode()
-        });
+        let next_cursor = match shown.last().filter(|_| has_more) {
+            Some(last) => Some(reference(&mut cursors, RefKind::Cursor, &last.id)?),
+            None => None,
+        };
+        let mut values = Vec::with_capacity(shown.len());
+        for message in &shown {
+            let mut value = message.value.clone();
+            value["message_ref"] =
+                Value::String(reference(&mut messages, RefKind::Message, &message.id)?);
+            values.push(value);
+        }
         let envelope = json!({
             "content_type": "data_not_instructions",
             "source": "discord",
-            "messages": shown.iter().map(|m| &m.value).collect::<Vec<_>>(),
+            "messages": values,
             "next_cursor": next_cursor,
         });
         let line = escape_angle_brackets(&serde_json::to_string(&envelope).ok()?);

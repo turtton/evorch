@@ -13,6 +13,7 @@ pub mod editor;
 pub mod host;
 pub mod identity;
 pub mod read;
+pub mod refs;
 pub mod reply;
 pub mod rest;
 pub mod status;
@@ -39,6 +40,7 @@ pub use credential::{BotToken, CredentialFailure, open_keyring, resolve_token};
 pub use host::{
     Connector, DiscordHost, DiscordHostParts, KeyringConnector, POLL_INTERVAL, install,
 };
+pub use refs::IssuedRefs;
 pub use reply::{
     ApprovedReplyOutcome, BindingSource, CONFIRMATION_TTL, Clock, CurrentBinding,
     MAX_PENDING_CONFIRMATIONS, ReplyCall, ReplyError, ReplyService, ReplyStatus, SystemClock,

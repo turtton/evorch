@@ -44,6 +44,7 @@ use workspace_state::SidebarStore;
 use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, VerifyError};
 use super::credential::{CredentialFailure, open_keyring, resolve_token};
 use super::read::{self, Floor};
+use super::refs::IssuedRefs;
 use super::reply::{Clock, CurrentBinding, ReplyCall, ReplyService};
 use super::rest::RestError;
 use super::status::{
@@ -261,6 +262,8 @@ pub struct DiscordHost {
     storage: StorageHandle,
     registry: Arc<ApprovalRegistry>,
     clock: Arc<dyn Clock>,
+    /// The references handed to the agent; one table for every connection of this core.
+    refs: Arc<IssuedRefs>,
     connector: Arc<dyn Connector>,
     connections: Mutex<HashMap<String, Arc<Connection>>>,
     retry_at_ms: Mutex<HashMap<String, i64>>,
@@ -300,6 +303,7 @@ impl DiscordHost {
             runtime: parts.runtime,
             storage: parts.storage,
             registry: parts.registry,
+            refs: Arc::new(IssuedRefs::new(parts.clock.clone())),
             clock: parts.clock,
             connector: parts.connector,
             connections: Mutex::default(),
@@ -333,6 +337,11 @@ impl DiscordHost {
         let _ = self.observed();
         self.wake.notify_one();
         self.status.signal().raise();
+    }
+
+    #[cfg(test)]
+    pub(super) fn refs(&self) -> &IssuedRefs {
+        &self.refs
     }
 
     /// Every binding that resolves now, judged afresh.
@@ -643,6 +652,7 @@ impl DiscordHost {
             self.registry.clone(),
             Arc::new(source),
             self.clock.clone(),
+            self.refs.clone(),
         )
         .map_err(|error| tracing::warn!(%error, "the Discord reply ledger could not be used"))
         .ok();
@@ -991,6 +1001,7 @@ impl DiscordToolSink for DiscordHost {
         let epochs = live.epochs();
         let line = read::read(
             &connection.adapter,
+            &self.refs,
             &live.binding,
             &epochs,
             &floor,

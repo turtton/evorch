@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use config::{
     AuthorKind, ConfirmedReply, DiscordBinding, DiscordEpochs, DiscordId, RefKind, RoleResolution,
-    ScopedRef, current_visibility,
+    current_visibility,
 };
 use sandbox::approval::{ApprovalId, ApprovalOutcome, ApprovalRegistry, DiscordReplyConfirmation};
 use serde_json::json;
@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use workbench_protocol::envelope::{Actor, Provenance};
 
 use super::adapter::{DiscordAdapter, PostOutcome, SendRefused};
+use super::refs::IssuedRefs;
 use super::rest::RestError;
 
 /// How long the owner has to decide one reply before it lapses.
@@ -165,6 +166,7 @@ struct Inner {
     registry: Arc<ApprovalRegistry>,
     binding: Arc<dyn BindingSource>,
     clock: Arc<dyn Clock>,
+    refs: Arc<IssuedRefs>,
     core_epoch: String,
     waiting: Mutex<BTreeSet<DiscordId>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -212,6 +214,7 @@ impl ReplyService {
         registry: Arc<ApprovalRegistry>,
         binding: Arc<dyn BindingSource>,
         clock: Arc<dyn Clock>,
+        refs: Arc<IssuedRefs>,
     ) -> Result<Self, ReplyError> {
         let core_epoch = registry.core_epoch().to_string();
         let settled =
@@ -229,6 +232,7 @@ impl ReplyService {
                 registry,
                 binding,
                 clock,
+                refs,
                 core_epoch,
                 waiting: Mutex::default(),
                 tasks: Mutex::default(),
@@ -262,7 +266,10 @@ impl ReplyService {
             Ok(Some(_)) => return ReplyStatus::Paused,
             Err(_) => return ReplyStatus::Unavailable,
         }
-        let Ok(target_ref) = ScopedRef::decode(&call.message_ref) else {
+        let Ok(target_ref) = inner
+            .refs
+            .open(&call.message_ref, RefKind::Message, binding, epochs)
+        else {
             return ReplyStatus::Unavailable;
         };
         let Ok(target) = target_ref.open(RefKind::Message, binding, epochs).cloned() else {
