@@ -247,7 +247,7 @@ fn edit_selected_role(screen: &mut Harness<'static, Screen>) {
 fn a_provider_row_names_its_type_and_is_deleted_only_after_its_confirmation() {
     let mut screen = loaded_with(DOCUMENT, None);
     super::tests::open_modal(&mut screen, "Providers");
-    screen.get_by_label("Where models come from, with their sign-in and model list");
+    screen.get_by_label("Sign-in and models");
     screen.get_by_label("OpenAI-compatible");
     select_provider(&mut screen, "api");
     screen.get_by_label("OpenAI");
@@ -265,12 +265,12 @@ fn a_provider_row_names_its_type_and_is_deleted_only_after_its_confirmation() {
     delete_local(&mut screen);
     assert!(asked(&mut screen).is_empty());
     screen.get_by_label("Delete local?");
-    click(&mut screen, "Keep profile");
+    click(&mut screen, "Cancel");
     assert!(asked(&mut screen).is_empty());
-    assert!(screen.query_by_label("Confirm delete").is_none());
+    assert!(screen.query_by_label("Delete").is_none());
 
     delete_local(&mut screen);
-    click(&mut screen, "Confirm delete");
+    click(&mut screen, "Delete");
     let sent = asked(&mut screen);
     assert_eq!(sent.len(), 1);
     let SettingsCommand::DeleteProvider(delete) = settings_command(&sent[0]) else {
@@ -289,7 +289,7 @@ fn a_stale_provider_delete_asks_the_core_to_re_read_the_file() {
     super::tests::open_modal(&mut screen, "Providers");
     screen.get_by_label("Delete provider").click();
     screen.run();
-    click(&mut screen, "Confirm delete");
+    click(&mut screen, "Delete");
     let sent = asked(&mut screen);
     let SettingsCommand::DeleteProvider(delete) = settings_command(&sent[0]).clone() else {
         panic!("a provider delete was expected");

@@ -2,6 +2,7 @@
 //! user types, and the typed `ProviderInput` it becomes. The form holds no secret: a
 //! credential is the name of an environment variable or a keychain entry, never the key
 //! itself, so nothing to hide reaches the screen, the command or a log.
+use super::feature_options::info_mark;
 use crate::model::provider_defaults::{NewProvider, NewProviderDefaults};
 use crate::theme::{
     icons,
@@ -330,7 +331,7 @@ impl ProviderForm {
         if self.kind.names_credential() {
             ui.horizontal(|ui| {
                 ui.label("Credential");
-                ui.selectable_value(&mut self.env_credential, false, "Keyring");
+                ui.selectable_value(&mut self.env_credential, false, "Stored");
                 ui.selectable_value(&mut self.env_credential, true, "Env var");
             });
             if self.env_credential {
@@ -338,11 +339,10 @@ impl ProviderForm {
                     ui,
                     "API key env var",
                     &mut self.env_var,
-                    Some("Environment variable NAME, e.g. OPENAI_API_KEY"),
+                    Some("e.g. OPENAI_API_KEY"),
                 );
             } else {
-                labelled_line(ui, "Keyring service", &mut self.keyring_service, None);
-                labelled_line(ui, "Keyring account", &mut self.account, None);
+                self.draw_keyring_advanced(ui);
             }
         } else {
             let label = if self.kind == FormKind::Codex {
@@ -363,6 +363,27 @@ impl ProviderForm {
                     .background_color(palette().INPUT),
             )
             .labelled_by(label.id);
+        }
+    }
+
+    /// The service and account of a stored credential, folded under Advanced. The fold is
+    /// drawing state only: it is closed while both are filled in, and open while either is
+    /// empty, because a save needs both and the empty one must be seen.
+    fn draw_keyring_advanced(&mut self, ui: &mut egui::Ui) {
+        let missing = self.keyring_service.trim().is_empty() || self.account.trim().is_empty();
+        let response = egui::CollapsingHeader::new("Advanced")
+            .id_salt(("provider-keyring-advanced", self.serial))
+            .default_open(false)
+            .open(missing.then_some(true))
+            .show(ui, |ui| {
+                labelled_line(ui, "Keyring service", &mut self.keyring_service, None);
+                labelled_line(ui, "Keyring account", &mut self.account, None);
+            });
+        if response.body_returned.is_none() {
+            response.header_response.on_hover_text(format!(
+                "Keyring service: {} · account: {}",
+                self.keyring_service, self.account
+            ));
         }
     }
 
@@ -451,7 +472,7 @@ impl ProviderForm {
         ui.horizontal(|ui| {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.new_model)
-                    .hint_text("Add a model ID manually…")
+                    .hint_text("Add model ID…")
                     .desired_width((ui.available_width() - 40.0).max(40.0))
                     .background_color(palette().INPUT),
             );
@@ -502,7 +523,6 @@ impl ProviderForm {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label("Show quota in the status bar");
-                ui.label(muted("Default: on"));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 switch(ui, &mut self.show_quota, "Show quota in the status bar");
@@ -719,7 +739,13 @@ pub(super) fn request_limit_field(
     error: Option<&str>,
 ) {
     let width = ui.available_width();
-    let label = ui.label("Max concurrent requests");
+    let label = ui
+        .horizontal(|ui| {
+            let label = ui.label("Max concurrent requests");
+            info_mark(ui, "About max concurrent requests", MAX_CONCURRENT_HELP);
+            label
+        })
+        .inner;
     ui.add_enabled(
         enabled,
         egui::TextEdit::singleline(text)
@@ -732,7 +758,6 @@ pub(super) fn request_limit_field(
     if let Some(error) = error {
         crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
     }
-    ui.label(muted(MAX_CONCURRENT_HELP));
 }
 
 /// The cap a Max concurrent requests text stands for: none for an empty text, else a whole

@@ -4,8 +4,8 @@
 //! Pure drawing: no model, runtime or storage reaches here, only the provider kind of the protocol.
 use crate::theme::tokens::palette;
 
-pub const API_KEY_STORED_HINT: &str = "•••• stored — enter to replace";
-pub const API_KEY_EMPTY_HINT: &str = "Paste API key (stored in OS keyring)";
+pub const API_KEY_STORED_HINT: &str = "•••• stored";
+pub const API_KEY_EMPTY_HINT: &str = "Paste API key";
 
 pub const fn provider_kind_label(
     kind: workbench_protocol::namespaces::settings::ProviderKind,

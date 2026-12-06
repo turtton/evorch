@@ -203,11 +203,11 @@ impl Screen {
 
 // Given: a core whose browser is saved on but runs off (a restart is waiting)
 // When: ⚙ → Features
-// Then: the five cards and nothing else are drawn, the band names the browser and offers
-//       the way to the Restart screen, the web tools and PR view say they apply now, and
-//       nothing is sent before Save
+// Then: the six cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
+//       names the browser and offers the way to the Restart screen, the web tools and PR view
+//       say they apply now, and nothing is sent before Save
 #[test]
-fn the_features_modal_shows_five_cards_and_the_restart_band() {
+fn the_features_modal_shows_six_cards_and_the_restart_band() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let core = Core {
         current: view('a', values(true), &[FeatureSection::Browser]).into(),
@@ -223,8 +223,10 @@ fn the_features_modal_shows_five_cards_and_the_restart_band() {
         "Agent web tools",
         "Agent browser",
         "Thread cleanup",
+        "Idle compaction",
     ] {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
+        harness.get_by_label(&format!("About {title}"));
     }
     assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 4);
     assert!(
@@ -233,7 +235,7 @@ fn the_features_modal_shows_five_cards_and_the_restart_band() {
             .count()
             >= 2
     );
-    harness.get_by_label_contains("Agent browser saved. A core restart applies");
+    harness.get_by_label("Agent browser: restart to apply");
     harness.get_by_label("Restart core");
     assert!(
         harness.query_by_label("Session only").is_none(),
@@ -261,6 +263,106 @@ fn the_features_modal_shows_five_cards_and_the_restart_band() {
             .find_tab(&CoreTab::Feature(FeatureId::Restart))
             .is_none()
     );
+}
+
+// Given: the Features modal on a view whose web tools are saved on
+// When: the draft is flipped, and then on a view whose running value differs from the saved one
+// Then: the card names the running value only when it differs from the saved one, whatever
+//       the unsaved draft says, and the ⓘ of a card carries the full words on hover
+#[test]
+fn the_web_tools_card_names_the_running_value_only_when_it_differs_from_the_saved_one() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = Core {
+        current: view('a', values(true), &[]).into(),
+        tracking: Cell::new(true),
+        reads: Cell::new(0),
+    };
+    screen.open_features_from_menu(&core);
+    assert_eq!(
+        screen.harness.query_all_by_label_contains("Now:").count(),
+        0
+    );
+    screen.switch("Agent web tools");
+    screen.harness.get_by_label_contains("1 unsaved change");
+    assert_eq!(
+        screen.harness.query_all_by_label_contains("Now:").count(),
+        0,
+        "an unsaved draft is not compared"
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Running core")
+            .is_none()
+    );
+    screen.harness.get_by_label("About Agent web tools").hover();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(
+        "Each call still follows the tool policy. A run that already started keeps the tools it was sent.",
+    );
+
+    let mut differs = view('a', values(true), &[]);
+    differs.running.agent_web_tools = false;
+    let mut screen = self::screen(egui::vec2(1440.0, 900.0));
+    let core = Core {
+        current: differs.into(),
+        tracking: Cell::new(true),
+        reads: Cell::new(0),
+    };
+    screen.open_features_from_menu(&core);
+    screen.harness.get_by_label("Now: off");
+}
+
+// Given: the Features modal with PR view on, at a wide window, the minimum one and a narrower one
+// When: Polling is opened
+// Then: each label stays on one line with its own number on its row, and no label or number
+//       overlaps another
+#[test]
+fn the_polling_row_keeps_each_label_with_its_number_at_any_width() {
+    for width in [1440.0, 960.0, 560.0] {
+        let mut screen = screen(egui::vec2(width, 900.0));
+        let core = Core {
+            current: view('a', values(true), &[]).into(),
+            tracking: Cell::new(true),
+            reads: Cell::new(0),
+        };
+        screen.open_features_from_menu(&core);
+        screen.harness.get_by_label("Polling").scroll_to_me();
+        screen.harness.run_steps(6);
+        screen.harness.get_by_label("Polling").click();
+        screen.harness.run_steps(6);
+        let mut rects = Vec::new();
+        for (label, number) in [
+            ("Pending", "Pending poll seconds"),
+            ("Stable", "Stable poll seconds"),
+            ("Timeout", "Fetch timeout seconds"),
+        ] {
+            let label = screen.harness.get_by_label(label).rect();
+            let number = screen.harness.get_by_label(number).rect();
+            assert!(
+                label.height() < 1.6 * number.height(),
+                "{width}: a label is one line: {label:?}"
+            );
+            assert!(
+                (label.center().y - number.center().y).abs() < label.height(),
+                "{width}: {label:?} and {number:?} share a row"
+            );
+            assert!(
+                number.left() >= label.right(),
+                "{width}: {label:?} {number:?}"
+            );
+            assert!(number.right() <= width, "{width}: {number:?}");
+            rects.extend([label, number]);
+        }
+        for (index, rect) in rects.iter().enumerate() {
+            for other in &rects[index + 1..] {
+                assert!(
+                    !rect.intersects(*other),
+                    "{width}: {rect:?} overlaps {other:?}"
+                );
+            }
+        }
+    }
 }
 
 // Given: the Features modal on a view with PR view off

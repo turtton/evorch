@@ -172,6 +172,19 @@ pub const fn review_line(readiness: LaneReadyState) -> &'static str {
     }
 }
 
+/// The review of the Ready in a few words; [`review_line`] is its full sentence, for hover.
+#[must_use]
+pub const fn review_short(readiness: LaneReadyState) -> &'static str {
+    match readiness {
+        LaneReadyState::NoEvidence => "Review: none",
+        LaneReadyState::Unreviewed => "Review: none yet",
+        LaneReadyState::ReviewInProgress => "Review: under way",
+        LaneReadyState::ReviewRejected => "Review: rejected",
+        LaneReadyState::ReviewIncomplete => "Review: incomplete",
+        LaneReadyState::AwaitingClose => "Review: approved",
+    }
+}
+
 /// Most artifact references the confirmation lists; the rest are only counted.
 pub const ARTIFACT_REFS_SHOWN: usize = 5;
 /// Longest reference shown, in characters.
@@ -274,6 +287,30 @@ pub const fn routing_notice(policy: LaneManagementPolicy, delivery_bound: bool) 
     }
 }
 
+/// [`routing_notice`] in a few words; the full sentence is its hover.
+#[must_use]
+pub const fn routing_short(policy: LaneManagementPolicy, delivery_bound: bool) -> &'static str {
+    match (delivery_bound, policy) {
+        (true, LaneManagementPolicy::Attached) => "Questions → lead first",
+        (true, LaneManagementPolicy::Summary) => "Questions → you · lead gets final report",
+        (true, LaneManagementPolicy::Detached) | (false, _) => {
+            "Questions → you · lead not notified"
+        }
+    }
+}
+
+/// The accessible name of the ⓘ next to the routing line.
+pub const ABOUT_ROUTING: &str = "About lane routing";
+
+/// A small ⓘ that only explains: `tooltip` shows on hover and `name` is its accessible name.
+/// It sends nothing when clicked.
+pub fn info_mark(ui: &mut Ui, name: &str, tooltip: &str) -> egui::Response {
+    let response =
+        ui.add(egui::Label::new(muted(icons::INFO)).sense(Sense::focusable_noninteractive()));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
+    response.on_hover_text(tooltip)
+}
+
 /// Why a lane wants attention, in the words of the Notifications attention section.
 #[must_use]
 pub const fn attention_tag_label(tag: LaneAttentionTag) -> &'static str {
@@ -300,6 +337,17 @@ pub const LEAD_STOPPED: &str =
 pub const READY_HOVER: &str = "The lane says its work is done. Nothing has verified it yet.";
 pub const POLICY_HOVER: &str =
     "A lane is an independent Orchestrator thread. Its policy decides who manages it.";
+
+/// The held notices as a short line. The core's count of 0 may also mean it did not count,
+/// so it is never read as "0 held".
+#[must_use]
+pub fn held_short(count: u32) -> String {
+    if count == 0 {
+        "Lead stopped".to_owned()
+    } else {
+        format!("Lead stopped · {count} held")
+    }
+}
 
 /// [`LEAD_STOPPED`] with the number of held notices, when the core counted them.
 #[must_use]
@@ -347,13 +395,34 @@ pub fn policy_badge(ui: &mut Ui, policy: &str) -> egui::Response {
 
 /// The latest Report's status; a `ready` one says on hover that nothing verified it.
 pub fn status_badge(ui: &mut Ui, status: LaneReportStatus) -> egui::Response {
+    status_badge_noting(ui, status, None)
+}
+
+/// [`status_badge`] whose `ready` hover also carries `note`.
+pub fn status_badge_noting(
+    ui: &mut Ui,
+    status: LaneReportStatus,
+    note: Option<&str>,
+) -> egui::Response {
     let (fg, bg) = status_colors(status);
     let response = badge(ui, status_label(status), fg, bg);
-    if status == LaneReportStatus::Ready {
-        response.on_hover_text(READY_HOVER)
-    } else {
-        response
+    if status != LaneReportStatus::Ready {
+        return response;
     }
+    match note {
+        Some(note) => response.on_hover_text(format!("{READY_HOVER}\n{note}")),
+        None => response.on_hover_text(READY_HOVER),
+    }
+}
+
+/// The `Needs you` badge of a Report that asks for a person.
+pub fn needs_you_badge(ui: &mut Ui) -> egui::Response {
+    badge(
+        ui,
+        "Needs you",
+        palette().QUESTION_FG,
+        palette().QUESTION_SURFACE,
+    )
 }
 
 pub fn close_record_badge(ui: &mut Ui, kind: LaneCloseRecordKind) -> egui::Response {

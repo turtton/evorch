@@ -505,16 +505,22 @@ impl SettingsFeature {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new(format!("Delete {}?", view.name)).color(palette().WARNING_FG));
                 ui.add(
-                    egui::Label::new(crate::theme::text::muted(
-                        "The provider is removed from the settings. Its stored sign-in or API key is not deleted: sign out first to remove it.",
-                    ))
-                    .wrap(),
+                    egui::Label::new(crate::theme::text::muted("Sign-in / API key is kept."))
+                        .wrap()
+                        .sense(egui::Sense::hover()),
+                )
+                .on_hover_text(
+                    "The provider is removed from the settings. Its stored sign-in or API key is not deleted: sign out first to remove it.",
                 );
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(deletable, egui::Button::new("Confirm delete")).clicked() {
+                    let delete = ui.add_enabled(
+                        deletable,
+                        egui::Button::new(egui::RichText::new("Delete").color(palette().ERROR_FG)),
+                    );
+                    if delete.clicked() {
                         *action = Some(ProviderAction::Delete(view.name.clone()));
                     }
-                    if ui.button("Keep profile").clicked() {
+                    if ui.button("Cancel").clicked() {
                         self.confirm_delete = None;
                     }
                 });

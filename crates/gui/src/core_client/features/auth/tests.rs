@@ -358,13 +358,14 @@ fn every_provider_shows_its_state_and_only_what_can_be_done_with_it() {
 
     screen.get_by_label("key").click();
     screen.run_steps(4);
-    screen.get_by_label("Stored");
+    // The status says it is stored; the Credential choice has a `Stored` of its own.
+    screen.get_by_role_and_label(Role::Label, "Stored");
     screen.get_by_label("Remove key");
     assert_eq!(screen.query_all_by_role(Role::PasswordInput).count(), 1);
 
     screen.get_by_label("envkey").click();
     screen.run_steps(4);
-    screen.get_by_label("Read from environment variable ENV_KEY.");
+    screen.get_by_label("$ENV_KEY");
     screen.get_by_label("Environment variable ENV_KEY is not set");
     assert_eq!(screen.query_all_by_role(Role::PasswordInput).count(), 0);
 }
