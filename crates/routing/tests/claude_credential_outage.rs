@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use providers::ProviderError;
 use providers::provider::claude::{ClaudeTokenBundle, ClaudeTokenStore};
-use routing::factory::{CredentialStoreClaudeTokenStore, forget_claude_credential_cache};
+use routing::factory::{CredentialStoreClaudeTokenStore, with_claude_credential_exclusive};
 use sandbox::CredentialError;
 use sandbox::credential::{CredentialStore, Secret};
 
@@ -165,33 +165,81 @@ fn rejected_or_replaced_credentials_are_not_served_during_an_outage() {
 
     keyring.session_lost.store(false, Ordering::SeqCst);
     adapter.save(&bundle("second")).unwrap();
-    forget_claude_credential_cache(&store, "claude");
+    with_claude_credential_exclusive::<(), ()>(&store, "claude", || Ok(())).unwrap();
     keyring.session_lost.store(true, Ordering::SeqCst);
     assert!(adapter.load().is_err());
 }
 
-// Given: keyring 障害中に OAuth refresh で回転した token（freshen_bundle の save 相当）
-// When: 障害中に使い続け、keyring が復旧して最初の操作が走る
-// Then: 保存は成功扱いで回転後の token を使い続け、復旧後の最初の操作で keyring へ保存され、再ログインは要らない
-#[test]
-fn a_token_rotated_during_an_outage_is_stored_after_recovery() {
+fn expired_bundle() -> ClaudeTokenBundle {
+    ClaudeTokenBundle {
+        expires_at: 0,
+        refresh_token: "refresh-1".into(),
+        ..bundle("access-1")
+    }
+}
+
+// Given: 期限切れの保存済み token と、keyring のセッションが失われた状態
+// When: 実際の OAuth refresh（refresh token が回転する）が走り、その後 keyring が復旧する
+// Then: 障害中は回転後の token で続行でき、復旧後の最初の token-store 操作で keyring へ保存され、
+// 再ログインも二度目の refresh も要らない
+#[tokio::test]
+async fn a_refresh_during_an_outage_is_stored_after_recovery_without_logging_in_again() {
+    use providers::provider::claude::{ClaudeOAuthClient, ClaudeOAuthConfig, ensure_fresh};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "access-2",
+            "refresh_token": "refresh-2",
+            "expires_in": 3600,
+            "token_type": "bearer",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let oauth = ClaudeOAuthClient::new(ClaudeOAuthConfig {
+        token_url: format!("{}/token", server.uri()),
+        ..Default::default()
+    })
+    .unwrap();
     let (keyring, store) = adapter();
     let adapter = CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
-    adapter.save(&bundle("first")).unwrap();
+    adapter.save(&expired_bundle()).unwrap();
     keyring.session_lost.store(true, Ordering::SeqCst);
 
-    adapter.save(&bundle("rotated")).unwrap();
-    assert_eq!(adapter.load().unwrap().unwrap().access_token, "rotated");
-    let other = CredentialStoreClaudeTokenStore::new(store, "claude".into());
-    assert_eq!(other.load().unwrap().unwrap().access_token, "rotated");
+    let refreshed = ensure_fresh(&adapter, &oauth).await.unwrap();
+    assert_eq!(refreshed.refresh_token, "refresh-2");
     let stored = keyring.value.lock().unwrap().clone().unwrap();
-    assert!(stored.expose().contains("first"), "障害中は保存されない");
+    assert!(
+        stored.expose().contains("refresh-1"),
+        "障害中は保存されない"
+    );
+    assert_eq!(adapter.load().unwrap().unwrap().refresh_token, "refresh-2");
 
     keyring.session_lost.store(false, Ordering::SeqCst);
-    assert_eq!(other.load().unwrap().unwrap().access_token, "rotated");
+    let later = CredentialStoreClaudeTokenStore::new(store, "claude".into());
+    assert_eq!(later.load().unwrap().unwrap().refresh_token, "refresh-2");
     let stored = keyring.value.lock().unwrap().clone().unwrap();
-    assert!(stored.expose().contains("rotated"), "復旧後に保存される");
+    assert!(stored.expose().contains("refresh-2"), "復旧後に保存される");
 
+    let again = ensure_fresh(&later, &oauth).await.unwrap();
+    assert_eq!(again.access_token, "access-2");
+}
+
+// Given: keyring のセッションが失われている / When: 通常の保存（GUI のログインなど）
+// Then: 保存できたと偽らずエラーを返し、後から書き戻される値を残さない
+#[test]
+fn an_ordinary_save_during_an_outage_fails_and_leaves_nothing_to_write_back() {
+    let (keyring, store) = adapter();
+    let adapter = CredentialStoreClaudeTokenStore::new(store, "claude".into());
     keyring.session_lost.store(true, Ordering::SeqCst);
-    assert_eq!(adapter.load().unwrap().unwrap().access_token, "rotated");
+
+    assert!(adapter.save(&bundle("login")).is_err());
+
+    keyring.session_lost.store(false, Ordering::SeqCst);
+    assert_eq!(adapter.load().unwrap(), None);
+    assert!(keyring.value.lock().unwrap().is_none());
 }

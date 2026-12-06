@@ -3,7 +3,7 @@
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Once, mpsc},
+    sync::{Arc, LazyLock, Mutex, Once, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -192,14 +192,32 @@ impl KeyringCredentialStore {
     }
 }
 
-/// セッション喪失後に backend を作り直す手段。worker 専用で、worker は単一スレッドのため
-/// 再接続は常に直列化され、同時に来た複数の呼び出しが重複して再接続することはない。
+/// 再接続の頻度制限と直列化の状態。差し替える default store はプロセス全体で共有されるため、
+/// この状態も worker 間で共有する（worker を開き直しても制限はリセットされない）。
+#[derive(Default)]
+struct ReconnectLimiter {
+    /// 最後に再接続を試みた時刻と、それが成功したか。
+    last: Option<(Instant, bool)>,
+}
+
+/// 頻度制限内で別の worker がすでに再接続していたかどうかを含む再接続の結果。
+enum Reconnected {
+    /// 新しい backend に差し替える。
+    Fresh(Box<dyn KeyringBackend>),
+    /// 直近に再接続が成功しているので、今の backend のまま再試行する。
+    Recent,
+    /// 頻度制限内、または再接続に失敗した。
+    Declined,
+}
+
+/// セッション喪失後に backend を作り直す手段。`limiter` を保持している間だけ再接続するので、
+/// 同じ limiter を共有する worker 同士でも再接続は直列化され、同時に重複して行われない。
 struct Reconnect {
     connect: Box<dyn FnMut() -> Result<Box<dyn KeyringBackend>, Error> + Send>,
     /// 頻度制限の時計。テストが実時間を待たずに進められるよう注入する。
     now: Box<dyn Fn() -> Instant + Send>,
     min_interval: Duration,
-    last_attempt: Option<Instant>,
+    limiter: Arc<Mutex<ReconnectLimiter>>,
 }
 
 impl Reconnect {
@@ -207,33 +225,46 @@ impl Reconnect {
         connect: impl FnMut() -> Result<Box<dyn KeyringBackend>, Error> + Send + 'static,
         now: impl Fn() -> Instant + Send + 'static,
         min_interval: Duration,
+        limiter: Arc<Mutex<ReconnectLimiter>>,
     ) -> Self {
         Self {
             connect: Box::new(connect),
             now: Box::new(now),
             min_interval,
-            last_attempt: None,
+            limiter,
         }
     }
 
     /// 前回の試行から `min_interval` 以上経っていれば新しい backend を作る。
     /// 失敗も試行として数え、障害中に再接続を連打しない。
-    fn try_connect(&mut self) -> Option<Box<dyn KeyringBackend>> {
+    fn try_connect(&mut self) -> Reconnected {
+        let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
         let now = (self.now)();
-        if let Some(last) = self.last_attempt
+        if let Some((last, succeeded)) = limiter.last
             && now.saturating_duration_since(last) < self.min_interval
         {
-            return None;
+            return if succeeded {
+                Reconnected::Recent
+            } else {
+                Reconnected::Declined
+            };
         }
-        self.last_attempt = Some(now);
-        catch_unwind(AssertUnwindSafe(|| (self.connect)()))
+        let connected = catch_unwind(AssertUnwindSafe(|| (self.connect)()))
             .ok()
-            .and_then(Result::ok)
+            .and_then(Result::ok);
+        limiter.last = Some((now, connected.is_some()));
+        connected.map_or(Reconnected::Declined, Reconnected::Fresh)
     }
 }
 
 fn os_reconnect() -> Reconnect {
-    Reconnect::new(connect_os, Instant::now, RECONNECT_MIN_INTERVAL)
+    static LIMITER: LazyLock<Arc<Mutex<ReconnectLimiter>>> = LazyLock::new(Arc::default);
+    Reconnect::new(
+        connect_os,
+        Instant::now,
+        RECONNECT_MIN_INTERVAL,
+        LIMITER.clone(),
+    )
 }
 
 /// Secret Service の default store は接続（セッション）を一つ保持し続けるため、新しい store で
@@ -271,17 +302,23 @@ fn serve(
     ) {
         return result;
     }
-    // 再接続も再試行も backend を呼ぶため、gate が閉じたら行わない。
+    let Some(reconnect) = reconnect.as_mut() else {
+        return result;
+    };
+    // 再接続も再試行も backend を呼ぶため、gate が閉じたら行わない。再接続が待たされている間に
+    // 閉じた場合に備え、再試行の直前にもう一度確かめる。
     if !open() {
         return Err(CredentialError::KeychainCancelled);
     }
-    match reconnect.as_mut().and_then(Reconnect::try_connect) {
-        Some(fresh) => {
-            *backend = fresh;
-            attempt(backend.as_mut(), operation, strict)
-        }
-        None => result,
+    match reconnect.try_connect() {
+        Reconnected::Fresh(fresh) => *backend = fresh,
+        Reconnected::Recent => {}
+        Reconnected::Declined => return result,
     }
+    if !open() {
+        return Err(CredentialError::KeychainCancelled);
+    }
+    attempt(backend.as_mut(), operation, strict)
 }
 
 fn attempt(
@@ -908,20 +945,33 @@ mod tests {
         clock: &TestClock,
     ) -> KeyringCredentialStore {
         let connect_service = service.clone();
+        spawn_reconnecting(
+            service.session(),
+            move || connect_service.connect(),
+            clock,
+            Arc::default(),
+            None,
+        )
+    }
+
+    /// `limiter` / `gate` を差し替えられる、再接続付き worker。
+    #[cfg(target_os = "linux")]
+    fn spawn_reconnecting(
+        backend: impl KeyringBackend,
+        connect: impl FnMut() -> Result<Box<dyn KeyringBackend>, Error> + Send + 'static,
+        clock: &TestClock,
+        limiter: Arc<Mutex<ReconnectLimiter>>,
+        gate: Option<KeyringGate>,
+    ) -> KeyringCredentialStore {
         let clock = clock.clone();
         let reconnect = Reconnect::new(
-            move || connect_service.connect(),
+            connect,
             move || clock.now(),
             RECONNECT_MIN_INTERVAL,
+            limiter,
         );
-        KeyringCredentialStore::spawn_gated(
-            service.session(),
-            WORKER_TIMEOUT,
-            false,
-            None,
-            Some(reconnect),
-        )
-        .unwrap()
+        KeyringCredentialStore::spawn_gated(backend, WORKER_TIMEOUT, false, gate, Some(reconnect))
+            .unwrap()
     }
 
     #[cfg(target_os = "linux")]
@@ -1011,5 +1061,176 @@ mod tests {
             assert!(is_session_lost(caller.join().unwrap()));
         }
         assert_eq!(service.connects(), 1, "再接続は一度だけ");
+    }
+
+    // Given: 再接続が待たされている間に、呼び出し元の接続が失われて gate が閉じる
+    // When: 再接続が完了する
+    // Then: 再試行は OS 操作を行わず、取消として終わる
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gate_closed_while_reconnecting_stops_the_retry() {
+        let service = FakeSecretService::new();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate: KeyringGate = {
+            let live = live.clone();
+            Arc::new(move || live.load(Ordering::SeqCst))
+        };
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let connect_service = service.clone();
+        let store = spawn_reconnecting(
+            service.session(),
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                connect_service.connect()
+            },
+            &TestClock::new(),
+            Arc::default(),
+            Some(gate),
+        );
+        service.restart();
+        let writer = {
+            let store = store.clone();
+            thread::spawn(move || store.set("token", &Secret::from("late".to_owned())))
+        };
+        entered_rx.recv().unwrap();
+        live.store(false, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(
+            writer.join().unwrap(),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        assert!(service.values.lock().unwrap().is_empty());
+    }
+
+    // Given: 同じ limiter を共有する、別々に開いた二つの worker と、停止中の Secret Service
+    // When: それぞれがセッション喪失を観測する
+    // Then: 頻度制限内の再接続は一度だけで、間隔後にはどちらも復旧できる
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn separately_opened_workers_share_one_reconnect_limit() -> Result<(), CredentialError> {
+        let service = FakeSecretService::new();
+        let clock = TestClock::new();
+        let limiter = Arc::<Mutex<ReconnectLimiter>>::default();
+        let open = || {
+            let connect_service = service.clone();
+            spawn_reconnecting(
+                service.session(),
+                move || connect_service.connect(),
+                &clock,
+                limiter.clone(),
+                None,
+            )
+        };
+        let (first, second) = (open(), open());
+        service.stop();
+
+        assert!(is_session_lost(first.get("token")));
+        assert!(is_session_lost(second.get("token")));
+        assert_eq!(service.connects(), 1);
+
+        service.restart();
+        clock.advance(RECONNECT_MIN_INTERVAL);
+        assert_eq!(second.get("token")?, None);
+        assert_eq!(service.connects(), 2);
+        Ok(())
+    }
+
+    /// 接続を持たず、サービスの稼働だけを見る backend。OS の default store のように
+    /// 一度の再接続で全 worker が直る場合を表す。失敗は `failed` へ通知する。
+    #[cfg(target_os = "linux")]
+    struct SharedConnection {
+        service: Arc<FakeSecretService>,
+        failed: Option<mpsc::Sender<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SharedConnection {
+        fn check(&self) -> Result<(), Error> {
+            if self.service.up.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if let Some(failed) = &self.failed {
+                let _ = failed.send(());
+            }
+            Err(Error::PlatformFailure(Box::new(no_session())))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl KeyringBackend for SharedConnection {
+        fn get(&mut self, key: String) -> Result<String, Error> {
+            self.check()?;
+            let values = self.service.values.lock().unwrap();
+            values.get(&key).cloned().ok_or(Error::NoEntry)
+        }
+        fn set(&mut self, _: String, _: String) -> Result<(), Error> {
+            self.check()
+        }
+        fn delete(&mut self, _: String) -> Result<(), Error> {
+            self.check()
+        }
+    }
+
+    // Given: 一方の worker が再接続中に、同じ障害を観測したもう一方の worker
+    // When: 再接続が成功して共有の接続が直る
+    // Then: もう一方は再接続せず、自分の操作を再試行して成功する
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_that_lost_the_race_retries_on_the_shared_reconnection() {
+        let service = FakeSecretService::new();
+        service
+            .values
+            .lock()
+            .unwrap()
+            .insert("token".to_owned(), "kept".to_owned());
+        service.stop();
+        let clock = TestClock::new();
+        let limiter = Arc::<Mutex<ReconnectLimiter>>::default();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (failed_tx, failed_rx) = mpsc::channel::<()>();
+        let connecting = service.clone();
+        let first = spawn_reconnecting(
+            SharedConnection {
+                service: service.clone(),
+                failed: None,
+            },
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                connecting.connects.fetch_add(1, Ordering::SeqCst);
+                connecting.up.store(true, Ordering::SeqCst);
+                Ok(Box::new(SharedConnection {
+                    service: connecting.clone(),
+                    failed: None,
+                }))
+            },
+            &clock,
+            limiter.clone(),
+            None,
+        );
+        let second = spawn_reconnecting(
+            SharedConnection {
+                service: service.clone(),
+                failed: Some(failed_tx),
+            },
+            || unreachable!("the second worker must not reconnect"),
+            &clock,
+            limiter,
+            None,
+        );
+
+        let reader = thread::spawn(move || first.get("token"));
+        entered_rx.recv().unwrap();
+        let waiting = thread::spawn(move || second.get("token"));
+        failed_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+
+        assert_eq!(reader.join().unwrap().unwrap().unwrap().expose(), "kept");
+        assert_eq!(waiting.join().unwrap().unwrap().unwrap().expose(), "kept");
+        assert_eq!(service.connects(), 1);
     }
 }

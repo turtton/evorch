@@ -36,6 +36,12 @@ impl fmt::Debug for ClaudeTokenBundle {
 pub trait ClaudeTokenStore: Send + Sync {
     fn load(&self) -> Result<Option<ClaudeTokenBundle>, ProviderError>;
     fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), ProviderError>;
+    /// Stores the result of an OAuth refresh. The server already rotated the token, so a store
+    /// that cannot reach its backend may keep this one value and write it back later instead of
+    /// failing. Defaults to [`Self::save`].
+    fn save_refreshed(&self, bundle: &ClaudeTokenBundle) -> Result<(), ProviderError> {
+        self.save(bundle)
+    }
     /// The server rejected `rejected`; a store keeping an in-memory copy must stop serving
     /// that copy if it still holds exactly those credentials.
     fn invalidate_cache(&self, _rejected: &ClaudeTokenBundle) {}

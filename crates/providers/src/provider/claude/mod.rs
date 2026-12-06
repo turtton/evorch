@@ -232,7 +232,7 @@ async fn freshen_bundle(
             .await
             .map_err(provider_auth_error)
             .inspect_err(|error| invalidate_on_auth_rejection(store, &bundle, error))?;
-        store.save(&refreshed)?;
+        store.save_refreshed(&refreshed)?;
         Ok(refreshed)
     } else {
         Ok(bundle)
