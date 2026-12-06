@@ -6215,6 +6215,7 @@ version = "0.1.0"
 dependencies = [
  "event-bus",
  "keyring",
+ "keyring-core",
  "libc",
  "portable-pty",
  "process-guard",
@@ -6230,6 +6231,7 @@ dependencies = [
  "tracing",
  "uuid",
  "zbus",
+ "zbus-secret-service-keyring-store",
 ]
 
 [[package]]

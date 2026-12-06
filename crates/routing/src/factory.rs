@@ -9,7 +9,7 @@ use providers::ProviderClient;
 use providers::error::ProviderError;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
 use providers::provider::claude::{
-    ClaudeClient, ClaudeInstallationId, ClaudeTokenBundle, ClaudeTokenStore,
+    ClaudeClient, ClaudeInstallationId, ClaudeTokenBundle, ClaudeTokenStore, RefreshBasis,
 };
 use providers::provider::codex::tokens::{CodexTokenStore, TokenBundle};
 use providers::provider::codex::{CodexClient, CodexConfig};
@@ -20,7 +20,7 @@ use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use sandbox::credential::{CredentialStore, Secret};
 
-use crate::credential_cache::{SecretCache, shared_cache};
+use crate::credential_cache::{Refreshed, SecretCache, shared_cache};
 use crate::{CredentialRef, ProviderProfile, RoutingError};
 
 /// codex の OAuth refresh endpoint の既定ベース URL。
@@ -117,6 +117,32 @@ impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
         self.cache
             .write(self.store.as_ref(), &self.key, &Secret::from(json))
             .map_err(credential_store_failure)
+    }
+
+    fn load_for_refresh(&self) -> Result<Option<(ClaudeTokenBundle, RefreshBasis)>, ProviderError> {
+        // Taken before the read: a deletion in between then supersedes this refresh.
+        let basis = RefreshBasis(self.cache.epoch());
+        Ok(self.load()?.map(|bundle| (bundle, basis)))
+    }
+
+    fn save_refreshed(
+        &self,
+        bundle: &ClaudeTokenBundle,
+        basis: RefreshBasis,
+    ) -> Result<(), ProviderError> {
+        let json = serde_json::to_string(bundle).map_err(|_| ProviderError::InvalidJson {
+            detail: "Could not encode Claude credentials".into(),
+        })?;
+        let outcome = self
+            .cache
+            .write_refreshed(self.store.as_ref(), &self.key, &Secret::from(json), basis.0)
+            .map_err(credential_store_failure)?;
+        match outcome {
+            Refreshed::Saved => Ok(()),
+            Refreshed::Superseded => Err(ProviderError::Request(
+                "Claude credentials were changed while refreshing; sign in again".into(),
+            )),
+        }
     }
 
     fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
@@ -543,10 +569,15 @@ fn v1_base_url(base_url: &str, default: &str) -> String {
     }
 }
 
-/// Drops the in-memory copy of a Claude login after someone else replaced or removed the
-/// stored credential (GUI key edits, logout), so a later outage cannot revive it.
-pub fn forget_claude_credential_cache(store: &Arc<dyn CredentialStore>, key: &str) {
-    shared_cache(store, key).forget();
+/// Runs `change` (a GUI key edit or logout that replaces or removes the stored credential) ordered
+/// against the cache writing a kept token back, and on success drops the in-memory copy so a later
+/// outage or write-back cannot revive it.
+pub fn with_claude_credential_exclusive<T, E>(
+    store: &Arc<dyn CredentialStore>,
+    key: &str,
+    change: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    shared_cache(store, key).exclusive(change)
 }
 
 /// [`CredentialError`] を provider 契約のエラーへ写像する。

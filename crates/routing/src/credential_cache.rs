@@ -5,6 +5,13 @@
 //! is never shadowed by an outdated copy. The copy is served only for a confirmed
 //! session-absent failure; locks, cancelled prompts and every other failure pass through.
 //! Nothing is retried: without a copy the failure is reported at once (user decision on #1422).
+//!
+//! One exception (#1492): an OAuth refresh result saved while the session is gone (the refresh
+//! rotated the token, so the stored one is already dead) is kept as the single unsaved copy and
+//! written back by the first operation after the service returns. Any other write (a login, a
+//! key edit) still fails when it cannot be stored, and never discards a kept refresh result; only a
+//! successful replacement or deletion does. Those advance an epoch, and a refresh that started before
+//! one of them (see `epoch`) is not stored or kept.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -16,6 +23,12 @@ use sandbox::credential::{CredentialStore, Secret};
 #[derive(Default)]
 struct State {
     value: Option<Secret>,
+    /// `value` was written while the session was gone and is not in the store yet. It is the
+    /// only copy of a rotated token, so it is written back before anything else is done.
+    unsaved: bool,
+    /// Counts successful deletions and replacements of the stored credential; a refresh that
+    /// started before one of them must not store its result.
+    epoch: u64,
     /// Fingerprint of a value the server rejected. It is never cached again until a
     /// different value is read or a write succeeds.
     rejected: Option<u64>,
@@ -26,12 +39,22 @@ struct State {
 #[derive(Default)]
 pub(crate) struct SecretCache {
     state: Mutex<State>,
+    /// Held while the cache itself writes to the store, and by [`SecretCache::exclusive`], so a
+    /// delete or replacement by someone else cannot interleave with a write-back.
+    persist: Mutex<()>,
 }
 
 fn fingerprint(secret: &Secret) -> u64 {
     let mut hasher = DefaultHasher::new();
     secret.expose().hash(&mut hasher);
     hasher.finish()
+}
+
+/// Outcome of storing a refresh result.
+pub(crate) enum Refreshed {
+    Saved,
+    /// The credential was deleted or replaced after the refresh started; nothing was stored.
+    Superseded,
 }
 
 fn session_unavailable() -> CredentialError {
@@ -45,11 +68,18 @@ impl SecretCache {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn persist(&self) -> MutexGuard<'_, ()> {
+        self.persist.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn read(
         &self,
         store: &dyn CredentialStore,
         key: &str,
     ) -> Result<Option<Secret>, CredentialError> {
+        if let Some(stored) = self.write_back(store, key) {
+            return stored;
+        }
         let observed = self.state().generation;
         match store.get(key) {
             Ok(value) => {
@@ -70,22 +100,135 @@ impl SecretCache {
         }
     }
 
+    /// Stores the value kept from an outage (`None`: nothing is waiting, or it was discarded
+    /// meanwhile). The persist lock is held across the write so a deletion or replacement made
+    /// through [`Self::exclusive`] is ordered strictly before or after it, never in between.
+    fn write_back(
+        &self,
+        store: &dyn CredentialStore,
+        key: &str,
+    ) -> Option<Result<Option<Secret>, CredentialError>> {
+        if !self.state().unsaved {
+            return None;
+        }
+        let _persist = self.persist();
+        let (value, generation) = {
+            let state = self.state();
+            (
+                state.value.clone().filter(|_| state.unsaved)?,
+                state.generation,
+            )
+        };
+        // A rejection that arrives while the write is under way makes the value unusable.
+        let unchanged = || self.state().generation == generation;
+        match store.set(key, &value) {
+            Ok(()) if unchanged() => {
+                self.state().unsaved = false;
+                Some(Ok(Some(value)))
+            }
+            Err(CredentialError::KeychainSessionUnavailable { .. }) if unchanged() => {
+                Some(Ok(Some(value)))
+            }
+            Ok(()) | Err(CredentialError::KeychainSessionUnavailable { .. }) => None,
+            // Locks and cancelled prompts need the user; the unsaved copy stays.
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Replaces the stored credential. A write that cannot reach the store is an error: the
+    /// person must not be told something is saved that is not. A failed write never discards a
+    /// token kept from an outage (it is replaced only by a successful write); without one the
+    /// in-memory copy is dropped because the stored value is no longer certain.
     pub(crate) fn write(
         &self,
         store: &dyn CredentialStore,
         key: &str,
         value: &Secret,
     ) -> Result<(), CredentialError> {
-        let started = self.forget();
-        store.set(key, value)?;
+        let _persist = self.persist();
+        let started = self.state().generation;
+        let result = store.set(key, value);
         let mut state = self.state();
-        // A rejection or replacement that raced with this write is newer than the value.
+        match result {
+            Ok(()) => {
+                state.epoch += 1;
+                state.unsaved = false;
+                state.rejected = None;
+                // A rejection that raced with the write is newer than the value.
+                state.value = (state.generation == started).then(|| value.clone());
+                state.generation += 1;
+                Ok(())
+            }
+            Err(error) => {
+                if !state.unsaved {
+                    state.generation += 1;
+                    state.value = None;
+                    state.rejected = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Replaces the stored credential with the result of an OAuth refresh that started from
+    /// `epoch` (see [`Self::epoch`]); a deletion or replacement since then supersedes it, and
+    /// nothing is stored. The refresh already rotated the token at the server, so when the
+    /// session is gone this is the only copy: it is kept (one value, in memory) and stored by the
+    /// first operation after the service returns.
+    pub(crate) fn write_refreshed(
+        &self,
+        store: &dyn CredentialStore,
+        key: &str,
+        value: &Secret,
+        epoch: u64,
+    ) -> Result<Refreshed, CredentialError> {
+        let _persist = self.persist();
+        if self.state().epoch != epoch {
+            return Ok(Refreshed::Superseded);
+        }
+        let started = self.forget();
+        match store.set(key, value) {
+            Ok(()) => self.keep(started, value, false),
+            Err(CredentialError::KeychainSessionUnavailable { .. }) => {
+                tracing::warn!(
+                    class = "session_unavailable",
+                    "refreshed credential kept in memory until the store returns"
+                );
+                self.keep(started, value, true);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Refreshed::Saved)
+    }
+
+    /// Counts the successful deletions and replacements. Take it before loading the credential a
+    /// refresh starts from and hand it to [`Self::write_refreshed`].
+    pub(crate) fn epoch(&self) -> u64 {
+        self.state().epoch
+    }
+
+    /// Remembers `value` unless a rejection or replacement that raced with the write is newer.
+    fn keep(&self, started: u64, value: &Secret, unsaved: bool) {
+        let mut state = self.state();
         if state.generation == started {
             state.generation += 1;
             state.rejected = None;
             state.value = Some(value.clone());
+            state.unsaved = unsaved;
         }
-        Ok(())
+    }
+
+    /// Runs a change someone else makes to the stored credential (delete, replace) so that it is
+    /// ordered against [`Self::write_back`] and supersedes every refresh that started earlier. If
+    /// it succeeded the in-memory copy is dropped; a failed change supersedes nothing.
+    pub(crate) fn exclusive<T, E>(&self, change: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let _persist = self.persist();
+        let result = change();
+        if result.is_ok() {
+            self.forget();
+            self.state().epoch += 1;
+        }
+        result
     }
 
     /// The server rejected the credentials a request used. Only if the cache still holds
@@ -96,6 +239,7 @@ impl SecretCache {
         if state.value.as_ref().is_some_and(is_rejected) {
             state.generation += 1;
             let value = state.value.take().expect("checked above");
+            state.unsaved = false;
             state.rejected = Some(fingerprint(&value));
         }
     }
@@ -105,6 +249,7 @@ impl SecretCache {
         let mut state = self.state();
         state.generation += 1;
         state.value = None;
+        state.unsaved = false;
         state.rejected = None;
         state.generation
     }
@@ -155,6 +300,8 @@ pub(crate) fn shared_cache(store: &Arc<dyn CredentialStore>, key: &str) -> Arc<S
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::io;
+    use std::sync::mpsc;
+    use std::thread;
 
     use super::*;
 
@@ -162,7 +309,7 @@ mod tests {
     struct ScriptedStore {
         values: Mutex<HashMap<String, Secret>>,
         get_script: Mutex<VecDeque<CredentialError>>,
-        set_error: Mutex<Option<CredentialError>>,
+        set_script: Mutex<VecDeque<CredentialError>>,
     }
 
     impl ScriptedStore {
@@ -178,6 +325,9 @@ mod tests {
                 script.push_back(error());
             }
         }
+        fn fail_sets(&self, error: CredentialError) {
+            self.set_script.lock().unwrap().push_back(error);
+        }
         fn outage(&self, count: usize) {
             self.fail_gets_with(count, no_session);
         }
@@ -191,7 +341,7 @@ mod tests {
             Ok(self.values.lock().unwrap().get(key).cloned())
         }
         fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
-            if let Some(error) = self.set_error.lock().unwrap().take() {
+            if let Some(error) = self.set_script.lock().unwrap().pop_front() {
                 return Err(error);
             }
             self.values
@@ -318,7 +468,7 @@ mod tests {
     }
 
     // Given: キャッシュ済みの値 / When: set で更新した後にセッション不在
-    // Then: 更新後の値を返す。保存に失敗したときは未確定の値を残さない
+    // Then: 更新後の値を返す。保存に失敗したとき（セッション不在を含む）は成功とせず未確定の値を残さない
     #[test]
     fn writes_replace_the_cache_and_failed_writes_drop_it() {
         let (store, cache) = primed("old");
@@ -328,12 +478,300 @@ mod tests {
         store.outage(1);
         assert_eq!(read(&cache, &store).as_deref(), Some("new"));
 
-        *store.set_error.lock().unwrap() = Some(no_session());
+        store.fail_sets(no_session());
         cache
             .write(&store, "claude", &Secret::from("newer".to_owned()))
             .unwrap_err();
         store.outage(1);
         assert!(cache.read(&store, "claude").is_err());
+    }
+
+    // Given: keyring 障害中に回転した token（保存できない）
+    // When: 障害中に読む / 復旧後の最初の読み取り
+    // Then: 障害中はその値を使い、復旧後の最初の操作で keyring へ保存する
+    #[test]
+    fn a_value_written_during_an_outage_is_stored_by_the_first_operation_after_it() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        store.fail_sets(no_session());
+        cache
+            .write_refreshed(
+                &store,
+                "claude",
+                &Secret::from("rotated".to_owned()),
+                cache.epoch(),
+            )
+            .unwrap();
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        assert_eq!(
+            store.values.lock().unwrap()["claude"].expose(),
+            "old",
+            "障害中は保存されない"
+        );
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "rotated");
+        assert!(!cache.state().unsaved);
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+    }
+
+    // Given: 障害中に保持した未保存の値 / When: 復旧後の最初の操作が読み取りでなく書き込み
+    // Then: 古い値ではなく新しい値が保存され、もう未保存ではない
+    #[test]
+    fn a_newer_write_supersedes_the_unsaved_value() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        cache
+            .write_refreshed(
+                &store,
+                "claude",
+                &Secret::from("first".to_owned()),
+                cache.epoch(),
+            )
+            .unwrap();
+        cache
+            .write(&store, "claude", &Secret::from("second".to_owned()))
+            .unwrap();
+
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "second");
+        assert!(!cache.state().unsaved);
+    }
+
+    // Given: 未保存の値 / When: ロック中で書き戻せない、または外部の置換・拒否で破棄される
+    // Then: ロック中はエラーを返して値を残し、破棄後は古い値で keyring を上書きしない
+    #[test]
+    fn an_unsaved_value_waits_for_unlock_and_is_not_written_after_being_discarded() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        cache
+            .write_refreshed(
+                &store,
+                "claude",
+                &Secret::from("rotated".to_owned()),
+                cache.epoch(),
+            )
+            .unwrap();
+        store.fail_sets(CredentialError::KeychainLocked);
+        assert!(matches!(
+            cache.read(&store, "claude"),
+            Err(CredentialError::KeychainLocked)
+        ));
+        assert!(cache.state().unsaved);
+
+        cache.reject_matching(|_| true);
+        store.put("claude", "relogin");
+        assert_eq!(read(&cache, &store).as_deref(), Some("relogin"));
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "relogin");
+    }
+
+    /// `set` を途中で止め、その間に別の操作を差し込めるストア。
+    struct GatedStore {
+        inner: ScriptedStore,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl GatedStore {
+        /// 次の `set` は、入ったことを通知し、再開の合図を待つ。
+        fn gate_next_set(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *self.entered.lock().unwrap() = Some(entered_tx);
+            *self.release.lock().unwrap() = Some(release_rx);
+            (entered_rx, release_tx)
+        }
+    }
+
+    impl CredentialStore for GatedStore {
+        fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<(), CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    /// 障害中に回転した値を未保存で持つキャッシュと、書き戻しを途中で止められるストア。
+    fn unsaved_with_gated_store(
+        recovered_set: Option<CredentialError>,
+    ) -> (
+        GatedStore,
+        SecretCache,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let store = GatedStore {
+            inner: ScriptedStore::default(),
+            entered: Mutex::default(),
+            release: Mutex::default(),
+        };
+        store.inner.put("claude", "old");
+        store.inner.fail_sets(no_session());
+        let cache = SecretCache::default();
+        cache
+            .write_refreshed(
+                &store,
+                "claude",
+                &Secret::from("rotated".to_owned()),
+                cache.epoch(),
+            )
+            .unwrap();
+        if let Some(error) = recovered_set {
+            store.inner.fail_sets(error);
+        }
+        let (entered, release) = store.gate_next_set();
+        (store, cache, entered, release)
+    }
+
+    // Given: 復旧後の書き戻しが keyring への保存の途中で止まっている
+    // When: その間に GUI の削除（exclusive）が始まり、書き戻しが再開する
+    // Then: 削除は書き戻しの後に行われ、削除済みの認証情報が keyring に復活しない
+    #[test]
+    fn a_deletion_is_ordered_after_an_in_flight_write_back() {
+        let (store, cache, entered, release) = unsaved_with_gated_store(None);
+
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| cache.read(&store, "claude"));
+            entered.recv().unwrap();
+            let held = cache.persist.try_lock().is_err();
+            let deleter = scope.spawn(|| cache.exclusive(|| store.delete("claude")));
+            release.send(()).unwrap();
+
+            assert_eq!(reader.join().unwrap().unwrap().unwrap().expose(), "rotated");
+            deleter.join().unwrap().unwrap();
+            assert!(held, "書き戻しは保存の間、永続化の排他を保持する");
+        });
+
+        assert!(store.inner.values.lock().unwrap().is_empty());
+        assert_eq!(read(&cache, &store.inner), None);
+    }
+
+    // Given: 保存の途中で止まっている書き戻しの値に対し、別のリクエストの認証拒否が届く
+    // When: 保存がセッション不在で終わる
+    // Then: 拒否済みの値を返さず、エラーになる
+    #[test]
+    fn a_rejection_during_a_write_back_stops_the_value_being_served() {
+        let (store, cache, entered, release) = unsaved_with_gated_store(Some(no_session()));
+        // The write-back fails with the session gone, and the read that follows finds it gone too.
+        store.inner.outage(1);
+
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| cache.read(&store, "claude"));
+            entered.recv().unwrap();
+            cache.reject_matching(|_| true);
+            release.send(()).unwrap();
+
+            assert!(reader.join().unwrap().is_err());
+        });
+    }
+
+    // Given: 回転後の値を保持している / When: 通常の保存が失敗する
+    // Then: 保持した値は残り、復旧後の最初の読み取りで保存される。失敗したログイン値は保持しない
+    #[test]
+    fn a_failed_ordinary_write_keeps_the_unsaved_refresh_result() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        cache
+            .write_refreshed(
+                &store,
+                "claude",
+                &Secret::from("rotated".to_owned()),
+                cache.epoch(),
+            )
+            .unwrap();
+        store.fail_sets(no_session());
+        cache
+            .write(&store, "claude", &Secret::from("login".to_owned()))
+            .unwrap_err();
+
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "rotated");
+    }
+
+    // Given: refresh の開始後に成功した削除・置換 / When: その結果を保存しようとする
+    // Then: 保存も保持もせず、古い結果は成功として返らない。置換した値は残る
+    #[test]
+    fn a_refresh_that_started_before_a_successful_change_is_superseded() {
+        let rotated = || Secret::from("rotated".to_owned());
+        for session_gone in [false, true] {
+            let (store, cache) = primed("old");
+            let epoch = cache.epoch();
+            cache.exclusive(|| store.delete("claude")).unwrap();
+            if session_gone {
+                store.fail_sets(no_session());
+            }
+            assert!(matches!(
+                cache.write_refreshed(&store, "claude", &rotated(), epoch),
+                Ok(Refreshed::Superseded)
+            ));
+            assert!(store.values.lock().unwrap().is_empty());
+            assert!(!cache.state().unsaved && cache.state().value.is_none());
+        }
+
+        let (store, cache) = primed("old");
+        let epoch = cache.epoch();
+        cache
+            .write(&store, "claude", &Secret::from("login".to_owned()))
+            .unwrap();
+        assert!(matches!(
+            cache.write_refreshed(&store, "claude", &rotated(), epoch),
+            Ok(Refreshed::Superseded)
+        ));
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("login"));
+    }
+
+    // Given: refresh の開始後に失敗した削除・置換 / When: refresh の結果を保存しようとする
+    // Then: 失敗した変更は何も無効にせず、結果は保存される
+    #[test]
+    fn a_failed_change_does_not_supersede_a_refresh() {
+        let (store, cache) = primed("old");
+        let epoch = cache.epoch();
+        cache
+            .exclusive(|| Err::<(), _>(CredentialError::KeychainLocked))
+            .unwrap_err();
+        store.fail_sets(CredentialError::KeychainLocked);
+        cache
+            .write(&store, "claude", &Secret::from("login".to_owned()))
+            .unwrap_err();
+
+        assert!(matches!(
+            cache.write_refreshed(&store, "claude", &Secret::from("rotated".to_owned()), epoch),
+            Ok(Refreshed::Saved)
+        ));
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "rotated");
+    }
+
+    // Given: 通常の書き込み（ログイン・キー編集）/ When: セッション不在で保存できない
+    // Then: 成功とせず、未保存の値を保持しない
+    #[test]
+    fn an_ordinary_write_that_cannot_be_stored_is_an_error_and_keeps_nothing() {
+        let store = ScriptedStore::default();
+        let cache = SecretCache::default();
+        store.fail_sets(no_session());
+
+        let error = cache
+            .write(&store, "claude", &Secret::from("login".to_owned()))
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CredentialError::KeychainSessionUnavailable { .. }
+        ));
+        assert!(!cache.state().unsaved);
+        assert!(cache.state().value.is_none());
     }
 
     // Given: キャッシュ済みの値 / When: 外部の更新・削除を forget する / Then: 破棄済みの値は使われない

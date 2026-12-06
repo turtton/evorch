@@ -33,9 +33,30 @@ impl fmt::Debug for ClaudeTokenBundle {
             .finish()
     }
 }
+/// Opaque marker of the stored credential a refresh started from; only the store that issued it
+/// interprets it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefreshBasis(pub u64);
+
 pub trait ClaudeTokenStore: Send + Sync {
     fn load(&self) -> Result<Option<ClaudeTokenBundle>, ProviderError>;
     fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), ProviderError>;
+    /// Loads the stored bundle a refresh starts from, together with the basis it was read at.
+    /// Defaults to [`Self::load`].
+    fn load_for_refresh(&self) -> Result<Option<(ClaudeTokenBundle, RefreshBasis)>, ProviderError> {
+        Ok(self.load()?.map(|bundle| (bundle, RefreshBasis::default())))
+    }
+    /// Stores the result of an OAuth refresh that started from `basis`. The server already
+    /// rotated the token, so a store that cannot reach its backend may keep this one value and
+    /// write it back later instead of failing. A store that saw the credential deleted or replaced
+    /// since `basis` must not store the result and returns an error. Defaults to [`Self::save`].
+    fn save_refreshed(
+        &self,
+        bundle: &ClaudeTokenBundle,
+        _basis: RefreshBasis,
+    ) -> Result<(), ProviderError> {
+        self.save(bundle)
+    }
     /// The server rejected `rejected`; a store keeping an in-memory copy must stop serving
     /// that copy if it still holds exactly those credentials.
     fn invalidate_cache(&self, _rejected: &ClaudeTokenBundle) {}

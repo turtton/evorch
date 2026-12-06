@@ -23,7 +23,7 @@ pub use profile::{
 pub(super) use profile::{ClaudeReasoningControls, ClaudeWireProfile};
 pub use quota::{ClaudeExtraUsage, ClaudeQuotaClient, ClaudeQuotaSnapshot, ClaudeQuotaWindow};
 pub(super) use request::{serialize_request, serialize_request_with_tools};
-pub use tokens::{ClaudeTokenBundle, ClaudeTokenStore, InMemoryClaudeTokenStore};
+pub use tokens::{ClaudeTokenBundle, ClaudeTokenStore, InMemoryClaudeTokenStore, RefreshBasis};
 pub(super) use tool_adapter::ClaudeToolAdapter;
 pub(super) use transport_context::{ClaudeRequestContext, ClaudeTransportContext};
 
@@ -98,7 +98,7 @@ impl ClaudeClient {
     ) -> Result<(AnthropicClient, ProviderAuth, ClaudeTokenBundle), ProviderError> {
         let lock = self.store.refresh_lock();
         let _guard = lock.lock().await;
-        let bundle = load_bundle(self.store.as_ref())?;
+        let (bundle, basis) = load_for_refresh(self.store.as_ref())?;
         if self
             .messages_account
             .get()
@@ -106,7 +106,7 @@ impl ClaudeClient {
         {
             return Err(account_changed());
         }
-        let bundle = freshen_bundle(self.store.as_ref(), &self.oauth, bundle).await?;
+        let bundle = freshen_bundle(self.store.as_ref(), &self.oauth, bundle, basis).await?;
         Ok((
             self.messages_client(&bundle)?,
             ProviderAuth::new(bundle.access_token.clone()),
@@ -201,7 +201,8 @@ pub(super) async fn ensure_fresh_locked(
     store: &dyn ClaudeTokenStore,
     oauth: &ClaudeOAuthClient,
 ) -> Result<ClaudeTokenBundle, ProviderError> {
-    freshen_bundle(store, oauth, load_bundle(store)?).await
+    let (bundle, basis) = load_for_refresh(store)?;
+    freshen_bundle(store, oauth, bundle, basis).await
 }
 
 fn account_identity(bundle: &ClaudeTokenBundle) -> Option<&str> {
@@ -215,9 +216,11 @@ fn account_changed() -> ProviderError {
     ProviderError::Request("Claude account changed; recreate the client and start a new run".into())
 }
 
-fn load_bundle(store: &dyn ClaudeTokenStore) -> Result<ClaudeTokenBundle, ProviderError> {
+fn load_for_refresh(
+    store: &dyn ClaudeTokenStore,
+) -> Result<(ClaudeTokenBundle, RefreshBasis), ProviderError> {
     store
-        .load()?
+        .load_for_refresh()?
         .ok_or_else(|| ProviderError::Request("Claude login required".into()))
 }
 
@@ -225,6 +228,7 @@ async fn freshen_bundle(
     store: &dyn ClaudeTokenStore,
     oauth: &ClaudeOAuthClient,
     bundle: ClaudeTokenBundle,
+    basis: RefreshBasis,
 ) -> Result<ClaudeTokenBundle, ProviderError> {
     if bundle.needs_refresh(unix_now()) {
         let refreshed = oauth
@@ -232,7 +236,7 @@ async fn freshen_bundle(
             .await
             .map_err(provider_auth_error)
             .inspect_err(|error| invalidate_on_auth_rejection(store, &bundle, error))?;
-        store.save(&refreshed)?;
+        store.save_refreshed(&refreshed, basis)?;
         Ok(refreshed)
     } else {
         Ok(bundle)
