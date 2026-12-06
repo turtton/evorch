@@ -81,8 +81,48 @@ pub(crate) enum CompactionError {
     UnsentBoundary(#[from] providers::provider::claude_agent_sdk::UnsentError),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
+    #[error("{0}")]
+    SdkOpenTurn(SdkOpenTurn),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+}
+
+/// Why a run served by the resident SDK backend cannot be summarized now: its SDK session holds
+/// the turn open, waiting for the results of a tool batch, and this build replaces such a
+/// session's history only at a turn boundary. The refusal is made before anything is prepared,
+/// so the run's history, checkpoints and session are as they were, and the next turn boundary
+/// is compacted as any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SdkOpenTurn {
+    /// The history ends in a tool round: the model's last step called tools whose results the
+    /// SDK session has not been given yet.
+    #[error(
+        "compaction is deferred: the SDK session is waiting for the results of a tool batch, and its history is replaced at a turn boundary only (the conversation is unchanged)"
+    )]
+    ToolBatch,
+    /// The compaction is the `compact` tool's own call, which is the batch the session waits on.
+    #[error(
+        "compaction is deferred: the `compact` call is the tool batch the SDK session is waiting on, and its history is replaced at a turn boundary only (the conversation is unchanged)"
+    )]
+    AgentCall,
+}
+
+/// Whether the SDK session of a run is held open by a tool batch: the compaction is an agent's
+/// (its own call is the batch), or the last assistant step of the visible history called tools.
+fn sdk_open_turn(visible: &[Message], reason: CompactionReason) -> Option<SdkOpenTurn> {
+    if reason == CompactionReason::Agent {
+        return Some(SdkOpenTurn::AgentCall);
+    }
+    visible
+        .iter()
+        .rfind(|message| message.role == Role::Assistant)
+        .filter(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        })
+        .map(|_| SdkOpenTurn::ToolBatch)
 }
 
 impl CompactionError {
@@ -187,16 +227,29 @@ async fn compact_now_with(
     reason: CompactionReason,
     idle: Option<IdleRun<'_>>,
 ) -> Result<CompactionOutcome, CompactionError> {
-    // The one product entry of the SDK host summary is a manual compaction at a turn boundary,
-    // and only when the run's next request is actually served by the resident SDK backend.
-    // Every other reason (automatic, an agent's, idle, a model switch) stays as it was.
-    let sdk_summary = reason == CompactionReason::Manual
-        && idle.is_none()
+    // The host summary of a run whose next request is actually served by the resident SDK
+    // backend is made for the run's own compactions: a manual one, the automatic one (the
+    // threshold and the hard-window retry) and an agent's. Idle and model-switch compactions
+    // stay as they were. A turn the SDK session holds open (a tool batch waits for its results)
+    // is refused with a typed reason before anything is prepared, never summarized the ordinary
+    // way: the run's session would no longer match its history.
+    let sdk_summary = idle.is_none()
+        && matches!(
+            reason,
+            CompactionReason::Manual | CompactionReason::Automatic | CompactionReason::Agent
+        )
         && sdk_summary_destination(state).await;
-    let projection_before = state.compaction.sdk_projection;
+    let before = (
+        state.compaction.sdk_projection,
+        state.compaction.sdk_turn_boundary_only,
+    );
     state.compaction.sdk_projection |= sdk_summary;
+    state.compaction.sdk_turn_boundary_only = sdk_summary;
     let result = compact_now_inner(state, reason, idle, sdk_summary, &[]).await;
-    state.compaction.sdk_projection = projection_before;
+    (
+        state.compaction.sdk_projection,
+        state.compaction.sdk_turn_boundary_only,
+    ) = before;
     result
 }
 
@@ -459,6 +512,16 @@ async fn compact_now_inner(
                     diagnostics::emit_nothing_to_compact(state, reason);
                 }
             }
+            if let CompactionError::SdkOpenTurn(_) = error {
+                // Nothing was read, prepared or committed. An automatic compaction is asked
+                // again at every request boundary while the context stays above the threshold,
+                // so it is shown once until a compaction commits.
+                if reason != CompactionReason::Automatic
+                    || !std::mem::replace(&mut state.compaction.sdk_open_turn_reported, true)
+                {
+                    failure_diagnostic(state, reason, &error.to_string());
+                }
+            }
             return Err(error);
         }
     };
@@ -571,6 +634,13 @@ pub(crate) async fn compact_candidate(
             ThresholdDecision::Trigger => {}
             ThresholdDecision::BelowThreshold => return Err(CompactionError::TooSmall),
         }
+    }
+    // Asked after the setting, the cooldown, the limits and the threshold have had their say,
+    // and before anything is read for a cut: a refusal here changes nothing.
+    if state.compaction.sdk_turn_boundary_only
+        && let Some(open) = sdk_open_turn(&visible, reason)
+    {
+        return Err(CompactionError::SdkOpenTurn(open));
     }
 
     // Only model-switch checkpoints replace raw history for future compaction.
@@ -984,6 +1054,7 @@ pub(crate) async fn compact_candidate(
     // Provider usage describes the pre-compaction input and cannot be reused.
     state.compaction.last_usage_estimated_tokens = None;
     state.compaction.nothing_to_compact_reported = false;
+    state.compaction.sdk_open_turn_reported = false;
     state.compaction.consecutive_failures = 0;
     state.compaction.retry_after_turn = 0;
     state.compaction.checkpoint_seq = state.compaction.checkpoint_seq.saturating_add(1);
@@ -1715,6 +1786,7 @@ async fn resummarize_history(
     // Provider usage describes the replaced history and cannot be reused.
     state.compaction.last_usage_estimated_tokens = None;
     state.compaction.nothing_to_compact_reported = false;
+    state.compaction.sdk_open_turn_reported = false;
     state.compaction.checkpoint_seq = state.compaction.checkpoint_seq.saturating_add(1);
     state.compaction.last_estimated_tokens = estimated_after;
     events.push(Event::new(CompactionEvent::Compacted {
