@@ -3,6 +3,8 @@ use super::*;
 #[cfg(test)]
 mod idle_turn_tests;
 #[cfg(test)]
+mod restored_child_review_tests;
+#[cfg(test)]
 mod scratch_publication_tests;
 
 impl AgentRuntime {
@@ -222,12 +224,15 @@ impl AgentRuntime {
                 reason: Some("registered".into()),
                 waiting: None,
             }));
-        let join = tokio::spawn(Self::run_guarded(
-            Arc::downgrade(&self.shared),
-            task,
-            channels,
-            None,
-        ));
+        // The context is built on the child's own task, ahead of its first model or tool
+        // request, so no store read happens under the registries the callers still hold.
+        let shared = Arc::downgrade(&self.shared);
+        let join = tokio::spawn(async move {
+            if let (Some(parent), Some(runtime)) = (parent, Self::from_weak(&shared)) {
+                runtime.prepare_restored_child_review(run_id, parent);
+            }
+            Self::run_guarded(shared, task, channels, None).await
+        });
         if let Some(entry) = runs.get_mut(&run_id) {
             entry._join = Some(join);
         }

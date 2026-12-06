@@ -728,24 +728,89 @@ impl AgentRuntime {
         if let Some(previous) = runs.get(&run_id) {
             review.loaded_skills = previous.loaded_skills.clone();
         }
-        if let Some(existing) = runs
+        let (review, resync) = Self::share_review_locked(store, review, runs);
+        resync.map_err(|error| Self::review_error(run_id, error))?;
+        Ok(review)
+    }
+
+    /// Binds `review` to the requests of a live run of the same root, resyncing them from
+    /// storage over the union of every lineage sharing them. The shared requests are kept
+    /// (never replaced) even when the resync fails: they are then unsynced for every holder,
+    /// so the caller that keeps `review` does not end up with an independent synced copy.
+    /// The caller holds `review_runs`.
+    fn share_review_locked(
+        store: &crate::RunStore,
+        mut review: crate::escalation_review::ReviewRunContext,
+        runs: &HashMap<RunId, crate::escalation_review::ReviewRunContext>,
+    ) -> (
+        crate::escalation_review::ReviewRunContext,
+        Result<(), storage::StorageError>,
+    ) {
+        let Some(existing) = runs
             .values()
             .find(|run| run.root_run_id == review.root_run_id)
+        else {
+            return (review, Ok(()));
+        };
+        let mut lineage = review.lineage_run_ids.clone();
+        for run in runs
+            .values()
+            .filter(|run| Arc::ptr_eq(&run.user_requests, &existing.user_requests))
         {
-            let mut lineage = review.lineage_run_ids.clone();
-            for run in runs
-                .values()
-                .filter(|run| Arc::ptr_eq(&run.user_requests, &existing.user_requests))
-            {
-                lineage.extend(run.lineage_run_ids.clone());
-            }
-            lineage.sort();
-            lineage.dedup();
-            crate::run_store::resync_review_context(store, existing, &lineage)
-                .map_err(|error| Self::review_error(run_id, error))?;
-            review.user_requests = existing.user_requests.clone();
+            lineage.extend(run.lineage_run_ids.clone());
         }
-        Ok(review)
+        lineage.sort();
+        lineage.dedup();
+        let resync = crate::run_store::resync_review_context(store, existing, &lineage);
+        review.user_requests = existing.user_requests.clone();
+        (review, resync)
+    }
+
+    /// Gives a restored delegated child the review context its saved lineage proves (#1538).
+    /// A restore registers the run without one, and nothing else builds it before the child's
+    /// first escalation request, which Auto review would refuse before reaching the model.
+    ///
+    /// Only the stored graph is evidence: the child needs a saved edge to the parent it was
+    /// restored under and the graph must have a unique root. Otherwise no entry is made and
+    /// review keeps refusing. A child that already has an entry is left as it is. Failure
+    /// never stops the child; it only stays without review context.
+    pub(crate) fn prepare_restored_child_review(&self, run_id: RunId, parent: RunId) {
+        let Some(store) = self.shared.run_store.get() else {
+            return;
+        };
+        let mut runs = self
+            .shared
+            .review_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runs.contains_key(&run_id) {
+            return;
+        }
+        let child = run_id.to_string();
+        let saved_parent = store.review_lineage_edges(&child).map(|edges| {
+            edges
+                .iter()
+                .any(|edge| edge.parent_run_id == parent.to_string())
+        });
+        let built = match saved_parent {
+            Ok(true) => crate::run_store::materialize_review_context(store, run_id)
+                .map(|review| Self::share_review_locked(store, review, &runs)),
+            Ok(false) => Err(storage::StorageError::Serialization(
+                "restored run has no saved review edge to its parent".into(),
+            )),
+            Err(error) => Err(error),
+        };
+        match built {
+            Ok((review, resync)) => {
+                if let Err(error) = resync {
+                    tracing::warn!(%run_id, %error, "restored run review evidence could not be resynchronized");
+                }
+                runs.insert(run_id, review);
+            }
+            Err(error) => {
+                tracing::warn!(%run_id, %error, "restored run review context could not be established");
+            }
+        }
     }
 
     fn record_host_input(
@@ -5240,7 +5305,7 @@ mod review_provenance_tests {
                 RunConfig::default(),
             )
             .expect("a non-Orchestrator child is admitted");
-        // register_restored deliberately leaves no review entry: model that state here.
+        // Model a trusted enqueue that finds no review entry for the child.
         runtime.shared.review_runs.lock().unwrap().remove(&child);
         runtime.send_message(child, "child only".into()).unwrap();
         let runs = runtime.shared.review_runs.lock().unwrap();
