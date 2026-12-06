@@ -26,9 +26,9 @@ struct Inner {
     peak_pending_events: AtomicUsize,
     peak_pending_bytes: AtomicUsize,
     persisted_events: AtomicU64,
-    coalesced_events: AtomicU64,
     skipped_diagnostics: AtomicU64,
     skipped_message_deltas: AtomicU64,
+    skipped_reasoning_deltas: AtomicU64,
     skipped_run_progress: AtomicU64,
     skipped_subscriber_lags: AtomicU64,
     skipped_ledger_covered: AtomicU64,
@@ -53,12 +53,12 @@ impl Default for TestChanges {
 #[derive(Clone, Default)]
 pub struct StorageBridgeMonitor(Arc<Inner>);
 
-/// A point-in-time view, including the current write and the delta accumulator.
+/// A point-in-time view of the queue and the write counters.
 #[derive(Debug, Default, Clone)]
 pub struct StorageBridgeSnapshot {
-    /// Original events accepted but not yet completed, including coalesced deltas.
+    /// Events accepted but not yet completed.
     pub pending_events: usize,
-    /// Sum of original serialized sizes (conservative after coalescing).
+    /// Sum of the pending events' serialized sizes.
     /// One event exceeding the byte budget is admitted exclusively and then
     /// checked against the storage event-size limit.
     pub pending_bytes: usize,
@@ -67,11 +67,12 @@ pub struct StorageBridgeSnapshot {
     pub oldest_pending_age: Duration,
     /// Successfully persisted rows, excluding usage buckets and skipped events.
     pub persisted_events: u64,
-    /// Original deltas merged into an earlier delta rather than stored separately.
-    pub coalesced_events: u64,
     pub skipped_diagnostics: u64,
     /// `MessageDelta` events left to the durable `MessageCompleted` text.
     pub skipped_message_deltas: u64,
+    /// `ReasoningDelta` events, which are live display only: the durable reasoning is
+    /// `ReasoningCompleted`.
+    pub skipped_reasoning_deltas: u64,
     /// `RunProgress` events, which are live display only.
     pub skipped_run_progress: u64,
     /// `SubscriberLagged` faults. The bus still logs each episode; only the
@@ -124,9 +125,9 @@ impl StorageBridgeMonitor {
                 .first_key_value()
                 .map_or(Duration::ZERO, |(_, age)| age.elapsed()),
             persisted_events: self.0.persisted_events.load(Ordering::Relaxed),
-            coalesced_events: self.0.coalesced_events.load(Ordering::Relaxed),
             skipped_diagnostics: self.0.skipped_diagnostics.load(Ordering::Relaxed),
             skipped_message_deltas: self.0.skipped_message_deltas.load(Ordering::Relaxed),
+            skipped_reasoning_deltas: self.0.skipped_reasoning_deltas.load(Ordering::Relaxed),
             skipped_run_progress: self.0.skipped_run_progress.load(Ordering::Relaxed),
             skipped_subscriber_lags: self.0.skipped_subscriber_lags.load(Ordering::Relaxed),
             skipped_ledger_covered: self.0.skipped_ledger_covered.load(Ordering::Relaxed),
@@ -158,6 +159,12 @@ impl StorageBridgeMonitor {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn skipped_reasoning_delta(&self) {
+        self.0
+            .skipped_reasoning_deltas
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn skipped_run_progress(&self) {
         self.0.skipped_run_progress.fetch_add(1, Ordering::Relaxed);
     }
@@ -177,10 +184,6 @@ impl StorageBridgeMonitor {
         self.0
             .skipped_ledger_covered
             .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn coalesced(&self) {
-        self.0.coalesced_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn register(&self, bytes: usize) -> PendingRegistration {
@@ -254,22 +257,6 @@ pub(super) struct PendingRegistration {
     id: u64,
     count: usize,
     bytes: usize,
-}
-
-impl PendingRegistration {
-    pub(super) fn merge(&mut self, mut other: Self) {
-        self.count += other.count;
-        self.bytes += other.bytes;
-        let mut state = self
-            .monitor
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.oldest.remove(&other.id);
-        other.count = 0;
-        other.bytes = 0;
-    }
 }
 
 impl Drop for PendingRegistration {

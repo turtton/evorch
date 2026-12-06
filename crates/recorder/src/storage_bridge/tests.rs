@@ -265,7 +265,7 @@ fn metrics_can_be_disabled_without_disabling_conversation_persistence() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_single_reasoning_fragment_flushes_on_deadline_and_shutdown_drains_the_tail() {
+async fn accepted_reasoning_is_written_without_waiting_and_shutdown_drains_the_tail() {
     let (_dir, storage, db) = fixture();
     let bus = Arc::new(EventBus::new(32));
     let bridge = StorageBridge::new(storage.handle(), "session");
@@ -275,19 +275,16 @@ async fn a_single_reasoning_fragment_flushes_on_deadline_and_shutdown_drains_the
         shutdown.await.unwrap();
     });
 
-    let event = Event::new(event_bus::MessageEvent::ReasoningDelta {
-        run_id: Some("run".into()),
-        delta: "deadline".into(),
+    let event = Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: "accepted".into(),
     });
     bus.emit(event.clone());
-    monitor.wait_for(|state| state.pending_events == 1).await;
-    assert_eq!(monitor.snapshot().persisted_events, 0);
-    tokio::time::advance(coalescing::MAX_COALESCE_AGE).await;
     monitor.wait_for(|state| state.persisted_events == 1).await;
     assert_eq!(db.events_all_ordered().unwrap()[0].event, event);
-    bus.emit(Event::new(event_bus::MessageEvent::ReasoningDelta {
-        run_id: Some("run".into()),
-        delta: "tail".into(),
+    bus.emit(Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: "tail".into(),
     }));
     // The blocking SQLite worker keeps the paused runtime from automatically
     // advancing timers. Signal shutdown explicitly rather than waiting for a
@@ -297,7 +294,7 @@ async fn a_single_reasoning_fragment_flushes_on_deadline_and_shutdown_drains_the
     let events = db.events_all_ordered().unwrap();
     assert_eq!(events.len(), 2);
     assert!(matches!(&events[1].event.kind,
-        EventKind::Message(event_bus::MessageEvent::ReasoningDelta { delta, .. }) if delta == "tail"));
+        EventKind::Message(event_bus::MessageEvent::ReasoningCompleted { text, .. }) if text == "tail"));
     assert_eq!(monitor.snapshot().pending_events, 0);
     assert_eq!(monitor.snapshot().oldest_pending_age, Duration::ZERO);
 }

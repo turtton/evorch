@@ -167,9 +167,9 @@ async fn stream_bursts_are_drained_while_sqlite_writer_is_busy() {
     let mut expected = Vec::new();
     for batch in 0..40 {
         for token in 0..16 {
-            let event = Event::new(event_bus::MessageEvent::ReasoningDelta {
-                run_id: Some("run".into()),
-                delta: format!("{batch}:{token} "),
+            let event = Event::new(event_bus::MessageEvent::ReasoningCompleted {
+                run_id: "run".into(),
+                text: format!("{batch}:{token} "),
             });
             bus.emit(event.clone());
             expected.push(event);
@@ -184,7 +184,7 @@ async fn stream_bursts_are_drained_while_sqlite_writer_is_busy() {
     drop(bus);
     task.await.unwrap();
 
-    // Then: orderly shutdown preserves every token and its run, with fewer rows and no subscriber lag.
+    // Then: orderly shutdown stores every event once, in emission order, with no subscriber lag.
     let stored = db.events_all_ordered().unwrap();
     assert!(!stored.iter().any(|row| matches!(
         row.event.kind,
@@ -196,28 +196,7 @@ async fn stream_bursts_are_drained_while_sqlite_writer_is_busy() {
             matches!(row.event.kind, event_bus::EventKind::Message(_)).then_some(row.event)
         })
         .collect();
-    let text = |events: &[Event]| -> String {
-        events
-            .iter()
-            .map(|event| match &event.kind {
-                event_bus::EventKind::Message(event_bus::MessageEvent::ReasoningDelta {
-                    run_id,
-                    delta,
-                }) => {
-                    assert_eq!(run_id.as_deref(), Some("run"));
-                    delta.as_str()
-                }
-                other => panic!("unexpected event: {other:?}"),
-            })
-            .collect()
-    };
-    assert_eq!(text(&messages), text(&expected));
-    assert!(
-        messages.len() < expected.len() / 4,
-        "{} rows for {} tokens",
-        messages.len(),
-        expected.len()
-    );
+    assert_eq!(messages, expected);
 }
 
 #[tokio::test]
@@ -318,4 +297,69 @@ fn diagnostics_survive_storage_replay_with_run_and_thread_attribution() {
     );
     assert_eq!(db.events_by_session("session").unwrap(), stored);
     assert!(db.restore_sessions().unwrap().is_empty());
+}
+
+// Given: a turn interrupted after streaming reasoning, with a tool call still open, recorded
+// through the real bridge
+// When: the session is restored from a reopened database
+// Then: the open tool call and the accepted reasoning are there; the streamed fragments, which
+// are no longer stored, leave no pending text
+#[test]
+fn an_interrupted_turn_restores_without_stored_reasoning_fragments() {
+    use event_bus::{EventKind, MessageEvent, ToolEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: dir.path().join("interrupted.db"),
+        ..StorageConfig::default()
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    let mut bridge = StorageBridge::new(storage.handle(), "session");
+    let events = [
+        Event::new(LifecycleEvent::Started {
+            session_id: "session".into(),
+        }),
+        Event::new(MessageEvent::ReasoningDelta {
+            run_id: Some("run".into()),
+            delta: "think ".into(),
+        }),
+        Event::new(MessageEvent::ReasoningDelta {
+            run_id: Some("run".into()),
+            delta: "more".into(),
+        }),
+        Event::new(MessageEvent::ReasoningCompleted {
+            run_id: "run".into(),
+            text: "think more".into(),
+        }),
+        Event::new(ToolEvent::ToolStarted {
+            tool_name: "tool".into(),
+            call_id: "c1".into(),
+            run_id: Some("run".into()),
+            input: None,
+            parent_call_id: None,
+        }),
+    ];
+    for event in &events {
+        bridge.handle_event(event).unwrap();
+    }
+    drop(bridge);
+    drop(storage);
+
+    let db = Database::open(&config).unwrap();
+    let snapshot = db.restore_session("session").unwrap().expect("a session");
+    assert_eq!(snapshot.pending_reasoning, "");
+    assert_eq!(snapshot.pending_message, "");
+    assert_eq!(
+        snapshot.open_tool_calls,
+        [("tool".to_owned(), "c1".to_owned())]
+    );
+    let stored = db.events_by_session("session").unwrap();
+    assert!(!stored.iter().any(|row| matches!(
+        row.event.kind,
+        EventKind::Message(MessageEvent::ReasoningDelta { .. })
+    )));
+    assert!(
+        stored.iter().any(|row| matches!(&row.event.kind,
+        EventKind::Message(MessageEvent::ReasoningCompleted { text, .. }) if text == "think more"))
+    );
 }

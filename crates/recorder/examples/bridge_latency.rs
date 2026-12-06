@@ -14,9 +14,9 @@ use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use storage::{Storage, StorageConfig};
 
 fn event(index: usize) -> Event {
-    Event::new(MessageEvent::ReasoningDelta {
-        run_id: Some(format!("run-{}", index % 8)),
-        delta: format!("fragment {index}"),
+    Event::new(MessageEvent::ReasoningCompleted {
+        run_id: format!("run-{}", index % 8),
+        text: format!("thought {index}"),
     })
 }
 

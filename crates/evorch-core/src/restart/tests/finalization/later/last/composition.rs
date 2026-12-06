@@ -160,9 +160,9 @@ pub(super) struct Load {
     ack: Mutex<Option<Gate>>,
 }
 fn event(index: usize) -> event_bus::Event {
-    event_bus::Event::new(event_bus::MessageEvent::ReasoningDelta {
-        run_id: None, // No coalescing: each accepted event must produce one row.
-        delta: format!("composition-{index}"),
+    event_bus::Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "composition-run".into(),
+        text: format!("composition-{index}"),
     })
 }
 impl Load {
@@ -231,9 +231,9 @@ impl Load {
             .unwrap(),
             self.rows
         );
-        let settled = event_bus::Event::new(event_bus::MessageEvent::ReasoningDelta {
-            run_id: None,
-            delta: "settle".into(),
+        let settled = event_bus::Event::new(event_bus::MessageEvent::ReasoningCompleted {
+            run_id: "composition-run".into(),
+            text: "settle".into(),
         });
         let (seen, release) = self.trace.block(
             "persist_end",
@@ -344,11 +344,11 @@ impl Load {
             .unwrap();
         let mut actual = Vec::new();
         for payload in payloads {
-            if let event_bus::EventKind::Message(event_bus::MessageEvent::ReasoningDelta {
-                delta,
+            if let event_bus::EventKind::Message(event_bus::MessageEvent::ReasoningCompleted {
+                text,
                 ..
             }) = serde_json::from_str(&payload.unwrap()).unwrap()
-                && let Some(index) = delta.strip_prefix("composition-")
+                && let Some(index) = text.strip_prefix("composition-")
             {
                 actual.push(index.parse::<usize>().unwrap());
             }

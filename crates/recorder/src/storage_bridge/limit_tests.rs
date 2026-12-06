@@ -35,11 +35,18 @@ fn synchronous_bridge_also_preserves_oversized_completed_text() {
     assert_eq!(completions, [event]);
 }
 
+// Given: accepted reasoning observations whose single text is larger than a stored row
+// Then: each is split into rows within the cap that lose no text
 #[tokio::test]
-async fn oversized_single_unicode_and_escaped_fragments_respect_every_row_cap() {
+async fn oversized_unicode_and_escaped_observations_respect_every_row_cap() {
+    const ROW_CAP: u64 = 64 * 1024;
     let dir = tempfile::tempdir().unwrap();
     let config = StorageConfig {
-        db_path: dir.path().join("single-fragment.db"),
+        db_path: dir.path().join("single-observation.db"),
+        hard_limits: storage::HardLimits {
+            max_event_bytes: ROW_CAP,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let storage = Storage::open(config.clone()).unwrap();
@@ -49,10 +56,10 @@ async fn oversized_single_unicode_and_escaped_fragments_respect_every_row_cap() 
     let monitor = bridge.monitor();
     let task = spawn_test_bridge(&bus, bridge, Duration::from_secs(3600));
     let expected = ["あ".repeat(30_000), "\"\\\n\u{1}🦀".repeat(12_000)];
-    for (run, text) in [Some("a"), None].into_iter().zip(&expected) {
-        bus.emit(Event::new(event_bus::MessageEvent::ReasoningDelta {
-            run_id: run.map(str::to_owned),
-            delta: text.clone(),
+    for (run, text) in ["a", "b"].into_iter().zip(&expected) {
+        bus.emit(Event::new(event_bus::MessageEvent::ReasoningCompleted {
+            run_id: run.to_owned(),
+            text: text.clone(),
         }));
     }
     drop(bus);
@@ -60,14 +67,14 @@ async fn oversized_single_unicode_and_escaped_fragments_respect_every_row_cap() 
     let mut actual = [String::new(), String::new()];
     let mut counts = [0, 0];
     for row in db.events_all_ordered().unwrap() {
-        assert!(serde_json::to_vec(&row.event.kind).unwrap().len() <= 64 * 1024);
-        let EventKind::Message(event_bus::MessageEvent::ReasoningDelta { run_id, delta }) =
+        assert!(serde_json::to_vec(&row.event.kind).unwrap().len() as u64 <= ROW_CAP);
+        let EventKind::Message(event_bus::MessageEvent::ReasoningCompleted { run_id, text }) =
             row.event.kind
         else {
-            panic!("expected reasoning")
+            panic!("expected a reasoning observation")
         };
-        let index = usize::from(run_id.is_none());
-        actual[index].push_str(&delta);
+        let index = usize::from(run_id == "b");
+        actual[index].push_str(&text);
         counts[index] += 1;
     }
     assert_eq!(actual, expected);
@@ -100,9 +107,9 @@ async fn oversized_secret_text_is_rejected_whole_instead_of_hidden_by_splitting(
             .is_some()
     );
     let text = format!("{}{}{}", " ".repeat(90), fixture, " ".repeat(100));
-    bus.emit(Event::new(event_bus::MessageEvent::ReasoningDelta {
-        run_id: Some("r".into()),
-        delta: text.clone(),
+    bus.emit(Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "r".into(),
+        text: text.clone(),
     }));
     bus.emit(Event::new(event_bus::MessageEvent::MessageCompleted {
         run_id: "r".into(),
@@ -116,16 +123,16 @@ async fn oversized_secret_text_is_rejected_whole_instead_of_hidden_by_splitting(
 }
 
 #[tokio::test]
-async fn small_storage_limit_splits_batches_and_oversized_originals_without_loss() {
-    // Given: a cap fitting exactly two escaped deltas when measured like storage.
+async fn small_storage_limit_keeps_a_burst_and_splits_the_oversized_original_without_loss() {
+    // Given: a cap fitting exactly two escaped chunks when measured like storage.
     let chunk = "chunk \"with\" \n🦀 ";
-    let delta = |text: String| {
-        Event::new(event_bus::MessageEvent::ReasoningDelta {
-            run_id: Some("limited".into()),
-            delta: text,
+    let observation = |text: String| {
+        Event::new(event_bus::MessageEvent::ReasoningCompleted {
+            run_id: "limited".into(),
+            text,
         })
     };
-    let base = serde_json::to_vec(&delta(String::new()).kind)
+    let base = serde_json::to_vec(&observation(String::new()).kind)
         .unwrap()
         .len();
     let increment = serde_json::to_vec(chunk).unwrap().len() - 2;
@@ -148,87 +155,36 @@ async fn small_storage_limit_splits_batches_and_oversized_originals_without_loss
 
     // When: valid originals arrive in a burst, followed by one original above the cap.
     for _ in 0..25 {
-        bus.emit(delta(chunk.into()));
+        bus.emit(observation(chunk.into()));
     }
-    bus.emit(delta(chunk.repeat(3)));
+    bus.emit(observation(chunk.repeat(3)));
     drop(bus);
     task.await.unwrap();
 
     // Then: every row respects the hard cap and no text is lost, including the
-    // oversized original, which is split instead of rejected.
+    // oversized original, which is split into two rows instead of rejected.
     let stored = db.events_all_ordered().unwrap();
-    assert_eq!(stored.len(), 15);
+    assert_eq!(stored.len(), 27);
     let mut actual = String::new();
     for row in stored {
         assert!(serde_json::to_vec(&row.event.kind).unwrap().len() as u64 <= max_event_bytes);
-        let EventKind::Message(event_bus::MessageEvent::ReasoningDelta { run_id, delta }) =
+        let EventKind::Message(event_bus::MessageEvent::ReasoningCompleted { run_id, text }) =
             row.event.kind
         else {
-            panic!("expected delta")
+            panic!("expected an observation")
         };
-        assert_eq!(run_id.as_deref(), Some("limited"));
-        actual.push_str(&delta);
+        assert_eq!(run_id, "limited");
+        actual.push_str(&text);
     }
     assert_eq!(actual, chunk.repeat(28));
     let snapshot = monitor.snapshot();
-    assert_eq!(snapshot.persisted_events, 15);
-    assert_eq!(snapshot.coalesced_events, 12);
+    assert_eq!(snapshot.persisted_events, 27);
     assert_eq!(snapshot.failed_events, 0);
     assert_eq!(snapshot.pending_events, 0);
 }
 
 #[tokio::test]
-async fn midnight_deltas_keep_separate_rows_and_independent_daily_budgets() {
-    // Given: adjacent deltas 20 ms apart, on opposite sides of UTC midnight.
-    let mut before = Event::new(event_bus::MessageEvent::ReasoningDelta {
-        run_id: Some("midnight".into()),
-        delta: "before".into(),
-    });
-    before.meta.wall_clock = UNIX_EPOCH + Duration::from_millis(86_400_000 - 10);
-    let mut after = before.clone();
-    after.meta.wall_clock = UNIX_EPOCH + Duration::from_millis(86_400_000 + 10);
-    let EventKind::Message(event_bus::MessageEvent::ReasoningDelta { delta, .. }) = &mut after.kind
-    else {
-        unreachable!()
-    };
-    *delta = "after!".into();
-    let max_daily_event_bytes = serde_json::to_vec(&before.kind).unwrap().len() as u64;
-    let dir = tempfile::tempdir().unwrap();
-    let config = StorageConfig {
-        db_path: dir.path().join("midnight.db"),
-        hard_limits: storage::HardLimits {
-            max_daily_event_bytes,
-            ..Default::default()
-        },
-        ..StorageConfig::default()
-    };
-    let storage = Storage::open(config.clone()).unwrap();
-    let db = Database::open(&config).unwrap();
-    let bus = Arc::new(EventBus::new(32));
-    let bridge = StorageBridge::new(storage.handle(), "session");
-    let monitor = bridge.monitor();
-    let task = spawn_test_bridge(&bus, bridge, Duration::from_secs(60));
-
-    // When: each day accepts its full budget before the bridge shuts down.
-    bus.emit(before.clone());
-    bus.emit(after.clone());
-    drop(bus);
-    task.await.unwrap();
-
-    // Then: neither day's bytes are attributed to the other; timestamps survive.
-    let stored: Vec<_> = db
-        .events_all_ordered()
-        .unwrap()
-        .into_iter()
-        .map(|row| row.event)
-        .collect();
-    assert_eq!(stored, [before, after]);
-    assert_eq!(monitor.snapshot().failed_events, 0);
-    assert_eq!(monitor.snapshot().coalesced_events, 0);
-}
-
-#[tokio::test]
-async fn invalid_timestamp_deltas_remain_independently_rejected() {
+async fn invalid_timestamp_events_remain_independently_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let config = StorageConfig {
         db_path: dir.path().join("timestamps.db"),
@@ -241,9 +197,9 @@ async fn invalid_timestamp_deltas_remain_independently_rejected() {
     let monitor = bridge.monitor();
     let task = spawn_test_bridge(&bus, bridge, Duration::from_secs(60));
 
-    let mut valid = Event::new(event_bus::MessageEvent::ReasoningDelta {
-        run_id: Some("run".into()),
-        delta: "accepted".into(),
+    let mut valid = Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: "accepted".into(),
     });
     valid.meta.wall_clock = UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64 - 1);
     let mut overflow = valid.clone();
@@ -263,6 +219,5 @@ async fn invalid_timestamp_deltas_remain_independently_rejected() {
         .collect();
     assert_eq!(stored, [valid]);
     assert_eq!(monitor.snapshot().failed_events, 2);
-    assert_eq!(monitor.snapshot().coalesced_events, 0);
     assert_eq!(monitor.snapshot().pending_bytes, 0);
 }

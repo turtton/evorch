@@ -25,16 +25,17 @@ fn fixture() -> (test_socket_dir::SplitDir, Storage, Database) {
     (dir, storage, db)
 }
 
-fn delta(text: &str) -> Event {
-    Event::new(MessageEvent::ReasoningDelta {
-        run_id: Some("run".into()),
-        delta: text.into(),
+fn reasoning(text: &str) -> Event {
+    Event::new(MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: text.into(),
     })
 }
 
 #[test]
-fn owned_shutdown_drains_partial_delta_with_a_continuously_live_producer() {
+fn owned_shutdown_drains_accepted_events_with_a_continuously_live_producer() {
     let (_dir, storage, db) = fixture();
+    let handle = storage.handle();
     let bus = Arc::new(EventBus::new(256));
     let owner = OwnedStorageBridge::spawn(
         bus.clone(),
@@ -44,7 +45,14 @@ fn owned_shutdown_drains_partial_delta_with_a_continuously_live_producer() {
     )
     .unwrap();
     let monitor = owner.monitor();
-    let event = delta("pending at application close");
+    // The writer is held, so the first event stays accepted-but-unwritten until shutdown
+    // drains it, and the producer below starts only after the bridge has taken that event
+    // (the bus keeps 256 slots, so a faster producer could otherwise overwrite it unseen).
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    handle.pause_writer_for_test(entered, released).unwrap();
+    entered_rx.recv().unwrap();
+    let event = reasoning("accepted before application close");
     assert_eq!(bus.emit(event.clone()), 1);
     monitor.wait_for_blocking(|state| state.pending_events >= 1);
     assert_eq!(monitor.snapshot().persisted_events, 0);
@@ -74,6 +82,7 @@ fn owned_shutdown_drains_partial_delta_with_a_continuously_live_producer() {
         drop(owner);
         let _ = closed.send(());
     });
+    release.send(()).unwrap();
     let result = completion.recv();
     running.store(false, Ordering::Relaxed);
     producer.join().unwrap();
@@ -81,13 +90,13 @@ fn owned_shutdown_drains_partial_delta_with_a_continuously_live_producer() {
     closer.join().unwrap();
     let stored = db.events_all_ordered().unwrap();
     // Info diagnostics are skipped and lag faults are not persisted, so only the
-    // pending fragment remains, exactly once.
+    // accepted reasoning remains, exactly once.
     let events: Vec<_> = stored.iter().map(|row| &row.event).collect();
     assert_eq!(events, [&event]);
     assert_eq!(monitor.snapshot().pending_events, 0);
     assert_eq!(monitor.snapshot().failed_events, 0);
     // Producers can still emit, but events after closure are outside its snapshot.
-    assert_eq!(bus.emit(delta("after close")), 0);
+    assert_eq!(bus.emit(reasoning("after close")), 0);
     assert_eq!(db.events_all_ordered().unwrap(), stored);
 }
 
@@ -110,7 +119,7 @@ fn startup_error_drops_guard_and_persists_its_snapshot_before_storage_closes() {
     }
     let (_dir, storage, db) = fixture();
     let bus = Arc::new(EventBus::new(32));
-    let event = delta("startup tail");
+    let event = reasoning("startup tail");
     assert_eq!(
         fail_after_start(bus.clone(), storage, event.clone()),
         Err("later startup failure")
@@ -132,7 +141,7 @@ fn explicit_shutdown_is_idempotent_and_leaves_the_writer_available_until_drop() 
         Duration::from_secs(60),
     )
     .unwrap();
-    bus.emit(delta("tail"));
+    bus.emit(reasoning("tail"));
     owner.shutdown();
     owner.shutdown();
     owner.handle().flush_usage_now().unwrap();
@@ -151,13 +160,13 @@ fn flush_acknowledges_durable_rows_without_stopping_the_subscriber() {
         Duration::from_secs(60),
     )
     .unwrap();
-    let before = delta("before barrier");
+    let before = reasoning("before barrier");
     bus.emit(before.clone());
     owner.flush().unwrap();
     assert_eq!(db.events_all_ordered().unwrap()[0].event, before);
     assert_eq!(owner.monitor().snapshot().pending_events, 0);
     assert_eq!(bus.receiver_count(), 1);
-    let after = delta("after barrier");
+    let after = reasoning("after barrier");
     bus.emit(after.clone());
     owner.shutdown();
     let rows = db.events_all_ordered().unwrap();
@@ -189,7 +198,7 @@ fn flush_barrier_reports_a_rejected_write_instead_of_acknowledging_success() {
         Duration::from_secs(60),
     )
     .unwrap();
-    bus.emit(delta("rejected"));
+    bus.emit(reasoning("rejected"));
     let error = owner.flush().unwrap_err();
     assert!(error.to_string().contains("EventSize"), "{error}");
     assert_eq!(owner.monitor().snapshot().failed_events, 1);
@@ -218,7 +227,7 @@ fn a_checked_shutdown_reports_a_tail_write_that_failed_after_the_last_flush() {
     )
     .unwrap();
     owner.flush().unwrap();
-    bus.emit(delta("rejected tail"));
+    bus.emit(reasoning("rejected tail"));
 
     let error = owner.try_shutdown().unwrap_err();
 
@@ -243,7 +252,7 @@ fn a_checked_shutdown_reports_a_clean_join_once_the_tail_is_written() {
         Duration::from_secs(60),
     )
     .unwrap();
-    bus.emit(delta("tail"));
+    bus.emit(reasoning("tail"));
 
     owner.try_shutdown().unwrap();
     owner.try_shutdown().unwrap();
@@ -331,7 +340,7 @@ fn non_audit_secret_rejection_is_failed_not_stored_and_has_safe_evidence() {
     let (_dir, storage, db) = fixture();
     let bus = Arc::new(EventBus::new(32));
     let rejected = secret_diagnostic();
-    let accepted = delta("following event");
+    let accepted = reasoning("following event");
     let (send, receive) = std::sync::mpsc::channel();
     let (rejected_kind, accepted_kind) = (rejected.kind.clone(), accepted.kind.clone());
     assert!(
@@ -442,7 +451,7 @@ fn oversized_non_audit_is_failed_not_stored_and_does_not_block_the_next_event() 
     let (_dir, storage, db) = fixture();
     let bus = Arc::new(EventBus::new(32));
     let rejected = oversized_tool();
-    let accepted = delta("following event");
+    let accepted = reasoning("following event");
     let (send, receive) = std::sync::mpsc::channel();
     let (rejected_kind, accepted_kind) = (rejected.kind.clone(), accepted.kind.clone());
     assert!(
