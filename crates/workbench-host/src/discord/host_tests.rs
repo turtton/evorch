@@ -641,6 +641,78 @@ async fn a_caller_of_another_generation_or_thread_gets_the_same_unavailable() {
 }
 
 #[tokio::test]
+async fn a_reference_from_a_read_works_for_its_own_intake_and_kind_only() {
+    let rig = Rig::new(true, true).await;
+    rig.host.refs().count_instead_of_random();
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    {
+        let mut channel = rig.channel.0.lock().unwrap();
+        channel.push((1001, "42".into()));
+        channel.push((1004, "45".into()));
+    }
+    rig.host.tick().await;
+    let caller = rig.caller();
+    let unavailable = DiscordToolAnswer::Unavailable;
+    let refused = |answer| {
+        assert_eq!(json_of(answer), json!({"status": "unavailable"}));
+    };
+    let page = json_of(rig.host.read(&caller, None, Some(1)).await);
+    let cursor = page["next_cursor"]
+        .as_str()
+        .expect("a visible message lies beyond")
+        .to_owned();
+    let newest = page["messages"][0]["message_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // With a counted random source the handles are exactly the source's values, in issue
+    // order (the cursor of the page first): nothing about the channel or the message is
+    // written into them.
+    assert_eq!(cursor, format!("dref2.{}", "01".repeat(16)));
+    assert_eq!(newest, format!("dref2.{}", "02".repeat(16)));
+
+    // A message reference is not a cursor and a cursor is not a message reference.
+    assert_eq!(
+        rig.host.read(&caller, Some(newest.clone()), None).await,
+        unavailable
+    );
+    refused(rig.host.reply(&caller, cursor.clone(), REPLY.into()).await);
+    let rest = json_of(rig.host.read(&caller, Some(cursor.clone()), None).await);
+    assert!(rest["messages"].to_string().contains("#1001 "), "{rest}");
+
+    // Another generation, thread or project gets nothing from a reference that is real.
+    let mut stale = caller.clone();
+    stale.generation = ConnectionGeneration::from_u64(caller.generation.get() + 7);
+    let mut elsewhere = caller.clone();
+    elsewhere.thread = "another-thread".into();
+    let mut moved = caller.clone();
+    moved.project_root = rig.dir.path().to_path_buf();
+    for other in [stale, elsewhere, moved] {
+        assert_eq!(
+            rig.host.reply(&other, newest.clone(), REPLY.into()).await,
+            unavailable
+        );
+        assert_eq!(
+            rig.host.read(&other, Some(cursor.clone()), None).await,
+            unavailable
+        );
+    }
+
+    // Text that looks like the stateless form of the first version opens nothing.
+    for handwritten in [
+        format!("dref1.m.{}.1.200.1004", caller.generation.get()),
+        "dref2.00000000000000000000000000000000".to_owned(),
+    ] {
+        refused(rig.host.reply(&caller, handwritten, REPLY.into()).await);
+    }
+    assert!(rig.posts().await.is_empty());
+    assert_eq!(
+        json_of(rig.host.reply(&caller, newest, REPLY.into()).await),
+        json!({"status": "sent"})
+    );
+}
+#[tokio::test]
 async fn a_ledger_that_cannot_be_saved_authorizes_nothing_and_no_stale_snapshot_is_used() {
     let rig = Rig::new(true, false).await;
     assert_eq!(

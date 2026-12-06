@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use config::{
     DiscordBinding, DiscordConfig, DiscordEpochLedger, DiscordRule, DiscordStanding,
-    DiscordVisibility, RefKind, ScopedRef,
+    DiscordVisibility, RefKind,
 };
 use event_bus::EventBus;
 use sandbox::approval::{
@@ -27,6 +27,7 @@ use workbench_protocol::ids::ClientId;
 use super::adapter::DiscordAdapter;
 use super::adapter_tests::{BODY_MARKER, TOKEN, binding, id, message};
 use super::credential::BotToken;
+use super::refs::IssuedRefs;
 use super::reply::*;
 
 const API: &str = "/api/v10";
@@ -182,6 +183,7 @@ struct Rig {
     binding: Arc<Mutex<Option<CurrentBinding>>>,
     ledger: DiscordEpochLedger,
     clock: Arc<FakeClock>,
+    refs: Arc<IssuedRefs>,
     service: ReplyService,
     timeout: Duration,
 }
@@ -240,7 +242,10 @@ impl Rig {
         start.auto_reply = auto_reply;
         let source: Arc<Mutex<Option<CurrentBinding>>> = Arc::default();
         let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000)));
-        let service = Self::start_service(&server, timeout, &storage, &registry, &source, &clock);
+        let refs = Arc::new(IssuedRefs::new(clock.clone()));
+        let service = Self::start_service(
+            &server, timeout, &storage, &registry, &source, &clock, &refs,
+        );
         let mut rig = Self {
             server,
             world,
@@ -252,6 +257,7 @@ impl Rig {
             binding: source,
             ledger: DiscordEpochLedger::default(),
             clock,
+            refs,
             service,
             timeout,
         };
@@ -266,6 +272,7 @@ impl Rig {
         registry: &Arc<ApprovalRegistry>,
         source: &Arc<Mutex<Option<CurrentBinding>>>,
         clock: &Arc<FakeClock>,
+        refs: &Arc<IssuedRefs>,
     ) -> ReplyService {
         let adapter = DiscordAdapter::connect_to_loopback_mock(
             &binding(),
@@ -281,6 +288,7 @@ impl Rig {
             registry.clone(),
             Arc::new(move || source.lock().unwrap().clone()),
             clock.clone(),
+            refs.clone(),
         )
         .unwrap()
     }
@@ -300,15 +308,20 @@ impl Rig {
         self.set_binding(next);
     }
 
-    fn message_ref(&self, target: u64) -> String {
+    fn issue(&self, kind: RefKind, target: u64) -> String {
         let current = self.binding.lock().unwrap().clone().unwrap();
-        ScopedRef::issue(
-            RefKind::Message,
-            &current.binding,
-            &current.epochs,
-            id(&target.to_string()),
-        )
-        .encode()
+        self.refs
+            .issue(
+                kind,
+                &current.binding,
+                &current.epochs,
+                id(&target.to_string()),
+            )
+            .expect("a reference")
+    }
+
+    fn message_ref(&self, target: u64) -> String {
+        self.issue(RefKind::Message, target)
     }
 
     fn call(&self, target: u64, text: &str) -> ReplyCall {
@@ -401,6 +414,7 @@ impl Rig {
         .unwrap();
         self.bus = Arc::new(EventBus::new(256));
         self.registry = ApprovalRegistry::for_bus(&self.bus);
+        self.refs = Arc::new(IssuedRefs::new(self.clock.clone()));
         self.service = Self::start_service(
             &self.server,
             self.timeout,
@@ -408,6 +422,7 @@ impl Rig {
             &self.registry,
             &self.binding,
             &self.clock,
+            &self.refs,
         );
         self.storage = Some(storage);
     }
@@ -858,6 +873,54 @@ async fn who_wrote_the_message_changes_what_is_seen_but_never_the_permission_to_
 }
 
 #[tokio::test]
+async fn a_clock_set_back_does_not_bring_an_expired_reference_back() {
+    let rig = Rig::new(true).await;
+    let handle = rig.message_ref(900);
+    let start = rig.clock.0.load(Ordering::SeqCst);
+    rig.advance(config::REF_TTL_MS + 10);
+    // Something else uses the table while the clock is late, then the clock is set back.
+    let _ = rig.message_ref(901);
+    rig.clock.0.store(start + 1, Ordering::SeqCst);
+    let mut call = rig.call(900, REPLY_MARKER);
+    call.message_ref = handle;
+    assert_eq!(rig.service.reply(call).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+}
+#[tokio::test]
+async fn a_rule_on_everyone_binds_members_whose_answer_does_not_list_it() {
+    // The guild is 100, so role 100 is `@everyone`. The mock's member answers never contain
+    // it (author 5 has `roles: []`), as Discord's do not.
+    let mut rig = Rig::new(true).await;
+    rig.edit(|b| {
+        b.users.insert(
+            id("5"),
+            DiscordRule {
+                visibility: DiscordVisibility::Normal,
+                standing: Some(DiscordStanding::Owner),
+                note: None,
+            },
+        );
+        b.roles
+            .insert(id("100"), blocked_role(DiscordVisibility::Blocked));
+    });
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
+    rig.world
+        .roles
+        .lock()
+        .unwrap()
+        .insert("5".into(), vec!["77".into()]);
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+
+    // Ignoring everyone keeps the message readable, so a reply still goes out.
+    rig.edit(|b| {
+        b.roles
+            .insert(id("100"), blocked_role(DiscordVisibility::Ignore));
+    });
+    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+    assert_eq!(rig.posts().await.len(), 1);
+}
+#[tokio::test]
 async fn a_reference_that_does_not_open_is_unavailable_whatever_the_reason() {
     let mut rig = Rig::new(true).await;
     let good = rig.message_ref(900);
@@ -868,21 +931,24 @@ async fn a_reference_that_does_not_open_is_unavailable_whatever_the_reason() {
     });
     let mut forged = good.clone();
     forged.push('0');
-    let cursor = {
+    let expired = rig.message_ref(900);
+    rig.advance(config::REF_TTL_MS);
+    let cursor = rig.issue(RefKind::Cursor, 900);
+    let stateless = {
         let current = rig.binding.lock().unwrap().clone().unwrap();
-        ScopedRef::issue(
-            RefKind::Cursor,
-            &current.binding,
-            &current.epochs,
-            id("900"),
+        format!(
+            "dref1.m.{}.{}.200.900",
+            current.epochs.generation, current.epochs.policy
         )
-        .encode()
     };
+    let after_deadline = rig.message_ref(900);
     for (name, reference) in [
         ("an older policy", other_policy),
         ("malformed", "not-a-reference".to_owned()),
         ("a forged tail", forged),
         ("a cursor", cursor),
+        ("a hand-written reference of the stateless form", stateless),
+        ("past its deadline", expired),
         ("empty", String::new()),
     ] {
         let mut call = rig.call(900, REPLY_MARKER);
@@ -894,9 +960,27 @@ async fn a_reference_that_does_not_open_is_unavailable_whatever_the_reason() {
         );
     }
     assert!(rig.posts().await.is_empty());
-    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+    let mut call = rig.call(900, REPLY_MARKER);
+    call.message_ref = after_deadline;
+    assert_eq!(rig.service.reply(call).await, ReplyStatus::Sent);
 }
 
+#[tokio::test]
+async fn a_reference_does_not_survive_a_restart_and_a_new_read_issues_a_new_one() {
+    let mut rig = Rig::new(true).await;
+    let before = rig.message_ref(900);
+    assert_ne!(
+        before,
+        rig.message_ref(900),
+        "every issue is a new random handle"
+    );
+    rig.restart().await;
+    let mut call = rig.call(900, REPLY_MARKER);
+    call.message_ref = before;
+    assert_eq!(rig.service.reply(call).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+}
 #[tokio::test]
 async fn text_that_cannot_be_sent_is_refused_not_cut() {
     let rig = Rig::new(true).await;
@@ -1219,6 +1303,7 @@ async fn a_core_that_dies_while_the_post_is_in_flight_leaves_the_next_core_stopp
         &registry,
         &rig.binding,
         &rig.clock,
+        &rig.refs,
     );
     let pause = |s: &Storage| {
         s.handle()

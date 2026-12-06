@@ -5,14 +5,13 @@
 //! from the request inputs. The wire assertions compare the sent bytes independently of the
 //! mock's cache arithmetic.
 //!
-//! The scripted model cannot know a `message_ref` before the host issues it, so the script
-//! carries the reference the host issues for the message (the reference is a pure function
-//! of the binding, the epochs and the message), and the test asserts that the host's own
-//! `discord_read` returned that same reference.
+//! The scripted model cannot know a `message_ref` before the host issues it, and a real one is
+//! random. The host's table is switched to a counted sequence here, so the script carries the
+//! first handle it will issue, and the test asserts that the host's own `discord_read`
+//! returned that same reference.
 
 use std::sync::Arc;
 
-use config::{DiscordEpochs, RefKind, ScopedRef};
 use event_bus::{AgentRunPhase, EventBus, EventKind, EventReceiver, LifecycleEvent, ProviderEvent};
 use mock_openai::{
     ScriptedResponse, StreamingMockOpenAi,
@@ -22,7 +21,6 @@ use runtime::{AgentRuntime, ModelSource, Role, RunId, RuntimeComposition, compos
 use sandbox::approval::{ApprovalDecision, ApprovalProvenance, ApprovalRegistry};
 use serde_json::Value;
 
-use super::adapter_tests::id;
 use super::host_tests::Rig;
 use super::reply::ReplyStatus;
 
@@ -126,6 +124,7 @@ impl World {
             vec![MODEL.into()],
         );
         let rig = Rig::with_model(auto_reply, &mock.base_url()).await;
+        rig.host.refs().count_instead_of_random();
         drop(rig.runtime.bind_lane_delivery_host(Arc::new(NoLaneThreads)));
         let receiver = rig.runtime.event_bus().subscribe();
         let config = rig
@@ -196,20 +195,9 @@ impl World {
         }
     }
 
-    /// The reference the host issues for `message` under the binding as it is now.
-    fn message_ref(&self, message: &str) -> String {
-        let live = self.rig.host.live();
-        let live = live.first().expect("a binding that resolves");
-        ScopedRef::issue(
-            RefKind::Message,
-            &live.binding,
-            &DiscordEpochs {
-                generation: live.resolved.generation,
-                policy: live.resolved.policy,
-            },
-            id(message),
-        )
-        .encode()
+    /// The handle the host issues for the one message the run reads: the first it issues.
+    fn message_ref(&self) -> String {
+        format!("dref2.{}", "01".repeat(16))
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -224,7 +212,7 @@ impl World {
     /// An owner message arrives in the channel and the run reads it and answers it (the
     /// script), then the run waits for its owner again.
     async fn notice_read_and_reply(&mut self, message: &str) {
-        let message_ref = self.message_ref(message);
+        let message_ref = self.message_ref();
         self.mock.enqueue(vec![
             ScriptedResponse::tool_call("tool", MODEL, 0, "read-1", "discord_read", ["{}"]),
             ScriptedResponse::tool_call(
@@ -346,7 +334,7 @@ async fn an_automatic_reply_is_sent_once_and_the_wire_stays_append_only() {
     );
     assert_eq!(posts[0]["message_reference"]["fail_if_not_exists"], true);
     world.next_turn().await;
-    let message_ref = world.message_ref("1001");
+    let message_ref = world.message_ref();
     let requests = world.verify(&message_ref);
     let reply = tool_result_of(&requests[4], "reply-1")["content"].to_string();
     assert!(reply.contains("sent"), "{reply}");
@@ -393,7 +381,7 @@ async fn confirmed_reply(decision: ApprovalDecision) {
     let before = world.requests().len();
     world.next_turn().await;
     assert_eq!(world.requests().len(), before + 1);
-    let message_ref = world.message_ref("1001");
+    let message_ref = world.message_ref();
     let requests = world.verify(&message_ref);
     // The result the run was given is not rewritten by the decision, and the decision adds
     // nothing to the conversation: the follow-up is the only new input.

@@ -2,6 +2,9 @@
 //! (ADR 0047 §2, §3). None of them can carry a message body except the confirmed
 //! reply, which is text evorch itself will send.
 
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+
 use serde_json::{Value, json};
 
 use crate::discord_epoch::{ConnectionGeneration, DiscordEpochs, PolicyVersion};
@@ -80,6 +83,33 @@ pub fn current_visibility(
     binding.judge_author(author, roles)
 }
 
+/// The service an intake belongs to. Only Discord has one today; a reference names its
+/// service so that one service's reference can never open another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntakeService {
+    Discord,
+}
+
+/// Whose a reference is: the project, the service and the evorch thread of one intake
+/// (ADR 0049 §5). A reference issued for one intake never opens for another, even for
+/// another thread of the same project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeKey {
+    service: IntakeService,
+    project_root: PathBuf,
+    intake_thread: String,
+}
+
+impl DiscordBinding {
+    pub fn intake_key(&self) -> IntakeKey {
+        IntakeKey {
+            service: IntakeService::Discord,
+            project_root: self.project_root.clone(),
+            intake_thread: self.intake_thread.clone(),
+        }
+    }
+}
+
 /// What a scoped value refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefKind {
@@ -90,23 +120,25 @@ pub enum RefKind {
 }
 
 /// The one failure of opening a reference. It deliberately says nothing about why:
-/// malformed, from another connection, from an older policy and not visible all look alike.
+/// malformed, never issued, from another intake or connection, from an older policy,
+/// evicted, expired and not visible all look alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefUnavailable;
 
-/// A message reference or cursor handed to the agent. It is tied to the connection and
-/// the policy that issued it and fails to open once either changes. It names a message
-/// but proves nothing about it: visibility is judged again at each use.
+/// What a reference handle stands for: a message or a cursor of one intake's connection
+/// under the policy that issued it. It names a message but proves nothing about it:
+/// visibility is judged again at each use. The agent never sees these fields, only the
+/// handle of a [`RefTable`], so the scope cannot be written by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedRef {
     kind: RefKind,
+    intake: IntakeKey,
     generation: ConnectionGeneration,
     policy: PolicyVersion,
+    guild: DiscordId,
     channel: DiscordId,
     message: DiscordId,
 }
-
-const REF_PREFIX: &str = "dref1";
 
 impl ScopedRef {
     pub fn issue(
@@ -117,52 +149,18 @@ impl ScopedRef {
     ) -> Self {
         Self {
             kind,
+            intake: binding.intake_key(),
             generation: epochs.generation,
             policy: epochs.policy,
+            guild: binding.guild_id.clone(),
             channel: binding.channel_id.clone(),
             message,
         }
     }
 
-    pub fn encode(&self) -> String {
-        let kind = match self.kind {
-            RefKind::Message => 'm',
-            RefKind::Cursor => 'c',
-        };
-        format!(
-            "{REF_PREFIX}.{kind}.{}.{}.{}.{}",
-            self.generation, self.policy, self.channel, self.message
-        )
-    }
-
-    pub fn decode(text: &str) -> Result<Self, RefUnavailable> {
-        let parts: Vec<&str> = text.split('.').collect();
-        let [prefix, kind, generation, policy, channel, message] = parts.as_slice() else {
-            return Err(RefUnavailable);
-        };
-        let kind = match (*prefix, *kind) {
-            (REF_PREFIX, "m") => RefKind::Message,
-            (REF_PREFIX, "c") => RefKind::Cursor,
-            _ => return Err(RefUnavailable),
-        };
-        let id = |text: &str| DiscordId::try_from(text).map_err(|_| RefUnavailable);
-        let counter = |text: &str| {
-            (!text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| text.parse::<u64>().ok())
-                .flatten()
-                .ok_or(RefUnavailable)
-        };
-        Ok(Self {
-            kind,
-            generation: ConnectionGeneration::from_u64(counter(generation)?),
-            policy: PolicyVersion::from_u64(counter(policy)?),
-            channel: id(channel)?,
-            message: id(message)?,
-        })
-    }
-
     /// The message this names, if it is of `kind` and still belongs to the binding's
-    /// current connection and policy.
+    /// intake, current connection and policy. Expiry belongs to the [`RefTable`] that
+    /// holds the handle.
     pub fn open(
         &self,
         kind: RefKind,
@@ -171,14 +169,145 @@ impl ScopedRef {
     ) -> Result<&DiscordId, RefUnavailable> {
         if !binding.enabled
             || self.kind != kind
+            || self.intake != binding.intake_key()
             || self.generation != epochs.generation
             || self.policy != epochs.policy
+            || self.guild != binding.guild_id
             || self.channel != binding.channel_id
         {
             return Err(RefUnavailable);
         }
         Ok(&self.message)
     }
+}
+
+/// Most live handles a [`RefTable`] keeps. Issuing more evicts the oldest, which then has
+/// to be read again.
+pub const REF_TABLE_CAPACITY: usize = 4_096;
+/// How long a handle opens, in milliseconds.
+pub const REF_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+
+const HANDLE_PREFIX: &str = "dref2.";
+const ENTROPY_BYTES: usize = 16;
+const ISSUE_ATTEMPTS: usize = 8;
+
+struct Issued {
+    scope: ScopedRef,
+    expires_at_ms: i64,
+}
+
+/// The table of the handles a host issued (ADR 0049 §5). A handle is random text that
+/// carries nothing: what it stands for lives here only, so a handle that was not issued
+/// by this table (guessed, forged, from before a restart) opens nothing. The table holds
+/// scopes, never a message body, and is bounded in size and in time. Nothing is written
+/// to storage: after a restart every handle is dead and the agent reads again.
+pub struct RefTable {
+    entries: HashMap<String, Issued>,
+    order: VecDeque<String>,
+    capacity: usize,
+    ttl_ms: i64,
+}
+
+impl Default for RefTable {
+    fn default() -> Self {
+        Self::with_limits(REF_TABLE_CAPACITY, REF_TTL_MS)
+    }
+}
+
+impl RefTable {
+    pub fn with_limits(capacity: usize, ttl_ms: i64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+            ttl_ms,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// A handle for `scope`, which opens for the table's time to live from `now_ms`. `entropy`
+    /// supplies fresh random bytes for each attempt; a handle that is already in use is
+    /// never replaced, and `None` comes back only if the source keeps repeating itself.
+    /// Nothing is evicted for a handle that is not issued.
+    pub fn issue(
+        &mut self,
+        scope: ScopedRef,
+        now_ms: i64,
+        mut entropy: impl FnMut() -> [u8; ENTROPY_BYTES],
+    ) -> Option<String> {
+        let handle = (0..ISSUE_ATTEMPTS)
+            .map(|_| format!("{HANDLE_PREFIX}{}", hex(&entropy())))
+            .find(|handle| !self.entries.contains_key(handle))?;
+        self.make_room(now_ms);
+        self.entries.insert(
+            handle.clone(),
+            Issued {
+                scope,
+                expires_at_ms: now_ms.saturating_add(self.ttl_ms),
+            },
+        );
+        self.order.push_back(handle.clone());
+        Some(handle)
+    }
+
+    /// The scope `handle` stands for, if it is a live handle of `kind` that still belongs
+    /// to `binding`'s intake, connection and policy.
+    pub fn open(
+        &mut self,
+        handle: &str,
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        now_ms: i64,
+    ) -> Result<ScopedRef, RefUnavailable> {
+        if !well_formed(handle) {
+            return Err(RefUnavailable);
+        }
+        let issued = self.entries.get(handle).ok_or(RefUnavailable)?;
+        if now_ms >= issued.expires_at_ms {
+            self.entries.remove(handle);
+            return Err(RefUnavailable);
+        }
+        issued.scope.open(kind, binding, epochs)?;
+        Ok(issued.scope.clone())
+    }
+
+    /// Drops what has expired at the front of the issue order, then the oldest until one
+    /// more handle fits.
+    fn make_room(&mut self, now_ms: i64) {
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .entries
+                .get(front)
+                .is_none_or(|issued| now_ms >= issued.expires_at_ms);
+            if !expired && self.entries.len() < self.capacity {
+                break;
+            }
+            if let Some(handle) = self.order.pop_front() {
+                self.entries.remove(&handle);
+            }
+        }
+    }
+}
+
+fn well_formed(handle: &str) -> bool {
+    handle.strip_prefix(HANDLE_PREFIX).is_some_and(|rest| {
+        rest.len() == ENTROPY_BYTES * 2
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Why a reply text was not accepted.
@@ -441,20 +570,55 @@ mod tests {
         );
     }
 
+    fn fixed_entropy(byte: u8) -> impl FnMut() -> [u8; 16] {
+        move || [byte; 16]
+    }
+
+    /// Entropy that differs on every call, as the host's random source does.
+    fn counting_entropy() -> impl FnMut() -> [u8; 16] {
+        let mut next = 0u8;
+        move || {
+            next = next.wrapping_add(1);
+            [next; 16]
+        }
+    }
+
+    fn issue_message(table: &mut RefTable, binding: &DiscordBinding, at: i64) -> String {
+        let issued = epochs(binding);
+        let scope = ScopedRef::issue(RefKind::Message, binding, &issued, id("900"));
+        table
+            .issue(scope, at, fixed_entropy(0xab))
+            .expect("a handle")
+    }
+
     #[test]
-    fn a_reference_opens_only_for_its_kind_connection_and_policy() {
+    fn a_handle_opens_only_for_its_kind_intake_connection_and_policy() {
         let base = binding();
         let issued = epochs(&base);
-        let message_ref = ScopedRef::issue(RefKind::Message, &base, &issued, id("900"));
-        let decoded = ScopedRef::decode(&message_ref.encode()).unwrap();
-        assert_eq!(decoded, message_ref);
+        let mut table = RefTable::default();
+        let handle = issue_message(&mut table, &base, 0);
+        let scope = table
+            .open(&handle, RefKind::Message, &base, &issued, 1)
+            .expect("the issued handle opens");
+        assert_eq!(scope.open(RefKind::Message, &base, &issued), Ok(&id("900")));
+        // The handle is random text: it names neither the channel nor the message.
+        assert!(!handle.contains("200") && !handle.contains("900"));
+
+        let cursor = ScopedRef::issue(RefKind::Cursor, &base, &issued, id("900"));
+        let cursor_handle = table.issue(cursor, 0, fixed_entropy(9)).unwrap();
         assert_eq!(
-            decoded.open(RefKind::Message, &base, &issued),
-            Ok(&id("900"))
-        );
-        assert_eq!(
-            decoded.open(RefKind::Cursor, &base, &issued),
+            table.open(&cursor_handle, RefKind::Message, &base, &issued, 1),
             Err(RefUnavailable)
+        );
+        assert!(
+            table
+                .open(&handle, RefKind::Cursor, &base, &issued, 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open(&cursor_handle, RefKind::Cursor, &base, &issued, 1)
+                .is_ok()
         );
 
         let mut policy = binding();
@@ -463,34 +627,180 @@ mod tests {
         epochs_in(&mut ledger, &base);
         let after_policy = epochs_in(&mut ledger, &policy);
         assert_eq!(
-            decoded.open(RefKind::Message, &policy, &after_policy),
+            table.open(&handle, RefKind::Message, &policy, &after_policy, 1),
             Err(RefUnavailable)
         );
         let mut moved = binding();
         moved.channel_id = id("201");
         assert_eq!(
-            decoded.open(RefKind::Message, &moved, &issued),
+            table.open(&handle, RefKind::Message, &moved, &issued, 1),
+            Err(RefUnavailable)
+        );
+        let mut other_guild = binding();
+        other_guild.guild_id = id("101");
+        assert_eq!(
+            table.open(&handle, RefKind::Message, &other_guild, &issued, 1),
             Err(RefUnavailable)
         );
         let mut disabled = binding();
         disabled.enabled = false;
         assert_eq!(
-            decoded.open(RefKind::Message, &disabled, &issued),
+            table.open(&handle, RefKind::Message, &disabled, &issued, 1),
             Err(RefUnavailable)
         );
+    }
 
-        for bad in [
-            "",
-            "dref1",
-            "dref2.m.1.1.c.d",
-            "dref1.x.1.1.1.1",
-            "dref1.m.01.1.1.1",
-            "dref1.m.+1.1.1.1",
-            "dref1.m.18446744073709551616.1.1.1",
-            &format!("{}.extra", message_ref.encode()),
+    #[test]
+    fn a_handle_of_one_project_or_intake_thread_opens_for_no_other() {
+        let base = binding();
+        let issued = epochs(&base);
+        let mut table = RefTable::default();
+        let handle = issue_message(&mut table, &base, 0);
+
+        let mut other_project = binding();
+        other_project.project_root = "/work/another".into();
+        let mut other_thread = binding();
+        other_thread.intake_thread = "thread-2".into();
+        for (name, other) in [
+            ("another project", other_project),
+            ("another intake thread of the same project", other_thread),
         ] {
-            assert_eq!(ScopedRef::decode(bad), Err(RefUnavailable), "{bad}");
+            assert_eq!(
+                table.open(&handle, RefKind::Message, &other, &issued, 1),
+                Err(RefUnavailable),
+                "{name}"
+            );
+            // The same epochs of another binding do not help either: the scope is the
+            // handle's, not the caller's.
+            assert_eq!(
+                table.open(&handle, RefKind::Message, &other, &epochs(&other), 1),
+                Err(RefUnavailable),
+                "{name}"
+            );
         }
+        assert!(
+            table
+                .open(&handle, RefKind::Message, &base, &issued, 1)
+                .is_ok()
+        );
+        assert_eq!(base.intake_key().service, IntakeService::Discord);
+    }
+
+    #[test]
+    fn forged_and_stale_handles_open_nothing() {
+        let base = binding();
+        let issued = epochs(&base);
+        let mut table = RefTable::default();
+        let handle = issue_message(&mut table, &base, 0);
+        let live = handle.strip_prefix("dref2.").unwrap().to_owned();
+        let forged = [
+            String::new(),
+            "dref2.".into(),
+            "dref2.00000000000000000000000000000000".into(),
+            format!("dref2.{}", live.to_uppercase()),
+            format!("dref2.{}0", live),
+            format!("dref2.{}", &live[1..]),
+            format!("dref3.{live}"),
+            live.clone(),
+            format!("{handle}.extra"),
+            // What the stateless references of the first version looked like.
+            "dref1.m.1.1.200.900".into(),
+            format!("dref1.m.{}.{}.200.900", issued.generation, issued.policy),
+        ];
+        for bad in &forged {
+            assert_eq!(
+                table.open(bad, RefKind::Message, &base, &issued, 1),
+                Err(RefUnavailable),
+                "{bad}"
+            );
+        }
+        // A table that never issued it (a restarted core) opens nothing, whatever it says.
+        let mut fresh = RefTable::default();
+        assert_eq!(
+            fresh.open(&handle, RefKind::Message, &base, &issued, 1),
+            Err(RefUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_handle_expires_at_its_deadline_and_the_table_stays_bounded() {
+        let base = binding();
+        let issued = epochs(&base);
+        let mut table = RefTable::with_limits(3, 1_000);
+        let handle = issue_message(&mut table, &base, 100);
+        let open = |table: &mut RefTable, at| {
+            table
+                .open(&handle, RefKind::Message, &base, &issued, at)
+                .is_ok()
+        };
+        assert!(open(&mut table, 100));
+        assert!(open(&mut table, 1_099));
+        assert!(!open(&mut table, 1_100), "the deadline itself is expired");
+        assert!(!open(&mut table, 100), "an expired handle is gone for good");
+        assert!(table.is_empty());
+
+        // Over capacity the oldest goes first, and the table never grows past it.
+        let mut table = RefTable::with_limits(3, 1_000_000);
+        let scope = |message: &str| ScopedRef::issue(RefKind::Message, &base, &issued, id(message));
+        let mut entropy = counting_entropy();
+        let handles: Vec<String> = ["1", "2", "3", "4", "5"]
+            .iter()
+            .map(|message| table.issue(scope(message), 0, &mut entropy).unwrap())
+            .collect();
+        assert_eq!(table.len(), 3);
+        for (index, handle) in handles.iter().enumerate() {
+            let opened = table.open(handle, RefKind::Message, &base, &issued, 1);
+            assert_eq!(opened.is_ok(), index >= 2, "handle {index}");
+        }
+
+        // Expired handles make room before live ones are evicted.
+        let mut table = RefTable::with_limits(2, 100);
+        let mut entropy = counting_entropy();
+        let old = table.issue(scope("1"), 0, &mut entropy).unwrap();
+        let young = table.issue(scope("2"), 60, &mut entropy).unwrap();
+        let newest = table.issue(scope("3"), 150, &mut entropy).unwrap();
+        for (handle, alive) in [(old, false), (young, true), (newest, true)] {
+            assert_eq!(
+                table
+                    .open(&handle, RefKind::Message, &base, &issued, 150)
+                    .is_ok(),
+                alive
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_random_value_never_replaces_a_live_handle() {
+        let base = binding();
+        let issued = epochs(&base);
+        let mut table = RefTable::default();
+        let first = ScopedRef::issue(RefKind::Message, &base, &issued, id("1"));
+        let second = ScopedRef::issue(RefKind::Message, &base, &issued, id("2"));
+        let handle = table.issue(first, 0, fixed_entropy(7)).unwrap();
+        assert!(table.issue(second.clone(), 0, fixed_entropy(7)).is_none());
+        let opened = table
+            .open(&handle, RefKind::Message, &base, &issued, 1)
+            .unwrap();
+        assert_eq!(opened.open(RefKind::Message, &base, &issued), Ok(&id("1")));
+        // A source that moves on afterwards is served.
+        assert!(table.issue(second, 0, counting_entropy()).is_some());
+        assert_eq!(table.len(), 2);
+
+        // A table at capacity does not evict anything for a handle it then cannot issue.
+        let mut full = RefTable::with_limits(1, 1_000_000);
+        let kept = full
+            .issue(
+                ScopedRef::issue(RefKind::Message, &base, &issued, id("1")),
+                0,
+                fixed_entropy(7),
+            )
+            .unwrap();
+        let third = ScopedRef::issue(RefKind::Message, &base, &issued, id("3"));
+        assert!(full.issue(third, 0, fixed_entropy(7)).is_none());
+        assert!(
+            full.open(&kept, RefKind::Message, &base, &issued, 1)
+                .is_ok()
+        );
     }
 
     #[test]
