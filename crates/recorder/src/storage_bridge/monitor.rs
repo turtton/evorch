@@ -16,6 +16,8 @@ struct State {
     oldest: BTreeMap<u64, Instant>,
     next_id: u64,
     last_warning: Option<Instant>,
+    #[cfg(test)]
+    emitted_warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -218,6 +220,17 @@ impl StorageBridgeMonitor {
 
     // Bypass tracing/EventBus so a failed persistence path cannot persist its own
     // warnings. All bridge warnings share a one-minute rate limit.
+    /// Warnings that passed the rate limit, in emission order.
+    #[cfg(test)]
+    pub(super) fn emitted_warnings(&self) -> Vec<String> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emitted_warnings
+            .clone()
+    }
+
     pub(super) fn warn(&self, message: &str) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
@@ -227,6 +240,8 @@ impl StorageBridgeMonitor {
             return;
         }
         state.last_warning = Some(Instant::now());
+        #[cfg(test)]
+        state.emitted_warnings.push(message.to_owned());
         drop(state);
         use std::io::Write;
         // A closed stderr pipe must not terminate the persistence worker.

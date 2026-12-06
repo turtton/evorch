@@ -181,7 +181,7 @@ impl UsageRecorder {
 /// - `FirstTokenObserved`: its latency is stored on the attempt's terminal ledger row, so the
 ///   raw row is redundant whenever the ledger is on. An attempt that never ends loses its
 ///   latency (accepted: the row was never read back).
-/// - `RequestCompleted`: redundant only once the attempt's ledger row was acknowledged, and
+/// - `RequestCompleted`: redundant only once the ledger acknowledged inserting this attempt's row, and
 ///   only when it carries nothing the ledger lacks. A Daybreak access program and the full
 ///   Cursor transport observation exist only on the event, so those rows stay.
 ///

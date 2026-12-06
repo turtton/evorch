@@ -593,6 +593,7 @@ fn failed_ledger_write_keeps_the_completed_row() {
     // Given: a completion whose token count SQLite cannot hold, so the ledger rejects it.
     let (_dir, storage, db) = fixture();
     let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let monitor = bridge.monitor();
     let mut event = completed("unstorable", "model");
     if let EventKind::Provider(ProviderEvent::RequestCompleted { input_tokens, .. }) =
         &mut event.kind
@@ -606,6 +607,12 @@ fn failed_ledger_write_keeps_the_completed_row() {
     // Then: the event row is the only record of the attempt.
     assert!(db.usage_requests_between(0, i64::MAX).unwrap().is_empty());
     assert_eq!(stored_subkinds(&db), ["RequestCompleted"]);
+    let warnings = monitor.emitted_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("failed to record usage ledger row"),
+        "{warnings:?}"
+    );
 }
 
 #[test]
@@ -623,5 +630,58 @@ fn without_a_ledger_provider_attempt_rows_are_all_kept() {
     assert_eq!(
         stored_subkinds(&db),
         ["RequestStarted", "FirstTokenObserved", "RequestCompleted"]
+    );
+}
+
+#[test]
+fn a_completion_whose_request_id_the_ledger_already_holds_keeps_its_event_row() {
+    // Given: a first completion of request ID "dup" that the ledger stored, and a second
+    // completion of the same ID by another run with other accounting values. The ledger
+    // keeps the first record and ignores the second without an error.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let monitor = bridge.monitor();
+    bridge.handle_event(&completed("dup", "model")).unwrap();
+    let mut second = completed("dup", "model");
+    if let EventKind::Provider(ProviderEvent::RequestCompleted {
+        run_id,
+        input_tokens,
+        output_tokens,
+        ..
+    }) = &mut second.kind
+    {
+        *run_id = Some("run-other".into());
+        *input_tokens = 7;
+        *output_tokens = 3;
+    }
+
+    // When: the second completion reaches the bridge.
+    bridge.handle_event(&second).unwrap();
+
+    // Then: the ledger still shows only the first record, and the second completion, which
+    // the ledger could not store, remains as an event row.
+    let rows = db.usage_requests_between(0, i64::MAX).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.run_id.as_deref(), Some("run-2"));
+    assert_eq!(rows[0].record.input_tokens, 1_000_000);
+    let events = db.events_all_ordered().unwrap();
+    assert_eq!(events.len(), 1);
+    match &events[0].event.kind {
+        EventKind::Provider(ProviderEvent::RequestCompleted {
+            run_id,
+            input_tokens,
+            ..
+        }) => {
+            assert_eq!(run_id.as_deref(), Some("run-other"));
+            assert_eq!(*input_tokens, 7);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert_eq!(monitor.snapshot().skipped_ledger_covered, 1);
+    let warnings = monitor.emitted_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("already holds another record"),
+        "{warnings:?}"
     );
 }

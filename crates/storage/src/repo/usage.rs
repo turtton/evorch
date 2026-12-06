@@ -10,14 +10,17 @@ use crate::usage::{
 /// Rows rolled up per maintenance tick, so retention never blocks the writer.
 const ROLLUP_BATCH: i64 = 5_000;
 
-/// Insert records in one transaction. A request ID already present is kept.
+/// Insert records in one transaction. A request ID already present is kept and its record is
+/// not replaced. Returns how many rows were newly inserted, so a caller can tell a stored record
+/// from one that was ignored because the ID was taken.
 pub fn insert_requests(
     conn: &Connection,
     records: &[UsageRequestRecord],
-) -> Result<(), StorageError> {
+) -> Result<usize, StorageError> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut inserted = 0;
     let transaction = conn.unchecked_transaction()?;
     {
         let mut statement = transaction.prepare_cached(
@@ -29,7 +32,7 @@ pub fn insert_requests(
              ?18, ?19, ?20, ?21, ?22, ?23)",
         )?;
         for record in records {
-            statement.execute(params![
+            inserted += statement.execute(params![
                 record.request_id,
                 record.at_ns,
                 record.provider,
@@ -66,7 +69,7 @@ pub fn insert_requests(
         }
     }
     transaction.commit()?;
-    Ok(())
+    Ok(inserted)
 }
 
 /// Replace the owner of each run; the last binding wins.

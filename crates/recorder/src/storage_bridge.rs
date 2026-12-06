@@ -214,8 +214,9 @@ impl StorageBridge {
             return Ok(());
         }
         // Order matters: observe the event, wait for the ledger's write acknowledgement, and
-        // only then decide whether the raw row adds anything. A failed ledger write leaves
-        // the raw row as the only record, so it is kept.
+        // only then decide whether the raw row adds anything. The ledger keeps the first record
+        // of a request ID, so only an acknowledgement that this record was inserted counts; a
+        // failed write or an ignored duplicate leaves the raw row as the only record.
         let mut ledger_row_stored = false;
         if let Some(record) = self
             .ledger
@@ -223,7 +224,10 @@ impl StorageBridge {
             .and_then(|ledger| ledger.observe(event))
         {
             match self.storage.record_usage_requests(vec![record]) {
-                Ok(()) => ledger_row_stored = true,
+                Ok(1) => ledger_row_stored = true,
+                Ok(_) => self.monitor.warn(
+                    "usage ledger already holds another record for this request ID; keeping the event row",
+                ),
                 Err(error) => self
                     .monitor
                     .warn(&format!("failed to record usage ledger row: {error}")),

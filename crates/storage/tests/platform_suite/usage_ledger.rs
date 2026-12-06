@@ -229,14 +229,16 @@ fn recorded_requests_are_owned_by_the_thread_their_run_is_bound_to_later() {
     let storage = Storage::open(config.clone()).unwrap();
     let handle = storage.handle();
     let now = SystemTime::now();
-    handle
+    let inserted = handle
         .record_usage_requests(vec![record("req-1", now, Some(0.25))])
         .unwrap();
+    assert_eq!(inserted, 1, "a new request ID is inserted");
 
     // When: the run is bound to a thread afterwards and the same request is re-delivered.
     let mut duplicate = record("req-1", now, Some(9.0));
     duplicate.output_tokens = 999;
-    handle.record_usage_requests(vec![duplicate]).unwrap();
+    let ignored = handle.record_usage_requests(vec![duplicate]).unwrap();
+    assert_eq!(ignored, 0, "a taken request ID reports no inserted row");
     storage.close();
     own_runs(
         &config,
