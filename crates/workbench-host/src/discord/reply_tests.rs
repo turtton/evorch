@@ -46,7 +46,6 @@ impl Clock for FakeClock {
 #[derive(Clone)]
 struct PostBehaviour {
     status: Arc<AtomicU16>,
-    delay: Arc<Mutex<Option<Duration>>>,
     /// Asked, while a POST is being served, whether the core is held up.
     retention_probe: Arc<Mutex<Option<Arc<ApprovalRegistry>>>>,
     held_during_post: Arc<AtomicBool>,
@@ -94,17 +93,13 @@ impl Respond for PostBehaviour {
             self.held_during_post
                 .store(registry.has_retaining_pending(), Ordering::SeqCst);
         }
-        let mut template = if status == 200 {
+        if status == 200 {
             let created = 10_000 + request.body.len();
             ResponseTemplate::new(200)
                 .set_body_json(json!({"id": created.to_string(), "channel_id": "200"}))
         } else {
             ResponseTemplate::new(status).set_body_string(BODY_MARKER)
-        };
-        if let Some(delay) = *self.delay.lock().unwrap() {
-            template = template.set_delay(delay);
         }
-        template
     }
 }
 
@@ -172,8 +167,70 @@ impl Respond for Members {
     }
 }
 
+/// Stands between the client and `upstream`. While `armed`, the next POST is forwarded and,
+/// once the mock has answered it, the connection is cut without relaying a byte of that
+/// answer: the request reached Discord and its result never came back. The cut waits for
+/// the mock's own answer, not for a time, so it is the same under any load. (wiremock
+/// cannot drop a connection after it served a request.)
+fn cut_the_answer_to_the_next_post(
+    upstream: std::net::SocketAddr,
+    armed: Arc<AtomicBool>,
+) -> String {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(mock) = TcpStream::connect(upstream) else {
+                continue;
+            };
+            let cut = Arc::new(AtomicBool::new(false));
+            let (mut from_client, mut to_mock) =
+                (client.try_clone().unwrap(), mock.try_clone().unwrap());
+            let (armed, request_cut) = (armed.clone(), cut.clone());
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = from_client.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if chunk[..n].starts_with(b"POST ") && armed.swap(false, Ordering::SeqCst) {
+                        request_cut.store(true, Ordering::SeqCst);
+                    }
+                    if to_mock.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = to_mock.shutdown(Shutdown::Write);
+            });
+            let (mut from_mock, mut to_client) = (mock, client);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = from_mock.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if cut.load(Ordering::SeqCst) {
+                        let _ = to_client.shutdown(Shutdown::Both);
+                        let _ = from_mock.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    if to_client.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = to_client.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    origin
+}
+
 struct Rig {
     server: MockServer,
+    /// Where the client connects: the mock itself, or the cutting stand-in before it.
+    origin: String,
     world: World,
     post: PostBehaviour,
     dir: tempfile::TempDir,
@@ -200,15 +257,24 @@ fn agent() -> Provenance {
 
 impl Rig {
     async fn new(auto_reply: bool) -> Self {
-        Self::with_timeout(auto_reply, Duration::from_secs(30)).await
+        Self::build(auto_reply, None).await
     }
 
-    async fn with_timeout(auto_reply: bool, timeout: Duration) -> Self {
+    /// A rig whose first POST reaches the mock but whose answer never gets back.
+    async fn with_first_post_answer_cut() -> Self {
+        Self::build(true, Some(Arc::new(AtomicBool::new(true)))).await
+    }
+
+    async fn build(auto_reply: bool, cut: Option<Arc<AtomicBool>>) -> Self {
+        let timeout = Duration::from_secs(30);
         let server = MockServer::start().await;
+        let origin = match cut {
+            Some(armed) => cut_the_answer_to_the_next_post(*server.address(), armed),
+            None => server.uri(),
+        };
         let world = World::default();
         let post = PostBehaviour {
             status: Arc::new(AtomicU16::new(200)),
-            delay: Arc::default(),
             retention_probe: Arc::default(),
             held_during_post: Arc::default(),
             snapshot: Arc::default(),
@@ -244,10 +310,11 @@ impl Rig {
         let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000)));
         let refs = Arc::new(IssuedRefs::new(clock.clone()));
         let service = Self::start_service(
-            &server, timeout, &storage, &registry, &source, &clock, &refs,
+            &origin, timeout, &storage, &registry, &source, &clock, &refs,
         );
         let mut rig = Self {
             server,
+            origin,
             world,
             post,
             dir,
@@ -266,7 +333,7 @@ impl Rig {
     }
 
     fn start_service(
-        server: &MockServer,
+        origin: &str,
         timeout: Duration,
         storage: &Storage,
         registry: &Arc<ApprovalRegistry>,
@@ -277,7 +344,7 @@ impl Rig {
         let adapter = DiscordAdapter::connect_to_loopback_mock(
             &binding(),
             BotToken::for_test(TOKEN),
-            &server.uri(),
+            origin,
             timeout,
         )
         .unwrap();
@@ -416,7 +483,7 @@ impl Rig {
         self.registry = ApprovalRegistry::for_bus(&self.bus);
         self.refs = Arc::new(IssuedRefs::new(self.clock.clone()));
         self.service = Self::start_service(
-            &self.server,
+            &self.origin,
             self.timeout,
             &storage,
             &self.registry,
@@ -1037,12 +1104,10 @@ async fn when_the_outcome_is_unknown_replies_stop_for_good_until_the_owner_re_en
 
 #[tokio::test]
 async fn a_post_that_reached_discord_and_was_cut_off_is_never_repeated_even_after_a_restart() {
-    // The mock receives the POST and answers too late for the client: the outcome is unknown.
-    let mut rig = Rig::with_timeout(true, Duration::from_millis(300)).await;
-    *rig.post.delay.lock().unwrap() = Some(Duration::from_secs(5));
+    // The mock receives the POST and its answer is cut on the way back: the outcome is unknown.
+    let mut rig = Rig::with_first_post_answer_cut().await;
     assert_eq!(rig.reply(900).await, ReplyStatus::OutcomeUnknown);
     assert_eq!(rig.posts().await.len(), 1);
-    *rig.post.delay.lock().unwrap() = None;
     rig.restart().await;
     // The new core, the same ledger: still stopped, still no second request.
     assert_eq!(rig.reply(900).await, ReplyStatus::Paused);
@@ -1297,7 +1362,7 @@ async fn a_core_that_dies_while_the_post_is_in_flight_leaves_the_next_core_stopp
     let bus = Arc::new(EventBus::new(16));
     let registry = ApprovalRegistry::for_bus(&bus);
     let next = Rig::start_service(
-        &rig.server,
+        &rig.origin,
         rig.timeout,
         &dead,
         &registry,
