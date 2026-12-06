@@ -160,7 +160,7 @@ impl ClaudeAgentSdkClient {
             return Err(unavailable("the request carries no instructions"));
         }
         let launchable = preflight(&step)?;
-        let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
+        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
         stage(&step, launchable, reservation, taken, None, &LinuxProc).await
     }
 
@@ -230,7 +230,7 @@ impl ClaudeAgentSdkClient {
             .filter(|message| message.role != Role::System)
             .collect();
         let launchable = preflight(&step)?;
-        let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
+        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
         let summary = Summary {
             boundary_id: boundary.id(),
             checkpoint: facts.checkpoint,
@@ -447,7 +447,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
             })
             .transpose()
             .map_err(unavailable)?;
-        let (reservation, taken) = hub::take(&run_id).map_err(unavailable)?;
+        let (reservation, taken) = hub::take(&run_id).await.map_err(unavailable)?;
         let step = self.step_of(request, run_id, generation, boundary);
         let observer = AttemptObserver::new(
             self.event_bus.clone(),
