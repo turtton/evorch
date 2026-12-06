@@ -1055,6 +1055,16 @@ impl RunDir {
         self.0.exists()
     }
 
+    /// Whether the record file is there, without reading it. A failure other than its absence
+    /// is an error, never "no record".
+    pub(super) fn has_record(&self) -> std::io::Result<bool> {
+        match std::fs::metadata(self.0.join(BINDING_FILE)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Reads the record. `Ok(None)` is "no record"; a record that cannot be read or
     /// parsed is a refusal for this run alone.
     pub(super) fn read(&self) -> Result<Option<Binding>, Refusal> {

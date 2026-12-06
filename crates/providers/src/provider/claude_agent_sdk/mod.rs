@@ -17,9 +17,9 @@ mod store;
 pub use bundle::{BridgeBundle, BundleError};
 pub use client::{ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings};
 pub use hub::{
-    AdoptError, CloseError, ClosedBoundary, StagedCandidate, UnsentBoundary, UnsentError,
-    close_unsent_boundary, forget_run, install_host_services, live_sessions, release_run,
-    run_copy_dir, suspend_all, unsent_boundary, wait_retired,
+    AdoptError, CloseError, ClosedBoundary, RecordProbeError, StagedCandidate, UnsentBoundary,
+    UnsentError, close_unsent_boundary, forget_run, holds_session_record, install_host_services,
+    live_sessions, release_run, run_copy_dir, suspend_all, unsent_boundary, wait_retired,
 };
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,

@@ -1160,6 +1160,51 @@ pub enum UnsentError {
     },
 }
 
+/// Whether the run's Claude Agent SDK session record could not be looked for.
+#[derive(Debug, thiserror::Error)]
+#[error("the Claude Agent SDK session record of {run_id} could not be looked for: {source}")]
+pub struct RecordProbeError {
+    run_id: String,
+    #[source]
+    source: std::io::Error,
+}
+
+impl RecordProbeError {
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> std::io::ErrorKind {
+        self.source.kind()
+    }
+}
+
+/// Whether `run_id` holds a Claude Agent SDK session: a live one, or the record a stopped core
+/// left with the run's copy. A run that never used the SDK, or whose record ended with it,
+/// holds none. Nothing is read beyond the record's presence and nothing is changed.
+///
+/// # Errors
+/// The record's directory could not be inspected. That is never "none".
+pub fn holds_session_record(run_id: &str) -> Result<bool, RecordProbeError> {
+    if table()
+        .as_ref()
+        .is_some_and(|slots| slots.contains_key(run_id))
+    {
+        return Ok(true);
+    }
+    let Some(host) = host_services() else {
+        return Ok(false);
+    };
+    host.run_dir(run_id)
+        .has_record()
+        .map_err(|source| RecordProbeError {
+            run_id: run_id.to_owned(),
+            source,
+        })
+}
+
 /// Two errors are equal when they name the same run and the same cause, which is all a comparison
 /// of the errors a compaction may end in needs.
 impl PartialEq for UnsentError {

@@ -249,3 +249,35 @@ async fn a_manual_compaction_toward_another_destination_is_the_ordinary_one() {
     );
     runtime.cancel(state.caller_run_id()).unwrap();
 }
+
+// Given: a manual compaction whose destination is the SDK backend, and a history that holds
+//        nothing a cut could replace (the purpose alone, or the purpose and its answer)
+// When: the run compacts
+// Then: the compaction ends as `NothingToCompact` and that is a boundary of none: nothing is
+//       prepared, no checkpoint exists, the raw history and the projection switch are as they
+//       were, and the boundary identity the run would use next was not taken
+#[tokio::test]
+async fn a_manual_compaction_with_nothing_to_cut_makes_no_boundary() {
+    for kept in [2, 3] {
+        let model = Destination::new(true);
+        let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
+        state.context.messages.truncate(kept);
+        let raw = state.context.messages.clone();
+        let next_id = state.sdk_boundary.reserve_id();
+
+        let error = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            crate::compaction::CompactionError::NothingToCompact,
+            "{kept} messages"
+        );
+        assert!(model.prepared.lock().unwrap().is_empty(), "{kept}");
+        assert!(state.context.checkpoints().is_empty(), "{kept}");
+        assert_eq!(state.context.messages, raw, "{kept}");
+        assert!(!state.compaction.sdk_projection, "{kept}");
+        assert_eq!(state.sdk_boundary.reserve_id(), next_id, "{kept}");
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+}

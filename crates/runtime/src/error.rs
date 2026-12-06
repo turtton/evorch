@@ -207,6 +207,60 @@ pub enum RuntimeError {
     },
     #[error("Could not compact saved AgentRun {run_id}: {reason}")]
     SavedCompactionFailed { run_id: String, reason: String },
+    /// A saved conversation was refused before anything was written (ADR 0048 b2 A1).
+    #[error("Could not compact saved AgentRun {run_id}: {reason}")]
+    SavedCompactionRefused {
+        run_id: String,
+        #[source]
+        reason: SavedCompactionRefusal,
+    },
+}
+
+/// Why a saved conversation is not compacted while it is saved, with nothing written.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SavedCompactionRefusal {
+    /// The conversation's Claude Agent SDK session record is saved with it. A checkpoint
+    /// written now would replace the history the record vouches for without the session
+    /// boundary that moves the record along, and the next request would refuse to resume.
+    #[error(
+        "its Claude Agent SDK session is saved with it, and a checkpoint written while it is saved would no longer match that session. Nothing was changed. Continue the conversation: it can be compacted at its next turn boundary"
+    )]
+    SdkSessionRecord,
+    /// Whether the record exists could not be told; an unreadable record is never "none".
+    #[error(
+        "whether its Claude Agent SDK session is saved with it could not be checked, so nothing was changed: {0}"
+    )]
+    SdkSessionRecordUnreadable(#[source] SdkRecordUnreadable),
+}
+
+/// The failure to look for a run's Claude Agent SDK session record, kept for the log.
+#[derive(Debug, Clone)]
+pub struct SdkRecordUnreadable(
+    std::sync::Arc<providers::provider::claude_agent_sdk::RecordProbeError>,
+);
+
+impl SdkRecordUnreadable {
+    pub(crate) fn new(error: providers::provider::claude_agent_sdk::RecordProbeError) -> Self {
+        Self(std::sync::Arc::new(error))
+    }
+}
+
+impl std::fmt::Display for SdkRecordUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.0.as_ref(), f)
+    }
+}
+
+impl std::error::Error for SdkRecordUnreadable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl PartialEq for SdkRecordUnreadable {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.run_id() == other.0.run_id() && self.0.kind() == other.0.kind()
+    }
 }
 
 /// The original serde failure for a descriptor rejected by the current type.
