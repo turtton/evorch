@@ -7,6 +7,8 @@ mod boundary;
 mod boundary_host;
 #[path = "claude_agent_sdk_support/boundary_member.rs"]
 mod boundary_member;
+#[path = "claude_agent_sdk_support/boundary_member_summary.rs"]
+mod boundary_member_summary;
 #[path = "claude_agent_sdk_support/boundary_slash.rs"]
 mod boundary_slash;
 #[path = "claude_agent_sdk_support/boundary_swap.rs"]
@@ -61,12 +63,20 @@ async fn host_slash_look_alikes_and_block_order_are_not_rewritten() {
     boundary_host::product_slash_look_alikes_are_not_rewritten().await;
 }
 
-// TODO(b2-replan): Assign the member-switch PR that replaces this refusal with a summary
-// continuation after a real 429 attempt (7b). A completed-turn member switch is the positive
-// case below (`host_ingress_moves_a_run_to_the_next_member_between_completed_turns`).
+/// 7b: a real 429 on a member's ordinary request moves the run to the next member on a host
+/// summary and a new session; see `boundary_member_summary`.
 #[tokio::test(flavor = "multi_thread")]
-async fn host_role_chain_transition_is_refused_before_opus_wire() {
-    boundary_host::product_role_chain_boundary().await;
+async fn host_role_chain_transition_after_a_429_continues_on_a_host_summary_for_the_next_member() {
+    boundary_member_summary::product_member_summary_after_429(
+        boundary_member_summary::FirstRequest,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_on_the_results_step_continues_on_a_host_summary() {
+    boundary_member_summary::product_member_summary_after_429(boundary_member_summary::ResultsStep)
+        .await;
 }
 
 /// 7a: a real route/member transition between completed turns resumes the run's confirmed
@@ -1269,4 +1279,104 @@ async fn process_tree_check_reports_a_surviving_descendant_that_never_names_the_
     fixture.close_gate();
     boundary::wait_until_gone(&tree).await;
     assert!(boundary::still_running(&tree).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_refused_by_a_429_is_sent_again_to_the_next_member() {
+    boundary_member_summary::product_member_summary_b_refused_again().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_before_commit_when_the_member_cannot_take_the_roles_settings()
+ {
+    boundary_member_summary::product_member_summary_refused_before_commit_for_unsendable_settings()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_copys_confirmed_part_was_changed() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::ConfirmedPart,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_copy_cannot_be_read() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::Unreadable,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_copy_holds_an_unconfirmed_answer() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::Unexplained,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_a_line_of_the_copy_has_no_role() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::NoRole,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_an_assistant_line_of_the_copy_is_empty() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::EmptyAssistant,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_follows_a_copy_whose_input_text_differs_from_the_one_sent()
+{
+    boundary_member_summary::product_member_summary_ignores_what_the_copy_holds_of_the_input(
+        boundary_member_summary::Swap::Input,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_follows_a_copy_whose_result_text_differs_from_the_one_sent()
+{
+    boundary_member_summary::product_member_summary_ignores_what_the_copy_holds_of_the_input(
+        boundary_member_summary::Swap::Result,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_on_the_first_batch_of_a_new_session_continues_on_a_host_summary()
+ {
+    boundary_member_summary::product_member_summary_after_429_on_the_first_batch_of_a_new_session()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_follows_a_refused_image_input() {
+    boundary_host::product_member_summary_follows_a_refused_input_whatever_the_copy_holds_of_it(
+        boundary_host::RefusedInput::Image,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_follows_a_refused_queued_input() {
+    boundary_host::product_member_summary_follows_a_refused_input_whatever_the_copy_holds_of_it(
+        boundary_host::RefusedInput::Queued,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_on_the_results_step_of_a_summarized_session_continues_on_the_next_member()
+ {
+    boundary_member_summary::product_member_summary_after_429_on_the_results_step_of_a_summarized_session()
+        .await;
 }

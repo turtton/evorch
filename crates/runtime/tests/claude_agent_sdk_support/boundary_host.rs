@@ -1458,91 +1458,164 @@ pub async fn product_slash_as_user_data() {
     rig.settle().await;
 }
 
-pub async fn product_role_chain_boundary() {
-    use super::boundary::OPUS;
-    let rig = Rig::start_configured(|cfg| {
-        cfg.providers
-            .get_mut(PROFILE)
-            .unwrap()
-            .models
-            .push(config::ModelEntryConfig::enabled(OPUS));
-        let mut second = cfg.routing.routes["worker"][0].clone();
-        second.model = Some(OPUS.into());
-        cfg.routing.routes.insert("opus".into(), vec![second]);
-        cfg.agents.worker.base.models = ["worker", "opus"]
-            .map(config::ChainEntryConfig::route)
-            .to_vec();
-    })
-    .await
-    .with_storage();
-    let mut phases = rig.bus.subscribe();
-    let mut evidence = rig.bus.subscribe();
-    let run = rig
-        .runtime
-        .delegate_chat(
-            "chain-boundary",
-            runtime::Role::Worker,
-            "CHAIN-first successful sonnet turn".into(),
-            runtime::RunConfig {
-                conversation: true,
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
-    rig.runtime
-        .send_message(run, "CHAIN-sonnet-transition [http-429]".into())
-        .unwrap();
-    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
-    let (events, lag) = evidence.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0);
-    let mut transitions = 0;
-    let mut opus_failures = Vec::new();
-    for event in events {
-        match event.kind {
-            EventKind::Provider(ProviderEvent::FallbackTriggered {
-                from_provider,
-                from_model,
-                to_provider,
-                to_model,
-                ..
-            }) if from_provider == PROFILE
-                && to_provider == PROFILE
-                && from_model.as_deref() == Some(MODEL)
-                && to_model == OPUS =>
-            {
-                transitions += 1
-            }
-            EventKind::Provider(ProviderEvent::RequestFailed { model, detail, .. })
-                if model == OPUS =>
-            {
-                opus_failures.push(detail)
-            }
-            _ => {}
+/// What the refused request carried that the copy is not compared with.
+#[derive(Clone, Copy, Debug)]
+pub enum RefusedInput {
+    /// A user's text and a PNG as a new input.
+    Image,
+    /// A user's text and a PNG queued beside a tool result.
+    Queued,
+}
+
+/// Whether a role-chain member switch of `run` is one a summary follows, asked as the runtime
+/// asks it: the next request has another member's instructions, `before` is the host's history.
+async fn member_summary_grounded(
+    t: &Ingress,
+    run: &str,
+    request: &ChatRequest,
+) -> Result<bool, providers::ProviderError> {
+    let mut next = request.clone();
+    next.messages[0] = text(Role::System, "G2: the next member's instructions");
+    let before: Vec<Message> = request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .cloned()
+        .collect();
+    let boundary = providers::sdk_boundary::SdkBoundary::new(
+        "b-1",
+        run,
+        vec![providers::sdk_boundary::BoundaryFact::Member { to: "next".into() }],
+    )
+    .unwrap();
+    t.client
+        .summary_boundary_host()
+        .expect("the client takes summary boundaries")
+        .member_summary_grounded(&next, &before, &boundary)
+        .await
+}
+
+fn transcript_path(run: &str) -> std::path::PathBuf {
+    let projects = providers::provider::claude_agent_sdk::run_copy_dir(run)
+        .unwrap()
+        .join("config/projects");
+    let mut found: Vec<_> = std::fs::read_dir(projects)
+        .unwrap()
+        .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert_eq!(found.len(), 1, "one transcript copy: {found:?}");
+    found.remove(0)
+}
+
+/// A member switch after a 429 follows an input the copy is not compared with (an
+/// image, input queued beside a result) and a copy whose text of it is not the one sent: the check
+/// of the copy is of the confirmed position and of unreceived answers only. The same copy is
+/// refused once a line of it is not what it claims to be, or holds an answer the host did not
+/// receive.
+pub async fn product_member_summary_follows_a_refused_input_whatever_the_copy_holds_of_it(
+    case: RefusedInput,
+) {
+    let mut t = Ingress::start().await;
+    let run = match case {
+        RefusedInput::Image => "grounded-image",
+        RefusedInput::Queued => "grounded-queued",
+    };
+    let (request, marker) = match case {
+        RefusedInput::Image => {
+            let mut request = t.request(
+                run,
+                vec![
+                    text(Role::System, "G2: the first member's instructions"),
+                    text(Role::User, "first question"),
+                ],
+            );
+            let reply = t.client.send(&t.auth, &request).await.unwrap();
+            request.messages.push(reply.message);
+            request.messages.push(user(vec![
+                words("IMAGE-left"),
+                picture(PNG),
+                words("IMAGE-right"),
+            ]));
+            (request, "IMAGE-left")
         }
-    }
-    let wire = rig.mock.requests();
-    eprintln!(
-        "Host chain: fallback events {transitions}; opus failures {opus_failures:?}; wire models {:?}",
-        wire.iter().map(|r| &r.model).collect::<Vec<_>>()
-    );
-    assert_eq!(transitions, 1, "actual same-profile member transition");
-    assert_eq!(opus_failures.len(), 1);
-    // The turn was opened on the first member before it failed: the SDK's copy holds an entry
-    // the host never confirmed, so it is not a completed copy to resume as the next member (P1
-    // needs one). The refusal stays until the summary continuation (7b) replaces it.
+        RefusedInput::Queued => {
+            let (mut request, id) =
+                waiting_on_a_call(&mut t, run, "G2: the first member's instructions").await;
+            request.messages.extend([
+                answer(&id, "tool-output:one", false),
+                user(vec![
+                    words("QUEUE-left"),
+                    picture(PNG),
+                    words("QUEUE-right"),
+                ]),
+            ]);
+            (request, "QUEUE-left")
+        }
+    };
+    t.mock.rate_limit_response(2);
+    t.client
+        .send(&t.auth, &request)
+        .await
+        .expect_err("the request is refused with a 429");
     assert!(
-        opus_failures[0]
-            .as_ref()
+        member_summary_grounded(&t, run, &request).await.unwrap(),
+        "a refused image or queued input is no reason to refuse the summary"
+    );
+
+    // The copy holds another text for the input than the one sent: the same.
+    let path = transcript_path(run);
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(original.contains(marker), "the copy holds the input");
+    std::fs::write(&path, original.replace(marker, "ALTERED-IN-THE-COPY")).unwrap();
+    assert!(member_summary_grounded(&t, run, &request).await.unwrap());
+
+    // A line that is not what it claims to be, and an answer the host did not receive, are not.
+    let answer_line = original
+        .lines()
+        .find(|line| line.contains("\"type\":\"assistant\"") && !line.contains("isApiError"))
+        .expect("the copy holds an answer")
+        .to_owned();
+    let mut unreceived: serde_json::Value = serde_json::from_str(&answer_line).unwrap();
+    unreceived["uuid"] = serde_json::json!("unreceived");
+    unreceived["message"]["id"] = serde_json::json!("msg_unreceived");
+    let mut empty = unreceived.clone();
+    empty["message"]["id"] = serde_json::json!("msg_empty");
+    empty["message"]["content"] = serde_json::json!([]);
+    for refused in [
+        unreceived.to_string(),
+        empty.to_string(),
+        r#"{"type":"user","uuid":"no-role","message":{"content":"x"}}"#.to_owned(),
+    ] {
+        std::fs::write(&path, format!("{original}\n{refused}\n")).unwrap();
+        let verdict = member_summary_grounded(&t, run, &request).await;
+        assert!(
+            verdict.is_err_and(|error| error
+                .to_string()
+                .contains("its old copy cannot take a summary boundary")),
+            "{refused}"
+        );
+    }
+    std::fs::write(&path, &original).unwrap();
+    assert!(member_summary_grounded(&t, run, &request).await.unwrap());
+
+    // A run whose request was not refused has no evidence of a refusal: the switch is not one a
+    // summary follows, and that is not an error.
+    let quiet = "grounded-quiet";
+    let mut quiet_request = t.request(
+        quiet,
+        vec![
+            text(Role::System, "G2: the first member's instructions"),
+            text(Role::User, "first question"),
+        ],
+    );
+    let reply = t.client.send(&t.auth, &quiet_request).await.unwrap();
+    quiet_request.messages.push(reply.message);
+    assert!(
+        !member_summary_grounded(&t, quiet, &quiet_request)
+            .await
             .unwrap()
-            .contains("is not the one the host confirmed"),
-        "{opus_failures:?}"
     );
-    assert_eq!(
-        wire.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),
-        [MODEL, MODEL]
-    );
-    rig.settle().await;
+    t.finish(&[run, quiet]).await;
 }

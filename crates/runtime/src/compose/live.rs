@@ -259,6 +259,20 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    async fn sdk_member_summary_grounded(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<bool, crate::SdkBoundaryRefusal> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), request.tools);
+        current
+            .sdk_member_summary_grounded(crate::SdkBoundaryRequest {
+                tools: &tools,
+                ..request
+            })
+            .await
+    }
+
     async fn compact_context(
         &self,
         invocation: &AgentInvocationContext,
