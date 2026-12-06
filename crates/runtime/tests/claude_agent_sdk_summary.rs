@@ -2375,31 +2375,23 @@ fn staged_sessions(copy: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A process by what names it for good: its ID with its start time, so a reused ID is another.
-type Identity = (u32, u64);
-
-fn identities(procs: &[claude_agent_sdk_support::tree::Proc]) -> Vec<Identity> {
-    procs
-        .iter()
-        .filter_map(|proc| Some((proc.pid, start_time(proc.pid)?)))
+/// Everything that descends from this test process (and its process group, when it leads one),
+/// by pid and start time. A process that cannot be observed fails the test: it is never counted
+/// as gone.
+fn descendants() -> Vec<proc_tree::Proc> {
+    let own = std::process::id();
+    proc_tree::process_tree(own)
+        .unwrap_or_else(|error| panic!("the process tree cannot be observed: {error}"))
+        .into_iter()
+        .filter(|proc| proc.pid != own)
         .collect()
-}
-
-/// The start time field of `/proc/<pid>/stat`, read after the command name's closing bracket.
-fn start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = &stat[stat.rfind(')')? + 2..];
-    after.split(' ').nth(19)?.parse().ok()
-}
-
-fn still_running((pid, started): Identity) -> bool {
-    claude_agent_sdk_support::tree::alive(pid) && start_time(pid) == Some(started)
 }
 
 /// Sends `text` as the input that carries a manual compaction, holds the reply of the request it
 /// makes (ordinal `ordinal`: B, the new session's first), and while that request is at the model
-/// checks the processes: none of the session that was replaced is left, and the new session's
-/// are not the old ones. Then lets B answer and waits for the turn.
+/// checks the processes: none of the session that was replaced is left (the command line is not
+/// consulted), and the new session's are not the old ones. Then lets B answer and waits for the
+/// turn.
 async fn input_held_at_b(
     rig: &Rig,
     events: &mut event_bus::EventReceiver,
@@ -2407,18 +2399,26 @@ async fn input_held_at_b(
     text: &str,
     ordinal: usize,
 ) {
-    let old = identities(&rig.children());
+    let old = descendants();
     assert!(!old.is_empty(), "the old session's tree is observed");
     rig.mock.hold_response(ordinal);
     rig.runtime.send_message(run, text.into()).unwrap();
     rig.mock.wait_requests(ordinal).await;
-    let new = identities(&rig.children());
-    let left: Vec<_> = old.iter().filter(|id| still_running(**id)).collect();
-    assert!(left.is_empty(), "the old tree is gone at B: {left:?}");
+    let left = proc_tree::still_running(&old)
+        .unwrap_or_else(|error| panic!("the old tree cannot be observed: {error}"));
+    assert!(
+        left.is_empty(),
+        "the old tree is gone at B: {:?}",
+        left.iter().map(proc_tree::Proc::label).collect::<Vec<_>>()
+    );
+    let new = descendants();
     assert!(!new.is_empty(), "the new session's tree is running at B");
     assert!(
-        new.iter().all(|id| !old.contains(id)),
-        "the new tree is not the old one: {new:?} / {old:?}"
+        new.iter()
+            .all(|n| !old.iter().any(|o| (o.pid, o.start) == (n.pid, n.start))),
+        "the new tree is not the old one: {:?} / {:?}",
+        new.iter().map(proc_tree::Proc::label).collect::<Vec<_>>(),
+        old.iter().map(proc_tree::Proc::label).collect::<Vec<_>>()
     );
     rig.mock.release();
     until_phase(events, run, AgentRunPhase::Waiting).await;

@@ -162,8 +162,12 @@ impl Mock {
         let _ = seen.wait_for(|n| *n >= count).await;
     }
 
-    /// Records the request normally but holds its reply until `release`. It arms the hold again
-    /// after an earlier `release`, so a test can hold one request of each of several steps.
+    /// Records the request normally but holds its reply until `release`.
+    ///
+    /// It may be called again after an earlier hold: the request held before must have arrived
+    /// and been answered first (`release` is one flag for every held request, now and later).
+    /// Arming again closes the flag, so a request still waiting from the earlier hold would wait
+    /// for the next `release` too; call it only after the earlier request's answer was observed.
     pub fn hold_response(&self, ordinal: usize) {
         let mut state = self.state.lock().unwrap();
         assert!(ordinal > state.requests.len());
