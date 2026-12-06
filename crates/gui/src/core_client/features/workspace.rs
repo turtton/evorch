@@ -12,6 +12,7 @@ mod body_search;
 mod dialogs;
 mod discord;
 mod discord_form;
+mod folder_picker;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
 mod search;
@@ -155,6 +156,8 @@ pub enum ProjectIntent {
 struct ProjectForms {
     register_name: String,
     register_path: String,
+    /// The folder chooser opened from the New project dialog, until it answers.
+    choosing: folder_picker::Choosing,
     rename: String,
     directory: String,
     directory_approved: bool,
@@ -355,6 +358,7 @@ pub struct WorkspaceFeature {
     /// The Discord form of the open settings dialog.
     discord_form: discord_form::Editor,
     forms: ProjectForms,
+    host: folder_picker::Host,
     /// What the last project operation did, once the core said it was applied.
     confirmation: Option<String>,
     outbox: Vec<Outgoing>,
@@ -438,8 +442,9 @@ impl WorkspaceFeature {
         self.confirmation.as_deref()
     }
 
-    /// The user asked to register the directory `path` as a project named `name`. The core
-    /// canonicalises the path and refuses one it does not accept; nothing is guessed here.
+    /// The user asked to register the directory `path` as a project named `name`. A leading
+    /// `~` is the home directory; the core canonicalises the path and refuses one it does not
+    /// accept, nothing else is guessed here.
     pub fn register_project(&mut self, name: &str, path: &str) {
         self.notice = None;
         self.confirmation = None;
@@ -453,7 +458,7 @@ impl WorkspaceFeature {
             tag,
             Command::Workspace(WorkspaceCommand::RegisterProject(RegisterProject {
                 name: name.to_owned(),
-                path: path.to_owned(),
+                path: folder_picker::expand_home(path, self.host.home.as_deref()),
             })),
         ));
     }
@@ -3258,6 +3263,112 @@ mod tests {
         assert_eq!(
             registrations(harness.state()),
             [("repo".to_owned(), "/work/repo".to_owned())]
+        );
+    }
+
+    // Given: the New project modal
+    // When: the path is typed with a leading `~` and confirmed
+    // Then: the core is asked for the home directory's path while the field still shows `~`
+    #[test]
+    fn a_tilde_path_is_sent_as_the_home_directory_and_shown_as_typed() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = screen(false);
+        harness.state_mut().feature.host.home = Some("/home/u".into());
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        for (label, text) in [("Project name", "repo"), ("Project path", "~/src/repo")] {
+            harness.get_by_label(label).focus();
+            harness.run();
+            harness.get_by_label(label).type_text(text);
+            harness.run();
+        }
+        if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
+            let mut path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-new-project.png"));
+            crate::theme::install(&harness.ctx);
+            harness.run();
+            harness.render().unwrap().save(path).unwrap();
+        }
+        harness.get_by_label("Add").click();
+        harness.run();
+        assert_eq!(
+            registrations(harness.state()),
+            [("repo".to_owned(), "/home/u/src/repo".to_owned())]
+        );
+        assert_eq!(
+            harness.get_by_label("Project path").value().as_deref(),
+            Some("~/src/repo")
+        );
+    }
+
+    /// A chooser that answers at once with a fixed folder, or with a cancel.
+    struct Answers(Option<std::path::PathBuf>);
+
+    impl folder_picker::FolderPicker for Answers {
+        fn pick(&self, done: Box<dyn FnOnce(Option<std::path::PathBuf>) + Send>) {
+            done(self.0.clone());
+        }
+    }
+
+    fn choose_with(answer: Option<&str>, typed: &str) -> Option<String> {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = screen(false);
+        harness.state_mut().feature.host.picker =
+            std::sync::Arc::new(Answers(answer.map(Into::into)));
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        harness.get_by_label("Project path").focus();
+        harness.run();
+        harness.get_by_label("Project path").type_text(typed);
+        harness.run();
+        harness.get_by_label("Select folder").click();
+        harness.run();
+        harness.get_by_label("Project path").value()
+    }
+
+    // Given: the New project modal with a path typed in, and a folder chooser
+    // When: the Select folder button is pressed and the chooser picks a folder, or is cancelled
+    // Then: the picked folder replaces the path; a cancel leaves it as it was
+    #[test]
+    fn the_select_folder_button_fills_the_path_and_a_cancel_keeps_it() {
+        assert_eq!(
+            choose_with(Some("/picked/dir"), "/typed").as_deref(),
+            Some("/picked/dir")
+        );
+        assert_eq!(choose_with(None, "/typed").as_deref(), Some("/typed"));
+    }
+
+    // Given: a folder chooser that has not answered yet
+    // When: the Select folder button is pressed again
+    // Then: no second chooser opens until the first answers
+    #[test]
+    fn a_second_chooser_does_not_open_while_one_is_pending() {
+        use egui_kittest::kittest::Queryable;
+        type Done = Box<dyn FnOnce(Option<std::path::PathBuf>) + Send>;
+        #[derive(Default)]
+        struct Held(std::sync::Mutex<Vec<Done>>);
+        impl folder_picker::FolderPicker for std::sync::Arc<Held> {
+            fn pick(&self, done: Done) {
+                self.0.lock().unwrap().push(done);
+            }
+        }
+        let held = std::sync::Arc::new(Held::default());
+        let mut harness = screen(false);
+        harness.state_mut().feature.host.picker = std::sync::Arc::new(held.clone());
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        harness.get_by_label("Select folder").click();
+        harness.run();
+        harness.get_by_label("Select folder").click();
+        harness.run();
+        assert_eq!(held.0.lock().unwrap().len(), 1);
+        let done = held.0.lock().unwrap().pop().unwrap();
+        done(Some("/late".into()));
+        harness.run();
+        assert_eq!(
+            harness.get_by_label("Project path").value().as_deref(),
+            Some("/late")
         );
     }
 

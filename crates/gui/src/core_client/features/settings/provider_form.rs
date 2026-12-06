@@ -8,7 +8,7 @@ use crate::theme::{
     icons,
     text::muted,
     tokens::*,
-    widgets::{accessible, ghost, icon_button},
+    widgets::{accessible, ghost, icon_button, reason_label},
 };
 use egui::vec2;
 use workbench_protocol::namespaces::auth::LoginMethod;
@@ -31,6 +31,11 @@ pub(super) enum FormKind {
 }
 
 const KEYRING_SERVICE: &str = "evorch";
+
+/// The warning under the Keyring account of a new or duplicated provider whose service and
+/// account another provider already refers to.
+pub(super) const KEYRING_TAKEN_WARNING: &str =
+    "Another provider already uses this keyring account.";
 
 /// What the Max concurrent requests field is for, as its help text and tooltip.
 const MAX_CONCURRENT_HELP: &str =
@@ -312,7 +317,12 @@ impl ProviderForm {
 
     /// Draw the Connection fields: what names the provider and where its credential is kept.
     /// The Account card above them holds the credential itself; nothing secret is typed here.
-    pub(super) fn draw_connection(&mut self, ui: &mut egui::Ui, name_locked: bool) {
+    pub(super) fn draw_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        name_locked: bool,
+        providers: &[ProviderView],
+    ) {
         let previous_name = self.name.clone();
         ui.add_enabled_ui(!name_locked, |ui| {
             labelled_line(ui, "Name", &mut self.name, None);
@@ -342,7 +352,8 @@ impl ProviderForm {
                     Some("e.g. OPENAI_API_KEY"),
                 );
             } else {
-                self.draw_keyring_advanced(ui);
+                let taken = self.keyring_taken(providers);
+                self.draw_keyring_advanced(ui, taken);
             }
         } else {
             let label = if self.kind == FormKind::Codex {
@@ -366,18 +377,41 @@ impl ProviderForm {
         }
     }
 
+    /// Whether a new or duplicated provider's keyring service and account are already the
+    /// credential of one of `providers`. An edited provider keeps its own entry, and a saved
+    /// form that waits for its snapshot would only find itself.
+    fn keyring_taken(&self, providers: &[ProviderView]) -> bool {
+        let (service, account) = (self.keyring_service.trim(), self.account.trim());
+        self.original.is_none()
+            && !self.saved
+            && !service.is_empty()
+            && !account.is_empty()
+            && providers.iter().any(|provider| {
+                matches!(
+                    &provider.credential,
+                    CredentialRef::Keyring { service: s, account: a }
+                        if s.trim() == service && a.trim() == account
+                )
+            })
+    }
+
     /// The service and account of a stored credential, folded under Advanced. The fold is
     /// drawing state only: it is closed while both are filled in, and open while either is
-    /// empty, because a save needs both and the empty one must be seen.
-    fn draw_keyring_advanced(&mut self, ui: &mut egui::Ui) {
+    /// empty, because a save needs both and the empty one must be seen. It is open too while
+    /// `taken`: another provider already refers to this service and account, and the warning
+    /// under the account must be seen (saving is not blocked).
+    fn draw_keyring_advanced(&mut self, ui: &mut egui::Ui, taken: bool) {
         let missing = self.keyring_service.trim().is_empty() || self.account.trim().is_empty();
         let response = egui::CollapsingHeader::new("Advanced")
             .id_salt(("provider-keyring-advanced", self.serial))
             .default_open(false)
-            .open(missing.then_some(true))
+            .open((missing || taken).then_some(true))
             .show(ui, |ui| {
                 labelled_line(ui, "Keyring service", &mut self.keyring_service, None);
                 labelled_line(ui, "Keyring account", &mut self.account, None);
+                if taken {
+                    reason_label(ui, palette().WARNING_FG, KEYRING_TAKEN_WARNING);
+                }
             });
         if response.body_returned.is_none() {
             response.header_response.on_hover_text(format!(
