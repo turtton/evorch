@@ -52,9 +52,18 @@ fn observed(
     comparison: CacheComparison,
     diagnosis: Option<CacheMissDiagnosis>,
 ) -> Event {
+    observed_reading(request_id, 900, comparison, diagnosis)
+}
+
+fn observed_reading(
+    request_id: &str,
+    cache_read_tokens: u64,
+    comparison: CacheComparison,
+    diagnosis: Option<CacheMissDiagnosis>,
+) -> Event {
     Event::new(ProviderEvent::CacheReuseObserved {
         request_id: request_id.into(),
-        cache_read_tokens: 900,
+        cache_read_tokens,
         comparison,
         run_id: Some("run-1".into()),
         purpose: diagnosis.is_some().then_some(RequestPurpose::Agent),
@@ -95,6 +104,16 @@ fn classified() -> Vec<(&'static str, Event, bool)> {
     let no_baseline = |reason| CacheComparison::NoBaseline { reason };
     vec![
         ("ordinary", stable("req-1", "req-0"), false),
+        (
+            "stable and not flagged, but nothing was read from a warm baseline",
+            observed_reading(
+                "req-18",
+                0,
+                compared("req-0"),
+                Some(diagnosis(input(CacheInputOutcome::Stable, Some("req-0")))),
+            ),
+            true,
+        ),
         (
             "stable but the measured reuse dropped",
             observed("req-2", compared("req-0"), Some(dropped)),

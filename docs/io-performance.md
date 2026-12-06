@@ -126,7 +126,8 @@ ledger が無効、行を作れない、保存に失敗した、または reques
 - 比較が成立している（`Compared`）。
 - 入力診断があり（Agent 要求のみ）、結果が `Stable` で、変更・境界・比較不能・説明のつかない成分がなく、
   診断が指す比較相手と `Compared` の比較相手が同じ。
-- 実測の reuse が落ちていない（`retention_drop` なし）、比較窓が切れていない（`window_expired` なし）。
+- cache read が 1 トークン以上ある。retention 低下の警告閾値を下回っていない（`retention_drop` なし）、比較窓が切れていない（`window_expired` なし）。
+  比較相手が温まっているのに cache read が 0 の行（再利用の全損、または usage を測れなかった行）は、診断が `Stable` でも保存する。
 
 比較相手がない行（`NoBaseline`）、結果が `Stable` 以外の行、診断のない行（Btw・Compaction など）、
 判定できない行はすべて保存する。遅れて届いた古い request も自分自身の比較だけで判定する。

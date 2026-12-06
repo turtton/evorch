@@ -17,10 +17,12 @@ use event_bus::{
 /// request is judged by its own comparison, whatever has been observed since. Every row that
 /// is not provably ordinary is kept: a missing or unusable baseline, an input diagnosis of any
 /// other outcome, a changed component, a boundary, a retention drop, an expired window, a
-/// request without a diagnosis (anything but an Agent request), and a diagnosis that names
-/// another predecessor than the retention comparison did.
+/// comparison that read no cached tokens, a request without a diagnosis (anything but an
+/// Agent request), and a diagnosis that names another predecessor than the retention
+/// comparison did.
 pub(crate) fn is_ordinary_comparison(event: &Event) -> bool {
     let EventKind::Provider(ProviderEvent::CacheReuseObserved {
+        cache_read_tokens,
         comparison:
             CacheComparison::Compared {
                 previous_request_id,
@@ -32,7 +34,10 @@ pub(crate) fn is_ordinary_comparison(event: &Event) -> bool {
     else {
         return false;
     };
-    stable_without_incident(diagnosis, previous_request_id)
+    // A comparison against a warm baseline that read nothing is a total loss of reuse, or a
+    // usage the provider could not measure (all counts zero leaves no ratio, so no retention
+    // drop is flagged). Neither is ordinary.
+    *cache_read_tokens > 0 && stable_without_incident(diagnosis, previous_request_id)
 }
 
 fn stable_without_incident(diagnosis: &CacheMissDiagnosis, previous_request_id: &str) -> bool {
