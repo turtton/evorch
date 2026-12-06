@@ -82,6 +82,7 @@ cargo run -q -p evorch -- inspect stats events                   # kind・subkin
 - `--project` は project ID の完全一致、`--role` は大文字小文字を区別しない。
 - `requests` で `--model` はその attempt のモデル。`tools` / `events` の `--model` は「期間内にそのモデルの attempt を 1 件以上持つ run」のイベントで、個々の tool をそのモデルが呼んだことは意味しない（モデルを切り替えた run は両方のモデルで現れる）。
 - `requests` は保持中の明細行だけの統計で、日次ロールアップ後の古い要求は含まない。
+- 通常の成功 attempt の `RequestCompleted` と `FirstTokenObserved` は `events` に保存されない（`access_program` または `cursor_transport` を持つ `RequestCompleted` は保存される）。attempt の token・所要時間・TTFT・失敗は `usage_requests`（`inspect stats requests`、`inspect run` の `usage_requests`）で読む。`RequestStarted` と `RequestFailed` は `events` に残る。
 
 ## 3. code ごとの見どころ
 

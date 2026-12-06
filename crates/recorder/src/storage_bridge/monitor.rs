@@ -16,6 +16,8 @@ struct State {
     oldest: BTreeMap<u64, Instant>,
     next_id: u64,
     last_warning: Option<Instant>,
+    #[cfg(test)]
+    emitted_warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -29,6 +31,7 @@ struct Inner {
     skipped_message_deltas: AtomicU64,
     skipped_run_progress: AtomicU64,
     skipped_subscriber_lags: AtomicU64,
+    skipped_ledger_covered: AtomicU64,
     skipped_tombstoned: AtomicU64,
     lagged_events: AtomicU64,
     failed_events: AtomicU64,
@@ -74,6 +77,9 @@ pub struct StorageBridgeSnapshot {
     /// `SubscriberLagged` faults. The bus still logs each episode; only the
     /// durable row is dropped.
     pub skipped_subscriber_lags: u64,
+    /// `FirstTokenObserved` and ordinary `RequestCompleted` events whose values the usage
+    /// ledger already holds. Live subscribers still see them; only the durable row is dropped.
+    pub skipped_ledger_covered: u64,
     /// Events refused because their run or thread was deleted by retention.
     /// They are neither retried nor counted in `failed_events`.
     pub skipped_tombstoned: u64,
@@ -123,6 +129,7 @@ impl StorageBridgeMonitor {
             skipped_message_deltas: self.0.skipped_message_deltas.load(Ordering::Relaxed),
             skipped_run_progress: self.0.skipped_run_progress.load(Ordering::Relaxed),
             skipped_subscriber_lags: self.0.skipped_subscriber_lags.load(Ordering::Relaxed),
+            skipped_ledger_covered: self.0.skipped_ledger_covered.load(Ordering::Relaxed),
             skipped_tombstoned: self.0.skipped_tombstoned.load(Ordering::Relaxed),
             lagged_events: self.0.lagged_events.load(Ordering::Relaxed),
             failed_events: self.0.failed_events.load(Ordering::Relaxed),
@@ -166,6 +173,12 @@ impl StorageBridgeMonitor {
         self.0.lagged_events.fetch_add(skipped, Ordering::Relaxed);
     }
 
+    pub(super) fn skipped_ledger_covered(&self) {
+        self.0
+            .skipped_ledger_covered
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn coalesced(&self) {
         self.0.coalesced_events.fetch_add(1, Ordering::Relaxed);
     }
@@ -207,6 +220,17 @@ impl StorageBridgeMonitor {
 
     // Bypass tracing/EventBus so a failed persistence path cannot persist its own
     // warnings. All bridge warnings share a one-minute rate limit.
+    /// Warnings that passed the rate limit, in emission order.
+    #[cfg(test)]
+    pub(super) fn emitted_warnings(&self) -> Vec<String> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emitted_warnings
+            .clone()
+    }
+
     pub(super) fn warn(&self, message: &str) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
@@ -216,6 +240,8 @@ impl StorageBridgeMonitor {
             return;
         }
         state.last_warning = Some(Instant::now());
+        #[cfg(test)]
+        state.emitted_warnings.push(message.to_owned());
         drop(state);
         use std::io::Write;
         // A closed stderr pipe must not terminate the persistence worker.

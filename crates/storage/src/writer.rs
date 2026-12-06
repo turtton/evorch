@@ -79,7 +79,7 @@ enum Command {
     ),
     UpsertThreadGoalUsage(String, String, String, event_bus::ThreadGoalUsage, ReplyTx),
     Usage(Vec<UsageBucket>),
-    RecordUsageRequests(Vec<crate::usage::UsageRequestRecord>, ReplyTx),
+    RecordUsageRequests(Vec<crate::usage::UsageRequestRecord>, ReplyTx<usize>),
     AttributeUsageRuns(Vec<crate::usage::RunAttribution>),
     UpsertThreads(
         crate::threads::ThreadWriter,
@@ -1597,6 +1597,8 @@ impl StorageHandle {
     }
 
     /// usage ledger へリクエスト単位の行を保存します。既存の request ID は維持します。
+    /// 戻り値は新しく挿入した行数です。既存の request ID は置き換えず 0 行になるため、呼び出し側は
+    /// 今回のレコードが保存されたかを `records.len()` との比較で確認できます。
     ///
     /// # Errors
     ///
@@ -1604,9 +1606,9 @@ impl StorageHandle {
     pub fn record_usage_requests(
         &self,
         records: Vec<crate::usage::UsageRequestRecord>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<usize, StorageError> {
         if records.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let runs: Vec<Option<String>> = records.iter().map(|r| r.run_id.clone()).collect();
         let result = self.request(|reply| Command::RecordUsageRequests(records, reply));
