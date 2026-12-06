@@ -636,3 +636,137 @@ async fn the_current_subscription_is_still_released_by_drop_and_by_unsubscribe()
     server.reply(&request.request_id, ok(ReplyPayload::Ack));
     call.await.unwrap().unwrap();
 }
+
+fn titles(events: &[EventEnvelope]) -> Vec<&str> {
+    events.iter().map(title).collect()
+}
+
+fn resync_reason(envelope: &EventEnvelope) -> Option<ResyncReason> {
+    match &envelope.event {
+        UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => Some(*reason),
+        _ => None,
+    }
+}
+
+// Given: events queued behind the first, and another that arrives after a call returned
+// When: they are read with `next_ready` and `next`, mixed
+// Then: each call returns what was queued when it started, in order, and never waits for more
+#[tokio::test]
+async fn next_ready_returns_what_was_queued_in_order_and_mixes_with_next() {
+    let (client, mut server) = connected().await;
+    let mut sub = subscribe(&client, &mut server, "sub-1", cursor(7, 0)).await;
+    for sequence in 1..=5 {
+        server.event(thread_changed(
+            "sub-1",
+            cursor(7, sequence),
+            &format!("e{sequence}"),
+        ));
+    }
+    barrier(&client, &mut server).await;
+
+    assert_eq!(title(&sub.next().await.unwrap()), "e1");
+    let ready = sub.next_ready().await.unwrap();
+    assert_eq!(titles(&ready), ["e2", "e3", "e4", "e5"]);
+
+    server.event(thread_changed("sub-1", cursor(7, 6), "e6"));
+    barrier(&client, &mut server).await;
+    let ready = sub.next_ready().await.unwrap();
+    assert_eq!(titles(&ready), ["e6"], "the one that came after is its own");
+    assert_eq!(sub.end(), None);
+}
+
+// Given: a call that waits on an empty queue and is cancelled
+// When: events arrive and are read again
+// Then: nothing was lost, and the empty queue was not taken for the end
+#[tokio::test]
+async fn an_empty_queue_is_not_the_end_and_a_cancelled_wait_loses_nothing() {
+    let (client, mut server) = connected().await;
+    let mut sub = subscribe(&client, &mut server, "sub-1", cursor(7, 0)).await;
+
+    let pending = {
+        let mut waiting = std::pin::pin!(sub.next_ready());
+        std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx).is_pending()))
+            .await
+    };
+    assert!(
+        pending,
+        "nothing is queued, so it waits (and is dropped here)"
+    );
+    assert_eq!(sub.end(), None);
+
+    server.event(thread_changed("sub-1", cursor(7, 1), "e1"));
+    server.event(thread_changed("sub-1", cursor(7, 2), "e2"));
+    barrier(&client, &mut server).await;
+    let ready = sub.next_ready().await.unwrap();
+    assert_eq!(titles(&ready), ["e1", "e2"]);
+}
+
+// Given: a queue bounded by bytes, filled to the limit
+// When: it is read with `next_ready`
+// Then: the budget is free again, as after `next`: the same amount fits and nothing is slow
+#[tokio::test]
+async fn reading_ready_events_frees_the_byte_budget() {
+    let (client, mut server) = connected_with(server_hello(small_limits())).await;
+    let mut sub = subscribe(&client, &mut server, "sub-1", cursor(7, 0)).await;
+    let mut sequence = 0;
+    for _ in 0..3 {
+        for _ in 0..2 {
+            sequence += 1;
+            server.event(big_event("sub-1", cursor(7, sequence), 3000));
+        }
+        barrier(&client, &mut server).await;
+        assert_eq!(sub.next_ready().await.unwrap().len(), 2);
+        assert_eq!(
+            sub.end(),
+            None,
+            "8192 bytes hold two events, round after round"
+        );
+    }
+}
+
+// Given: a subscriber that fell behind, so the stream ended after two queued events
+// When: it is read with `next_ready` and `next`
+// Then: the queued events come first, the synthesized resync once and alone at the last cursor
+//       read, and then nothing
+#[tokio::test]
+async fn the_synthesized_resync_follows_the_queued_events_once() {
+    for batched in [true, false] {
+        let mut hello = server_hello(WireLimits::default());
+        hello.limits.subscription_queue_events = 2;
+        let (client, mut server) = connected_with(hello).await;
+        let mut sub = subscribe(&client, &mut server, "sub-1", cursor(7, 0)).await;
+        for sequence in 1..=4 {
+            server.event(thread_changed(
+                "sub-1",
+                cursor(7, sequence),
+                &format!("e{sequence}"),
+            ));
+        }
+        ping_and_expect_unsubscribe(&client, &mut server, sub.id()).await;
+
+        let mut seen = Vec::new();
+        if batched {
+            seen.extend(sub.next_ready().await.unwrap());
+            assert_eq!(seen.len(), 2);
+            let ending = sub.next_ready().await.unwrap();
+            assert_eq!(ending.len(), 1, "the synthesized event comes alone");
+            seen.extend(ending);
+            assert!(sub.next_ready().await.is_none());
+        } else {
+            seen.push(sub.next().await.unwrap());
+            seen.extend(sub.next_ready().await.unwrap());
+            seen.extend(sub.next_ready().await.unwrap());
+            assert!(sub.next().await.is_none());
+            assert!(sub.next_ready().await.is_none());
+        }
+        assert_eq!(
+            seen.iter()
+                .map(|e| e.cursor.sequence.get())
+                .collect::<Vec<_>>(),
+            [1, 2, 2],
+            "the resync is at the last event that was read"
+        );
+        assert_eq!(resync_reason(&seen[2]), Some(ResyncReason::SlowSubscriber));
+        assert_eq!(sub.end(), Some(SubscriptionEnd::SlowSubscriber));
+    }
+}

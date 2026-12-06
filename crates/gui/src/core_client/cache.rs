@@ -265,6 +265,19 @@ impl Cache {
         envelope: EventEnvelope,
         deliver: impl FnOnce(&UiEvent, bool),
     ) -> bool {
+        self.event_delivering_with(envelope, deliver, None)
+    }
+
+    /// [`Self::event_delivering`] for the events of one run: with `rows`, the committed rows
+    /// are found by position instead of by a search of the whole history, which a run of
+    /// hundreds of new rows over a long history would repeat for every row. The outcome is
+    /// the same as without it.
+    pub(super) fn event_delivering_with(
+        &mut self,
+        envelope: EventEnvelope,
+        deliver: impl FnOnce(&UiEvent, bool),
+        rows: Option<&mut RowPositions>,
+    ) -> bool {
         if envelope.event.ends_subscription() {
             self.composing.clear();
             return false;
@@ -362,34 +375,7 @@ impl Cache {
                 self.replace_composing(thread, run, preview);
             }
             UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
-                // A reply a client already holds (a replay, a page read before) is not a new
-                // one: it must not end what a compaction left.
-                if message.role == MessageRole::Assistant
-                    && !self.has_committed_row(message.thread.as_str(), &message)
-                {
-                    self.live_compactions.reply_committed(message.run.as_str());
-                }
-                match (message.role, &message.tool) {
-                    (MessageRole::Assistant, _) => {
-                        self.composing.retire_text(&message.thread, &message.run)
-                    }
-                    (MessageRole::Reasoning, _) => self
-                        .composing
-                        .retire_reasoning(&message.thread, &message.run),
-                    (MessageRole::Tool, Some(tool)) => {
-                        self.composing
-                            .retire_tool(&message.thread, &message.run, &tool.call_id)
-                    }
-                    _ => {}
-                }
-                self.live_tools_committed(std::iter::once(&message));
-                if let Some(messages) = self.run_history.get_mut(message.run.as_str()) {
-                    upsert(messages, message.clone());
-                }
-                upsert(
-                    self.history.entry(message.thread.to_string()).or_default(),
-                    message,
-                );
+                self.commit_message(message, rows);
             }
             UiEvent::Projection(ProjectionEvent::ResyncRequired { .. })
             | UiEvent::Projection(ProjectionEvent::SubscriptionClosed { .. }) => unreachable!(),
@@ -399,6 +385,48 @@ impl Cache {
             _ => {}
         }
         true
+    }
+
+    /// A committed row reported by event: it replaces the live parts it stands for, then
+    /// takes its place in the history of its thread and, when kept, of its run.
+    fn commit_message(&mut self, message: CommittedMessage, mut rows: Option<&mut RowPositions>) {
+        // A reply a client already holds (a replay, a page read before) is not a new
+        // one: it must not end what a compaction left.
+        if message.role == MessageRole::Assistant {
+            let held = match rows.as_deref_mut() {
+                Some(rows) => rows.holds(self, &message),
+                None => self.has_committed_row(message.thread.as_str(), &message),
+            };
+            if !held {
+                self.live_compactions.reply_committed(message.run.as_str());
+            }
+        }
+        match (message.role, &message.tool) {
+            (MessageRole::Assistant, _) => {
+                self.composing.retire_text(&message.thread, &message.run)
+            }
+            (MessageRole::Reasoning, _) => self
+                .composing
+                .retire_reasoning(&message.thread, &message.run),
+            (MessageRole::Tool, Some(tool)) => {
+                self.composing
+                    .retire_tool(&message.thread, &message.run, &tool.call_id)
+            }
+            _ => {}
+        }
+        self.live_tools_committed(std::iter::once(&message));
+        match rows {
+            Some(rows) => rows.upsert(self, message),
+            None => {
+                if let Some(messages) = self.run_history.get_mut(message.run.as_str()) {
+                    upsert(messages, message.clone());
+                }
+                upsert(
+                    self.history.entry(message.thread.to_string()).or_default(),
+                    message,
+                );
+            }
+        }
     }
 
     /// Whether the committed row of this call is kept, in the thread's history or the run's.
@@ -732,6 +760,115 @@ impl Cache {
             self.run_failed.remove(run);
             self.older_failed.remove(run);
             self.older_loading.remove(run);
+        }
+    }
+}
+
+/// Where the rows of the histories one run of events touches are, found once and kept up to
+/// date as rows are added or replaced, so that each row costs a lookup, not a search.
+#[derive(Default)]
+pub(super) struct RowPositions {
+    threads: std::collections::HashMap<String, Positions>,
+    runs: std::collections::HashMap<String, Positions>,
+}
+
+/// The first position of each row of one history by its index, with the rows that share an
+/// index (those of another run in a branch's history) chained behind it.
+struct Positions {
+    head: std::collections::HashMap<u64, usize>,
+    next: Vec<usize>,
+}
+
+const NO_ROW: usize = usize::MAX;
+
+impl Positions {
+    fn of(rows: &[CommittedMessage]) -> Self {
+        let mut positions = Self {
+            head: std::collections::HashMap::with_capacity(rows.len()),
+            next: vec![NO_ROW; rows.len()],
+        };
+        for (at, row) in rows.iter().enumerate().rev() {
+            if let Some(later) = positions.head.insert(row.index.get(), at) {
+                positions.next[at] = later;
+            }
+        }
+        positions
+    }
+
+    fn find(&self, rows: &[CommittedMessage], message: &CommittedMessage) -> Option<usize> {
+        let mut at = *self.head.get(&message.index.get())?;
+        while at != NO_ROW {
+            if rows[at].run == message.run {
+                return Some(at);
+            }
+            at = self.next[at];
+        }
+        None
+    }
+
+    /// `rows` just got a row at its end.
+    fn pushed(&mut self, rows: &[CommittedMessage]) {
+        let at = rows.len() - 1;
+        self.next.push(NO_ROW);
+        if let Some(other) = self.head.insert(rows[at].index.get(), at) {
+            self.next[at] = other;
+        }
+    }
+}
+
+impl RowPositions {
+    /// Whether the thread's history or the run's keeps this row.
+    fn holds(&mut self, cache: &Cache, message: &CommittedMessage) -> bool {
+        let thread = message.thread.as_str();
+        let in_thread = cache.history.get(thread).is_some_and(|rows| {
+            self.threads
+                .entry(thread.to_owned())
+                .or_insert_with(|| Positions::of(rows))
+                .find(rows, message)
+                .is_some()
+        });
+        in_thread
+            || cache
+                .run_history
+                .get(message.run.as_str())
+                .is_some_and(|rows| {
+                    self.runs
+                        .entry(message.run.to_string())
+                        .or_insert_with(|| Positions::of(rows))
+                        .find(rows, message)
+                        .is_some()
+                })
+    }
+
+    /// The row replaces the one it stands for, or is added, in the thread's history and in
+    /// the run's when it is kept.
+    fn upsert(&mut self, cache: &mut Cache, message: CommittedMessage) {
+        if let Some(rows) = cache.run_history.get_mut(message.run.as_str()) {
+            let positions = self
+                .runs
+                .entry(message.run.to_string())
+                .or_insert_with(|| Positions::of(rows));
+            Self::place(positions, rows, message.clone());
+        }
+        let rows = cache.history.entry(message.thread.to_string()).or_default();
+        let positions = self
+            .threads
+            .entry(message.thread.to_string())
+            .or_insert_with(|| Positions::of(rows));
+        Self::place(positions, rows, message);
+    }
+
+    fn place(
+        positions: &mut Positions,
+        rows: &mut Vec<CommittedMessage>,
+        message: CommittedMessage,
+    ) {
+        match positions.find(rows, &message) {
+            Some(at) => rows[at] = message,
+            None => {
+                rows.push(message);
+                positions.pushed(rows);
+            }
         }
     }
 }

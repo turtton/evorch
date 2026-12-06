@@ -35,6 +35,7 @@ pub mod run_tabs;
 pub mod shell;
 mod shell_jobs;
 mod subagent_panes;
+mod sync_band;
 pub mod theme;
 mod thread_search;
 pub mod tool_activity;
@@ -125,6 +126,48 @@ pub struct Shared {
     pub launch: launch_progress::LaunchProgress,
     /// The branch being created from a completed turn, and why the last one was refused.
     pub branching: branches::Branching,
+    /// When the session was decided to be read again on the connection that stands, while
+    /// the cut it replaces is still on screen; `None` otherwise (also on first connect and
+    /// after a real disconnect). Local to this window: the core never hears of it. While it
+    /// is set nothing that changes state is sent from that cut (see [`Self::syncing`]).
+    resync_started_at: Option<std::time::Instant>,
+    /// Each hold of the lock the actor ended with a publication, as the cursor it showed.
+    #[cfg(test)]
+    pub(crate) published: Vec<Option<workbench_protocol::events::EventCursor>>,
+}
+
+/// How long a re-read has to last before the window says so. Shorter ones refuse what a
+/// person does on the old cut, but draw nothing.
+pub(crate) const SYNC_VISIBLE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// What the person is told when something they did is not sent while the cut is replaced.
+pub(crate) const NOT_SENT_SYNCING: &str = "Not sent.";
+
+/// The band while the cut is replaced, and the tooltip of a control it turned off.
+pub(crate) const SYNCING: &str = "Syncing…";
+
+const SYNC_STATE: &str = "core-client-sync-state";
+
+/// Whether the conversation holds its reads in this frame: the cut on screen is being
+/// replaced. Set once per frame by the screen, so what draws a transcript, a run or a card
+/// need not be handed it.
+pub(crate) fn reads_held(ctx: &egui::Context) -> bool {
+    sync_state(ctx).0
+}
+
+/// Whether the replacement is shown in this frame, so the controls that change state are
+/// drawn off.
+pub(crate) fn changes_off(ctx: &egui::Context) -> bool {
+    sync_state(ctx).1
+}
+
+fn sync_state(ctx: &egui::Context) -> (bool, bool) {
+    ctx.data(|data| data.get_temp::<(bool, bool)>(egui::Id::new(SYNC_STATE)))
+        .unwrap_or_default()
+}
+
+fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SYNC_STATE), (syncing, shown)));
 }
 
 impl Shared {
@@ -169,6 +212,7 @@ impl Shared {
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
         self.refusal_notice = None;
+        self.resync_started_at = None;
         self.cache.composing.clear();
         self.cache.card_snapshots.clear();
         if self.connected {
@@ -217,6 +261,7 @@ impl Shared {
         self.capabilities = capabilities;
         self.features.begin_session(delivered, held);
         self.connected = true;
+        self.resync_started_at = None;
         self.status = self
             .refusal_notice
             .take()
@@ -226,12 +271,63 @@ impl Shared {
 
     /// Context-only events still update the cache and redraw the UI, but do not
     /// invalidate the execution feature's structural reads.
+    #[cfg(test)]
     fn deliver_event(&mut self, event: workbench_protocol::events::EventEnvelope) -> bool {
-        self.cache.event_delivering(event, |event, context_only| {
-            if !context_only {
-                self.features.event(event);
-            }
-        })
+        self.deliver_event_with(event, None)
+    }
+
+    /// [`Self::deliver_event`], finding committed rows through `rows` (see
+    /// [`cache::RowPositions`]) when the events of one run are applied together.
+    fn deliver_event_with(
+        &mut self,
+        event: workbench_protocol::events::EventEnvelope,
+        rows: Option<&mut cache::RowPositions>,
+    ) -> bool {
+        self.cache.event_delivering_with(
+            event,
+            |event, context_only| {
+                if !context_only {
+                    self.features.event(event);
+                }
+            },
+            rows,
+        )
+    }
+
+    /// The cut on screen is to be replaced by a new read on the connection that stands.
+    /// From now until the new one is installed, what the person does on the old cut is
+    /// refused. A cut not yet shown (first connect, after a disconnect) has nothing to
+    /// refuse and keeps its own handling.
+    fn begin_resync(&mut self, now: std::time::Instant) {
+        if self.connected {
+            self.resync_started_at.get_or_insert(now);
+        }
+    }
+
+    /// Whether the cut on screen is being replaced: nothing that changes state is sent.
+    pub fn syncing(&self) -> bool {
+        self.resync_started_at.is_some()
+    }
+
+    /// How long the window waits before it shows the replacement (`None` when there is none
+    /// or it is already shown), for the repaint that has to come then.
+    pub fn sync_wait(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let started = self.resync_started_at?;
+        SYNC_VISIBLE_AFTER
+            .checked_sub(now.saturating_duration_since(started))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Whether the replacement has lasted long enough to be drawn: dimmed, with the band
+    /// and the controls that change state disabled. A short one is refused but not shown.
+    pub fn sync_visible(&self, now: std::time::Instant) -> bool {
+        self.syncing() && self.sync_wait(now).is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_resync_at(&mut self, at: std::time::Instant) {
+        self.connected = true;
+        self.resync_started_at = Some(at);
     }
 
     fn transcript_cut(&self, thread: &ThreadId) -> TranscriptCut {
@@ -470,9 +566,21 @@ pub struct CoreClientScreen {
     pending_run_tab_prune: bool,
     theme: theme::ThemePicker,
     thread_search: thread_search::ThreadSearch,
+    /// The moment a frame is drawn at, for a test that sets it.
+    #[cfg(test)]
+    clock_at: Option<std::time::Instant>,
 }
 
 impl CoreClientScreen {
+    /// The moment this frame is judged at (the replacement of a cut is shown after a while).
+    fn clock(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(at) = self.clock_at {
+            return at;
+        }
+        std::time::Instant::now()
+    }
+
     pub fn new(
         shared: Arc<Mutex<Shared>>,
         actions: tokio::sync::mpsc::Sender<Action>,
@@ -504,6 +612,8 @@ impl CoreClientScreen {
             pending_run_tab_prune: false,
             theme: theme::ThemePicker::default(),
             thread_search: thread_search::ThreadSearch::default(),
+            #[cfg(test)]
+            clock_at: None,
         }
     }
 
@@ -919,7 +1029,11 @@ fn apply_navigation(
         } => {
             *project = Some(id);
             *selected = Some(thread.clone());
-            enqueue(tx, shared, Action::History(thread, None, false));
+            // While the cut is replaced, the first page is read by the frame that follows the
+            // install, for the thread that is selected then.
+            if !shared.syncing() {
+                enqueue(tx, shared, Action::History(thread, None, false));
+            }
             false
         }
         Navigation::NewConversation(id) => {
@@ -987,6 +1101,33 @@ pub(crate) const WAIT_FOR_SEND_TO_ATTACH: &str =
 
 /// Register local input before making it visible to the asynchronous actor.
 pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, action: Action) {
+    if shared.syncing() {
+        match &action {
+            // The cut these were made on is being replaced: nothing that changes state is
+            // sent, the input they came from is kept, and the person is told it was not sent.
+            Action::Command { .. } | Action::CleanStop { .. } => {
+                connection::refuse_in(shared, action);
+                return;
+            }
+            Action::Feature(feature)
+                if matches!(feature.request, features::FeatureRequest::Command(_)) =>
+            {
+                connection::refuse_in(shared, action);
+                return;
+            }
+            // A conversation's own reads are not made from a cut that is going away, and are
+            // not recorded as asked: the new cut is asked what it needs. (The frame does not
+            // make them in the first place; this keeps one that was clicked from being lost
+            // in the queue.)
+            Action::History(..)
+            | Action::Body(_)
+            | Action::ApprovalInput(_)
+            | Action::QuestionContext(..)
+            | Action::ShellOutput { .. }
+            | Action::Receipts(_) => return,
+            _ => {}
+        }
+    }
     match &action {
         Action::Command {
             draft: Some((thread, _)),
@@ -1027,8 +1168,14 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                         .into();
                 return;
             }
+            let syncing = shared.syncing();
             let image = shared.attachment_draft(project.clone(), thread.as_str(), file.clone());
             if image.uploading || image.reference.is_some() {
+                return;
+            }
+            if syncing {
+                // Kept in the composer, not uploaded from a cut that is being replaced.
+                shared.status = NOT_SENT_SYNCING.into();
                 return;
             }
             image.uploading = true;
@@ -1270,6 +1417,15 @@ impl CoreClientScreen {
         let placeholders = shared.features.placeholders();
         let unsupported = shared.features.unsupported_notes();
         let now = std::time::Instant::now();
+        let sync_now = self.clock();
+        let syncing_now = shared.syncing();
+        let sync_shown = shared.sync_visible(sync_now);
+        set_sync_state(ui.ctx(), syncing_now, sync_shown);
+        if let Some(wait) = shared.sync_wait(sync_now) {
+            // Short ones are never drawn: the frame that comes when it would be shown is the
+            // only one that tells.
+            ui.ctx().request_repaint_after(wait);
+        }
         let diagnostics = shared
             .connected
             .then(|| shared.features.diagnostics())
@@ -1485,6 +1641,8 @@ impl CoreClientScreen {
                     thread_wall,
                     now: wall_now,
                     branching: &s.branching,
+                    syncing: syncing_now,
+                    sync_shown,
                 },
                 selection: &selection,
                 effects: &mut effects,
@@ -1504,7 +1662,7 @@ impl CoreClientScreen {
                 let available = pass.is_available(features::FeatureId::Restart);
                 s.clean_stop.show_modal(
                     ui.ctx(),
-                    s.connected,
+                    (s.connected, syncing_now),
                     available,
                     s.projection,
                     &self.actions,
@@ -1517,6 +1675,9 @@ impl CoreClientScreen {
         };
         self.conversation.end_frame();
         launch_progress::show(ui.ctx(), workspace_rect, &shared, &mut effects);
+        if sync_shown {
+            sync_band::show(ui.ctx(), workspace_rect);
+        }
         self.window_rects.track(&self.dock, ui.ctx());
         effects.extend(frame.settings.iter().cloned().map(shell::Effect::Settings));
         if !frame.lanes.is_empty()
@@ -1681,7 +1842,13 @@ impl CoreClientScreen {
         if save_now {
             self.save_with(&shared, true);
         }
+        // A cut that is being replaced is read by nobody: the first page of the conversation, its
+        // runs and its pages are asked for after the new one is installed, from what is selected
+        // and shown then. Nothing is marked as asked meanwhile, so nothing here asks the frame
+        // to come back for it.
+        let syncing = shared.syncing();
         if shared.connected
+            && !syncing
             && let Some(thread) = &self.selected
             && shared.cache.want_history(thread.as_str())
             && shared.cache.threads.contains_key(thread.as_str())
@@ -1702,7 +1869,7 @@ impl CoreClientScreen {
         if matches!(cut, TranscriptCut::Live) {
             shared.previous_transcript = None;
         }
-        if shared.connected {
+        if shared.connected && !syncing {
             // A tab drawn reads its run's history, so does each run the Subagents tab
             // stacks or has open, and so does one whose history a new session's projection
             // (a reconnect or resync) lacks. A window opened on many subagents asks a few
@@ -1750,13 +1917,14 @@ impl CoreClientScreen {
                     }
                 }
             }
-            if shared
+        }
+        if shared.connected
+            && shared
                 .features
                 .execution_mut()
                 .is_some_and(|execution| execution.names_waiting())
-            {
-                ui.ctx().request_repaint();
-            }
+        {
+            ui.ctx().request_repaint();
         }
         if shared.features.focus_pending() {
             ui.ctx().request_repaint();
@@ -1799,6 +1967,13 @@ fn apply_effect(
                     request: transcript_shell_output::read_request(&key),
                 };
                 enqueue(actions, shared, action);
+            }
+            shell::Effect::ModelChoice(..) | shell::Effect::SandboxReview { .. }
+                if shared.syncing() =>
+            {
+                // A choice for the thread waits for its detail, so it would be sent after the
+                // replacement: refused here, before it is recorded as asked.
+                shared.status = NOT_SENT_SYNCING.into();
             }
             shell::Effect::ModelChoice(thread, choice) => {
                 if let Some(workspace) = shared.features.workspace_mut() {
@@ -1875,7 +2050,17 @@ fn apply_effect(
                     execution.ask_btw(thread, operation, question);
                 }
             }
-            shell::Effect::Queue(intent) => conversation::start_queue(shared, intent),
+            shell::Effect::Queue(intent) => {
+                // Edit and Restore replace the composer from a read: not started on a cut
+                // that is being replaced.
+                if shared.syncing()
+                    && matches!(intent, features::execution::queued_input::Intent::Start(_))
+                {
+                    shared.status = NOT_SENT_SYNCING.into();
+                } else {
+                    conversation::start_queue(shared, intent);
+                }
+            }
             shell::Effect::Reminder(intent) => {
                 if let Some(workspace) = shared.features.workspace_mut() {
                     workspace.reminders.enqueue(intent);

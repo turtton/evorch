@@ -2099,3 +2099,40 @@ fn a_yolo_that_was_not_carried_over_has_no_carried_over_warning() {
             .is_none()
     );
 }
+
+// Given: the focused composer, with the cut on screen being replaced and not
+// When: a file is dropped on it
+// Then: while it is replaced the file is not taken to be read and uploaded later: nothing is
+//       counted as arriving and the person is told it was not sent; otherwise it is taken
+#[test]
+fn a_file_dropped_while_the_cut_is_replaced_is_not_taken() {
+    for replacing in [true, false] {
+        let mut screen = composer();
+        screen.harness.get_by_label("Message").focus();
+        screen.harness.run_steps(2);
+        if replacing {
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .begin_resync_at(std::time::Instant::now());
+        }
+        let mut raw = egui::RawInput {
+            dropped_files: vec![Arc::new(DroppedPath("/tmp/a.png".into()))],
+            ..egui::RawInput::default()
+        };
+        screen.harness.state_mut().raw_input_hook(&mut raw);
+        screen.harness.run_steps(2);
+        let shared = screen.shared.lock().unwrap();
+        let said = shared.status == crate::core_client::NOT_SENT_SYNCING;
+        assert_eq!(said, replacing, "replacing: {replacing}");
+        if replacing {
+            assert!(
+                shared
+                    .loading_attachments
+                    .get("thr-1")
+                    .is_none_or(|count| *count == 0)
+            );
+        }
+    }
+}

@@ -222,7 +222,8 @@ pub(super) fn queue_rows(
     thread: &ThreadId,
     view: &QueueView,
 ) -> Option<Effect> {
-    let free = composer_is_free(io, thread) && view.busy.is_none() && io.connected;
+    let acts = io.connected && !io.sync_shown;
+    let free = composer_is_free(io, thread) && view.busy.is_none() && acts;
     let guard = unguarded(thread);
     let mut pressed = None;
     if let Some(ReceiptRead::Failed(reason)) = io.cache.receipt_read(thread.as_str()) {
@@ -243,7 +244,7 @@ pub(super) fn queue_rows(
     }
     for receipt in receipts {
         ui.vertical(|ui| {
-            if let Some(effect) = row(ui, receipt, thread, view, &guard, free, io.connected) {
+            if let Some(effect) = row(ui, receipt, thread, view, &guard, free, acts) {
                 pressed = Some(effect);
             }
             if let Some(preview) = &receipt.preview {
@@ -388,6 +389,11 @@ pub(in crate::core_client) fn settle(
     pane: &mut ConversationPane,
     selected: Option<&ThreadId>,
 ) -> Needs {
+    // Nothing is sent or applied from a cut that is being replaced; the frame after the
+    // install picks the operation up with the composer and selection as they are then.
+    if shared.syncing() {
+        return Needs::default();
+    }
     send_withdrawal(tx, shared, selected);
     let (drafts, files, loading, epochs) = (
         &shared.drafts,

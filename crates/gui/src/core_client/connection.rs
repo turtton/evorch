@@ -1,6 +1,13 @@
 //! The single desktop actor. Closing the UI drops the connection; it never
 //! schedules a stop. Only explicit human actions can issue state-changing wire
 //! commands, and a command with a lost reply is reconciled, never replayed.
+mod catch_up;
+#[cfg(test)]
+mod catch_up_measure;
+#[cfg(all(test, target_os = "linux"))]
+mod catch_up_serve_tests;
+#[cfg(test)]
+mod catch_up_tests;
 mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
@@ -92,6 +99,11 @@ fn update(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, f: impl FnOnce(&mut 
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut state);
+        #[cfg(test)]
+        {
+            let shown = state.cache.cursor();
+            state.published.push(shown);
+        }
         state.changed.clone()
     };
     changed.notify_waiters();
@@ -406,12 +418,26 @@ pub(super) fn apply_snapshot_events(
     Some(delivered)
 }
 
+/// Clears the time of a re-read when the actor ends.
+struct SyncClock(Arc<Mutex<Shared>>);
+
+impl Drop for SyncClock {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resync_started_at = None;
+    }
+}
+
 pub async fn serve(
     launcher: core_launcher::Launcher,
     mut actions: mpsc::Receiver<Action>,
     shared: Arc<Mutex<Shared>>,
     ctx: egui::Context,
 ) {
+    // However the actor ends, no time of a re-read is left behind it.
+    let _clock = SyncClock(shared.clone());
     let mut uncertain = Vec::<(RequestId, Pending)>::new();
     let mut auto = AutoReconnect::default();
     let mut live_backoff = LiveCoreBackoff::default();
@@ -608,7 +634,13 @@ pub async fn serve(
                     cause,
                     &progress,
                 );
-                update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
+                update(&shared, &ctx, |s| {
+                    // The cut a person still sees is not announced: the window says it after
+                    // a moment (the band). A first read has no such cut and says so.
+                    if !s.syncing() {
+                        s.status = reread::RESYNCING.into();
+                    }
+                });
                 resync = true;
                 continue 'session;
             }
@@ -716,16 +748,15 @@ pub async fn serve(
                     // `resyncable`: a resync notice while a restart is planned or
                     // the connection is gone, any other close) is not the
                     // person's doing: it is a loss, reconnected below.
-                    for event in events {
+                    for event in &events {
                         if event.event.ends_subscription() {
                             ended_by = Some(format!("{:?}", event.event));
                             ended_epoch = Some(event.cursor.core_epoch.get());
                         }
-                        orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
-                        update(&shared, &ctx, |s| {
-                            let _ = s.deliver_event(event);
-                        });
                     }
+                    update(&shared, &ctx, |s| {
+                        orderly |= catch_up::apply_events(s, events);
+                    });
                     break;
                 }
             };
@@ -755,50 +786,50 @@ pub async fn serve(
                             send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
                         }
                     }
-                    event = stream.next() => {
-                        let Some(event) = event else { break };
-                        orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
-                        if let UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) = &event.event
-                            && stands(&client, &shared)
-                        {
-                            // Not delivered: the cut on screen (its live tools and what the
-                            // model was writing included) stays as it was until the new one
-                            // is complete, and the session is read again on this connection.
-                            let ending = format!("{:?}", event.event);
-                            let epoch = event.cursor.core_epoch.get();
-                            // The key that matches the core's `previous_epoch` line, as for
-                            // an ending that is not read again in place.
-                            tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
-                            resync_pace = resyncs
-                                .session_ended(std::time::Instant::now(), Cause::Core(*reason));
-                            update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
-                            ended_by = Some(ending);
-                            ended_epoch = Some(epoch);
-                            resync = true;
-                            break;
-                        }
-                        let ending = event
-                            .event
-                            .ends_subscription()
-                            .then(|| (format!("{:?}", event.event), event.cursor.core_epoch.get()));
-                        let reminder_thread = match &event.event {
-                            UiEvent::Conversation(workbench_protocol::conversation::ConversationEvent::ReminderChanged { thread, .. }) => Some(thread.clone()),
-                            _ => None,
-                        };
-                        let mut valid = false;
-                        update(&shared, &ctx, |s| valid = s.deliver_event(event));
-                        if !valid {
-                            if let Some((ending, epoch)) = ending {
+                    event = stream.next_ready() => {
+                        let Some(events) = event else { break };
+                        // Everything the reader already holds is applied under one hold of
+                        // the lock and published once, so a frame never draws the cut between
+                        // two of these events.
+                        let mut applied = None;
+                        update(&shared, &ctx, |s| {
+                            applied = Some(catch_up::apply(&client, s, events, orderly, std::time::Instant::now()));
+                        });
+                        let applied = applied.expect("the update ran");
+                        orderly = applied.orderly;
+                        match applied.end {
+                            Some(catch_up::End::Resync { ending, epoch, reason }) => {
+                                // Not delivered: the cut on screen (its live tools and what the
+                                // model was writing included) stays as it was until the new one
+                                // is complete, and the session is read again on this connection.
+                                // The key that matches the core's `previous_epoch` line, as for
+                                // an ending that is not read again in place.
                                 tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
+                                resync_pace = resyncs
+                                    .session_ended(std::time::Instant::now(), Cause::Core(reason));
                                 ended_by = Some(ending);
                                 ended_epoch = Some(epoch);
+                                resync = true;
+                                break;
                             }
-                            // A restart that was announced, or a connection that is gone,
-                            // is not read again here: the loss below tells which it was.
-                            resync = !orderly && stands(&client, &shared);
-                            break;
+                            Some(catch_up::End::Stopped { ending, resync: again }) => {
+                                if let Some((ending, epoch)) = ending {
+                                    tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
+                                    ended_by = Some(ending);
+                                    ended_epoch = Some(epoch);
+                                }
+                                // A restart that was announced, or a connection that is gone,
+                                // is not read again here: the loss below tells which it was.
+                                if again {
+                                    resync_pace = resyncs
+                                        .session_ended(std::time::Instant::now(), Cause::Ended);
+                                }
+                                resync = again;
+                                break;
+                            }
+                            None => {}
                         }
-                        if let Some(thread) = reminder_thread {
+                        for thread in applied.reminders {
                             history::refresh_for_reminder(&client, &shared, &ctx, thread).await;
                         }
                     }
@@ -816,7 +847,7 @@ pub async fn serve(
                                     std::time::Instant::now(),
                                     Cause::StopTargetChanged,
                                 );
-                                update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
+                                update(&shared, &ctx, |s| s.begin_resync(std::time::Instant::now()));
                                 resync = true;
                                 break;
                             }
@@ -908,12 +939,11 @@ pub async fn serve(
             // the close. Read what already arrived before deciding how the core
             // was lost.
             if !resync {
-                while let Ok(Some(event)) =
-                    tokio::time::timeout(std::time::Duration::ZERO, stream.next()).await
+                while let Ok(Some(events)) =
+                    tokio::time::timeout(std::time::Duration::ZERO, stream.next_ready()).await
                 {
-                    orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
                     update(&shared, &ctx, |s| {
-                        let _ = s.deliver_event(event);
+                        orderly |= catch_up::apply_events(s, events);
                     });
                 }
             }
@@ -1278,21 +1308,39 @@ fn stands(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
     ) && !planned_restart_seen(client, shared)
 }
 
+/// [`stands`] on a state that is already locked.
+fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
+    matches!(
+        client.connection_state(),
+        workbench_client::ConnectionState::Connected
+    ) && !planned_restart_in(client, state)
+}
+
 /// The core's own evidence that it is restarting on purpose.
 #[cfg(target_os = "linux")]
 fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
+    planned_restart_in(
+        client,
+        &shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
     let epoch = client.server_hello().instance_epoch;
     let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
-    shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .features
-        .planned_restart(epoch, now)
-        .is_some()
+    state.features.planned_restart(epoch, now).is_some()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn planned_restart_seen(_client: &WorkbenchClient, _shared: &Arc<Mutex<Shared>>) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn planned_restart_in(_client: &WorkbenchClient, _state: &Shared) -> bool {
     false
 }
 
@@ -2027,7 +2075,11 @@ fn admit_live_action(
     ctx: &egui::Context,
     action: Action,
 ) -> Option<Action> {
-    if stream.end().is_none() {
+    let replaced = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .syncing();
+    if stream.end().is_none() && !replaced {
         Some(action)
     } else {
         refuse_while_disconnected(shared, ctx, action);
@@ -2071,12 +2123,22 @@ fn install(
 }
 
 /// [`refuse_while_disconnected`] on a state that is already locked.
-fn refuse_in(s: &mut Shared, action: Action) {
+pub(super) fn refuse_in(s: &mut Shared, action: Action) {
     let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
+    // A cut that is being replaced is not a lost connection: the person is told only that it was not sent.
+    let (not_sent, reason) = if s.syncing() {
+        (super::NOT_SENT_SYNCING, super::NOT_SENT_SYNCING)
+    } else {
+        (NOT_SENT, "disconnected")
+    };
     {
         match action {
             Action::CleanStop { observation, .. } => s.clean_stop.refuse(
-                "The confirmation belongs to a closed connection.".into(),
+                if s.syncing() {
+                    super::NOT_SENT_SYNCING.into()
+                } else {
+                    "The confirmation belongs to a closed connection.".into()
+                },
                 observation.is_some(),
             ),
             Action::Command {
@@ -2087,7 +2149,7 @@ fn refuse_in(s: &mut Shared, action: Action) {
             }
             Action::Command { command, .. } => {
                 if let Some(thread) = super::branches::target_of_command(&command) {
-                    s.branching.failed(thread, NOT_SENT);
+                    s.branching.failed(thread, not_sent);
                 }
             }
             Action::Upload {
@@ -2110,7 +2172,13 @@ fn refuse_in(s: &mut Shared, action: Action) {
                 "disconnected",
             ),
             Action::Feature(action) => {
-                s.features.refuse(&action, "disconnected");
+                // A read keeps its wording: only what the person did is "not sent".
+                let reason = if matches!(action.request, FeatureRequest::Command(_)) {
+                    reason
+                } else {
+                    "disconnected"
+                };
+                s.features.refuse(&action, reason);
             }
             Action::Html(
                 html_artifact::HtmlAction::Read(scope, _)
@@ -2129,7 +2197,7 @@ fn refuse_in(s: &mut Shared, action: Action) {
             _ => (),
         }
         if say {
-            s.status = NOT_SENT.into();
+            s.status = not_sent.into();
         }
     }
 }

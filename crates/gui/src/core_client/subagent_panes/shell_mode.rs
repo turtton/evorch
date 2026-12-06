@@ -105,7 +105,10 @@ pub fn draw(ui: &mut Ui, jobs: &Jobs<'_>, effects: &mut Vec<Effect>) -> Option<S
                 ui.add(Label::new(muted("Reading the output…")).selectable(false));
             }
         });
-    if view.is_none() && ui.is_rect_visible(ui.max_rect()) {
+    if view.is_none()
+        && !crate::core_client::reads_held(ui.ctx())
+        && ui.is_rect_visible(ui.max_rect())
+    {
         effects.push(Effect::ShellOutput(key));
     }
     ui.add_space(SP_1);

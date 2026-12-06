@@ -30,6 +30,8 @@ pub(super) enum Cause {
     ReadSnapshot,
     /// A Stop was refused because the target it was shown changed.
     StopTargetChanged,
+    /// The subscription ended without the core's resync notice, on a connection that stands.
+    Ended,
 }
 
 impl Cause {
@@ -43,6 +45,7 @@ impl Cause {
             Self::BufferBytes => "buffer_bytes",
             Self::ReadSnapshot => "read_snapshot",
             Self::StopTargetChanged => "stop_target_changed",
+            Self::Ended => "subscription_ended",
         }
     }
 }

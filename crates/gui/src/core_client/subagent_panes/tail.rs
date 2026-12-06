@@ -132,6 +132,7 @@ pub fn bottom_lines(
         ui.add(egui::Label::new(muted(row)).truncate());
     }
     if let State::Loading(body) = &tail.state
+        && !crate::core_client::reads_held(ui.ctx())
         && requested_bodies.insert(body.to_string())
     {
         effects.push(Effect::send(Action::Body(body.clone())));

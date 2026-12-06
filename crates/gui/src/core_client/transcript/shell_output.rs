@@ -256,7 +256,10 @@ pub(super) fn preview(ui: &mut Ui, env: &mut Env<'_, '_>, job: &ShellJobView) {
                     }
                 });
         });
-    if view_is_missing && ui.is_rect_visible(block.response.rect) {
+    if view_is_missing
+        && !crate::core_client::reads_held(ui.ctx())
+        && ui.is_rect_visible(block.response.rect)
+    {
         env.effects.push(Effect::ShellOutput(key));
     }
 }

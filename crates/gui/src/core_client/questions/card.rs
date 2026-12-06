@@ -33,7 +33,9 @@ pub(in crate::core_client) fn group_card(
     view: &CardView<'_>,
     effects: &mut Vec<Effect>,
 ) {
-    state.want_context(view.cache, group, effects);
+    if !crate::core_client::reads_held(ui.ctx()) {
+        state.want_context(view.cache, group, effects);
+    }
     let gid = group.id.as_str().to_owned();
     let size = group.members.len();
     let active = state.active.get(&gid).copied().unwrap_or(0).min(size - 1);
@@ -245,6 +247,8 @@ fn send_row(
     let open = group.state() == GroupState::Open;
     let reason = if !view.connected {
         Some("The core is not connected")
+    } else if crate::core_client::changes_off(ui.ctx()) {
+        Some(crate::core_client::SYNCING)
     } else if !open {
         Some("Waiting for the rest of the questions to arrive")
     } else if sent {
@@ -268,7 +272,11 @@ fn send_row(
         ui.label(muted(format!("{filled}/{size} answers ready")));
         if button.clicked() && reason.is_none() {
             let projection = state.projection;
-            state.sent.insert(group.id.to_string(), projection);
+            // Refused by the send while the cut is replaced: not recorded as sent, so the
+            // answers can go again.
+            if !crate::core_client::reads_held(ui.ctx()) {
+                state.sent.insert(group.id.to_string(), projection);
+            }
             let gid = group.id.as_str();
             effects.push(Effect::send(Action::Command {
                 command: Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(

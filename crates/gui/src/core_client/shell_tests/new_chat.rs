@@ -785,6 +785,63 @@ fn send_before_the_default_is_known(text: &str) -> (Screen, Vec<Action>) {
     (screen, asked)
 }
 
+// Given: a new conversation whose project's default is not known, and the cut on screen being
+//        replaced
+// When: Enter is pressed, the new cut is installed, and then the default arrives
+// Then: the message was not sent and nothing waits for the default, so it is not sent when the
+//       default arrives; the draft is kept, the person was told it was not sent, and only a new
+//       Enter sends it
+#[test]
+fn a_send_during_a_replacement_does_not_wait_for_the_default() {
+    let mut screen = review_window(egui::vec2(1440.0, 900.0), None);
+    screen.harness.get_by_label("New thread in website").click();
+    screen.harness.run_steps(3);
+    screen.type_in_composer("hello");
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .begin_resync_at(std::time::Instant::now());
+    screen.press(Key::Enter);
+    screen.harness.run_steps(3);
+    let asked: Vec<Action> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();
+    assert!(
+        asked
+            .iter()
+            .all(|action| !matches!(action, Action::Command { .. })),
+        "nothing is sent from the cut being replaced"
+    );
+    screen
+        .harness
+        .get_by_label_contains(crate::core_client::NOT_SENT_SYNCING);
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Reading the project's sandbox review default")
+            .is_none(),
+        "no send is waiting"
+    );
+    let thread = screen.new_thread_of("proj-2");
+    assert_eq!(screen.draft_of(&thread), "hello");
+
+    super::history_refresh::replace_with_snapshot(&screen, |_| {});
+    deliver_defaults(&mut screen, asked);
+    let sent = commands_of(screen.settle());
+    assert!(
+        sent.is_empty(),
+        "the default arriving sends nothing by itself: {sent:?}"
+    );
+    assert_eq!(screen.draft_of(&thread), "hello");
+
+    screen.press(Key::Enter);
+    let sent = commands_of(screen.settle());
+    let [Command::Conversation(ConversationCommand::CreateExecution(chat))] = sent.as_slice()
+    else {
+        panic!("one creation expected: {sent:?}");
+    };
+    assert_eq!(chat.text, "hello");
+}
+
 // Given: a first message sent before the project's default was known
 // When: the draft is edited while the core has not answered, and the answer arrives
 // Then: nothing is sent (not the edited text either), the edited draft stays, the person is told

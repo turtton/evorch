@@ -17,6 +17,9 @@ pub(super) struct Panel {
     phase: Phase,
     confirm_cut: bool,
     followup_error: Option<String>,
+    /// The cut on screen is being replaced (set as the modal is drawn): a confirmation is
+    /// refused, not sent.
+    syncing: bool,
 }
 
 #[derive(Default)]
@@ -109,7 +112,7 @@ impl Panel {
     pub fn show_modal(
         &mut self,
         ctx: &egui::Context,
-        connected: bool,
+        (connected, syncing): (bool, bool),
         available: bool,
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
@@ -118,6 +121,7 @@ impl Panel {
         if !self.open {
             return;
         }
+        self.syncing = syncing;
         use crate::theme::{text::h3, tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
@@ -232,6 +236,11 @@ impl Panel {
     ) {
         let followup = observation.is_some();
         self.confirm_cut = false;
+        if self.syncing {
+            // Not sent from a cut that is being replaced; asked again on the new one.
+            self.refuse(super::NOT_SENT_SYNCING.into(), followup);
+            return;
+        }
         if tx
             .try_send(Action::CleanStop {
                 projection,
@@ -419,6 +428,7 @@ mod tests {
                 phase: Phase::Stopping(None),
                 confirm_cut: true,
                 followup_error: Some("refused".into()),
+                syncing: false,
             };
             panel.reset();
             assert_eq!(panel.open, open);
@@ -729,7 +739,7 @@ mod tests {
         panel.open();
         let mut window = Harness::builder().with_size(size).build_ui_state(
             move |ui, panel: &mut Panel| {
-                panel.show_modal(&ui.ctx().clone(), true, true, 3, &tx, |ui, _| {
+                panel.show_modal(&ui.ctx().clone(), (true, false), true, 3, &tx, |ui, _| {
                     ui.label("Restart is available.");
                     true
                 });

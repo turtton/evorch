@@ -127,15 +127,22 @@ pub(in crate::core_client) struct WaitingSend {
     pub inherits: bool,
 }
 
-/// The first message of `thread` waits for the project's default.
+/// The first message of `thread` waits for the project's default. While the cut on screen is
+/// being replaced (`syncing`) nothing is registered: the message is not sent, the person is
+/// told so, and the draft and files stay for a new send after the replacement.
 pub(super) fn wait_for_default(
     pane: &mut ConversationPane,
+    syncing: bool,
     thread: &ThreadId,
     revision: u64,
     attachments: Vec<workbench_protocol::ids::AttachmentId>,
     role: workbench_protocol::commands::ComposerRole,
     inherits: bool,
 ) {
+    if syncing {
+        pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
+        return;
+    }
     pane.notice(thread, WAITING_FOR_DEFAULT.into());
     pane.review_send_waiting = Some(WaitingSend {
         thread: thread.clone(),

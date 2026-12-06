@@ -1,0 +1,385 @@
+//! Events the reader already holds are published together; what is done on a cut that is being
+//! replaced is not sent; how a run of events that ends the subscription is told apart. The
+//! core is scripted on an in-memory pipe, and every wait is for a message it sends.
+use super::resync_tests::{
+    CUT, changed, commands_sent_by_stop, committed, cursor, ending, new_cut, stop_chat,
+    stop_command, subscription,
+};
+use super::*;
+use crate::core_client::features::{FeatureAction, FeatureRequest};
+use std::time::Instant;
+use workbench_client::fake::FakeServer;
+use workbench_protocol::{
+    envelope::{Control, ReplyPayload, ReplyResult, RequestBody},
+    events::{CloseReason, ResyncReason},
+    wire::Nonce,
+};
+
+/// Records, in order, the titles of the thread changes the workspace feature is given.
+pub(super) struct Probe(pub(super) Arc<Mutex<Vec<String>>>);
+
+impl super::super::features::Feature for Probe {
+    fn id(&self) -> FeatureId {
+        FeatureId::Workspace
+    }
+    fn title(&self) -> &'static str {
+        "probe"
+    }
+    fn event(&mut self, event: &UiEvent) {
+        if let UiEvent::Workspace(workbench_protocol::namespaces::WorkspaceEvent::ThreadChanged {
+            thread,
+        }) = event
+        {
+            self.0.lock().unwrap().push(thread.title.clone());
+        }
+    }
+    fn reply(&mut self, tag: u64, reply: FeatureReply) {
+        let outcome = match reply {
+            FeatureReply::Command(Ok(_)) => "applied",
+            FeatureReply::Command(Err(_)) => "refused",
+            _ => "other",
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("reply {tag} {outcome}"));
+    }
+}
+
+struct World {
+    client: WorkbenchClient,
+    core: FakeServer,
+    stream: Subscription,
+    shared: Arc<Mutex<Shared>>,
+    ctx: egui::Context,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+async fn world() -> World {
+    let (client, mut core) = tests::connect().await;
+    let stream = subscription(&client, &mut core, 1, None).await;
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut state = shared.lock().unwrap();
+        let (cache, caps, delivered) = new_cut();
+        state.begin_session(cache, caps, &delivered, Vec::new());
+        state.features.install(Box::new(Probe(log.clone())));
+    }
+    World {
+        client,
+        core,
+        stream,
+        shared,
+        ctx: egui::Context::default(),
+        log,
+    }
+}
+
+impl World {
+    /// Returns once the reader holds every event the core sent before: the answer to a Ping
+    /// comes after them on the same connection.
+    async fn received(&mut self) {
+        let pinging = self.client.ping(Nonce(1));
+        let answering = async {
+            let request = self.core.recv_request().await.unwrap();
+            self.core.reply(
+                &request.request_id,
+                ReplyResult::Success(ReplyPayload::Pong { nonce: Nonce(1) }),
+            );
+        };
+        tokio::join!(pinging, answering).0.unwrap();
+    }
+
+    fn apply(&self, events: Vec<EventEnvelope>, orderly: bool) -> catch_up::Applied {
+        let mut applied = None;
+        update(&self.shared, &self.ctx, |s| {
+            applied = Some(catch_up::apply(
+                &self.client,
+                s,
+                events,
+                orderly,
+                Instant::now(),
+            ));
+        });
+        applied.unwrap()
+    }
+
+    fn titles(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+// Given: one event ready, and then none
+// When: the reader is read
+// Then: the one is returned without waiting for more
+#[tokio::test]
+async fn a_single_ready_event_is_not_held_for_more() {
+    let mut world = world().await;
+    world.core.event(changed(CUT + 1, "alone"));
+    world.received().await;
+    let events = world.stream.next_ready().await.unwrap();
+    assert_eq!(events.len(), 1);
+    let pending = {
+        let mut next = std::pin::pin!(world.stream.next_ready());
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(next.as_mut(), cx).is_pending())
+        })
+        .await
+    };
+    assert!(pending, "nothing more is ready, and the read does not end");
+    world.apply(events, false);
+    assert_eq!(world.titles(), ["alone"]);
+}
+
+// Given: a cut being replaced
+// When: a command, a feature command and a stop reach the actor
+// Then: none reaches the core, the person is told it was not sent, and a feature that asked is
+//       told it was refused
+#[tokio::test]
+async fn the_actor_sends_nothing_while_the_cut_is_replaced() {
+    let mut world = world().await;
+    world.shared.lock().unwrap().begin_resync_at(Instant::now());
+    let sent = commands_sent_by_stop(
+        &world.client,
+        &mut world.core,
+        &world.stream,
+        &world.shared,
+        &world.ctx,
+        "first-0",
+    )
+    .await;
+    assert!(sent.is_empty(), "sent from a cut being replaced: {sent:?}");
+    assert_eq!(
+        world.shared.lock().unwrap().status,
+        crate::core_client::NOT_SENT_SYNCING
+    );
+
+    let handling = async {
+        dispatch_live_action(
+            &world.client,
+            &world.stream,
+            &world.shared,
+            &world.ctx,
+            &mut Vec::new(),
+            Action::Feature(FeatureAction {
+                feature: FeatureId::Workspace,
+                tag: 9,
+                request: FeatureRequest::Command(stop_command("first-0")),
+            }),
+        )
+        .await;
+        world.client.ping(Nonce(2)).await.unwrap();
+    };
+    let recording = async {
+        let request = world.core.recv_request().await.unwrap();
+        assert!(
+            matches!(request.body, RequestBody::Control(Control::Ping { .. })),
+            "only the fence reaches the core"
+        );
+        world.core.reply(
+            &request.request_id,
+            ReplyResult::Success(ReplyPayload::Pong { nonce: Nonce(2) }),
+        );
+    };
+    tokio::join!(handling, recording);
+    assert!(world.titles().contains(&"reply 9 refused".to_owned()));
+}
+
+// Given: an action refused on a cut being replaced, and the same on a lost connection
+// When: it is refused
+// Then: the first says only that it was not sent
+#[test]
+fn a_refusal_while_the_cut_is_replaced_does_not_speak_of_a_lost_connection() {
+    let mut state = Shared::default();
+    state.begin_resync_at(Instant::now());
+    refuse_in(&mut state, stop_chat("t"));
+    assert_eq!(state.status, crate::core_client::NOT_SENT_SYNCING);
+    assert!(!state.status.contains("disconnect"));
+    let mut lost = Shared::default();
+    refuse_in(&mut lost, stop_chat("t"));
+    assert_eq!(lost.status, NOT_SENT);
+}
+
+fn closed(sequence: u64, reason: CloseReason) -> EventEnvelope {
+    ending(sequence, ProjectionEvent::SubscriptionClosed { reason })
+}
+
+// Given: events and then the core's resync notice in one run, on a connection that stands
+// When: they are applied
+// Then: the events before it are applied, the notice is not, and the cut is marked as being
+//       replaced
+#[tokio::test]
+async fn a_resync_notice_after_events_applies_them_and_starts_the_replacement() {
+    for reason in [ResyncReason::SlowSubscriber, ResyncReason::EpochChanged] {
+        let world = world().await;
+        let events = vec![
+            changed(CUT + 1, "before"),
+            ending(CUT + 2, ProjectionEvent::ResyncRequired { reason }),
+            changed(CUT + 3, "after"),
+        ];
+        let applied = world.apply(events, false);
+        assert!(matches!(applied.end, Some(catch_up::End::Resync { .. })));
+        assert_eq!(world.titles(), ["before"]);
+        assert_eq!(
+            world.shared.lock().unwrap().cache.cursor(),
+            Some(cursor(CUT + 1))
+        );
+        assert!(world.shared.lock().unwrap().syncing());
+    }
+}
+
+// Given: events, the core's goodbye and an event behind it
+// When: they are applied
+// Then: all are applied in order, the goodbye is seen, and the cut is not read again here
+#[tokio::test]
+async fn a_goodbye_is_seen_and_nothing_is_read_again() {
+    let world = world().await;
+    let events = vec![
+        changed(CUT + 1, "before"),
+        closed(CUT + 2, CloseReason::CoreShuttingDown),
+        changed(CUT + 3, "behind"),
+    ];
+    let applied = world.apply(events, false);
+    assert!(applied.orderly);
+    assert!(matches!(
+        applied.end,
+        Some(catch_up::End::Stopped { resync: false, .. })
+    ));
+    assert_eq!(world.titles(), ["before", "behind"]);
+    assert!(!world.shared.lock().unwrap().syncing());
+}
+
+// Given: a subscription the core ended without a goodbye on a connection that stands
+// When: it is applied
+// Then: the session is read again here, and the replacement starts
+#[tokio::test]
+async fn an_ended_subscription_on_a_standing_connection_is_read_again() {
+    let world = world().await;
+    let applied = world.apply(
+        vec![
+            changed(CUT + 1, "before"),
+            closed(CUT + 2, CloseReason::ScopeRemoved),
+        ],
+        false,
+    );
+    assert!(matches!(
+        applied.end,
+        Some(catch_up::End::Stopped {
+            resync: true,
+            ending: Some(_)
+        })
+    ));
+    assert_eq!(world.titles(), ["before"]);
+    assert!(world.shared.lock().unwrap().syncing());
+}
+
+// Given: the connection is gone, and the notice arrives in a run
+// When: it is applied
+// Then: it is not read again on a closed connection and no replacement is marked
+#[tokio::test]
+async fn nothing_is_marked_for_replacement_on_a_closed_connection() {
+    let mut world = world().await;
+    world.core.close();
+    world.client.closed().await;
+    let applied = world.apply(
+        vec![
+            changed(CUT + 1, "before"),
+            ending(
+                CUT + 2,
+                ProjectionEvent::ResyncRequired {
+                    reason: ResyncReason::EpochChanged,
+                },
+            ),
+        ],
+        false,
+    );
+    assert!(matches!(
+        applied.end,
+        Some(catch_up::End::Stopped { resync: false, .. })
+    ));
+    assert_eq!(world.titles(), ["before"]);
+    assert!(!world.shared.lock().unwrap().syncing());
+}
+
+// Given: a replacement under way that was marked, and a disconnect
+// When: the state disconnects, and then a new session begins
+// Then: the mark is gone both times
+#[test]
+fn the_mark_does_not_outlive_the_connection_or_the_cut() {
+    let mut state = Shared::default();
+    state.begin_resync_at(Instant::now());
+    state.disconnect();
+    assert!(!state.syncing());
+    state.begin_resync_at(Instant::now());
+    let (cache, caps, delivered) = new_cut();
+    state.begin_session(cache, caps, &delivered, Vec::new());
+    assert!(!state.syncing());
+    // A cut that was never shown has nothing to refuse.
+    let mut first = Shared::default();
+    first.begin_resync(Instant::now());
+    assert!(!first.syncing());
+}
+
+fn rows(state: &Shared) -> serde_json::Value {
+    serde_json::json!({
+        "history": serde_json::to_value(&state.cache.history).unwrap(),
+        "runs": serde_json::to_value(&state.cache.run_history).unwrap(),
+    })
+}
+
+fn seeded() -> Shared {
+    let mut state = Shared::default();
+    let (cache, caps, delivered) = new_cut();
+    state.begin_session(cache, caps, &delivered, Vec::new());
+    for sequence in 1..=40 {
+        let row = committed(sequence, &format!("seed {sequence}"));
+        let mut row = row;
+        row.cursor = cursor(CUT + sequence);
+        let thread = workbench_protocol::ids::ThreadId::new("t").unwrap();
+        state.cache.history_requested(thread.as_str());
+        assert!(state.deliver_event(row));
+    }
+    state
+}
+
+// Given: a long history, and a run of events that adds, replaces and repeats rows
+// When: it is applied with the positions kept for the run, and one event at a time
+// Then: the rows, in both histories, and what the features were told are the same
+#[test]
+fn the_positions_kept_for_a_run_change_nothing_about_what_is_applied() {
+    let mut batch = Vec::new();
+    let mut next = CUT + 100;
+    let mut push = |row: EventEnvelope| {
+        let mut row = row;
+        row.cursor = cursor(next);
+        next += 1;
+        batch.push(row);
+    };
+    for sequence in 41..=60 {
+        push(committed(sequence, &format!("new {sequence}")));
+    }
+    for sequence in [3, 17, 17, 45, 60] {
+        push(committed(sequence, &format!("replaced {sequence}")));
+    }
+    for sequence in [5, 30, 61, 5] {
+        push(committed(sequence, &format!("again {sequence}")));
+        push(changed(sequence, "between"));
+    }
+
+    let mut single = seeded();
+    for event in batch.clone() {
+        let _ = single.deliver_event(event);
+    }
+    let mut together = seeded();
+    catch_up::apply_events(&mut together, batch);
+    assert_eq!(rows(&together), rows(&single));
+    assert_eq!(together.cache.cursor(), single.cache.cursor());
+    let held = rows(&together);
+    assert!(
+        held["history"]["t"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= 50),
+        "the comparison covers a long history"
+    );
+}
