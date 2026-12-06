@@ -862,3 +862,204 @@ async fn actual_idle_question_wakes_stop_at_twenty_until_real_user_input() {
     f.runtime.wait(root).await.unwrap();
     f.runtime.wait(child).await.unwrap();
 }
+
+// A restored child must reach Auto review with the stored evidence of its lineage (#1538).
+mod restored_review {
+    use super::*;
+    use crate::escalation_review::{ReviewError, UnsyncedCause, review_probe::ReviewProbe};
+
+    const TASK: &str = "Update the project notes";
+    const ROOT_ANSWER: &str = "docs/notes.md only";
+    const PARENT_ANSWER: &str = "Scope from the resumed parent";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Path {
+        /// The root sends to its finished child.
+        Send,
+        /// The root's answer to the child's own question resumes it.
+        ParentAnswer,
+    }
+
+    struct Reviewed {
+        probe: ReviewProbe,
+        root_question: UserQuestion,
+        runtime: AgentRuntime,
+        root: RunId,
+        child: RunId,
+        model: Arc<Model>,
+    }
+
+    /// A first process saves the root's own input, a host answer to the root's question
+    /// and a child. A second process on the same database restores the child through
+    /// `path`, and the real Auto gate then reviews one request of that child.
+    /// `stray_root` adds a saved edge from the child to a second, unrelated root.
+    async fn restored_review(path: Path, stray_root: bool) -> Reviewed {
+        let f = fixture();
+        f.model
+            .finish_children
+            .store(path == Path::Send, Ordering::Release);
+        let root = f
+            .runtime
+            .delegate_chat(
+                "fresh",
+                crate::Role::Orchestrator,
+                TASK.into(),
+                RunConfig::default(),
+            )
+            .unwrap();
+        f.model.first.notified().await;
+        let root_question = ask(&f, root, false);
+        f.runtime
+            .answer_user_question(&root_question.id, ROOT_ANSWER)
+            .unwrap();
+        let child = f
+            .runtime
+            .delegate_background_as_child(root, crate::Role::Worker, "child", RunConfig::default())
+            .unwrap();
+        f.model.child_started.notified().await;
+        let child_question = (path == Path::ParentAnswer).then(|| ask(&f, child, true));
+        f.runtime.stop(root, crate::StopScope::Subtree).unwrap();
+        f.runtime.wait(root).await.unwrap();
+        f.runtime.wait(child).await.unwrap();
+        let store = f.runtime.shared.run_store.get().unwrap();
+        assert_eq!(
+            store
+                .review_evidence_for_lineage(&[root.to_string()])
+                .unwrap()
+                .len(),
+            2,
+            "the root's own input and the host answer are saved before the restart"
+        );
+        if stray_root {
+            f._storage
+                .handle()
+                .record_review_lineage_edge(&[storage::LineageEdge {
+                    child_run_id: child.to_string(),
+                    parent_run_id: f.runtime.reserve_run_id().to_string(),
+                    created_at_ns: 0,
+                }])
+                .unwrap();
+        }
+
+        let model = Arc::new(Model::default());
+        let runtime = restarted_runtime(&f, model.clone());
+        runtime.resume_chat(root, RunConfig::default()).unwrap();
+        model.first.notified().await;
+        model.finish.notify_one();
+        match &child_question {
+            None => {
+                runtime
+                    .send_agent_message(
+                        root,
+                        child,
+                        event_bus::AgentMessageKind::Send,
+                        "Please continue",
+                        None,
+                    )
+                    .unwrap();
+            }
+            Some(question) => {
+                model.question_seen.notified().await;
+                runtime
+                    .answer_subagent_question(root, &question.id, PARENT_ANSWER)
+                    .await
+                    .unwrap();
+            }
+        }
+        model.child_started.notified().await;
+
+        let probe = ReviewProbe::auto(&runtime, child).await;
+        Reviewed {
+            probe,
+            root_question,
+            runtime,
+            root,
+            child,
+            model,
+        }
+    }
+
+    async fn finish(reviewed: Reviewed) {
+        reviewed.runtime.cancel_subtree(reviewed.root).unwrap();
+        reviewed.runtime.wait(reviewed.child).await.unwrap();
+        reviewed.runtime.wait(reviewed.root).await.unwrap();
+    }
+
+    fn assert_reaches_reviewer_with_root_evidence(reviewed: &Reviewed) {
+        assert!(
+            reviewed.probe.approved() && reviewed.probe.requests.len() == 1,
+            "{}; reviewer requests: {}",
+            reviewed.probe.outcome(),
+            reviewed.probe.requests.len()
+        );
+        let payload = reviewed.probe.payload();
+        assert_eq!(payload["context"]["root_run_id"], reviewed.root.to_string());
+        let requests = payload["context"]["real_user_requests"].as_array().unwrap();
+        let texts: Vec<_> = requests
+            .iter()
+            .map(|request| request["text"].as_str().unwrap())
+            .collect();
+        assert!(texts.contains(&TASK), "{texts:?}");
+        let answer = requests
+            .iter()
+            .find(|request| request["text"] == ROOT_ANSWER)
+            .unwrap_or_else(|| panic!("the host answer is missing: {texts:?}"));
+        assert_eq!(
+            answer["in_reply_to"]["id"],
+            reviewed.root_question.id.as_str()
+        );
+        assert_eq!(
+            answer["in_reply_to"]["title"],
+            reviewed.root_question.prompt_text()
+        );
+        // Only the host's words are evidence: neither the message that restored the
+        // child nor a parent agent's answer is.
+        assert!(!texts.contains(&"Please continue") && !texts.contains(&PARENT_ANSWER));
+    }
+
+    #[tokio::test]
+    async fn child_restored_by_a_send_after_restart_reaches_auto_review_with_root_evidence() {
+        let reviewed = restored_review(Path::Send, false).await;
+        assert_reaches_reviewer_with_root_evidence(&reviewed);
+        finish(reviewed).await;
+    }
+
+    #[tokio::test]
+    async fn child_resumed_by_a_parent_answer_after_restart_reaches_auto_review_with_root_evidence()
+    {
+        let reviewed = restored_review(Path::ParentAnswer, false).await;
+        assert_reaches_reviewer_with_root_evidence(&reviewed);
+        let inputs = serde_json::to_string(&*reviewed.model.child_inputs.lock().unwrap()).unwrap();
+        assert!(inputs.contains(PARENT_ANSWER));
+        finish(reviewed).await;
+    }
+
+    #[tokio::test]
+    async fn child_with_a_second_saved_root_is_restored_but_refused_without_a_review_context() {
+        for path in [Path::Send, Path::ParentAnswer] {
+            let reviewed = restored_review(path, true).await;
+            assert!(
+                reviewed.probe.requests.is_empty(),
+                "{}",
+                reviewed.probe.outcome()
+            );
+            assert_eq!(
+                reviewed.probe.outcome(),
+                format!(
+                    "denied: {}",
+                    ReviewError::Unsynced(UnsyncedCause::NoContext)
+                )
+            );
+            assert!(
+                !reviewed
+                    .runtime
+                    .shared
+                    .review_runs
+                    .lock()
+                    .unwrap()
+                    .contains_key(&reviewed.child)
+            );
+            finish(reviewed).await;
+        }
+    }
+}

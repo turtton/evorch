@@ -52,7 +52,10 @@ async fn initially_unsynced_evidence_allows_stable_human_approval_and_resets_str
                         match events.recv().await.unwrap().kind {
                             EventKind::Diagnostic(diagnostic)
                                 if diagnostic.detail
-                                    == "automatic review failed; requesting user approval: review evidence is not synchronized" =>
+                                    == format!(
+                                        "automatic review failed; requesting user approval: {}",
+                                        ReviewError::Unsynced(UnsyncedCause::ResyncFailed)
+                                    ) =>
                             {
                                 unsynced_fallback = true;
                             }

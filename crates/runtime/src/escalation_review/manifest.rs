@@ -552,7 +552,7 @@ impl Audit {
             },
             (Err(error), _) => Outcome {
                 status: match error {
-                    ReviewError::Model | ReviewError::Unsynced => OutcomeStatus::ModelError,
+                    ReviewError::Model | ReviewError::Unsynced(_) => OutcomeStatus::ModelError,
                     ReviewError::Timeout => OutcomeStatus::Timeout,
                     ReviewError::InvalidVerdict => OutcomeStatus::InvalidVerdict,
                 },

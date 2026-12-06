@@ -19,7 +19,7 @@ use tools::{
 
 use super::{
     CONSECUTIVE_DENIAL_LIMIT, HarnessFacts, LinkAnchor, PullRequestInput, QuickModelReviewer,
-    ReviewContext, ReviewError, ReviewVerdict,
+    ReviewContext, ReviewError, ReviewVerdict, UnsyncedCause,
 };
 use crate::{
     RunId,
@@ -183,28 +183,33 @@ impl SandboxEscalationGate {
 
     /// The approver's view of this run: real user requests, approved rules and, when the thread
     /// tracks a pull request, the facts read just before. Synchronous: nothing is fetched here.
+    /// `Ok(None)` only for a gate with no runtime attached. A connected runtime that is gone,
+    /// or a run without context, is an error that names the missing premise.
     fn review_context_for(
         &self,
         ctx: &ToolExecutionContext,
         harness_facts: Option<HarnessFacts>,
-    ) -> Option<(ReviewContext, EvidenceStamp)> {
-        let runtime = crate::AgentRuntime::from_weak(self.runtime.as_ref()?)?;
+    ) -> Result<Option<(ReviewContext, EvidenceStamp)>, ReviewError> {
+        let Some(weak) = self.runtime.as_ref() else {
+            return Ok(None);
+        };
+        let no_context = ReviewError::Unsynced(UnsyncedCause::NoContext);
+        let runtime = crate::AgentRuntime::from_weak(weak).ok_or(no_context)?;
         let shared = &runtime.shared;
-        let run_id = ctx.run_id.parse::<RunId>().ok()?;
+        let run_id = ctx.run_id.parse::<RunId>().map_err(|_| no_context)?;
         let rules = match shared.project_of(run_id) {
             Some(project) => project.rules.clone(),
             None => shared.rules(),
         };
-        let (context, stamp) = runtime
-            .escalation_review_context(run_id, rules.as_deref(), harness_facts)
-            .ok()?;
+        let (context, stamp) =
+            runtime.escalation_review_context(run_id, rules.as_deref(), harness_facts)?;
         let sink = super::ManifestSink::new(
             self.bus.clone(),
             &ctx.run_id,
             ctx.thread_id.clone(),
             ctx.call_id.clone(),
         );
-        Some((context.recorded_to(sink), stamp))
+        Ok(Some((context.recorded_to(sink), stamp)))
     }
 
     fn input_stamp(&self, ctx: &ToolExecutionContext) -> Option<EvidenceStamp> {
@@ -555,10 +560,7 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 let input =
                     PullRequestInput::refreshed(self.pull_request_service().as_ref(), &ctx.run_id)
                         .await;
-                let snapshot = self.review_context_for(ctx, input.facts);
-                if self.runtime.is_some() && snapshot.is_none() {
-                    return Err(ReviewError::Unsynced);
-                }
+                let snapshot = self.review_context_for(ctx, input.facts)?;
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (Some(context), Some(stamp))
                 });
@@ -595,10 +597,7 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 let input =
                     PullRequestInput::refreshed(self.pull_request_service().as_ref(), &ctx.run_id)
                         .await;
-                let snapshot = self.review_context_for(ctx, input.facts);
-                if self.runtime.is_some() && snapshot.is_none() {
-                    return Err(ReviewError::Unsynced);
-                }
+                let snapshot = self.review_context_for(ctx, input.facts)?;
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (Some(context), Some(stamp))
                 });
@@ -676,7 +675,7 @@ mod evidence_tests {
             &ctx,
             "test",
             |_| async {
-                let (_, stamp) = gate.review_context_for(&ctx, None).unwrap();
+                let (_, stamp) = gate.review_context_for(&ctx, None).unwrap().unwrap();
                 entered.notify_one();
                 changed.notified().await;
                 Ok((ReviewVerdict::Approve, Some(stamp)))
@@ -692,6 +691,54 @@ mod evidence_tests {
         assert!(
             matches!(decision, EscalationDecision::Deny { reason } if reason == "review context changed during review")
         );
+    }
+
+    #[tokio::test]
+    async fn unsynced_denials_name_the_missing_premise_for_shell_and_file_before_the_model() {
+        for cause in [
+            UnsyncedCause::NoContext,
+            UnsyncedCause::ResyncFailed,
+            UnsyncedCause::LaneBrief,
+        ] {
+            let (runtime, gate, ctx, run) = fixture();
+            run.add_user_request(&ctx.run_id, "read docs");
+            let id: RunId = ctx.run_id.parse().unwrap();
+            match cause {
+                UnsyncedCause::NoContext => {
+                    runtime.shared.review_runs.lock().unwrap().remove(&id);
+                }
+                UnsyncedCause::ResyncFailed => run.mark_unsynced(),
+                UnsyncedCause::LaneBrief => {
+                    let broken = ReviewRunContext::empty("not-a-run-id");
+                    broken.add_user_request(&ctx.run_id, "read docs");
+                    runtime
+                        .shared
+                        .review_runs
+                        .lock()
+                        .unwrap()
+                        .insert(id, broken);
+                }
+            }
+            let expected = ReviewError::Unsynced(cause).to_string();
+            let request = FileAccessRequest {
+                tool: "read".into(),
+                paths: vec!["/outside".into()],
+                write: false,
+                justification: "docs".into(),
+                change: None,
+            };
+            // The scripted reviewer has no reply: reaching it would give another reason.
+            assert!(
+                matches!(gate.decide(&ctx, "pwd", "inspect").await,
+                    EscalationDecision::Deny { reason } if reason == expected),
+                "{cause:?}"
+            );
+            assert!(
+                matches!(gate.decide_file_access(&ctx, &request).await,
+                    EscalationDecision::Deny { reason } if reason == expected),
+                "{cause:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -718,7 +765,10 @@ mod evidence_tests {
                 EscalationDecision::Deny { .. }
             ));
             let snapshot = crate::escalation_review::review_context(run, None);
-            assert!(matches!(snapshot, Err(ReviewError::Unsynced)));
+            assert!(matches!(
+                snapshot,
+                Err(ReviewError::Unsynced(UnsyncedCause::ResyncFailed))
+            ));
             let context = snapshot.ok().map(|(context, _)| context);
             let verdict = gate
                 .reviewer

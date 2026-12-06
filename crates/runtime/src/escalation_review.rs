@@ -114,12 +114,32 @@ pub enum ReviewVerdict {
 pub enum ReviewError {
     #[error("escalation review model failed")]
     Model,
-    #[error("review evidence is not synchronized")]
-    Unsynced,
+    #[error("{0}")]
+    Unsynced(UnsyncedCause),
     #[error("escalation review timed out")]
     Timeout,
     #[error("escalation review returned an invalid verdict")]
     InvalidVerdict,
+}
+
+/// Which premise of an unsynchronized review was missing. Reasons state that premise only;
+/// nothing here says how it could be supplied, since neither a parent nor the agent can
+/// stand in for stored user evidence or the ledger's brief.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UnsyncedCause {
+    /// No review context exists for the run, or its saved lineage could not establish one.
+    #[error("review evidence is not synchronized: no review context is available for this run")]
+    NoContext,
+    /// The context exists but its stored evidence could not be read back.
+    #[error(
+        "review evidence is not synchronized: stored evidence could not be re-read, so the current user answers cannot be confirmed"
+    )]
+    ResyncFailed,
+    /// The lane ledger's brief could not be read or validated.
+    #[error(
+        "review evidence is not synchronized: the lane brief in the ledger could not be read or validated"
+    )]
+    LaneBrief,
 }
 
 pub struct QuickModelReviewer {
@@ -449,7 +469,9 @@ impl crate::AgentRuntime {
         rules: Option<&crate::rules::RulesSource>,
         harness_facts: Option<HarnessFacts>,
     ) -> Result<(ReviewContext, EvidenceStamp), ReviewError> {
-        let run = self.review_run(run).ok_or(ReviewError::Unsynced)?;
+        let run = self
+            .review_run(run)
+            .ok_or(ReviewError::Unsynced(UnsyncedCause::NoContext))?;
         let brief = self.review_lane_brief(&run)?;
         review_context_with_facts(run, rules, harness_facts, brief)
     }
@@ -464,7 +486,7 @@ fn review_context_with_facts(
     let lane = lane_brief.as_ref().map(LaneBriefEvidence::stamp);
     let (real_user_requests, revision, synced) = run.requests();
     if !synced {
-        return Err(ReviewError::Unsynced);
+        return Err(ReviewError::Unsynced(UnsyncedCause::ResyncFailed));
     }
     let attached = attached_skill_views(&run.attached_requests());
     let project_rules = rules.and_then(|rules| {
@@ -910,6 +932,9 @@ extern crate self as runtime;
 #[cfg(test)]
 #[path = "../shared-test-support/mod.rs"]
 pub(crate) mod support;
+
+#[cfg(test)]
+pub(crate) mod review_probe;
 
 #[cfg(test)]
 #[path = "escalation_review/gate_tests.rs"]

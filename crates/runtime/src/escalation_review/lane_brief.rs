@@ -3,7 +3,7 @@
 use event_bus::lane::LaneInput;
 use serde::Serialize;
 
-use super::{EvidenceStamp, ReviewError, ReviewRunContext};
+use super::{EvidenceStamp, ReviewError, ReviewRunContext, UnsyncedCause};
 use crate::{AgentRuntime, RunId};
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,19 +53,23 @@ impl AgentRuntime {
         &self,
         run: &ReviewRunContext,
     ) -> Result<Option<LaneBriefEvidence>, ReviewError> {
-        let root = run.root_run_id.parse().map_err(|_| ReviewError::Unsynced)?;
+        let root = run
+            .root_run_id
+            .parse()
+            .map_err(|_| ReviewError::Unsynced(UnsyncedCause::LaneBrief))?;
         let Some(store) = self.shared.run_store.get() else {
             return Ok(None);
         };
         let lane = store
             .review_lane(&run.root_run_id, self.goal_thread(root).as_deref())
-            .map_err(|_| ReviewError::Unsynced)?
+            .map_err(|_| ReviewError::Unsynced(UnsyncedCause::LaneBrief))?
             .map(LaneBriefEvidence::from);
         if let Some(brief) = &lane {
-            let json = serde_json::to_string(brief).map_err(|_| ReviewError::Unsynced)?;
+            let json = serde_json::to_string(brief)
+                .map_err(|_| ReviewError::Unsynced(UnsyncedCause::LaneBrief))?;
             // Up to six JSON bytes per input byte, plus keys and array delimiters.
             if json.len() > 6 * event_bus::LANE_BRIEF_MAX_BYTES + 8192 {
-                return Err(ReviewError::Unsynced);
+                return Err(ReviewError::Unsynced(UnsyncedCause::LaneBrief));
             }
         }
         Ok(lane)

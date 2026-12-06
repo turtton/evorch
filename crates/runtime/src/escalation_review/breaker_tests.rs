@@ -564,7 +564,9 @@ async fn environment_failures_do_not_count() {
         ReviewError::Timeout,
         ReviewError::Model,
         ReviewError::InvalidVerdict,
-        ReviewError::Unsynced,
+        ReviewError::Unsynced(UnsyncedCause::NoContext),
+        ReviewError::Unsynced(UnsyncedCause::ResyncFailed),
+        ReviewError::Unsynced(UnsyncedCause::LaneBrief),
     ] {
         assert!(matches!(
             fixture.decide(Err(error), false).await,

@@ -2,7 +2,7 @@
 use super::*;
 use crate::escalation_review::{
     EvidenceStamp, ManifestSink, PullRequestInput, QuickModelReviewer, ReviewContext, ReviewError,
-    ReviewVerdict,
+    ReviewVerdict, UnsyncedCause,
 };
 use crate::network::WebCallReview;
 use crate::sandbox_settings::{EscalationSnapshot, ReviewRoute};
@@ -231,7 +231,9 @@ impl LoopState {
         run_id: &str,
         facts: &PullRequestInput,
     ) -> Result<(ReviewContext, EvidenceStamp), ReviewError> {
-        let runtime = self.runtime().ok_or(ReviewError::Unsynced)?;
+        let runtime = self
+            .runtime()
+            .ok_or(ReviewError::Unsynced(UnsyncedCause::NoContext))?;
         let (context, stamp) = runtime.escalation_review_context(
             self.task.run_id,
             self.shared.rules.as_deref(),
