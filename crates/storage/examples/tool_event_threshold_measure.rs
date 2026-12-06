@@ -8,9 +8,14 @@
 //! the decoded events, the writer CPU time and the CPU time of full reads.
 //!
 //! Run the same binary built from two commits on the same `--seed` and `--scale-div` and
-//! compare. Use `--release`. Nothing but the given database path is written.
+//! compare. Use `--release`.
 //!
-//! `tool_event_threshold_measure --db PATH [--seed 1] [--scale-div 10] [--reads 5]`
+//! `--db PATH` must not exist (nor `PATH-wal`, `PATH-shm`, `PATH-journal`): the example creates it
+//! and never opens, writes or removes an existing database. Its other databases (the calibration
+//! database, and the extra `--writes` samples) live in private temporary directories that are
+//! removed at the end.
+//!
+//! `tool_event_threshold_measure --db PATH [--seed 1] [--scale-div 10] [--reads 5] [--writes 1]`
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -337,10 +342,11 @@ struct Options {
     seed: u64,
     scale_div: u64,
     reads: usize,
+    writes: usize,
 }
 
 fn options() -> Result<Options> {
-    let (mut db, mut seed, mut scale_div, mut reads) = (None, 1, 10, 5);
+    let (mut db, mut seed, mut scale_div, mut reads, mut writes) = (None, 1, 10, 5, 1);
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         let value = args.next().ok_or("missing option value")?;
@@ -349,6 +355,7 @@ fn options() -> Result<Options> {
             "--seed" => seed = value.parse()?,
             "--scale-div" => scale_div = value.parse()?,
             "--reads" => reads = value.parse()?,
+            "--writes" => writes = value.parse()?,
             _ => return Err(format!("unknown option: {argument}").into()),
         }
     }
@@ -357,6 +364,7 @@ fn options() -> Result<Options> {
         seed,
         scale_div: scale_div.max(1),
         reads,
+        writes: writes.max(1),
     })
 }
 
@@ -422,13 +430,73 @@ fn cpu_ns(only: &str) -> Option<u64> {
     Some(total)
 }
 
+/// Writes the corpus through the real writer into the fresh database file `path` and returns the
+/// CPU nanoseconds of the whole process and of the writer thread alone for the appends.
+fn write_corpus(path: &Path, events: &[Event]) -> Result<(Option<u64>, Option<u64>)> {
+    let config = StorageConfig {
+        db_path: path.to_path_buf(),
+        ..Default::default()
+    };
+    drop(Database::open(&config)?);
+    let connection = Connection::open(&config.db_path)?;
+    connection.execute(
+        "INSERT INTO sessions (id, status, created_at_ns, updated_at_ns) VALUES ('m', 'running', 0, 0)",
+        [],
+    )?;
+    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    drop(connection);
+
+    let storage = Storage::open(config)?;
+    let handle = storage.handle();
+    handle.checkpoint_now()?;
+    let (before, writer_before) = (cpu_ns(""), cpu_ns("storage-writer"));
+    for event in events {
+        handle.append_event(Some("m"), event)?;
+    }
+    handle.checkpoint_now()?;
+    let process = cpu_ns("").zip(before).map(|(after, before)| after - before);
+    let writer = cpu_ns("storage-writer")
+        .zip(writer_before)
+        .map(|(after, before)| after - before);
+    drop(handle);
+    drop(storage);
+    Ok((process, writer))
+}
+
+/// The output database is created here and must not exist, with no `-wal`, `-shm` or `-journal`
+/// beside it: an existing database is never opened, written or removed.
+fn create_output(path: &Path) -> Result<()> {
+    let name = path.file_name().ok_or("--db needs a file name")?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut sibling = name.to_os_string();
+        sibling.push(suffix);
+        if parent.join(&sibling).symlink_metadata().is_ok() {
+            return Err(format!(
+                "refusing to use {}: it already exists",
+                parent.join(sibling).display()
+            )
+            .into());
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let options = options()?;
-    let dir = options.db.parent().ok_or("--db needs a parent directory")?;
-    let calibration = calibrate(dir)?;
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(dir.join(format!("calibration.db{suffix}")));
-    }
+    create_output(&options.db)?;
+    // The calibration database lives in a private temporary directory of this run.
+    let calibration = {
+        let scratch = tempfile::tempdir()?;
+        calibrate(scratch.path())?
+    };
 
     // The corpus: rows of all strata in one seeded interleaved order.
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ options.seed);
@@ -452,36 +520,36 @@ fn main() -> Result<()> {
         });
     }
 
-    let config = StorageConfig {
-        db_path: options.db.clone(),
-        ..Default::default()
-    };
-    drop(Database::open(&config)?);
-    let connection = Connection::open(&config.db_path)?;
-    connection.execute(
-        "INSERT INTO sessions (id, status, created_at_ns, updated_at_ns) VALUES ('m', 'running', 0, 0)",
-        [],
-    )?;
-    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-    drop(connection);
-
-    let storage = Storage::open(config.clone())?;
-    let handle = storage.handle();
-    handle.checkpoint_now()?;
-    let (before, writer_before) = (cpu_ns(""), cpu_ns("storage-writer"));
-    for event in &events {
-        handle.append_event(Some("m"), event)?;
+    // The first write is the reported database; any further writes (`--writes`) only add CPU
+    // samples of the same corpus and go to private temporary databases that are removed.
+    let (write_cpu, first_writer_cpu) = write_corpus(&options.db, &events)?;
+    let mut writer_cpu: Vec<Option<u64>> = vec![first_writer_cpu];
+    if options.writes > 1 {
+        let scratch = tempfile::tempdir()?;
+        for repeat in 1..options.writes {
+            let path = scratch.path().join(format!("repeat-{repeat}.db"));
+            writer_cpu.push(write_corpus(&path, &events)?.1);
+        }
     }
-    handle.checkpoint_now()?;
-    let write_cpu = cpu_ns("").zip(before).map(|(after, before)| after - before);
-    let writer_thread_cpu = cpu_ns("storage-writer")
-        .zip(writer_before)
-        .map(|(after, before)| after - before);
-    drop(handle);
-    drop(storage);
 
-    let connection =
-        Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let connection = Connection::open_with_flags(&options.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Full reads through the deferred reader first, before any other read of the file: the first
+    // one follows the writes only, the others are warm.
+    let events_total: i64 =
+        connection.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
+    let mut scans = Vec::new();
+    for _ in 0..options.reads.max(1) {
+        let before = cpu_ns("");
+        let mut seen = 0u64;
+        for_each_event_ordered_deferred(&connection, i64::MAX, |_| seen += 1)?;
+        scans.push(cpu_ns("").zip(before).map(|(after, before)| after - before));
+        assert_eq!(seen, events_total as u64);
+    }
+    println!(
+        "{}",
+        json!({ "report": "reads", "events": events_total, "scan_cpu_ns": scans })
+    );
+
     let mut strata = connection.prepare(
         "SELECT run_id, subkind, body_format, typeof(payload), count(*), sum(octet_length(payload)), sum(blob_bytes)
          FROM events GROUP BY 1,2,3,4 ORDER BY 1,2,3,4",
@@ -565,23 +633,10 @@ fn main() -> Result<()> {
             "decoded_events": decoded,
             "decoded_digest": hex,
             "process_cpu_ns": write_cpu,
-            "writer_thread_cpu_ns": writer_thread_cpu,
+            "writer_thread_cpu_ns": writer_cpu,
+            "tried_rows": tried.len(),
             "skeleton_base": [calibration.started_skeleton, calibration.completed_skeleton],
         })
-    );
-
-    // Full reads through the deferred reader: the first one, then the others.
-    let mut scans = Vec::new();
-    for _ in 0..options.reads.max(1) {
-        let before = cpu_ns("");
-        let mut seen = 0u64;
-        for_each_event_ordered_deferred(&connection, i64::MAX, |_| seen += 1)?;
-        scans.push(cpu_ns("").zip(before).map(|(after, before)| after - before));
-        assert_eq!(seen, decoded);
-    }
-    println!(
-        "{}",
-        json!({ "report": "reads", "events": decoded, "scan_cpu_ns": scans })
     );
     Ok(())
 }
