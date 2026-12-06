@@ -208,6 +208,8 @@ enum Reconnected {
     Recent,
     /// 頻度制限内、または再接続に失敗した。
     Declined,
+    /// 共有ロックを待つ間に gate が閉じたため、接続を開かなかった。
+    Cancelled,
 }
 
 /// セッション喪失後に backend を作り直す手段。`limiter` を保持している間だけ再接続するので、
@@ -237,7 +239,9 @@ impl Reconnect {
 
     /// 前回の試行から `min_interval` 以上経っていれば新しい backend を作る。
     /// 失敗も試行として数え、障害中に再接続を連打しない。
-    fn try_connect(&mut self) -> Reconnected {
+    /// 共有ロックを取った後、実際に接続する直前にも `open` を確かめる（待つ間に閉じた gate の
+    /// まま OS に新しいセッションを開かない）。その場合は試行として数えない。
+    fn try_connect(&mut self, open: &dyn Fn() -> bool) -> Reconnected {
         let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
         let now = (self.now)();
         if let Some((last, succeeded)) = limiter.last
@@ -248,6 +252,9 @@ impl Reconnect {
             } else {
                 Reconnected::Declined
             };
+        }
+        if !open() {
+            return Reconnected::Cancelled;
         }
         let connected = catch_unwind(AssertUnwindSafe(|| (self.connect)()))
             .ok()
@@ -310,10 +317,11 @@ fn serve(
     if !open() {
         return Err(CredentialError::KeychainCancelled);
     }
-    match reconnect.try_connect() {
+    match reconnect.try_connect(&open) {
         Reconnected::Fresh(fresh) => *backend = fresh,
         Reconnected::Recent => {}
         Reconnected::Declined => return result,
+        Reconnected::Cancelled => return Err(CredentialError::KeychainCancelled),
     }
     if !open() {
         return Err(CredentialError::KeychainCancelled);
@@ -1136,6 +1144,69 @@ mod tests {
         assert_eq!(second.get("token")?, None);
         assert_eq!(service.connects(), 2);
         Ok(())
+    }
+
+    // Given: 別の worker が共有ロックを持って再接続している間に、gate を通過して待っている worker
+    // When: その待機中に gate が閉じ、再接続間隔が経過した状態で共有ロックが解放される
+    // Then: 待っていた worker は接続を開かず取消になり、頻度制限の試行にも数えない
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gate_closed_while_waiting_for_the_shared_limit_opens_no_connection() {
+        let service = FakeSecretService::new();
+        service.stop();
+        let clock = TestClock::new();
+        let limiter = Arc::<Mutex<ReconnectLimiter>>::default();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let connecting = service.clone();
+        let holder = spawn_reconnecting(
+            service.session(),
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                connecting.connect()
+            },
+            &clock,
+            limiter.clone(),
+            None,
+        );
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (waiting_tx, waiting_rx) = mpsc::channel::<()>();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate: KeyringGate = {
+            let live = live.clone();
+            Arc::new(move || {
+                // 2 回目の確認（再接続の直前）で、共有ロックの待機に入ることを知らせる。
+                if asked.fetch_add(1, Ordering::SeqCst) == 1 {
+                    waiting_tx.send(()).unwrap();
+                    return true;
+                }
+                live.load(Ordering::SeqCst)
+            })
+        };
+        let waiter = spawn_reconnecting(
+            service.session(),
+            || unreachable!("a closed gate must not open a connection"),
+            &clock,
+            limiter.clone(),
+            Some(gate),
+        );
+
+        let first = thread::spawn(move || holder.get("token"));
+        entered_rx.recv().unwrap();
+        let second = thread::spawn(move || waiter.get("token"));
+        waiting_rx.recv().unwrap();
+        live.store(false, Ordering::SeqCst);
+        clock.advance(RECONNECT_MIN_INTERVAL);
+        release_tx.send(()).unwrap();
+
+        assert!(is_session_lost(first.join().unwrap()));
+        assert!(matches!(
+            second.join().unwrap(),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        let (last, _) = limiter.lock().unwrap().last.unwrap();
+        assert_eq!(last, clock.base, "取消は試行として数えない");
     }
 
     /// 接続を持たず、サービスの稼働だけを見る backend。OS の default store のように

@@ -9,7 +9,7 @@ use providers::ProviderClient;
 use providers::error::ProviderError;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
 use providers::provider::claude::{
-    ClaudeClient, ClaudeInstallationId, ClaudeTokenBundle, ClaudeTokenStore,
+    ClaudeClient, ClaudeInstallationId, ClaudeTokenBundle, ClaudeTokenStore, RefreshBasis,
 };
 use providers::provider::codex::tokens::{CodexTokenStore, TokenBundle};
 use providers::provider::codex::{CodexClient, CodexConfig};
@@ -20,7 +20,7 @@ use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use sandbox::credential::{CredentialStore, Secret};
 
-use crate::credential_cache::{SecretCache, shared_cache};
+use crate::credential_cache::{Refreshed, SecretCache, shared_cache};
 use crate::{CredentialRef, ProviderProfile, RoutingError};
 
 /// codex の OAuth refresh endpoint の既定ベース URL。
@@ -119,13 +119,30 @@ impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
             .map_err(credential_store_failure)
     }
 
-    fn save_refreshed(&self, bundle: &ClaudeTokenBundle) -> Result<(), ProviderError> {
+    fn load_for_refresh(&self) -> Result<Option<(ClaudeTokenBundle, RefreshBasis)>, ProviderError> {
+        // Taken before the read: a deletion in between then supersedes this refresh.
+        let basis = RefreshBasis(self.cache.epoch());
+        Ok(self.load()?.map(|bundle| (bundle, basis)))
+    }
+
+    fn save_refreshed(
+        &self,
+        bundle: &ClaudeTokenBundle,
+        basis: RefreshBasis,
+    ) -> Result<(), ProviderError> {
         let json = serde_json::to_string(bundle).map_err(|_| ProviderError::InvalidJson {
             detail: "Could not encode Claude credentials".into(),
         })?;
-        self.cache
-            .write_refreshed(self.store.as_ref(), &self.key, &Secret::from(json))
-            .map_err(credential_store_failure)
+        let outcome = self
+            .cache
+            .write_refreshed(self.store.as_ref(), &self.key, &Secret::from(json), basis.0)
+            .map_err(credential_store_failure)?;
+        match outcome {
+            Refreshed::Saved => Ok(()),
+            Refreshed::Superseded => Err(ProviderError::Request(
+                "Claude credentials were changed while refreshing; sign in again".into(),
+            )),
+        }
     }
 
     fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
