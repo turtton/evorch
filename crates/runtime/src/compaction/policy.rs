@@ -182,8 +182,8 @@ pub(crate) struct CompactionLoopState {
     pub nothing_to_compact_reported: bool,
     pub consecutive_failures: u32,
     pub retry_after_turn: u64,
-    /// Build checkpoints with the SDK projection (1B-b2 H-2). Off by default; no product
-    /// path turns it on until the destination is resolved (S2-A), so only tests do.
+    /// Build checkpoints with the SDK projection (1B-b2 H-2). Off by default; a compaction of the
+    /// run's own turns it on only when its destination resolves to the resident SDK backend.
     pub sdk_projection: bool,
     /// The compaction in flight is the summary of a restarted run's sealed tool wait, not one of
     /// the run's own compactions: the rules that hold compactions back (the setting, the
@@ -192,6 +192,12 @@ pub(crate) struct CompactionLoopState {
     /// A restart summary has been committed and the request that starts from its checkpoint (B)
     /// has not been answered yet: no other compaction may replace the history before it.
     pub restart_b_pending: bool,
+    /// The compaction in flight is made for a run served by the resident SDK backend: it may only
+    /// replace the history at a turn boundary (the SDK session holds no tool batch open).
+    pub sdk_turn_boundary_only: bool,
+    /// A compaction deferred because the SDK session held the turn open has been reported. Cleared
+    /// when a compaction commits, so the run is told once, not at every request boundary.
+    pub sdk_open_turn_reported: bool,
 }
 
 impl CompactionLoopState {
@@ -323,6 +329,8 @@ mod tests {
             sdk_projection: false,
             restart_summary: false,
             restart_b_pending: false,
+            sdk_turn_boundary_only: false,
+            sdk_open_turn_reported: false,
         }
     }
 

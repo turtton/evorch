@@ -446,6 +446,13 @@ impl Rig {
         } else {
             runtime.with_system_prompts(prompts())
         };
+        // A test that changed the compaction settings gets them; every other rig keeps the
+        // runtime's own defaults, as before.
+        let runtime = if config.compaction == config::CompactionConfig::default() {
+            runtime
+        } else {
+            runtime.with_compaction(config.compaction.clone())
+        };
         Self {
             runtime,
             bus,
