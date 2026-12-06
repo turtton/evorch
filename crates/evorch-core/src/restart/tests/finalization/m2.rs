@@ -121,9 +121,9 @@ async fn bridge_flush_failure_never_completes_stage_five_or_releases_writer() {
     )
     .unwrap();
     host.runtime.event_bus().emit(event_bus::Event::new(
-        event_bus::MessageEvent::ReasoningDelta {
-            run_id: None,
-            delta: "last event".into(),
+        event_bus::MessageEvent::ReasoningCompleted {
+            run_id: "run".into(),
+            text: "last event".into(),
         },
     ));
     let id = start(&mut host, &core).await;
@@ -381,9 +381,9 @@ async fn final_business_event_and_usage_are_durable_without_periodic_flush() {
     use event_bus::{Event, MessageEvent, ProviderEvent};
     let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
     let core = RestartCoordinator::new(&host);
-    let event = Event::new(MessageEvent::ReasoningDelta {
-        run_id: None,
-        delta: "final business delta".into(),
+    let event = Event::new(MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: "final business delta".into(),
     });
     let bus = host.runtime.event_bus();
     let tail = event.clone();

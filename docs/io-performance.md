@@ -47,10 +47,10 @@ GUI 保存では表示専用のイベントを保存しない（かつて保存�
 ADR 0024 の owner 機構とともに PR 20（#866）で撤去され、もう存在しない）。
 保存する種別と保持の詳細は次節に示す。元の event bus には変更を加えない。
 `StorageBridge::monitor().snapshot()` は未保存件数・バイト数・最古の待ち時間、
-保存・結合・省略・失敗件数をメモリ上で返す。5 秒以上の滞留警告は stderr へ
+保存・省略・失敗件数をメモリ上で返す。5 秒以上の滞留警告は stderr へ
 最大 1 分に 1 回出し、警告自身を同じ保存経路へ流さない。
 
-本番GUIは `OwnedStorageBridge` が停止時の有限snapshotと結合待ちの差分を保存し、
+本番GUIは `OwnedStorageBridge` が停止時の有限snapshotを保存し、
 bridgeをjoinしてからSQLiteを閉じる。起動途中の失敗でも同じ順序になる。
 flush barrierで先行保存の完了を確認する。
 （以前はここで ownership を先に quiesce して heartbeat による解放を保留し、flush 後に解放して
@@ -82,6 +82,11 @@ SubscriberLagged 約 26.6 万行）。#419 / #427 / #428 / #430 で入口、ラ�
 monitor が件数を数える。
 
 - `MessageDelta`: 本文の正本は `MessageCompleted`（受理された全文）。
+- `ReasoningDelta`: ライブ表示専用（`skipped_reasoning_deltas` が件数を数える）。確定した推論の正本は
+  `ReasoningCompleted` で、履歴はこれを表示する。完了しなかった推論の断片は DB に残らず、
+  クラッシュ後の復元（`SessionSnapshot::pending_reasoning`）にも現れない（`pending_message` と同じ）。
+  この変更より前に保存された `ReasoningDelta` 行は、読み取り（履歴、復元、保守コマンド）で従来どおり扱う。
+  provider が最終応答に表示可能な推論を返さなければ、`ReasoningCompleted` も無い。
 - `RunProgress`: ライブ表示専用。状態遷移と ledger の行が正本。
 - `SubscriberLagged`: lag は bus が lag エピソードの最初に `tracing::warn!` で出し、
   `StorageBridgeSnapshot`（`skipped_subscriber_lags` / `lagged_events`）で件数を観測する。
@@ -108,13 +113,10 @@ ledger が無効、行を作れない、保存に失敗した、または reques
 変えない。保存済みの会計は `usage_requests` から読む。DB だけを読む外部の SQL は、この 2 種の
 新しい行を `events` に見つけられない。
 
-### 保存を集約・分割するイベント（#419）
+### 保存を分割するイベント（#419）
 
-- `ReasoningDelta` は run 別に集約する。1 行は最大 64 KiB（storage の
-  `max_event_bytes` が小さければその値）で、最初の断片から最大 5 秒保持する。
-  その run に帰属する他のイベントは、集約行を先に flush してから保存する。
-  ほかの run は集約を続ける。満杯、5 秒経過、ストリームの再試行、flush barrier と
-  終了時にも書く。日付境界は越えない。
+- 上限を超える `ReasoningCompleted` は、秘密検査を全文に行った後で、独立した複数の行に分割して保存する
+  （再構成する reader はない）。
 - 上限を超える `MessageCompleted` は、秘密検査を全文に行った後で
   `MessagePart`（`response_id` / `index` / `total`）に分割して保存する。
   GUI の履歴復元と eval の reader が `MessagePartAssembler` で再構成する。
@@ -183,7 +185,7 @@ reader の snapshot を保持して WAL の再利用を止める。計測中に�
 WAL 量は決定的な DB 書き込み予算であり、物理 SSD 書き込みの測定ではない。
 
 同じスクリプトで所有権の1,024回の表示照会を256 KiB以内のreadに制限するLinuxテストと、
-GUI差分集約・保存上限・日付境界・正常終了・監査記録の回帰テストも実行する。
+GUI差分集約・保存上限・正常終了・監査記録の回帰テストも実行する。
 
 CI は compile 後にこのスクリプトを実行する。通常の workspace test にも同じ
 integration test が含まれる。負荷に依存する elapsed-time の合否閾値は設けない。

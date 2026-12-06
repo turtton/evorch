@@ -1175,3 +1175,83 @@ fn an_oversized_compaction_row_is_shown_cut_instead_of_failing_the_history() {
     assert_eq!(live[1].compaction, row.compaction);
     assert_eq!(body_text(&f, &live[1].content), summary);
 }
+
+// Given: a reasoning streamed as fragments before it was accepted, written once through the
+// recorder (which no longer stores fragments) and once into a database that still holds the
+// fragment rows older builds stored
+// Then: both databases read back the accepted reasoning and answer only, as the same rows
+#[test]
+fn reasoning_history_is_the_accepted_row_with_or_without_stored_fragments() {
+    let read = |stored_fragments: bool| {
+        let f = current_thread_fixture();
+        let mut sub = f.subscribe();
+        let mut bridge = recorder::storage_bridge::StorageBridge::new(f.store.handle(), "session");
+        for n in 0..3 {
+            let fragment = Event::new(MessageEvent::ReasoningDelta {
+                run_id: Some("run-1".into()),
+                delta: format!("look {n} "),
+            });
+            if stored_fragments {
+                f.store.handle().append_event(None, &fragment).unwrap();
+            } else {
+                bridge.handle_event(&fragment).unwrap();
+            }
+        }
+        for kind in [
+            MessageEvent::ReasoningCompleted {
+                run_id: "run-1".into(),
+                text: "look 0 look 1 look 2 ".into(),
+            },
+            MessageEvent::MessageCompleted {
+                run_id: "run-1".into(),
+                text: "answer".into(),
+            },
+        ] {
+            save(&f, kind);
+        }
+        let sql = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+        let stored: usize = sql
+            .query_row(
+                "SELECT count(*) FROM events WHERE subkind='ReasoningDelta'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, if stored_fragments { 3 } else { 0 });
+        let indexed = read_all(&f, HistoryDirection::Forward, true);
+        let live: Vec<_> = (0..indexed.len())
+            .map(|_| next_message(&f, &mut sub))
+            .collect();
+        assert_eq!(live, indexed);
+        // Invalidate the index through a committed row: the fragment rows are not part of it.
+        sql.execute(
+            "UPDATE events SET wall_clock_ns=wall_clock_ns+1 WHERE subkind='ReasoningCompleted'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read_all(&f, HistoryDirection::Forward, false), indexed);
+        indexed
+    };
+    let fresh = read(false);
+    assert_eq!(
+        fresh
+            .iter()
+            .map(|m| (m.role, m.content.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (MessageRole::Reasoning, inline("look 0 look 1 look 2 ")),
+            (MessageRole::Assistant, inline("answer")),
+        ]
+    );
+    let legacy = read(true);
+    assert_eq!(
+        legacy
+            .iter()
+            .map(|m| (m.role, m.content.clone()))
+            .collect::<Vec<_>>(),
+        fresh
+            .iter()
+            .map(|m| (m.role, m.content.clone()))
+            .collect::<Vec<_>>()
+    );
+}

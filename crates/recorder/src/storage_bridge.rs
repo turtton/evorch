@@ -8,17 +8,16 @@ use event_bus::{
 };
 use storage::{LimitKind, StorageError, StorageHandle};
 
-mod coalescing;
 mod drain;
 mod halt;
 mod lifecycle;
 mod monitor;
-mod run_order;
+mod queue;
 mod usage_ledger;
-use coalescing::{COALESCE_INTERVAL, EventQueue, QueuedEvent, WRITE_QUEUE_CAPACITY};
 pub use drain::{DrainReport, OversizeSample, SecretRejectionSample};
 pub use lifecycle::OwnedStorageBridge;
 pub use monitor::{StorageBridgeMonitor, StorageBridgeSnapshot};
+use queue::{EventQueue, MONITOR_INTERVAL, QueuedEvent, WRITE_QUEUE_CAPACITY};
 
 /// Controls durable diagnostic rows; live diagnostics continue on the event bus.
 /// Sandbox escalation review audit records are always persisted, including `Off`.
@@ -70,6 +69,13 @@ impl PersistencePolicy {
             // the full accepted text; replay never needs the streamed fragments.
             EventKind::Message(MessageEvent::MessageDelta { .. }) => {
                 monitor.skipped_message_delta();
+                true
+            }
+            // The accepted, displayable reasoning is durable as ReasoningCompleted. The
+            // streamed fragments feed only the live display; a reasoning that never completed
+            // is not replayed from storage.
+            EventKind::Message(MessageEvent::ReasoningDelta { .. }) => {
+                monitor.skipped_reasoning_delta();
                 true
             }
             // Progress ticks are live display only; the run's state transitions
@@ -198,7 +204,7 @@ impl StorageBridge {
             return Ok(());
         }
         let max_bytes = usize::try_from(self.storage.max_event_bytes()).unwrap_or(usize::MAX);
-        if let Some(parts) = coalescing::split_oversize(event, max_bytes, &self.redactor) {
+        if let Some(parts) = queue::split_oversize(event, max_bytes, &self.redactor) {
             for part in parts {
                 self.persist_event(&part)?;
             }
@@ -325,7 +331,7 @@ enum WriteRequest {
 enum BridgeInput {
     Event(Result<Event, RecvError>),
     UsageTick,
-    DeltaTick,
+    MonitorTick,
     Drained,
     Shutdown,
     Flush(FlushReply),
@@ -333,14 +339,9 @@ enum BridgeInput {
 
 /// Persists events without blocking the caller's runtime, flushing on ticks and shutdown.
 ///
-/// Reasoning fragments coalesce per run, in the same accounting day, into one
-/// row of up to 64 KiB of payload (capped by the configured event-size limit).
-/// A row is written when the run's next event of any other kind arrives (ahead
-/// of that event), when it fills, when it is 5 s old, or on flush and shutdown;
-/// runs accumulate independently, so interleaved runs still merge. Streamed
-/// answer text, run progress and lag faults are not stored (see
-/// [`StorageBridgeSnapshot`]). The original event bus remains untouched; merged
-/// rows retain the first fragment's timestamp.
+/// Streamed answer text, streamed reasoning, run progress and lag faults are not stored (see
+/// [`StorageBridgeSnapshot`]); the accepted `MessageCompleted` and `ReasoningCompleted` are the
+/// durable record. The original event bus remains untouched.
 /// `flush_every` must be nonzero. Dropping the last producer drains the bridge.
 pub async fn run(bus: Arc<EventBus>, bridge: StorageBridge, flush_every: Duration) {
     run_until_shutdown(bus, bridge, flush_every, std::future::pending()).await;
@@ -468,11 +469,11 @@ async fn run_subscribed(
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + flush_every, flush_every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut delta_ticker = tokio::time::interval_at(
-        tokio::time::Instant::now() + COALESCE_INTERVAL,
-        COALESCE_INTERVAL,
+    let mut monitor_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + MONITOR_INTERVAL,
+        MONITOR_INTERVAL,
     );
-    delta_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    monitor_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut draining = false;
     let mut stop_failure: Option<&'static str> = None;
     loop {
@@ -494,7 +495,7 @@ async fn run_subscribed(
                 _ = &mut shutdown => BridgeInput::Shutdown,
                 Some(reply) = flush_requests.recv() => BridgeInput::Flush(reply),
                 _ = ticker.tick(), if automatic_flush_enabled => BridgeInput::UsageTick,
-                _ = delta_ticker.tick(), if automatic_flush_enabled => BridgeInput::DeltaTick,
+                _ = monitor_ticker.tick(), if automatic_flush_enabled => BridgeInput::MonitorTick,
                 result = subscriber.recv() => BridgeInput::Event(result),
             }
         };
@@ -524,17 +525,17 @@ async fn run_subscribed(
             BridgeInput::Event(Ok(event)) => queue.push(event).await,
             BridgeInput::Event(Err(RecvError::Lagged(skipped))) => {
                 monitor.warn(&format!("storage bridge lagged; {skipped} events skipped"));
-                queue.flush().await
+                Ok(())
             }
             BridgeInput::Event(Err(RecvError::Closed)) | BridgeInput::Drained => break,
             BridgeInput::UsageTick => {
                 draining = bus_lifetime.strong_count() == 0;
                 queue.flush_usage().await
             }
-            BridgeInput::DeltaTick => {
+            BridgeInput::MonitorTick => {
                 draining = bus_lifetime.strong_count() == 0;
                 monitor.warn_if_backlogged();
-                queue.flush_expired().await
+                Ok(())
             }
         };
         if result.is_err() {
@@ -543,9 +544,6 @@ async fn run_subscribed(
         }
     }
     tracing::debug!(target: "restart_drain", phase = "queue_drain_begin");
-    if queue.flush().await.is_err() {
-        stop_failure.get_or_insert("the final flush could not reach the writer");
-    }
     tracing::debug!(target: "restart_drain", phase = "queue_drain_end");
     drop(queue);
     let mut report = match writer.await {
@@ -608,8 +606,8 @@ mod tests;
 mod limit_tests;
 
 #[cfg(test)]
-#[path = "storage_bridge/run_coalescing_tests.rs"]
-mod run_coalescing_tests;
+#[path = "storage_bridge/live_only_tests.rs"]
+mod live_only_tests;
 
 #[cfg(test)]
 #[path = "storage_bridge/usage_ledger_tests.rs"]
