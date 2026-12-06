@@ -155,6 +155,14 @@ writer の保守 tick（`maintenance::retention_events`）が、1 transaction �
 ### zstd 圧縮（#428）
 
 2 KiB 以上の値を zstd（level 3）の BLOB で保存し、それ未満や縮まない値は TEXT のまま。
+例外として、`Tool` の `ToolStarted` / `ToolCompleted` の payload だけは 256 B 以上で圧縮を試す
+（格納直前の UTF-8 バイト数で判定する。`body_format=1` では token 化後の骨組みの長さ）。
+どちらの下限でも、元より厳密に小さくなる場合だけ BLOB を採用する。この判定は
+`repo/event.rs::encode_payload` の 1 か所にあり、追記、Tool 本文 retention の書換え、
+`would_store_len`、offline compact が共有する。既存の行は変換せず、小さい Tool 行も
+TEXT のまま残る（offline compact の候補は従来どおり TEXT かつ 2 KiB 以上）。
+そのため 256 B 以上の Tool 行は TEXT の JSON とは限らない。利用者が SQL で調べるときは
+`kind` / `subkind` / `run_id` 列で絞り、本文は `evorch inspect events` で読む。
 読み取りは両方の形式を受け入れる。対象は次のとおり。
 
 - `run_messages.skeleton`（メッセージ単位の骨組み。圧縮は縮む場合だけ採用）。2 KiB 以上の文字列値は

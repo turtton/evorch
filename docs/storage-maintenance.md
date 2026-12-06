@@ -406,7 +406,7 @@ apply の順序は固定：
 3. MessageDelta を run 別・応答境界別に集約する。
 4. ReasoningDelta を同じ帰属・境界規則で集約する。
 5. Provider の RequestCompleted / FirstTokenObserved / CacheReuseObserved の期限切れ行だけを削除する。
-6. 既存 codec と writer と共通の判定で Tool / Message / Compaction payload と run_contexts の平文列を圧縮する。2 KiB 未満、圧縮で縮まない値、AgentMessage、承認等の payload 帰属 Tool は平文のまま。
+6. 既存 codec と writer と共通の判定で Tool / Message / Compaction payload と run_contexts の平文列を圧縮する。2 KiB 未満、圧縮で縮まない値、AgentMessage、承認等の payload 帰属 Tool は平文のまま。ただし `ToolStarted` / `ToolCompleted` の payload は writer が 256 B 以上で圧縮を試すため、新しい writer が書いた 256 B 以上 2 KiB 未満の行は最初から BLOB でありうる。compact の候補は従来どおり TEXT かつ 2 KiB 以上の行だけで、既存の小さい Tool 行は変換しない。
 7. セッション・日次の event bytes と `sessions.total_event_bytes` を再計算する。
 8. `PRAGMA auto_vacuum=INCREMENTAL` を設定して VACUUM し、`auto_vacuum` が 2 になったことを検証する。続けて WAL TRUNCATE と integrity_check を行う。
 
