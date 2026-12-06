@@ -930,14 +930,12 @@ fn write_snapshot_gated(
         (saved, Vec::new())
     } else {
         match gate {
-            Some(gate) => {
-                store
-                    .handle
-                    .save_snapshot_bundle_with_host_inputs_gated(&write, &host_write, gate)
-            }
+            Some(gate) => store
+                .handle
+                .save_snapshot_bundle_with_host_inputs_gated_owned(write, host_write, gate),
             None => store
                 .handle
-                .save_snapshot_bundle_with_host_inputs(&write, &host_write),
+                .save_snapshot_bundle_with_host_inputs_owned(write, host_write),
         }
         .map_err(storage::StorageError::from)?
     };
