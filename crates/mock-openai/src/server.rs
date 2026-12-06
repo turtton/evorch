@@ -277,10 +277,12 @@ impl StreamingMockOpenAi {
                         && (request.path == "/v1/chat/completions" || responses_api))
                         .then(|| request.body.clone());
                     // Poison recovery retains fixture evidence instead of panicking again.
-                    recorded
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(request);
+                    let request_index = {
+                        let mut recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+                        let index = recorded.len();
+                        recorded.push(request);
+                        index
+                    };
                     if listing_models {
                         return write_json(&mut stream, "200 OK", &models);
                     }
@@ -349,13 +351,28 @@ impl StreamingMockOpenAi {
                         Some(response) => {
                             write_json(&mut stream, "200 OK", &response.to_non_streaming_json())
                         }
-                        None => write_json(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            &json!({
-                                "error": {"message": "unscripted request", "type": "mock_openai"}
-                            }),
-                        ),
+                        None => {
+                            let message = {
+                                let recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+                                // Use this connection's request, not the last arrival overall.
+                                let request = &recorded[request_index];
+                                let field = if responses_api { "input" } else { "messages" };
+                                let tail = request.body.get(field).and_then(|input| {
+                                    input.as_array().map_or(Some(input), |items| items.last())
+                                });
+                                tail.map_or_else(
+                                    || "unscripted request".to_owned(),
+                                    |tail| format!("unscripted request; last input: {tail}"),
+                                )
+                            };
+                            // Log before writing: the client may already have disconnected.
+                            eprintln!("mock_openai: {message}");
+                            write_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                &json!({"error": {"message": message, "type": "mock_openai"}}),
+                            )
+                        }
                     }
                 })();
                 if let Err(error) = result {

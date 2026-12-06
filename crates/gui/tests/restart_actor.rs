@@ -1491,40 +1491,38 @@ async fn a_pause_that_ends_in_a_stop_a_reconnect_or_a_closed_connection_sends_no
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_subscribe_the_queue_accepted_is_one_line_whether_the_core_refuses_it_or_never_answers() {
-    for how in ["refused", "unanswered"] {
+async fn each_accepted_resubscribe_is_one_line_when_refused_or_left_unanswered() {
+    for outcomes in [&["failed", "left"][..], &["left"][..]] {
         let world = world();
         let core = world.core(7);
         let (gui, log) = Gui::start_logged(world.launcher());
         gui.until(|s| Gui::epoch(s) == Some(7)).await;
         {
             let mut state = core.state();
-            state.fail_subscribes = usize::from(how == "refused");
-            state.hold_subscribe = how == "unanswered";
+            // Refuse the scripted attempts first, then hold the next without answering.
+            // Waiting for that held subscribe makes Shutdown independent of retry pacing:
+            // it cannot cut off a refusal or race with a successful retry.
+            state.fail_subscribes = outcomes.len() - 1;
+            state.hold_subscribe = true;
         }
         core.push(slow_subscriber());
-        core.wait_for(|s| received_resubscribes(s) == 1).await;
-        if how == "refused" {
-            until_logged(&log, |log| !log.resync_lines().is_empty()).await;
-        }
+        core.wait_for(|s| received_resubscribes(s) == outcomes.len())
+            .await;
         gui.actions.send(Action::Shutdown).await.unwrap();
         gui.actor.await.unwrap();
         let lines = log.resync_lines();
-        assert_eq!(lines.len(), 1, "{how}: {lines:#?}");
-        assert_eq!(received_resubscribes(&core.state()), 1, "{how}");
-        let outcome = if how == "refused" { "failed" } else { "left" };
-        assert!(
-            lines[0].contains(&format!("outcome=\"{outcome}\"")),
-            "{how}: {}",
-            lines[0]
-        );
-        assert_eq!(field(&lines[0], "attempt"), "1");
-        assert_eq!(field(&lines[0], "reason"), "core_slow_subscriber");
-        // Nothing of the cut arrived before it ended.
-        assert_eq!(field(&lines[0], "pages"), "0", "{how}");
-        assert_eq!(field(&lines[0], "buffer_events"), "0", "{how}");
-        assert_eq!(field(&lines[0], "buffer_bytes"), "0", "{how}");
-        assert_eq!(starts(&world), 0, "{how}");
+        assert_eq!(lines.len(), outcomes.len(), "{outcomes:?}: {lines:#?}");
+        assert_eq!(received_resubscribes(&core.state()), outcomes.len());
+        for (index, (line, outcome)) in lines.iter().zip(outcomes).enumerate() {
+            assert!(line.contains(&format!("outcome=\"{outcome}\"")), "{line}");
+            assert_eq!(field(line, "attempt"), (index + 1).to_string());
+            assert_eq!(field(line, "reason"), "core_slow_subscriber");
+            // Nothing of the cut arrived before it ended.
+            assert_eq!(field(line, "pages"), "0", "{line}");
+            assert_eq!(field(line, "buffer_events"), "0", "{line}");
+            assert_eq!(field(line, "buffer_bytes"), "0", "{line}");
+        }
+        assert_eq!(starts(&world), 0, "{outcomes:?}");
         core.stop();
     }
 }

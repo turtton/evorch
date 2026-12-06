@@ -16,6 +16,10 @@ fn address(server: &StreamingMockOpenAi) -> String {
 }
 
 fn post(server: &StreamingMockOpenAi, body: &Value) -> (String, String) {
+    post_to(server, "/v1/chat/completions", body)
+}
+
+fn post_to(server: &StreamingMockOpenAi, path: &str, body: &Value) -> (String, String) {
     let mut stream = TcpStream::connect(address(server)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -24,7 +28,7 @@ fn post(server: &StreamingMockOpenAi, body: &Value) -> (String, String) {
         .set_write_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let body = body.to_string();
-    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len()).unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -187,14 +191,23 @@ fn serves_json_when_stream_false() {
 }
 
 #[test]
-fn pops_scripts_in_order_and_500s_when_exhausted() {
+fn pops_scripts_in_order_and_reports_unscripted_chat_tail() {
     // Given
     let first = ScriptedResponse::text_stream("first", "m", ["one"]);
     let second = ScriptedResponse::text_stream("second", "m", ["two"]);
     let server = StreamingMockOpenAi::spawn(vec![first.clone(), second.clone()]);
     let request = json!({"model":"m","stream":true,"messages":[]});
+    let tail = json!({"role":"user","content":"edited follow-up\nlast line"});
+    let unscripted = json!({"model":"m","stream":true,"messages":[
+        {"role":"user","content":"first prompt"},
+        tail
+    ]});
     // When
-    let responses: Vec<_> = (0..3).map(|_| post(&server, &request)).collect();
+    let responses = [
+        post(&server, &request),
+        post(&server, &request),
+        post(&server, &unscripted),
+    ];
     // Then
     assert_eq!(responses[0].1, first.body());
     assert_eq!(responses[1].1, second.body());
@@ -211,11 +224,43 @@ fn pops_scripts_in_order_and_500s_when_exhausted() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&responses[2].1).unwrap(),
-        json!({"error":{"message":"unscripted request","type":"mock_openai"}})
+        json!({"error":{
+            "message":format!("unscripted request; last input: {tail}"),
+            "type":"mock_openai"
+        }})
     );
     assert_eq!(server.recorded_requests().len(), 3);
-    assert_eq!(server.recorded_requests()[2].body, request);
+    assert_eq!(server.recorded_requests()[2].body, unscripted);
     assert_eq!(server.remaining_scripts(), 0);
+}
+
+#[test]
+fn reports_unscripted_responses_tail_for_array_and_string_input() {
+    let server = StreamingMockOpenAi::spawn(vec![]);
+    let tail = json!({"role":"user","content":[{"type":"input_text","text":"latest"}]});
+    let text = json!("text input");
+    for (input, expected) in [
+        (
+            json!([{"role":"user","content":"earlier"}, tail]),
+            format!("unscripted request; last input: {tail}"),
+        ),
+        (
+            text.clone(),
+            format!("unscripted request; last input: {text}"),
+        ),
+        (json!([]), "unscripted request".into()),
+    ] {
+        let (headers, body) = post_to(
+            &server,
+            "/v1/responses",
+            &json!({"model":"m","input":input}),
+        );
+        assert!(headers.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"]["message"],
+            expected
+        );
+    }
 }
 
 #[test]
