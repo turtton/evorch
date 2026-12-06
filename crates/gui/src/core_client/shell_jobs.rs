@@ -71,19 +71,29 @@ impl JobCatalog {
     /// The jobs `run` of `thread` ran, the one the host observed last first (see
     /// [`Self::newest_first`]).
     pub(crate) fn of_run(&self, thread: &ThreadId, run: &RunId) -> Vec<&ShellJobView> {
-        let mut jobs: Vec<_> = self
-            .jobs
-            .range((run.clone(), String::new())..)
-            .take_while(|(key, _)| &key.0 == run)
-            .map(|(_, job)| job)
-            .filter(|job| &job.thread == thread)
-            .collect();
+        let mut jobs: Vec<_> = self.run_jobs(thread, run).collect();
         jobs.sort_by(|a, b| {
             b.observed_seq
                 .cmp(&a.observed_seq)
                 .then_with(|| a.job_uid.cmp(&b.job_uid))
         });
         jobs
+    }
+    pub(crate) fn has_running_job(&self, thread: &ThreadId, run: &RunId) -> bool {
+        self.run_jobs(thread, run)
+            .any(|job| job.state == ShellJobState::Running)
+    }
+
+    fn run_jobs<'a>(
+        &'a self,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> impl Iterator<Item = &'a ShellJobView> {
+        self.jobs
+            .range((run.clone(), String::new())..)
+            .take_while(move |(key, _)| &key.0 == run)
+            .map(|(_, job)| job)
+            .filter(move |job| &job.thread == thread)
     }
     /// Time a job ran as this client saw it: so far while running, the whole run once ended.
     /// `None` for a job first seen already ended, whose start was never observed.
