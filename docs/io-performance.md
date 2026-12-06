@@ -88,6 +88,25 @@ monitor が件数を数える。
 
 `ToolCallDelta`、`StreamRetried`、`ShellJobOutput` も保存しない。
 
+### usage ledger が代替する Provider 行
+
+`StorageBridge` は usage ledger（`usage_requests`）が有効なとき、provider attempt の次の行を
+`events` に保存しない。bus は引き続き配送し、`StorageBridgeSnapshot::skipped_ledger_covered`
+が件数を数える。判定は `persist_event` の中で、ledger の観測と `record_usage_requests` の
+書込み応答を得た後に行う（`PersistencePolicy::skip` には入れない。skip は ledger の観測より前に
+評価され、ledger 行と TTFT を失わせるため）。
+
+- `FirstTokenObserved`: TTFT は attempt の終端 ledger 行（`ttft_ms`）が持つ。終端に達しない
+  attempt の TTFT だけは残らない。
+- `RequestCompleted`: ledger の行が保存できたときだけ省く。tokens・cost・所要時間・finish・
+  service tier・usage 報告有無は ledger にある。`access_program`（Daybreak）または
+  `cursor_transport` を持つ行は、ledger に無い情報なので従来どおり保存する。
+
+ledger が無効、行を作れない、または保存に失敗したときは生行を残す（保存失敗は monitor の
+警告も出る）。`RequestStarted` と `RequestFailed`、`CooldownStarted`、`FallbackTriggered` は
+変えない。保存済みの会計は `usage_requests` から読む。DB だけを読む外部の SQL は、この 2 種の
+新しい行を `events` に見つけられない。
+
 ### 保存を集約・分割するイベント（#419）
 
 - `ReasoningDelta` は run 別に集約する。1 行は最大 64 KiB（storage の
@@ -122,7 +141,9 @@ writer の保守 tick（`maintenance::retention_events`）が、1 transaction �
 - `Fault/SubscriberLagged` と `Lifecycle/RunProgress`（旧版が残した行）。
 - Provider の `RequestCompleted` / `FirstTokenObserved` / `CacheReuseObserved` のうち、
   `StorageConfig::provider_event_retention_days`（既定 90 日、0 でこの期限削除だけ無効）
-  を過ぎた行。
+  を過ぎた行。usage ledger が有効な新しい書き込みでは前の節のとおり
+  `FirstTokenObserved` と通常の `RequestCompleted` は保存されないため、この期限削除が対象にするのは
+  旧版の行と、ledger が代替できない行になる。
 
 `RequestStarted` は削除しない。GUI の履歴復元が、run の最終応答が完了済みかを
 判定する境界に使うため。大きな既存の滞留はこの tick では少しずつ減るため、

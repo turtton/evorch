@@ -172,6 +172,32 @@ impl UsageRecorder {
     }
 }
 
+/// Whether the usage ledger already holds what the event's durable `events` row would add.
+///
+/// The ledger row of an attempt keeps its tokens, cost, duration, finish reason, service tier,
+/// first-token latency and run attribution, so the same values are not stored a second time.
+/// The event still reaches every live subscriber; only the durable copy is dropped.
+///
+/// - `FirstTokenObserved`: its latency is stored on the attempt's terminal ledger row, so the
+///   raw row is redundant whenever the ledger is on. An attempt that never ends loses its
+///   latency (accepted: the row was never read back).
+/// - `RequestCompleted`: redundant only once the attempt's ledger row was acknowledged, and
+///   only when it carries nothing the ledger lacks. A Daybreak access program and the full
+///   Cursor transport observation exist only on the event, so those rows stay.
+///
+/// Every other event, `RequestStarted` and `RequestFailed` included, is kept.
+pub(crate) fn ledger_covers(event: &Event, ledger_enabled: bool, ledger_row_stored: bool) -> bool {
+    match &event.kind {
+        EventKind::Provider(ProviderEvent::FirstTokenObserved { .. }) => ledger_enabled,
+        EventKind::Provider(ProviderEvent::RequestCompleted {
+            access_program,
+            cursor_transport,
+            ..
+        }) => ledger_row_stored && access_program.is_none() && cursor_transport.is_none(),
+        _ => false,
+    }
+}
+
 /// Matches the labels written by the v14 backfill.
 fn failure_label(failure: ProviderFailureKind) -> String {
     match failure {

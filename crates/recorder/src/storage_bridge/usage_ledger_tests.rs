@@ -456,3 +456,172 @@ fn failed_cursor_attempt_keeps_the_occupancy_it_had_observed() {
     assert_eq!(row("overflow").failure.as_deref(), Some("Transport"));
     assert_eq!(row("overflow").duration_ms, 50);
 }
+
+fn started(request_id: &str) -> Event {
+    Event::new(ProviderEvent::RequestStarted {
+        request_id: request_id.into(),
+        provider: "openai".into(),
+        profile: Some("main".into()),
+        protocol: "openai-chat-completions".into(),
+        model: "model".into(),
+        streaming: true,
+        run_id: None,
+        reasoning_effort: None,
+        purpose: None,
+        cache_input: None,
+    })
+}
+
+fn first_token(request_id: &str) -> Event {
+    Event::new(ProviderEvent::FirstTokenObserved {
+        request_id: request_id.into(),
+        provider: "openai".into(),
+        profile: Some("main".into()),
+        protocol: "openai-chat-completions".into(),
+        model: "model".into(),
+        ttft_ms: 320,
+        run_id: None,
+    })
+}
+
+fn failed(request_id: &str) -> Event {
+    Event::new(ProviderEvent::RequestFailed {
+        cursor_transport: None,
+        detail: None,
+        request_id: request_id.into(),
+        provider: "openai".into(),
+        profile: Some("main".into()),
+        protocol: "openai-chat-completions".into(),
+        model: "model".into(),
+        streaming: true,
+        duration_ms: 50,
+        failure: ProviderFailureKind::RateLimited,
+        run_id: None,
+        purpose: None,
+    })
+}
+
+fn stored_subkinds(db: &Database) -> Vec<&'static str> {
+    db.events_all_ordered()
+        .unwrap()
+        .iter()
+        .map(|stored| stored.event.kind.subkind_name())
+        .collect()
+}
+
+#[test]
+fn acknowledged_ledger_row_replaces_first_token_and_completed_rows() {
+    // Given: a ledger-enabled bridge and one attempt that streams and completes, and another
+    // that streams and fails.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let monitor = bridge.monitor();
+
+    // When: both attempts' events reach the bridge.
+    for event in [
+        started("ok"),
+        first_token("ok"),
+        completed("ok", "model"),
+        started("bad"),
+        first_token("bad"),
+        failed("bad"),
+    ] {
+        bridge.handle_event(&event).unwrap();
+    }
+
+    // Then: only the start rows and the failure survive as events, each attempt has exactly
+    // one ledger row, and the first-token latency lives on it.
+    assert_eq!(
+        stored_subkinds(&db),
+        ["RequestStarted", "RequestStarted", "RequestFailed"]
+    );
+    let rows = db.usage_requests_between(0, i64::MAX).unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = |id: &str| {
+        &rows
+            .iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap()
+            .record
+    };
+    assert_eq!(row("ok").status, UsageStatus::Ok);
+    assert_eq!(row("ok").ttft_ms, Some(320));
+    assert_eq!(row("bad").status, UsageStatus::Failed);
+    assert_eq!(row("bad").ttft_ms, Some(320));
+    let snapshot = monitor.snapshot();
+    assert_eq!(snapshot.skipped_ledger_covered, 3);
+    assert_eq!(snapshot.persisted_events, 3);
+}
+
+#[test]
+fn completed_rows_with_data_the_ledger_lacks_are_kept() {
+    // Given: a Daybreak attempt and a Cursor attempt, whose access program and transport
+    // observation exist only on the event, plus an ordinary attempt.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let mut daybreak = completed("daybreak", "model");
+    if let EventKind::Provider(ProviderEvent::RequestCompleted { access_program, .. }) =
+        &mut daybreak.kind
+    {
+        *access_program = Some("cyber".into());
+    }
+
+    // When: all three complete.
+    bridge.handle_event(&daybreak).unwrap();
+    bridge
+        .handle_event(&cursor_completed("cursor", Some(31)))
+        .unwrap();
+    bridge.handle_event(&completed("plain", "model")).unwrap();
+
+    // Then: the first two keep their event rows; all three are in the ledger.
+    let events = db.events_all_ordered().unwrap();
+    let ids: Vec<_> = events
+        .iter()
+        .map(|stored| match &stored.event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted { request_id, .. }) => {
+                request_id.clone()
+            }
+            other => panic!("unexpected event {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["daybreak", "cursor"]);
+    assert_eq!(db.usage_requests_between(0, i64::MAX).unwrap().len(), 3);
+}
+
+#[test]
+fn failed_ledger_write_keeps_the_completed_row() {
+    // Given: a completion whose token count SQLite cannot hold, so the ledger rejects it.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let mut event = completed("unstorable", "model");
+    if let EventKind::Provider(ProviderEvent::RequestCompleted { input_tokens, .. }) =
+        &mut event.kind
+    {
+        *input_tokens = u64::MAX;
+    }
+
+    // When: it reaches the bridge.
+    bridge.handle_event(&event).unwrap();
+
+    // Then: the event row is the only record of the attempt.
+    assert!(db.usage_requests_between(0, i64::MAX).unwrap().is_empty());
+    assert_eq!(stored_subkinds(&db), ["RequestCompleted"]);
+}
+
+#[test]
+fn without_a_ledger_provider_attempt_rows_are_all_kept() {
+    // Given: a bridge with no usage ledger.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session");
+
+    // When: an attempt streams and completes.
+    for event in [started("a"), first_token("a"), completed("a", "model")] {
+        bridge.handle_event(&event).unwrap();
+    }
+
+    // Then: nothing is dropped.
+    assert_eq!(
+        stored_subkinds(&db),
+        ["RequestStarted", "FirstTokenObserved", "RequestCompleted"]
+    );
+}

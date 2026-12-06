@@ -213,14 +213,25 @@ impl StorageBridge {
             self.usage_dirty = true;
             return Ok(());
         }
+        // Order matters: observe the event, wait for the ledger's write acknowledgement, and
+        // only then decide whether the raw row adds anything. A failed ledger write leaves
+        // the raw row as the only record, so it is kept.
+        let mut ledger_row_stored = false;
         if let Some(record) = self
             .ledger
             .as_mut()
             .and_then(|ledger| ledger.observe(event))
-            && let Err(error) = self.storage.record_usage_requests(vec![record])
         {
-            self.monitor
-                .warn(&format!("failed to record usage ledger row: {error}"));
+            match self.storage.record_usage_requests(vec![record]) {
+                Ok(()) => ledger_row_stored = true,
+                Err(error) => self
+                    .monitor
+                    .warn(&format!("failed to record usage ledger row: {error}")),
+            }
+        }
+        if usage_ledger::ledger_covers(event, self.ledger.is_some(), ledger_row_stored) {
+            self.monitor.skipped_ledger_covered();
+            return Ok(());
         }
         let result = self.storage.append_stream_event(&self.session_id, event);
         match &result {
