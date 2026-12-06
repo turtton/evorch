@@ -2721,7 +2721,7 @@ fn assert_notice_not_wire(
     requests: &[Recorded],
     names: &[&str],
     internal: &[&str],
-) {
+) -> String {
     let notices: Vec<&str> = seen
         .iter()
         .filter_map(|event| match &event.kind {
@@ -2746,6 +2746,7 @@ fn assert_notice_not_wire(
             assert!(!wire.contains(needle), "{needle} reached the model");
         }
     }
+    (*notice).to_owned()
 }
 
 /// What a cold boot over a copy the host cannot resume in place must do: the run's history is
@@ -2908,7 +2909,7 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
         })
         .collect();
     assert_eq!(compacted, std::slice::from_ref(&checkpoint));
-    assert_notice_not_wire(
+    let notice = assert_notice_not_wire(
         &seen,
         &requests,
         &[
@@ -2932,6 +2933,16 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
     // session's the new ones, each in the host's order with its descriptions and schemas; the
     // wire carries them in the order the old wire had, apart from the one schema that changed.
     let changed = restarted.old_tools != restarted.new_tools;
+    // The notice says the catalog changed exactly when the record proves it did.
+    assert_eq!(
+        notice.contains("instructions, tool catalog and settings are unchanged"),
+        !changed,
+        "{notice}"
+    );
+    assert_eq!(
+        notice.contains("the tool catalog is the current one"),
+        changed
+    );
     assert_eq!(host_b.request.tools, restarted.new_tools);
     assert_eq!(old_lists.last(), Some(&mcp_tools(&restarted.old_tools)));
     let new_lists = mcp_lists(&copy.join("stage").join(&new_session));

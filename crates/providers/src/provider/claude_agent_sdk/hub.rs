@@ -785,12 +785,13 @@ pub(super) fn take_over(
             severity: event_bus::DiagnosticSeverity::Info,
             code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
             detail: format!(
-                "boundary {boundary_id} of {run_id} ({}{}): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                "boundary {boundary_id} of {run_id} ({}{}): {how}; {}; the new session's copy is {}",
                 provenance.reasons.join("+"),
                 provenance
                     .finding
                     .as_ref()
                     .map_or_else(String::new, |finding| format!(", {finding}")),
+                unchanged_clause(provenance.old_catalog.as_deref(), provenance.new_catalog.as_deref()),
                 session.run_dir.0.display(),
             ),
             run_id: Some(run_id.clone()),
@@ -1309,4 +1310,18 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
         boundary_id,
         checkpoint: awaiting.key.checkpoint,
     }))
+}
+
+/// What a boundary's notice says stays as it was: the instructions and settings always, and the
+/// tool catalog unless the same restart proved another one and the new session carries it.
+pub(super) fn unchanged_clause(old_catalog: Option<&str>, new_catalog: Option<&str>) -> String {
+    fn named(value: Option<&str>) -> Option<&str> {
+        value.filter(|text| !text.trim().is_empty())
+    }
+    match (named(old_catalog), named(new_catalog)) {
+        (Some(old), Some(new)) => format!(
+            "instructions and settings are unchanged; the tool catalog is the current one (fingerprint {old} -> {new})"
+        ),
+        _ => "instructions, tool catalog and settings are unchanged".to_owned(),
+    }
 }

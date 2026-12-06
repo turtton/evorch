@@ -643,14 +643,17 @@ fn report_transition(step: &Step, transition: &store::Transition) {
             named(&transition.new_system_digest),
         ),
         store::Method::HostSummary => format!(
-            "boundary {} of {} ({}): session {} replaced by {} from host checkpoint {}; \
-             instructions, tool catalog and settings are unchanged",
+            "boundary {} of {} ({}): session {} replaced by {} from host checkpoint {}; {}",
             transition.boundary_id,
             step.run_id,
             transition.reasons.join("+"),
             named(&transition.replaced),
             transition.session_id,
             named(&transition.checkpoint),
+            hub::unchanged_clause(
+                transition.old_catalog.as_deref(),
+                transition.new_catalog.as_deref()
+            ),
         ),
     };
     bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
