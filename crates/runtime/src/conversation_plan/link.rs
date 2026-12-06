@@ -24,6 +24,8 @@ use storage::conversation_plan::{
 pub(crate) struct PlanLinks {
     tracked: Mutex<Tracked>,
     projector_started: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) before_project: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -440,6 +442,13 @@ impl AgentRuntime {
 
     /// Follows every tracked child once.
     fn project_tracked_delegates(&self) {
+        #[cfg(test)]
+        {
+            let hook = self.shared.plan_links.before_project.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         self.load_tracked_links();
         for child in self.shared.plan_links.children() {
             self.project_delegate_link(child);
@@ -494,15 +503,22 @@ impl AgentRuntime {
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             let weak = self.downgrade();
+            let tails = Arc::clone(&self.shared.dispatch_tails);
             let mut turns = self.shared.turn_version.subscribe();
             handle.spawn(async move {
                 while turns.changed().await.is_ok() {
-                    let Some(runtime) = weak.upgrade() else {
-                        return;
+                    // Phase changes include terminal publication during shutdown.
+                    // Register before enqueueing so sealing cannot overtake the write.
+                    let Ok(projection) = tails.register_terminal() else {
+                        continue;
                     };
+                    let weak = weak.clone();
                     // A blocking task: the gate may be held by a thread that is writing.
                     let _ = tokio::task::spawn_blocking(move || {
-                        runtime.project_tracked_delegates();
+                        let _projection = projection;
+                        if let Some(runtime) = weak.upgrade() {
+                            runtime.project_tracked_delegates();
+                        }
                     })
                     .await;
                 }

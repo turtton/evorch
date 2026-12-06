@@ -172,6 +172,54 @@ fn read(f: &Fixture, run: RunId) -> Value {
 }
 
 #[tokio::test]
+async fn shutdown_does_not_overtake_the_plan_projector() {
+    let fixture = Fixture::new();
+    let run = fixture
+        .start_role("thread", Role::Orchestrator, RunConfig::default())
+        .await;
+    let runtime = fixture.runtime;
+    let (started, projecting) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    *runtime.shared.plan_links.before_project.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        let _ = held.blocking_recv();
+    }));
+    let weak = runtime.downgrade();
+    let fence = runtime
+        .fence_dispatch_shutdown(|| async { Ok::<(), String>(()) })
+        .await
+        .unwrap();
+    runtime
+        .stop_for_shutdown(run, crate::StopScope::Subtree)
+        .unwrap();
+    assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
+    projecting.await.unwrap();
+
+    let mut release = Some(release);
+    {
+        let mut drain = std::pin::pin!(runtime.drain_dispatch_tails(&fence));
+        match futures_util::poll!(&mut drain) {
+            std::task::Poll::Ready(result) => result.unwrap(),
+            std::task::Poll::Pending => {
+                release.take().unwrap().send(()).unwrap();
+                drain.await.unwrap();
+            }
+        }
+    }
+    drop(runtime);
+    // If shutdown returned early, the projector is still held and the sender
+    // releases it on unwind. The weak check must fail without a scheduler race.
+    assert!(
+        weak.upgrade().is_none(),
+        "shutdown retains the plan projector"
+    );
+    assert!(
+        release.is_none(),
+        "shutdown overtook an in-flight projection"
+    );
+}
+
+#[tokio::test]
 async fn private_handlers_cas_paging_and_runtime_only_status() {
     let f = Fixture::new();
     let run = f.start("thread").await;
