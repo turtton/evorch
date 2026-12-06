@@ -55,10 +55,15 @@ struct PostBehaviour {
     ledger_seen: Arc<Mutex<Vec<String>>>,
     /// The ledger to make unwritable (settling and stopping both fail) while a POST is served.
     sabotage: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Told, while a POST is being served, so that the relay can cut the answer to it.
+    answer_cut: AnswerCut,
 }
 
 impl Respond for PostBehaviour {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        // The mock itself is serving the POST, so no read boundary decides which request it
+        // was; the answer it is about to give is the one to cut.
+        self.answer_cut.on_post_served();
         let status = self.status.load(Ordering::SeqCst);
         if let Some((source, image)) = self.snapshot.lock().unwrap().clone() {
             let ledger = rusqlite::Connection::open_with_flags(
@@ -112,8 +117,34 @@ struct World {
     roles: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     member_lookup_fails: Arc<Mutex<bool>>,
     content: Arc<Mutex<Option<String>>>,
-    /// How long the mock takes to answer a message read.
-    read_delay: Arc<Mutex<Option<Duration>>>,
+    /// Holds the next message read the mock gets until the test lets it go.
+    read_gate: Arc<Mutex<Option<ReadGate>>>,
+}
+
+/// The mock's side of a held message read: it tells the test it has the read in hand through
+/// `reached`, and answers only once `release` is signalled (or its sender is dropped).
+struct ReadGate {
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// What the test keeps of a [`ReadGate`].
+struct ReadHold {
+    reached: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl World {
+    /// The next message read stops at the mock until the returned hold lets it go.
+    fn hold_next_read(&self) -> ReadHold {
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *self.read_gate.lock().unwrap() = Some(ReadGate {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        ReadHold { reached, release }
+    }
 }
 
 struct Messages(World);
@@ -139,11 +170,13 @@ impl Respond for Messages {
         if let Some(content) = self.0.content.lock().unwrap().clone() {
             body["content"] = json!(content);
         }
-        let mut template = ResponseTemplate::new(200).set_body_json(body);
-        if let Some(delay) = *self.0.read_delay.lock().unwrap() {
-            template = template.set_delay(delay);
+        // The mock serves from a thread of its own, so waiting here holds up only this read.
+        let gate = self.0.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.reached.send(());
+            let _ = gate.release.recv();
         }
-        template
+        ResponseTemplate::new(200).set_body_json(body)
     }
 }
 
@@ -167,51 +200,93 @@ impl Respond for Members {
     }
 }
 
-/// Stands between the client and `upstream`. While `armed`, the next POST is forwarded and,
+/// Which answer the relay cuts. `armed` is set for the first POST; when the mock serves
+/// that POST it moves the cut to `post_served`, and the relay cuts the next answer it reads
+/// from the mock, which is the answer to that POST. The trigger is the mock's own handling
+/// of the request, so how the request line was split over TCP reads does not matter.
+#[derive(Clone, Default)]
+struct AnswerCut {
+    armed: Arc<AtomicBool>,
+    post_served: Arc<AtomicBool>,
+}
+
+impl AnswerCut {
+    fn on_post_served(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.post_served.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Stands between the client and `upstream`. While armed, the first POST is forwarded and,
 /// once the mock has answered it, the connection is cut without relaying a byte of that
 /// answer: the request reached Discord and its result never came back. The cut waits for
 /// the mock's own answer, not for a time, so it is the same under any load. (wiremock
-/// cannot drop a connection after it served a request.)
-fn cut_the_answer_to_the_next_post(
-    upstream: std::net::SocketAddr,
-    armed: Arc<AtomicBool>,
-) -> String {
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
-    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    std::thread::spawn(move || {
+/// cannot drop a connection after it served a request.) The relay lives as long as this
+/// value: dropping it stops accepting, closes every connection and joins every thread.
+struct Relay {
+    origin: String,
+    address: std::net::SocketAddr,
+    stopping: Arc<AtomicBool>,
+    accepting: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Relay {
+    fn start(upstream: std::net::SocketAddr, cut: AnswerCut) -> Self {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+        let address = listener.local_addr().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let accepting = {
+            let stopping = stopping.clone();
+            std::thread::spawn(move || Self::accept(listener, upstream, cut, &stopping))
+        };
+        Self {
+            origin: format!("http://{address}"),
+            address,
+            stopping,
+            accepting: Some(accepting),
+        }
+    }
+
+    fn accept(
+        listener: std::net::TcpListener,
+        upstream: std::net::SocketAddr,
+        cut: AnswerCut,
+        stopping: &AtomicBool,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpStream};
+        let mut sockets = Vec::new();
+        let mut pumps = Vec::new();
         for client in listener.incoming().flatten() {
+            if stopping.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(mock) = TcpStream::connect(upstream) else {
                 continue;
             };
-            let cut = Arc::new(AtomicBool::new(false));
+            sockets.push((client.try_clone().unwrap(), mock.try_clone().unwrap()));
             let (mut from_client, mut to_mock) =
                 (client.try_clone().unwrap(), mock.try_clone().unwrap());
-            let (armed, request_cut) = (armed.clone(), cut.clone());
-            std::thread::spawn(move || {
+            pumps.push(std::thread::spawn(move || {
                 let mut chunk = [0u8; 8192];
                 while let Ok(n) = from_client.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    if chunk[..n].starts_with(b"POST ") && armed.swap(false, Ordering::SeqCst) {
-                        request_cut.store(true, Ordering::SeqCst);
-                    }
-                    if to_mock.write_all(&chunk[..n]).is_err() {
+                    if n == 0 || to_mock.write_all(&chunk[..n]).is_err() {
                         break;
                     }
                 }
                 let _ = to_mock.shutdown(Shutdown::Write);
-            });
+            }));
             let (mut from_mock, mut to_client) = (mock, client);
-            std::thread::spawn(move || {
+            let post_served = cut.post_served.clone();
+            pumps.push(std::thread::spawn(move || {
                 let mut chunk = [0u8; 8192];
                 while let Ok(n) = from_mock.read(&mut chunk) {
                     if n == 0 {
                         break;
                     }
-                    if cut.load(Ordering::SeqCst) {
+                    if post_served.swap(false, Ordering::SeqCst) {
                         let _ = to_client.shutdown(Shutdown::Both);
                         let _ = from_mock.shutdown(Shutdown::Both);
                         return;
@@ -221,10 +296,27 @@ fn cut_the_answer_to_the_next_post(
                     }
                 }
                 let _ = to_client.shutdown(Shutdown::Write);
-            });
+            }));
         }
-    });
-    origin
+        for (client, mock) in sockets {
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = mock.shutdown(Shutdown::Both);
+        }
+        for pump in pumps {
+            let _ = pump.join();
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // A connection to ourselves wakes the accept loop so that it sees the flag.
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.join();
+        }
+    }
 }
 
 struct Rig {
@@ -243,6 +335,8 @@ struct Rig {
     refs: Arc<IssuedRefs>,
     service: ReplyService,
     timeout: Duration,
+    /// Kept for its lifetime: the relay ends with the rig.
+    _relay: Option<Relay>,
 }
 
 fn owner() -> Provenance {
@@ -257,20 +351,26 @@ fn agent() -> Provenance {
 
 impl Rig {
     async fn new(auto_reply: bool) -> Self {
-        Self::build(auto_reply, None).await
+        Self::build(auto_reply, false).await
     }
 
     /// A rig whose first POST reaches the mock but whose answer never gets back.
     async fn with_first_post_answer_cut() -> Self {
-        Self::build(true, Some(Arc::new(AtomicBool::new(true)))).await
+        Self::build(true, true).await
     }
 
-    async fn build(auto_reply: bool, cut: Option<Arc<AtomicBool>>) -> Self {
+    async fn build(auto_reply: bool, cut_first_post_answer: bool) -> Self {
         let timeout = Duration::from_secs(30);
         let server = MockServer::start().await;
-        let origin = match cut {
-            Some(armed) => cut_the_answer_to_the_next_post(*server.address(), armed),
-            None => server.uri(),
+        let answer_cut = AnswerCut::default();
+        answer_cut
+            .armed
+            .store(cut_first_post_answer, Ordering::SeqCst);
+        let (origin, relay) = if cut_first_post_answer {
+            let relay = Relay::start(*server.address(), answer_cut.clone());
+            (relay.origin.clone(), Some(relay))
+        } else {
+            (server.uri(), None)
         };
         let world = World::default();
         let post = PostBehaviour {
@@ -280,6 +380,7 @@ impl Rig {
             snapshot: Arc::default(),
             ledger_seen: Arc::default(),
             sabotage: Arc::default(),
+            answer_cut,
         };
         Mock::given(method("GET"))
             .and(path_regex(format!("^{API}/channels/200/messages/[0-9]+$")))
@@ -327,6 +428,7 @@ impl Rig {
             refs,
             service,
             timeout,
+            _relay: relay,
         };
         rig.set_binding(start);
         rig
@@ -1404,11 +1506,13 @@ async fn a_stop_after_the_approval_and_before_the_post_calls_the_reply_off() {
         .bind_run("run-1", Some("thread-intake".into()), &owner_of_run);
     assert_eq!(rig.reply(900).await, ReplyStatus::AwaitingConfirmation);
     let snapshot = rig.pending().pop().unwrap();
-    // The look at the message again takes a while; the run is stopped meanwhile.
-    *rig.world.read_delay.lock().unwrap() = Some(Duration::from_millis(500));
+    // The look at the message again is held at the mock; the run is stopped meanwhile.
+    let hold = rig.world.hold_next_read();
     let mut outcomes = rig.service.approved_outcomes();
     rig.decide(&snapshot, ApprovalDecision::Approve).unwrap();
+    hold.reached.await.unwrap();
     owner_of_run.close();
+    hold.release.send(()).unwrap();
     assert_eq!(
         outcomes.recv().await.unwrap().status,
         ReplyStatus::Unavailable
