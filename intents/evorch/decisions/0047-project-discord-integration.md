@@ -295,3 +295,5 @@
 今回新たに具体化したのは、Q3/Q7 以外では、受付の厳密な二工具への限定、初期送信上限、確認待ちをアイドル保持から分離する方法である。**今回判定：承認、追加条件なし／日付：2026-12-03／Reviewer run：`run-01m8xsn67vjeght33g8vez6e7c`。**
 
 参照：[Discord Message / REST](https://docs.discord.com/developers/resources/message) · [Guild Member](https://docs.discord.com/developers/resources/guild#get-guild-member) · [Rate Limits](https://docs.discord.com/developers/topics/rate-limits) · [Privileged Intents](https://docs.discord.com/developers/events/gateway#privileged-intents) · [Permissions](https://docs.discord.com/developers/topics/permissions) · [Developer Policy](https://support-dev.discord.com/hc/en-us/articles/8563934450327-Discord-Developer-Policy) · [Developer Terms](https://support-dev.discord.com/hc/en-us/articles/8562894815383-Discord-Developer-Terms-of-Service)。
+
+Phase 2 の接続先・公開 thread・moderation の範囲は、[ADR 0049](0049-project-discord-multi-source-intake.md) により置き換える。
