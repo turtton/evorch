@@ -96,13 +96,17 @@ static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// the run removes it.
 static REFUSED: Mutex<Option<HashMap<String, Refused>>> = Mutex::new(None);
 
-/// What a refused attempt leaves to be checked against the session's copy: the session, the
-/// position the copy was confirmed at before the request (what the copy must still hold), and
-/// the calls of the open batch whose results the request carried (empty for a new input).
+/// What a refused attempt leaves to be checked against the session's copy: the session, and what
+/// the host itself sent and received (never the copy's own account): the position the copy was
+/// confirmed at when the turn began, each completed step of the turn since, and the input of the
+/// refused request. `open_batch` is the calls whose results the request carried (empty for a new
+/// input).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Refused {
     pub session_id: String,
-    pub baseline: SdkPosition,
+    pub base: SdkPosition,
+    pub logged: Vec<super::store::Logged>,
+    pub attempt: Vec<super::store::Sent>,
     pub open_batch: Vec<String>,
 }
 
@@ -250,10 +254,11 @@ pub(super) struct RunSession {
     pub turns: u64,
     /// The SDK's own position, confirmed at the end of the last turn (see `Binding::sdk`).
     pub sdk: Option<SdkPosition>,
-    /// The SDK message ID and block keys of the response whose tool batch is open, in memory
-    /// only (the record holds no position while calls are open): what the copy must hold when
-    /// the SDK asks for the results, before a refused results request is checked against it.
-    pub open_message: Option<(String, Vec<String>)>,
+    /// The turn whose tool batch is open, in memory only (the record holds no position while
+    /// calls are open): the position it began at and what each completed step sent and received,
+    /// which is all a refused request of the turn is checked against. `None` when the turn is not
+    /// fully recorded (it carries input the host cannot state back from the copy).
+    pub turn: Option<super::store::OpenTurn>,
     /// The response ending the last step, until its position is confirmed.
     pub confirmed: Option<(String, Vec<String>)>,
     /// The latest boundary the session was continued through; every save of the binding keeps it.
@@ -287,7 +292,7 @@ impl RunSession {
             pending: Vec::new(),
             turns: 0,
             sdk: None,
-            open_message: None,
+            turn: None,
             confirmed: None,
             transition: None,
             unsent: None,
@@ -1171,7 +1176,9 @@ mod tests {
     fn a_refused_attempt_is_noted_per_run_and_cleared() {
         let refused = |session: &str, batch: &[&str]| Refused {
             session_id: session.to_owned(),
-            baseline: SdkPosition::default(),
+            base: SdkPosition::default(),
+            logged: Vec::new(),
+            attempt: Vec::new(),
             open_batch: batch.iter().map(|call| (*call).to_owned()).collect(),
         };
         let (a, b) = ("refused-run-a", "refused-run-b");
@@ -1197,7 +1204,9 @@ mod tests {
             run,
             Refused {
                 session_id: "s1".to_owned(),
-                baseline: SdkPosition::default(),
+                base: SdkPosition::default(),
+                logged: Vec::new(),
+                attempt: Vec::new(),
                 open_batch: Vec::new(),
             },
         );

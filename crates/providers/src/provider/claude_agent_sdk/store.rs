@@ -1235,17 +1235,52 @@ pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript
     }
 }
 
-/// What the copy of a session whose last request was refused for certain holds beyond the
-/// position both sides had confirmed.
+/// What the copy of a session whose last request was refused for certain holds beyond what the
+/// host sent and received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RefusedCopy {
-    /// Nothing: the copy is the confirmed one, which a resume can carry as it is.
+    /// Nothing of the refused request: the copy is the one the host's records describe, which a
+    /// resume can carry as it is.
     Unchanged,
-    /// The refused input and the CLI's own record of the refusal, nothing else.
+    /// The input of the refused request (all or part of it) and the CLI's own record of the
+    /// refusal, nothing else.
     Refusal,
 }
 
-/// Why a copy is not the confirmed position plus the refusal of the last request.
+/// A block of a user entry as the host sent it, or as the copy holds it. Only text can be stated
+/// both ways; an image, or a result with an image, is not one (the CLI is not known to write it
+/// back as it was given), so a request that carries one is no ground for a summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Sent {
+    Text(String),
+    Result {
+        call_id: String,
+        is_error: bool,
+        text: Vec<String>,
+    },
+}
+
+/// One entry of the conversation the host has sent or received since the last completed turn, as
+/// the host stated it when it happened (never read back from the copy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Logged {
+    User(Vec<Sent>),
+    /// A whole assistant message of the SDK: its ID and the key of each block.
+    Assistant {
+        id: String,
+        blocks: Vec<String>,
+    },
+}
+
+/// The turn the host has not seen the end of: the position of the copy when it began, and what
+/// each completed step of it has sent and received since, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OpenTurn {
+    pub base: SdkPosition,
+    pub entries: Vec<Logged>,
+}
+
+/// Why a copy is not what the host's records of the refused attempt describe.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(super) enum RefusedCopyFault {
     #[error("the transcript copy is missing")]
@@ -1261,13 +1296,13 @@ pub(super) enum RefusedCopyFault {
     Shorter,
     #[error("the confirmed part of the copy is not the one the host recorded ({0:?})")]
     ConfirmedPartDiffers(Cause),
-    #[error(
-        "the copy holds {0} after the confirmed position, which the refused request does not explain"
-    )]
+    #[error("entry {index} of the open turn in the copy is not what the host sent or received")]
+    TurnDiffers { index: usize },
+    #[error("the copy holds {0} after the open turn, which the refused request does not explain")]
     Unexplained(Unexplained),
 }
 
-/// What an entry after the confirmed position is, when the refusal does not explain it.
+/// What an entry after the host's records is, when the refusal does not explain it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum Unexplained {
     #[error("no input of the refused request")]
@@ -1278,24 +1313,181 @@ pub(super) enum Unexplained {
     ToolCall,
     #[error("an entry after the record of the refusal")]
     AfterRefusal,
-    #[error("an input that is neither text, an image nor a result of the open batch")]
+    #[error("an input that is neither text nor a text result")]
     Input,
-    #[error("the result of a call the open batch does not hold, or one given twice")]
+    #[error("the result of a call the refused request did not carry, or one given twice")]
     Result,
+    #[error("an input that is not the one the refused request carried")]
+    AttemptDiffers,
 }
 
-/// Checks the copy of a session whose last request was refused for certain against the position
-/// the host confirmed before it (`baseline`). The first `baseline.entries` conversation entries must be exactly that position,
-/// and what follows may only be what the refusal leaves: the user entries that carried the
-/// request's input (text, images, results of the calls in `open_batch`) and then at most the
-/// CLI's one record of the API error (an assistant entry flagged `isApiErrorMessage`, text
-/// only). Anything else (an answer of the model, a tool call, an entry out of that order, a
-/// result of another call) is not explained by a refused request.
+/// An entry of the copy after the confirmed position, as far as the host can state it.
+enum Seen {
+    Entry(Logged),
+    ApiError,
+}
+
+fn result_texts(content: &serde_json::Value) -> Result<Vec<String>, Unexplained> {
+    match content {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(text) => Ok(vec![text.clone()]),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .map(
+                |block| match (block["type"].as_str(), block["text"].as_str()) {
+                    (Some("text"), Some(text)) => Ok(text.to_owned()),
+                    _ => Err(Unexplained::Input),
+                },
+            )
+            .collect(),
+        _ => Err(Unexplained::Input),
+    }
+}
+
+fn user_blocks(content: &serde_json::Value) -> Result<Vec<Sent>, Unexplained> {
+    if let Some(text) = content.as_str() {
+        return Ok(vec![Sent::Text(text.to_owned())]);
+    }
+    let blocks = content.as_array().filter(|blocks| !blocks.is_empty());
+    blocks
+        .ok_or(Unexplained::Input)?
+        .iter()
+        .map(|block| match block["type"].as_str() {
+            Some("text") => Ok(Sent::Text(
+                block["text"].as_str().unwrap_or_default().to_owned(),
+            )),
+            Some("tool_result") => Ok(Sent::Result {
+                call_id: block["tool_use_id"].as_str().unwrap_or_default().to_owned(),
+                is_error: block["is_error"] == true,
+                text: result_texts(&block["content"])?,
+            }),
+            _ => Err(Unexplained::Input),
+        })
+        .collect()
+}
+
+/// The entries of the copy after the confirmed position. The lines of one assistant message are
+/// one entry, and consecutive user entries are one (the CLI may write the results of a batch as
+/// one entry or as several).
+fn seen_entries(tail: &[(usize, serde_json::Value)]) -> Result<Vec<Seen>, Unexplained> {
+    let mut out: Vec<Seen> = Vec::new();
+    for (_, entry) in tail {
+        let message = &entry["message"];
+        if entry["type"] == "assistant" {
+            let blocks: Vec<&serde_json::Value> = message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .collect();
+            if entry["isApiErrorMessage"] == true {
+                if blocks.iter().any(|block| block["type"] != "text") {
+                    return Err(Unexplained::ModelOutput);
+                }
+                out.push(Seen::ApiError);
+                continue;
+            }
+            let id = message["id"].as_str().ok_or(Unexplained::ModelOutput)?;
+            let keys = blocks
+                .iter()
+                .filter_map(|block| super::convert::block_key(block));
+            match out.last_mut() {
+                Some(Seen::Entry(Logged::Assistant { id: last, blocks })) if last == id => {
+                    blocks.extend(keys);
+                }
+                _ => out.push(Seen::Entry(Logged::Assistant {
+                    id: id.to_owned(),
+                    blocks: keys.collect(),
+                })),
+            }
+        } else {
+            let blocks = user_blocks(&message["content"])?;
+            match out.last_mut() {
+                Some(Seen::Entry(Logged::User(held))) => held.extend(blocks),
+                _ => out.push(Seen::Entry(Logged::User(blocks))),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn results_of(blocks: &[Sent]) -> Vec<&Sent> {
+    let mut results: Vec<&Sent> = blocks
+        .iter()
+        .filter(|block| matches!(block, Sent::Result { .. }))
+        .collect();
+    results.sort_by(|a, b| match (a, b) {
+        (Sent::Result { call_id: a, .. }, Sent::Result { call_id: b, .. }) => a.cmp(b),
+        _ => std::cmp::Ordering::Equal,
+    });
+    results
+}
+
+fn texts_of(blocks: &[Sent]) -> Vec<&Sent> {
+    blocks
+        .iter()
+        .filter(|block| matches!(block, Sent::Text(_)))
+        .collect()
+}
+
+/// The copy's entry is what the host stated: the same texts in order and the same results (the
+/// results of one batch in either order).
+fn same_entry(got: &Logged, want: &Logged) -> bool {
+    match (got, want) {
+        (Logged::User(got), Logged::User(want)) => {
+            texts_of(got) == texts_of(want) && results_of(got) == results_of(want)
+        }
+        (got, want) => got == want,
+    }
+}
+
+/// The user entry the copy holds for the refused request is the request's input, all of it or
+/// the part that was written before the refusal (the results of a batch one by one).
+fn attempt_explained(got: &[Sent], want: &[Sent]) -> Result<(), Unexplained> {
+    let (got_texts, want_texts) = (texts_of(got), texts_of(want));
+    if !got_texts.is_empty() && got_texts != want_texts {
+        return Err(Unexplained::AttemptDiffers);
+    }
+    let want_results = results_of(want);
+    let mut answered: Vec<&str> = Vec::new();
+    for held in results_of(got) {
+        let Sent::Result { call_id, .. } = held else {
+            continue;
+        };
+        if answered.contains(&call_id.as_str()) {
+            return Err(Unexplained::Result);
+        }
+        answered.push(call_id);
+        match want_results
+            .iter()
+            .find(|sent| matches!(sent, Sent::Result { call_id: id, .. } if id == call_id))
+        {
+            None => return Err(Unexplained::Result),
+            Some(sent) if *sent != held => return Err(Unexplained::AttemptDiffers),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Checks the copy of a session whose last request was refused for certain against what the
+/// host itself sent and received (never against what the copy says of itself):
+///
+/// 1. the first `base.entries` conversation entries are exactly the position the host confirmed
+///    at the end of the last completed turn;
+/// 2. the entries of the open turn that follow are exactly what the host sent and received in its
+///    completed steps (`logged`), in order, with nothing missing and nothing added;
+/// 3. what remains is only the input of the refused request (`attempt`: all of it, or the part
+///    written before the refusal, each block exactly as sent), then at most the CLI's one
+///    record of the API error (an assistant entry flagged `isApiErrorMessage`, text only).
+///
+/// An answer of the model, a tool call, a result of another call, an input that differs from the
+/// one sent, or anything after the record of the refusal is not explained by a refused request.
 pub(super) fn check_refused_copy(
     config_dir: &Path,
     session_id: &str,
-    baseline: &SdkPosition,
-    open_batch: &[String],
+    base: &SdkPosition,
+    logged: &[Logged],
+    attempt: &[Sent],
 ) -> Result<RefusedCopy, RefusedCopyFault> {
     let text = match transcript_text(config_dir, session_id) {
         Ok(text) => text,
@@ -1322,7 +1514,7 @@ pub(super) fn check_refused_copy(
             conversation.push((index, entry));
         }
     }
-    let confirmed = usize::try_from(baseline.entries).unwrap_or(usize::MAX);
+    let confirmed = usize::try_from(base.entries).unwrap_or(usize::MAX);
     if conversation.len() < confirmed {
         return Err(RefusedCopyFault::Shorter);
     }
@@ -1330,59 +1522,56 @@ pub(super) fn check_refused_copy(
         .get(confirmed)
         .map_or(lines.len(), |(index, _)| *index);
     let prefix = position_of(&lines[..cut].join("\n")).map_err(RefusedCopyFault::Unreadable)?;
-    if &prefix != baseline {
+    if &prefix != base {
         return Err(RefusedCopyFault::ConfirmedPartDiffers(mismatch(
-            &prefix, baseline,
+            &prefix, base,
         )));
     }
-    let tail = &conversation[confirmed..];
-    if tail.is_empty() {
-        return Ok(RefusedCopy::Unchanged);
+    let seen = seen_entries(&conversation[confirmed..]).map_err(RefusedCopyFault::Unexplained)?;
+    let mut seen = seen.into_iter();
+    for (index, want) in logged.iter().enumerate() {
+        match seen.next() {
+            Some(Seen::Entry(got)) if same_entry(&got, want) => {}
+            _ => return Err(RefusedCopyFault::TurnDiffers { index }),
+        }
     }
-    let mut inputs = 0;
-    let mut answered: Vec<&str> = Vec::new();
-    let mut refused = false;
-    for (_, entry) in tail {
-        if refused {
+    let Some(first) = seen.next() else {
+        return Ok(RefusedCopy::Unchanged);
+    };
+    match first {
+        Seen::Entry(Logged::User(got)) => {
+            attempt_explained(&got, attempt).map_err(RefusedCopyFault::Unexplained)?;
+        }
+        Seen::ApiError => {
+            return Err(RefusedCopyFault::Unexplained(Unexplained::NoInput));
+        }
+        Seen::Entry(Logged::Assistant { blocks, .. }) => {
+            let calls = blocks.iter().any(|key| key.starts_with("tool_use:"));
+            return Err(RefusedCopyFault::Unexplained(if calls {
+                Unexplained::ToolCall
+            } else {
+                Unexplained::ModelOutput
+            }));
+        }
+    }
+    match seen.next() {
+        None => {}
+        Some(Seen::ApiError) => {
+            if seen.next().is_some() {
+                return Err(RefusedCopyFault::Unexplained(Unexplained::AfterRefusal));
+            }
+        }
+        Some(Seen::Entry(Logged::Assistant { blocks, .. })) => {
+            let calls = blocks.iter().any(|key| key.starts_with("tool_use:"));
+            return Err(RefusedCopyFault::Unexplained(if calls {
+                Unexplained::ToolCall
+            } else {
+                Unexplained::ModelOutput
+            }));
+        }
+        Some(Seen::Entry(Logged::User(_))) => {
             return Err(RefusedCopyFault::Unexplained(Unexplained::AfterRefusal));
         }
-        let content = &entry["message"]["content"];
-        let blocks: Vec<&serde_json::Value> = content.as_array().into_iter().flatten().collect();
-        if entry["type"] == "assistant" {
-            if entry["isApiErrorMessage"] != true {
-                let calls = blocks.iter().any(|block| block["type"] == "tool_use");
-                return Err(RefusedCopyFault::Unexplained(if calls {
-                    Unexplained::ToolCall
-                } else {
-                    Unexplained::ModelOutput
-                }));
-            }
-            if blocks.iter().any(|block| block["type"] != "text") {
-                return Err(RefusedCopyFault::Unexplained(Unexplained::ModelOutput));
-            }
-            refused = true;
-            continue;
-        }
-        if !content.is_string() && blocks.is_empty() {
-            return Err(RefusedCopyFault::Unexplained(Unexplained::Input));
-        }
-        for block in blocks {
-            match block["type"].as_str() {
-                Some("text" | "image") => {}
-                Some("tool_result") => {
-                    let id = block["tool_use_id"].as_str().unwrap_or_default();
-                    if !open_batch.iter().any(|call| call == id) || answered.contains(&id) {
-                        return Err(RefusedCopyFault::Unexplained(Unexplained::Result));
-                    }
-                    answered.push(id);
-                }
-                _ => return Err(RefusedCopyFault::Unexplained(Unexplained::Input)),
-            }
-        }
-        inputs += 1;
-    }
-    if inputs == 0 {
-        return Err(RefusedCopyFault::Unexplained(Unexplained::NoInput));
     }
     Ok(RefusedCopy::Refusal)
 }
@@ -3356,107 +3545,291 @@ mod tests {
 
     const REFUSED_INPUT: &str =
         r#"{"type":"user","uuid":"u3","message":{"role":"user","content":"refused input"}}"#;
-    const REFUSED_IMAGE: &str = r#"{"type":"user","uuid":"u4","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}"#;
-    const RESULT_OF_CALL_1: &str = r#"{"type":"user","uuid":"u5","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"out"}]}}"#;
-    const RESULT_OF_CALL_9: &str = r#"{"type":"user","uuid":"u6","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-9","content":"out"}]}}"#;
+    const TURN_INPUT: &str =
+        r#"{"type":"user","uuid":"u4","message":{"role":"user","content":"read it"}}"#;
+    const CALL_1: &str = r#"{"type":"assistant","uuid":"a4","message":{"id":"msg_3","role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"read","input":{"path":"a"}}]}}"#;
+    const CALLS_1_AND_2: [&str; 2] = [
+        r#"{"type":"assistant","uuid":"a4","message":{"id":"msg_3","role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"read","input":{"path":"a"}}]}}"#,
+        r#"{"type":"assistant","uuid":"a5","message":{"id":"msg_3","role":"assistant","content":[{"type":"tool_use","id":"call-2","name":"read","input":{"path":"b"}}]}}"#,
+    ];
+    const RESULT_1: &str = r#"{"type":"user","uuid":"u5","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"out"}]}]}}"#;
+    const RESULT_2: &str = r#"{"type":"user","uuid":"u6","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":[{"type":"text","text":"out 2"}]}]}}"#;
+    const CALL_3: &str = r#"{"type":"assistant","uuid":"a6","message":{"id":"msg_4","role":"assistant","content":[{"type":"tool_use","id":"call-3","name":"read","input":{"path":"c"}}]}}"#;
     const API_ERROR: &str = r#"{"type":"assistant","uuid":"a9","isApiErrorMessage":true,"message":{"id":"msg_err","role":"assistant","content":[{"type":"text","text":"API Error: 429"}]}}"#;
-    const MODEL_ANSWER: &str = r#"{"type":"assistant","uuid":"a8","message":{"id":"msg_3","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#;
-    const MODEL_CALL: &str = r#"{"type":"assistant","uuid":"a7","message":{"id":"msg_4","role":"assistant","content":[{"type":"tool_use","id":"call-2","name":"read","input":{}}]}}"#;
+    const MODEL_ANSWER: &str = r#"{"type":"assistant","uuid":"a8","message":{"id":"msg_5","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#;
 
-    fn refused_baseline() -> SdkPosition {
-        position_of(&transcript(&[
-            USER_1,
-            ASSISTANT_1,
-            USER_2,
-            ASSISTANT_2_TEXT,
-        ]))
-        .unwrap()
+    fn base_lines() -> Vec<&'static str> {
+        vec![USER_1, ASSISTANT_1, USER_2, ASSISTANT_2_TEXT]
     }
 
-    fn refused_copy(tail: &[&str]) -> Result<RefusedCopy, RefusedCopyFault> {
-        let mut lines = vec![USER_1, ASSISTANT_1, USER_2, ASSISTANT_2_TEXT];
-        lines.extend_from_slice(tail);
-        let copy = copy_with(&lines);
-        check_refused_copy(
-            copy.path(),
-            "s",
-            &refused_baseline(),
-            &["call-1".to_owned()],
-        )
+    fn base() -> SdkPosition {
+        position_of(&transcript(&base_lines())).unwrap()
     }
 
-    // Given: the copy of a session whose last request was refused for certain.
-    // When: it is checked against the position the host confirmed before that request.
-    // Then: only the confirmed position (a resume carries it) or that position plus the input of
-    // the refused request and the CLI's record of the refusal is accepted.
-    #[test]
-    fn a_copy_of_a_refused_request_is_the_confirmed_position_plus_the_refusal_only() {
-        assert_eq!(refused_copy(&[]), Ok(RefusedCopy::Unchanged));
-        assert_eq!(refused_copy(&[NOISE]), Ok(RefusedCopy::Unchanged));
-        for tail in [
-            &[REFUSED_INPUT][..],
-            &[REFUSED_INPUT, API_ERROR],
-            &[REFUSED_INPUT, REFUSED_IMAGE, API_ERROR],
-            &[RESULT_OF_CALL_1, API_ERROR],
-            &[RESULT_OF_CALL_1, REFUSED_INPUT, NOISE, API_ERROR],
-        ] {
-            assert_eq!(refused_copy(tail), Ok(RefusedCopy::Refusal), "{tail:?}");
+    fn s_text(text: &str) -> Sent {
+        Sent::Text(text.to_owned())
+    }
+
+    fn s_result(call: &str, texts: &[&str], is_error: bool) -> Sent {
+        Sent::Result {
+            call_id: call.to_owned(),
+            is_error,
+            text: texts.iter().map(|t| (*t).to_owned()).collect(),
         }
     }
 
-    // Given: a copy that is not the confirmed position plus the refusal.
-    // When: it is checked.
-    // Then: each difference is refused for its own reason.
+    // Written out, not built with the code under test.
+    fn call_entry(id: &str, call: &str, path: &str) -> Logged {
+        Logged::Assistant {
+            id: id.to_owned(),
+            blocks: vec![format!(
+                "tool_use:{{\"id\":\"{call}\",\"input\":{{\"path\":\"{path}\"}},\"name\":\"read\"}}"
+            )],
+        }
+    }
+
+    /// `lines` after the confirmed position: the copy of a turn whose steps are `logged`, whose
+    /// refused request carried `attempt`.
+    fn check(
+        lines: &[&str],
+        logged: &[Logged],
+        attempt: &[Sent],
+    ) -> Result<RefusedCopy, RefusedCopyFault> {
+        let mut all = base_lines();
+        all.extend_from_slice(lines);
+        let copy = copy_with(&all);
+        check_refused_copy(copy.path(), "s", &base(), logged, attempt)
+    }
+
+    fn new_turn() -> (Vec<Logged>, Vec<Sent>) {
+        (Vec::new(), vec![s_text("refused input")])
+    }
+
+    fn open_batch() -> (Vec<Logged>, Vec<Sent>) {
+        (
+            vec![
+                Logged::User(vec![s_text("read it")]),
+                call_entry("msg_3", "call-1", "a"),
+            ],
+            vec![s_result("call-1", &["out"], false)],
+        )
+    }
+
+    fn after_one_result() -> (Vec<Logged>, Vec<Sent>) {
+        (
+            vec![
+                Logged::User(vec![s_text("read it")]),
+                call_entry("msg_3", "call-1", "a"),
+                Logged::User(vec![s_result("call-1", &["out"], false)]),
+                call_entry("msg_4", "call-3", "c"),
+            ],
+            vec![s_result("call-3", &["out 3"], false)],
+        )
+    }
+
+    // Given: a copy that holds what the host sent and received and nothing else of the refused
+    // request, or the whole or part of its input, and the CLI's record of the refusal.
+    // When: it is checked against the host's own records.
+    // Then: it is accepted as an untouched copy or as a refusal.
     #[test]
-    fn a_copy_that_the_refusal_does_not_explain_is_refused_for_its_own_reason() {
-        use Unexplained::*;
-        for (tail, want) in [
-            (&[API_ERROR][..], NoInput),
-            (&[REFUSED_INPUT, MODEL_ANSWER], ModelOutput),
-            (&[ASSISTANT_2_MORE], ModelOutput),
-            (&[REFUSED_INPUT, MODEL_CALL], ToolCall),
-            (&[REFUSED_INPUT, API_ERROR, REFUSED_IMAGE], AfterRefusal),
-            (&[REFUSED_INPUT, API_ERROR, API_ERROR], AfterRefusal),
-            (&[RESULT_OF_CALL_9, API_ERROR], Result),
-            (&[RESULT_OF_CALL_1, RESULT_OF_CALL_1, API_ERROR], Result),
+    fn a_copy_of_a_refused_request_is_what_the_host_sent_plus_the_refusal_only() {
+        let (logged, attempt) = new_turn();
+        assert_eq!(check(&[], &logged, &attempt), Ok(RefusedCopy::Unchanged));
+        assert_eq!(
+            check(&[NOISE], &logged, &attempt),
+            Ok(RefusedCopy::Unchanged)
+        );
+        for tail in [
+            &[REFUSED_INPUT][..],
+            &[REFUSED_INPUT, API_ERROR],
+            &[REFUSED_INPUT, NOISE, API_ERROR],
+        ] {
+            assert_eq!(check(tail, &logged, &attempt), Ok(RefusedCopy::Refusal));
+        }
+        // The results of an open batch.
+        let (logged, attempt) = open_batch();
+        let turn = [TURN_INPUT, CALL_1];
+        assert_eq!(check(&turn, &logged, &attempt), Ok(RefusedCopy::Unchanged));
+        for tail in [
+            vec![TURN_INPUT, CALL_1, RESULT_1],
+            vec![TURN_INPUT, CALL_1, RESULT_1, API_ERROR],
+            vec![TURN_INPUT, CALL_1, NOISE, RESULT_1, NOISE, API_ERROR],
         ] {
             assert_eq!(
-                refused_copy(tail),
+                check(&tail, &logged, &attempt),
+                Ok(RefusedCopy::Refusal),
+                "{tail:?}"
+            );
+        }
+        // The second step of the turn: the first step's input and answer are part of the record.
+        let (logged, attempt) = after_one_result();
+        for tail in [
+            vec![TURN_INPUT, CALL_1, RESULT_1, CALL_3, RESULT_3],
+            vec![TURN_INPUT, CALL_1, RESULT_1, CALL_3, RESULT_3, API_ERROR],
+        ] {
+            assert_eq!(
+                check(&tail, &logged, &attempt),
+                Ok(RefusedCopy::Refusal),
+                "{tail:?}"
+            );
+        }
+    }
+
+    const RESULT_3: &str = r#"{"type":"user","uuid":"u7","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-3","content":[{"type":"text","text":"out 3"}]}]}}"#;
+
+    // Given: a batch of two calls answered by one request
+    // When: the copy holds both results in either order, one entry each or together, or one only
+    // Then: each is accepted
+    #[test]
+    fn the_results_of_one_batch_may_be_written_in_any_order_and_one_by_one() {
+        let logged = vec![
+            Logged::User(vec![s_text("read it")]),
+            Logged::Assistant {
+                id: "msg_3".to_owned(),
+                blocks: vec![
+                    "tool_use:{\"id\":\"call-1\",\"input\":{\"path\":\"a\"},\"name\":\"read\"}"
+                        .to_owned(),
+                    "tool_use:{\"id\":\"call-2\",\"input\":{\"path\":\"b\"},\"name\":\"read\"}"
+                        .to_owned(),
+                ],
+            },
+        ];
+        let attempt = vec![
+            s_result("call-1", &["out"], false),
+            s_result("call-2", &["out 2"], false),
+        ];
+        let together = r#"{"type":"user","uuid":"u8","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":[{"type":"text","text":"out 2"}]},{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"out"}]}]}}"#;
+        let turn = [TURN_INPUT, CALLS_1_AND_2[0], CALLS_1_AND_2[1]];
+        for tail in [
+            vec![RESULT_1, RESULT_2],
+            vec![RESULT_2, RESULT_1],
+            vec![together],
+            vec![RESULT_2],
+            vec![RESULT_1, RESULT_2, API_ERROR],
+        ] {
+            let lines: Vec<&str> = turn.iter().chain(tail.iter()).copied().collect();
+            assert_eq!(
+                check(&lines, &logged, &attempt),
+                Ok(RefusedCopy::Refusal),
+                "{tail:?}"
+            );
+        }
+    }
+
+    // Given: a copy that differs from the host's records at the end, or inside the open turn
+    // When: it is checked
+    // Then: each difference is refused for its own reason
+    #[test]
+    fn a_copy_that_the_hosts_records_do_not_explain_is_refused_for_its_own_reason() {
+        use Unexplained::*;
+        let swapped =
+            r#"{"type":"user","uuid":"u3","message":{"role":"user","content":"another input"}}"#;
+        let (logged, attempt) = new_turn();
+        for (tail, want) in [
+            (vec![API_ERROR], NoInput),
+            (vec![swapped], AttemptDiffers),
+            (vec![REFUSED_INPUT, MODEL_ANSWER], ModelOutput),
+            (vec![REFUSED_INPUT, CALL_3], ToolCall),
+            (vec![REFUSED_INPUT, API_ERROR, REFUSED_INPUT], AfterRefusal),
+            (vec![REFUSED_INPUT, API_ERROR, API_ERROR], AfterRefusal),
+            (vec![MODEL_ANSWER], ModelOutput),
+        ] {
+            assert_eq!(
+                check(&tail, &logged, &attempt),
                 Err(RefusedCopyFault::Unexplained(want)),
                 "{tail:?}"
             );
         }
-        let odd = r#"{"type":"user","uuid":"u7","message":{"role":"user","content":[{"type":"thinking","thinking":"x"}]}}"#;
-        assert_eq!(
-            refused_copy(&[odd]),
-            Err(RefusedCopyFault::Unexplained(Input))
+        let (logged, attempt) = open_batch();
+        let turn = [TURN_INPUT, CALL_1];
+        fn with<'a>(turn: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+            turn.iter().chain(extra.iter()).copied().collect()
+        }
+        let other_body = RESULT_1.replace("\"out\"", "\"changed\"");
+        let error_flag = RESULT_1.replace(
+            "\"tool_use_id\":\"call-1\"",
+            "\"tool_use_id\":\"call-1\",\"is_error\":true",
         );
-        let empty = r#"{"type":"user","uuid":"u8","message":{"role":"user","content":[]}}"#;
-        assert_eq!(
-            refused_copy(&[empty]),
-            Err(RefusedCopyFault::Unexplained(Input))
+        let extra_text = RESULT_1.replace("}]}}", "},{\"type\":\"text\",\"text\":\"extra\"}]}}");
+        let other_call = RESULT_1.replace("call-1", "call-9");
+        let twice = [RESULT_1, RESULT_1];
+        let image = RESULT_1.replace(
+            "{\"type\":\"text\",\"text\":\"out\"}",
+            "{\"type\":\"image\",\"source\":{}}",
         );
-        let flagged_call = MODEL_CALL.replace(
-            "\"uuid\":\"a7\"",
-            "\"uuid\":\"a7\",\"isApiErrorMessage\":true",
-        );
+        for (tail, want) in [
+            (vec![other_body.as_str()], AttemptDiffers),
+            (vec![error_flag.as_str()], AttemptDiffers),
+            (vec![extra_text.as_str()], AttemptDiffers),
+            (vec![other_call.as_str()], Result),
+            (twice.to_vec(), Result),
+            (vec![image.as_str()], Input),
+            (vec![RESULT_1, MODEL_ANSWER], ModelOutput),
+            (vec![RESULT_1, CALL_3], ToolCall),
+        ] {
+            assert_eq!(
+                check(&with(&turn, &tail), &logged, &attempt),
+                Err(RefusedCopyFault::Unexplained(want)),
+                "{tail:?}"
+            );
+        }
+        // Inside the open turn: an earlier input or answer that is not what the host sent, one
+        // missing, one added.
+        let other_turn_input = TURN_INPUT.replace("read it", "read that");
+        let other_call_args = CALL_1.replace("\"a\"", "\"z\"");
+        let other_msg = CALL_1.replace("msg_3", "msg_9");
+        for (lines, index) in [
+            (vec![other_turn_input.as_str(), CALL_1, RESULT_1], 0),
+            (vec![TURN_INPUT, other_call_args.as_str(), RESULT_1], 1),
+            (vec![TURN_INPUT, other_msg.as_str(), RESULT_1], 1),
+            (vec![TURN_INPUT], 1),
+            (vec![CALL_1, RESULT_1], 0),
+        ] {
+            assert_eq!(
+                check(&lines, &logged, &attempt),
+                Err(RefusedCopyFault::TurnDiffers { index }),
+                "{lines:?}"
+            );
+        }
+        // A first-step answer that was changed, and an added entry, in a turn of two steps.
+        let (logged, attempt) = after_one_result();
+        let other_result = RESULT_1.replace("\"out\"", "\"changed\"");
+        for lines in [
+            vec![TURN_INPUT, CALL_1, other_result.as_str(), CALL_3, RESULT_3],
+            vec![TURN_INPUT, CALL_1, CALL_3, RESULT_3],
+        ] {
+            assert!(
+                matches!(
+                    check(&lines, &logged, &attempt),
+                    Err(RefusedCopyFault::TurnDiffers { .. })
+                ),
+                "{lines:?}"
+            );
+        }
+        let swapped_attempt = RESULT_3.replace("\"out 3\"", "\"out 4\"");
         assert_eq!(
-            refused_copy(&[REFUSED_INPUT, &flagged_call]),
-            Err(RefusedCopyFault::Unexplained(ModelOutput))
+            check(
+                &[
+                    TURN_INPUT,
+                    CALL_1,
+                    RESULT_1,
+                    CALL_3,
+                    swapped_attempt.as_str()
+                ],
+                &logged,
+                &attempt
+            ),
+            Err(RefusedCopyFault::Unexplained(AttemptDiffers))
         );
     }
 
     // Given: a copy whose confirmed part was changed, cut short, damaged or is not there.
     // When: it is checked against the confirmed position.
-    // Then: it is refused, even when a refusal's entries follow.
+    // Then: it is refused, even when what the host sent and the refusal's entries follow.
     #[test]
     fn a_tampered_shortened_unreadable_or_missing_copy_is_refused() {
-        let baseline = refused_baseline();
-        let open = ["call-1".to_owned()];
-        let check = |lines: &[&str]| {
-            let copy = copy_with(lines);
-            check_refused_copy(copy.path(), "s", &baseline, &open)
-        };
+        let (logged, attempt) = new_turn();
+        let baseline = base();
         let altered = ASSISTANT_2_TEXT.replace("first block", "other block");
         for lines in [
             vec![USER_1, ASSISTANT_1, USER_2, &altered],
@@ -3470,33 +3843,36 @@ mod tests {
             ],
             vec![USER_1, ASSISTANT_1, REFUSED_INPUT, ASSISTANT_2_TEXT],
         ] {
+            let copy = copy_with(&lines);
+            let verdict = check_refused_copy(copy.path(), "s", &baseline, &logged, &attempt);
             assert!(
-                matches!(
-                    check(&lines),
-                    Err(RefusedCopyFault::ConfirmedPartDiffers(_))
-                ),
-                "{lines:?}: {:?}",
-                check(&lines)
+                matches!(verdict, Err(RefusedCopyFault::ConfirmedPartDiffers(_))),
+                "{lines:?}: {verdict:?}"
             );
         }
+        let short = copy_with(&[USER_1, ASSISTANT_1, USER_2]);
         assert_eq!(
-            check(&[USER_1, ASSISTANT_1, USER_2]),
+            check_refused_copy(short.path(), "s", &baseline, &logged, &attempt),
             Err(RefusedCopyFault::Shorter)
         );
         let cut = &ASSISTANT_2_TEXT[..ASSISTANT_2_TEXT.len() - 9];
-        assert!(matches!(
-            check(&[USER_1, ASSISTANT_1, USER_2, cut]),
-            Err(RefusedCopyFault::NotJson { line: 4, .. })
-        ));
+        let torn = copy_with(&[USER_1, ASSISTANT_1, USER_2, cut]);
+        assert_eq!(
+            check_refused_copy(torn.path(), "s", &baseline, &logged, &attempt),
+            Err(RefusedCopyFault::NotJson {
+                line: 4,
+                category: serde_json::error::Category::Eof
+            })
+        );
         let nothing = tempfile::tempdir().unwrap();
         assert_eq!(
-            check_refused_copy(nothing.path(), "s", &baseline, &open),
+            check_refused_copy(nothing.path(), "s", &baseline, &logged, &attempt),
             Err(RefusedCopyFault::Missing)
         );
         let blocked = tempfile::tempdir().unwrap();
         std::fs::write(blocked.path().join("projects"), b"not a directory").unwrap();
         assert!(matches!(
-            check_refused_copy(blocked.path(), "s", &baseline, &open),
+            check_refused_copy(blocked.path(), "s", &baseline, &logged, &attempt),
             Err(RefusedCopyFault::Missing | RefusedCopyFault::Unreadable(_))
         ));
     }

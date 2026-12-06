@@ -917,15 +917,36 @@ fn expected_after_b(b_input: &str, call: Option<&str>, inputs: &[&str]) -> Vec<V
     out
 }
 
-/// What is done to the SDK's copy of the session before its next request is refused.
-#[derive(Clone, Copy)]
+/// What is done to the SDK's copy of the session around the request that is refused with a 429.
+#[derive(Clone, Copy, Debug)]
 pub enum Tamper {
-    /// An answer of the confirmed part is changed.
+    /// Before the request: an answer of the confirmed part is changed.
     ConfirmedPart,
-    /// A line is not JSON.
+    /// Before the request: a line is not JSON.
     Unreadable,
-    /// An answer of the model the host never confirmed follows the confirmed part.
+    /// Before the request: an answer of the model the host never confirmed follows.
     Unexplained,
+    /// While the request is held (its input is in the copy, the refusal is not): the text of the
+    /// new input the request carries is replaced.
+    SwappedInput,
+    /// Likewise, on the request that carries a tool result back: the result's text is replaced.
+    SwappedResult,
+    /// Likewise, on that request: the turn's own earlier input (a step the host completed).
+    EarlierStepOfTheTurn,
+}
+
+impl Tamper {
+    /// Whether the request refused is the one that carries a tool result back.
+    fn on_results(self) -> bool {
+        matches!(self, Self::SwappedResult | Self::EarlierStepOfTheTurn)
+    }
+
+    fn while_held(self) -> bool {
+        matches!(
+            self,
+            Self::SwappedInput | Self::SwappedResult | Self::EarlierStepOfTheTurn
+        )
+    }
 }
 
 fn transcript_of(copy: &std::path::Path, session: &str) -> std::path::PathBuf {
@@ -937,11 +958,11 @@ fn transcript_of(copy: &std::path::Path, session: &str) -> std::path::PathBuf {
         .expect("the session's transcript copy exists")
 }
 
-/// The next request of the run is refused with a 429 after its copy was changed in a way the
-/// refusal does not explain. The host does not take the copy for the confirmed position and
-/// does not replace the history on it: nothing is summarized, nothing reaches the next member,
-/// and the run is stopped with its reason. (The copy itself is the one thing changed; the host's
-/// record is what it was.)
+/// The refused request's own copy is changed in a way the host's records of what it sent and
+/// received do not explain, before or while the request is refused with a 429. The host does not
+/// take the copy for the one its records describe and does not replace the history on it:
+/// nothing is summarized, nothing reaches the next member, no call is run again, and the run is
+/// stopped with its reason. (The copy is the one thing changed; the host's record is what it was.)
 pub async fn product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
     tamper: Tamper,
 ) {
@@ -950,24 +971,14 @@ pub async fn product_member_summary_refused_for_a_copy_the_refusal_does_not_expl
     let mut audit = rig.bus.subscribe();
     let run = chain_chat(&rig, "sdk-member-summary-tampered");
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    turn(
-        &rig,
-        &mut events,
-        run,
-        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
-    )
-    .await;
+    let read_it = format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#);
+    if !tamper.on_results() {
+        turn(&rig, &mut events, run, &read_it).await;
+    }
     let copy = rig.copy_of(run).unwrap();
     let session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     let path = transcript_of(&copy, &session);
-    let text = std::fs::read_to_string(&path).unwrap();
-    let last_answer = text
-        .lines()
-        .rev()
-        .find(|line| line.contains("\"type\":\"assistant\""))
-        .expect("the copy holds an answer")
-        .to_owned();
-    let changed = match tamper {
+    let before_request = |text: &str| match tamper {
         Tamper::ConfirmedPart => {
             assert!(text.contains("Mock reply to message 1"));
             text.replacen(
@@ -978,24 +989,67 @@ pub async fn product_member_summary_refused_for_a_copy_the_refusal_does_not_expl
         }
         Tamper::Unreadable => format!("{text}\n{{\"type\":\"user\", not json"),
         Tamper::Unexplained => {
-            let mut entry: Value = serde_json::from_str(&last_answer).unwrap();
+            let last_answer = text
+                .lines()
+                .rev()
+                .find(|line| line.contains("\"type\":\"assistant\""))
+                .expect("the copy holds an answer");
+            let mut entry: Value = serde_json::from_str(last_answer).unwrap();
             entry["uuid"] = json!("unconfirmed-answer");
             entry["message"]["id"] = json!("msg_unconfirmed");
             entry["message"]["content"] =
                 json!([{"type": "text", "text": "an answer nobody confirmed"}]);
             format!("{text}\n{entry}\n")
         }
+        _ => text.to_owned(),
     };
-    std::fs::write(&path, changed).unwrap();
+    if !tamper.while_held() {
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, before_request(&text)).unwrap();
+    }
     let before = rig.mock.requests();
     let raw_before = stored_messages(&rig, run);
     let _ = audit.drain_pending_snapshot_counting_lag();
 
-    rig.mock.rate_limit_response(before.len() + 1);
-    rig.runtime
-        .send_message(run, "third question".into())
-        .unwrap();
-    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+    let (input, refused_ordinal) = if tamper.on_results() {
+        (read_it.as_str(), before.len() + 2)
+    } else {
+        ("third question", before.len() + 1)
+    };
+    rig.mock.rate_limit_response(refused_ordinal);
+    if tamper.while_held() {
+        rig.mock.hold_response(refused_ordinal);
+    }
+    rig.runtime.send_message(run, input.into()).unwrap();
+    if tamper.while_held() {
+        rig.mock.wait_requests(refused_ordinal).await;
+        let started = std::time::Instant::now();
+        let (from, to) = match tamper {
+            Tamper::SwappedInput => ("third question", "third question (swapped)"),
+            Tamper::SwappedResult => ("contents of a.txt", "contents of b.txt"),
+            _ => ("read it ", "read that "),
+        };
+        let text = loop {
+            let text = std::fs::read_to_string(&path).unwrap();
+            if text.contains(from) || started.elapsed().as_secs() > 15 {
+                break text;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            text.contains(from),
+            "the copy holds the text that is replaced"
+        );
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+        rig.mock.release();
+    }
+    // The run ends in Error. A run that was summarized instead goes on and waits for its next
+    // input, which is the failure this reports (never a hang).
+    assert_eq!(
+        next_settled_phase(&mut events, run).await,
+        AgentRunPhase::Error,
+        "the run was not refused"
+    );
 
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
@@ -1013,7 +1067,10 @@ pub async fn product_member_summary_refused_for_a_copy_the_refusal_does_not_expl
         .expect("the run ended with a reason");
     let needle = match tamper {
         Tamper::Unreadable => "cannot be read",
-        Tamper::ConfirmedPart | Tamper::Unexplained => "is not the one the host confirmed",
+        Tamper::SwappedResult | Tamper::EarlierStepOfTheTurn => {
+            "no summary continuation is connected"
+        }
+        _ => "is not the one the host confirmed",
     };
     assert!(reason.contains(needle), "{reason}");
     assert!(reason.contains("Recovery:"), "{reason}");
@@ -1040,10 +1097,41 @@ pub async fn product_member_summary_refused_for_a_copy_the_refusal_does_not_expl
         raw_before[..]
     );
     let requests = rig.mock.requests();
-    assert_eq!(requests.len(), before.len() + 1, "only the refused request");
+    assert_eq!(
+        requests.len(),
+        refused_ordinal,
+        "nothing was sent after the refused request"
+    );
     assert!(requests.iter().all(|request| request.model == MODEL));
-    assert_eq!(tool_started(&seen), Vec::<String>::new());
+    assert_eq!(
+        tool_started(&seen).len(),
+        usize::from(tamper.on_results()),
+        "the call of the turn ran once and was not run again"
+    );
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// The phase the run settles in after an input: waiting for the next one, or ended.
+async fn next_settled_phase(events: &mut event_bus::EventReceiver, run: RunId) -> AgentRunPhase {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+            && matches!(
+                to,
+                AgentRunPhase::Waiting
+                    | AgentRunPhase::Done
+                    | AgentRunPhase::Error
+                    | AgentRunPhase::Stopped
+            )
+        {
+            return *to;
+        }
+    }
 }

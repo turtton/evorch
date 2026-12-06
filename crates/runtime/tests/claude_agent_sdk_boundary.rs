@@ -1316,3 +1316,29 @@ async fn host_role_chain_member_summary_is_refused_when_the_copy_holds_an_unconf
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_input_in_the_copy_is_not_the_one_sent()
+{
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::SwappedInput,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_the_result_in_the_copy_is_not_the_one_sent()
+{
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::SwappedResult,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_is_refused_when_an_earlier_step_of_the_turn_was_changed() {
+    boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
+        boundary_member_summary::Tamper::EarlierStepOfTheTurn,
+    )
+    .await;
+}
