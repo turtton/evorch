@@ -133,16 +133,18 @@ impl Harness {
         self.area.wait_operation(&id).await.unwrap()
     }
 
-    fn store_token(&self) {
-        let (_, account) = crate::discord::target::planned_names(
-            &std::fs::canonicalize(self.fixture.root()).unwrap(),
-        );
+    /// The token is stored the way the form stores it, so the core knows the value is the project's.
+    async fn store_token(&self) {
+        let (proof, _lease) = local_proof();
         self.fixture
-            .keyring
-            .entries
-            .lock()
-            .unwrap()
-            .insert(account, TOKEN.into());
+            .editor
+            .store(
+                &self.fixture.root(),
+                sandbox::Secret::from(TOKEN.to_owned()),
+                &proof,
+            )
+            .await
+            .expect("the token is stored");
     }
 }
 
@@ -167,7 +169,7 @@ const BEFORE: &str = "# my settings\n[metrics]\nretention_days = 3 # keep\n";
 async fn a_first_save_names_the_bot_and_adds_a_turned_off_binding() {
     let mut harness = Harness::new();
     std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
-    harness.store_token();
+    harness.store_token().await;
     let view = harness
         .area
         .project_discord_settings(&harness.fixture.root())
@@ -204,8 +206,8 @@ async fn a_first_save_names_the_bot_and_adds_a_turned_off_binding() {
     assert_eq!((shown.bot_user_id.as_str(), shown.enabled), (BOT, false));
     assert_eq!(
         harness.fixture.keyring.writes(),
-        0,
-        "a save never writes the keyring"
+        1,
+        "only the token's own store wrote; a save never writes the keyring"
     );
 }
 
@@ -227,7 +229,7 @@ async fn a_first_save_without_a_usable_token_or_with_a_forbidden_choice_writes_n
     assert_eq!(failed(&missing), ErrorCode::StorageUnavailable);
     assert!(missing.message.unwrap().contains("store one first"));
 
-    harness.store_token();
+    harness.store_token().await;
     let mut auto = harness.save(&revision);
     auto.auto_reply = true;
     let refused = harness
@@ -261,7 +263,8 @@ async fn a_first_save_without_a_usable_token_or_with_a_forbidden_choice_writes_n
 async fn a_slow_bot_check_does_not_hold_up_other_saves_and_a_moved_revision_ends_stale() {
     let mut harness = Harness::new();
     std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
-    harness.store_token();
+    harness.store_token().await;
+    let seen = harness.fixture.counts();
     let revision = harness.revision();
     harness.fixture.identity.gate();
     let save = harness.save(&revision);
@@ -293,6 +296,12 @@ async fn a_slow_bot_check_does_not_hold_up_other_saves_and_a_moved_revision_ends
     assert_eq!(
         harness.fixture.config_text(),
         format!("{BEFORE}# changed meanwhile\n")
+    );
+    // The first save opened the keyring once, read the token once and asked Discord once, and
+    // wrote nothing to the keyring.
+    assert_eq!(
+        harness.fixture.counts(),
+        (seen.0 + 1, seen.1 + 1, seen.2 + 1, seen.3)
     );
 }
 
@@ -356,7 +365,7 @@ async fn saving_an_existing_binding_changes_its_keys_only_and_a_repeat_is_a_no_o
 #[tokio::test]
 async fn turning_on_needs_the_disclosure_and_turning_off_needs_nothing() {
     let mut harness = Harness::new();
-    harness.store_token();
+    harness.store_token().await;
     let revision = harness.revision();
     let mut save = harness.save(&revision);
     save.content_disclosure_confirmed = false;
@@ -507,7 +516,8 @@ async fn an_include_that_appears_while_editing_makes_the_save_read_only() {
 #[tokio::test]
 async fn only_a_live_verified_local_human_can_write_the_form() {
     let mut harness = Harness::new();
-    harness.store_token();
+    harness.store_token().await;
+    let asked = harness.fixture.identity.calls.load(Ordering::SeqCst);
     let revision = harness.revision();
     let (proof, lease) = local_proof();
     lease.revoke();
@@ -519,7 +529,7 @@ async fn only_a_live_verified_local_human_can_write_the_form() {
         assert_eq!(failed(&done), ErrorCode::PermissionDenied);
     }
     assert!(harness.fixture.config_text().is_empty());
-    assert_eq!(harness.fixture.identity.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.fixture.identity.calls.load(Ordering::SeqCst), asked);
 }
 
 // Given: a connection that lapses after the form was checked, while the save waits for Discord
@@ -528,7 +538,8 @@ async fn only_a_live_verified_local_human_can_write_the_form() {
 #[tokio::test]
 async fn a_connection_that_lapses_while_the_bot_is_checked_writes_nothing() {
     let mut harness = Harness::new();
-    harness.store_token();
+    harness.store_token().await;
+    let seen = harness.fixture.counts();
     let revision = harness.revision();
     harness.fixture.identity.gate();
     let (proof, lease) = local_proof();
@@ -549,6 +560,10 @@ async fn a_connection_that_lapses_while_the_bot_is_checked_writes_nothing() {
     let done = harness.area.wait_operation(&id).await.unwrap();
     assert_eq!(failed(&done), ErrorCode::PermissionDenied);
     assert!(harness.fixture.config_text().is_empty());
+    assert_eq!(
+        harness.fixture.counts(),
+        (seen.0 + 1, seen.1 + 1, seen.2 + 1, seen.3)
+    );
 }
 
 // Given: another project's binding that already uses the channel
@@ -560,7 +575,7 @@ async fn a_channel_another_binding_uses_is_refused_by_the_configuration() {
     let other = tempfile::tempdir().unwrap();
     let before = binding_text(other.path(), "theirs", "their-bot", BOT, "thread-9", "200");
     std::fs::write(harness.fixture.config_file(), &before).unwrap();
-    harness.store_token();
+    harness.store_token().await;
     let revision = harness.revision();
     let save = harness.save(&revision);
     let done = harness
@@ -579,7 +594,7 @@ async fn a_channel_another_binding_uses_is_refused_by_the_configuration() {
 #[tokio::test]
 async fn two_windows_quoting_one_revision_end_as_one_save_and_one_stale() {
     let mut harness = Harness::new();
-    harness.store_token();
+    harness.store_token().await;
     let revision = harness.revision();
     let first = harness.save(&revision);
     let second = harness.save(&revision);
@@ -631,4 +646,36 @@ async fn a_core_without_the_editor_has_no_form() {
             .project_discord_settings(&harness.fixture.root())
             .is_none()
     );
+}
+
+// Given: a value this core did not store under the account a new binding would get
+// When: the first save is made
+// Then: the value is neither read into Discord nor kept as the binding's token: nothing is sent,
+//       the file is as it was, and the refusal says to check it with the OS's keyring tool
+#[tokio::test]
+async fn a_first_save_does_not_send_a_value_of_unknown_origin_to_discord() {
+    let mut harness = Harness::new();
+    let (_, account) = crate::discord::target::planned_names(
+        &std::fs::canonicalize(harness.fixture.root()).unwrap(),
+    );
+    harness
+        .fixture
+        .keyring
+        .entries
+        .lock()
+        .unwrap()
+        .insert(account, TOKEN.into());
+    let revision = harness.revision();
+    let save = harness.save(&revision);
+    let refused = harness
+        .run(
+            SettingsCommand::SaveProjectDiscordSettings(save),
+            Some(harness.proof()),
+        )
+        .await;
+    assert_eq!(failed(&refused), ErrorCode::InvalidRequest);
+    assert!(refused.message.unwrap().contains("keyring tool"));
+    assert_eq!(harness.fixture.identity.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.fixture.keyring.writes(), 0);
+    assert!(harness.fixture.config_text().is_empty());
 }

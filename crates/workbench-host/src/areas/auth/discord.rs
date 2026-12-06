@@ -43,6 +43,7 @@ pub(super) enum DiscordWork {
     Refresh {
         project: ProjectId,
         root: PathBuf,
+        proof: VerifiedLocal,
     },
 }
 
@@ -121,6 +122,7 @@ impl AuthArea {
                 Work::Discord(DiscordWork::Refresh {
                     root,
                     project: refresh.project,
+                    proof,
                 }),
             ),
             _ => Err(error(
@@ -192,7 +194,11 @@ impl Inner {
                 account,
                 proof,
             } => (project, editor.remove(&root, &account, &proof).await),
-            DiscordWork::Refresh { project, root } => (project, editor.refresh(&root).await),
+            DiscordWork::Refresh {
+                project,
+                root,
+                proof,
+            } => (project, editor.refresh(&root, &proof).await),
         };
         // What the core knows may have changed whether or not the operation did what it was
         // asked, so the client reads it again either way.

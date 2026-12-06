@@ -85,6 +85,8 @@ struct Core {
     fail_store: Option<&'static str>,
     /// The configuration changes under the form between the two saves of Resume.
     bump_before_enable: bool,
+    /// The configuration changes between the first save of Resume and the read that follows it.
+    bump_before_read: bool,
     /// An end event reaches the feature before the reply that names its operation.
     end_first: bool,
 }
@@ -108,6 +110,7 @@ impl Core {
             refreshes: 0,
             fail_store: None,
             bump_before_enable: false,
+            bump_before_read: false,
             end_first: false,
         }
     }
@@ -143,7 +146,7 @@ impl Core {
         let view = |state| SettingsOperationView {
             operation: operation(id, state),
             kind,
-            revision: None,
+            revision: matches!(state, OperationState::Ready).then(|| revision(self.rev)),
             message: message.map(str::to_owned),
         };
         let reply = |view| {
@@ -201,15 +204,22 @@ impl Core {
             ),
             FeatureRequest::Query(Query::Settings(SettingsQuery::GetProjectDiscordSettings {
                 project,
-            })) => screen.feature.on_reply(
-                tag,
-                FeatureReply::Query(Ok(QueryReply::Settings(
-                    SettingsReply::ProjectDiscordSettings(Box::new(ProjectDiscordSettingsReply {
-                        project,
-                        view: (!self.unreadable).then(|| self.view()),
-                    })),
-                ))),
-            ),
+            })) => {
+                if std::mem::take(&mut self.bump_before_read) {
+                    self.rev += 1;
+                }
+                screen.feature.on_reply(
+                    tag,
+                    FeatureReply::Query(Ok(QueryReply::Settings(
+                        SettingsReply::ProjectDiscordSettings(Box::new(
+                            ProjectDiscordSettingsReply {
+                                project,
+                                view: (!self.unreadable).then(|| self.view()),
+                            },
+                        )),
+                    ))),
+                );
+            }
             FeatureRequest::Query(Query::Auth(AuthQuery::GetProjectDiscordCredential {
                 project,
             })) => screen.feature.on_reply(
@@ -874,6 +884,29 @@ fn a_resume_whose_second_save_is_stale_stops_and_shows_the_current_value() {
     assert_eq!(enabled, Some(egui::accesskit::Toggled::False));
 }
 
+// Given: a resume whose first save (Enabled off) was written
+// When: the configuration changes before the read that precedes the second save
+// Then: Enabled is not turned on over a configuration the person did not look at: nothing is
+//       sent, the form says so and shows what is saved
+#[test]
+fn a_resume_does_not_turn_enabled_on_over_a_configuration_that_moved_after_the_off_save() {
+    let mut core = Core::with_binding(true, true);
+    core.status = stopped();
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Resume replies…");
+    press(&mut harness, "Resume replies");
+    harness.run_steps(2);
+    let first = std::mem::take(&mut harness.state_mut().frame.actions);
+    for action in first {
+        core.answer(harness.state_mut(), action);
+    }
+    core.bump_before_read = true;
+    serve(&mut harness, &mut core);
+    assert_eq!(core.enabled, [false], "Enabled was never turned on");
+    harness.get_by_label_contains("settings changed after Enabled was turned off");
+    assert!(!harness.state().feature.discord_busy("p"));
+}
+
 // Given: a resume whose first save ended and whose read has not answered yet
 // When: the connection is replaced
 // Then: the late read of the old connection does not send the second save
@@ -1346,5 +1379,120 @@ fn another_projects_dialog_shows_its_own_form() {
         text_value(&harness, "Channel ID"),
         "222",
         "the draft did not come back"
+    );
+}
+
+/// Focuses the token field and asks for an undo, then for a redo, the way a person who sees an
+/// empty field after a reconnect might; the field is checked after each.
+fn undo_and_redo_leave_the_token_field_empty(
+    harness: &mut egui_kittest::Harness<'static, Screen>,
+    how: &str,
+) {
+    edit(harness, "Bot token").click();
+    harness.run_steps(5);
+    let gone = |harness: &egui_kittest::Harness<'static, Screen>, step: &str| {
+        assert_eq!(
+            harness.state().feature.discord_form.token_text(),
+            "",
+            "{how}: after {step}"
+        );
+        assert_eq!(text_value(harness, "Bot token"), "", "{how}: after {step}");
+        assert!(
+            !screen_text(harness).contains(MARKER),
+            "{how}: after {step}"
+        );
+    };
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run_steps(3);
+    gone(harness, "undo");
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    harness.run_steps(3);
+    gone(harness, "redo");
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+    harness.run_steps(3);
+    gone(harness, "redo (ctrl-y)");
+}
+
+// Given: a token typed into the field, which the text field keeps an undo history of
+// When: the connection goes, a new connection starts, or the dialog is left for another project
+//       and come back, and then undo and redo are asked for in the field
+// Then: the field stays empty and the token is nowhere on the screen or in the draft
+#[test]
+fn undo_cannot_bring_a_typed_token_back_after_a_reconnect_or_a_project_switch() {
+    for how in ["disconnected", "reset", "other project"] {
+        let mut core = Core::with_binding(false, true);
+        core.credential = DiscordTokenState::Missing;
+        let mut harness = opened(&mut core);
+        type_into(&mut harness, "Bot token", &token_of("333"));
+        // The text field keeps an undo point only once its text has been still for a while.
+        harness.run_steps(200);
+        // A second edit, so that the history holds more than the first state.
+        type_into(&mut harness, "Bot token", &token_of("444"));
+        harness.run_steps(200);
+        match how {
+            "disconnected" => harness.state_mut().feature.disconnected(),
+            "reset" => {
+                harness.state_mut().feature.reset();
+                give_access(harness.state_mut());
+            }
+            _ => {
+                harness.state_mut().feature.dialog =
+                    Some(Dialog::Settings(ProjectId::new("q").unwrap()));
+                harness.run_steps(3);
+                harness.state_mut().feature.dialog =
+                    Some(Dialog::Settings(ProjectId::new("p").unwrap()));
+            }
+        }
+        serve(&mut harness, &mut core);
+        assert_eq!(
+            text_value(&harness, "Bot token"),
+            "",
+            "{how}: empty after it"
+        );
+        undo_and_redo_leave_the_token_field_empty(&mut harness, how);
+    }
+}
+
+// Given: the settings of a project with a typed token and the form
+// When: the Config file link of the form is pressed
+// Then: the modal closes by its one close branch (the token and its field state are gone), the
+//       Config file screen is asked for, and the screen behind the modal can be used at once
+#[test]
+fn the_config_file_link_closes_the_modal_and_leaves_the_screen_usable() {
+    let mut core = Core::with_binding(false, true);
+    core.credential = DiscordTokenState::Missing;
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Edit in Config file");
+    assert!(matches!(
+        harness.state().frame.settings.as_slice(),
+        [crate::core_client::features::settings::SettingsIntent::ConfigFile]
+    ));
+    assert!(
+        harness.state().feature.dialog.is_none(),
+        "the modal is closed"
+    );
+    serve(&mut harness, &mut core);
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    assert!(!screen_text(&harness).contains(MARKER));
+    // The modal's backdrop no longer takes the click: the sidebar behind it answers.
+    harness
+        .get_all_by_label("Project settings")
+        .next()
+        .expect("the sidebar's settings button")
+        .click();
+    harness.run_steps(5);
+    assert!(
+        matches!(&harness.state().feature.dialog, Some(Dialog::Settings(_))),
+        "the screen behind the modal is operable"
+    );
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        text_value(&harness, "Bot token"),
+        "",
+        "and the reopened form starts empty"
     );
 }

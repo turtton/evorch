@@ -111,7 +111,7 @@ impl SettingsArea {
             definition,
             binding,
             account: target.account.clone(),
-            account_shared: target.account_shared,
+            account_shared: target.account_shared || editor.foreign(&target),
         })
     }
 }
@@ -155,7 +155,10 @@ impl Inner {
                         "automatic replies can be turned on once the binding is saved",
                     ));
                 }
-                editor.resolve_bot(&target).await.map_err(Failure::from)?
+                editor
+                    .resolve_bot(&target, &proof)
+                    .await
+                    .map_err(Failure::from)?
             }
         };
         let ids =

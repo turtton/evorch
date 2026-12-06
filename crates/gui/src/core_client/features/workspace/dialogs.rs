@@ -18,6 +18,9 @@ const PATH_LABEL: &str = "Project path";
 impl WorkspaceFeature {
     /// Draws the open modal, if any. Called only on a visible pass.
     pub(super) fn draw_dialog(&mut self, ctx: &egui::Context, requests: &mut Requests) {
+        for project in self.discord_form.take_scrub() {
+            discord_form::forget_token(ctx, &project);
+        }
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
@@ -285,6 +288,11 @@ fn settings(
         discord::CardAction::None => {}
     }
     discord_form::draw(ui, editor, project, requests);
+    // The Config file is a screen of its own: leaving through the one close branch drops the
+    // typed token, the field's state and the scroll offset, and the modal is not left over it.
+    if requests.config_file {
+        *close = true;
+    }
     false
 }
 

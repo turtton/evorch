@@ -29,6 +29,11 @@ pub(crate) struct FakeKeyring {
     pub(crate) sets: AtomicUsize,
     pub(crate) deletes: AtomicUsize,
     pub(crate) gets: AtomicUsize,
+    pub(crate) opens: AtomicUsize,
+    /// Makes the next read tell the test it is in (first sender) and wait for it to go on (the
+    /// receiver), the way a keyring that asks the person does.
+    pub(crate) hold_get:
+        Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Fails opening, as a locked or missing keyring does.
     pub(crate) open_failure: Mutex<Option<CredentialFailure>>,
 }
@@ -57,6 +62,7 @@ impl FakeKeyring {
         Arc::new(move || {
             let keyring = keyring.clone();
             Box::pin(async move {
+                keyring.opens.fetch_add(1, Ordering::SeqCst);
                 if let Some(failure) = *keyring.open_failure.lock().unwrap() {
                     return Err(failure);
                 }
@@ -69,6 +75,10 @@ impl FakeKeyring {
 impl CredentialStore for FakeKeyring {
     fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, release)) = self.hold_get.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
         Ok(self.value(key).map(Secret::from))
     }
     fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
@@ -219,4 +229,29 @@ pub(crate) fn local_proof() -> (VerifiedLocal, workbench_authority::test_support
     let proof = crate::issue_submission::verified_local(&IngressContext::new(person, authority))
         .expect("a verified local connection");
     (proof, lease)
+}
+
+impl FakeKeyring {
+    /// The next read waits inside the keyring: the first value says it is there, and sending on
+    /// the second lets it go on.
+    pub(crate) fn hold_next_get(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.hold_get.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
+
+impl Fixture {
+    /// How often the keyring was opened, read and written and Discord was asked, so far.
+    pub(crate) fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.keyring.opens.load(Ordering::SeqCst),
+            self.keyring.gets.load(Ordering::SeqCst),
+            self.identity.calls.load(Ordering::SeqCst),
+            self.keyring.writes(),
+        )
+    }
 }

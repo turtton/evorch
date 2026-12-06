@@ -132,6 +132,8 @@ struct Ended {
     message: Option<String>,
     /// The core could not say how it ended.
     unknown: bool,
+    /// The revision a settings save wrote.
+    revision: Option<SettingsRevision>,
 }
 
 impl Ended {
@@ -140,6 +142,7 @@ impl Ended {
             state: view.operation.state,
             message: view.message.clone(),
             unknown: false,
+            revision: view.revision.clone(),
         }
     }
 
@@ -148,6 +151,7 @@ impl Ended {
             state: view.operation.state,
             message: view.message.clone(),
             unknown: false,
+            revision: None,
         }
     }
 
@@ -159,6 +163,7 @@ impl Ended {
                     .into(),
             ),
             unknown: true,
+            revision: None,
         }
     }
 
@@ -252,6 +257,8 @@ enum Step {
 struct Resume {
     project: String,
     step: Step,
+    /// The revision the save of Enabled = off wrote: Enabled is turned on again only on top of it.
+    saved: Option<SettingsRevision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,15 +296,31 @@ pub(super) struct Editor {
     ended: BTreeMap<String, (Kind, Ended)>,
     resume: Option<Resume>,
     note: Option<Note>,
+    /// Projects whose token field kept its own undo history in the text field's state: it is
+    /// dropped on the next drawn frame, so that an undo cannot bring a typed token back.
+    scrub: Vec<String>,
 }
 
 impl Editor {
+    /// What still has to be dropped from the text field's state, and this dialog's own project.
+    fn forgotten(&mut self) -> Vec<String> {
+        let mut projects = std::mem::take(&mut self.scrub);
+        projects.extend(self.project.clone());
+        projects
+    }
+
+    /// The projects whose token field state is to be dropped now.
+    pub(super) fn take_scrub(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.scrub)
+    }
+
     /// The dialog opened (for `project`) or closed (`None`): everything typed is dropped.
     pub(super) fn switch(&mut self, project: Option<String>) {
         let opened = project.is_some();
         *self = Self {
             project,
             generation: self.generation + 1,
+            scrub: self.forgotten(),
             ops: std::mem::take(&mut self.ops),
             ended: std::mem::take(&mut self.ended),
             resume: self.resume.take(),
@@ -311,9 +334,11 @@ impl Editor {
     /// A new connection: nothing of the old core is kept, and an operation of it is learned
     /// about from what the core says now.
     pub(super) fn reset(&mut self) {
+        let scrub = self.forgotten();
         let project = self.project.take();
         let generation = self.generation;
         *self = Self::default();
+        self.scrub = scrub;
         self.generation = generation + 1;
         self.switch(project);
     }
@@ -321,6 +346,7 @@ impl Editor {
     /// The connection went: the token field is emptied now, whatever the dialog shows.
     pub(super) fn disconnected(&mut self) {
         self.token.clear();
+        self.scrub = self.forgotten();
         self.replacing = false;
         self.confirm_remove = false;
         self.confirm_resume = false;
@@ -562,12 +588,14 @@ impl WorkspaceFeature {
                     self.discord_form.resume = Some(Resume {
                         project: project.clone(),
                         step: Step::Off,
+                        saved: None,
                     });
                     self.send_enabled(&project, Kind::ResumeOff, false, view.revision.clone());
                 } else {
                     self.discord_form.resume = Some(Resume {
                         project: project.clone(),
                         step: Step::On,
+                        saved: None,
                     });
                     self.send_enabled(&project, Kind::ResumeOn, true, view.revision.clone());
                 }
@@ -629,6 +657,7 @@ impl WorkspaceFeature {
             },
             message: Some(message),
             unknown: false,
+            revision: None,
         };
         let _ = kind;
         self.discord_settle(id, ended);
@@ -756,6 +785,7 @@ impl WorkspaceFeature {
                 if ok {
                     if let Some(resume) = &mut self.discord_form.resume {
                         resume.step = Step::Reading;
+                        resume.saved = ended.revision.clone();
                     }
                     self.ask_resume_read(&op.project);
                 } else {
@@ -810,8 +840,17 @@ impl WorkspaceFeature {
         if !waiting {
             return;
         }
+        let saved = self
+            .discord_form
+            .resume
+            .as_ref()
+            .and_then(|resume| resume.saved.clone());
         let ready = view.filter(|view| {
-            view.definition == DiscordDefinition::MainFile
+            // Only on top of what the save of Enabled = off wrote: a configuration that moved since
+            // (another window, the file) is shown, not overwritten with an Enabled the person never
+            // looked at.
+            saved.as_ref().is_none_or(|saved| saved == &view.revision)
+                && view.definition == DiscordDefinition::MainFile
                 && view
                     .binding
                     .as_ref()
@@ -819,7 +858,7 @@ impl WorkspaceFeature {
         });
         let Some(view) = ready else {
             self.discord_form.resume = None;
-            let text = "Resume did not finish: Enabled is not off in config.toml any more, so it was not turned on again. The form shows what is saved now.".to_owned();
+            let text = "Resume did not finish: the settings changed after Enabled was turned off (or it is not off any more), so it was not turned on again. The form shows what is saved now.".to_owned();
             self.discord_form.settings_wanted = true;
             if self.discord_form.project.as_deref() == Some(project) {
                 self.discord_form.note = Some(Note { ok: false, text });
@@ -1333,7 +1372,7 @@ fn token_row(
     ui.label(section("BOT TOKEN"));
     if view.account_shared {
         ui.label(muted(format!(
-            "Not changed here: another binding or a provider uses the keyring account {}. Change that in the Config file or with your OS’s own keyring tool.",
+            "Not changed here: another binding or a provider uses the keyring account {}, or it holds a value that evorch did not store for this project. Check it with your OS’s own keyring tool, or change the account in the Config file.",
             view.account
         )));
         return;
