@@ -3297,23 +3297,18 @@ async fn another_version_never_covers_a_copy_that_is_altered_unreadable_or_a_rec
     let mode = |path: std::path::PathBuf, bits: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     };
-    let cases: Vec<(
-        Box<dyn Fn(&std::path::Path)>,
-        &str,
-        Box<dyn Fn(&std::path::Path)>,
-    )> = vec![
+    type Edit = Box<dyn Fn(&std::path::Path)>;
+    let cases: Vec<(Edit, Edit)> = vec![
         (
             Box::new(|copy| {
                 let path = transcript_of(copy);
                 let text = std::fs::read_to_string(&path).unwrap();
                 std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
             }),
-            "another version or account",
             Box::new(no_restore),
         ),
         (
             Box::new(move |copy| mode(transcript_of(copy), 0o000)),
-            "another version or account",
             Box::new(move |copy| {
                 if let Some(path) = find_transcript(copy) {
                     mode(path, 0o600);
@@ -3322,7 +3317,6 @@ async fn another_version_never_covers_a_copy_that_is_altered_unreadable_or_a_rec
         ),
         (
             Box::new(move |copy| mode(copy.join("config").join("projects"), 0o000)),
-            "another version or account",
             Box::new(move |copy| {
                 let projects = copy.join("config").join("projects");
                 if projects.exists() {
@@ -3330,14 +3324,11 @@ async fn another_version_never_covers_a_copy_that_is_altered_unreadable_or_a_rec
                 }
             }),
         ),
-        (
-            Box::new(lose_the_copy),
-            "another version or account",
-            Box::new(no_restore),
-        ),
+        (Box::new(lose_the_copy), Box::new(no_restore)),
     ];
-    for (damage, reason, restore) in cases {
-        assert_refused_restart(&both(damage), &["Recovery:", reason], &*restore).await;
+    for (damage, restore) in cases {
+        let reasons = ["Recovery:", "another version or account"];
+        assert_refused_restart(&both(damage), &reasons, &*restore).await;
     }
     for field in ["sdk", "claude_code", "node"] {
         let blank = version_edit(move |binding| binding["versions"][field] = json!(""));
