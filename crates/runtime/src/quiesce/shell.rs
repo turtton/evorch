@@ -54,6 +54,14 @@ impl RestartShellJob {
 }
 
 impl AgentRuntime {
+    /// Read the current run executor's process-local job registry without
+    /// signalling processes or acknowledging results.
+    pub fn shell_job_snapshots(&self, run: RunId) -> Vec<tools::ShellJobSnapshot> {
+        self.shell_executor(run).map_or_else(Vec::new, |executor| {
+            executor.shell_job_snapshots(&run.to_string())
+        })
+    }
+
     pub(super) fn running_restart_shell_job(&self, run: RunId) -> Option<tools::ShellJobSnapshot> {
         let executor = self
             .shared
@@ -91,9 +99,9 @@ impl AgentRuntime {
             executor,
         }
     }
-    // Caller holds checkpoint_gate through selection and observation/signal.
+    // Restart control callers hold checkpoint_gate through selection and signal.
     // An expired registered run must NOT fall back to a process-global Shell.
-    fn restart_shell_executor(&self, run: RunId) -> Option<Arc<tools::ToolExecutor>> {
+    fn shell_executor(&self, run: RunId) -> Option<Arc<tools::ToolExecutor>> {
         let entries = self
             .shared
             .restart_shell_executors
@@ -154,7 +162,7 @@ impl AgentRuntime {
         };
         let mut jobs = Vec::new();
         for intent in intents {
-            let Some(executor) = self.restart_shell_executor(intent.run_id) else {
+            let Some(executor) = self.shell_executor(intent.run_id) else {
                 continue;
             };
             jobs.extend(
@@ -193,7 +201,7 @@ impl AgentRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.validate_restart_attempt(attempt)?;
             let executor = self
-                .restart_shell_executor(job.run_id)
+                .shell_executor(job.run_id)
                 .ok_or_else(|| runtime::error("restart shell executor ended"))?;
             let inner = self.shared.quiesce.lock();
             if job.generation != attempt.generation()
@@ -312,7 +320,7 @@ mod tests {
         let second = f.runtime.register_restart_shell_executor(run, &replacement);
         drop(first);
         assert!(Arc::ptr_eq(
-            &f.runtime.restart_shell_executor(run).unwrap(),
+            &f.runtime.shell_executor(run).unwrap(),
             &replacement
         ));
         drop(second);

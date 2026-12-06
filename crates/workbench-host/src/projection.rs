@@ -313,16 +313,16 @@ impl State {
         }
     }
     fn invalidate(&mut self, reason: &InvalidateReason, limits: SubscriptionLimits) {
+        let invalidated_at = event_bus::EventMeta::now().monotonic;
         let previous_epoch = self.epoch;
         self.epoch = self.epoch.checked_add(1).expect("epoch exhausted");
         self.epoch_tx.send_replace(self.epoch);
         self.sequence = 0;
         self.activities.clear();
         self.cache_notices.clear();
-        self.composing
-            .invalidate(event_bus::EventMeta::now().monotonic);
+        self.composing.invalidate(invalidated_at);
         self.compactions.clear();
-        self.shell_jobs.clear();
+        self.shell_jobs.invalidate(invalidated_at);
         let replay_events = self.replay.len();
         self.replay.clear();
         self.replay_bytes = 0;
@@ -1555,6 +1555,10 @@ impl Projection {
                     entry.cursor.sequence > after.sequence && entry.lost.contains(&request.scope)
                 })
         });
+        if !replayable {
+            self.restore_running_shells(&mut state);
+        }
+        let cursor = state.cursor();
         let (snapshot_id, initial_page) = if replayable {
             (None, None)
         } else {

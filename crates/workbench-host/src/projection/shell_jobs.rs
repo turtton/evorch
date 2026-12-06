@@ -1,4 +1,4 @@
-//! Observation only: consumes bus metadata and output, never touches JobRegistry.
+//! Read-only shell observation: bus metadata/output and process-local job snapshots.
 use super::*;
 use event_bus::{AgentRunPhase, LifecycleEvent as BusLifecycle, ToolEvent};
 use std::time::Duration;
@@ -15,8 +15,9 @@ pub(super) struct ShellJobs {
     // Keep only a bounded recent command correlation, never a visible job.
     completed_starts: VecDeque<Key>,
     terminal_order: VecDeque<Key>,
-    /// What the next newly observed job is numbered; it only grows, also across `clear`.
+    /// What the next newly observed job is numbered; it only grows, also across invalidation.
     next_seq: u64,
+    invalidated_at: Option<Duration>,
 }
 struct Job {
     view: ShellJobView,
@@ -106,12 +107,51 @@ impl Job {
     }
 }
 impl ShellJobs {
-    pub fn clear(&mut self) {
-        // A client that outlives the clear must not see a number come round again.
+    pub fn invalidate(&mut self, at: Duration) {
+        // A client that outlives the invalidation must not see a number come round again.
         *self = Self {
             next_seq: self.next_seq,
+            invalidated_at: Some(at),
             ..Self::default()
         };
+    }
+    fn restore_running(&mut self, runtime: &AgentRuntime, models: &Models) -> Vec<UiEvent> {
+        if self.invalidated_at.is_none() {
+            return Vec::new();
+        }
+        let mut changes = Vec::new();
+        for run in models.runs.values().filter(|run| {
+            observed_state("running", run.phase) == ShellJobState::Running
+                && models.threads.contains_key(run.thread.as_str())
+        }) {
+            let Ok(id) = run.id.as_str().parse() else {
+                continue;
+            };
+            for job in runtime.shell_job_snapshots(id) {
+                if !job.visible
+                    || job.state != tools::ShellJobState::Running
+                    || job.owner_run != run.id.as_str()
+                    || job.thread.as_deref() != Some(run.thread.as_str())
+                    || self
+                        .jobs
+                        .contains_key(&(job.owner_run, job.identity.id().to_owned()))
+                {
+                    continue;
+                }
+                changes.extend(self.update(ShellJobView {
+                    thread: run.thread.clone(),
+                    run: run.id.clone(),
+                    job_uid: job.identity.id().to_owned(),
+                    handle: job.handle,
+                    source_call_id: job.call_id,
+                    command: None,
+                    state: ShellJobState::Running,
+                    exit_code: None,
+                    observed_seq: 0,
+                }));
+            }
+        }
+        changes
     }
     pub fn views(&self) -> impl Iterator<Item = &ShellJobView> {
         self.terminal_order
@@ -228,6 +268,14 @@ impl ShellJobs {
         models: &Models,
         now: Instant,
     ) -> Vec<UiEvent> {
+        // A queued bus event may be processed after the epoch boundary. It
+        // must not put a pre-invalidation job or tail back in the catalog.
+        if self
+            .invalidated_at
+            .is_some_and(|at| event.meta.monotonic <= at)
+        {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         match event.kind {
             EventKind::Tool(ToolEvent::ToolStarted {
@@ -354,6 +402,16 @@ impl ShellJobs {
     }
 }
 impl Projection {
+    pub(super) fn restore_running_shells(&self, state: &mut State) {
+        // The cut, catalog and replay share the publication lock.
+        for event in state
+            .shell_jobs
+            .restore_running(&self.runtime, &state.models)
+        {
+            state.publish(event, self.limits);
+        }
+    }
+
     pub(super) fn observe_shell(&self, event: event_bus::Event, now: Instant) {
         let mut state = self.state.lock().unwrap();
         let State {
