@@ -13,9 +13,10 @@ use crate::quiesce::{
 use providers::ContentBlock;
 use std::collections::HashSet;
 
-/// Whether the sealed waits of a restarted run are ones whose end the host summarizes (5a):
-/// the `wait` tool's, on runs or on events. A foreground `delegate` wave, a reply wait, a wait
-/// with no recorded payload and no wait at all are not.
+/// Whether the sealed waits of a restarted run are ones whose end the host summarizes (5a, 5b):
+/// the `wait` tool's, on runs or on events, and a foreground `delegate` wave, which ends with the
+/// results of the children it already holds. A reply wait (its tool is retired and ends in an
+/// error result), a wait with no recorded payload and no wait at all are not.
 fn summarizes_restart(waits: &[DurableWait]) -> bool {
     !waits.is_empty()
         && waits.iter().all(|wait| {
@@ -24,7 +25,7 @@ fn summarizes_restart(waits: &[DurableWait]) -> bool {
                     .payload
                     .as_ref()
                     .map(|payload| &payload.kind),
-                Some(WaitKind::Runs | WaitKind::Events)
+                Some(WaitKind::Runs | WaitKind::Events | WaitKind::Delegates { .. })
             )
         })
 }
@@ -199,8 +200,8 @@ impl LoopState {
     }
 
     pub(super) async fn resume_recovery_waits(&mut self) -> bool {
-        // Only the `wait` tool's waits are summarized (5a). A foreground `delegate` wave or a
-        // reply wait is left to the refusal that holds without a summary until its own PR.
+        // Only the `wait` tool's waits and a foreground `delegate` wave are summarized (5a, 5b).
+        // A reply wait is left to the refusal that holds without a summary.
         let summarizable = summarizes_restart(&self.recovery_waits);
         while let Some(wait) = self.recovery_waits.first().cloned() {
             let Some(runtime) = self.runtime() else {

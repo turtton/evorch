@@ -450,6 +450,23 @@ enum Reply {
     Blocks(Vec<Value>),
 }
 
+/// `[call-many:[{"name":..,"input":..}, ..]]`: one step with these different calls, in this
+/// order, never in a request of one message (a host summary quotes the instruction that made the
+/// calls; its answer is text). The array is read as one JSON value, so a `]` inside an input is
+/// no end of the marker.
+fn many_marker(text: &str) -> Option<Vec<(String, Value)>> {
+    const TAG: &str = "[call-many:";
+    let rest = &text[text.find(TAG)? + TAG.len()..];
+    let calls = serde_json::Deserializer::from_str(rest)
+        .into_iter::<Vec<Value>>()
+        .next()?
+        .ok()?;
+    calls
+        .into_iter()
+        .map(|call| Some((call["name"].as_str()?.to_owned(), call["input"].clone())))
+        .collect()
+}
+
 fn plan_reply(request: &Recorded) -> Reply {
     let marker = |tag: &str| {
         let start = request.last_user_text.find(&format!("[{tag}:"))?;
@@ -462,6 +479,11 @@ fn plan_reply(request: &Recorded) -> Reply {
         ))
     };
     if !request.last_is_tool_result {
+        if request.message_count > 1
+            && let Some(calls) = many_marker(&request.last_user_text)
+        {
+            return Reply::Tools(calls);
+        }
         if let Some((name, input)) = marker("call-tool") {
             return Reply::Tools(vec![(name, input)]);
         }

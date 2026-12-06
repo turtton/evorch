@@ -341,3 +341,261 @@ fn a_null_background_is_foreground_and_other_values_are_not() {
         assert!(make(other.clone()).is_err(), "{other}");
     }
 }
+
+/// A batch of one finished `read` and two `delegate` calls with the same name and the same
+/// arguments (told apart by their IDs only), sealed on the wave of the two children.
+fn delegate_wave_fixture() -> (Vec<DurableWait>, Vec<Message>) {
+    let run = crate::RunId::new(1);
+    let input = json!({"target":{"role":"worker"},"prompt":"same"});
+    let wave = vec![
+        crate::quiesce::DelegateWaitCall {
+            tool_call_id: "delegate-1".into(),
+            child: crate::RunId::new(2),
+        },
+        crate::quiesce::DelegateWaitCall {
+            tool_call_id: "delegate-2".into(),
+            child: crate::RunId::new(3),
+        },
+    ];
+    let call = |id: &str, name: &str, input: &serde_json::Value| ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input: input.clone(),
+    };
+    let messages = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                call("read-0", "read", &json!({"path":"a"})),
+                call("delegate-1", "delegate", &input),
+                call("delegate-2", "delegate", &input),
+            ],
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: "read-0".into(),
+                content: vec![ToolResultContent::Text {
+                    text: "done".into(),
+                }],
+                is_error: false,
+            }],
+        },
+    ];
+    let waits = wave
+        .iter()
+        .enumerate()
+        .map(|(index, own)| DurableWait {
+            requester: run,
+            targets: wave.iter().map(|call| call.child).collect(),
+            mode: DurableWaitMode::All,
+            tool_call_id: own.tool_call_id.clone(),
+            completions: Vec::new(),
+            questions: Vec::new(),
+            answers: Vec::new(),
+            continuation: WaitContinuation {
+                tool_name: "delegate".into(),
+                legacy_result: false,
+                consume_mailbox: false,
+                payload: Some(WaitPayload {
+                    position: index + 1,
+                    input: input.clone(),
+                    kind: WaitKind::Delegates {
+                        calls: wave.clone(),
+                    },
+                }),
+            },
+        })
+        .collect();
+    (waits, messages)
+}
+
+fn wave_of(wait: &mut DurableWait) -> &mut Vec<crate::quiesce::DelegateWaitCall> {
+    let WaitKind::Delegates { calls } = &mut wait.continuation.payload.as_mut().unwrap().kind
+    else {
+        panic!("a delegate wave")
+    };
+    calls
+}
+
+// Given: a batch whose `read` finished and whose two same-named, same-argument `delegate` calls
+//        wait on their own children
+// When: the unfinished calls are validated against the recorded waits
+// Then: the wave is the unfinished set of the batch, not the batch's calls (the finished
+//       sibling is no part of it), and each call keeps its own child
+#[test]
+fn a_delegate_wave_is_the_unfinished_calls_of_a_batch_with_a_finished_sibling() {
+    let (waits, messages) = delegate_wave_fixture();
+    validate_wait_messages(crate::RunId::new(1), &messages, &waits).unwrap();
+}
+
+// Given: the same batch, with the record changed in one place at a time
+// When: it is validated
+// Then: a continuation that is not the original wave is refused: another tool's name, another
+//       wait kind in one of the calls, a wave in another order or with another child or a child
+//       twice, a call missing from or foreign to the wave, a finished sibling named as part of
+//       the wave, targets or mode that are not the wave's, a mailbox consumed or a legacy
+//       result, a payload position or input that is not the call's
+#[test]
+fn a_forged_or_misdirected_delegate_wave_is_refused() {
+    let (waits, messages) = delegate_wave_fixture();
+    type Mutation = fn(&mut Vec<DurableWait>);
+    let mutations: &[(&str, Mutation)] = &[
+        ("the wait tool's name", |w| {
+            w[0].continuation.tool_name = "wait".into()
+        }),
+        ("another kind in one call", |w| {
+            w[1].continuation.payload.as_mut().unwrap().kind = WaitKind::Runs
+        }),
+        ("an events wait for a delegate call", |w| {
+            w[0].continuation.payload.as_mut().unwrap().kind = WaitKind::Events
+        }),
+        ("a wave in the other order", |w| {
+            w.iter_mut().for_each(|wait| wave_of(wait).reverse())
+        }),
+        ("one wait with another order", |w| {
+            wave_of(&mut w[1]).reverse()
+        }),
+        ("another child in the wave", |w| {
+            w.iter_mut()
+                .for_each(|wait| wave_of(wait)[1].child = crate::RunId::new(9))
+        }),
+        ("another child in one wait's wave", |w| {
+            wave_of(&mut w[0])[1].child = crate::RunId::new(9)
+        }),
+        ("the same child twice", |w| {
+            w.iter_mut()
+                .for_each(|wait| wave_of(wait)[1].child = crate::RunId::new(2))
+        }),
+        ("a call missing from the wave", |w| {
+            w.iter_mut().for_each(|wait| {
+                wave_of(wait).pop();
+            })
+        }),
+        ("a call of the batch that is no wait", |w| {
+            w.iter_mut().for_each(|wait| {
+                wave_of(wait)[1].tool_call_id = "read-0".into();
+            })
+        }),
+        ("a foreign call", |w| {
+            w.iter_mut().for_each(|wait| {
+                wave_of(wait)[1].tool_call_id = "delegate-9".into();
+            })
+        }),
+        ("the finished sibling in the wave", |w| {
+            w.iter_mut().for_each(|wait| {
+                wave_of(wait).insert(
+                    0,
+                    crate::quiesce::DelegateWaitCall {
+                        tool_call_id: "read-0".into(),
+                        child: crate::RunId::new(7),
+                    },
+                );
+            })
+        }),
+        ("targets that are not the wave's", |w| {
+            w[0].targets.reverse()
+        }),
+        ("a mode of any", |w| w[0].mode = DurableWaitMode::Any),
+        ("a consumed mailbox", |w| {
+            w[0].continuation.consume_mailbox = true
+        }),
+        ("a legacy result", |w| {
+            w[0].continuation.legacy_result = true
+        }),
+        ("a payload position of the finished sibling", |w| {
+            w[0].continuation.payload.as_mut().unwrap().position = 0
+        }),
+        ("another input", |w| {
+            w[1].continuation.payload.as_mut().unwrap().input = json!({"prompt":"other"})
+        }),
+        ("a call of another run", |w| {
+            w[0].requester = crate::RunId::new(5)
+        }),
+        ("one wait only", |w| {
+            w.pop();
+        }),
+        ("the waits in the other order", |w| w.reverse()),
+        ("a completion of a child outside the wave", |w| {
+            w[0].completions.push(ObservedGeneration {
+                id: "run-9".into(),
+                generation: 1,
+            })
+        }),
+    ];
+    for (what, mutate) in mutations {
+        let mut changed = waits.clone();
+        mutate(&mut changed);
+        assert!(
+            validate_wait_messages(crate::RunId::new(1), &messages, &changed).is_err(),
+            "{what} was accepted"
+        );
+    }
+    let mut results_first = messages.clone();
+    results_first.swap(0, 1);
+    assert!(
+        validate_wait_messages(crate::RunId::new(1), &results_first, &waits).is_err(),
+        "a result before its call was accepted"
+    );
+    let mut answered = messages;
+    if let ContentBlock::ToolResult { tool_call_id, .. } = &mut answered[1].content[0] {
+        *tool_call_id = "delegate-1".into();
+    }
+    assert!(
+        validate_wait_messages(crate::RunId::new(1), &answered, &waits).is_err(),
+        "a wave one of whose calls is already answered was accepted"
+    );
+}
+
+fn wave_record(waits: &[DurableWait], messages: &[Message]) -> storage::RunContextRecord {
+    let descriptor: RunRestoreDescriptor = serde_json::from_value(json!({
+        "role":"orchestrator","name":null,"parent_run_id":null,"interactive":false,"keep_alive":false,
+        "category":null,"load_skills":[],"model_preference":null,"restorable":true,
+        "non_restorable_reason":null,"recovery_boundary":"tools_waiting","recovery_waits":waits,
+    }))
+    .unwrap();
+    storage::RunContextRecord {
+        run_id: crate::RunId::new(1).to_string(),
+        role: "orchestrator".into(),
+        name: "orchestrator".into(),
+        parent_run_id: None,
+        config_json: serde_json::to_string(&descriptor).unwrap(),
+        messages_json: serde_json::to_string(messages).unwrap(),
+        checkpoints_json: "[]".into(),
+        terminal_phase: "Checkpoint".into(),
+        restorable: true,
+        updated_at_ns: 1,
+        host_inputs_json: "[\"prompt-1\"]".into(),
+    }
+}
+
+// Given: the saved record of a run sealed on a delegate wave, as saved and with one child of the
+//        wave replaced by another run
+// When: the run's recovery waits are validated against its record
+// Then: the saved wave is accepted and the replaced one stops that run with a typed corrupt-
+//       context failure naming the wait contract, before anything is restored or started
+#[test]
+fn a_delegate_wave_record_with_another_child_stops_only_its_run_with_a_typed_failure() {
+    let (waits, messages) = delegate_wave_fixture();
+    validate_recovery_waits(&wave_record(&waits, &messages), &waits).unwrap();
+    let mut forged = waits.clone();
+    forged
+        .iter_mut()
+        .for_each(|wait| wave_of(wait)[1].child = crate::RunId::new(9));
+    let record = wave_record(&forged, &messages);
+    // The descriptor and the waits handed to validation both name the other child: the wave
+    // no longer matches its own targets.
+    let error = validate_recovery_waits(&record, &forged).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::RuntimeError::RunRestoreFailed {
+                reason: crate::RunRestoreFailure::CorruptContext(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let mismatched = wave_record(&waits, &messages);
+    assert!(validate_recovery_waits(&mismatched, &forged).is_err());
+}
