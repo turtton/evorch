@@ -3187,7 +3187,14 @@ async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_a
 
     // The tool catalog, from the real MCP server and the wire, on both sides of the boundary.
     let listed = mcp_tools(&host_tools);
-    assert_eq!(mcp_lists(&copy).last().map(|_| ()), Some(()));
+    let old_lists = mcp_lists(&copy);
+    assert!(
+        !old_lists.is_empty(),
+        "the old session's CLI listed the tools"
+    );
+    for list in &old_lists {
+        assert_eq!(list, &Value::Array(listed.clone()), "the old session");
+    }
     assert_wire_carries(&requests[2], &listed);
     assert_wire_carries(b, &listed);
     assert_eq!(wire_catalog(&requests[2]), wire_catalog(b));
@@ -3201,6 +3208,7 @@ async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_a
     assert_eq!(binding["transition"]["replaced"], old_session);
     assert_eq!(binding["transition"]["checkpoint"], checkpoint_id);
     assert_eq!(binding["pending"], json!([]));
+    assert_session_catalog(&copy, &new_session, &listed, b);
     let boundary_id = binding["transition"]["boundary_id"]
         .as_str()
         .unwrap()
@@ -3222,10 +3230,6 @@ async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_a
     };
     for needle in [&boundary_id, &old_session, &new_session, &checkpoint_id] {
         assert!(notice.contains(needle.as_str()), "{needle} not in {notice}");
-    }
-    for request in &requests {
-        let wire = serde_json::to_string(&request.body).unwrap();
-        assert!(!wire.contains(&boundary_id) && !wire.contains("host_summary"));
     }
     sdk::wait_retired().await;
     assert_eq!(sdk::live_sessions(), 1);
@@ -3269,6 +3273,21 @@ async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_a
         "the call of {call_id} was not dispatched again"
     );
     assert_eq!(rig.executed.count(), 1);
+
+    // Every request of the run, whole (the CLI's own session ID aside, in its place): B, N and
+    // the one after the release as much as the first three.
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 6, "no request is left out");
+    assert_wire_clean(
+        &requests,
+        &WireRules {
+            sessions: vec![(0, old_session.clone()), (3, new_session.clone())],
+            checkpoints: vec![(checkpoint_id.clone(), 3..usize::MAX)],
+            boundary_ids: vec![boundary_id.clone()],
+            notices: notices.clone(),
+            refusals: vec![failure.clone()],
+        },
+    );
 
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
@@ -3336,52 +3355,281 @@ fn assert_session_catalog(
     assert_wire_carries(request, listed);
 }
 
-/// The notice of a boundary names the reason, the checkpoint and both sessions; none of it,
-/// and none of the boundary's recorded identities, is anything the model could read.
-fn assert_notice_not_in_wire(
+/// The one notice the events hold for a boundary: it names the boundary, the reason, the
+/// checkpoint and both sessions. Returned so that the wire can be checked against its text.
+fn the_boundary_notice(
     seen: &[event_bus::Event],
-    requests: &[Recorded],
     replaced: &str,
     adopted: &str,
     checkpoint: &str,
     boundary_id: &str,
-) {
-    let notices: Vec<String> = seen
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::Diagnostic(diagnostic)
-                if diagnostic.code
-                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY =>
-            {
-                Some(diagnostic.detail.clone())
-            }
-            _ => None,
-        })
-        .collect();
+    reason: &str,
+) -> String {
+    let notices = boundary_notices(seen);
     let [notice] = notices.as_slice() else {
         panic!("one boundary notice expected: {notices:?}");
     };
-    for needle in [boundary_id, replaced, adopted, checkpoint, "(compaction)"] {
+    for needle in [boundary_id, replaced, adopted, checkpoint, reason] {
         assert!(notice.contains(needle), "{needle} not in {notice}");
     }
-    for request in requests {
-        // The model's input is the system, the tools and the messages; the request's metadata
-        // names the CLI's own session, which the SDK sends and the host does not write.
-        let wire = serde_json::to_string(&json!([
-            request.body["system"],
-            request.body["tools"],
-            request.body["messages"],
-        ]))
-        .unwrap();
-        for needle in [
-            boundary_id,
-            replaced,
-            adopted,
-            "host_summary",
-            notice.as_str(),
-        ] {
-            assert!(!wire.contains(needle), "{needle} reached the model");
+    notice.clone()
+}
+
+/// What a run's requests are checked against: who owns each request, where each checkpoint's
+/// heading belongs, and every text the host recorded that the model must never be shown.
+struct WireRules {
+    /// The ordinal of the first request of each session, and its ID: the owner of request `n`
+    /// is the last entry at or before `n`.
+    sessions: Vec<(usize, String)>,
+    /// A checkpoint's ID and the ordinals of the requests whose history carries its heading
+    /// (each exactly once; every other request carries neither the heading nor the ID).
+    checkpoints: Vec<(String, std::ops::Range<usize>)>,
+    boundary_ids: Vec<String>,
+    /// Notices of boundaries, whole and by each of their `; ` clauses.
+    notices: Vec<String>,
+    /// The refusals the host showed for a compaction.
+    refusals: Vec<String>,
+}
+
+/// Every string of a JSON value, keys included, unescaped.
+fn strings_of<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => out.push(text),
+        Value::Array(items) => items.iter().for_each(|item| strings_of(item, out)),
+        Value::Object(map) => {
+            for (key, item) in map {
+                out.push(key);
+                strings_of(item, out);
+            }
         }
+        _ => {}
+    }
+}
+
+/// The whole body of every request, with one value taken out: the CLI's own session ID in its
+/// canonical place (`metadata.user_id`, a JSON text with exactly the device, the account and the
+/// session), which must be the ID of the session that owns the request. Nothing else is
+/// excluded: no session ID, boundary ID, `host_summary`, notice (whole or by clause) or refusal
+/// is anywhere in it, and a checkpoint's ID is only in its own heading, where it belongs.
+fn assert_wire_clean(requests: &[Recorded], rules: &WireRules) {
+    let mut forbidden: Vec<String> = rules
+        .sessions
+        .iter()
+        .map(|(_, id)| id.clone())
+        .chain(rules.boundary_ids.iter().cloned())
+        .chain(rules.refusals.iter().cloned())
+        .chain(rules.notices.iter().cloned())
+        .chain(
+            rules
+                .notices
+                .iter()
+                .flat_map(|notice| notice.split("; "))
+                .map(str::to_owned),
+        )
+        .chain(
+            [
+                "host_summary",
+                "compaction is deferred",
+                "waiting for the results of a tool batch",
+            ]
+            .map(str::to_owned),
+        )
+        .collect();
+    forbidden.retain(|text| !text.trim().is_empty());
+    for (ordinal, request) in requests.iter().enumerate() {
+        let owner = &rules
+            .sessions
+            .iter()
+            .rev()
+            .find(|(first, _)| *first <= ordinal)
+            .expect("every request has an owner")
+            .1;
+        let mut body = request.body.clone();
+        let metadata = body["metadata"].as_object_mut().expect("metadata");
+        assert_eq!(
+            metadata.keys().collect::<Vec<_>>(),
+            ["user_id"],
+            "{ordinal}"
+        );
+        let mut identity: serde_json::Map<String, Value> =
+            serde_json::from_str(metadata["user_id"].as_str().expect("a JSON text"))
+                .expect("the user ID is a JSON object");
+        let mut keys: Vec<_> = identity.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["account_uuid", "device_id", "session_id"],
+            "{ordinal}"
+        );
+        assert_eq!(
+            identity.remove("session_id"),
+            Some(Value::String(owner.clone())),
+            "request {ordinal} names the session that owns it"
+        );
+        metadata.insert(
+            "user_id".into(),
+            Value::String(serde_json::to_string(&identity).unwrap()),
+        );
+
+        let serialized = serde_json::to_string(&body).unwrap();
+        let mut leaves = Vec::new();
+        strings_of(&body, &mut leaves);
+        for text in &forbidden {
+            assert!(
+                !serialized.contains(text.as_str())
+                    && !leaves.iter().any(|leaf| leaf.contains(text.as_str())),
+                "request {ordinal} carries {text:?}"
+            );
+        }
+        for (id, range) in &rules.checkpoints {
+            let expected = usize::from(range.contains(&ordinal));
+            let heading = format!("[COMPACTION CHECKPOINT {id}]");
+            let count = |needle: &str| -> usize {
+                leaves.iter().map(|leaf| leaf.matches(needle).count()).sum()
+            };
+            assert_eq!(
+                count(&heading),
+                expected,
+                "request {ordinal}: heading of {id}"
+            );
+            assert_eq!(
+                count(id),
+                expected,
+                "request {ordinal}: {id} is only in its heading"
+            );
+        }
+    }
+}
+
+const OWNER: &str = "SESSION-A-0001";
+const OTHER: &str = "SESSION-B-0002";
+
+/// A request body the way the SDK sends it, with the host's text of one request of the first
+/// session whose history carries the checkpoint `ckpt-1`.
+fn clean_body() -> Value {
+    json!({
+        "metadata": {"user_id": json!({
+            "device_id": "device", "account_uuid": "", "session_id": OWNER,
+        }).to_string()},
+        "system": [{"type": "text", "text": "the host's instructions"}],
+        "tools": [{"name": "read", "description": "reads", "input_schema": {}}],
+        "messages": [{"role": "user", "content": [{
+            "type": "text",
+            "text": "goal\n\n[COMPACTION CHECKPOINT ckpt-1]\nrows\n\nlatest",
+        }]}],
+    })
+}
+
+fn recorded(body: Value) -> Recorded {
+    Recorded {
+        tools: Vec::new(),
+        model: "m".into(),
+        message_count: 1,
+        tool_results: Vec::new(),
+        last_is_tool_result: false,
+        last_user_text: String::new(),
+        body,
+        prompt_bytes: 0,
+        cached_bytes: 0,
+    }
+}
+
+fn wire_rules() -> WireRules {
+    WireRules {
+        sessions: vec![(0, OWNER.into()), (1, OTHER.into())],
+        checkpoints: vec![("ckpt-1".into(), 0..1)],
+        boundary_ids: vec!["boundary-77".into()],
+        notices: vec!["boundary boundary-77 of run-1 (compaction); the new copy is /x/y".into()],
+        refusals: vec!["compaction is deferred: held open".into()],
+    }
+}
+
+// Given: a request whose whole body is as the host and the SDK write it
+// When: one value is put where the model could read it, or where the SDK's own session ID
+//       belongs something else stands
+// Then: the whole-body check passes the clean body and refuses each of them
+#[test]
+fn the_wire_check_refuses_a_mark_in_any_part_of_the_body_but_the_sessions_own_id() {
+    let check = |body: Value| {
+        std::panic::catch_unwind(|| assert_wire_clean(&[recorded(body)], &wire_rules())).is_ok()
+    };
+    assert!(check(clean_body()), "the clean body passes");
+    let put = |path: &str, text: &str| -> Value {
+        let mut body = clean_body();
+        *body.pointer_mut(path).unwrap() = json!(text);
+        body
+    };
+    let cases: Vec<(&str, Value)> = vec![
+        ("a session ID in the system", put("/system/0/text", OTHER)),
+        (
+            "the owner's ID in the tools",
+            put("/tools/0/description", OWNER),
+        ),
+        ("a boundary ID in a tool schema", {
+            let mut body = clean_body();
+            body["tools"][0]["input_schema"] = json!({"title": "boundary-77"});
+            body
+        }),
+        (
+            "the marker in the system",
+            put("/system/0/text", "host_summary"),
+        ),
+        (
+            "a clause of the notice",
+            put("/system/0/text", "the new copy is /x/y"),
+        ),
+        (
+            "the refusal's text",
+            put("/system/0/text", "compaction is deferred: held open"),
+        ),
+        ("the checkpoint ID outside its heading", {
+            put(
+                "/messages/0/content/0/text",
+                "goal\n\n[COMPACTION CHECKPOINT ckpt-1]\nrows (ckpt-1)\n\nlatest",
+            )
+        }),
+        (
+            "no heading where one belongs",
+            put("/messages/0/content/0/text", "goal\n\nlatest"),
+        ),
+        ("a second heading", {
+            put(
+                "/messages/0/content/0/text",
+                "[COMPACTION CHECKPOINT ckpt-1]\n[COMPACTION CHECKPOINT ckpt-1]",
+            )
+        }),
+        ("another session's ID as the owner", {
+            put(
+                "/metadata/user_id",
+                &json!({"device_id": "d", "account_uuid": "", "session_id": OTHER}).to_string(),
+            )
+        }),
+        ("another session's ID as the device", {
+            put(
+                "/metadata/user_id",
+                &json!({"device_id": OTHER, "account_uuid": "", "session_id": OWNER}).to_string(),
+            )
+        }),
+        ("a key more in the identity", {
+            put(
+                "/metadata/user_id",
+                &json!({"device_id": "d", "account_uuid": "", "session_id": OWNER, "x": 1})
+                    .to_string(),
+            )
+        }),
+        ("a key more in the metadata", {
+            let mut body = clean_body();
+            body["metadata"]["note"] = json!("host_summary");
+            body
+        }),
+        ("the marker in a key of the body", {
+            let mut body = clean_body();
+            body["host_summary"] = json!(1);
+            body
+        }),
+    ];
+    for (name, body) in cases {
+        assert!(!check(body), "{name} is refused");
     }
 }
 
@@ -3399,6 +3647,7 @@ async fn after_the_second_boundary(
     third_session: &str,
     instructions: &[String],
     started: &mut Vec<String>,
+    rules: &WireRules,
 ) {
     turn(rig, events, run, "the next normal turn").await;
     let requests = rig.mock.requests();
@@ -3427,6 +3676,11 @@ async fn after_the_second_boundary(
     started.extend(tool_started(&later));
     assert_eq!(started.len(), 1, "no call was dispatched again");
     assert_eq!(rig.executed.count(), 1);
+    // Every request of the run: the first session's, B and N of the first boundary, B2, N2 and
+    // the one after the release.
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), b2_ordinal + 3, "no request is left out");
+    assert_wire_clean(&requests, rules);
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
@@ -3500,6 +3754,15 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
         .as_str()
         .unwrap()
         .to_owned();
+    let first_notice = the_boundary_notice(
+        &seen,
+        &first_session,
+        &second_session,
+        &first_checkpoint,
+        &boundary_1,
+        "(compaction)",
+    );
+    let mut refusals = compaction_failures(&seen);
     assert_eq!(rig.mock.requests().len(), 4);
 
     // Below the threshold again (a normal turn), then a long input crosses it once more.
@@ -3533,6 +3796,7 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
     );
     started.extend(tool_started(&seen));
     assert_eq!(started.len(), 1, "the second boundary dispatched nothing");
+    refusals.extend(compaction_failures(&seen));
     let checkpoints = stored_checkpoints(&rig, run);
     assert_eq!(checkpoints.len(), 2);
     assert_eq!(checkpoints[1]["id"], second_checkpoint);
@@ -3570,21 +3834,28 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
     );
     assert_session_catalog(&copy, &third_session, &listed, b2);
     assert_eq!(wire_catalog(&requests[before - 1]), wire_catalog(b2));
-    assert_notice_not_in_wire(
+    let second_notice = the_boundary_notice(
         &seen,
-        &requests,
         &second_session,
         &third_session,
         &second_checkpoint,
         &boundary_2,
+        "(compaction)",
     );
-    for request in &requests {
-        let wire = serde_json::to_string(&request.body).unwrap();
-        assert!(
-            !wire.contains(&boundary_1),
-            "the first boundary's ID is not input"
-        );
-    }
+    let rules = WireRules {
+        sessions: vec![
+            (0, first_session),
+            (3, second_session),
+            (before, third_session.clone()),
+        ],
+        checkpoints: vec![
+            (first_checkpoint, 3..before),
+            (second_checkpoint, before..usize::MAX),
+        ],
+        boundary_ids: vec![boundary_1, boundary_2],
+        notices: vec![first_notice, second_notice],
+        refusals,
+    };
 
     after_the_second_boundary(
         &rig,
@@ -3596,6 +3867,7 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
         &third_session,
         &instructions,
         &mut started,
+        &rules,
     )
     .await;
 }
@@ -3661,12 +3933,27 @@ async fn the_hard_window_retry_alone_compacts_at_a_turn_boundary_and_its_b_is_re
     let mut started = tool_started(&seen);
     let second_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     assert_ne!(second_session, first_session);
+    let first_checkpoint = format!("ckpt-{run_text}-0");
+    let boundary_1 = binding_of(&copy)["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_notice = the_boundary_notice(
+        &seen,
+        &first_session,
+        &second_session,
+        &first_checkpoint,
+        &boundary_1,
+        "(compaction)",
+    );
+    let mut refusals = compaction_failures(&seen);
 
     // An older long input, above the threshold and below the window: nothing is compacted.
     let older_input = format!("fourth question {}", "m".repeat(6_000));
     turn(&rig, &mut events, run, &older_input).await;
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
+    refusals.extend(compaction_failures(&seen));
     assert!(
         compacted_ids(&seen).is_empty(),
         "above the threshold, the suspended trigger does not compact"
@@ -3714,6 +4001,7 @@ async fn the_hard_window_retry_alone_compacts_at_a_turn_boundary_and_its_b_is_re
     started.extend(tool_started(&seen));
     assert_eq!(started.len(), 1, "the boundary dispatched nothing");
     assert_eq!(stored_checkpoints(&rig, run).len(), 2);
+    refusals.extend(compaction_failures(&seen));
 
     let b2 = &requests[before];
     let expected = expected_long_b(&second_checkpoint, &call_id, position, &path, &long_input);
@@ -3740,14 +4028,29 @@ async fn the_hard_window_retry_alone_compacts_at_a_turn_boundary_and_its_b_is_re
     assert_eq!(mcp_tools(&host_tools_of_run(&rig, run)), listed);
     assert_session_catalog(&copy, &third_session, &listed, b2);
     assert_eq!(wire_catalog(&requests[before - 1]), wire_catalog(b2));
-    assert_notice_not_in_wire(
+    assert_ne!(boundary_2, boundary_1);
+    let second_notice = the_boundary_notice(
         &seen,
-        &requests,
         &second_session,
         &third_session,
         &second_checkpoint,
         &boundary_2,
+        "(compaction)",
     );
+    let rules = WireRules {
+        sessions: vec![
+            (0, first_session),
+            (3, second_session),
+            (before, third_session.clone()),
+        ],
+        checkpoints: vec![
+            (first_checkpoint, 3..before),
+            (second_checkpoint, before..usize::MAX),
+        ],
+        boundary_ids: vec![boundary_1, boundary_2],
+        notices: vec![first_notice, second_notice],
+        refusals,
+    };
 
     after_the_second_boundary(
         &rig,
@@ -3759,6 +4062,7 @@ async fn the_hard_window_retry_alone_compacts_at_a_turn_boundary_and_its_b_is_re
         &third_session,
         &instructions,
         &mut started,
+        &rules,
     )
     .await;
 }
@@ -3767,18 +4071,14 @@ async fn the_hard_window_retry_alone_compacts_at_a_turn_boundary_and_its_b_is_re
 /// starts the turn with the long read call estimates below it, the request that follows the
 /// tool result above it (measured on this rig: 7.5k and 8.6k). With the threshold at 1.0 the
 /// proactive trigger and the retry both ask at that request.
+#[cfg(feature = "recovery-test-support")]
 const MID_TURN_WINDOW: u64 = 8_000;
 
 /// The reason a run ends with, waiting for its `Error` phase.
-async fn until_error_reason(
-    events: &mut event_bus::EventReceiver,
-    run: RunId,
-    copy: &std::path::Path,
-    samples: &mut CopySamples,
-) -> String {
+#[cfg(feature = "recovery-test-support")]
+async fn until_error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
     loop {
         let event = events.recv().await.expect("the bus stays open");
-        samples.take(copy);
         if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
             run_id,
             to,
@@ -3798,14 +4098,72 @@ async fn until_error_reason(
     }
 }
 
+/// What a run's copy directory held at one moment: the raw bytes of its binding, whether a
+/// boundary record is there, and the names under `stage/` and directly in the copy.
+#[cfg(feature = "recovery-test-support")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopyState {
+    binding: Option<Vec<u8>>,
+    intent_record: bool,
+    stage: Vec<String>,
+    top: Vec<String>,
+}
+
+#[cfg(feature = "recovery-test-support")]
+impl CopyState {
+    /// Reads the copy with plain `std::fs` calls: no runtime lock is taken and nothing of the
+    /// runtime is entered, which is what the terminal probe (it runs with the run's dispatch
+    /// guard held) allows.
+    fn read(copy: &std::path::Path) -> Self {
+        let names = |dir: std::path::PathBuf| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        Self {
+            binding: std::fs::read(copy.join("binding.json")).ok(),
+            intent_record: copy.join("intent.json").exists(),
+            stage: names(copy.join("stage")),
+            top: names(copy.to_owned()),
+        }
+    }
+
+    fn binding(&self) -> Value {
+        serde_json::from_slice(self.binding.as_ref().expect("the binding was there")).unwrap()
+    }
+}
+
+/// The keys of a binding that follow the turn the host has open (what was sent, what the SDK
+/// answered, what waits for a result); every other key names the session and the boundary state.
+#[cfg(feature = "recovery-test-support")]
+const TURN_KEYS: [&str; 4] = ["host", "sdk", "pending", "turns"];
+
+/// `binding` without the keys that follow the turn.
+#[cfg(feature = "recovery-test-support")]
+fn without_turn_keys(mut binding: Value) -> Value {
+    for key in TURN_KEYS {
+        binding.as_object_mut().unwrap().remove(key);
+    }
+    binding
+}
+
 // Given: a chat served by the SDK backend whose read call (a long path, echoed by the tool)
 //        takes the context over the whole window in the middle of the turn
 // When: the loop asks for a compaction at the request that follows the tool result, and the
 //       hard-window retry asks again
 // Then: both are refused with the typed reason before anything is prepared, shown once; the
 //       run ends with the window-exhausted reason that names the refusal; no request was made
-//       after the tool result (Messages 0), no checkpoint was made, the run's session and
-//       binding are as they were, and the call ran once
+//       after the tool result (Messages 0), no checkpoint was made, and the call ran once;
+//       read inside the run's own terminal step, after the refusal and before the run's
+//       session and copy are collected, the copy holds the old session's binding with no key
+//       but the turn's own changed (no boundary state, no record of one, no candidate), and the
+//       copy is removed with the run; the refusal's text is on no request's wire
+#[cfg(feature = "recovery-test-support")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hard_window_in_the_middle_of_a_turn_ends_the_run_with_the_typed_refusal_and_sends_nothing()
  {
@@ -3817,15 +4175,29 @@ async fn a_hard_window_in_the_middle_of_a_turn_ends_the_run_with_the_typed_refus
     let copy = rig.copy_of(run).unwrap();
     let session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     let path = long_path();
-    let mut samples = CopySamples::default();
-    samples.take(&copy);
+
+    // The run's terminal step calls this on the run's own task, before the SDK session and the
+    // copy are released and before the run's `Error` phase is published, so no other task's
+    // reading can stand for it. It only reads files (no lock, no re-entry; see `CopyState::read`).
+    let at_terminal = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CopyState>::new()));
+    {
+        let (at_terminal, copy) = (at_terminal.clone(), copy.clone());
+        rig.runtime
+            .set_terminal_registered_probe(move |terminal_run, _lease| {
+                if terminal_run == run {
+                    at_terminal.lock().unwrap().push(CopyState::read(&copy));
+                }
+            })
+            .unwrap();
+    }
+    let sent_before = CopyState::read(&copy);
     rig.runtime
         .send_message(
             run,
             format!(r#"read it [call-tool:{READ}:{{"path":"{path}"}}]"#),
         )
         .unwrap();
-    let reason = until_error_reason(&mut events, run, &copy, &mut samples).await;
+    let reason = until_error_reason(&mut events, run).await;
     assert!(
         reason.starts_with("ContextWindowExhausted:"),
         "the run stops for the window: {reason}"
@@ -3843,19 +4215,44 @@ async fn a_hard_window_in_the_middle_of_a_turn_ends_the_run_with_the_typed_refus
         "the goal and the turn's input: nothing after the tool result"
     );
     assert!(stored_checkpoints(&rig, run).is_empty());
-    assert!(
-        !samples.bindings.is_empty(),
-        "the binding was read while the turn ran"
+
+    // The copy as the refusal left it, read at the terminal step and told apart from the
+    // reading before the input was sent.
+    let states = at_terminal.lock().unwrap().clone();
+    let [terminal] = states.as_slice() else {
+        panic!(
+            "the terminal step ran once for the run: {} readings",
+            states.len()
+        );
+    };
+    let (before, at_end) = (sent_before.binding(), terminal.binding());
+    assert_ne!(
+        before, at_end,
+        "the reading is the one made after the turn ran, not the one before the input"
     );
-    for binding in &samples.bindings {
-        assert_eq!(binding["session_id"], session);
-        assert!(binding["transition"].is_null(), "{binding}");
+    assert_eq!(at_end["session_id"], session);
+    assert_eq!(
+        without_turn_keys(at_end.clone()),
+        without_turn_keys(before.clone()),
+        "nothing but the turn's own keys changed"
+    );
+    for key in ["transition", "home", "awaiting"] {
+        assert!(
+            at_end.get(key).is_none_or(Value::is_null),
+            "{key}: {at_end}"
+        );
     }
-    assert!(
-        samples.stages.is_empty(),
-        "no session was prepared: {:?}",
-        samples.stages
+    assert!(!terminal.intent_record, "no boundary record: {terminal:?}");
+    assert!(terminal.stage.is_empty(), "no candidate: {terminal:?}");
+    assert_eq!(
+        terminal.top, sent_before.top,
+        "nothing was added to the copy"
     );
+    assert!(
+        !copy.exists(),
+        "the copy goes with the run once it is collected"
+    );
+
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
     assert!(compacted_ids(&seen).is_empty());
@@ -3869,33 +4266,14 @@ async fn a_hard_window_in_the_middle_of_a_turn_ends_the_run_with_the_typed_refus
     assert_eq!(tool_started(&seen).len(), 1, "the call ran once");
     assert_eq!(rig.executed.count(), 1);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
-}
-
-/// What the run's copy held at each event the turn published: its binding and the names under
-/// its stage directory. A run that ends in error removes its copy, so this is the only way to
-/// see them for such a run.
-#[derive(Default)]
-struct CopySamples {
-    bindings: Vec<Value>,
-    stages: std::collections::BTreeSet<String>,
-}
-
-impl CopySamples {
-    fn take(&mut self, copy: &std::path::Path) {
-        if let Some(binding) = std::fs::read(copy.join("binding.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            && !self.bindings.contains(&binding)
-        {
-            self.bindings.push(binding);
-        }
-        for entry in std::fs::read_dir(copy.join("stage"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            self.stages
-                .insert(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
+    assert_wire_clean(
+        &requests,
+        &WireRules {
+            sessions: vec![(0, session)],
+            checkpoints: Vec::new(),
+            boundary_ids: Vec::new(),
+            notices: Vec::new(),
+            refusals: failures,
+        },
+    );
 }
