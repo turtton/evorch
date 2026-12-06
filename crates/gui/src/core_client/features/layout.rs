@@ -155,6 +155,15 @@ pub(super) fn after_reserving(left: f32, reserved: f32) -> f32 {
         .min(left.max(MIN_LIST_HEIGHT))
 }
 
+/// Set by [`list_tail`] while the list it ends continues: rows held and not shown, a next
+/// page, or a read on its way. [`list_of_height`] reads it for the list it just drew.
+#[derive(Clone, Copy, Default)]
+struct AwaitsMore;
+
+fn awaiting_id() -> egui::Id {
+    egui::Id::new("core-client-feature-list-awaits-more")
+}
+
 /// The height of the list `key` as it was last drawn, with the tail it ends in.
 pub(super) fn content_height(ui: &egui::Ui, key: &'static str) -> Option<f32> {
     ui.ctx().data(|d| d.get_temp::<f32>(content_id(ui, key)))
@@ -169,10 +178,20 @@ pub(super) fn list_of_height<R>(
     window: Option<&mut ListWindow>,
     rows: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    ui.ctx().data_mut(|d| d.remove::<AwaitsMore>(awaiting_id()));
     let output = egui::ScrollArea::vertical()
         .id_salt(key)
         .max_height(height)
         .show(ui, rows);
+    // The list took the scroll it could use; what is left is a push past its end. While the end
+    // waits for more rows, that push belongs to the list, not to the pane around it.
+    let awaits = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<AwaitsMore>(awaiting_id()))
+        .is_some();
+    if awaits && ui.rect_contains_pointer(output.inner_rect) {
+        ui.input_mut(|input| input.smooth_scroll_delta.y = input.smooth_scroll_delta.y.max(0.0));
+    }
     let id = content_id(ui, key);
     store_measure(ui, id, output.content_size.y);
     if let Some(window) = window {
@@ -357,6 +376,10 @@ fn list_tail_in(ui: &mut egui::Ui, tail: &Tail<'_>, sideways: Option<f32>) -> Ta
     }
     if matches!(action, TailAction::Reveal | TailAction::Next) {
         ui.ctx().request_repaint();
+    }
+    if tail.failure.is_none() && (tail.unshown || tail.more || tail.reading) {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(awaiting_id(), AwaitsMore));
     }
     action
 }
@@ -671,6 +694,61 @@ mod tests {
         harness.run_steps(2);
         assert_eq!(harness.state().retries, 1);
         assert_eq!(harness.state().nexts, 0);
+    }
+
+    // Given: every row is shown, no page is left, and an outer pane that scrolls
+    // When: the pointer is over the list and it is scrolled past its end
+    // Then: the outer pane follows (the control of the next test)
+    #[test]
+    fn a_finished_list_passes_scrolling_past_its_end_to_the_pane() {
+        assert!(outer_offset_after_scrolling_past_the_end(false) > 0.0);
+    }
+
+    // Given: the same, but the core has more rows and the next page is being read
+    // When: scrolled past the end of the list again and again
+    // Then: the outer pane stays where it is, so the rows about to arrive stay in view
+    #[test]
+    fn a_list_waiting_for_more_rows_keeps_scrolling_past_its_end_to_itself() {
+        assert_eq!(outer_offset_after_scrolling_past_the_end(true), 0.0);
+    }
+
+    fn outer_offset_after_scrolling_past_the_end(awaiting: bool) -> f32 {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(800.0, 240.0))
+            .build_ui_state(
+                move |ui, offset: &mut f32| {
+                    let output = egui::ScrollArea::vertical()
+                        .id_salt("outer")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            list_of_height(ui, "inner", 100.0, None, |ui| {
+                                rows(ui, 5);
+                                let tail = Tail {
+                                    more: awaiting,
+                                    reading: awaiting,
+                                    finished: true,
+                                    ..Tail::default()
+                                };
+                                list_tail(ui, &tail);
+                            });
+                            ui.allocate_space(egui::vec2(10.0, 1000.0));
+                        });
+                    *offset = output.state.offset.y;
+                },
+                0.0_f32,
+            );
+        harness.run_steps(2);
+        harness.hover_at(egui::pos2(100.0, 50.0));
+        for _ in 0..3 {
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(4);
+        }
+        *harness.state()
     }
 
     // Given: all rows shown and no page left / When: it is drawn / Then: it says it ends,
