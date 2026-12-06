@@ -81,13 +81,23 @@ impl HostServices {
 
 static HOST: RwLock<Option<HostServices>> = RwLock::new(None);
 static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
-static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Sessions being stopped and swept on their drop task, with the run each belongs to.
+static RETIRING: Mutex<Vec<(String, tokio::task::JoinHandle<()>)>> = Mutex::new(Vec::new());
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
 static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Runs whose directory is being ended after their stopping sessions, and how many such ends are
+/// pending: a request of such a run waits (see [`take`]).
+static ENDING: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+/// Woken whenever one of the ends in [`ENDING`] is done.
+static ENDING_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn ending() -> MutexGuard<'static, Option<HashMap<String, usize>>> {
+    ENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
     ENDED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -481,9 +491,8 @@ impl Drop for RunSession {
         let (Some(mut bridge), work) = (self.bridge.take(), self.work.take()) else {
             return;
         };
-        let run_ended = ended()
-            .as_mut()
-            .and_then(|ended| ended.remove(&self.identity.run_id));
+        let run_id = self.identity.run_id.clone();
+        let run_ended = ended().as_mut().and_then(|ended| ended.remove(&run_id));
         // A candidate that was never adopted takes its own directory with it; the run's
         // directory goes only when the run itself ended.
         let discard = (self.staged_for.is_some() && !self.adopted).then(|| self.run_dir.clone());
@@ -497,6 +506,9 @@ impl Drop for RunSession {
         });
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
+                // Held from before the task exists, so that an end of the run that looks for
+                // stopping sessions (see `end_run_dir`) cannot miss this one.
+                let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
                 let task = handle.spawn(async move {
                     // The same retirement as at a boundary, so that a session whose earlier
                     // retirement failed is killed again and its tree looked at again. This is
@@ -514,9 +526,8 @@ impl Drop for RunSession {
                         reclaim_with_retries(&run_dir, end).await;
                     }
                 });
-                let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
-                retiring.retain(|task| !task.is_finished());
-                retiring.push(task);
+                retiring.retain(|(_, task)| !task.is_finished());
+                retiring.push((run_id, task));
             }
             Err(_) => {
                 drop(bridge);
@@ -557,15 +568,60 @@ pub(super) enum Taken {
     Absent,
 }
 
+/// Why a run's slot could not be taken just now.
+enum Refusal {
+    /// Another request of the same run is still working on its session.
+    Busy(String),
+    /// The end of the run is being carried out after its stopping sessions (see
+    /// [`end_run_dir`]); whatever a request wrote now would be removed by it.
+    Ending,
+}
+
+/// The longest a request waits for the end of its run to be carried out. A safety valve for a
+/// stop that never completes: the wait itself is woken by [`ENDING_DONE`], not by this limit.
+const END_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Takes the run's slot for a request. A run whose end is still being carried out (the slot was
+/// empty and a session of the run was still stopping) is not touched until that is done, so that
+/// the end cannot remove what the request writes.
+///
 /// # Errors
-/// Another request of the same run is still working on its session.
-pub(super) fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
+/// Another request of the same run is still working on its session, or the end of the run did not
+/// finish within [`END_WAIT_LIMIT`].
+pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
+    let attempt = async {
+        loop {
+            // Registered before the check, so that an end finishing in between wakes this wait.
+            let done = ENDING_DONE.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            match try_take(run_id) {
+                Ok(taken) => return Ok(taken),
+                Err(Refusal::Busy(message)) => return Err(message),
+                Err(Refusal::Ending) => done.await,
+            }
+        }
+    };
+    tokio::time::timeout(END_WAIT_LIMIT, attempt)
+        .await
+        .unwrap_or_else(|_| Err(format!("{run_id} is still being ended")))
+}
+
+fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
     let mut guard = table();
+    if ending()
+        .as_ref()
+        .is_some_and(|runs| runs.contains_key(run_id))
+    {
+        return Err(Refusal::Ending);
+    }
     let slots = guard.get_or_insert_with(HashMap::new);
     let taken = match slots.remove(run_id) {
         Some(Slot::Busy) => {
             slots.insert(run_id.to_owned(), Slot::Busy);
-            return Err(format!("{run_id} already has a request in flight"));
+            return Err(Refusal::Busy(format!(
+                "{run_id} already has a request in flight"
+            )));
         }
         Some(Slot::Idle(session)) => Taken::Session(session),
         None => Taken::Absent,
@@ -890,10 +946,52 @@ impl Drop for Reservation {
     }
 }
 
+/// Ends the run's directory when no session of the run holds the slot. A session of the run
+/// that was dropped a moment ago (a staged candidate whose adoption failed, a request that was
+/// abandoned) may still be stopping its processes on its drop task; they can still write into
+/// the directories being removed, so one removal then fails part way and leaves the transcript
+/// copy and the scratch directories behind with nobody to retry. The directory is ended after
+/// those tasks are done (and, as on the drop task, tried again for a helper that was only just
+/// stopped); [`wait_retired`] waits for it. With none stopping, it is ended here and now.
 fn end_run_dir(run_id: &str, end: End) {
-    if let Some(host) = host_services()
-        && let Err(error) = host.run_dir(run_id).reclaim(end)
-    {
+    let Some(host) = host_services() else {
+        return;
+    };
+    let dir = host.run_dir(run_id);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stopping, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *retiring)
+            .into_iter()
+            .partition(|(run, task)| run == run_id && !task.is_finished());
+        *retiring = others;
+        if !stopping.is_empty() {
+            // Registered while `retiring` is held and before this returns: the run is already
+            // marked when its end is published, so no request of it can slip in before the end.
+            *ending()
+                .get_or_insert_with(HashMap::new)
+                .entry(run_id.to_owned())
+                .or_default() += 1;
+            let ended_run = run_id.to_owned();
+            let task = handle.spawn(async move {
+                for (_, task) in stopping {
+                    let _ = task.await;
+                }
+                reclaim_with_retries(&dir, end).await;
+                if let Some(runs) = ending().as_mut()
+                    && let Some(count) = runs.get_mut(&ended_run)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        runs.remove(&ended_run);
+                    }
+                }
+                ENDING_DONE.notify_waiters();
+            });
+            retiring.push((run_id.to_owned(), task));
+            return;
+        }
+    }
+    if let Err(error) = dir.reclaim(end) {
         tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
 }
@@ -982,7 +1080,7 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
         run_id: run_id.to_owned(),
         source,
     };
-    let (reservation, taken) = take(run_id).map_err(|_| CloseError::Busy {
+    let (reservation, taken) = take(run_id).await.map_err(|_| CloseError::Busy {
         run_id: run_id.to_owned(),
     })?;
     let mut reclaimed = None;
@@ -1054,7 +1152,7 @@ pub async fn wait_retired() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let tasks = std::mem::take(&mut *RETIRING.lock().unwrap_or_else(PoisonError::into_inner));
-    for task in tasks {
+    for (_, task) in tasks {
         let _ = task.await;
     }
 }
@@ -1144,6 +1242,94 @@ mod tests {
             sweep_stale_sessions(&base.path().join("absent")).unwrap(),
             0
         );
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    // Given: a run that holds a boundary record (`intent.json`), a transcript copy and a staged
+    //        candidate whose session was just dropped and is still stopping: its helper writes
+    //        into the candidate's directory once more after the run has ended
+    // When: the run ends as a terminal run while the candidate is still stopping, then the
+    //       candidate's stop completes
+    // Then: nothing but the boundary record is left once the retirements are waited for: the end
+    //       of the run came after the candidate was done, not before
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_ends_while_its_candidate_is_still_stopping_is_ended_after_it() {
+        let run_id = "run-ends-while-a-candidate-stops";
+        let (run, finish) = run_with_a_stopping_candidate(run_id);
+
+        release_run(run_id);
+        finish.send(()).unwrap();
+        wait_retired().await;
+
+        assert_eq!(names_in(&run.0), ["intent.json"]);
+    }
+
+    // Given: the same run, ended while its candidate is still stopping, so that its directory is
+    //        not yet ended
+    // When: a request of the run wants its slot, before and after the candidate's stop completes
+    // Then: the slot is refused while the end is pending and is given only after the directory
+    //       is ended; what the request then writes is not removed by that end
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_of_a_run_whose_end_is_pending_gets_its_slot_only_after_the_end() {
+        let run_id = "run-continued-while-its-end-is-pending";
+        let (run, finish) = run_with_a_stopping_candidate(run_id);
+
+        release_run(run_id);
+        assert!(
+            matches!(try_take(run_id), Err(Refusal::Ending)),
+            "the slot is not given while the end is pending"
+        );
+        let request = tokio::spawn(async move { take(run_id).await.map(|(slot, _)| slot) });
+        finish.send(()).unwrap();
+        let slot = request.await.unwrap().unwrap();
+
+        assert_eq!(
+            names_in(&run.0),
+            ["intent.json"],
+            "the request came after the end"
+        );
+        let record = run.0.join("binding.json");
+        std::fs::write(&record, b"{}").unwrap();
+        drop(slot);
+        wait_retired().await;
+        assert!(record.exists(), "the end did not remove the new record");
+    }
+
+    /// A run holding a boundary record, a transcript copy and a staged candidate that is still
+    /// stopping: its stop is held until `finish` is sent, and ends with one last write into the
+    /// candidate's directory and the removal of that directory.
+    fn run_with_a_stopping_candidate(run_id: &str) -> (RunDir, tokio::sync::oneshot::Sender<()>) {
+        static BASE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        BASE.get_or_init(|| {
+            let base = tempfile::tempdir().unwrap();
+            install_host_services(SpawnLedger::new(), base.path()).unwrap();
+            base
+        });
+        let run = host_services().unwrap().run_dir(run_id);
+        let candidate = run.candidate("candidate-session");
+        std::fs::create_dir_all(run.config_dir()).unwrap();
+        std::fs::create_dir_all(candidate.config_dir()).unwrap();
+        std::fs::write(run.0.join(super::super::intent::INTENT_FILE), b"{}").unwrap();
+        let (finish, stopping) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = stopping.await;
+            std::fs::create_dir_all(candidate.config_dir()).unwrap();
+            std::fs::write(candidate.config_dir().join("late.log"), b"x").unwrap();
+            remove_with_retries(&candidate.0).await;
+        });
+        RETIRING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((run_id.to_owned(), task));
+        (run, finish)
     }
 }
 
