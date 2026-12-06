@@ -117,6 +117,9 @@ fn visit_candidates(
             }
             // 削除済みの variant など、現行の型で復元できない保存イベントは読み飛ばします。
             Err(StorageError::Serialization(_)) => skipped += 1,
+            Err(error @ StorageError::BodyUnresolved { .. }) if super::is_task_prompt_row(row) => {
+                super::warn_unresolved_prompt(candidate.id, &error);
+            }
             Err(error) => return Err(error),
         }
     }

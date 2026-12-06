@@ -23,7 +23,7 @@ use crate::inspect::{EventScope, InspectBodies, InspectEventsOptions};
 use crate::repo::content_blobs::{BodyScope, check_bodies};
 use crate::{Database, HardLimits, LimitKind, StorageError};
 
-fn event_at(kind: impl Into<EventKind>, nanos: u64) -> Event {
+pub(super) fn event_at(kind: impl Into<EventKind>, nanos: u64) -> Event {
     Event {
         meta: EventMeta {
             schema_version: event_bus::SCHEMA_VERSION,
@@ -35,7 +35,7 @@ fn event_at(kind: impl Into<EventKind>, nanos: u64) -> Event {
 }
 
 /// Text that does not compress, so that a blob's stored size follows its length.
-fn noise(seed: u64, bytes: usize) -> String {
+pub(super) fn noise(seed: u64, bytes: usize) -> String {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut text = String::with_capacity(bytes);
     while text.len() < bytes {
@@ -69,7 +69,7 @@ fn tool_completed(output: &str, detail: Option<serde_json::Value>) -> EventKind 
     .into()
 }
 
-fn database() -> Database {
+pub(super) fn database() -> Database {
     let database = Database::open_in_memory().unwrap();
     database
         .conn
@@ -82,7 +82,12 @@ fn database() -> Database {
     database
 }
 
-fn append(database: &Database, accounting: &mut EventAccounting, kind: EventKind, n: u64) -> i64 {
+pub(super) fn append(
+    database: &Database,
+    accounting: &mut EventAccounting,
+    kind: EventKind,
+    n: u64,
+) -> i64 {
     append_event(
         &database.conn,
         Some("s1"),
@@ -94,11 +99,11 @@ fn append(database: &Database, accounting: &mut EventAccounting, kind: EventKind
     .id
 }
 
-fn count(conn: &Connection, sql: &str) -> i64 {
+pub(super) fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
-fn format_of(conn: &Connection, id: i64) -> i64 {
+pub(super) fn format_of(conn: &Connection, id: i64) -> i64 {
     conn.query_row(
         "SELECT body_format FROM events WHERE id = ?1",
         [id],
@@ -107,7 +112,7 @@ fn format_of(conn: &Connection, id: i64) -> i64 {
     .unwrap()
 }
 
-fn assert_accounting(conn: &Connection) {
+pub(super) fn assert_accounting(conn: &Connection) {
     assert_eq!(
         count(
             conn,
@@ -538,7 +543,7 @@ fn the_accounting_triggers_follow_insert_update_delete_and_seed_a_late_session()
 }
 
 /// Removes the blob a token names, behind its references' back.
-fn damage_blob(conn: &Connection, text: &str, how: &str) {
+pub(super) fn damage_blob(conn: &Connection, text: &str, how: &str) {
     let token = BodyToken::of(text);
     conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
     match how {

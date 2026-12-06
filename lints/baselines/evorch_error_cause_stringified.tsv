@@ -292,7 +292,7 @@ evorch_error_cause_stringified	crates/storage/src/repo/eval_sample.rs	repo::eval
 evorch_error_cause_stringified	crates/storage/src/repo/eval_sample.rs	repo::eval_sample::save	arg: StorageError::Serialization(error.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::append_event_in_transaction	arg: StorageError::Serialization(error.to_string()) [in arm Some(containers) > closure #11 > closure #12]	1
 evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::append_event_in_transaction	arg: StorageError::Serialization(error.to_string()) [in closure]	1
-evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::append_event_in_transaction	arg: StorageError::Serialization(error.to_string()) [in if compressible_payload(kind, subkind) && (payload.len() >= crate::body_ref::TOKEN_…: then > closure #10]	1
+evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::append_event_in_transaction	arg: StorageError::Serialization(error.to_string()) [in if tokenizable_payload(kind, subkind) && (payload.len() >= crate::body_ref::TOKEN_T…: then > closure #10]	1
 evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::resolved_payload_json	arg: StorageError::Serialization(error.to_string()) [in arm StoredFormat::Tokenized > closure]	1
 evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::rewrite_payload	arg: StorageError::Serialization(error.to_string()) [in closure > closure #2]	1
 evorch_error_cause_stringified	crates/storage/src/repo/event.rs	repo::event::row_to_event	arg: StorageError::Serialization(error.to_string()) [in arm StoredFormat::Inline > closure]	1

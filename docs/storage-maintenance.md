@@ -43,7 +43,7 @@ WAL の削除、DB 本体だけのコピー、稼働中に個別にファイル�
 
 - **本文の正本は `run_messages` と `content_blobs`。** run の会話は `run_contexts`（header）と、メッセージ 1 件ごとの `run_messages` 行に保存する。UTF-8 で 2 KiB（2,048 バイト）以上の文字列は、内容アドレスの `content_blobs` に置いて骨組みには token だけを残す。blob は zstd レベル 3 で圧縮し、縮む場合だけ圧縮形式を採用する（しきい値は `body_ref.rs` の `TOKEN_THRESHOLD_BYTES`、圧縮は `body_store.rs` の `ZSTD_LEVEL`）。保存は変更のあったメッセージだけを書き（差分保存）、保存直後の全量読み戻しは行わない。詳細は[会話の保存形式](#会話の保存形式run_messages)。
 - **provenance は 1 メッセージ 1 行。** 以前は run ごとに `run_context_provenance.map_json` の 1 列へ全体を保存していた。現在は header と `run_message_provenance` の行に分割する。
-- **events の大きな本文も token 化されている。** Tool / Message / compaction の events の payload のうち、2 KiB 以上の文字列を同じ `content_blobs` に置く（`events.body_format`）。読み出しは token を本文に戻す。`evorch inspect events --bodies refs` は blob を読まずに token の hash と長さだけを示す。
+- **events の大きな本文も token 化されている。** Tool / Message / compaction の events と `Lifecycle/TaskPromptPublished` の payload のうち、2 KiB 以上の文字列を同じ `content_blobs` に置く（`events.body_format`）。`TaskPromptPublished` の payload は token 化後も TEXT の JSON（zstd にしない）で、run / parent / role / agent 名 / skills は平文のまま。この変更より前に保存された行は inline のまま読め、移行しない。読み出しは token を本文に戻す。`evorch inspect events --bodies refs` は blob を読まずに token の hash と長さだけを示す。
 - **GUI は本文を自分では開かない。** 以前の GUI が持っていたローカルの本文 resolver（`crates/gui/src/body/`）は削除した。core client は本文を core の protocol 経由で受け取る。
 - **旧形式は開かない。** schema 44 未満の DB は、`Database::open`・GUI の起動・`evorch inspect`・保守コマンドのいずれでも `ConversionRequired` で拒否され、DB は変更されない（[回復手順](#回復手順)）。
 
