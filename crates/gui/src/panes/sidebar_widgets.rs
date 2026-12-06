@@ -1110,22 +1110,33 @@ pub fn sidebar_toolbar(
     // the widths they actually take (a glyph plus padding can exceed `ICON_BUTTON`).
     let hidden_label = hidden_label(view.hidden_count);
     let hidden_text = icons::with_icon(icons::EYE_SLASH, view.hidden_count.to_string());
-    let hidden_width = if view.hidden_count == 0 {
-        0.0
-    } else {
-        SP_1 + (text_width(
-            ui,
-            &hidden_text,
-            egui::TextStyle::Button.resolve(ui.style()),
-        ) + 2.0 * ui.spacing().button_padding.x)
-            .max(ICON_BUTTON)
+    // The widths of the `+` button and of the buttons on the right with `padding` either side
+    // of each glyph.
+    let widths = |padding: f32| {
+        let icon = |glyph: &str| {
+            (text_width(ui, glyph, egui::FontId::proportional(FONT_ICON)) + 2.0 * padding)
+                .max(ICON_BUTTON)
+        };
+        let hidden = if view.hidden_count == 0 {
+            0.0
+        } else {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            SP_1 + (text_width(ui, &hidden_text, font) + 2.0 * padding).max(ICON_BUTTON)
+        };
+        let right = hidden
+            + icon(icons::ARROWS_DOWN_UP)
+            + icon(icons::ARROWS_IN_LINE_VERTICAL).max(icon(icons::ARROWS_OUT_LINE_VERTICAL));
+        (icon(icons::PLUS), right)
     };
-    let right_width = hidden_width
-        + icon_button_width(ui, icons::ARROWS_DOWN_UP)
-        + icon_button_width(ui, icons::ARROWS_IN_LINE_VERTICAL)
-            .max(icon_button_width(ui, icons::ARROWS_OUT_LINE_VERTICAL));
+    let padding = ui.spacing().button_padding.x;
+    let (plus_width, right_width) = widths(padding);
     let wide = inner.width() >= full_width + right_width + 2.0 * SP_1;
-
+    // Even with only `+` the buttons may not fit side by side (a narrow dock and a long count):
+    // the room inside each button is cut, never the button below its minimum size, so they
+    // neither overlap nor lose their click area.
+    if inner.width() < plus_width + right_width + 2.0 * SP_1 {
+        strip.spacing_mut().button_padding.x = SP_1;
+    }
     if wide {
         let response = strip.add(ghost(add_text).min_size(egui::vec2(0.0, ICON_BUTTON)));
         accessible(&response, ADD_LABEL);
@@ -1164,12 +1175,6 @@ fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
         .layout_no_wrap(text.to_owned(), font, palette().TEXT)
         .size()
         .x
-}
-
-/// Width an icon button takes: its glyph and padding, never below `ICON_BUTTON`.
-fn icon_button_width(ui: &Ui, icon: &str) -> f32 {
-    let glyph = text_width(ui, icon, egui::FontId::proportional(FONT_ICON));
-    (glyph + 2.0 * ui.spacing().button_padding.x).max(ICON_BUTTON)
 }
 
 /// Folds every project when any is open, otherwise unfolds them all.
@@ -1583,6 +1588,45 @@ mod tests {
             );
             harness
                 .get_by_role_and_label(egui::accesskit::Role::Button, "Hidden projects (12)")
+                .click();
+            harness.run();
+            harness.get_by_label("Old project");
+        }
+    }
+
+    // Given: the narrowest dock the sidebar gets (about 175 pt) and a two- and a three-digit
+    //        count of hidden projects
+    // Then: the four buttons keep their minimum size and do not overlap, and Add project and
+    //       Hidden projects can each be pressed
+    #[test]
+    fn toolbar_in_the_narrowest_dock_keeps_four_pressable_buttons() {
+        for count in [12, 123] {
+            let label = format!("Hidden projects ({count})");
+            let mut harness = toolbar_with_hidden(175.0, count);
+            let names = [
+                "Add project",
+                label.as_str(),
+                "Sort projects",
+                "Collapse all projects",
+            ];
+            let rects: Vec<egui::Rect> = names
+                .iter()
+                .map(|name| harness.get_by_label(name).rect())
+                .collect();
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.width() >= 24.0 && a.height() >= 24.0, "{count}: {a:?}");
+                assert!(a.min.x >= 0.0 && a.max.x <= 175.0, "{count}: {a:?}");
+                for b in &rects[i + 1..] {
+                    assert!(!a.intersects(*b), "{count}: {a:?} overlaps {b:?}");
+                }
+            }
+            // Each is pressed at its own centre, where nothing else lies.
+            harness.get_by_label("Add project").click();
+            harness.run();
+            assert_eq!(harness.state(), &Some(ToolbarAction::AddProject), "{count}");
+            assert!(harness.query_by_label("Old project").is_none());
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, &label)
                 .click();
             harness.run();
             harness.get_by_label("Old project");
