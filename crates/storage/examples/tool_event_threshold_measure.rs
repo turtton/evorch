@@ -360,6 +360,52 @@ fn options() -> Result<Options> {
     })
 }
 
+/// Per-row CPU of the one-shot zstd level 3 compression and of the decompression of the stored
+/// texts that this change newly tries to compress, as the minimum of several trials per row so
+/// that a loaded machine does not show. This is the codec part of the writer and reader cost.
+fn codec_report(texts: &[String]) -> Value {
+    const TRIALS: usize = 9;
+    let (mut compress, mut decompress, mut smaller) = (Vec::new(), Vec::new(), 0);
+    for text in texts {
+        let mut best_compress = u128::MAX;
+        let mut frame = Vec::new();
+        for _ in 0..TRIALS {
+            let start = std::time::Instant::now();
+            let packed = zstd::bulk::compress(text.as_bytes(), 3).unwrap_or_default();
+            best_compress = best_compress.min(start.elapsed().as_nanos());
+            frame = packed;
+        }
+        if frame.len() < text.len() {
+            smaller += 1;
+        }
+        let mut best_decompress = u128::MAX;
+        for _ in 0..TRIALS {
+            let start = std::time::Instant::now();
+            let plain = zstd::stream::decode_all(frame.as_slice()).unwrap_or_default();
+            best_decompress = best_decompress.min(start.elapsed().as_nanos());
+            assert_eq!(plain.len(), text.len());
+        }
+        compress.push(best_compress);
+        decompress.push(best_decompress);
+    }
+    let summary = |values: &mut Vec<u128>| {
+        values.sort_unstable();
+        let n = values.len().max(1);
+        json!({
+            "median_ns": values.get(n / 2),
+            "p90_ns": values.get(n * 9 / 10),
+            "mean_ns": values.iter().sum::<u128>() / n as u128,
+        })
+    };
+    json!({
+        "report": "codec",
+        "rows": texts.len(),
+        "rows_smaller": smaller,
+        "compress": summary(&mut compress),
+        "decompress": summary(&mut decompress),
+    })
+}
+
 /// CPU nanoseconds of the threads of this process whose name starts with `only` (all threads for
 /// `""`), from the scheduler statistics.
 fn cpu_ns(only: &str) -> Option<u64> {
@@ -482,13 +528,23 @@ fn main() -> Result<()> {
     )?;
     let mut digest = Sha256::new();
     let mut decoded = 0u64;
+    let mut tried: Vec<String> = Vec::new();
     for_each_event_ordered_deferred(&connection, i64::MAX, |row| {
         if let DeferredRow::Event(event) = row {
+            let text = serde_json::to_string(&event.event.kind).unwrap_or_default();
             digest.update(event.id.to_le_bytes());
-            digest.update(serde_json::to_string(&event.event.kind).unwrap_or_default());
+            digest.update(&text);
             decoded += 1;
+            let tool = matches!(
+                event.subkind.as_deref(),
+                Some("ToolStarted" | "ToolCompleted")
+            );
+            if tool && (256..2048).contains(&text.len()) {
+                tried.push(text);
+            }
         }
     })?;
+    println!("{}", codec_report(&tried));
     let hex: String = digest
         .finalize()
         .iter()
