@@ -38,6 +38,13 @@ pub(super) struct Versions {
 }
 
 impl Versions {
+    /// Whether the record leaves out a version that decides what its transcript copy holds.
+    fn unrecorded(&self) -> bool {
+        [&self.sdk, &self.claude_code, &self.node]
+            .iter()
+            .any(|version| version.trim().is_empty())
+    }
+
     /// The versions that decide what a transcript copy holds, without the frame protocol.
     fn same_transcript_writer(&self, other: &Self) -> bool {
         (&self.sdk, &self.claude_code, &self.node) == (&other.sdk, &other.claude_code, &other.node)
@@ -206,6 +213,10 @@ pub(super) struct Transition {
     pub replaced: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
+    /// What the restart found that no same-session resume could carry (`copy_missing`,
+    /// `version_difference:sdk,node`), for a restart's host summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
 }
 
 /// Why a record is not resumed in place. Each case a restore can meet is its own variant, so
@@ -213,6 +224,10 @@ pub(super) struct Transition {
 /// refusal that stays) never depends on the wording of a reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Cause {
+    /// The record names no SDK, Claude Code or Node version, so it cannot be told to differ.
+    VersionUnrecorded,
+    /// The record names no session.
+    SessionUnrecorded,
     /// The record file exists but cannot be read (an I/O error, not an absent file).
     RecordUnreadable,
     RecordUnparsable,
@@ -338,6 +353,19 @@ impl Cause {
     pub(super) const fn is_candidate(&self) -> bool {
         matches!(self, Self::Candidate(_))
     }
+
+    /// A difference that says nothing about the copy, so the copy is still held to the position:
+    /// a catalog change, or another writer's version (whose copy a summary does not trust unread).
+    fn is_copy_neutral(&self) -> bool {
+        matches!(
+            self,
+            Self::CatalogChanged
+                | Self::Candidate(Candidate {
+                    reason: Reason::VersionDifference(_),
+                    ..
+                })
+        )
+    }
 }
 
 /// Why a record cannot be resumed, and what the user can do about it.
@@ -360,6 +388,30 @@ impl Refusal {
             Reason::VersionDifference(fields) => Finding::VersionDifference(fields.clone()),
             Reason::CompletedBatch => Finding::CompletedBatch,
         })
+    }
+}
+
+impl Refusal {
+    /// The one finding a restart's host summary may replace a record for: the transcript copy is
+    /// truly absent, or another SDK, Claude Code or Node wrote it, and nothing else differs. A
+    /// differing tool catalog is nothing else only when the same restart proves it
+    /// (`catalog_proven`): the new session starts with the current catalog either way.
+    pub(super) fn restart_finding(
+        &self,
+        catalog_proven: bool,
+    ) -> Option<crate::sdk_boundary::Finding> {
+        use crate::sdk_boundary::Finding;
+        let Cause::Candidate(candidate) = &self.cause else {
+            return None;
+        };
+        if candidate.catalog_changed && !catalog_proven {
+            return None;
+        }
+        match &candidate.reason {
+            Reason::CopyMissing => Some(Finding::CopyMissing),
+            Reason::VersionDifference(fields) => Some(Finding::VersionDifference(fields.clone())),
+            Reason::CompletedBatch => None,
+        }
     }
 }
 
@@ -482,6 +534,29 @@ impl Binding {
                 self.awaiting_first_request(awaiting)
             });
         }
+        if self.session_id.trim().is_empty() {
+            return Err(refuse(
+                Cause::SessionUnrecorded,
+                format!("The session record of {} names no session.", self.run_id),
+                RECOVER_NEW_RUN,
+            ));
+        }
+        // The copy is looked for under the session that took the run over, which is the session
+        // the record names: another name is a copy nobody confirmed.
+        if self
+            .home
+            .as_deref()
+            .is_some_and(|home| home != self.session_id)
+        {
+            return Err(refuse(
+                Cause::SessionUnrecorded,
+                format!(
+                    "The session record of {} names a copy that is not its session's.",
+                    self.run_id
+                ),
+                RECOVER_NEW_RUN,
+            ));
+        }
         let contents: Vec<String> = evidence
             .conversation
             .iter()
@@ -508,7 +583,7 @@ impl Binding {
             Ok(()) if self.pending.is_empty() => {
                 match &self.sdk {
                     None => found.push(self.no_sdk_position()),
-                    Some(confirmed) if found.iter().all(|r| r.cause == Cause::CatalogChanged) => {
+                    Some(confirmed) if found.iter().all(|r| r.cause.is_copy_neutral()) => {
                         if let Err(refusal) = self.check_transcript(confirmed, &transcript()) {
                             found.push(refusal);
                         }
@@ -609,7 +684,15 @@ impl Binding {
                 RECOVER_VERSION,
             ));
         }
-        if !self.versions.same_transcript_writer(now.versions) {
+        if self.versions.unrecorded() {
+            found.push(refuse(
+                Cause::VersionUnrecorded,
+                format!(
+                    "The session record of {run} names no SDK, Claude Code or Node version, so it cannot be told which build wrote its transcript copy."
+                ),
+                RECOVER_VERSION,
+            ));
+        } else if !self.versions.same_transcript_writer(now.versions) {
             found.push(candidate(
                 Reason::VersionDifference(self.versions.differs_from(now.versions)),
                 format!(
@@ -1229,7 +1312,9 @@ fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transc
                 return std::fs::read_to_string(&path)
                     .map_err(|error| Transcript::Unreadable(error.to_string()));
             }
-            Ok(_) => {}
+            Ok(_) => {
+                failure.get_or_insert(format!("{} is not a file", path.display()));
+            }
             Err(error) if absent(&error) => {}
             Err(error) => {
                 failure.get_or_insert(error.to_string());
@@ -1711,6 +1796,7 @@ mod tests {
             new_system_digest: None,
             replaced: None,
             checkpoint: None,
+            finding: None,
         });
         let resume = judge_plain(&carried, &history()[..2]).unwrap();
         assert!(!resume.catalog_changed && resume.current_system);
@@ -1785,8 +1871,8 @@ mod tests {
     // Given: records written by another SDK, Claude Code or Node, with and without another
     // protocol
     // When: each is judged
-    // Then: each is a version candidate naming exactly the parts that differ; the transcript
-    // is not read (the copy was written by a writer this build does not trust)
+    // Then: each is a version candidate naming exactly the parts that differ, the matching copy
+    // being held to the confirmed position all the same
     #[test]
     fn another_writers_version_is_a_candidate_naming_the_parts_that_differ() {
         let alive = |_: u32| false;
@@ -1833,7 +1919,7 @@ mod tests {
                         catalog_change: None,
                         member_switch: false,
                     },
-                    || panic!("the copy of another writer is not read"),
+                    || Transcript::Found(confirmed()),
                 )
                 .unwrap_err();
             assert_eq!(
@@ -1841,6 +1927,68 @@ mod tests {
                 candidate_of(Reason::VersionDifference(fields.clone()))
             );
             assert_eq!(refusal.finding(), Some(Finding::VersionDifference(fields)));
+        }
+    }
+
+    // Given: a refusal for each candidate reason (with and without a catalog difference beside
+    // it), and refusals that are no candidate
+    // When: the finding a restart's host summary replaces is read from each
+    // Then: only a missing copy or another writer's version that stands alone is one; a completed
+    // batch, a catalog difference beside either, and every other cause are not
+    #[test]
+    fn only_a_lone_missing_copy_or_other_version_is_what_a_restart_summary_replaces() {
+        use crate::sdk_boundary::{Finding, VersionField};
+        let refusal = |cause| refuse(cause, "reason", RECOVER_VERSION);
+        let with = |reason: Reason, catalog_changed| {
+            refusal(Cause::Candidate(Candidate {
+                reason,
+                catalog_changed,
+            }))
+        };
+        let fields = vec![VersionField::Sdk, VersionField::Node];
+        assert_eq!(
+            with(Reason::CopyMissing, false).restart_finding(false),
+            Some(Finding::CopyMissing)
+        );
+        assert_eq!(
+            with(Reason::VersionDifference(fields.clone()), false).restart_finding(false),
+            Some(Finding::VersionDifference(fields.clone()))
+        );
+        for reason in [
+            Reason::CopyMissing,
+            Reason::VersionDifference(fields.clone()),
+            Reason::CompletedBatch,
+        ] {
+            assert_eq!(with(reason, true).restart_finding(false), None);
+        }
+        // The same restart proving the catalog difference makes it nothing else; a completed batch
+        // is never what a restart summary replaces.
+        assert_eq!(
+            with(Reason::CopyMissing, true).restart_finding(true),
+            Some(Finding::CopyMissing)
+        );
+        assert_eq!(
+            with(Reason::VersionDifference(fields.clone()), true).restart_finding(true),
+            Some(Finding::VersionDifference(fields))
+        );
+        assert_eq!(
+            with(Reason::CompletedBatch, true).restart_finding(true),
+            None
+        );
+        assert_eq!(
+            with(Reason::CompletedBatch, false).restart_finding(false),
+            None
+        );
+        for cause in [
+            Cause::CopyUnreadable,
+            Cause::ContentAltered,
+            Cause::AccountChanged,
+            Cause::Composite(vec![
+                Cause::AccountChanged,
+                candidate_of(Reason::CopyMissing),
+            ]),
+        ] {
+            assert_eq!(refusal(cause).restart_finding(true), None);
         }
     }
 
@@ -1902,6 +2050,13 @@ mod tests {
             Transcript::Unreadable(_)
         ));
         std::fs::remove_file(projects.join("-work").join("s.jsonl")).unwrap();
+        // Something that is not a file where the copy should be is no absent copy either.
+        std::fs::create_dir(projects.join("-work").join("s.jsonl")).unwrap();
+        assert!(matches!(
+            read_transcript(dir.path(), "s"),
+            Transcript::Unreadable(_)
+        ));
+        std::fs::remove_dir(projects.join("-work").join("s.jsonl")).unwrap();
         // A listing that fails for a reason other than absence.
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1928,6 +2083,123 @@ mod tests {
             assert_eq!(refusal.finding(), None);
             assert!(!refusal.recovery.is_empty());
         }
+    }
+
+    // Given: a record of another version, judged against a copy that is missing, unreadable,
+    // altered, a lost tail or matching; and records that name no version or no session
+    // When: each is judged
+    // Then: the copy is held to the confirmed position beside the version difference, so only the
+    // matching copy leaves the version as the one candidate; a record that names no version is
+    // no "other version" and one that names no session is refused whatever else is true
+    #[test]
+    fn a_version_difference_still_holds_the_copy_to_the_position_and_the_record_to_be_complete() {
+        let alive = |_: u32| false;
+        let other_writer = Versions {
+            claude_code: "9".into(),
+            ..versions()
+        };
+        let conversation = history()[..2].to_vec();
+        let version = candidate_of(Reason::VersionDifference(vec![VersionField::ClaudeCode]));
+        let run = |b: &Binding, v: &Versions, transcript: Transcript| {
+            judged(b, &now(v, &alive), &conversation, None, transcript)
+                .unwrap_err()
+                .cause
+        };
+        assert_eq!(
+            run(&settled(), &other_writer, Transcript::Found(confirmed())),
+            version
+        );
+        let mut altered = confirmed();
+        altered.fingerprint = "other-fp".into();
+        for (transcript, other) in [
+            (Transcript::Missing, candidate_of(Reason::CopyMissing)),
+            (
+                Transcript::Unreadable("denied".into()),
+                Cause::CopyUnreadable,
+            ),
+            (Transcript::Found(altered), Cause::ContentAltered),
+        ] {
+            assert_eq!(
+                run(&settled(), &other_writer, transcript),
+                Cause::Composite(vec![version.clone(), other])
+            );
+        }
+        let mut shorter = confirmed();
+        shorter.assistant_messages -= 1;
+        shorter.entries -= 1;
+        assert_eq!(
+            run(&settled(), &other_writer, Transcript::Found(shorter)),
+            Cause::Composite(vec![version.clone(), Cause::TailMissing])
+        );
+        for blank in [
+            Versions {
+                sdk: String::new(),
+                ..versions()
+            },
+            Versions {
+                claude_code: String::new(),
+                ..versions()
+            },
+            Versions {
+                node: String::new(),
+                ..versions()
+            },
+            Versions {
+                sdk: " ".into(),
+                ..versions()
+            },
+            Versions {
+                claude_code: "\t".into(),
+                ..versions()
+            },
+            Versions {
+                node: " \n".into(),
+                ..versions()
+            },
+        ] {
+            let mut unrecorded = settled();
+            unrecorded.versions = blank;
+            assert_eq!(
+                run(&unrecorded, &versions(), Transcript::Found(confirmed())),
+                Cause::VersionUnrecorded
+            );
+        }
+        for name in ["", " ", "\t\n"] {
+            let mut no_session = settled();
+            no_session.session_id = name.into();
+            assert_eq!(
+                run(&no_session, &versions(), Transcript::Found(confirmed())),
+                Cause::SessionUnrecorded
+            );
+        }
+        // The copy is the session's own: a record that names another one is refused, and the one
+        // that names itself (what a host summary writes) is not.
+        let mut elsewhere = settled();
+        elsewhere.home = Some(format!("{}-other", elsewhere.session_id));
+        assert_eq!(
+            run(&elsewhere, &versions(), Transcript::Found(confirmed())),
+            Cause::SessionUnrecorded
+        );
+        for home in [String::new(), " ".into()] {
+            let mut blank = settled();
+            blank.home = Some(home);
+            assert_eq!(
+                run(&blank, &versions(), Transcript::Found(confirmed())),
+                Cause::SessionUnrecorded
+            );
+        }
+        let mut own = settled();
+        own.home = Some(own.session_id.clone());
+        assert!(
+            judged(
+                &own,
+                &now(&versions(), &alive),
+                &conversation,
+                None,
+                Transcript::Found(confirmed())
+            )
+            .is_ok()
+        );
     }
 
     // Given: another version together with each of another account, profile, model, a rewritten
@@ -2292,6 +2564,7 @@ mod tests {
                 new_system_digest: None,
                 replaced: None,
                 checkpoint: Some("ckpt".into()),
+                finding: None,
             });
             record
         };
@@ -3207,6 +3480,7 @@ mod tests {
             new_system_digest: Some("sys-2".into()),
             replaced: None,
             checkpoint: None,
+            finding: None,
         });
         let resume = judge_plain(&moved, &history()[..2]).unwrap();
         assert!(resume.current_system && !resume.member_changed && !resume.catalog_changed);

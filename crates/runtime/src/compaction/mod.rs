@@ -216,6 +216,55 @@ pub(crate) async fn compact_sealed_restart(
     if !sdk_summary_destination(state).await {
         return Ok(None);
     }
+    compact_restart(state, restart).await.map(Some)
+}
+
+/// The summary of a restarted run whose saved SDK record cannot be resumed in place for the two
+/// reasons a restart's host summary replaces (ADR 0048 b2 3b): its transcript copy is truly
+/// missing, or another SDK, Claude Code or Node wrote it. The provider names the finding before
+/// anything is prepared; every other judgement (a record that resumes, a refusal, a record it
+/// cannot read) is left to the run's own request. The same one-shot summary as a sealed wait
+/// follows, with the restart alone as its evidence: the compaction setting, cooldown and per-run
+/// limits do not apply.
+///
+/// `None` when nothing is to be replaced.
+pub(crate) async fn compact_restart_copy(
+    state: &mut LoopState,
+    restart: providers::sdk_boundary::BoundaryFact,
+) -> Result<Option<CompactionOutcome>, CompactionError> {
+    if !sdk_summary_destination(state).await {
+        return Ok(None);
+    }
+    let before = state.context.visible_messages();
+    let invocation = agent_invocation(state);
+    let boundary = providers::sdk_boundary::SdkBoundary::new(
+        state.sdk_boundary.reserve_id(),
+        state.task.run_id.to_string(),
+        vec![restart.clone()],
+    )?;
+    let finding = state
+        .shared
+        .model
+        .restart_summary_finding(crate::SdkBoundaryRequest {
+            invocation: &invocation,
+            role: state.run_role(),
+            boundary: &boundary,
+            before: &before,
+            after: &before,
+            tools: &state.tool_specs,
+        })
+        .await
+        .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?;
+    if finding.is_none() {
+        return Ok(None);
+    }
+    compact_restart(state, vec![restart]).await.map(Some)
+}
+
+async fn compact_restart(
+    state: &mut LoopState,
+    restart: Vec<providers::sdk_boundary::BoundaryFact>,
+) -> Result<CompactionOutcome, CompactionError> {
     let before = (
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
@@ -229,7 +278,7 @@ pub(crate) async fn compact_sealed_restart(
     ) = before;
     let outcome = result?;
     state.compaction.restart_b_pending = true;
-    Ok(Some(outcome))
+    Ok(outcome)
 }
 
 /// The invocation of the run's next Agent request, as the loop makes it.

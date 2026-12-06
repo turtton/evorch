@@ -245,6 +245,20 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    async fn restart_summary_finding(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), request.tools);
+        current
+            .restart_summary_finding(crate::SdkBoundaryRequest {
+                tools: &tools,
+                ..request
+            })
+            .await
+    }
+
     async fn compact_context(
         &self,
         invocation: &AgentInvocationContext,

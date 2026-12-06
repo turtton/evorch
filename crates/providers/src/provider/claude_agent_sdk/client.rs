@@ -238,6 +238,8 @@ impl ClaudeAgentSdkClient {
             after: &after,
             open_batch,
             seal: facts.seal,
+            restart_copy: facts.restart_copy,
+            restart: facts.restart,
             provenance: facts.provenance,
         };
         stage(&step, launchable, reservation, taken, Some(summary), proc).await
@@ -255,6 +257,44 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         self.stage_summary(request, before, boundary, false, &LinuxProc)
             .await
     }
+
+    async fn restart_summary_finding(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+    ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
+        let (run_id, generation) = Self::validate(request)?;
+        if boundary.run_id() != run_id {
+            return Err(unavailable("the boundary belongs to another run"));
+        }
+        let restart = boundary.facts().iter().find_map(|fact| match fact {
+            BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => Some(fact),
+            _ => None,
+        });
+        let step = self.step_of(request, run_id, generation, None);
+        if step.system.trim().is_empty() {
+            return Ok(None);
+        }
+        let before: Vec<&crate::Message> = before
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .collect();
+        // The run's slot is held while its record is read, so that no request of the run changes
+        // it meanwhile; a live session is no restart's record and is left alone.
+        let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
+        if let Taken::Session(session) = taken {
+            reservation.put(session);
+            return Ok(None);
+        }
+        restart_finding(
+            &step,
+            &before,
+            &convert::digest(&[&step.system]),
+            &convert::catalog_digest(&step.tools),
+            restart,
+        )
+    }
 }
 
 /// What a boundary the host asks to stage names. A host compaction is one fact. The restart of a
@@ -265,6 +305,10 @@ struct SummaryFacts<'a> {
     checkpoint: &'a str,
     /// The calls of the wait the run was sealed on, for a restart's summary.
     seal: Option<&'a [String]>,
+    /// A restart with no seal: the run's record is judged for a missing copy or another writer's
+    /// version (the only things beside a sealed wait a restart's summary replaces).
+    restart_copy: bool,
+    restart: Option<&'a crate::sdk_boundary::RestartFact>,
     provenance: hub::Provenance,
 }
 
@@ -286,14 +330,16 @@ impl<'a> SummaryFacts<'a> {
         let checkpoint = checkpoint.ok_or_else(|| {
             unavailable("a summary boundary names the checkpoint the host committed")
         })?;
-        if restart.is_some() != seal.is_some() {
+        if seal.is_some() && restart.is_none() {
             return Err(unavailable(
-                "a sealed tool wait is summarized only at the restart that found it, and a restart only for its sealed wait in this build",
+                "a sealed tool wait is summarized only at the restart that found it",
             ));
         }
         Ok(Self {
             checkpoint,
             seal,
+            restart_copy: restart.is_some() && seal.is_none(),
+            restart,
             provenance: hub::Provenance {
                 reasons: boundary
                     .kinds()
@@ -302,6 +348,9 @@ impl<'a> SummaryFacts<'a> {
                     .collect(),
                 old_build: restart.and_then(|fact| fact.old_build.clone()),
                 new_build: restart.and_then(|fact| fact.new_build.clone()),
+                finding: None,
+                old_catalog: None,
+                new_catalog: None,
             },
         })
     }
@@ -594,14 +643,17 @@ fn report_transition(step: &Step, transition: &store::Transition) {
             named(&transition.new_system_digest),
         ),
         store::Method::HostSummary => format!(
-            "boundary {} of {} ({}): session {} replaced by {} from host checkpoint {}; \
-             instructions, tool catalog and settings are unchanged",
+            "boundary {} of {} ({}): session {} replaced by {} from host checkpoint {}; {}",
             transition.boundary_id,
             step.run_id,
             transition.reasons.join("+"),
             named(&transition.replaced),
             transition.session_id,
             named(&transition.checkpoint),
+            hub::unchanged_clause(
+                transition.old_catalog.as_deref(),
+                transition.new_catalog.as_deref()
+            ),
         ),
     };
     bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
@@ -1269,6 +1321,7 @@ async fn open_session(
             new_system_digest: None,
             replaced: None,
             checkpoint: None,
+            finding: None,
         });
     }
     if let (true, Some(boundary)) = (resume.member_changed, step.boundary.as_ref()) {
@@ -1299,6 +1352,7 @@ async fn open_session(
             new_system_digest: Some(system_digest.to_owned()),
             replaced: None,
             checkpoint: None,
+            finding: None,
         });
     }
     if let Some(transition) = carried {
@@ -1404,6 +1458,9 @@ async fn start_unsent(
         new_build: restart
             .and_then(|fact| fact.new_build.clone())
             .or_else(|| named.and_then(|transition| transition.new_build.clone())),
+        old_catalog: named.and_then(|transition| transition.old_catalog.clone()),
+        new_catalog: named.and_then(|transition| transition.new_catalog.clone()),
+        finding: named.and_then(|transition| transition.finding.clone()),
     };
     hub::take_over(
         &mut session,
@@ -1515,6 +1572,12 @@ struct Summary<'a> {
     /// The calls of the tool wait a restarted run was sealed on: the record is then the stopped
     /// session's, with those calls unanswered and every result held by the host.
     seal: Option<&'a [String]>,
+    /// The record is a restart's: judged for a missing copy or another writer's version, which
+    /// is what this boundary replaces.
+    restart_copy: bool,
+    /// The restart's own fact: what it proved about the tool catalog, which a summary of the
+    /// restart may carry.
+    restart: Option<&'a crate::sdk_boundary::RestartFact>,
     /// The kinds of the boundary's facts.
     provenance: hub::Provenance,
 }
@@ -1554,7 +1617,9 @@ async fn stage(
 ) -> Result<StagedCandidate, ProviderError> {
     let before = summary.as_ref().map(|summary| summary.before);
     let seal = summary.as_ref().and_then(|summary| summary.seal);
-    let provenance = summary
+    let restart_copy = summary.as_ref().is_some_and(|summary| summary.restart_copy);
+    let restart = summary.as_ref().and_then(|summary| summary.restart);
+    let mut provenance = summary
         .as_ref()
         .map(|summary| summary.provenance.clone())
         .unwrap_or_else(|| hub::Provenance {
@@ -1578,13 +1643,13 @@ async fn stage(
     let stopped = match taken {
         Taken::Session(mut old) => {
             if let Some(summary) = &summary
-                && summary.seal.is_some()
+                && (summary.seal.is_some() || summary.restart_copy)
             {
                 // A restart's summary replaces the record of a session that is gone. A live
                 // session of the run is not that record, and nothing is stopped for it.
                 reservation.put(old);
                 return Err(unavailable(format!(
-                    "{} has a live session, so the restart of a sealed tool wait is not summarized; nothing was stopped",
+                    "{} has a live session, so the restart is not summarized; nothing was stopped",
                     step.run_id
                 )));
             }
@@ -1680,14 +1745,14 @@ async fn stage(
                 match intent::settle(run_dir, binding, proc, &purpose) {
                     Err(refusal) => return Err(intent_error(step, &refusal)),
                     Ok(intent::Settled::Held(mut intent)) => {
-                        if seal.is_some() {
+                        if seal.is_some() || restart_copy {
                             // The record of an unfinished boundary of this run is not the
-                            // evidence of a restart's sealed wait, and is left as it is.
+                            // evidence of a restart's summary, and is left as it is.
                             return Err(intent_error(
                                 step,
                                 &intent::IntentRefusal::Mismatch {
                                     held: intent.key.checkpoint.clone(),
-                                    detail: "the run holds an unfinished boundary, which a restart's summary of a sealed tool wait does not complete"
+                                    detail: "the run holds an unfinished boundary, which a restart's summary does not complete"
                                         .to_owned(),
                                 },
                             ));
@@ -1720,10 +1785,26 @@ async fn stage(
             if held.is_none()
                 && let Some(before) = before
             {
-                let (id, digest) =
-                    verify_record(step, before, &system_digest, &catalog_digest, seal)?;
+                let (id, digest, finding) = verify_record(
+                    step,
+                    before,
+                    &system_digest,
+                    &catalog_digest,
+                    Replaces::of(seal, restart_copy),
+                    restart,
+                )?;
                 replaced.session_id = id;
                 replaced.catalog_digest = digest;
+                if let Some(finding) = finding {
+                    provenance.finding = Some(describe_finding(&finding));
+                    let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
+                    if saved != catalog_digest
+                        && let Some(proven) = proven_catalogs(restart, saved, &catalog_digest)
+                    {
+                        provenance.old_catalog.clone_from(&proven.old_catalog);
+                        provenance.new_catalog.clone_from(&proven.new_catalog);
+                    }
+                }
             }
             guard = held;
             Stopped::NoLiveSession
@@ -1815,22 +1896,70 @@ fn ends_in_batch(old: &RunSession, before: &[&crate::Message]) -> bool {
         && calls.iter().zip(&old.pending).all(|(call, id)| call == id)
 }
 
+/// What a summary boundary replaces when the run has no live session: the record the host
+/// judges, and the one case of it that the boundary stands in for.
+#[derive(Clone, Copy)]
+enum Replaces<'a> {
+    /// A record that could be resumed as it stands (a compaction).
+    Resumable,
+    /// The stopped session of a sealed tool wait, with these calls.
+    SealedWait(&'a [String]),
+    /// A restart's record whose transcript copy is missing or was written by another version.
+    UnreadableCopy,
+}
+
+impl<'a> Replaces<'a> {
+    fn of(seal: Option<&'a [String]>, restart_copy: bool) -> Self {
+        match (seal, restart_copy) {
+            (Some(calls), _) => Self::SealedWait(calls),
+            (None, true) => Self::UnreadableCopy,
+            (None, false) => Self::Resumable,
+        }
+    }
+}
+
+fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
+    use crate::sdk_boundary::Finding;
+    match finding {
+        Finding::CopyMissing => "copy_missing".to_owned(),
+        Finding::CompletedBatch => "completed_batch".to_owned(),
+        Finding::VersionDifference(fields) => format!(
+            "version_difference:{}",
+            fields
+                .iter()
+                .map(|field| field.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+/// The session id, the catalog digest and the finding a restart summary replaces, as verified.
+type Verified = (
+    Option<String>,
+    Option<String>,
+    Option<crate::sdk_boundary::Finding>,
+);
+
 /// With no live session, the run's record has to be one that could be resumed against `before`:
 /// the same judgement as a resume, so that a run nobody has proven the history of is not
-/// summarized. Returns the session and catalog digest the record names. A run with neither a
-/// record nor history has nothing to replace.
+/// summarized. Returns the session and catalog digest the record names, and what a restart's
+/// summary replaced it for. A run with neither a record nor history has nothing to replace.
 ///
-/// With `seal` (the restart of a sealed tool wait) the record is instead the one judgement
-/// that says: the stopped session's calls are unanswered in the SDK, they are those of the
-/// wait, and the host holds every result of that batch in order. Anything else the judgement
-/// found (another catalog, version, profile, account or setting) is a refusal with it.
+/// With a sealed wait the record is instead the one judgement that says: the stopped session's
+/// calls are unanswered in the SDK, they are those of the wait, and the host holds every result
+/// of that batch in order. With an unreadable copy it is the judgement that says the copy is
+/// truly absent or was written by another SDK, Claude Code or Node, and nothing else differs.
+/// Anything else the judgement found (another catalog, profile, account or setting, an altered
+/// or unreadable copy) is a refusal with it.
 fn verify_record(
     step: &Step,
     before: &[&crate::Message],
     system_digest: &str,
     catalog_digest: &str,
-    seal: Option<&[String]>,
-) -> Result<(Option<String>, Option<String>), ProviderError> {
+    replaces: Replaces<'_>,
+    restart: Option<&crate::sdk_boundary::RestartFact>,
+) -> Result<Verified, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
     })?;
@@ -1843,7 +1972,11 @@ fn verify_record(
         if has_history {
             return Err(refused(step, store::missing_record(&step.run_id)));
         }
-        return Ok((None, None));
+        return Ok((None, None, None));
+    };
+    let seal = match replaces {
+        Replaces::SealedWait(calls) => Some(calls),
+        Replaces::Resumable | Replaces::UnreadableCopy => None,
     };
     let judged = judge_with_seal(
         step,
@@ -1854,13 +1987,30 @@ fn verify_record(
         catalog_digest,
         seal,
     )?;
-    let pending: &[String] = match (seal, judged) {
-        (None, judged) => {
+    let mut finding = None;
+    let pending: &[String] = match (replaces, judged) {
+        (Replaces::Resumable, judged) => {
             judged.map_err(|refusal| refused(step, refusal))?;
             &[]
         }
+        (Replaces::UnreadableCopy, Err(refusal)) => {
+            let proven =
+                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+            finding = Some(
+                refusal
+                    .restart_finding(proven)
+                    .ok_or_else(|| refused(step, refusal))?,
+            );
+            &[]
+        }
+        (Replaces::UnreadableCopy, Ok(_)) => {
+            return Err(unavailable(format!(
+                "{} holds a record that resumes as it stands, so a restart's summary has nothing to replace",
+                step.run_id
+            )));
+        }
         (
-            Some(_),
+            Replaces::SealedWait(_),
             Err(store::Refusal {
                 cause:
                     store::Cause::SealedWait {
@@ -1869,8 +2019,8 @@ fn verify_record(
                 ..
             }),
         ) => &binding.pending,
-        (Some(_), Err(refusal)) => return Err(refused(step, refusal)),
-        (Some(_), Ok(_)) => {
+        (Replaces::SealedWait(_), Err(refusal)) => return Err(refused(step, refusal)),
+        (Replaces::SealedWait(_), Ok(_)) => {
             return Err(unavailable(format!(
                 "{} holds no sealed tool wait in its session record, so a restart's summary has nothing to replace",
                 step.run_id
@@ -1884,7 +2034,57 @@ fn verify_record(
         pending,
     )
     .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
-    Ok((Some(binding.session_id), Some(binding.catalog_digest)))
+    Ok((
+        Some(binding.session_id),
+        Some(binding.catalog_digest),
+        finding,
+    ))
+}
+
+/// What a restarted run's saved record is, for the host to decide before anything is staged:
+/// `Some` only for the two findings a restart's summary replaces (the copy is truly missing, or
+/// another SDK, Claude Code or Node wrote it). Every other judgement, resumable or refused, is
+/// `None` and is delivered by the request itself as before.
+fn restart_finding(
+    step: &Step,
+    before: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+    restart: Option<&crate::sdk_boundary::RestartFact>,
+) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
+    let host = hub::host_services().ok_or_else(|| {
+        unavailable("the core has not installed its process ledger and session directory")
+    })?;
+    let run_dir = host.run_dir(&step.run_id);
+    // A record that cannot be read is judged by the request that needs it, never summarized.
+    let Ok(Some(binding)) = run_dir.read() else {
+        return Ok(None);
+    };
+    let judged = judge_with_seal(
+        step,
+        &binding,
+        &run_dir.home_of(&binding),
+        before,
+        system_digest,
+        catalog_digest,
+        None,
+    )?;
+    let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+    Ok(judged
+        .err()
+        .and_then(|refusal| refusal.restart_finding(proven)))
+}
+
+/// The restart's consumed evidence, when it proves why the tool catalog differs: the record's
+/// catalog is the one the old build last sent and the request's is the one the new build sends.
+fn proven_catalogs<'a>(
+    restart: Option<&'a crate::sdk_boundary::RestartFact>,
+    saved: &str,
+    current: &str,
+) -> Option<&'a crate::sdk_boundary::RestartFact> {
+    let fact = restart?;
+    let (old, new) = fact.effective_catalogs()?;
+    (saved == old && current == new).then_some(fact)
 }
 
 /// Judges a run's record against the host conversation and the build now serving it.
@@ -2830,11 +3030,11 @@ mod tests {
     //        wait with and without calls, the checkpoint, a member), in the order given and
     //        reversed
     // When: the boundary is read as the one a summary stages
-    // Then: only a host compaction alone, or a restart with a sealed wait that names its calls
-    //       and the checkpoint, is a summary boundary, and it names the checkpoint, the calls
-    //       and the facts' kinds in order; every other combination is refused
+    // Then: only a host compaction alone, or a restart (with a sealed wait that names its calls,
+    //       or none) and the checkpoint, is a summary boundary, and it names the checkpoint, the
+    //       calls and the facts' kinds in order; every other combination is refused
     #[test]
-    fn only_a_compaction_or_a_restarts_sealed_wait_is_a_summary_boundary() {
+    fn only_a_compaction_or_a_restart_with_its_checkpoint_is_a_summary_boundary() {
         let pool = [
             BoundaryFact::Planned(RestartFact::default()),
             BoundaryFact::Cold(RestartFact::default()),
@@ -2869,7 +3069,7 @@ mod tests {
                     matches!(f, BoundaryFact::Member { .. })
                         || matches!(f, BoundaryFact::Seal { calls } if calls.is_empty())
                 });
-                let expected = compaction && !others && restart == sealed;
+                let expected = compaction && !others && (restart || !sealed);
                 let read = SummaryFacts::of(&boundary);
                 assert_eq!(read.is_ok(), expected, "{facts:?}");
                 if let Ok(read) = read {
@@ -2887,8 +3087,8 @@ mod tests {
                 }
             }
         }
-        // The compaction alone and each restart with its sealed wait and the checkpoint, each
-        // read in both orders.
-        assert_eq!(accepted, 6);
+        // The compaction alone, each restart with the checkpoint, and each with its sealed wait
+        // too, each read in both orders.
+        assert_eq!(accepted, 10);
     }
 }

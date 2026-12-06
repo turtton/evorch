@@ -468,6 +468,15 @@ impl Rig {
     /// schema a later build ships. The SDK sessions and their copies belong to the host's
     /// static services and to disk, which is what a real restart leaves behind.
     pub fn next_process(&self, changed_read: bool) -> Process {
+        self.next_process_with(changed_read, |runtime| runtime)
+    }
+
+    /// [`Self::next_process`] with `adapt` applied to the new process's runtime before it is used.
+    pub fn next_process_with(
+        &self,
+        changed_read: bool,
+        adapt: impl FnOnce(AgentRuntime) -> AgentRuntime,
+    ) -> Process {
         let bus = Arc::new(EventBus::new(1024));
         let ca = self.dir.sockets().join("mock-ca.pem");
         let config = config_with(sdk_profile_on(&self.mock, ca, self.bundle.clone()));
@@ -481,9 +490,11 @@ impl Rig {
             db_path: self.dir.path().join("sdk-e2e.db"),
             ..Default::default()
         };
-        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model)
-            .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
-            .with_system_prompts(prompts());
+        let runtime = adapt(
+            AgentRuntime::new(bus.clone(), Arc::new(executor), model)
+                .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
+                .with_system_prompts(prompts()),
+        );
         Process { runtime, bus }
     }
 

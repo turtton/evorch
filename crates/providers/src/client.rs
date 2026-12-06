@@ -33,6 +33,23 @@ pub trait SummaryBoundaryHost: Send + Sync {
         before: &[crate::Message],
         boundary: &crate::sdk_boundary::SdkBoundary,
     ) -> Result<crate::provider::claude_agent_sdk::StagedCandidate, ProviderError>;
+
+    /// What the saved record of a restarted run is, before anything is staged: `Some` only for
+    /// a transcript copy that is truly missing or was written by another SDK, Claude Code or
+    /// Node and nothing else differing, the two findings a restart's host summary replaces.
+    /// Every other judgement (resumable, refused, a live session) is `None`: the run's request
+    /// delivers it as before. Nothing is started, stopped or written.
+    ///
+    /// # Errors
+    /// The request is not a run's agent request, or another request of the run holds its slot.
+    async fn restart_summary_finding(
+        &self,
+        _request: &ChatRequest,
+        _before: &[crate::Message],
+        _boundary: &crate::sdk_boundary::SdkBoundary,
+    ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]

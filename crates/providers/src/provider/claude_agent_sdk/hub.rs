@@ -632,6 +632,12 @@ pub(super) struct Provenance {
     pub reasons: Vec<String>,
     pub old_build: Option<String>,
     pub new_build: Option<String>,
+    /// What a restart found that only a host summary could carry (see `Transition::finding`).
+    pub finding: Option<String>,
+    /// The fingerprints of the tool catalogs the same restart proved different, when it did
+    /// (the digests of both sessions are in the record either way).
+    pub old_catalog: Option<String>,
+    pub new_catalog: Option<String>,
 }
 
 /// What the staging stopped: the session whose place the candidate takes, as far as it is known.
@@ -699,8 +705,8 @@ pub(super) fn take_over(
         reasons: provenance.reasons.clone(),
         old_build: provenance.old_build.clone(),
         new_build: provenance.new_build.clone(),
-        old_catalog: None,
-        new_catalog: None,
+        old_catalog: provenance.old_catalog.clone(),
+        new_catalog: provenance.new_catalog.clone(),
         old_catalog_digest: replaced.catalog_digest.clone().unwrap_or_default(),
         new_catalog_digest: session.identity.catalog_digest.clone(),
         session_id: session_id.clone(),
@@ -713,6 +719,7 @@ pub(super) fn take_over(
         new_system_digest: None,
         replaced: replaced.session_id.clone(),
         checkpoint: Some(checkpoint.to_owned()),
+        finding: provenance.finding.clone(),
     });
     // The checkpoint is committed, so a failure from here on leaves the record of the boundary as
     // it is (see `IntentGuard::keep_committed`): the run goes on by completing it.
@@ -778,8 +785,13 @@ pub(super) fn take_over(
             severity: event_bus::DiagnosticSeverity::Info,
             code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
             detail: format!(
-                "boundary {boundary_id} of {run_id} ({}): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                "boundary {boundary_id} of {run_id} ({}{}): {how}; {}; the new session's copy is {}",
                 provenance.reasons.join("+"),
+                provenance
+                    .finding
+                    .as_ref()
+                    .map_or_else(String::new, |finding| format!(", {finding}")),
+                unchanged_clause(provenance.old_catalog.as_deref(), provenance.new_catalog.as_deref()),
                 session.run_dir.0.display(),
             ),
             run_id: Some(run_id.clone()),
@@ -1298,4 +1310,18 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
         boundary_id,
         checkpoint: awaiting.key.checkpoint,
     }))
+}
+
+/// What a boundary's notice says stays as it was: the instructions and settings always, and the
+/// tool catalog unless the same restart proved another one and the new session carries it.
+pub(super) fn unchanged_clause(old_catalog: Option<&str>, new_catalog: Option<&str>) -> String {
+    fn named(value: Option<&str>) -> Option<&str> {
+        value.filter(|text| !text.trim().is_empty())
+    }
+    match (named(old_catalog), named(new_catalog)) {
+        (Some(old), Some(new)) => format!(
+            "instructions and settings are unchanged; the tool catalog is the current one (fingerprint {old} -> {new})"
+        ),
+        _ => "instructions, tool catalog and settings are unchanged".to_owned(),
+    }
 }

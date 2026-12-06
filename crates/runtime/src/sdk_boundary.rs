@@ -195,6 +195,16 @@ impl PendingBoundary {
         Some(vec![self.restart.clone()?, self.seal.clone()?])
     }
 
+    /// The restart that activated the run, when it is the only fact declared: a run restored
+    /// idle, whose saved SDK record may be one only a host summary can replace (ADR 0048 b2 3b).
+    /// A seal, a compaction or a member beside it is another case with its own rules.
+    pub(crate) fn lone_restart(&self) -> Option<BoundaryFact> {
+        match self.facts().as_slice() {
+            [fact @ (BoundaryFact::Planned(_) | BoundaryFact::Cold(_))] => Some(fact.clone()),
+            _ => None,
+        }
+    }
+
     fn facts(&self) -> Vec<BoundaryFact> {
         [&self.restart, &self.seal, &self.compaction, &self.member]
             .into_iter()
