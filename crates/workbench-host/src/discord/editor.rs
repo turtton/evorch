@@ -58,6 +58,9 @@ pub enum EditorError {
     /// Another binding or a provider uses the keyring account, and the confirmation did not name
     /// exactly them (or none was given): nothing was changed.
     SharedNotConfirmed,
+    /// A provider uses the keyring account, so what is stored there is the provider's key and is
+    /// never sent to Discord to name a bot.
+    ProviderAccount,
     /// The connection that asked is not a live verified local one any more.
     NotLive,
     /// The binding, its account or its defining file changed while the operation waited.
@@ -76,7 +79,9 @@ impl EditorError {
     pub fn code(self) -> ErrorCode {
         match self {
             Self::Unreadable | Self::Keyring(_) => ErrorCode::StorageUnavailable,
-            Self::Ambiguous | Self::NotAToken | Self::OtherBot => ErrorCode::InvalidRequest,
+            Self::Ambiguous | Self::NotAToken | Self::OtherBot | Self::ProviderAccount => {
+                ErrorCode::InvalidRequest
+            }
             Self::NotLive => ErrorCode::PermissionDenied,
             Self::Stale | Self::SharedNotConfirmed => ErrorCode::StaleRevision,
             Self::Identity(IdentityFailure::RateLimited | IdentityFailure::Unreachable) => {
@@ -100,6 +105,11 @@ impl EditorError {
                 "other Discord bindings or providers use this keyring account, and the \
                  confirmation did not name exactly them; nothing was changed. Open the settings \
                  again and confirm the list"
+            }
+            Self::ProviderAccount => {
+                "a provider uses this keyring account, so what is stored there is not sent to \
+                 Discord to name the bot; give the Discord binding another keyring account in the \
+                 Config file"
             }
             Self::NotLive => "this needs the verified local connection that is no longer there",
             Self::Stale => {
@@ -269,8 +279,8 @@ impl DiscordEditor {
     ///
     /// The old value is neither read nor shown. The connection is checked again after every wait
     /// and right before the keyring or Discord is touched, and once more inside the worker right
-    /// before the write. `shared_with` is what the person confirmed of the other bindings and
-    /// providers that use the account.
+    /// before the write. `confirmed_account` is the account the form showed, and `shared_with` is
+    /// what the person confirmed of the other bindings and providers that use it.
     ///
     /// # Errors
     /// [`EditorError`]; the keyring and the configuration are as they were.
@@ -278,12 +288,16 @@ impl DiscordEditor {
         &self,
         root: &Path,
         value: Secret,
+        confirmed_account: &str,
         shared_with: &[String],
         proof: &VerifiedLocal,
     ) -> Result<(), EditorError> {
         Self::live(proof)?;
         let target = self.read_target(root).await?;
         Self::live(proof)?;
+        if target.account != confirmed_account {
+            return Err(EditorError::Stale);
+        }
         Self::confirmed(&target, shared_with)?;
         let token = BotToken::from_secret(value.clone()).map_err(|_| EditorError::NotAToken)?;
         Self::live(proof)?;
@@ -411,6 +425,11 @@ impl DiscordEditor {
         target: &Target,
         proof: &VerifiedLocal,
     ) -> Result<DiscordId, EditorError> {
+        // Whatever a provider reads from this account is that provider's key: it is not read here
+        // and it never goes to Discord.
+        if target.used_by_provider() {
+            return Err(EditorError::ProviderAccount);
+        }
         let token = match self.stored_token(target, proof).await {
             Ok(token) => {
                 self.remember(&target.root, &target.account, DiscordTokenState::Present);

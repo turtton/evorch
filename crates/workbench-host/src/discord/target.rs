@@ -178,6 +178,13 @@ impl Target {
         }
     }
 
+    /// A provider (not only another binding) names the same keyring account.
+    pub(crate) fn used_by_provider(&self) -> bool {
+        self.shared_with
+            .iter()
+            .any(|user| user.starts_with("provider "))
+    }
+
     /// An included file defines the binding, so it is edited there.
     pub(crate) fn included(&self) -> bool {
         !self.defining_files.is_empty()

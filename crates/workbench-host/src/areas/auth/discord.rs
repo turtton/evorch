@@ -38,6 +38,7 @@ pub(super) enum DiscordWork {
         project: ProjectId,
         root: PathBuf,
         value: Secret,
+        account: String,
         shared_with: Vec<String>,
         proof: VerifiedLocal,
     },
@@ -90,6 +91,7 @@ impl AuthArea {
                 let mut digest = vec![
                     b"store_project_discord_token".as_slice(),
                     store.project.as_str().as_bytes(),
+                    store.account.as_bytes(),
                 ];
                 digest.extend(shared.iter().map(String::as_bytes));
                 inner.start_operation(
@@ -101,6 +103,7 @@ impl AuthArea {
                     Work::Discord(DiscordWork::Store {
                         root,
                         value: Secret::from(store.value.expose().to_owned()),
+                        account: store.account,
                         shared_with: shared,
                         project: store.project,
                         proof,
@@ -206,11 +209,14 @@ impl Inner {
                 project,
                 root,
                 value,
+                account,
                 shared_with,
                 proof,
             } => (
                 project,
-                editor.store(&root, value, &shared_with, &proof).await,
+                editor
+                    .store(&root, value, &account, &shared_with, &proof)
+                    .await,
             ),
             DiscordWork::Remove {
                 project,

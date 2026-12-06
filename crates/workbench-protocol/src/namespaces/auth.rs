@@ -315,6 +315,10 @@ pub struct StoreProjectDiscordToken {
     pub operation_id: OperationId,
     pub project: ProjectId,
     pub value: SecretValue,
+    /// The keyring account the form showed (and the confirmation named). The core stores only
+    /// while that is still the account of the project's binding, as for
+    /// [`RemoveProjectDiscordToken::account`].
+    pub account: String,
     /// The other bindings and providers that use the keyring account, as the form listed them
     /// (`ProjectDiscordSettingsView::shared_with`). The core stores only when this is the set it
     /// finds now (in any order); empty when nobody else uses it.
@@ -324,7 +328,7 @@ pub struct StoreProjectDiscordToken {
 
 /// Remove the bot token of the Discord binding of `project` from the OS keyring. `account` is
 /// the keyring account the confirmation named; the core removes only while that is still the
-/// account of the project's binding and nobody else uses it.
+/// account of the project's binding and `shared_with` is the set of other users it finds now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveProjectDiscordToken {
@@ -441,6 +445,7 @@ impl AuthCommand {
             | Self::CancelLogin(_)
             | Self::RefreshProjectDiscordCredential(_) => Ok(()),
             Self::StoreProjectDiscordToken(c) => {
+                check_line("account", &c.account, MAX_NAME_BYTES, false)?;
                 check_shared(&c.shared_with)?;
                 c.value.validate("value")
             }

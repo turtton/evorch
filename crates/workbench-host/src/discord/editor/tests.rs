@@ -13,6 +13,11 @@ fn secret(value: &str) -> Secret {
     Secret::from(value.to_owned())
 }
 
+/// The account the form would show for the project at `root` now.
+fn account_of(editor: &DiscordEditor, root: &std::path::Path) -> String {
+    editor.target(root).unwrap().account
+}
+
 fn planned(fixture: &Fixture) -> (String, String) {
     crate::discord::target::planned_names(&std::fs::canonicalize(fixture.root()).unwrap())
 }
@@ -26,7 +31,13 @@ async fn a_first_token_is_stored_under_the_account_the_core_names() {
     let (proof, _lease) = local_proof();
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret(TOKEN),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
     let (_, account) = planned(&fixture);
@@ -54,7 +65,13 @@ async fn a_rotation_keeps_the_bot_and_another_bot_is_refused_without_a_write() {
     let (proof, _lease) = local_proof();
     fixture
         .editor
-        .store(&fixture.root(), secret("rotated-token-1111"), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret("rotated-token-1111"),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -63,7 +80,13 @@ async fn a_rotation_keeps_the_bot_and_another_bot_is_refused_without_a_write() {
     );
     let refused = fixture
         .editor
-        .store(&fixture.root(), secret(OTHER_TOKEN), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret(OTHER_TOKEN),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap_err();
     assert_eq!(refused, EditorError::OtherBot);
@@ -95,7 +118,13 @@ async fn a_token_discord_does_not_vouch_for_never_reaches_the_keyring() {
         let (proof, _lease) = local_proof();
         let error = fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &[], &proof)
+            .store(
+                &fixture.root(),
+                secret(TOKEN),
+                &account_of(&fixture.editor, &fixture.root()),
+                &[],
+                &proof,
+            )
             .await
             .unwrap_err();
         assert_eq!(error, EditorError::Identity(failure));
@@ -120,7 +149,13 @@ async fn a_value_that_cannot_be_a_token_is_refused_before_discord_is_asked() {
     ] {
         let error = fixture
             .editor
-            .store(&fixture.root(), secret(bad), &[], &proof)
+            .store(
+                &fixture.root(),
+                secret(bad),
+                &account_of(&fixture.editor, &fixture.root()),
+                &[],
+                &proof,
+            )
             .await
             .unwrap_err();
         assert_eq!(error, EditorError::NotAToken, "{bad:?}");
@@ -144,7 +179,13 @@ async fn a_keyring_that_cannot_be_opened_stops_the_store() {
         let (proof, _lease) = local_proof();
         let error = fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &[], &proof)
+            .store(
+                &fixture.root(),
+                secret(TOKEN),
+                &account_of(&fixture.editor, &fixture.root()),
+                &[],
+                &proof,
+            )
             .await
             .unwrap_err();
         assert_eq!(error, EditorError::Keyring(failure));
@@ -163,7 +204,13 @@ async fn a_connection_that_lapses_never_reaches_the_keyring() {
     assert_eq!(
         fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &[], &proof)
+            .store(
+                &fixture.root(),
+                secret(TOKEN),
+                &account_of(&fixture.editor, &fixture.root()),
+                &[],
+                &proof
+            )
             .await
             .unwrap_err(),
         EditorError::NotLive
@@ -174,7 +221,12 @@ async fn a_connection_that_lapses_never_reaches_the_keyring() {
     let (proof, lease) = local_proof();
     let editor = fixture.editor.clone();
     let root = fixture.root();
-    let store = tokio::spawn(async move { editor.store(&root, secret(TOKEN), &[], &proof).await });
+    let account = account_of(&editor, &root);
+    let store = tokio::spawn(async move {
+        editor
+            .store(&root, secret(TOKEN), &account, &[], &proof)
+            .await
+    });
     fixture.identity.entered.notified().await;
     lease.revoke();
     fixture.identity.release.notify_one();
@@ -192,7 +244,12 @@ async fn a_target_that_moves_while_discord_is_asked_stops_the_store() {
     let (proof, _lease) = local_proof();
     let editor = fixture.editor.clone();
     let root = fixture.root();
-    let store = tokio::spawn(async move { editor.store(&root, secret(TOKEN), &[], &proof).await });
+    let account = account_of(&editor, &root);
+    let store = tokio::spawn(async move {
+        editor
+            .store(&root, secret(TOKEN), &account, &[], &proof)
+            .await
+    });
     fixture.identity.entered.notified().await;
     fixture.write_binding("mine", "my-bot", BOT);
     fixture.identity.release.notify_one();
@@ -251,7 +308,13 @@ async fn the_state_never_reads_the_keyring_and_a_refresh_says_what_it_found() {
     assert_eq!(fixture.editor.state(&target), DiscordTokenState::Missing);
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret(TOKEN),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
     fixture
@@ -311,7 +374,13 @@ async fn the_bot_of_a_first_save_is_the_owner_of_the_stored_token() {
     );
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret(TOKEN),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
     fixture
@@ -372,7 +441,13 @@ async fn a_store_replaces_an_old_value_without_reading_it() {
     let (_, account) = planned(&fixture);
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret(TOKEN),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
     assert_eq!(fixture.keyring.value(&account).as_deref(), Some(TOKEN));
@@ -445,7 +520,13 @@ async fn a_value_removed_outside_evorch_is_just_missing() {
     assert_eq!(fixture.editor.state(&target), DiscordTokenState::Missing);
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &[], &proof)
+        .store(
+            &fixture.root(),
+            secret(TOKEN),
+            &account_of(&fixture.editor, &fixture.root()),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
     assert_eq!(fixture.keyring.value(&account).as_deref(), Some(TOKEN));
@@ -514,7 +595,13 @@ async fn a_shared_account_changes_only_with_the_list_that_was_confirmed() {
         assert_eq!(
             fixture
                 .editor
-                .store(&root, secret(TOKEN), &wrong, &proof)
+                .store(
+                    &root,
+                    secret(TOKEN),
+                    &account_of(&fixture.editor, &root),
+                    &wrong,
+                    &proof
+                )
                 .await,
             Err(EditorError::SharedNotConfirmed)
         );
@@ -528,7 +615,13 @@ async fn a_shared_account_changes_only_with_the_list_that_was_confirmed() {
     let both = vec!["binding beta".to_owned(), "binding alpha".to_owned()];
     fixture
         .editor
-        .store(&root, secret(TOKEN), &both, &proof)
+        .store(
+            &root,
+            secret(TOKEN),
+            &account_of(&fixture.editor, &root),
+            &both,
+            &proof,
+        )
         .await
         .unwrap();
     assert_eq!(fixture.keyring.value("shared").as_deref(), Some(TOKEN));
@@ -548,13 +641,25 @@ async fn a_shared_account_changes_only_with_the_list_that_was_confirmed() {
     assert_eq!(
         fixture
             .editor
-            .store(&root, secret(TOKEN), &both, &proof)
+            .store(
+                &root,
+                secret(TOKEN),
+                &account_of(&fixture.editor, &root),
+                &both,
+                &proof
+            )
             .await,
         Err(EditorError::SharedNotConfirmed)
     );
     fixture
         .editor
-        .store(&root, secret(TOKEN), &[], &proof)
+        .store(
+            &root,
+            secret(TOKEN),
+            &account_of(&fixture.editor, &root),
+            &[],
+            &proof,
+        )
         .await
         .unwrap();
 }
@@ -590,7 +695,13 @@ async fn a_revoked_connection_starts_nothing_in_any_path() {
     assert_eq!(
         fixture
             .editor
-            .store(&root, secret(TOKEN), &[], &proof)
+            .store(
+                &root,
+                secret(TOKEN),
+                &account_of(&fixture.editor, &root),
+                &[],
+                &proof
+            )
             .await,
         Err(EditorError::NotLive)
     );
@@ -630,7 +741,13 @@ async fn a_connection_revoked_during_the_final_read_leaves_the_old_value() {
         let (_, account) = planned(&fixture);
         fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &[], &proof)
+            .store(
+                &fixture.root(),
+                secret(TOKEN),
+                &account_of(&fixture.editor, &fixture.root()),
+                &[],
+                &proof,
+            )
             .await
             .unwrap();
         let sets_before = fixture.keyring.sets.load(Ordering::SeqCst);
@@ -647,7 +764,11 @@ async fn a_connection_revoked_during_the_final_read_leaves_the_old_value() {
         let target = editor.target(&root).unwrap();
         let operation = tokio::spawn(async move {
             match path {
-                "store" => editor.store(&root, secret(TOKEN), &[], &proof).await,
+                "store" => {
+                    editor
+                        .store(&root, secret(TOKEN), &target.account, &[], &proof)
+                        .await
+                }
                 "remove" => editor.remove(&root, &target.account, &[], &proof).await,
                 "refresh" => editor.refresh(&root, &proof).await,
                 _ => editor.resolve_bot(&target, &proof).await.map(|_| ()),
@@ -683,4 +804,92 @@ async fn a_connection_revoked_during_the_final_read_leaves_the_old_value() {
             "{path}: the stored value is not sent after the connection went"
         );
     }
+}
+
+// Given: a confirmation that named an account and the other users of it
+// When: the project's account changes to another that has the very same other users, and the
+//       store quotes the old account (with the old, equal list)
+// Then: it is stale: nothing is written and Discord is not asked about the token
+#[tokio::test]
+async fn a_confirmation_of_another_account_with_the_same_users_is_stale() {
+    let fixture = Fixture::with(
+        FakeKeyring::with("acct-a", OLD_VALUE),
+        FakeIdentity::knowing(TOKEN, BOT),
+    );
+    let other = tempfile::tempdir().unwrap();
+    let write = |account: &str| {
+        std::fs::write(
+            fixture.config_file(),
+            format!(
+                "{}{}",
+                binding_text(&fixture.root(), "mine", account, BOT, "thread-1", "200"),
+                binding_text(other.path(), "other", account, BOT, "thread-2", "201"),
+            ),
+        )
+        .unwrap();
+    };
+    write("acct-a");
+    let (proof, _lease) = local_proof();
+    let root = fixture.root();
+    let users = vec!["binding other".to_owned()];
+    write("acct-b");
+    assert_eq!(
+        fixture
+            .editor
+            .store(&root, secret(TOKEN), "acct-a", &users, &proof)
+            .await,
+        Err(EditorError::Stale)
+    );
+    assert_eq!(
+        fixture.editor.remove(&root, "acct-a", &users, &proof).await,
+        Err(EditorError::Stale)
+    );
+    assert_eq!(fixture.keyring.writes(), 0);
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
+    fixture
+        .editor
+        .store(&root, secret(TOKEN), "acct-b", &users, &proof)
+        .await
+        .unwrap();
+    assert_eq!(fixture.keyring.value("acct-b").as_deref(), Some(TOKEN));
+}
+
+// Given: a provider that already refers to the account a new binding would get, with its own key
+//        in that slot, and no Store
+// When: the bot of a first save is resolved
+// Then: the provider's key is neither read nor sent to Discord, and the refusal names the cause
+#[tokio::test]
+async fn a_providers_key_is_never_sent_to_discord_to_name_a_bot() {
+    let fixture = Fixture::new();
+    let (_, account) = planned(&fixture);
+    std::fs::write(
+        fixture.config_file(),
+        format!(
+            "[providers.openai]\ntype = \"openai-codex\"\napi_protocol = \"openai-codex-responses\"\nbase_url = \"https://chatgpt.com/backend-api/codex\"\ncredential = {{ type = \"keyring\", service = \"evorch\", account = \"{account}\" }}\n"
+        ),
+    )
+    .unwrap();
+    fixture
+        .keyring
+        .entries
+        .lock()
+        .unwrap()
+        .insert(account, TOKEN.into());
+    let (proof, _lease) = local_proof();
+    let target = fixture.editor.target(&fixture.root()).unwrap();
+    assert_eq!(target.shared_with, ["provider openai"]);
+    let error = fixture
+        .editor
+        .resolve_bot(&target, &proof)
+        .await
+        .unwrap_err();
+    assert_eq!(error, EditorError::ProviderAccount);
+    assert!(
+        error
+            .message()
+            .contains("provider uses this keyring account")
+    );
+    assert_eq!(fixture.keyring.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.keyring.gets.load(Ordering::SeqCst), 0);
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
 }

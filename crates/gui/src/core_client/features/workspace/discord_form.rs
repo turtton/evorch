@@ -51,8 +51,9 @@ use crate::theme::widgets::{primary_button, reason_label, surface_frame};
 pub(super) enum Action {
     Save,
     Enable(bool),
-    /// The typed token, moved out of the field.
-    Store(SecretValue),
+    /// The typed token, moved out of the field, with the account and the other users of it that
+    /// the person was shown (and confirmed).
+    Store(SecretValue, String, Vec<String>),
     Remove,
     Refresh,
     Resume,
@@ -64,7 +65,7 @@ impl std::fmt::Debug for Action {
             Self::Save => "Save",
             Self::Enable(true) => "Enable(true)",
             Self::Enable(false) => "Enable(false)",
-            Self::Store(_) => "Store(..)",
+            Self::Store(..) => "Store(..)",
             Self::Remove => "Remove",
             Self::Refresh => "Refresh",
             Self::Resume => "Resume",
@@ -290,7 +291,8 @@ pub(super) struct Editor {
     replacing: bool,
     confirm_remove: bool,
     /// Storing replaces a token that other bindings or providers use too: asked, not answered yet.
-    confirm_store_shared: bool,
+    /// Holds the account and the users the question named; that is what the command quotes.
+    confirm_store_shared: Option<(String, Vec<String>)>,
     pub(super) confirm_resume: bool,
     /// Operations sent and not yet ended, by operation id.
     ops: BTreeMap<String, SentOp>,
@@ -351,7 +353,7 @@ impl Editor {
         self.scrub = self.forgotten();
         self.replacing = false;
         self.confirm_remove = false;
-        self.confirm_store_shared = false;
+        self.confirm_store_shared = None;
         self.confirm_resume = false;
     }
 
@@ -547,9 +549,9 @@ impl WorkspaceFeature {
                 enabled,
                 view.revision.clone(),
             ),
-            Action::Store(value) => {
+            Action::Store(value, account, shared_with) => {
                 self.discord_form.replacing = false;
-                self.discord_form.confirm_store_shared = false;
+                self.discord_form.confirm_store_shared = None;
                 self.send_discord(
                     &project,
                     Kind::Store,
@@ -559,7 +561,8 @@ impl WorkspaceFeature {
                             operation_id,
                             project: id,
                             value,
-                            shared_with: view.shared_with.clone(),
+                            account,
+                            shared_with,
                         },
                     )),
                 );
@@ -910,12 +913,11 @@ impl WorkspaceFeature {
                     .into(),
             });
         }
-        if form
-            .view()
-            .is_some_and(|before| before.shared_with != view.shared_with)
-        {
+        if form.view().is_some_and(|before| {
+            before.shared_with != view.shared_with || before.account != view.account
+        }) {
             form.confirm_remove = false;
-            form.confirm_store_shared = false;
+            form.confirm_store_shared = None;
         }
         if form.credential.is_some()
             && form
@@ -1474,11 +1476,14 @@ fn token_row(
         );
         if store.clicked() {
             if sharers.is_some() {
-                editor.confirm_store_shared = true;
+                editor.confirm_store_shared =
+                    Some((view.account.clone(), view.shared_with.clone()));
             } else {
                 let value = SecretValue::new(std::mem::take(&mut editor.token));
                 egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-                requests.discord.push(Action::Store(value));
+                requests
+                    .discord
+                    .push(Action::Store(value, view.account.clone(), Vec::new()));
             }
         }
         if editor.replacing && ui.button("Cancel").clicked() {
@@ -1494,7 +1499,11 @@ fn token_row(
             requests.discord.push(Action::Refresh);
         }
     });
-    if let (true, Some(sharers)) = (editor.confirm_store_shared && typed, &sharers) {
+    let asked = editor
+        .confirm_store_shared
+        .clone()
+        .filter(|(account, users)| typed && account == &view.account && users == &view.shared_with);
+    if let (Some((account, users)), Some(sharers)) = (asked, &sharers) {
         ui.label(muted(format!(
             "Replace the token that {sharers} also use with this one? They connect with the new token from now on.",
         )));
@@ -1505,10 +1514,10 @@ fn token_row(
             {
                 let value = SecretValue::new(std::mem::take(&mut editor.token));
                 egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-                requests.discord.push(Action::Store(value));
+                requests.discord.push(Action::Store(value, account, users));
             }
             if ui.button("Cancel").clicked() {
-                editor.confirm_store_shared = false;
+                editor.confirm_store_shared = None;
             }
         });
     }

@@ -76,6 +76,8 @@ struct Core {
     shared: Vec<String>,
     /// The lists of other users the Store and Remove commands quoted.
     quoted: Vec<Vec<String>>,
+    /// The accounts the Store commands named.
+    store_accounts: Vec<String>,
     settings_reads: usize,
     credential: DiscordTokenState,
     status: DiscordBindingStatus,
@@ -104,6 +106,7 @@ impl Core {
             account: "discord-p1abc".into(),
             shared: Vec::new(),
             quoted: Vec::new(),
+            store_accounts: Vec::new(),
             settings_reads: 0,
             credential: DiscordTokenState::Missing,
             status: DiscordBindingStatus::NotConfigured,
@@ -265,6 +268,7 @@ impl Core {
             }
             AuthCommand::StoreProjectDiscordToken(c) => {
                 self.quoted.push(c.shared_with.clone());
+                self.store_accounts.push(c.account.clone());
                 let token = c.value.expose().to_owned();
                 self.stored.push(token.clone());
                 let (state, message) = if let Some(message) = self.fail_store {
@@ -1061,6 +1065,11 @@ fn a_shared_account_is_stored_only_after_the_affected_users_are_confirmed() {
     serve(&mut harness, &mut core);
     assert_eq!(core.stored, [token_of("333")]);
     assert_eq!(core.quoted, [core.shared.clone()]);
+    assert_eq!(
+        core.store_accounts,
+        ["discord-p1abc"],
+        "the confirmed account is quoted"
+    );
     assert_eq!(harness.state().feature.discord_form.token_text(), "");
     assert!(!screen_text(&harness).contains(MARKER));
 }
@@ -1602,4 +1611,30 @@ fn the_config_file_link_closes_the_modal_and_leaves_the_screen_usable() {
         "",
         "and the reopened form starts empty"
     );
+}
+
+// Given: a Store waiting for the confirmation of a shared account
+// When: the account changes while the other users stay the same (read again after an operation)
+// Then: the confirmation is closed and nothing is sent; the next confirmation names the new account
+#[test]
+fn a_confirmation_does_not_outlive_the_account_it_named() {
+    let mut core = Core::new();
+    core.shared = vec!["binding other".into()];
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    serve(&mut harness, &mut core);
+    harness.get_by_label("Store for all");
+    core.account = "discord-moved".into();
+    core.rev += 1;
+    harness.state_mut().feature.discord_settings_changed();
+    serve(&mut harness, &mut core);
+    assert!(!shown(&harness, "Store for all"));
+    assert!(core.stored.is_empty());
+    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store for all");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.store_accounts, ["discord-moved"]);
 }

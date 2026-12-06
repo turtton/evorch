@@ -311,10 +311,12 @@ impl Core {
     /// Store `value`, and wait for the operation's `auth_operation_completed`.
     async fn store(&mut self, value: &str, context: &IngressContext) -> AuthOperationView {
         let id = self.id("store");
+        let account = self.settings_view().account;
         let command = AuthCommand::StoreProjectDiscordToken(StoreProjectDiscordToken {
             operation_id: id.clone(),
             project: project(),
             value: SecretValue::new(value),
+            account,
             shared_with: vec![],
         });
         assert!(
@@ -573,6 +575,7 @@ async fn a_forged_or_lapsed_connection_never_reaches_the_keyring_discord_or_the_
             operation_id: core.id("store"),
             project: project(),
             value: SecretValue::new(SECRET),
+            account: core.settings_view().account,
             shared_with: vec![],
         });
         let error = core.send(Command::Auth(command), &context).unwrap_err();
@@ -614,6 +617,7 @@ async fn a_connection_that_goes_while_discord_answers_leaves_the_keyring_alone()
         operation_id: id.clone(),
         project: project(),
         value: SecretValue::new(SECRET),
+        account: core.settings_view().account,
         shared_with: vec![],
     });
     core.send(Command::Auth(command), &context)

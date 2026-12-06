@@ -136,11 +136,18 @@ impl Harness {
     /// The token is stored the way the form stores it.
     async fn store_token(&self) {
         let (proof, _lease) = local_proof();
+        let account = self
+            .fixture
+            .editor
+            .target(&self.fixture.root())
+            .unwrap()
+            .account;
         self.fixture
             .editor
             .store(
                 &self.fixture.root(),
                 sandbox::Secret::from(TOKEN.to_owned()),
+                &account,
                 &[],
                 &proof,
             )
@@ -679,4 +686,46 @@ async fn a_first_save_uses_the_token_that_is_stored_whoever_stored_it() {
     assert!(harness.fixture.config_text().contains("bot_user_id"));
     assert_eq!(*harness.fixture.identity.seen.lock().unwrap(), [TOKEN]);
     assert_eq!(harness.fixture.keyring.writes(), 0);
+}
+
+// Given: a provider that refers to the keyring account a new binding would get, and its own key
+//        in that slot (nothing stored through the form)
+// When: the first save is made
+// Then: it is refused naming the provider; the key is not read, Discord is not asked and the
+//       file is as it was
+#[tokio::test]
+async fn a_first_save_never_sends_a_providers_key_to_discord() {
+    let mut harness = Harness::new();
+    let (_, account) = crate::discord::target::planned_names(
+        &std::fs::canonicalize(harness.fixture.root()).unwrap(),
+    );
+    let before = format!(
+        "[providers.openai]\ntype = \"openai-codex\"\napi_protocol = \"openai-codex-responses\"\nbase_url = \"https://chatgpt.com/backend-api/codex\"\ncredential = {{ type = \"keyring\", service = \"evorch\", account = \"{account}\" }}\n"
+    );
+    std::fs::write(harness.fixture.config_file(), &before).unwrap();
+    harness
+        .fixture
+        .keyring
+        .entries
+        .lock()
+        .unwrap()
+        .insert(account, TOKEN.into());
+    let revision = harness.revision();
+    let save = harness.save(&revision);
+    let refused = harness
+        .run(
+            SettingsCommand::SaveProjectDiscordSettings(save),
+            Some(harness.proof()),
+        )
+        .await;
+    assert_eq!(failed(&refused), ErrorCode::InvalidRequest);
+    assert!(
+        refused
+            .message
+            .unwrap()
+            .contains("provider uses this keyring account")
+    );
+    assert!(harness.fixture.identity.seen.lock().unwrap().is_empty());
+    assert_eq!(harness.fixture.keyring.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.fixture.config_text(), before);
 }

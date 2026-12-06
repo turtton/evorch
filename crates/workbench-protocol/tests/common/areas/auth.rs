@@ -120,6 +120,7 @@ pub fn samples() -> AreaSamples {
                     operation_id: op("op-discord-store"),
                     project: ProjectId::new("project-1").unwrap(),
                     value: SecretValue::new("placeholder-bot-token"),
+                    account: "discord-abc".into(),
                     shared_with: vec![],
                 },
             )),
