@@ -282,7 +282,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             .collect();
         // The run's slot is held while its record is read, so that no request of the run changes
         // it meanwhile; a live session is no restart's record and is left alone.
-        let (reservation, taken) = hub::take(&step.run_id).map_err(unavailable)?;
+        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
         if let Taken::Session(session) = taken {
             reservation.put(session);
             return Ok(None);
