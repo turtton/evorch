@@ -850,3 +850,88 @@ fn an_archived_lane_threads_row_shows_its_badge_once_the_section_is_open() {
     screen.harness.get_by_label("Lane close: discarded");
     assert_eq!(close_badges(&screen), 1);
 }
+
+// Given: a thread row's menu, its lane read
+// Then: the items keep their names, each with its icon in the new order: the title above the ID
+#[test]
+fn the_thread_menu_lists_the_title_above_the_id() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.open_lane_menu();
+    screen.settle_lanes();
+    let top = |screen: &Screen, label: &str| screen.harness.get_by_label(label).rect().min.y;
+    assert!(top(&screen, "Rename…") < top(&screen, "Copy thread title"));
+    assert!(top(&screen, "Copy thread title") < top(&screen, "Copy thread ID"));
+    screen.capture("thread-menu");
+}
+
+// Given: a lane the core refused to list
+// When: its row's menu opens, then Read lane again is pressed
+// Then: a disabled line says the lane is unavailable, and the retry asks for the lane's lead
+//       again
+#[test]
+fn an_unreadable_lane_offers_a_disabled_line_and_reads_again() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let (tag, _) = HELD_LANE_QUERIES.with_borrow_mut(|held| held.remove(0));
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Lanes,
+        tag,
+        FeatureReply::Query(Err(crate::core_client::features::FeatureError::new("busy"))),
+    );
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label(LANE_TITLE).click_secondary();
+    screen.harness.run_steps(2);
+
+    assert!(
+        screen
+            .harness
+            .get_by_label("Lane unavailable")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label("Read lane again").click();
+    let (asked, _) = screen.settle_lanes();
+    assert!(asked.iter().any(|query| matches!(query,
+        Query::Lanes(LanesQuery::ListLanes(list)) if list.lead_thread.as_str() == "thr-1")));
+}
+
+// Given: a closed lane whose run does not work, then one whose run works
+// When: the close badge is hovered
+// Then: the hover says the close is recorded only, and only for the working lane that a message
+//       clears it
+#[test]
+fn the_close_badge_hover_is_short() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.settle_lanes_with(&detail_closed(Some("lead_closed")));
+    let hover = |screen: &mut Screen, name: &str| {
+        screen.harness.get_by_label(name).hover();
+        screen.harness.run_steps(6);
+    };
+    let has = |screen: &Screen, text: &str| {
+        screen
+            .harness
+            .query_all_by_role_and_label(egui::accesskit::Role::Label, text)
+            .next()
+            .is_some()
+    };
+    hover(&mut screen, "Lane close: closed");
+    assert!(has(
+        &screen,
+        "closed by lead\nRecorded only \u{2014} the run was not stopped"
+    ));
+
+    screen.shared.lock().unwrap().cache.runs.insert(
+        "run-4".into(),
+        view(
+            json!({"id": "run-4", "thread": "thr-4", "role": "orchestrator",
+                "phase": "running", "revision": "1"}),
+        ),
+    );
+    screen.harness.run_steps(2);
+    hover(&mut screen, "Lane close: closed \u{b7} running");
+    assert!(has(
+        &screen,
+        "closed by lead\nRecorded only \u{2014} the run was not stopped\nStill running \u{b7} a message clears it"
+    ));
+}

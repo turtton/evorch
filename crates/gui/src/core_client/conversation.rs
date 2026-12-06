@@ -45,7 +45,8 @@ use crate::theme::icons;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
 use crate::theme::widgets::{
-    empty_state, fill_label, ghost, icon_button, metric_detailed, pane_root, soft_frame,
+    accessible, empty_state, fill_label, ghost, icon_button, icon_text, labeled, metric_detailed,
+    pane_root, soft_frame,
 };
 
 mod btw;
@@ -339,7 +340,7 @@ pub fn show(
             empty_state(
                 ui,
                 "No conversation selected",
-                "Pick a thread in Projects, or start a new conversation there.",
+                "Pick or start a thread in Projects",
                 None,
             );
             return;
@@ -800,6 +801,9 @@ fn descends_from(cache: &Cache, run: &RunSummary, root: &RunId) -> bool {
 /// fills a narrow pane to the edge without the icon, would overflow.
 const CONTEXT_ICON_MIN_WIDTH: f32 = 280.0;
 
+/// What `Send queued sooner` does: its hover and its accessible description.
+const SEND_SOONER_ABOUT: &str = "Delivers queued messages at the next model request instead of when the agent stops. Doesn't interrupt the current reply.";
+
 #[allow(clippy::too_many_arguments)]
 fn header(
     ui: &mut Ui,
@@ -827,14 +831,25 @@ fn header(
                 let room_for_context = ui.available_width() >= CONTEXT_ICON_MIN_WIDTH;
                 phase_circle(ui, thread_phase(io.cache, thread, root, activity));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button(icons::DOTS_THREE, |ui| {
-                        if !room_for_context && ui.button("Agent context").clicked() {
-                            effects.push(Effect::OpenContext(ContextTarget::LatestOf(
-                                thread.clone(),
-                            )));
-                            ui.close();
+                    let more = ui.menu_button(icons::DOTS_THREE, |ui| {
+                        if !room_for_context {
+                            let context = ui.button(icons::with_icon(icons::STACK, "Agent context"));
+                            accessible(&context, "Agent context");
+                            if context.clicked() {
+                                effects.push(Effect::OpenContext(ContextTarget::LatestOf(
+                                    thread.clone(),
+                                )));
+                                ui.close();
+                            }
                         }
-                        if ui.button("Deliver queued follow-ups next turn").clicked() {
+                        let sooner = ui.button(icons::with_icon(icons::QUEUE, "Send queued sooner"));
+                        accessible(&sooner, "Send queued sooner");
+                        // The name stays short; the description is for assistive technology, and
+                        // is set every frame, not only while the item is hovered.
+                        ui.ctx().accesskit_node_builder(sooner.id, |node| {
+                            node.set_description(SEND_SOONER_ABOUT);
+                        });
+                        if sooner.on_hover_text(SEND_SOONER_ABOUT).clicked() {
                             effects.push(Effect::send(command(Command::Conversation(
                                 ConversationCommand::DeliverFollowUpsNextTurn(ThreadTarget {
                                     thread: thread.clone(),
@@ -842,9 +857,8 @@ fn header(
                             ))));
                             ui.close();
                         }
-                    })
-                    .response
-                    .on_hover_text("More");
+                    });
+                    labeled(more.response, "More");
                     if icon_button(ui, icons::BROWSER, "Preview")
                         .on_hover_text("Show the preview area")
                         .clicked()
@@ -1038,9 +1052,15 @@ fn thread_transcript(
     let loading = io.cache.history_loading(thread.as_str());
     if failed {
         ui.horizontal(|ui| {
-            ui.label(muted("Could not read this conversation's history"));
-            if ui
-                .add_enabled(io.connected && !loading, ghost("Retry history"))
+            ui.label(muted("History unavailable"));
+            let side = ROW_DENSE - SP_1;
+            let retry = ui.add_enabled(
+                io.connected && !loading,
+                ghost(icon_text(icons::ARROWS_CLOCKWISE)).min_size(egui::vec2(side, side)),
+            );
+            // While it is off the button still says what it is.
+            if labeled(retry, "Retry history")
+                .on_disabled_hover_text("Retry history")
                 .clicked()
             {
                 effects.push(Effect::send(Action::History(thread.clone(), None, false)));
@@ -1063,12 +1083,7 @@ fn thread_transcript(
         },
         |ui| {
             if !waiting && !older && !failed && !loading {
-                empty_state(
-                    ui,
-                    "Start the conversation",
-                    "Type a message below. Its replies appear here once the core commits them.",
-                    None,
-                );
+                empty_state(ui, "Start the conversation", "Type a message below", None);
             }
         },
         |ui, effects| {

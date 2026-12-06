@@ -221,6 +221,30 @@ pub fn ghost_icon_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
     response
 }
 
+/// A small ⓘ that only explains, and sends nothing when clicked. `name` is its short accessible
+/// name; `about` is the explanation, in three places: the description of its accessibility node
+/// (set every frame, not only when it is hovered), the tooltip while the pointer is on it, and
+/// the same tooltip while it has keyboard focus. Hovered and focused at once, it shows once.
+pub fn info_mark(ui: &mut Ui, name: &str, about: &str) -> Response {
+    let response =
+        ui.add(egui::Label::new(muted(icons::INFO)).sense(Sense::focusable_noninteractive()));
+    let enabled = response.enabled();
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, enabled, name));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_description(about);
+    });
+    let tooltip = if response.has_focus() {
+        egui::Tooltip::for_widget(&response)
+    } else {
+        egui::Tooltip::for_enabled(&response)
+    };
+    tooltip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(about));
+    });
+    response
+}
+
 /// One telemetry value rendered as `icon value`, keeping the full textual
 /// label (`cache 99%`, `TTFT 240ms`, ...) as its accessible name.
 pub fn metric(ui: &mut Ui, label: &str) -> Response {
@@ -731,5 +755,57 @@ mod tests {
             .hover();
         harness.run_steps(5);
         harness.get_by_label(raw);
+    }
+
+    // Given: a small window with a control before and after an ⓘ
+    // Then: the mark's description is its explanation from the first frame while its name stays
+    //       short; Tab to it shows the explanation, Tab past it hides it, and hovering it while
+    //       it has focus still shows it once
+    #[test]
+    fn info_mark_describes_itself_and_shows_on_keyboard_focus() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        const ABOUT: &str = "Starts only after a minute idle. Set the delay per model.";
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(240.0, 120.0))
+            .build_ui(|ui| {
+                crate::theme::install(ui.ctx());
+                ui.horizontal(|ui| {
+                    let _ = ui.button("Before");
+                    super::info_mark(ui, "About idle", ABOUT);
+                    let _ = ui.button("After");
+                });
+            });
+        harness.run_steps(2);
+        let tooltips = |harness: &egui_kittest::Harness<'_>| {
+            harness
+                .query_all_by_role_and_label(Role::Label, ABOUT)
+                .count()
+        };
+
+        let mark = harness.get_by_label("About idle");
+        let node = mark.accesskit_node();
+        assert_eq!(node.description().as_deref(), Some(ABOUT));
+        assert_eq!(tooltips(&harness), 0, "not shown while nobody is on it");
+
+        harness.key_press(egui::Key::Tab);
+        harness.run_steps(3);
+        assert_eq!(tooltips(&harness), 0, "the control before it has focus");
+        harness.key_press(egui::Key::Tab);
+        harness.run_steps(3);
+        assert_eq!(tooltips(&harness), 1, "the mark has focus");
+
+        harness.get_by_label("About idle").hover();
+        harness.run_steps(8);
+        assert_eq!(tooltips(&harness), 1, "focus and hover show it once");
+
+        harness.get_by_label("Before").hover();
+        harness.run_steps(3);
+        harness.key_press(egui::Key::Tab);
+        harness.run_steps(3);
+        assert_eq!(tooltips(&harness), 0, "focus moved on");
+        let mark = harness.get_by_label("About idle");
+        let node = mark.accesskit_node();
+        assert_eq!(node.description().as_deref(), Some(ABOUT));
     }
 }

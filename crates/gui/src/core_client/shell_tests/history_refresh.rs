@@ -1,6 +1,7 @@
 //! First history pages belong to a projection, not to a one-off selection event.
 use super::*;
 use crate::core_client::cache::Cache;
+use egui::accesskit::Role;
 use egui_kittest::kittest::NodeT;
 use workbench_protocol::{
     events::{EventEnvelope, UiEvent},
@@ -901,9 +902,7 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
 
     // The failure replaces the empty-conversation text, and Retry history is the
     // only way back besides a new projection.
-    screen
-        .harness
-        .get_by_label("Could not read this conversation's history");
+    screen.harness.get_by_label("History unavailable");
     assert!(!shows(&screen, OLD_REPLY));
     assert!(
         screen
@@ -912,7 +911,10 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
             .is_none()
     );
     assert!(screen.harness.query_by_label("Refresh history").is_none());
-    screen.harness.get_by_label("Retry history").click();
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Retry history")
+        .click();
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
     screen.harness.run_steps(2);
     // The retry is out: it is still told from an empty conversation, and it cannot be
@@ -922,9 +924,7 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
         assert!(shared.cache.history_read_failed("thr-1"));
         assert!(shared.cache.history_loading("thr-1"));
     }
-    screen
-        .harness
-        .get_by_label("Could not read this conversation's history");
+    screen.harness.get_by_label("History unavailable");
     assert!(
         screen
             .harness
@@ -934,11 +934,29 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
     assert!(
         screen
             .harness
-            .get_by_label("Retry history")
+            .get_by_role_and_label(Role::Button, "Retry history")
             .accesskit_node()
             .is_disabled()
     );
-    screen.harness.get_by_label("Retry history").click();
+    // Off while it reads, the button still says what it is when it is hovered.
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Retry history")
+        .hover();
+    screen.harness.run_steps(6);
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_role_and_label(Role::Label, "Retry history")
+            .count(),
+        1,
+        "the tooltip of the disabled button"
+    );
+    screen.capture("history-unavailable");
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Retry history")
+        .click();
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 0);
 
     // A retry that fails again can be tried once more.
@@ -947,11 +965,14 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
     assert!(
         !screen
             .harness
-            .get_by_label("Retry history")
+            .get_by_role_and_label(Role::Button, "Retry history")
             .accesskit_node()
             .is_disabled()
     );
-    screen.harness.get_by_label("Retry history").click();
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Retry history")
+        .click();
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
 
     screen.shared.lock().unwrap().cache.history_page(
@@ -971,7 +992,12 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
     screen
         .harness
         .get_by_label("History recovered after a failed read");
-    assert!(screen.harness.query_by_label("Retry history").is_none());
+    assert!(
+        screen
+            .harness
+            .query_by_role_and_label(Role::Button, "Retry history")
+            .is_none()
+    );
     {
         let shared = screen.shared.lock().unwrap();
         assert!(!shared.cache.history_read_failed("thr-1"));

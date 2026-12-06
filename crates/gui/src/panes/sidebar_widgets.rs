@@ -1062,6 +1062,8 @@ pub struct ToolbarView<'a> {
     pub sort: ProjectSort,
     /// The orders the menu offers, with their labels.
     pub choices: &'a [(ProjectSort, &'a str)],
+    /// How many projects are hidden: the toolbar offers them in a menu, and nothing when none.
+    pub hidden_count: usize,
 }
 
 /// What the operator chose on the toolbar.
@@ -1074,8 +1076,13 @@ pub enum ToolbarAction {
 }
 
 /// Draws the fixed strip above the project list across the full width: add a project,
-/// sort, fold everything.
-pub fn sidebar_toolbar(ui: &mut Ui, view: ToolbarView<'_>) -> Option<ToolbarAction> {
+/// the hidden projects (when there are any, their menu is drawn by `hidden_menu`), sort and
+/// fold everything.
+pub fn sidebar_toolbar(
+    ui: &mut Ui,
+    view: ToolbarView<'_>,
+    hidden_menu: impl FnOnce(&mut Ui),
+) -> Option<ToolbarAction> {
     let mut action = None;
     let (band, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), TOOLBAR_HEIGHT),
@@ -1099,9 +1106,22 @@ pub fn sidebar_toolbar(ui: &mut Ui, view: ToolbarView<'_>) -> Option<ToolbarActi
     let add_text = icons::with_icon(icons::PLUS, ADD_LABEL);
     let full_width = text_width(ui, &add_text, egui::TextStyle::Button.resolve(ui.style()))
         + 2.0 * ui.spacing().button_padding.x;
-    // The text label only stays while it fits beside the two right-hand buttons, at
+    // The text label only stays while it fits beside the right-hand buttons, at
     // the widths they actually take (a glyph plus padding can exceed `ICON_BUTTON`).
-    let right_width = icon_button_width(ui, icons::ARROWS_DOWN_UP)
+    let hidden_label = hidden_label(view.hidden_count);
+    let hidden_text = icons::with_icon(icons::EYE_SLASH, view.hidden_count.to_string());
+    let hidden_width = if view.hidden_count == 0 {
+        0.0
+    } else {
+        SP_1 + (text_width(
+            ui,
+            &hidden_text,
+            egui::TextStyle::Button.resolve(ui.style()),
+        ) + 2.0 * ui.spacing().button_padding.x)
+            .max(ICON_BUTTON)
+    };
+    let right_width = hidden_width
+        + icon_button_width(ui, icons::ARROWS_DOWN_UP)
         + icon_button_width(ui, icons::ARROWS_IN_LINE_VERTICAL)
             .max(icon_button_width(ui, icons::ARROWS_OUT_LINE_VERTICAL));
     let wide = inner.width() >= full_width + right_width + 2.0 * SP_1;
@@ -1120,8 +1140,23 @@ pub fn sidebar_toolbar(ui: &mut Ui, view: ToolbarView<'_>) -> Option<ToolbarActi
         ui.spacing_mut().item_spacing.x = SP_1;
         fold_button(ui, view, &mut action);
         sort_button(ui, view, &mut action);
+        if view.hidden_count > 0 {
+            hidden_button(ui, &hidden_text, &hidden_label, hidden_menu);
+        }
     });
     action
+}
+
+fn hidden_label(count: usize) -> String {
+    format!("Hidden projects ({count})")
+}
+
+/// The menu of the hidden projects: the eye and how many, named and hovered as `label`.
+fn hidden_button(ui: &mut Ui, text: &str, label: &str, menu: impl FnOnce(&mut Ui)) {
+    let button = ghost(text.to_owned()).min_size(egui::vec2(ICON_BUTTON, ICON_BUTTON));
+    let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, menu);
+    accessible(&response, label);
+    response.on_hover_text(label);
 }
 
 fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
@@ -1454,8 +1489,9 @@ mod tests {
                         any_open: true,
                         sort: ProjectSort::Name,
                         choices: &choices,
+                        hidden_count: 0,
                     };
-                    if let Some(chosen) = sidebar_toolbar(ui, view) {
+                    if let Some(chosen) = sidebar_toolbar(ui, view, |_| {}) {
                         *action = Some(chosen);
                     }
                 },
@@ -1475,6 +1511,82 @@ mod tests {
             harness.state(),
             &Some(ToolbarAction::Sort(ProjectSort::RecentActivity))
         );
+    }
+
+    fn toolbar_with_hidden(
+        width: f32,
+        hidden_count: usize,
+    ) -> Harness<'static, Option<ToolbarAction>> {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(width, 120.0))
+            .build_ui_state(
+                move |ui, action: &mut Option<ToolbarAction>| {
+                    crate::theme::install(ui.ctx());
+                    let view = ToolbarView {
+                        has_projects: true,
+                        any_open: true,
+                        sort: ProjectSort::Name,
+                        choices: &[(ProjectSort::Name, "Name (A–Z)")],
+                        hidden_count,
+                    };
+                    let hidden_menu = |ui: &mut egui::Ui| {
+                        if ui.button("Old project").clicked() {
+                            ui.close();
+                        }
+                    };
+                    if let Some(chosen) = sidebar_toolbar(ui, view, hidden_menu) {
+                        *action = Some(chosen);
+                    }
+                },
+                None,
+            );
+        harness.run();
+        harness
+    }
+
+    // Given: no hidden project
+    // Then: the toolbar has no Hidden projects button
+    #[test]
+    fn toolbar_without_hidden_projects_has_no_hidden_button() {
+        let harness = toolbar_with_hidden(320.0, 0);
+        assert!(harness.query_by_label_contains("Hidden projects").is_none());
+        harness.get_by_label("Add project");
+    }
+
+    // Given: a two-digit count of hidden projects, in a wide and in a narrow sidebar
+    // Then: the buttons share the one strip without overlapping, the hidden one is named and
+    //       hovered by the count, and its menu is offered
+    #[test]
+    fn toolbar_hidden_projects_button_shares_the_strip_without_overlap() {
+        for width in [380.0, 260.0, 190.0] {
+            let mut harness = toolbar_with_hidden(width, 12);
+            let rects: Vec<egui::Rect> = [
+                "Add project",
+                "Hidden projects (12)",
+                "Sort projects",
+                "Collapse all projects",
+            ]
+            .into_iter()
+            .map(|name| harness.get_by_label(name).rect())
+            .collect();
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.min.x >= 0.0 && a.max.x <= width, "{width}: {a:?}");
+                for b in &rects[i + 1..] {
+                    assert!(!a.intersects(*b), "{width}: {a:?} overlaps {b:?}");
+                }
+            }
+            harness.get_by_label("Hidden projects (12)").hover();
+            harness.run_steps(6);
+            assert!(
+                harness.query_all_by_label("Hidden projects (12)").count() >= 2,
+                "{width}: the hover shows the same words"
+            );
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Hidden projects (12)")
+                .click();
+            harness.run();
+            harness.get_by_label("Old project");
+        }
     }
 
     fn trailing(status: RowStatus, own: Attention, hidden: Attention) -> Harness<'static> {

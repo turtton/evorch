@@ -2,6 +2,8 @@
 //! of the Usage tab and from the Usage tab's own Context view, and how it follows the selected
 //! thread.
 use super::*;
+use egui_kittest::kittest::NodeT;
+use workbench_protocol::{commands::Command, namespaces::ConversationCommand};
 use workbench_protocol::{
     ids::OperationId,
     namespaces::diagnostics::{
@@ -597,10 +599,7 @@ fn a_pane_too_narrow_for_the_icon_offers_agent_context_in_more() {
     screen.settle();
     asked(&mut screen);
     assert!(!has(&screen, "Agent context"));
-    screen
-        .harness
-        .get_by_label(crate::theme::icons::DOTS_THREE)
-        .click();
+    screen.harness.get_by_label("More").click();
     screen.harness.run_steps(3);
     screen.harness.get_by_label("Agent context").click();
     let now = asked(&mut screen);
@@ -997,4 +996,46 @@ fn a_message_of_the_context_tab_opens_to_its_body_and_the_role_filter_narrows_th
         );
         screen.capture(&format!("context-filter-{width}"));
     }
+}
+
+// Given: the More menu of the header
+// Then: Send queued sooner has a short name and, apart from what it shows when hovered, the
+//       description for assistive technology from the first frame; pressing it sends the one
+//       delivery command for the selected thread and closes the menu
+#[test]
+fn send_queued_sooner_is_named_described_and_sends_one_command() {
+    const ABOUT: &str = "Delivers queued messages at the next model request instead of when the agent stops. Doesn't interrupt the current reply.";
+    let mut screen = screen(SIZE);
+    screen.settle();
+    asked(&mut screen);
+    while screen.actions.try_recv().is_ok() {}
+    screen.harness.get_by_label("More").click();
+    screen.harness.run_steps(3);
+
+    let item = screen.harness.get_by_label("Send queued sooner");
+    assert_eq!(item.accesskit_node().description().as_deref(), Some(ABOUT));
+    assert!(!has(&screen, ABOUT), "not shown before it is hovered");
+    item.hover();
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label(ABOUT);
+    screen.capture("more-menu");
+
+    screen.harness.get_by_label("Send queued sooner").click();
+    screen.harness.run_steps(3);
+    let mut sent = Vec::new();
+    while let Ok(action) = screen.actions.try_recv() {
+        if let Action::Command { command, .. } = action {
+            sent.push(command);
+        }
+    }
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Command::Conversation(
+                ConversationCommand::DeliverFollowUpsNextTurn(target)
+            )] if target.thread.as_str() == "thr-1"
+        ),
+        "{sent:?}"
+    );
+    assert!(!has(&screen, "Send queued sooner"), "the menu closed");
 }

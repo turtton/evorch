@@ -107,7 +107,8 @@ impl SettingsFeature {
         ui.label(section("REQUESTS"));
         let editable = editable && edit.pending.is_none();
         let before = edit.text.clone();
-        request_limit_field(ui, &mut edit.text, editable, edit.error.as_deref());
+        let reason = (!editable).then_some("Saving…");
+        request_limit_field(ui, &mut edit.text, editable, edit.error.as_deref(), reason);
         if edit.text != before {
             edit.error = None;
         }
