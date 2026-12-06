@@ -568,3 +568,60 @@ fn empty_checkpoints_do_not_skip_zero_or_minimum_event_ids() {
         -i64::MAX
     );
 }
+
+#[test]
+fn task_prompts_index_incrementally_and_rebuild_identically_inline_and_tokenized() {
+    let db = Database::open_in_memory().unwrap();
+    let prompt =
+        |prompt: &str, user_text: Option<&str>| event_bus::LifecycleEvent::TaskPromptPublished {
+            run_id: "run".into(),
+            parent_run_id: None,
+            agent_name: "worker".into(),
+            role: "Worker".into(),
+            prompt: prompt.into(),
+            user_text: user_text.map(Into::into),
+            skills: vec![],
+        };
+    let long = "expanded skill body ".repeat(400);
+    // The first prompt is a body that is also the user text; later ones mix short and long.
+    append(&db, prompt(&long, Some(&long)));
+    append(&db, message("run", "answer"));
+    append(&db, prompt(&long, Some("short user text")));
+    append(&db, prompt("short prompt", None));
+    append(&db, prompt("\u{e000}looks like a token", None));
+    append(&db, prompt(&"large user text ".repeat(300), None));
+    let expected = derived(&db);
+    assert!(
+        int(&db, "SELECT COUNT(*) FROM events WHERE body_format = 1") >= 3,
+        "the long prompts are tokenized"
+    );
+    let reducer = state(&db.conn, "run").unwrap().unwrap().reducer;
+    db.conn
+        .execute(
+            "UPDATE history_run_state SET phase=0,generation=generation+1 WHERE run_id='run'",
+            [],
+        )
+        .unwrap();
+    let budget = super::build::BuildBudget {
+        rows: 3,
+        writes: 16,
+        ..Default::default()
+    };
+    let mut ready = false;
+    for _ in 0..32 {
+        if db
+            .history_build_step("run", budget, &FixedClock)
+            .unwrap()
+            .ready
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+    assert_eq!(derived(&db), expected);
+    assert_eq!(
+        serde_json::to_value(state(&db.conn, "run").unwrap().unwrap().reducer).unwrap(),
+        serde_json::to_value(reducer).unwrap()
+    );
+}

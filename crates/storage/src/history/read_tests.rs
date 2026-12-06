@@ -440,3 +440,88 @@ fn page_seek_query_plans_use_composite_keys_without_event_scans_or_sorts() {
         );
     }
 }
+
+#[test]
+fn a_tokenized_prompt_shows_its_user_text_and_dedupes_like_an_inline_one() {
+    let resolve = |db: &Database, page: HistoryPage| -> Vec<(u64, Role, String)> {
+        page.items
+            .into_iter()
+            .map(|d| {
+                let text = d
+                    .parts
+                    .into_iter()
+                    .map(|(part, deferred)| {
+                        if deferred {
+                            let reference = crate::BodyRef::from_token(&part).unwrap();
+                            crate::resolve_bodies(&db.conn, &[reference]).unwrap()[0]
+                                .clone()
+                                .unwrap()
+                        } else {
+                            part
+                        }
+                    })
+                    .collect::<String>();
+                (d.index, d.role, text)
+            })
+            .collect()
+    };
+    let mut shapes = vec![];
+    for with_receipt in [false, true] {
+        for long in [false, true] {
+            let text = if long {
+                "same instruction ".repeat(200)
+            } else {
+                "same instruction".to_owned()
+            };
+            let db = Database::open_in_memory().unwrap();
+            scope(&db);
+            if with_receipt {
+                receipt(&db, "first", 1, 9, "delivered", &text);
+            }
+            event(
+                &db,
+                10,
+                LifecycleEvent::TaskPromptPublished {
+                    run_id: "run".into(),
+                    parent_run_id: None,
+                    agent_name: "worker".into(),
+                    role: "Worker".into(),
+                    prompt: format!("memory\n{}", "expanded ".repeat(400)),
+                    user_text: Some(text.clone()),
+                    skills: vec![],
+                },
+            );
+            answer(&db, 13, "answer");
+            let tokenized: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE subkind = 'TaskPromptPublished' AND body_format = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tokenized, 1, "the prompt body is always long");
+            let page = {
+                let snapshot = db.history_snapshot("thread", None).unwrap().unwrap();
+                let p = prepared(&snapshot, snapshot.latest, Direction::Forward);
+                p.page(Direction::Forward, None, 50, 768 * 1024).unwrap()
+            };
+            let rows = resolve(&db, page);
+            assert!(
+                rows.iter()
+                    .any(|(_, role, shown)| *role == Role::User && *shown == text)
+            );
+            shapes.push((
+                with_receipt,
+                rows.into_iter()
+                    .map(|(index, role, _)| (index, role))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+    }
+    assert_eq!(shapes[0].1, shapes[1].1, "no receipt: long and short alike");
+    assert_eq!(
+        shapes[2].1, shapes[3].1,
+        "a receipt dedupes by body identity either way"
+    );
+}

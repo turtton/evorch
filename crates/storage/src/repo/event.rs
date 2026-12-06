@@ -216,7 +216,7 @@ pub(crate) fn append_event_in_transaction(
     // A payload below the token threshold, without the escape character, has no string
     // that needs a token: JSON escaping never shortens a string.
     let mut tokenized = None;
-    if compressible_payload(kind, subkind)
+    if tokenizable_payload(kind, subkind)
         && (payload.len() >= crate::body_ref::TOKEN_THRESHOLD_BYTES
             || payload.contains(crate::body_ref::ESCAPE))
     {
@@ -313,7 +313,7 @@ pub(crate) struct RewrittenPayload {
 
 /// Replaces the payload of event `id` with `payload_json` (the event's JSON), as the
 /// writer would store a new event of this `kind`/`subkind`: tokenized when it has a
-/// string that needs a token and the kind is compressible, in one savepoint with the
+/// string that needs a token and the kind is tokenizable, in one savepoint with the
 /// blobs and the reference rows. Must run in a write transaction.
 ///
 /// `payload_json` must be the plain form: a row that already holds tokens is resolved
@@ -338,7 +338,7 @@ pub(crate) fn rewrite_payload(
             PayloadEncoding::Plain => crate::codec::Encoded::Plain(text),
         }
     }
-    let Some(value) = compressible_payload(kind, subkind)
+    let Some(value) = tokenizable_payload(kind, subkind)
         .then(|| {
             serde_json::from_str::<serde_json::Value>(payload_json)
                 .map_err(|error| StorageError::Serialization(error.to_string()))
@@ -401,7 +401,7 @@ pub(crate) fn rewrite_payload(
 /// storing anything: the token container when a string needs a token, else the payload
 /// itself, compressed as the writer does.
 pub(crate) fn would_store_len(kind: &str, subkind: &str, payload_json: &str) -> usize {
-    if compressible_payload(kind, subkind)
+    if tokenizable_payload(kind, subkind)
         && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(payload_json)
         && crate::body_ref::any_needs_token(&value)
         && crate::body_ref::tokenize_in_place(&mut value, &mut |text| {
@@ -489,6 +489,9 @@ pub fn list_after(
             Ok(event) => events.push(event),
             // 現行の型で復元できない行は読み飛ばし、カーソルだけ進めます。
             Err(StorageError::Serialization(_)) => {}
+            Err(error @ StorageError::BodyUnresolved { .. }) if is_task_prompt_row(row) => {
+                warn_unresolved_prompt(last_id, &error);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -575,6 +578,9 @@ fn visit_events<P: rusqlite::Params>(
             Ok(event) => visit(event),
             // 削除済みの variant など、現行の型で復元できない保存イベントは読み飛ばします。
             Err(StorageError::Serialization(_)) => skipped += 1,
+            Err(error @ StorageError::BodyUnresolved { .. }) if is_task_prompt_row(row) => {
+                warn_unresolved_prompt(row.get(0)?, &error);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -582,6 +588,31 @@ fn visit_events<P: rusqlite::Params>(
         tracing::warn!(skipped, "skipped stored events that no longer decode");
     }
     Ok(())
+}
+
+/// Whether the row (columns of [`EVENT_COLUMNS`]) is a `TaskPromptPublished` event. No
+/// reader of the whole log derives state from the prompt text, so a prompt whose body is lost
+/// costs that row only; every other tokenized kind keeps failing closed.
+pub(crate) fn is_task_prompt_row(row: &Row<'_>) -> bool {
+    let is_lifecycle = row
+        .get_ref(5)
+        .is_ok_and(|kind| kind.as_str().is_ok_and(|kind| kind == "Lifecycle"));
+    is_lifecycle
+        && row
+            .get_ref(6)
+            .ok()
+            .and_then(|payload| crate::codec::decode(payload).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|value| value["payload"]["kind"] == "TaskPromptPublished")
+}
+
+/// Names the event and the reason, so a skipped prompt is never silent.
+pub(crate) fn warn_unresolved_prompt(id: i64, error: &StorageError) {
+    tracing::warn!(
+        event_id = id,
+        %error,
+        "skipped a TaskPromptPublished event whose body cannot be resolved"
+    );
 }
 
 /// Index of `body_format` in a row [`row_to_event`] reads.
@@ -645,13 +676,24 @@ pub(crate) fn resolved_payload_json(
 
 /// Decodes a row of `id, session_id, schema_version, monotonic_ns, wall_clock_ns, kind,
 /// payload` whose payload is the event's JSON as it stands: an event of a kind that is never
-/// tokenized (Lifecycle, Orchestrator, ...). Maintenance that also runs on schemas older
+/// tokenized (Orchestrator, other Lifecycle events, ...); a `TaskPromptPublished` row, which may
+/// hold tokens, is refused. Maintenance that also runs on schemas older
 /// than the token format reads those rows with it, because `body_format` may not exist.
 pub(crate) fn row_to_plain_event(row: &Row<'_>) -> Result<StoredEvent, StorageError> {
     let meta = row_meta(row)?;
     let payload = crate::codec::decode(row.get_ref(6)?)?;
     let kind: EventKind = serde_json::from_str(&payload)
         .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    // The one Lifecycle row that may hold tokens: read without `body_format`, its prompt
+    // would come back as a token string and look like a successful decode.
+    if matches!(
+        kind,
+        EventKind::Lifecycle(event_bus::LifecycleEvent::TaskPromptPublished { .. })
+    ) {
+        return Err(StorageError::Serialization(
+            "TaskPromptPublished may be tokenized; read it with row_to_event".to_owned(),
+        ));
+    }
     Ok(StoredEvent {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -715,6 +757,18 @@ pub(crate) fn compressible_payload(kind: &str, subkind: &str) -> bool {
     }
 }
 
+/// Whether the long strings of a payload of this `events.kind` / subkind are stored as
+/// bodies (`body_format = 1`): every compressible kind, and `TaskPromptPublished`.
+///
+/// `TaskPromptPublished` is tokenized but its payload column stays TEXT, never a zstd frame
+/// ([`compressible_payload`] is false for it): `run_id`, `parent_run_id`, `agent_name`,
+/// `role` and `skills` stay plain JSON, and only the strings that need a token (`prompt`,
+/// `user_text`) become bodies, so SQL over the payload keeps working. Rows stored before
+/// this stay inline (`body_format = 0`) and are never converted.
+pub(crate) fn tokenizable_payload(kind: &str, subkind: &str) -> bool {
+    compressible_payload(kind, subkind) || (kind == "Lifecycle" && subkind == "TaskPromptPublished")
+}
+
 pub(crate) const fn kind_name(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::Lifecycle(_) => "Lifecycle",
@@ -743,6 +797,8 @@ mod columns_tests;
 mod compression_tests;
 #[cfg(test)]
 mod limits_tests;
+#[cfg(test)]
+mod task_prompt_tests;
 #[cfg(test)]
 mod tests;
 
