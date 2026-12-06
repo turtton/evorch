@@ -873,6 +873,54 @@ async fn who_wrote_the_message_changes_what_is_seen_but_never_the_permission_to_
 }
 
 #[tokio::test]
+async fn a_clock_set_back_does_not_bring_an_expired_reference_back() {
+    let rig = Rig::new(true).await;
+    let handle = rig.message_ref(900);
+    let start = rig.clock.0.load(Ordering::SeqCst);
+    rig.advance(config::REF_TTL_MS + 10);
+    // Something else uses the table while the clock is late, then the clock is set back.
+    let _ = rig.message_ref(901);
+    rig.clock.0.store(start + 1, Ordering::SeqCst);
+    let mut call = rig.call(900, REPLY_MARKER);
+    call.message_ref = handle;
+    assert_eq!(rig.service.reply(call).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+}
+#[tokio::test]
+async fn a_rule_on_everyone_binds_members_whose_answer_does_not_list_it() {
+    // The guild is 100, so role 100 is `@everyone`. The mock's member answers never contain
+    // it (author 5 has `roles: []`), as Discord's do not.
+    let mut rig = Rig::new(true).await;
+    rig.edit(|b| {
+        b.users.insert(
+            id("5"),
+            DiscordRule {
+                visibility: DiscordVisibility::Normal,
+                standing: Some(DiscordStanding::Owner),
+                note: None,
+            },
+        );
+        b.roles
+            .insert(id("100"), blocked_role(DiscordVisibility::Blocked));
+    });
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
+    rig.world
+        .roles
+        .lock()
+        .unwrap()
+        .insert("5".into(), vec!["77".into()]);
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
+    assert!(rig.posts().await.is_empty());
+
+    // Ignoring everyone keeps the message readable, so a reply still goes out.
+    rig.edit(|b| {
+        b.roles
+            .insert(id("100"), blocked_role(DiscordVisibility::Ignore));
+    });
+    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+    assert_eq!(rig.posts().await.len(), 1);
+}
+#[tokio::test]
 async fn a_reference_that_does_not_open_is_unavailable_whatever_the_reason() {
     let mut rig = Rig::new(true).await;
     let good = rig.message_ref(900);

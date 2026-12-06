@@ -643,6 +643,7 @@ async fn a_caller_of_another_generation_or_thread_gets_the_same_unavailable() {
 #[tokio::test]
 async fn a_reference_from_a_read_works_for_its_own_intake_and_kind_only() {
     let rig = Rig::new(true, true).await;
+    rig.host.refs().count_instead_of_random();
     rig.channel.0.lock().unwrap().push((1000, "5".into()));
     rig.host.tick().await;
     {
@@ -665,10 +666,11 @@ async fn a_reference_from_a_read_works_for_its_own_intake_and_kind_only() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(
-        !newest.contains("1004") && !cursor.contains("1004"),
-        "a reference names nothing: {newest} {cursor}"
-    );
+    // With a counted random source the handles are exactly the source's values, in issue
+    // order (the cursor of the page first): nothing about the channel or the message is
+    // written into them.
+    assert_eq!(cursor, format!("dref2.{}", "01".repeat(16)));
+    assert_eq!(newest, format!("dref2.{}", "02".repeat(16)));
 
     // A message reference is not a cursor and a cursor is not a message reference.
     assert_eq!(

@@ -7,6 +7,7 @@
 //! reference opens is never a permission: each use judges the message and its author
 //! afresh.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use config::{
@@ -18,6 +19,9 @@ use super::reply::Clock;
 pub struct IssuedRefs {
     table: Mutex<RefTable>,
     clock: Arc<dyn Clock>,
+    /// The latest time the clock has shown. The wall clock can be set back; a handle never
+    /// lives longer for that, so time here never runs backwards.
+    latest_ms: AtomicI64,
     /// A test may ask for a counted, predictable sequence instead of random bytes, so that a
     /// scripted model can name the handle the host will issue.
     #[cfg(test)]
@@ -29,6 +33,7 @@ impl IssuedRefs {
         Self {
             table: Mutex::new(RefTable::default()),
             clock,
+            latest_ms: AtomicI64::new(i64::MIN),
             #[cfg(test)]
             counted: Mutex::new(None),
         }
@@ -38,6 +43,11 @@ impl IssuedRefs {
     #[cfg(test)]
     pub(super) fn count_instead_of_random(&self) {
         *self.counted.lock().unwrap() = Some(0);
+    }
+
+    fn now_ms(&self) -> i64 {
+        let shown = self.clock.now_ms();
+        self.latest_ms.fetch_max(shown, Ordering::SeqCst).max(shown)
     }
 
     fn fresh_bytes(&self) -> [u8; 16] {
@@ -59,7 +69,7 @@ impl IssuedRefs {
         message: DiscordId,
     ) -> Option<String> {
         let scope = ScopedRef::issue(kind, binding, epochs, message);
-        let now = self.clock.now_ms();
+        let now = self.now_ms();
         self.lock().issue(scope, now, || self.fresh_bytes())
     }
 
@@ -75,7 +85,7 @@ impl IssuedRefs {
         binding: &DiscordBinding,
         epochs: &DiscordEpochs,
     ) -> Result<ScopedRef, RefUnavailable> {
-        let now = self.clock.now_ms();
+        let now = self.now_ms();
         self.lock().open(handle, kind, binding, epochs, now)
     }
 

@@ -235,29 +235,26 @@ impl RefTable {
     /// A handle for `scope`, which opens for the table's time to live from `now_ms`. `entropy`
     /// supplies fresh random bytes for each attempt; a handle that is already in use is
     /// never replaced, and `None` comes back only if the source keeps repeating itself.
+    /// Nothing is evicted for a handle that is not issued.
     pub fn issue(
         &mut self,
         scope: ScopedRef,
         now_ms: i64,
         mut entropy: impl FnMut() -> [u8; ENTROPY_BYTES],
     ) -> Option<String> {
+        let handle = (0..ISSUE_ATTEMPTS)
+            .map(|_| format!("{HANDLE_PREFIX}{}", hex(&entropy())))
+            .find(|handle| !self.entries.contains_key(handle))?;
         self.make_room(now_ms);
-        for _ in 0..ISSUE_ATTEMPTS {
-            let handle = format!("{HANDLE_PREFIX}{}", hex(&entropy()));
-            if self.entries.contains_key(&handle) {
-                continue;
-            }
-            self.entries.insert(
-                handle.clone(),
-                Issued {
-                    scope,
-                    expires_at_ms: now_ms.saturating_add(self.ttl_ms),
-                },
-            );
-            self.order.push_back(handle.clone());
-            return Some(handle);
-        }
-        None
+        self.entries.insert(
+            handle.clone(),
+            Issued {
+                scope,
+                expires_at_ms: now_ms.saturating_add(self.ttl_ms),
+            },
+        );
+        self.order.push_back(handle.clone());
+        Some(handle)
     }
 
     /// The scope `handle` stands for, if it is a live handle of `kind` that still belongs
@@ -788,6 +785,22 @@ mod tests {
         // A source that moves on afterwards is served.
         assert!(table.issue(second, 0, counting_entropy()).is_some());
         assert_eq!(table.len(), 2);
+
+        // A table at capacity does not evict anything for a handle it then cannot issue.
+        let mut full = RefTable::with_limits(1, 1_000_000);
+        let kept = full
+            .issue(
+                ScopedRef::issue(RefKind::Message, &base, &issued, id("1")),
+                0,
+                fixed_entropy(7),
+            )
+            .unwrap();
+        let third = ScopedRef::issue(RefKind::Message, &base, &issued, id("3"));
+        assert!(full.issue(third, 0, fixed_entropy(7)).is_none());
+        assert!(
+            full.open(&kept, RefKind::Message, &base, &issued, 1)
+                .is_ok()
+        );
     }
 
     #[test]

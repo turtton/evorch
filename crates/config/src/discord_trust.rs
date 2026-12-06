@@ -72,6 +72,10 @@ impl DiscordBinding {
     /// Judge an author by `blocked` > `ignore` > normal over every applicable rule, and
     /// take standing and description from the user's rule, then the roles', then default.
     ///
+    /// Every member holds `@everyone` (the role whose ID is the guild's) although Discord
+    /// does not list it among a member's roles, so a resolved member is judged by that
+    /// rule too, whatever the member answer contained.
+    ///
     /// When the roles are unresolved, any role rule might apply: a possible `blocked`
     /// hides the author entirely; a possible `ignore` removes the notice but keeps the
     /// message readable; standing and description then come from the user's rule alone.
@@ -82,7 +86,7 @@ impl DiscordBinding {
                 let held: BTreeSet<&DiscordId> = held.iter().collect();
                 self.roles
                     .iter()
-                    .filter(|(id, _)| held.contains(id))
+                    .filter(|(id, _)| held.contains(id) || **id == self.guild_id)
                     .map(|(_, rule)| rule)
                     .collect()
             }
@@ -245,7 +249,8 @@ impl DiscordBinding {
         let user = self.users.get(author);
         let top_rule = match &top_role {
             TopRole::Role(id) => self.roles.get(id),
-            TopRole::Everyone | TopRole::Unknown => None,
+            TopRole::Everyone => self.roles.get(&self.guild_id),
+            TopRole::Unknown => None,
         };
         let standing = user
             .and_then(|rule| rule.standing)
@@ -547,37 +552,55 @@ mod tests {
 
     #[test]
     fn the_top_role_is_discords_highest_and_differs_per_guild() {
-        // One user, the same two role IDs in the held list order, in two guilds that rank
-        // their own roles differently.
-        let held = ids(&["10", "11"]);
+        // One user holds two roles in each of two guilds. Role IDs are unique across Discord,
+        // so each guild has its own, and each ranks its own roles differently.
+        let held_first = ids(&["10", "11"]);
+        let held_second = ids(&["20", "21"]);
         let first = order("100", &[("10", 5), ("11", 2)]);
-        let second = order("101", &[("10", 1), ("11", 7)]);
-        assert_eq!(first.top_role(&held), TopRole::Role(id("10")));
-        assert_eq!(second.top_role(&held), TopRole::Role(id("11")));
+        let second = order("101", &[("20", 1), ("21", 7)]);
+        assert_eq!(first.top_role(&held_first), TopRole::Role(id("10")));
+        assert_eq!(second.top_role(&held_second), TopRole::Role(id("21")));
         // The member answer's own order is not a ranking.
         let reversed = ids(&["11", "10"]);
         assert_eq!(first.top_role(&reversed), TopRole::Role(id("10")));
+        // A role of another guild cannot be placed by this guild's list.
+        assert_eq!(first.top_role(&held_second), TopRole::Unknown);
 
         // A reordering of the guild's roles changes the answer at once.
         let moved = order("100", &[("10", 1), ("11", 2)]);
-        assert_eq!(moved.top_role(&held), TopRole::Role(id("11")));
+        assert_eq!(moved.top_role(&held_first), TopRole::Role(id("11")));
 
         // The owner's rule of each guild picks the standing of that guild's top role.
-        let rules = [
-            ("10", rule(Normal, Some(OWNER), Some("first"))),
-            ("11", rule(Normal, Some(DiscordStanding::General), None)),
-        ];
-        let mut in_first = binding([], rules.clone());
+        let mut in_first = binding(
+            [],
+            [
+                ("10", rule(Normal, Some(OWNER), Some("first"))),
+                ("11", rule(Normal, Some(DiscordStanding::General), None)),
+            ],
+        );
         in_first.guild_id = id("100");
-        let mut in_second = binding([], rules);
+        let mut in_second = binding(
+            [],
+            [
+                ("20", rule(Normal, Some(OWNER), Some("second"))),
+                ("21", rule(Normal, Some(DiscordStanding::General), None)),
+            ],
+        );
         in_second.guild_id = id("101");
-        let resolved = RoleResolution::Resolved(&held);
-        let shown = in_first.judge_author_ranked(&id("5"), resolved, Some(&first));
+        let shown = in_first.judge_author_ranked(
+            &id("5"),
+            RoleResolution::Resolved(&held_first),
+            Some(&first),
+        );
         assert_eq!(shown.top_role, TopRole::Role(id("10")));
         assert_eq!(shown.decision.standing, OWNER);
         assert_eq!(shown.decision.description.as_deref(), Some("first"));
-        let other = in_second.judge_author_ranked(&id("5"), resolved, Some(&second));
-        assert_eq!(other.top_role, TopRole::Role(id("11")));
+        let other = in_second.judge_author_ranked(
+            &id("5"),
+            RoleResolution::Resolved(&held_second),
+            Some(&second),
+        );
+        assert_eq!(other.top_role, TopRole::Role(id("21")));
         assert_eq!(other.decision.standing, DiscordStanding::General);
         assert_eq!(other.decision.description, None);
     }
@@ -587,6 +610,11 @@ mod tests {
         let tied = order("100", &[("30", 4), ("20", 4), ("40", 4)]);
         for held in [["30", "20", "40"], ["40", "30", "20"], ["20", "40", "30"]] {
             assert_eq!(tied.top_role(&ids(&held)), TopRole::Role(id("20")));
+        }
+        // "Older" is the smaller number, not the shorter or lexicographically first text.
+        let digits = order("100", &[("9", 4), ("10", 4), ("123456789012", 4)]);
+        for held in [["9", "10", "123456789012"], ["123456789012", "10", "9"]] {
+            assert_eq!(digits.top_role(&ids(&held)), TopRole::Role(id("9")));
         }
         // `@everyone` is the role whose ID is the guild's; even listed at a high position,
         // or named among the member's roles, it ranks below any other role.
@@ -686,6 +714,70 @@ mod tests {
         let own = judge(&user_first);
         assert_eq!(own.decision.standing, DiscordStanding::General);
         assert_eq!(own.decision.description.as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn everyone_applies_to_every_resolved_member_though_discord_does_not_list_it() {
+        // The binding's guild is 100, so role 100 is `@everyone`. The member answers below
+        // never contain it.
+        let judge = |roles: &[(&'static str, DiscordRule)], held: Option<&[&str]>| {
+            let bound = binding(
+                [("5", rule(Normal, Some(OWNER), Some("me")))],
+                roles.to_vec(),
+            );
+            let held: Option<Vec<DiscordId>> = held.map(ids);
+            let resolution = match &held {
+                Some(held) => RoleResolution::Resolved(held),
+                None => RoleResolution::Unresolved,
+            };
+            bound.judge_author(&id("5"), resolution)
+        };
+        let blocked = [("100", rule(Blocked, None, None))];
+        let ignored = [("100", rule(Ignore, None, None))];
+        for held in [Some(&[][..]), Some(&["10"][..]), None] {
+            // Not even the owner's own standing for the user lifts a block on everyone.
+            let hidden = judge(&blocked, held);
+            assert_eq!(hidden.visibility, Visibility::Hidden, "{held:?}");
+            assert_eq!(hidden.standing, DiscordStanding::General);
+            assert_eq!(hidden.description, None);
+            assert_eq!(
+                judge(&ignored, held).visibility,
+                Visibility::Quiet,
+                "{held:?}"
+            );
+        }
+        // A rule keyed by another guild's ID is not this guild's `@everyone`.
+        let elsewhere = [("101", rule(Blocked, None, None))];
+        assert_eq!(
+            judge(&elsewhere, Some(&[][..])).visibility,
+            Visibility::Normal
+        );
+        // The stronger of everyone's and a held role's rule wins either way round.
+        let mixed = [
+            ("100", rule(Normal, None, None)),
+            ("10", rule(Blocked, None, None)),
+        ];
+        assert_eq!(
+            judge(&mixed, Some(&["10"][..])).visibility,
+            Visibility::Hidden
+        );
+
+        // The ranked judgement agrees on visibility, and describes a member who holds no
+        // other role by the `@everyone` rule when the user has none of their own.
+        let order = order("100", &[("10", 5)]);
+        let ranked = |bound: &DiscordBinding, held: &[DiscordId]| {
+            bound.judge_author_ranked(&id("6"), RoleResolution::Resolved(held), Some(&order))
+        };
+        let hidden = ranked(&binding([], blocked.clone()), &[]);
+        assert_eq!(hidden.decision.visibility, Visibility::Hidden);
+        assert_eq!(hidden.top_role, TopRole::Unknown);
+        let described = ranked(
+            &binding([], [("100", rule(Normal, Some(OWNER), Some("everyone")))]),
+            &[],
+        );
+        assert_eq!(described.top_role, TopRole::Everyone);
+        assert_eq!(described.decision.standing, OWNER);
+        assert_eq!(described.decision.description.as_deref(), Some("everyone"));
     }
 
     #[test]
