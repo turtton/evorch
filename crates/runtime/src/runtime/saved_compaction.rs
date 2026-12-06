@@ -100,6 +100,26 @@ impl AgentRuntime {
             // Terminal publication follows all snapshot writes and effect teardown.
             Reservation { runtime: self, run }
         };
+        // A saved SDK session record vouches for the history as it was saved. A checkpoint
+        // written here would not move it along, so the run could not be continued: refuse
+        // before anything is read for a write, and compact at the next turn boundary instead.
+        match providers::provider::claude_agent_sdk::holds_session_record(&run.to_string()) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(RuntimeError::SavedCompactionRefused {
+                    run_id: run.to_string(),
+                    reason: crate::SavedCompactionRefusal::SdkSessionRecord,
+                });
+            }
+            Err(error) => {
+                return Err(RuntimeError::SavedCompactionRefused {
+                    run_id: run.to_string(),
+                    reason: crate::SavedCompactionRefusal::SdkSessionRecordUnreadable(
+                        crate::SdkRecordUnreadable::new(error),
+                    ),
+                });
+            }
+        }
         let bundle = store
             .restore_bundle(run)
             .map_err(|error| fail(error.to_string()))?

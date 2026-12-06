@@ -123,7 +123,8 @@ pub use entry_routing::{
     UncertainReason, classify_local,
 };
 pub use error::{
-    CorruptContextError, CorruptContextKind, RunRestoreFailure, RunRestoreFailureKind, RuntimeError,
+    CorruptContextError, CorruptContextKind, RunRestoreFailure, RunRestoreFailureKind,
+    RuntimeError, SavedCompactionRefusal, SdkRecordUnreadable,
 };
 pub use escalation::{EscalationMemo, EscalationSettings};
 pub use event_bus::{AgentRunPhase, RoutingSource};

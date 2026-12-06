@@ -163,10 +163,22 @@ impl Mock {
     }
 
     /// Records the request normally but holds its reply until `release`.
+    ///
+    /// It may be called again after an earlier hold: the request held before must have arrived
+    /// and been answered first (`release` is one flag for every held request, now and later).
+    /// Arming again closes the flag, so a request still waiting from the earlier hold would wait
+    /// for the next `release` too; call it only after the earlier request's answer was observed.
     pub fn hold_response(&self, ordinal: usize) {
         let mut state = self.state.lock().unwrap();
         assert!(ordinal > state.requests.len());
-        assert!(state.held_ordinal.replace(ordinal).is_none());
+        assert!(
+            state
+                .held_ordinal
+                .is_none_or(|held| held <= state.requests.len()),
+            "an earlier held request is still to arrive"
+        );
+        state.held_ordinal = Some(ordinal);
+        self.release.send_replace(false);
     }
 
     /// Answers the request with this ordinal with an HTTP 429, whatever it carries. The request
