@@ -53,7 +53,11 @@ pub struct ProcStat {
 impl ProcStat {
     /// A zombie (`Z`) or dead (`X`) process is gone: it only waits for its parent's `wait`.
     pub const fn is_gone(&self) -> bool {
-        matches!(self.state, 'Z' | 'X' | 'x')
+        Self::is_gone_state(self.state)
+    }
+
+    const fn is_gone_state(state: char) -> bool {
+        matches!(state, 'Z' | 'X' | 'x')
     }
 }
 
@@ -180,11 +184,18 @@ fn parse_stat(pid: u32, stat: &str) -> Result<ProcStat, String> {
     let rest = &stat[stat.rfind(')').ok_or_else(bad)? + 1..];
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let field = |i: usize| fields.get(i).ok_or_else(bad);
+    let state = field(0)?.parse().map_err(|_| bad())?;
+    let group_or_session = |i| match *field(i)? {
+        // The kernel can report -1 after detaching these IDs at exit. Zero
+        // cannot match the PID of a userspace bridge, so it cannot anchor the tree.
+        "-1" if ProcStat::is_gone_state(state) => Ok(0),
+        value => value.parse().map_err(|_| bad()),
+    };
     Ok(ProcStat {
-        state: field(0)?.chars().next().ok_or_else(bad)?,
+        state,
         ppid: field(1)?.parse().map_err(|_| bad())?,
-        pgid: field(2)?.parse().map_err(|_| bad())?,
-        sid: field(3)?.parse().map_err(|_| bad())?,
+        pgid: group_or_session(2)?,
+        sid: group_or_session(3)?,
         start: field(19)?.parse().map_err(|_| bad())?,
     })
 }
@@ -769,6 +780,36 @@ mod tests {
         );
         assert!(parse_stat(42, "42 (x) S 7").is_err(), "too few fields");
         assert!(parse_stat(42, "garbage").is_err());
+    }
+
+    #[test]
+    fn a_dead_process_stat_with_detached_group_and_session_is_gone() {
+        // The exact stat read that blocked a new session in #1560.
+        let line = "19770 (MainThread) X 0 -1 -1 0 -1 4228108 16182 0 0 0 35 7 0 0 20 0 0 0 118679 \
+                    0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 3 0 0 0 0 0 0 0 0 0 0 0 0 9\n";
+        let stat = parse_stat(19770, line).unwrap();
+        assert!(stat.is_gone());
+        assert_eq!(stat.ppid, 0);
+        assert_eq!(stat.start, 118679);
+    }
+
+    #[test]
+    fn only_terminal_states_accept_detached_group_or_session_ids() {
+        let line = |state, pgid, sid| {
+            format!("42 (x) {state} 7 {pgid} {sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0")
+        };
+        let zombie = parse_stat(42, &line('Z', -1, 9)).unwrap();
+        assert!(zombie.is_gone());
+        assert_eq!(zombie.sid, 9);
+        let dead = parse_stat(42, &line('x', 9, -1)).unwrap();
+        assert!(dead.is_gone());
+        assert_eq!(dead.pgid, 9);
+
+        // A stopped but not exited task must still count as running.
+        assert!(!parse_stat(42, &line('T', 9, 9)).unwrap().is_gone());
+        assert!(parse_stat(42, &line('T', -1, 9)).is_err());
+        assert!(parse_stat(42, &line('S', 9, -1)).is_err());
+        assert!(parse_stat(42, &line('X', -2, -1)).is_err());
     }
 
     #[tokio::test(start_paused = true)]
