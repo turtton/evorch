@@ -12,6 +12,12 @@ use crate::rules::ProjectTrust;
 pub type ProjectModelResolver =
     Arc<dyn Fn(&std::path::Path) -> Option<Arc<dyn AgentModel>> + Send + Sync>;
 
+/// What the host's project models already hold for a root, without composing anything:
+/// `None` when the project's model has not been composed yet, `Some(None)` when the project
+/// uses the runtime's own model, `Some(Some(model))` for the composed one.
+pub type ProjectModelPeek =
+    Arc<dyn Fn(&std::path::Path) -> Option<Option<Arc<dyn AgentModel>>> + Send + Sync>;
+
 /// Names a project root for project-partitioned records such as learned memory.
 pub type ProjectSlugResolver = Arc<dyn Fn(&std::path::Path) -> String + Send + Sync>;
 
@@ -49,11 +55,21 @@ impl Shared {
             .get()
             .and_then(|resolve| resolve(&root))
             .unwrap_or_else(|| Arc::clone(&self.model));
-        let declared = self.declared_trust(&root);
-        let project = Arc::new(ProjectContext {
-            root: root.clone(),
+        let project = self.build_project(&root, model);
+        projects.insert(root, Arc::clone(&project));
+        project
+    }
+
+    fn build_project(
+        &self,
+        root: &std::path::Path,
+        model: Arc<dyn AgentModel>,
+    ) -> Arc<ProjectContext> {
+        let declared = self.declared_trust(root);
+        Arc::new(ProjectContext {
+            root: root.to_path_buf(),
             rules: self.rules().map(|rules| {
-                let rules = rules.with_project_root(Some(root.clone()));
+                let rules = rules.with_project_root(Some(root.to_path_buf()));
                 Arc::new(match declared {
                     Some(trust) => rules.with_trust(trust),
                     None => rules,
@@ -62,9 +78,40 @@ impl Shared {
             model,
             repo_skills: ProjectTrust::admits_repo_skills(declared),
             slug: OnceLock::new(),
-        });
-        projects.insert(root, Arc::clone(&project));
-        project
+        })
+    }
+
+    /// The project at `root` as it is already known, for a read that must not start anything:
+    /// the model the project's runs use if it was composed (or is the runtime's own), and
+    /// `None` when asking for it would compose it, which builds providers and reads
+    /// credentials. Nothing is remembered.
+    pub(crate) fn project_if_resolved(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<Arc<ProjectContext>> {
+        let root = canonical_root(root);
+        if let Some(project) = self
+            .projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&root)
+        {
+            return Some(Arc::clone(project));
+        }
+        let model = match (self.project_models.get(), self.project_model_peek.get()) {
+            (None, _) => Arc::clone(&self.model),
+            (Some(_), Some(peek)) => peek(&root)?.unwrap_or_else(|| Arc::clone(&self.model)),
+            (Some(_), None) => return None,
+        };
+        Some(self.build_project(&root, model))
+    }
+
+    /// Where the skills of a message in `root` are found: the canonical root and whether the
+    /// project's own skills are trusted. Needs no model, so no project is composed.
+    pub(crate) fn skill_scope(&self, root: &std::path::Path) -> (PathBuf, bool) {
+        let root = canonical_root(root);
+        let repo_skills = ProjectTrust::admits_repo_skills(self.declared_trust(&root));
+        (root, repo_skills)
     }
 
     pub(crate) fn declared_trust(&self, root: &std::path::Path) -> Option<ProjectTrust> {
@@ -174,6 +221,24 @@ impl AgentRuntime {
     pub fn with_project_models(self, resolver: ProjectModelResolver) -> Self {
         let _ = self.shared.project_models.set(resolver);
         self
+    }
+
+    /// Lets a read ask which project models the host already composed, without composing one.
+    /// Without it a read-only preview of a project with host-composed models reports that the
+    /// model is not resolved. Set once; first wins.
+    #[must_use]
+    pub fn with_project_model_peek(self, peek: ProjectModelPeek) -> Self {
+        let _ = self.shared.project_model_peek.set(peek);
+        self
+    }
+
+    /// Whether the models of the project at `root` (the active project when `None`) are already
+    /// composed, so a read-only preview can name its model without composing it.
+    #[must_use]
+    pub fn project_model_resolved(&self, root: Option<&std::path::Path>) -> bool {
+        root.map(std::path::Path::to_path_buf)
+            .or_else(|| self.shared.active_project_root())
+            .is_none_or(|root| self.shared.project_if_resolved(&root).is_some())
     }
 
     /// Makes the runs `root` starts from now on ask the host's resolver for the project's

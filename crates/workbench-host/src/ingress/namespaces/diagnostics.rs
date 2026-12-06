@@ -39,6 +39,15 @@ impl CommandHost {
             DiagnosticsQuery::GetRunContext(get) => {
                 DiagnosticsReply::Context(Box::new(diagnostics.context(get)?))
             }
+            DiagnosticsQuery::GetContextMessage(get) => {
+                DiagnosticsReply::ContextMessage(Box::new(diagnostics.context_message(get)?))
+            }
+            DiagnosticsQuery::GetContextPreview(get) => DiagnosticsReply::ContextPreview(Box::new(
+                diagnostics.context_preview(get, self.preview_target(&get.spec)?)?,
+            )),
+            DiagnosticsQuery::GetContextSection(get) => DiagnosticsReply::ContextSection(Box::new(
+                diagnostics.context_section(get, self.preview_target(&get.spec)?)?,
+            )),
             DiagnosticsQuery::GetThreadUsage(get) => {
                 DiagnosticsReply::ThreadUsage(Box::new(diagnostics.thread_usage(get)?))
             }
@@ -61,6 +70,35 @@ impl CommandHost {
                 DiagnosticsReply::Operation(diagnostics.operation(&target.operation_id)?)
             }
         }))
+    }
+}
+
+impl CommandHost {
+    /// What a preview needs of its spec that only this host knows: the root of the project the
+    /// spec names. A client never sends a path, and a project the core does not know is refused.
+    fn preview_target(
+        &self,
+        spec: &workbench_protocol::namespaces::diagnostics::ContextPreviewSpec,
+    ) -> Result<crate::areas::diagnostics::PreviewTarget, WorkbenchError> {
+        let project_root = match spec.project.as_ref() {
+            None => None,
+            // The setup workspace is named, not prepared: looking at it creates nothing.
+            Some(project) if project.as_str() == crate::setup::PROJECT => Some(
+                self.service
+                    .runtime()
+                    .setup_workspace()
+                    .map(std::path::Path::to_path_buf)
+                    .ok_or_else(|| {
+                        WorkbenchError::new(
+                            workbench_protocol::errors::ErrorCode::NotFound,
+                            "the setup workspace is not available",
+                            workbench_protocol::errors::RetryAdvice::Never,
+                        )
+                    })?,
+            ),
+            Some(project) => Some(self.project_root(project)?),
+        };
+        Ok(crate::areas::diagnostics::PreviewTarget { project_root })
     }
 }
 

@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
+use super::layout::{
+    ListWindow, Tail, TailAction, following, list_height, list_of_height, list_tail, row_pitch,
+};
 use super::{
     Availability, Feature, FeatureContext, FeatureId, FeatureReply, Navigation, Visibility,
 };
@@ -40,6 +42,8 @@ use workbench_protocol::{
 mod analysis;
 mod choices;
 mod context;
+mod context_body;
+mod context_preview;
 mod filter;
 mod live;
 pub(crate) mod metrics;
@@ -68,6 +72,8 @@ enum ContextScope {
 pub enum ContextTarget {
     LatestOf(ThreadId),
     Run(RunId),
+    /// The base context a new run of a chosen shape would start with, not a run that exists.
+    Preview,
 }
 
 pub const TODAY_REFRESH: Duration = Duration::from_secs(60);
@@ -124,17 +130,45 @@ impl View {
 #[derive(Debug)]
 enum Pending {
     Quota,
-    Usage { generation: u64 },
-    Analysis { generation: u64 },
-    Today { generation: u64 },
-    Thread { generation: u64 },
+    Usage {
+        generation: u64,
+    },
+    Analysis {
+        generation: u64,
+    },
+    Today {
+        generation: u64,
+    },
+    Thread {
+        generation: u64,
+    },
     Run(GetRunUsage),
-    Live { generation: u64 },
-    Choices { generation: u64 },
-    Requests { generation: u64 },
-    Context { generation: u64, append: bool },
-    Trend { generation: u64, scoped: bool },
-    Measure { generation: u64 },
+    Live {
+        generation: u64,
+    },
+    Choices {
+        generation: u64,
+    },
+    Requests {
+        generation: u64,
+    },
+    Context {
+        generation: u64,
+        append: bool,
+    },
+    Body {
+        epoch: u64,
+        index: u32,
+        generation: u64,
+    },
+    Trend {
+        generation: u64,
+        scoped: bool,
+    },
+    Measure {
+        generation: u64,
+    },
+    Preview(context_preview::AskKind),
 }
 
 pub struct DiagnosticsFeature {
@@ -188,7 +222,12 @@ pub struct DiagnosticsFeature {
     context_missing: bool,
     overview: Option<RunContextOverview>,
     messages: Vec<ContextMessage>,
+    /// The role filter of the message list and the bodies opened under it.
+    bodies: context_body::Bodies,
     next_cursor: Option<PageCursor>,
+    /// What the Context tab shows: a run, the Preview of one shape, or two shapes compared.
+    context_mode: context_preview::Mode,
+    preview: context_preview::PreviewState,
     context_due: bool,
     more_requested: bool,
     today_read: Read,
@@ -249,6 +288,9 @@ impl Default for DiagnosticsFeature {
             context_missing: false,
             overview: None,
             messages: Vec::new(),
+            bodies: context_body::Bodies::default(),
+            context_mode: context_preview::Mode::default(),
+            preview: context_preview::PreviewState::default(),
             next_cursor: None,
             context_due: false,
             more_requested: false,
@@ -603,6 +645,7 @@ impl DiagnosticsFeature {
         self.context_missing = false;
         self.overview = None;
         self.messages.clear();
+        self.bodies.reset();
         self.messages_window.reset();
         self.next_cursor = None;
     }
@@ -928,9 +971,14 @@ impl DiagnosticsFeature {
     /// it creates no run and asks nothing of a model.
     pub fn open_context(&mut self, cache: &Cache, target: ContextTarget) {
         let run = match target {
+            ContextTarget::Preview => {
+                self.context_mode = context_preview::Mode::Preview;
+                return;
+            }
             ContextTarget::LatestOf(thread) => context::latest_run(cache, &thread),
             ContextTarget::Run(run) => Some(run),
         };
+        self.context_mode = context_preview::Mode::Run;
         // The run is the one in hand: the tab is only to be shown, and what was read of it, a
         // page of its messages the reader is on included, stays. A button pressed again is not
         // a Refresh.
@@ -945,10 +993,16 @@ impl DiagnosticsFeature {
     /// The Context tab's body: the view of the run that the Usage tab's Context view draws, from
     /// the same state, so that showing both asks the core once.
     pub(super) fn render_context_tab(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let waiting = *self.context_read.phase() == Phase::Waiting;
+        let waiting = self.context_mode == context_preview::Mode::Run
+            && *self.context_read.phase() == Phase::Waiting;
         let refresh = ui
             .horizontal_wrapped(|ui| {
                 ui.label(h3("Context"));
+                for mode in context_preview::Mode::ALL {
+                    if segment(ui, self.context_mode == mode, mode.label()) {
+                        self.context_mode = mode;
+                    }
+                }
                 let refresh = ui.button("Refresh").clicked();
                 if waiting {
                     crate::theme::widgets::spinner(ui);
@@ -956,7 +1010,30 @@ impl DiagnosticsFeature {
                 refresh
             })
             .inner;
-        self.context_view(ui, ctx, refresh, ContextScope::Detached);
+        if self.context_mode == context_preview::Mode::Run {
+            self.context_view(ui, ctx, refresh, ContextScope::Detached);
+        } else {
+            self.preview_view(ui, ctx, refresh);
+        }
+    }
+
+    /// The Preview and Compare roles of the Context tab. They ask the core only while they are
+    /// drawn, and make no run and no model request: the core composes what it would send and
+    /// describes it.
+    fn preview_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>, refresh: bool) {
+        if refresh {
+            self.preview.refresh();
+        }
+        let selection = ctx.selection();
+        let scope = context_preview::Scope {
+            project: selection.project.clone(),
+            thread: selection.thread.clone(),
+        };
+        for ask in self.preview.keep(self.context_mode, &scope) {
+            let tag = self.tag(Pending::Preview(ask.kind));
+            ctx.query(tag, ask.query);
+        }
+        self.preview.render(ui, self.context_mode, &scope);
     }
 
     fn live_body(&mut self, ui: &mut egui::Ui) {
@@ -1061,6 +1138,7 @@ impl DiagnosticsFeature {
             self.send_measure(ctx, request);
         }
         self.keep_chart(ctx, scope);
+        self.keep_bodies(ctx);
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the context again from its first page.
         if std::mem::take(&mut self.more_requested)
@@ -1074,6 +1152,27 @@ impl DiagnosticsFeature {
             .scoped_condition(scope)
             .map(|_| self.scope_note(ctx.cache()));
         self.context_body(ui, note.as_deref());
+    }
+
+    /// Sends the asks of the opened messages: a message just opened or retried, and one whose
+    /// operation settled. Only for the list that is in hand, never one that was dropped.
+    fn keep_bodies(&mut self, ctx: &mut FeatureContext<'_>) {
+        let (Some(run), Some(overview)) = (self.run.clone(), self.overview.as_ref()) else {
+            return;
+        };
+        let snapshot_ref = overview.snapshot_ref.clone();
+        let epoch = self.bodies.epoch();
+        for ask in self.bodies.due(&run, &snapshot_ref) {
+            let tag = self.tag(Pending::Body {
+                epoch,
+                index: ask.index,
+                generation: ask.generation,
+            });
+            ctx.query(
+                tag,
+                Query::Diagnostics(DiagnosticsQuery::GetContextMessage(ask.request)),
+            );
+        }
     }
 
     /// The period and filter the Usage tab's Context view draws its chart under: the tab's own,
@@ -1176,14 +1275,40 @@ impl DiagnosticsFeature {
             return;
         };
         context::saved_history(ui, overview, &self.messages);
+        if self.bodies.filter_bar(ui) {
+            self.messages_window.reset();
+        }
+        let filter = self.bodies.filter;
         let pitch = row_pitch(ui, 1);
         let listed = self
             .messages
             .iter()
-            .filter(|message| message.listed)
+            .filter(|message| filter.keeps(message))
             .count();
-        let shown = self.messages_window.visible(listed, pitch);
         let ready = self.context_read.phase() == &Phase::Ready;
+        if filter != context_body::RoleFilter::All {
+            let more = if self.next_cursor.is_some() {
+                "; more follow in the saved context"
+            } else {
+                ""
+            };
+            ui.label(muted(format!(
+                "{listed} {} {} among the {} read so far{more}",
+                filter.label().to_lowercase(),
+                if listed == 1 { "message" } else { "messages" },
+                self.messages
+                    .iter()
+                    .filter(|message| message.listed)
+                    .count(),
+            )));
+            if listed == 0 && ready && self.next_cursor.is_none() {
+                ui.label(muted(format!(
+                    "No {} message in this run's saved context.",
+                    filter.label().to_lowercase()
+                )));
+            }
+        }
+        let shown = self.messages_window.visible(listed, pitch);
         let tail = Tail {
             unshown: shown < listed,
             more: self.next_cursor.is_some() && ready,
@@ -1192,19 +1317,44 @@ impl DiagnosticsFeature {
             ..Tail::default()
         };
         let messages = &self.messages;
+        let bodies = &mut self.bodies;
         let mut action = TailAction::None;
-        list_area(
+        let mut toggled = None;
+        let mut refresh = false;
+        // A body that is open needs room to be read: the pane scrolls to reach the list.
+        let mut height = list_height(ui, &["diagnostics-tools"]);
+        if bodies.any_open() {
+            height = height.max(context_body::OPEN_LIST_HEIGHT);
+        }
+        list_of_height(
             ui,
             "diagnostics-messages",
-            &["diagnostics-tools"],
+            height,
             Some(&mut self.messages_window),
             |ui| {
-                for message in messages.iter().filter(|message| message.listed).take(shown) {
-                    context::message_row(ui, message);
+                let width = ui.available_width();
+                for message in messages
+                    .iter()
+                    .filter(|message| filter.keeps(message))
+                    .take(shown)
+                {
+                    let open = bodies.is_open(message.index);
+                    if context_body::message_row(ui, &context::message_label(message), open) {
+                        toggled = Some(message.index);
+                    }
+                    if open {
+                        refresh |= bodies.show(ui, message, width).refresh;
+                    }
                 }
                 action = list_tail(ui, &tail);
             },
         );
+        if let Some(index) = toggled {
+            self.bodies.toggle(index);
+        }
+        if refresh {
+            self.context_due = true;
+        }
         match action {
             TailAction::Reveal => self.messages_window.reveal(pitch),
             TailAction::Next => self.more_requested = true,
@@ -1289,6 +1439,7 @@ impl Feature for DiagnosticsFeature {
         self.live_asked = None;
         self.live_next = None;
         self.requests.reset();
+        self.preview.reset();
         self.forget_context();
         self.context_due = self.run.is_some();
     }
@@ -1303,6 +1454,8 @@ impl Feature for DiagnosticsFeature {
                 self.usage_read.event(view);
                 self.analysis_read.event(view);
                 self.context_read.event(view);
+                self.bodies.event(view);
+                self.preview.event(view);
                 self.today_read.event(view);
                 self.thread_usage.read().event(view);
                 self.run_usage.event(view);
@@ -1343,6 +1496,13 @@ impl Feature for DiagnosticsFeature {
         }
         let FeatureReply::Query(result) = reply else {
             return;
+        };
+        let pending = match pending {
+            Pending::Preview(kind) => {
+                self.preview.answer(&kind, result);
+                return;
+            }
+            other => other,
         };
         let reply = match result {
             Ok(QueryReply::Diagnostics(reply)) => reply,
@@ -1385,9 +1545,17 @@ impl Feature for DiagnosticsFeature {
                     Pending::Context { generation, .. } => {
                         self.context_read.fail(generation, error.message);
                     }
+                    Pending::Body {
+                        epoch,
+                        index,
+                        generation,
+                    } => {
+                        self.bodies.refused(epoch, index, generation, error.message);
+                    }
                     Pending::Measure { generation } => {
                         self.measure.fail(generation, error.message);
                     }
+                    Pending::Preview(_) => {}
                     Pending::Trend { generation, scoped } => {
                         if scoped {
                             self.scoped.fail(generation, error.message);
@@ -1503,6 +1671,17 @@ impl Feature for DiagnosticsFeature {
                     // it anew, so its settling is never awaited here: read the run afresh.
                     self.context_due = true;
                 }
+            }
+            (
+                Pending::Body {
+                    epoch,
+                    index,
+                    generation,
+                },
+                DiagnosticsReply::ContextMessage(outcome),
+            ) => {
+                self.bodies
+                    .answer(epoch, index, generation, &outcome.operation, outcome.data);
             }
             _ => {}
         }

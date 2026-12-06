@@ -154,6 +154,8 @@ fn context_of(get: &GetRunContext, message: &str, tokens: u64) -> DiagnosticsRep
                     enabled: true,
                     threshold_percent: 75,
                 },
+                snapshot_ref: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .into(),
             },
             messages: Page {
                 items: vec![ContextMessage {
@@ -804,4 +806,195 @@ fn the_card_tells_a_missing_observation_from_a_failed_read() {
         &screen,
         "No retained request of the conversation reported a context size"
     ));
+}
+
+const SNAPSHOT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A run's saved context with a message of each role, the way a person reads one.
+fn rich_context(get: &GetRunContext) -> DiagnosticsReply {
+    let line = |index, role, summary: &str, tokens| ContextMessage {
+        index,
+        role,
+        summary: summary.into(),
+        tokens,
+        listed: true,
+    };
+    DiagnosticsReply::Context(Box::new(ReadOutcome {
+        operation: ready(get.operation_id.clone()),
+        data: Some(RunContext {
+            overview: RunContextOverview {
+                run: get.run.clone(),
+                role: "worker".into(),
+                category: None,
+                phase: "after_tool_round".into(),
+                selected_model: Some("claude-opus".into()),
+                updated_at_ms: 0,
+                tools: vec!["read_file".into(), "bash".into()],
+                tools_omitted: 0,
+                message_count: 5,
+                compaction_checkpoints: 0,
+                segments: vec![
+                    ContextSegment {
+                        label: "system".into(),
+                        tokens: 6_200,
+                    },
+                    ContextSegment {
+                        label: "tool result".into(),
+                        tokens: 2_100,
+                    },
+                    ContextSegment {
+                        label: "user".into(),
+                        tokens: 340,
+                    },
+                ],
+                window: Some(ContextWindow {
+                    tokens: 200_000,
+                    source: ContextWindowSource::Catalog,
+                }),
+                compaction: ContextCompaction {
+                    enabled: true,
+                    threshold_percent: 75,
+                },
+                snapshot_ref: SNAPSHOT.into(),
+            },
+            messages: Page {
+                items: vec![
+                    line(
+                        0,
+                        ContextMessageRole::System,
+                        "You are a worker agent.",
+                        6_200,
+                    ),
+                    line(1, ContextMessageRole::User, "Run the auth tests", 340),
+                    line(
+                        2,
+                        ContextMessageRole::Assistant,
+                        "→ bash cargo test -p auth",
+                        60,
+                    ),
+                    line(3, ContextMessageRole::ToolResult, "running 41 tests", 2_100),
+                    line(4, ContextMessageRole::Assistant, "All 41 tests pass.", 30),
+                ],
+                next_cursor: None,
+                snapshot_revision: Revision(1),
+            },
+        }),
+    }))
+}
+
+/// A long, mixed English and Japanese body, cut as the core cuts it at the reply bound.
+fn long_body(
+    get: &workbench_protocol::namespaces::diagnostics::GetContextMessage,
+) -> DiagnosticsReply {
+    let text: String = (1..=60)
+        .map(|n| format!("test auth::case_{n:02} ... ok (認証テストの結果 {n})\n"))
+        .collect();
+    DiagnosticsReply::ContextMessage(Box::new(ReadOutcome {
+        operation: ready(get.operation_id.clone()),
+        data: Some(
+            workbench_protocol::namespaces::diagnostics::ContextMessageBody {
+                snapshot_ref: get.snapshot_ref.clone(),
+                index: get.index,
+                role: ContextMessageRole::ToolResult,
+                text: workbench_protocol::namespaces::diagnostics::BoundedText {
+                    total_bytes: 3 * text.len() as u64,
+                    text,
+                    truncated: true,
+                },
+            },
+        ),
+    }))
+}
+
+fn bodies(
+    asked: &[(u64, DiagnosticsQuery)],
+) -> Vec<(
+    u64,
+    workbench_protocol::namespaces::diagnostics::GetContextMessage,
+)> {
+    asked
+        .iter()
+        .filter_map(|(tag, query)| match query {
+            DiagnosticsQuery::GetContextMessage(get) => Some((*tag, get.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: the Context tab on a run whose saved context has a message of each role
+// When: a tool result's row is opened, and then the role filter is narrowed
+// Then: the body is asked for once with the list's checkpoint and drawn cut with its size, the
+//       filter keeps only the messages of the role, and nothing else is read from the core
+#[test]
+fn a_message_of_the_context_tab_opens_to_its_body_and_the_role_filter_narrows_the_list() {
+    for width in [1008.0, 720.0] {
+        // Tall enough to draw the open body in full: the pane scrolls to it in a window of the usual height.
+        let mut screen = screen(egui::vec2(width, 1500.0));
+        screen.settle();
+        asked(&mut screen);
+        add_child_run(&screen);
+        screen.harness.get_by_label("Agent context").click();
+        let now = asked(&mut screen);
+        let (tag, get) = one_context(&now);
+        answer_with(&mut screen, tag, rich_context(&get));
+        let (measure_tag, measure) = one_measure(&now);
+        answer_with(
+            &mut screen,
+            measure_tag,
+            measure_reply(&measure, Some((96_000, "2026-01-07 12:00:02"))),
+        );
+        for label in [
+            "system · 6.2K · You are a worker agent.",
+            "user · 340 · Run the auth tests",
+            "tool result · 2.1K · running 41 tests",
+        ] {
+            screen.harness.get_by_label(label);
+        }
+
+        screen.capture(&format!("context-list-{width}"));
+        screen
+            .harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Tool result")
+            .click();
+        screen.harness.run_steps(2);
+        assert!(!has(&screen, "user · 340"));
+        screen
+            .harness
+            .get_by_label("tool result · 2.1K · running 41 tests")
+            .click();
+        let now = asked(&mut screen);
+        let [(body_tag, ask)] = &bodies(&now)[..] else {
+            panic!("one body read was expected: {now:?}");
+        };
+        assert_eq!((ask.index, ask.snapshot_ref.as_str()), (3, SNAPSHOT));
+        assert_eq!(ask.run, get.run);
+        answer_with(&mut screen, *body_tag, long_body(ask));
+        screen.harness.get_by_label("Message 3");
+        assert!(has(&screen, "test auth::case_01 ... ok"));
+        assert!(has(&screen, "Showing the first"));
+        assert!(
+            asked(&mut screen).is_empty(),
+            "drawing the body asks nothing"
+        );
+        screen.capture(&format!("context-body-{width}"));
+
+        screen
+            .harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Assistant")
+            .click();
+        screen.harness.run_steps(2);
+        screen
+            .harness
+            .get_by_label("assistant · 60 · → bash cargo test -p auth");
+        screen
+            .harness
+            .get_by_label("assistant · 30 · All 41 tests pass.");
+        assert!(!has(&screen, "user · 340"));
+        assert!(!has(&screen, "system · 6.2K"));
+        assert!(
+            asked(&mut screen).is_empty(),
+            "the filter is local: nothing is asked"
+        );
+        screen.capture(&format!("context-filter-{width}"));
+    }
 }

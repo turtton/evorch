@@ -1,4 +1,52 @@
 {
+  "query/diagnostics/get_context_message": {
+    "payload": {
+      "payload": {
+        "index": 1,
+        "operation_id": "op-8",
+        "run": "run-1",
+        "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "type": "get_context_message"
+    },
+    "type": "diagnostics"
+  },
+  "query/diagnostics/get_context_preview": {
+    "payload": {
+      "payload": {
+        "operation_id": "op-9",
+        "spec": {
+          "category": "deep",
+          "child": true,
+          "conversation": false,
+          "load_skills": [
+            "review"
+          ],
+          "project": "project-1",
+          "role": "worker",
+          "thread": "thr-1"
+        }
+      },
+      "type": "get_context_preview"
+    },
+    "type": "diagnostics"
+  },
+  "query/diagnostics/get_context_section": {
+    "payload": {
+      "payload": {
+        "index": 2,
+        "operation_id": "op-10",
+        "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "spec": {
+          "child": true,
+          "conversation": false,
+          "role": "planner"
+        }
+      },
+      "type": "get_context_section"
+    },
+    "type": "diagnostics"
+  },
   "query/diagnostics/get_diagnostics_operation": {
     "payload": {
       "payload": {
@@ -176,6 +224,7 @@
               }
             ],
             "selected_model": "openai/gpt",
+            "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "tools": [
               "read"
             ],
@@ -196,6 +245,120 @@
         }
       },
       "type": "context"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/context_message": {
+    "payload": {
+      "payload": {
+        "data": {
+          "index": 1,
+          "role": "tool_result",
+          "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "text": {
+            "text": "[image image/png]",
+            "total_bytes": 17,
+            "truncated": false
+          }
+        },
+        "operation": {
+          "operation_id": "op-1",
+          "revision": "2",
+          "state": {
+            "type": "ready"
+          }
+        }
+      },
+      "type": "context_message"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/context_preview": {
+    "payload": {
+      "payload": {
+        "data": {
+          "category": "deep",
+          "excluded_tools": [
+            {
+              "item": "delegate",
+              "reason": "Not allowed for this role"
+            }
+          ],
+          "exclusions": [
+            {
+              "item": "Task prompt",
+              "reason": "Sent as the first user message"
+            }
+          ],
+          "reasoning_effort": "high",
+          "role": "worker",
+          "sections": [
+            {
+              "digest": "0123456789abcdef",
+              "in_system_message": true,
+              "index": 0,
+              "kind": "Role baseline",
+              "source": "Bundled preset worker",
+              "tokens": 900
+            },
+            {
+              "digest": "fedcba9876543210",
+              "in_system_message": false,
+              "index": 1,
+              "kind": "Memory lessons",
+              "source": "Generated",
+              "tokens": 40
+            }
+          ],
+          "sections_omitted": 0,
+          "selected_model": "openai/gpt",
+          "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "tools": [
+            {
+              "digest": "00112233445566ff",
+              "name": "read",
+              "tokens": 120
+            }
+          ],
+          "tools_omitted": 0,
+          "window": {
+            "source": "catalog",
+            "tokens": 200000
+          }
+        },
+        "operation": {
+          "operation_id": "op-1",
+          "revision": "2",
+          "state": {
+            "type": "ready"
+          }
+        }
+      },
+      "type": "context_preview"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/context_section": {
+    "payload": {
+      "payload": {
+        "data": {
+          "index": 2,
+          "snapshot_ref": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "text": {
+            "text": "You plan the work.",
+            "total_bytes": 18,
+            "truncated": false
+          }
+        },
+        "operation": {
+          "operation_id": "op-1",
+          "revision": "2",
+          "state": {
+            "type": "ready"
+          }
+        }
+      },
+      "type": "context_section"
     },
     "type": "diagnostics"
   },

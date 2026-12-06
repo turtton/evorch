@@ -997,3 +997,61 @@ async fn a_boundary_record_without_its_session_record_refuses_the_run_and_starts
     assert!(!run_dir.exists());
     rig.settle().await;
 }
+
+// Given: a run whose adopted boundary has not been sent B, the core stopped, and the run's
+//        request (B) after the restart carrying the restart that brought it back, with the build
+//        that stopped the run and the one that restored it
+// When: B is sent
+// Then: the record that completes the boundary names those two builds and keeps the boundary,
+//       checkpoint and the session that held B's place; B reaches a new session once, as the
+//       fixture writes it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_completed_after_a_restart_records_the_builds_of_that_restart() {
+    use providers::sdk_boundary::RestartFact;
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    assert_eq!(
+        binding(&held.run_dir)["transition"]["old_build"],
+        Value::Null
+    );
+    assert_eq!(
+        binding(&held.run_dir)["transition"]["new_build"],
+        Value::Null
+    );
+    providers::provider::claude_agent_sdk::suspend_all().await;
+    rig.settle().await;
+    wait_tree_gone(&binding(&held.run_dir)["awaiting"]["tree"]).await;
+
+    let mut after = after_checkpoint(MODEL);
+    let boundary = SdkBoundary::new(
+        "boundary-1",
+        RUN,
+        vec![
+            BoundaryFact::Cold(RestartFact {
+                old_build: Some("build-that-stopped".into()),
+                new_build: Some("build-that-restored".into()),
+                ..RestartFact::default()
+            }),
+            BoundaryFact::Compaction {
+                checkpoint: "ckpt-1".into(),
+            },
+        ],
+    )
+    .unwrap();
+    after.sdk_boundary = boundary.offer(RUN, "member", true);
+    after.observation.as_mut().unwrap().cache_observation = Some(
+        providers::cache_observation::AgentCacheObservation::new(RUN, "boot").for_member("member"),
+    );
+    rig.client.send(&rig.auth, &after).await.unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 2, "B reached one session, once");
+    assert_eq!(host_texts(&requests[1]), expected_b_texts());
+    let record = binding(&held.run_dir);
+    assert_eq!(record["transition"]["boundary_id"], "boundary-1");
+    assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
+    assert_eq!(record["transition"]["old_build"], "build-that-stopped");
+    assert_eq!(record["transition"]["new_build"], "build-that-restored");
+    assert_ne!(record["session_id"], json!(held.adopted));
+    release_run(RUN);
+    rig.settle().await;
+}

@@ -454,21 +454,14 @@ pub(super) fn saved_history(
     }
 }
 
-pub(super) fn message_row(ui: &mut egui::Ui, message: &ContextMessage) {
-    let text = format!(
+/// What a row of the message list says: who wrote it, its size and its first line.
+pub(super) fn message_label(message: &ContextMessage) -> String {
+    format!(
         "{} · {} · {}",
         message_role(message.role),
         compact_tokens(message.tokens),
         message.summary
-    );
-    crate::theme::widgets::compact_row(ui, false, |ui| {
-        crate::theme::widgets::fill_label(
-            ui,
-            text,
-            crate::theme::tokens::ROW_DENSE,
-            egui::Sense::hover(),
-        );
-    });
+    )
 }
 
 pub(super) fn tools(ui: &mut egui::Ui, overview: &RunContextOverview) {
