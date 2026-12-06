@@ -1012,6 +1012,68 @@ impl StorageHandle {
         })
     }
 
+    /// [`Self::save_snapshot_bundle_with_host_inputs`] taking ownership, so the
+    /// writer command carries `write` without a deep copy of the full history.
+    ///
+    /// # Errors
+    /// As [`Self::save_snapshot_bundle_with_host_inputs`].
+    pub fn save_snapshot_bundle_with_host_inputs_owned(
+        &self,
+        write: crate::thread_index::SnapshotWrite,
+        host_inputs: crate::HostInputWrite,
+    ) -> Result<
+        (
+            crate::thread_index::SnapshotReceipt,
+            Vec<crate::HostInputTransition>,
+        ),
+        crate::thread_index::SnapshotApiError,
+    > {
+        self.snapshot_request(|reply| {
+            Command::SaveSnapshotBundleWithEvidence(
+                Box::new(write),
+                Vec::new(),
+                Vec::new(),
+                None,
+                host_inputs,
+                None,
+                None,
+                reply,
+            )
+        })
+    }
+
+    /// [`Self::save_snapshot_bundle_with_host_inputs_gated`] taking ownership,
+    /// so the writer command carries `write` without a deep copy of the full
+    /// history.
+    ///
+    /// # Errors
+    /// As [`Self::save_snapshot_bundle_with_host_inputs_gated`].
+    pub fn save_snapshot_bundle_with_host_inputs_gated_owned(
+        &self,
+        write: crate::thread_index::SnapshotWrite,
+        host_inputs: crate::HostInputWrite,
+        gate: Arc<dyn crate::thread_index::SnapshotCommitGate>,
+    ) -> Result<
+        (
+            crate::thread_index::SnapshotReceipt,
+            Vec<crate::HostInputTransition>,
+        ),
+        crate::thread_index::SnapshotApiError,
+    > {
+        self.snapshot_request(|reply| {
+            Command::SaveSnapshotBundleWithEvidence(
+                Box::new(write),
+                Vec::new(),
+                Vec::new(),
+                None,
+                host_inputs,
+                None,
+                Some(gate),
+                reply,
+            )
+        })
+    }
+
     fn snapshot_request<T>(
         &self,
         command: impl FnOnce(SnapshotReplyTx<T>) -> Command,
