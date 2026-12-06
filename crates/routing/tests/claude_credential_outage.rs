@@ -29,6 +29,11 @@ impl CredentialStore for Keyring {
         Ok(self.value.lock().unwrap().clone())
     }
     fn set(&self, _key: &str, value: &Secret) -> Result<(), CredentialError> {
+        if self.session_lost.load(Ordering::SeqCst) {
+            return Err(CredentialError::KeychainSessionUnavailable {
+                detail: "SENTINEL-backend-detail".into(),
+            });
+        }
         *self.value.lock().unwrap() = Some(value.clone());
         Ok(())
     }
@@ -163,4 +168,30 @@ fn rejected_or_replaced_credentials_are_not_served_during_an_outage() {
     forget_claude_credential_cache(&store, "claude");
     keyring.session_lost.store(true, Ordering::SeqCst);
     assert!(adapter.load().is_err());
+}
+
+// Given: keyring 障害中に OAuth refresh で回転した token（freshen_bundle の save 相当）
+// When: 障害中に使い続け、keyring が復旧して最初の操作が走る
+// Then: 保存は成功扱いで回転後の token を使い続け、復旧後の最初の操作で keyring へ保存され、再ログインは要らない
+#[test]
+fn a_token_rotated_during_an_outage_is_stored_after_recovery() {
+    let (keyring, store) = adapter();
+    let adapter = CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
+    adapter.save(&bundle("first")).unwrap();
+    keyring.session_lost.store(true, Ordering::SeqCst);
+
+    adapter.save(&bundle("rotated")).unwrap();
+    assert_eq!(adapter.load().unwrap().unwrap().access_token, "rotated");
+    let other = CredentialStoreClaudeTokenStore::new(store, "claude".into());
+    assert_eq!(other.load().unwrap().unwrap().access_token, "rotated");
+    let stored = keyring.value.lock().unwrap().clone().unwrap();
+    assert!(stored.expose().contains("first"), "障害中は保存されない");
+
+    keyring.session_lost.store(false, Ordering::SeqCst);
+    assert_eq!(other.load().unwrap().unwrap().access_token, "rotated");
+    let stored = keyring.value.lock().unwrap().clone().unwrap();
+    assert!(stored.expose().contains("rotated"), "復旧後に保存される");
+
+    keyring.session_lost.store(true, Ordering::SeqCst);
+    assert_eq!(adapter.load().unwrap().unwrap().access_token, "rotated");
 }

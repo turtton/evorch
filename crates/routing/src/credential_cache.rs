@@ -5,6 +5,10 @@
 //! is never shadowed by an outdated copy. The copy is served only for a confirmed
 //! session-absent failure; locks, cancelled prompts and every other failure pass through.
 //! Nothing is retried: without a copy the failure is reported at once (user decision on #1422).
+//!
+//! One exception (#1492): a value written while the session is gone (an OAuth refresh rotated
+//! the refresh token, so the stored one is already dead) is kept as the single unsaved copy
+//! and written back by the first operation after the service returns.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -16,6 +20,9 @@ use sandbox::credential::{CredentialStore, Secret};
 #[derive(Default)]
 struct State {
     value: Option<Secret>,
+    /// `value` was written while the session was gone and is not in the store yet. It is the
+    /// only copy of a rotated token, so it is written back before anything else is done.
+    unsaved: bool,
     /// Fingerprint of a value the server rejected. It is never cached again until a
     /// different value is read or a write succeeds.
     rejected: Option<u64>,
@@ -51,6 +58,26 @@ impl SecretCache {
         key: &str,
     ) -> Result<Option<Secret>, CredentialError> {
         let observed = self.state().generation;
+        let unsaved = {
+            let state = self.state();
+            state.value.clone().filter(|_| state.unsaved)
+        };
+        if let Some(value) = unsaved {
+            match store.set(key, &value) {
+                Ok(()) => {
+                    let mut state = self.state();
+                    if state.generation == observed {
+                        state.unsaved = false;
+                        return Ok(Some(value));
+                    }
+                }
+                Err(CredentialError::KeychainSessionUnavailable { .. }) => {
+                    return Ok(Some(value));
+                }
+                // Locks and cancelled prompts need the user; the unsaved copy stays.
+                Err(error) => return Err(error),
+            }
+        }
         match store.get(key) {
             Ok(value) => {
                 self.remember(value.as_ref(), observed);
@@ -77,7 +104,26 @@ impl SecretCache {
         value: &Secret,
     ) -> Result<(), CredentialError> {
         let started = self.forget();
-        store.set(key, value)?;
+        match store.set(key, value) {
+            Ok(()) => {}
+            Err(CredentialError::KeychainSessionUnavailable { .. }) => {
+                // Keep the one rotated value so the run continues and the next operation
+                // after recovery stores it, instead of forcing a new login.
+                let mut state = self.state();
+                if state.generation == started {
+                    state.generation += 1;
+                    state.rejected = None;
+                    state.value = Some(value.clone());
+                    state.unsaved = true;
+                }
+                tracing::warn!(
+                    class = "session_unavailable",
+                    "credential kept in memory until the store returns"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
         let mut state = self.state();
         // A rejection or replacement that raced with this write is newer than the value.
         if state.generation == started {
@@ -96,6 +142,7 @@ impl SecretCache {
         if state.value.as_ref().is_some_and(is_rejected) {
             state.generation += 1;
             let value = state.value.take().expect("checked above");
+            state.unsaved = false;
             state.rejected = Some(fingerprint(&value));
         }
     }
@@ -105,6 +152,7 @@ impl SecretCache {
         let mut state = self.state();
         state.generation += 1;
         state.value = None;
+        state.unsaved = false;
         state.rejected = None;
         state.generation
     }
@@ -162,7 +210,7 @@ mod tests {
     struct ScriptedStore {
         values: Mutex<HashMap<String, Secret>>,
         get_script: Mutex<VecDeque<CredentialError>>,
-        set_error: Mutex<Option<CredentialError>>,
+        set_script: Mutex<VecDeque<CredentialError>>,
     }
 
     impl ScriptedStore {
@@ -178,6 +226,9 @@ mod tests {
                 script.push_back(error());
             }
         }
+        fn fail_sets(&self, error: CredentialError) {
+            self.set_script.lock().unwrap().push_back(error);
+        }
         fn outage(&self, count: usize) {
             self.fail_gets_with(count, no_session);
         }
@@ -191,7 +242,7 @@ mod tests {
             Ok(self.values.lock().unwrap().get(key).cloned())
         }
         fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
-            if let Some(error) = self.set_error.lock().unwrap().take() {
+            if let Some(error) = self.set_script.lock().unwrap().pop_front() {
                 return Err(error);
             }
             self.values
@@ -318,7 +369,7 @@ mod tests {
     }
 
     // Given: キャッシュ済みの値 / When: set で更新した後にセッション不在
-    // Then: 更新後の値を返す。保存に失敗したときは未確定の値を残さない
+    // Then: 更新後の値を返す。セッション不在以外で保存に失敗したときは未確定の値を残さない
     #[test]
     fn writes_replace_the_cache_and_failed_writes_drop_it() {
         let (store, cache) = primed("old");
@@ -328,12 +379,76 @@ mod tests {
         store.outage(1);
         assert_eq!(read(&cache, &store).as_deref(), Some("new"));
 
-        *store.set_error.lock().unwrap() = Some(no_session());
+        store.fail_sets(CredentialError::KeychainLocked);
         cache
             .write(&store, "claude", &Secret::from("newer".to_owned()))
             .unwrap_err();
         store.outage(1);
         assert!(cache.read(&store, "claude").is_err());
+    }
+
+    // Given: keyring 障害中に回転した token（保存できない）
+    // When: 障害中に読む / 復旧後の最初の読み取り
+    // Then: 障害中はその値を使い、復旧後の最初の操作で keyring へ保存する
+    #[test]
+    fn a_value_written_during_an_outage_is_stored_by_the_first_operation_after_it() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        store.fail_sets(no_session());
+        cache
+            .write(&store, "claude", &Secret::from("rotated".to_owned()))
+            .unwrap();
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        assert_eq!(
+            store.values.lock().unwrap()["claude"].expose(),
+            "old",
+            "障害中は保存されない"
+        );
+
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "rotated");
+        assert!(!cache.state().unsaved);
+        store.outage(1);
+        assert_eq!(read(&cache, &store).as_deref(), Some("rotated"));
+    }
+
+    // Given: 障害中に保持した未保存の値 / When: 復旧後の最初の操作が読み取りでなく書き込み
+    // Then: 古い値ではなく新しい値が保存され、もう未保存ではない
+    #[test]
+    fn a_newer_write_supersedes_the_unsaved_value() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        cache
+            .write(&store, "claude", &Secret::from("first".to_owned()))
+            .unwrap();
+        cache
+            .write(&store, "claude", &Secret::from("second".to_owned()))
+            .unwrap();
+
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "second");
+        assert!(!cache.state().unsaved);
+    }
+
+    // Given: 未保存の値 / When: ロック中で書き戻せない、または外部の置換・拒否で破棄される
+    // Then: ロック中はエラーを返して値を残し、破棄後は古い値で keyring を上書きしない
+    #[test]
+    fn an_unsaved_value_waits_for_unlock_and_is_not_written_after_being_discarded() {
+        let (store, cache) = primed("old");
+        store.fail_sets(no_session());
+        cache
+            .write(&store, "claude", &Secret::from("rotated".to_owned()))
+            .unwrap();
+        store.fail_sets(CredentialError::KeychainLocked);
+        assert!(matches!(
+            cache.read(&store, "claude"),
+            Err(CredentialError::KeychainLocked)
+        ));
+        assert!(cache.state().unsaved);
+
+        cache.reject_matching(|_| true);
+        store.put("claude", "relogin");
+        assert_eq!(read(&cache, &store).as_deref(), Some("relogin"));
+        assert_eq!(store.values.lock().unwrap()["claude"].expose(), "relogin");
     }
 
     // Given: キャッシュ済みの値 / When: 外部の更新・削除を forget する / Then: 破棄済みの値は使われない
