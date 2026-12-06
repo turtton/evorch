@@ -431,7 +431,7 @@ async fn a_manual_compaction_replaces_the_session_once_and_the_new_prefix_is_reu
         "the position is confirmed at the release"
     );
     assert_eq!(released["home"], new_session);
-    turn(&rig, &mut events, run, "after the restart").await;
+    turn(&rig, &mut events, run, "after the release").await;
     let requests = rig.mock.requests();
     let (n, resumed) = (&requests[4], &requests[5]);
     assert_eq!(host_continuity_broken(n, resumed), None);
@@ -671,7 +671,7 @@ impl Faulted {
         );
         sdk::suspend_all().await;
         rig.settle().await;
-        turn(rig, events, run, "after the restart").await;
+        turn(rig, events, run, "after the release").await;
         let after = binding_of(&copy);
         assert_eq!(after["session_id"], *old_session);
         assert!(after["home"].is_null());
@@ -1294,7 +1294,7 @@ async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_che
     );
     sdk::suspend_all().await;
     rig.settle().await;
-    turn(&rig, &mut events, run, "after the restart").await;
+    turn(&rig, &mut events, run, "after the release").await;
     assert_eq!(binding_of(&copy)["session_id"], new_session);
     assert_eq!(stored_checkpoints(&rig, run).len(), 1);
 
@@ -2757,7 +2757,7 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     );
     sdk::suspend_all().await;
     rig.settle().await;
-    turn(&rig, &mut events, run, "after the restart").await;
+    turn(&rig, &mut events, run, "after the release").await;
     let requests = rig.mock.requests();
     let (n, resumed) = (&requests[sent + 1], &requests[sent + 2]);
     assert_eq!(host_continuity_broken(n, resumed), None);
@@ -3050,14 +3050,14 @@ const AUTO_WINDOW: u64 = 10_667;
 
 // Given: a chat served by the SDK backend whose read call (a long path, echoed by the tool)
 //        takes the context over the automatic threshold in the middle of the turn
-// When: the turn ends and the next input arrives, then a normal turn follows, and the core
-//       stops and the run takes another turn
+// When: the turn ends and the next input arrives, then a normal turn follows, and the SDK sessions are
+//       released and the run takes another turn
 // Then: the automatic compaction asked in the middle of the turn is refused with the typed
 //       reason and shown once, and the turn went on with the old session, unchanged (no
 //       checkpoint, no session prepared, one more ordinary request that reuses the last input);
 //       the ask at the next turn boundary replaced the history once (one checkpoint, one
 //       `Compacted` for the automatic reason) and the session once: B is one user input written
-//       out from the fixture, the next turn reuses it, and after a stop the same new session
+//       out from the fixture, the next turn reuses it, and after the SDK sessions are released the same new session
 //       resumes with no second summary and no call dispatched again
 #[tokio::test(flavor = "multi_thread")]
 async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_at_the_next_boundary()
@@ -3244,11 +3244,12 @@ async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_a
     );
     assert_eq!(n.message_count, b.message_count + 2);
 
-    // A stop of the core and the next turn: the same new session resumes from its copy.
+    // The SDK sessions are released and the run takes a turn: the same new session resumes from
+    // its copy (the runtime is the same one; a restart of the core is the restart suite's).
     sdk::suspend_all().await;
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
-    turn(&rig, &mut events, run, "after the restart").await;
+    turn(&rig, &mut events, run, "after the release").await;
     let requests = rig.mock.requests();
     let (n, resumed) = (&requests[4], &requests[5]);
     assert_eq!(host_continuity_broken_with(n, resumed, &instructions), None);
@@ -3276,6 +3277,163 @@ async fn an_automatic_compaction_is_refused_in_a_turn_and_replaces_the_session_a
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
+/// Where the host's records put the read call's result: the goal (0), its answer (1), the input
+/// that asked for the call (2), the call (3) and its result (4).
+const READ_RESULT_POSITION: usize = 4;
+
+/// B written out from the fixture alone, for the long read call: the goal, the checkpoint
+/// heading, the fixed notice, one result row for the call as the old session's wire named it
+/// (its target from the arguments the fixture sent, its position among the host's records), the
+/// result text, and the latest input.
+fn expected_long_b(
+    checkpoint_id: &str,
+    call_id: &str,
+    position: usize,
+    path: &str,
+    latest: &str,
+) -> String {
+    format!(
+        "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
+         対象={{\"path\":\"{path}\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of {path}\n\n\n{latest}"
+    )
+}
+
+/// A first request of a new session is one user message of text blocks only, and the host's
+/// text in it is exactly `expected` (a missing row, a changed target or a moved block is not
+/// this text).
+fn assert_b_is(request: &Recorded, expected: &str) {
+    assert_eq!(request.message_count, 1, "{:?}", request.body["messages"]);
+    assert_eq!(request.body["messages"][0]["role"], "user");
+    let kinds: Vec<_> = request.body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(kinds.iter().all(|kind| kind == "text"), "{kinds:?}");
+    assert_eq!(host_texts(request), [expected.to_owned()]);
+}
+
+/// What the real MCP server listed to a session's CLI is the host's catalog (the one the host
+/// had before the switch, in its order), and so is what the request of that session carries on
+/// the wire: each compared with the host's own specs, not with the other.
+fn assert_session_catalog(
+    copy: &std::path::Path,
+    session: &str,
+    listed: &[Value],
+    request: &Recorded,
+) {
+    let lists = mcp_lists(&copy.join("stage").join(session));
+    assert!(
+        !lists.is_empty(),
+        "the CLI of {session} was listed the tools"
+    );
+    for list in &lists {
+        assert_eq!(list, &Value::Array(listed.to_vec()), "{session}");
+    }
+    assert_wire_carries(request, listed);
+}
+
+/// The notice of a boundary names the reason, the checkpoint and both sessions; none of it,
+/// and none of the boundary's recorded identities, is anything the model could read.
+fn assert_notice_not_in_wire(
+    seen: &[event_bus::Event],
+    requests: &[Recorded],
+    replaced: &str,
+    adopted: &str,
+    checkpoint: &str,
+    boundary_id: &str,
+) {
+    let notices: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY =>
+            {
+                Some(diagnostic.detail.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let [notice] = notices.as_slice() else {
+        panic!("one boundary notice expected: {notices:?}");
+    };
+    for needle in [boundary_id, replaced, adopted, checkpoint, "(compaction)"] {
+        assert!(notice.contains(needle), "{needle} not in {notice}");
+    }
+    for request in requests {
+        // The model's input is the system, the tools and the messages; the request's metadata
+        // names the CLI's own session, which the SDK sends and the host does not write.
+        let wire = serde_json::to_string(&json!([
+            request.body["system"],
+            request.body["tools"],
+            request.body["messages"],
+        ]))
+        .unwrap();
+        for needle in [
+            boundary_id,
+            replaced,
+            adopted,
+            "host_summary",
+            notice.as_str(),
+        ] {
+            assert!(!wire.contains(needle), "{needle} reached the model");
+        }
+    }
+}
+
+/// The turns after a second boundary: B2's input is reused by the next turn and by the turn after
+/// the SDK sessions of the core were released and the run resumed, with no third summary and no
+/// call dispatched again.
+#[allow(clippy::too_many_arguments)]
+async fn after_the_second_boundary(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    audit: &mut event_bus::EventReceiver,
+    run: RunId,
+    copy: &std::path::Path,
+    b2_ordinal: usize,
+    third_session: &str,
+    instructions: &[String],
+    started: &mut Vec<String>,
+) {
+    turn(rig, events, run, "the next normal turn").await;
+    let requests = rig.mock.requests();
+    let (b2, n2) = (&requests[b2_ordinal], &requests[b2_ordinal + 1]);
+    assert_eq!(host_continuity_broken_with(b2, n2, instructions), None);
+    assert!(
+        reuses_previous_input(b2, n2),
+        "N2 reused {} of {} bytes",
+        n2.cached_bytes,
+        b2.prompt_bytes
+    );
+    assert_eq!(n2.message_count, b2.message_count + 2);
+    // The SDK sessions are released and the run takes a turn: the same session resumes from its
+    // copy. (The runtime is the same one; a restart of the core is the restart suite's.)
+    sdk::suspend_all().await;
+    rig.settle().await;
+    turn(rig, events, run, "after the release").await;
+    let requests = rig.mock.requests();
+    let (n2, resumed) = (&requests[b2_ordinal + 1], &requests[b2_ordinal + 2]);
+    assert_eq!(host_continuity_broken_with(n2, resumed, instructions), None);
+    assert!(reuses_previous_input(n2, resumed));
+    assert_eq!(binding_of(copy)["session_id"], third_session);
+    let (later, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert!(compacted_ids(&later).is_empty(), "no third summary");
+    started.extend(tool_started(&later));
+    assert_eq!(started.len(), 1, "no call was dispatched again");
+    assert_eq!(rig.executed.count(), 1);
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
 /// The window at which the proactive threshold (0.75) is 9,000 estimated tokens: the requests
 /// of the long read call stay below it, the input after the call is above it (measured on this
 /// rig: 8.6k, then 9.7k), and the run measures below it again once the first checkpoint is made.
@@ -3284,13 +3442,15 @@ const REPEAT_WINDOW: u64 = 12_000;
 // Given: a chat served by the SDK backend whose context crosses the automatic threshold at a
 //        turn boundary, falls below it after the checkpoint (which re-arms the trigger) and
 //        crosses it again with a long input
-// When: the run takes the turns, then a normal turn, and the core stops and it takes another
+// When: the run takes the turns, then a normal turn, and the SDK sessions are released and it
+//       takes another
 // Then: each crossing made its own checkpoint and `Compacted` at its own turn boundary; the
 //       three sessions have three IDs and only the last is left (no candidate, no older copy);
-//       the second B is one user input within the limit that carries the goal once, the
-//       earlier call's row once, the latest input once and neither the first checkpoint's
-//       heading nor a tool block; the next turn reuses the second B's input and so does the
-//       resume after the stop; no call is dispatched again
+//       the second B is one user input written out from the fixture (the goal, the earlier
+//       call's row once, the latest input, nothing of the first checkpoint); each new
+//       session's CLI was listed the host's catalog and its wire carries it; the second
+//       boundary's notice and identities never reach the model; the next turn reuses the
+//       second B's input and so does the resume; no call is dispatched again
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_and_its_b_is_reused()
  {
@@ -3318,6 +3478,9 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
     let [call_id] = tool_use_ids(&rig.mock.requests()[2])
         .try_into()
         .expect("one call");
+    let listed = mcp_tools(&host_tools_of_run(&rig, run));
+    assert!(listed.len() > 4, "the host tools and the runtime's own");
+    let position = READ_RESULT_POSITION;
 
     // The first crossing, at the turn boundary after the call.
     turn(&rig, &mut events, run, "third question").await;
@@ -3333,6 +3496,10 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
     assert_eq!(started.len(), 1, "the call ran once");
     let second_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     assert_ne!(second_session, first_session);
+    let boundary_1 = binding_of(&copy)["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(rig.mock.requests().len(), 4);
 
     // Below the threshold again (a normal turn), then a long input crosses it once more.
@@ -3342,8 +3509,15 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
         1,
         "no second summary yet"
     );
-    let long_input = format!("fifth question {}", "y".repeat(6_000));
+    // The second session's CLI, listed the host's catalog before it is replaced.
     let before = rig.mock.requests().len();
+    assert_session_catalog(
+        &copy,
+        &second_session,
+        &listed,
+        &rig.mock.requests()[before - 1],
+    );
+    let long_input = format!("fifth question {}", "y".repeat(6_000));
     turn(&rig, &mut events, run, &long_input).await;
     let requests = rig.mock.requests();
     assert_eq!(
@@ -3364,80 +3538,364 @@ async fn a_second_automatic_compaction_in_the_same_run_makes_its_own_checkpoint_
     assert_eq!(checkpoints[1]["id"], second_checkpoint);
     assert!(checkpoint_text(&checkpoints[1]).len() <= 16_384);
 
+    // B2, whole: the fixture alone gives its text, so a result row missing from it, a target
+    // changed or the first checkpoint's heading carried over is not this input.
     let b2 = &requests[before];
-    assert_eq!(b2.message_count, 1, "{:?}", b2.body["messages"]);
-    assert_eq!(b2.body["messages"][0]["role"], "user");
-    let kinds: Vec<_> = b2.body["messages"][0]["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|block| block["type"].as_str())
-        .collect();
-    assert!(
-        !kinds
-            .iter()
-            .any(|kind| matches!(*kind, "tool_use" | "tool_result")),
-        "{kinds:?}"
+    assert_b_is(
+        b2,
+        &expected_long_b(&second_checkpoint, &call_id, position, &path, &long_input),
     );
-    let [b2_text] = host_texts(b2).try_into().expect("one host text");
-    assert!(b2_text.starts_with(&format!(
-        "{GOAL}\n\n[COMPACTION CHECKPOINT {second_checkpoint}]\n{NOTICE}\n"
-    )));
-    assert_eq!(b2_text.matches(GOAL).count(), 1);
-    assert_eq!(
-        b2_text.matches(&format!("呼出し=\"{call_id}\"")).count(),
-        1,
-        "the earlier batch is drawn again, once"
-    );
-    assert_eq!(b2_text.matches(&long_input).count(), 1);
-    assert!(
-        !b2_text.contains(&first_checkpoint),
-        "the first heading is not carried"
-    );
-    assert!(b2_text.ends_with(&long_input));
+    assert_no_result_resent_of(b2, &format!("contents of {path}"));
 
     let third_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     assert!(
         third_session != second_session && third_session != first_session,
         "three sessions, three IDs"
     );
-    assert_eq!(binding_of(&copy)["transition"]["replaced"], second_session);
-    assert_eq!(
-        binding_of(&copy)["transition"]["checkpoint"],
-        second_checkpoint
-    );
+    let binding = binding_of(&copy);
+    assert_eq!(binding["transition"]["replaced"], second_session);
+    assert_eq!(binding["transition"]["checkpoint"], second_checkpoint);
+    let boundary_2 = binding["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(boundary_2, boundary_1);
     sdk::wait_retired().await;
     assert_eq!(sdk::live_sessions(), 1);
     assert_eq!(staged_sessions(&copy), std::slice::from_ref(&third_session));
-    assert_wire_carries(b2, &mcp_tools(&host_tools_of_run(&rig, run)));
-
-    // B2 -> N2, and the resume after a stop of the core.
-    turn(&rig, &mut events, run, "the next normal turn").await;
-    let requests = rig.mock.requests();
-    let (b2, n2) = (&requests[before], &requests[before + 1]);
-    assert_eq!(host_continuity_broken_with(b2, n2, &instructions), None);
-    assert!(reuses_previous_input(b2, n2));
-    sdk::suspend_all().await;
-    rig.settle().await;
-    turn(&rig, &mut events, run, "after the restart").await;
-    let requests = rig.mock.requests();
-    let (n2, resumed) = (&requests[before + 1], &requests[before + 2]);
     assert_eq!(
-        host_continuity_broken_with(n2, resumed, &instructions),
-        None
+        mcp_tools(&host_tools_of_run(&rig, run)),
+        listed,
+        "the host's catalog is the one it had before the switch"
     );
-    assert!(reuses_previous_input(n2, resumed));
-    assert_eq!(binding_of(&copy)["session_id"], third_session);
-    let (later, lag) = audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0);
-    assert!(compacted_ids(&later).is_empty(), "no third summary");
-    started.extend(tool_started(&later));
-    assert_eq!(started.len(), 1, "no call was dispatched again");
-    assert_eq!(rig.executed.count(), 1);
+    assert_session_catalog(&copy, &third_session, &listed, b2);
+    assert_eq!(wire_catalog(&requests[before - 1]), wire_catalog(b2));
+    assert_notice_not_in_wire(
+        &seen,
+        &requests,
+        &second_session,
+        &third_session,
+        &second_checkpoint,
+        &boundary_2,
+    );
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        assert!(
+            !wire.contains(&boundary_1),
+            "the first boundary's ID is not input"
+        );
+    }
 
-    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
-    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    after_the_second_boundary(
+        &rig,
+        &mut events,
+        &mut audit,
+        run,
+        &copy,
+        before,
+        &third_session,
+        &instructions,
+        &mut started,
+    )
+    .await;
+}
+
+/// The window the retry of the hard window is tested at (threshold 0.75: 9,000). After the first
+/// checkpoint (a manual one) the context measures above the threshold and below the window at
+/// every request, so the proactive trigger stays suspended; the long inputs then take it over
+/// the window (measured on this rig: 10.1k, then 12.5k, and 11.0k once the second checkpoint
+/// leaves out the older long input).
+const HARD_WINDOW: u64 = 12_000;
+
+// Given: a chat served by the SDK backend whose first checkpoint was made by a manual compaction
+//        (which suspends the proactive trigger) and whose context then stays above the threshold
+//        and below the window, until a long input takes it over the window at a turn boundary,
+//        after an older long input that the checkpoint will leave out
+// When: that input arrives, then a normal turn follows, and the SDK sessions are released and
+//       the run takes another
+// Then: the turn that stayed above the threshold made no compaction (the trigger is
+//       suspended); the hard-window retry alone made the second checkpoint and replaced the
+//       session at the turn boundary (one `Compacted` of the automatic reason, three sessions
+//       with three IDs, one request for the input: B, written out from the fixture); each new
+//       session's catalog is the host's, in the MCP list and on the wire; the notice never
+//       reaches the model; the next turn reuses B's input and so does the resume; no call is
+//       dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hard_window_retry_alone_compacts_at_a_turn_boundary_and_its_b_is_reused() {
+    let rig = start_auto(HARD_WINDOW, 0.75).await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = rig.chat("sdk-hard-window", GOAL);
+    let run_text = run.to_string();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let copy = rig.copy_of(run).unwrap();
+    let first_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let path = long_path();
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"{path}"}}]"#),
+    )
+    .await;
+    let instructions = instruction_blocks(&rig.mock.requests()[0]);
+    let [call_id] = tool_use_ids(&rig.mock.requests()[2])
+        .try_into()
+        .expect("one call");
+    let listed = mcp_tools(&host_tools_of_run(&rig, run));
+    let position = READ_RESULT_POSITION;
+
+    // The first checkpoint is a manual one.
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let reasons: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Compaction(CompactionEvent::Compacted { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, [event_bus::CompactionReason::Manual]);
+    let mut started = tool_started(&seen);
+    let second_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(second_session, first_session);
+
+    // An older long input, above the threshold and below the window: nothing is compacted.
+    let older_input = format!("fourth question {}", "m".repeat(6_000));
+    turn(&rig, &mut events, run, &older_input).await;
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(
+        compacted_ids(&seen).is_empty(),
+        "above the threshold, the suspended trigger does not compact"
+    );
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+    assert_eq!(binding_of(&copy)["session_id"], second_session);
+    let before = rig.mock.requests().len();
+    assert_session_catalog(
+        &copy,
+        &second_session,
+        &listed,
+        &rig.mock.requests()[before - 1],
+    );
+
+    // The input that takes the context over the window: the retry makes the checkpoint.
+    let long_input = format!("fifth question {}", "l".repeat(9_000));
+    turn(&rig, &mut events, run, &long_input).await;
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        before + 1,
+        "B is the one request the input made"
+    );
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let second_checkpoint = format!("ckpt-{run_text}-1");
+    let compacted: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Compaction(CompactionEvent::Compacted {
+                checkpoint_id,
+                reason,
+                ..
+            }) => Some((checkpoint_id.clone(), *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        compacted,
+        [(
+            second_checkpoint.clone(),
+            event_bus::CompactionReason::Automatic
+        )]
+    );
+    started.extend(tool_started(&seen));
+    assert_eq!(started.len(), 1, "the boundary dispatched nothing");
+    assert_eq!(stored_checkpoints(&rig, run).len(), 2);
+
+    let b2 = &requests[before];
+    let expected = expected_long_b(&second_checkpoint, &call_id, position, &path, &long_input);
+    assert_b_is(b2, &expected);
+    assert!(
+        !host_texts(b2)[0].contains(&older_input),
+        "the older long input is left out of the checkpoint"
+    );
+    let third_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        third_session != second_session && third_session != first_session,
+        "three sessions, three IDs"
+    );
+    let binding = binding_of(&copy);
+    assert_eq!(binding["transition"]["replaced"], second_session);
+    assert_eq!(binding["transition"]["checkpoint"], second_checkpoint);
+    let boundary_2 = binding["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sdk::wait_retired().await;
+    assert_eq!(sdk::live_sessions(), 1);
+    assert_eq!(staged_sessions(&copy), std::slice::from_ref(&third_session));
+    assert_eq!(mcp_tools(&host_tools_of_run(&rig, run)), listed);
+    assert_session_catalog(&copy, &third_session, &listed, b2);
+    assert_eq!(wire_catalog(&requests[before - 1]), wire_catalog(b2));
+    assert_notice_not_in_wire(
+        &seen,
+        &requests,
+        &second_session,
+        &third_session,
+        &second_checkpoint,
+        &boundary_2,
+    );
+
+    after_the_second_boundary(
+        &rig,
+        &mut events,
+        &mut audit,
+        run,
+        &copy,
+        before,
+        &third_session,
+        &instructions,
+        &mut started,
+    )
+    .await;
+}
+
+/// The window at which the hard-window retry is tested in the middle of a turn: the request that
+/// starts the turn with the long read call estimates below it, the request that follows the
+/// tool result above it (measured on this rig: 7.5k and 8.6k). With the threshold at 1.0 the
+/// proactive trigger and the retry both ask at that request.
+const MID_TURN_WINDOW: u64 = 8_000;
+
+/// The reason a run ends with, waiting for its `Error` phase.
+async fn until_error_reason(
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    copy: &std::path::Path,
+    samples: &mut CopySamples,
+) -> String {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        samples.take(copy);
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            reason,
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+        {
+            if *to == AgentRunPhase::Error {
+                return reason.clone().expect("an error carries its reason");
+            }
+            assert!(
+                !matches!(to, AgentRunPhase::Done | AgentRunPhase::Stopped),
+                "the run ended as {to:?}: {event:?}"
+            );
+        }
+    }
+}
+
+// Given: a chat served by the SDK backend whose read call (a long path, echoed by the tool)
+//        takes the context over the whole window in the middle of the turn
+// When: the loop asks for a compaction at the request that follows the tool result, and the
+//       hard-window retry asks again
+// Then: both are refused with the typed reason before anything is prepared, shown once; the
+//       run ends with the window-exhausted reason that names the refusal; no request was made
+//       after the tool result (Messages 0), no checkpoint was made, the run's session and
+//       binding are as they were, and the call ran once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hard_window_in_the_middle_of_a_turn_ends_the_run_with_the_typed_refusal_and_sends_nothing()
+ {
+    let rig = start_auto(MID_TURN_WINDOW, 1.0).await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = rig.chat("sdk-hard-window-open", GOAL);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let copy = rig.copy_of(run).unwrap();
+    let session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let path = long_path();
+    let mut samples = CopySamples::default();
+    samples.take(&copy);
+    rig.runtime
+        .send_message(
+            run,
+            format!(r#"read it [call-tool:{READ}:{{"path":"{path}"}}]"#),
+        )
+        .unwrap();
+    let reason = until_error_reason(&mut events, run, &copy, &mut samples).await;
+    assert!(
+        reason.starts_with("ContextWindowExhausted:"),
+        "the run stops for the window: {reason}"
+    );
+    assert!(
+        reason.contains("waiting for the results of a tool batch"),
+        "and names the refusal: {reason}"
+    );
     rig.settle().await;
-    assert_eq!(sdk::live_sessions(), 0);
+
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the goal and the turn's input: nothing after the tool result"
+    );
+    assert!(stored_checkpoints(&rig, run).is_empty());
+    assert!(
+        !samples.bindings.is_empty(),
+        "the binding was read while the turn ran"
+    );
+    for binding in &samples.bindings {
+        assert_eq!(binding["session_id"], session);
+        assert!(binding["transition"].is_null(), "{binding}");
+    }
+    assert!(
+        samples.stages.is_empty(),
+        "no session was prepared: {:?}",
+        samples.stages
+    );
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(compacted_ids(&seen).is_empty());
+    assert!(boundary_notices(&seen).is_empty());
+    let failures = compaction_failures(&seen);
+    assert!(
+        matches!(failures.as_slice(), [one] if one.contains("reason=Automatic")
+            && one.contains("waiting for the results of a tool batch")),
+        "shown once: {failures:?}"
+    );
+    assert_eq!(tool_started(&seen).len(), 1, "the call ran once");
+    assert_eq!(rig.executed.count(), 1);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// What the run's copy held at each event the turn published: its binding and the names under
+/// its stage directory. A run that ends in error removes its copy, so this is the only way to
+/// see them for such a run.
+#[derive(Default)]
+struct CopySamples {
+    bindings: Vec<Value>,
+    stages: std::collections::BTreeSet<String>,
+}
+
+impl CopySamples {
+    fn take(&mut self, copy: &std::path::Path) {
+        if let Some(binding) = std::fs::read(copy.join("binding.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            && !self.bindings.contains(&binding)
+        {
+            self.bindings.push(binding);
+        }
+        for entry in std::fs::read_dir(copy.join("stage"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            self.stages
+                .insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
 }
