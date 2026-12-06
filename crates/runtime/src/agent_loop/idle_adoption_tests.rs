@@ -38,7 +38,10 @@ async fn adoption_survives_claim_and_is_released_after_running_is_published() {
             AgentRunPhase::Waiting,
             None,
             Some(event_bus::WaitingCause::TurnCompleted),
-            Some(Some("old turn".into())),
+            Some(crate::runtime::output::CompletedTurn {
+                output: Some("old turn".into()),
+                observed: false,
+            }),
         )
         .unwrap();
     let inbox = state.channels.user_inbox.clone();
@@ -81,7 +84,10 @@ async fn input_adopted_while_running_releases_at_the_completed_turn_boundary() {
             AgentRunPhase::Waiting,
             None,
             Some(event_bus::WaitingCause::TurnCompleted),
-            Some(None),
+            Some(crate::runtime::output::CompletedTurn {
+                output: None,
+                observed: false,
+            }),
         )
         .unwrap();
     assert_eq!(*state.channels.phase_tx.borrow(), AgentRunPhase::Waiting);

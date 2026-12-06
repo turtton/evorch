@@ -701,7 +701,10 @@ async fn publication_checks_adoption_even_after_queues_are_empty() {
             reason: None,
             waiting: None,
         },
-        Some(Some("turn".into())),
+        Some(crate::runtime::output::CompletedTurn {
+            output: Some("turn".into()),
+            observed: false,
+        }),
         &phase_tx,
         || {},
     );
@@ -724,7 +727,10 @@ async fn publication_checks_adoption_even_after_queues_are_empty() {
             reason: None,
             waiting: None,
         },
-        Some(Some("new turn".into())),
+        Some(crate::runtime::output::CompletedTurn {
+            output: Some("new turn".into()),
+            observed: false,
+        }),
         &phase_tx,
         || {},
     );

@@ -73,6 +73,7 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                         checkpoints: vec![],
                         trigger: None,
                         turn_completed: true,
+                        idle_turn_observed: false,
                         allowed_directories: Default::default(),
                         allowed_instructions: Default::default(),
                         project_rule_injections: Default::default(),

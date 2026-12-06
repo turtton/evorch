@@ -56,6 +56,8 @@ pub(crate) struct RestoredState {
     pub(crate) responses_replay: crate::ResponsesReplayState,
     pub(crate) trigger: Option<crate::mailbox::QueuedMessage>,
     pub(crate) turn_completed: bool,
+    /// Only graph recovery can attest that the parent already saw this idle turn.
+    pub(crate) idle_turn_observed: bool,
     /// Boxed so the restore continuations stay small.
     pub(crate) allowed_directories: Box<crate::allowed_directories::ToldDirectories>,
     pub(crate) allowed_instructions: Box<crate::allowed_instructions::AllowedInstructions>,
@@ -171,6 +173,7 @@ impl RestoredState {
             responses_replay,
             trigger: None,
             turn_completed,
+            idle_turn_observed: false,
             allowed_directories: Box::new(descriptor.allowed_directories),
             allowed_instructions: Box::new(descriptor.allowed_instructions),
             project_rule_injections: descriptor.project_rule_injections,

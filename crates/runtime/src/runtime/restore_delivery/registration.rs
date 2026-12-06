@@ -319,6 +319,7 @@ mod review_tests {
                         checkpoints: vec![],
                         trigger: None,
                         turn_completed: true,
+                        idle_turn_observed: false,
                         allowed_directories: Default::default(),
                         allowed_instructions: Default::default(),
                         project_rule_injections: Default::default(),

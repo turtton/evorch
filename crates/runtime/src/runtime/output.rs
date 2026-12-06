@@ -57,6 +57,11 @@ pub(super) struct IdleTurn {
     pub(in crate::runtime) notice: std::sync::Arc<crate::mailbox::CompletionNotice>,
 }
 
+pub(crate) struct CompletedTurn {
+    pub(crate) output: Option<String>,
+    pub(crate) observed: bool,
+}
+
 impl AgentRuntime {
     /// Supply the registry output independently of the assistant-reference
     /// writer so tests can exercise the completion boundary's own checks.
@@ -97,7 +102,7 @@ impl AgentRuntime {
         &self,
         run: RunId,
         event: event_bus::LifecycleEvent,
-        completed_turn: Option<Option<String>>,
+        completed_turn: Option<CompletedTurn>,
         phase_tx: &tokio::sync::watch::Sender<AgentRunPhase>,
         release_adopted: impl FnOnce(),
     ) {
@@ -125,16 +130,22 @@ impl AgentRuntime {
                 && !entry.mailbox.has_interrupting_message()
                 // Read after the queues: a dequeue must first hold adoption.
                 && !entry.user_inbox.adopting();
-            entry.idle_turn = completed_turn.map(|output| IdleTurn {
-                output,
-                attachable,
-                notice: crate::mailbox::CompletionNotice::new(
+            entry.idle_turn = completed_turn.map(|turn| {
+                let notice = crate::mailbox::CompletionNotice::new(
                     entry.parent,
                     run,
                     self.shared
                         .next_completion_generation
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                ),
+                );
+                if turn.observed {
+                    notice.observe();
+                }
+                IdleTurn {
+                    output: turn.output,
+                    attachable,
+                    notice,
+                }
             });
             if entry.idle_turn.is_some() {
                 self.shared

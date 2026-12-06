@@ -73,7 +73,10 @@ async fn every_boundary_wake_is_adopted_until_running_publication() {
                 AgentRunPhase::Waiting,
                 None,
                 Some(event_bus::WaitingCause::TurnCompleted),
-                Some(None),
+                Some(crate::runtime::output::CompletedTurn {
+                    output: None,
+                    observed: false,
+                }),
             )
             .unwrap();
         let wake = ready_wake(&mut state, source, &cancel).await;
