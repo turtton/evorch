@@ -8703,6 +8703,7 @@ dependencies = [
  "workbench-host",
  "workbench-protocol",
  "workspace-state",
+ "zstd",
 ]
 
 [[package]]

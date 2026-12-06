@@ -459,9 +459,31 @@ fn tool_payload_bytes(path: &std::path::Path) -> i64 {
 async fn tool_body_retention_archived_inline_bodies_preserve_provider_history_and_wire_prefix() {
     let root = test_socket_dir::SplitDir::new();
     let body_path = root.path().join("short-tool-body.txt");
-    // Below the 2048-byte token threshold, so both bodies stay inline in the events.
-    std::fs::write(&body_path, "short-output-".repeat(40)).unwrap();
-    let justification = "input-comment".repeat(30);
+    // Below the 2048-byte token threshold, so both bodies stay inline in the events. They are
+    // not repetitive: the writer compresses small tool events, and a repeated body would already
+    // be tiny when written, leaving nothing for retention to shrink.
+    std::fs::write(
+        &body_path,
+        "short-output-".to_owned()
+            + &(0..507u64)
+                .map(|i| {
+                    char::from(
+                        b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                            [((i.wrapping_mul(6364136223846793005) >> 33) % 62) as usize],
+                    )
+                })
+                .collect::<String>(),
+    )
+    .unwrap();
+    let justification = "input-comment".to_owned()
+        + &(0..377u64)
+            .map(|i| {
+                char::from(
+                    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        [((i.wrapping_mul(1442695040888963407) >> 33) % 62) as usize],
+                )
+            })
+            .collect::<String>();
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
         vec![
             ScriptedResponse::tool_call(

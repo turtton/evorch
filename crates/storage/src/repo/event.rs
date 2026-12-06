@@ -737,17 +737,33 @@ pub(crate) fn row_to_event(conn: &Connection, row: &Row<'_>) -> Result<StoredEve
 /// and so do agent messages and approvals: they are attributed to a run by
 /// text in the payload (sender/recipient, call ID), so compressing them would
 /// make every run lookup decode every such row.
+///
+/// This is the single storage policy for every writer of `events.payload`: appends, the Tool
+/// body retention rewrite, `would_store_len` and offline compaction all call it, so a row
+/// keeps the representation a new row of the same content would get. The length that
+/// decides is that of the text about to be stored (inline JSON, or the skeleton after
+/// tokenization), not of the bodies it refers to.
 pub(crate) fn encode_payload<'a>(
     kind: &str,
     subkind: &str,
     payload: &'a str,
 ) -> crate::codec::Encoded<'a> {
-    if compressible_payload(kind, subkind) {
-        crate::codec::encode(payload)
-    } else {
-        crate::codec::Encoded::Plain(payload)
+    if !compressible_payload(kind, subkind) {
+        return crate::codec::Encoded::Plain(payload);
+    }
+    match (kind, subkind) {
+        ("Tool", "ToolStarted" | "ToolCompleted") => {
+            crate::codec::encode_with_min(payload, TOOL_EVENT_MIN_COMPRESSED_BYTES)
+        }
+        _ => crate::codec::encode(payload),
     }
 }
+
+/// Smallest stored payload of `ToolStarted` / `ToolCompleted` worth compressing. They are the
+/// most numerous rows and mostly a few hundred bytes (call input / output skeleton), so the
+/// generic [`crate::codec::MIN_COMPRESSED_BYTES`] would leave them plain. Every other kind
+/// keeps the generic bound.
+pub(crate) const TOOL_EVENT_MIN_COMPRESSED_BYTES: usize = 256;
 
 pub(crate) fn compressible_payload(kind: &str, subkind: &str) -> bool {
     match kind {
@@ -801,6 +817,8 @@ mod limits_tests;
 mod task_prompt_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_event_threshold_tests;
 
 #[cfg(test)]
 mod secret_guard_tests {

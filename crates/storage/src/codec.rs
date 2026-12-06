@@ -2,9 +2,9 @@
 //!
 //! The payloads of the bulky event kinds dominate the database size. (A run's messages
 //! are `run_messages` rows with their own codec column, see `body_store`.) A value of at least
-//! [`MIN_COMPRESSED_BYTES`] is stored as a zstd frame in a BLOB; anything
-//! smaller, or anything zstd cannot shrink, stays plain TEXT. Readers accept
-//! both forms in the same column, so a database written before this codec
+//! [`MIN_COMPRESSED_BYTES`] (or the lower bound a kind chooses, see `encode_payload`) is stored
+//! as a zstd frame in a BLOB; anything smaller, or anything zstd cannot shrink, stays plain TEXT.
+//! Readers accept both forms in the same column, so a database written before this codec
 //! existed (all TEXT) reads unchanged and needs no bulk conversion.
 //!
 //! SQL cannot look inside a compressed value (`json_extract`, `instr`, ...).
@@ -51,7 +51,14 @@ impl ToSql for Encoded<'_> {
 
 /// Compresses `text` when it is large enough and zstd actually shrinks it.
 pub(crate) fn encode(text: &str) -> Encoded<'_> {
-    if text.len() < MIN_COMPRESSED_BYTES {
+    encode_with_min(text, MIN_COMPRESSED_BYTES)
+}
+
+/// [`encode`] with a caller-chosen lower bound on the UTF-8 byte length, for the few event
+/// kinds whose payloads are small but numerous. The compression level, the "strictly
+/// smaller" rule and the fall back to TEXT are shared with [`encode`].
+pub(crate) fn encode_with_min(text: &str, min_bytes: usize) -> Encoded<'_> {
+    if text.len() < min_bytes {
         return Encoded::Plain(text);
     }
     match zstd::bulk::compress(text.as_bytes(), LEVEL) {
@@ -141,6 +148,19 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// A deterministic text of exactly `len` ASCII alphanumerics that zstd shrinks only by the
+    /// entropy of its alphabet, for fixtures that must not be compressed away by repetition.
+    pub(crate) fn varied_text(len: usize, salt: u64) -> String {
+        const ALPHABET: &[u8; 62] =
+            b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        (0..len as u64)
+            .map(|i| {
+                let mixed = (i + salt).wrapping_mul(6364136223846793005) >> 33;
+                char::from(ALPHABET[(mixed % 62) as usize])
+            })
+            .collect()
+    }
+
     fn stored(encoded: &Encoded<'_>) -> Value {
         match encoded.to_sql().unwrap() {
             ToSqlOutput::Borrowed(ValueRef::Text(bytes)) => {
@@ -164,6 +184,44 @@ pub(crate) mod tests {
         assert!(matches!(value, Value::Text(_)));
         assert_eq!(decode(ValueRef::from(&value)).unwrap(), small);
         assert!(matches!(encode(&at_threshold), Encoded::Compressed(_)));
+    }
+
+    #[test]
+    fn a_lower_bound_moves_only_the_length_check_not_the_shrink_rule() {
+        // Given/When/Then: the chosen bound decides at its exact byte length ...
+        let below = "x".repeat(255);
+        let at = "x".repeat(256);
+        assert!(matches!(encode_with_min(&below, 256), Encoded::Plain(_)));
+        assert!(matches!(encode_with_min(&at, 256), Encoded::Compressed(_)));
+        // ... the default bound is unchanged ...
+        assert!(matches!(encode(&at), Encoded::Plain(_)));
+        // ... the length counts UTF-8 bytes, not characters (85 x 3 bytes = 255, 86 x 3 = 258) ...
+        assert!(matches!(
+            encode_with_min(&"あ".repeat(85), 256),
+            Encoded::Plain(_)
+        ));
+        assert!(matches!(
+            encode_with_min(&"あ".repeat(86), 256),
+            Encoded::Compressed(_)
+        ));
+        // ... and a value zstd cannot make strictly smaller stays TEXT even above the bound.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let noise: String = (0..256)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from((state % 128) as u8)
+            })
+            .collect();
+        assert_eq!(noise.len(), 256);
+        let encoded = encode_with_min(&noise, 256);
+        assert!(
+            matches!(encoded, Encoded::Plain(_)),
+            "stored {} of {}",
+            encoded.stored_len(),
+            noise.len()
+        );
     }
 
     #[test]
