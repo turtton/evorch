@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 /// Most included files a view names.
 pub const MAX_DEFINING_FILES: usize = 4;
+/// The most other bindings and providers a keyring account is quoted with.
+pub const MAX_SHARED: usize = 64;
 /// Longest intake thread ID, as the configuration accepts it.
 pub const MAX_INTAKE_THREAD_BYTES: usize = 128;
 
@@ -149,14 +151,20 @@ pub struct ProjectDiscordSettingsView {
     /// The OS keyring account the bot token is (or will be) stored under: the binding's own, or
     /// the one the core names for a new binding.
     pub account: String,
-    /// Another binding or provider uses that account, so the core stores and removes no token
-    /// under it. The owner changes that in the Config file or with the OS's own tools.
-    pub account_shared: bool,
+    /// The other bindings (`binding <name>`) and providers (`provider <name>`) that use that
+    /// account. Storing or removing the token changes it for them too, so the form asks first and
+    /// quotes this list in the command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
 }
 
 impl ProjectDiscordSettingsView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_line("account", &self.account, MAX_NAME_BYTES, false)?;
+        check_count("shared_with", self.shared_with.len(), MAX_SHARED)?;
+        self.shared_with
+            .iter()
+            .try_for_each(|name| check_line("shared_with", name, MAX_NAME_BYTES + 16, false))?;
         if let DiscordDefinition::IncludedFiles { files } = &self.definition {
             check_count("files", files.len(), MAX_DEFINING_FILES)?;
             files

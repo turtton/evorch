@@ -47,6 +47,7 @@ use workbench_protocol::{
 
 const SECRET: &str = "dg-sentinel-token-7f3a91c2.zzzz.must-never-be-observable";
 const OTHER_SECRET: &str = "dg-sentinel-token-0b64d8e5.yyyy.must-never-be-observable";
+const OLD_VALUE: &str = "dg-sentinel-old-value-5c1e0a77.xxxx.must-never-be-observable";
 const BOT: &str = "7001";
 const OTHER_BOT: &str = "7002";
 
@@ -185,7 +186,7 @@ impl Core {
             .insert(OTHER_SECRET.into(), OTHER_BOT.into());
         let opener: KeyringOpener = {
             let keyring = keyring.clone();
-            Arc::new(move || {
+            Arc::new(move |_proof| {
                 let keyring = keyring.clone();
                 Box::pin(async move { Ok(keyring as Arc<dyn CredentialStore>) })
             })
@@ -314,6 +315,7 @@ impl Core {
             operation_id: id.clone(),
             project: project(),
             value: SecretValue::new(value),
+            shared_with: vec![],
         });
         assert!(
             !format!("{command:?}").contains(value),
@@ -527,6 +529,7 @@ async fn a_token_is_stored_and_a_binding_saved_and_the_value_is_never_observed()
         operation_id: id.clone(),
         project: project(),
         account: view.account.clone(),
+        shared_with: vec![],
     });
     core.send(Command::Auth(remove), &context)
         .expect("accepted");
@@ -570,6 +573,7 @@ async fn a_forged_or_lapsed_connection_never_reaches_the_keyring_discord_or_the_
             operation_id: core.id("store"),
             project: project(),
             value: SecretValue::new(SECRET),
+            shared_with: vec![],
         });
         let error = core.send(Command::Auth(command), &context).unwrap_err();
         assert_eq!(error.code, ErrorCode::PermissionDenied);
@@ -610,6 +614,7 @@ async fn a_connection_that_goes_while_discord_answers_leaves_the_keyring_alone()
         operation_id: id.clone(),
         project: project(),
         value: SecretValue::new(SECRET),
+        shared_with: vec![],
     });
     core.send(Command::Auth(command), &context)
         .expect("accepted");
@@ -630,4 +635,49 @@ async fn a_connection_that_goes_while_discord_answers_leaves_the_keyring_alone()
     };
     assert_eq!(again.operation.state, done.operation.state);
     core.assert_secret_absent(&[SECRET]);
+}
+
+// Given: a value somebody else left under the keyring account the core names
+// When: the owner stores a token, then removes it, with every read a client has taken
+// Then: both work without any other step, the old value is never sent to Discord, and no reply,
+//       event, operation, receipt, snapshot, log line or file holds it
+#[tokio::test]
+async fn an_old_value_is_replaced_and_removed_without_ever_being_observed() {
+    let mut core = Core::open().await;
+    let (context, _lease) = live();
+    let account = core.settings_view().account;
+    core.keyring
+        .entries
+        .lock()
+        .unwrap()
+        .insert(account.clone(), OLD_VALUE.into());
+    assert_eq!(core.credential_state(), DiscordTokenState::Unchecked);
+
+    let done = core.store(SECRET, &context).await;
+    assert_eq!(done.operation.state, OperationState::Ready, "{done:?}");
+    assert_eq!(
+        core.keyring
+            .entries
+            .lock()
+            .unwrap()
+            .get(&account)
+            .map(String::as_str),
+        Some(SECRET)
+    );
+    let id = core.id("remove");
+    let remove = AuthCommand::RemoveProjectDiscordToken(RemoveProjectDiscordToken {
+        operation_id: id.clone(),
+        project: project(),
+        account: account.clone(),
+        shared_with: vec![],
+    });
+    core.send(Command::Auth(remove), &context)
+        .expect("accepted");
+    assert_eq!(
+        core.auth_completed(&id).await.operation.state,
+        OperationState::Ready
+    );
+    assert!(core.keyring.entries.lock().unwrap().get(&account).is_none());
+    assert_eq!(*core.discord.asked.lock().unwrap(), [SECRET]);
+    core.assert_secret_absent(&[SECRET, OLD_VALUE]);
 }

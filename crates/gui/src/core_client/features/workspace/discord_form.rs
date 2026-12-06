@@ -242,7 +242,7 @@ struct Draft {
 pub(super) enum SettingsLoad {
     #[default]
     Loading,
-    Ready(ProjectDiscordSettingsView),
+    Ready(Box<ProjectDiscordSettingsView>),
     Unavailable,
 }
 
@@ -289,6 +289,8 @@ pub(super) struct Editor {
     token: String,
     replacing: bool,
     confirm_remove: bool,
+    /// Storing replaces a token that other bindings or providers use too: asked, not answered yet.
+    confirm_store_shared: bool,
     pub(super) confirm_resume: bool,
     /// Operations sent and not yet ended, by operation id.
     ops: BTreeMap<String, SentOp>,
@@ -349,6 +351,7 @@ impl Editor {
         self.scrub = self.forgotten();
         self.replacing = false;
         self.confirm_remove = false;
+        self.confirm_store_shared = false;
         self.confirm_resume = false;
     }
 
@@ -382,7 +385,7 @@ impl Editor {
 
     fn view(&self) -> Option<&ProjectDiscordSettingsView> {
         match &self.settings {
-            SettingsLoad::Ready(view) => Some(view),
+            SettingsLoad::Ready(view) => Some(view.as_ref()),
             _ => None,
         }
     }
@@ -546,6 +549,7 @@ impl WorkspaceFeature {
             ),
             Action::Store(value) => {
                 self.discord_form.replacing = false;
+                self.discord_form.confirm_store_shared = false;
                 self.send_discord(
                     &project,
                     Kind::Store,
@@ -555,6 +559,7 @@ impl WorkspaceFeature {
                             operation_id,
                             project: id,
                             value,
+                            shared_with: view.shared_with.clone(),
                         },
                     )),
                 );
@@ -570,6 +575,7 @@ impl WorkspaceFeature {
                             operation_id,
                             project: id,
                             account: view.account.clone(),
+                            shared_with: view.shared_with.clone(),
                         },
                     )),
                 );
@@ -767,7 +773,10 @@ impl WorkspaceFeature {
             match kind {
                 Kind::Save if ok => form.after_save = true,
                 Kind::Save if ended.stale() || ended.unknown => form.draft = None,
-                Kind::Store | Kind::Remove | Kind::Refresh => form.credential_wanted = true,
+                Kind::Store | Kind::Remove | Kind::Refresh => {
+                    form.credential_wanted = true;
+                    form.settings_wanted = true;
+                }
                 _ => {}
             }
             if !text.is_empty() {
@@ -901,6 +910,13 @@ impl WorkspaceFeature {
                     .into(),
             });
         }
+        if form
+            .view()
+            .is_some_and(|before| before.shared_with != view.shared_with)
+        {
+            form.confirm_remove = false;
+            form.confirm_store_shared = false;
+        }
         if form.credential.is_some()
             && form
                 .view()
@@ -909,7 +925,7 @@ impl WorkspaceFeature {
             form.credential = None;
             form.credential_wanted = true;
         }
-        form.settings = SettingsLoad::Ready(view);
+        form.settings = SettingsLoad::Ready(Box::new(view));
     }
 
     /// The answer to the read of the keyring state.
@@ -937,6 +953,7 @@ impl WorkspaceFeature {
     pub(in crate::core_client) fn discord_credential_changed(&mut self, project: &str) {
         if self.discord_form.project.as_deref() == Some(project) {
             self.discord_form.credential_wanted = true;
+            self.discord_form.settings_wanted = true;
         }
     }
 
@@ -1124,7 +1141,7 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
             config_link(ui, requests, "Open Config file");
             return;
         }
-        SettingsLoad::Ready(view) => view.clone(),
+        SettingsLoad::Ready(view) => (**view).clone(),
     };
     let editable = !matches!(view.definition, DiscordDefinition::IncludedFiles { .. });
     let saved = Fields::saved(&view);
@@ -1370,12 +1387,12 @@ fn token_row(
     requests: &mut Requests,
 ) {
     ui.label(section("BOT TOKEN"));
-    if view.account_shared {
+    let sharers = sharers_text(&view.shared_with);
+    if let Some(sharers) = &sharers {
         ui.label(muted(format!(
-            "Not changed here: another binding or a provider uses the keyring account {}, or it holds a value that evorch did not store for this project. Check it with your OS’s own keyring tool, or change the account in the Config file.",
+            "The keyring account {} is also used by {sharers}. Changing the token here changes it for them too.",
             view.account
         )));
-        return;
     }
     let state = editor.credential;
     let present = state == Some(DiscordTokenState::Present);
@@ -1386,8 +1403,12 @@ fn token_row(
         });
         if editor.confirm_remove {
             ui.label(muted(format!(
-                "Remove the bot token evorch / {} from the OS keyring? The connection stops until a token is stored again; nothing else is changed.",
-                view.account
+                "Remove the bot token evorch / {} from the OS keyring? The connection stops until a token is stored again; nothing else is changed.{}",
+                view.account,
+                sharers
+                    .as_ref()
+                    .map(|names| format!(" This also removes it for {names}."))
+                    .unwrap_or_default()
             )));
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -1452,9 +1473,13 @@ fn token_row(
             egui::Button::new(icons::with_icon(icons::KEY, label)),
         );
         if store.clicked() {
-            let value = SecretValue::new(std::mem::take(&mut editor.token));
-            egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-            requests.discord.push(Action::Store(value));
+            if sharers.is_some() {
+                editor.confirm_store_shared = true;
+            } else {
+                let value = SecretValue::new(std::mem::take(&mut editor.token));
+                egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+                requests.discord.push(Action::Store(value));
+            }
         }
         if editor.replacing && ui.button("Cancel").clicked() {
             editor.token.clear();
@@ -1469,6 +1494,29 @@ fn token_row(
             requests.discord.push(Action::Refresh);
         }
     });
+    if let (true, Some(sharers)) = (editor.confirm_store_shared && typed, &sharers) {
+        ui.label(muted(format!(
+            "Replace the token that {sharers} also use with this one? They connect with the new token from now on.",
+        )));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Store for all"))
+                .clicked()
+            {
+                let value = SecretValue::new(std::mem::take(&mut editor.token));
+                egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+                requests.discord.push(Action::Store(value));
+            }
+            if ui.button("Cancel").clicked() {
+                editor.confirm_store_shared = false;
+            }
+        });
+    }
+}
+
+/// The other users of a keyring account as one phrase.
+fn sharers_text(shared_with: &[String]) -> Option<String> {
+    (!shared_with.is_empty()).then(|| shared_with.join(", "))
 }
 
 /// The dialog closed or another project took its place: the typed token goes from the text

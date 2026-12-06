@@ -12,6 +12,9 @@ use tempfile::NamedTempFile;
 
 use crate::error::CredentialError;
 
+/// Asked right before each call that reaches the OS keyring; `false` stops the call.
+pub type KeyringGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// ログやデバッグ表示で内容を伏せる秘密値。
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
@@ -134,6 +137,24 @@ fn open_default_from<T: CredentialStore + 'static>(
             Ok(Arc::new(FileCredentialStore::open(dir)?))
         }
     }
+}
+
+/// [`open_keychain_only`] whose worker asks `gate` right before every call to the OS keyring (the
+/// opening probe included); `false` ends that call as a cancelled request.
+#[cfg(feature = "keychain")]
+pub fn open_keychain_only_gated(
+    gate: KeyringGate,
+) -> Result<Arc<dyn CredentialStore>, CredentialError> {
+    keychain_only_from(|| crate::KeyringCredentialStore::probe_keychain_only_gated(gate))
+}
+
+#[cfg(not(feature = "keychain"))]
+pub fn open_keychain_only_gated(
+    _gate: KeyringGate,
+) -> Result<Arc<dyn CredentialStore>, CredentialError> {
+    Err(CredentialError::KeychainUnavailable {
+        detail: "keychain feature disabled".into(),
+    })
 }
 
 /// Explicit keychain-only entry. No directory argument and no plaintext fallback.

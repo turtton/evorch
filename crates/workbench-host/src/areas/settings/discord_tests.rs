@@ -133,7 +133,7 @@ impl Harness {
         self.area.wait_operation(&id).await.unwrap()
     }
 
-    /// The token is stored the way the form stores it, so the core knows the value is the project's.
+    /// The token is stored the way the form stores it.
     async fn store_token(&self) {
         let (proof, _lease) = local_proof();
         self.fixture
@@ -141,6 +141,7 @@ impl Harness {
             .store(
                 &self.fixture.root(),
                 sandbox::Secret::from(TOKEN.to_owned()),
+                &[],
                 &proof,
             )
             .await
@@ -648,12 +649,12 @@ async fn a_core_without_the_editor_has_no_form() {
     );
 }
 
-// Given: a value this core did not store under the account a new binding would get
+// Given: a token under the account a new binding would get that this running core did not store
+//        (stored before a restart, or put there outside evorch), which Discord vouches for
 // When: the first save is made
-// Then: the value is neither read into Discord nor kept as the binding's token: nothing is sent,
-//       the file is as it was, and the refusal says to check it with the OS's keyring tool
+// Then: the bot of that token is bound as it is: the person's own token, no extra step
 #[tokio::test]
-async fn a_first_save_does_not_send_a_value_of_unknown_origin_to_discord() {
+async fn a_first_save_uses_the_token_that_is_stored_whoever_stored_it() {
     let mut harness = Harness::new();
     let (_, account) = crate::discord::target::planned_names(
         &std::fs::canonicalize(harness.fixture.root()).unwrap(),
@@ -667,15 +668,15 @@ async fn a_first_save_does_not_send_a_value_of_unknown_origin_to_discord() {
         .insert(account, TOKEN.into());
     let revision = harness.revision();
     let save = harness.save(&revision);
-    let refused = harness
-        .run(
-            SettingsCommand::SaveProjectDiscordSettings(save),
-            Some(harness.proof()),
-        )
-        .await;
-    assert_eq!(failed(&refused), ErrorCode::InvalidRequest);
-    assert!(refused.message.unwrap().contains("keyring tool"));
-    assert_eq!(harness.fixture.identity.calls.load(Ordering::SeqCst), 0);
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+    assert!(harness.fixture.config_text().contains("bot_user_id"));
+    assert_eq!(*harness.fixture.identity.seen.lock().unwrap(), [TOKEN]);
     assert_eq!(harness.fixture.keyring.writes(), 0);
-    assert!(harness.fixture.config_text().is_empty());
 }

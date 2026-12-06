@@ -10,7 +10,7 @@ use std::{
 
 use keyring::{Entry, Error};
 
-use crate::{CredentialError, CredentialStore, Secret};
+use crate::{CredentialError, CredentialStore, Secret, credential::KeyringGate};
 
 const SERVICE: &str = "evorch";
 const PROBE_KEY: &str = "__evorch_probe__";
@@ -74,6 +74,21 @@ impl KeyringCredentialStore {
         Ok(store)
     }
 
+    /// [`Self::probe_keychain_only`] whose worker asks `gate` right before every backend call, the
+    /// probe included: once it says `false` no call reaches the OS keyring.
+    pub fn probe_keychain_only_gated(gate: KeyringGate) -> Result<Self, CredentialError> {
+        Self::probe_gated(OsKeyring, gate)
+    }
+
+    fn probe_gated(
+        backend: impl KeyringBackend,
+        gate: KeyringGate,
+    ) -> Result<Self, CredentialError> {
+        let store = Self::spawn_gated(backend, WORKER_TIMEOUT, true, Some(gate))?;
+        store.get("__evorch_mcp_probe__")?;
+        Ok(store)
+    }
+
     /// backend を一つの通常スレッドへ移し、全操作を直列化する。
     fn spawn(backend: impl KeyringBackend) -> Result<Self, CredentialError> {
         Self::spawn_with_timeout(backend, WORKER_TIMEOUT)
@@ -87,9 +102,18 @@ impl KeyringCredentialStore {
     }
 
     fn spawn_classified(
+        backend: impl KeyringBackend,
+        timeout: Duration,
+        strict: bool,
+    ) -> Result<Self, CredentialError> {
+        Self::spawn_gated(backend, timeout, strict, None)
+    }
+
+    fn spawn_gated(
         mut backend: impl KeyringBackend,
         timeout: Duration,
         strict: bool,
+        gate: Option<KeyringGate>,
     ) -> Result<Self, CredentialError> {
         let (requests, receiver) = mpsc::sync_channel::<Request>(0);
         thread::Builder::new()
@@ -104,6 +128,10 @@ impl KeyringCredentialStore {
                     }));
                 });
                 for request in receiver {
+                    if gate.as_ref().is_some_and(|gate| !gate()) {
+                        let _ = request.reply.send(Err(CredentialError::KeychainCancelled));
+                        continue;
+                    }
                     let result = catch_unwind(AssertUnwindSafe(|| match request.operation {
                         Operation::Get(key) => match backend.get(key) {
                             Ok(value) => Ok(Some(value)),
@@ -300,6 +328,81 @@ mod tests {
             self.check(&key);
             self.values.remove(&key).map(|_| ()).ok_or(Error::NoEntry)
         }
+    }
+
+    // Given: a probe that is in the worker when the gate is asked
+    // When: the gate holds at the check, the caller is revoked, and the worker is let go
+    // Then: the backend is never called (the probe included) and the open ends as cancelled
+    #[test]
+    fn a_gate_that_closes_before_the_probe_stops_it_before_the_backend() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Counting(Arc<AtomicUsize>);
+        impl KeyringBackend for Counting {
+            fn get(&mut self, _: String) -> Result<String, Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(Error::NoEntry)
+            }
+            fn set(&mut self, _: String, _: String) -> Result<(), Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn delete(&mut self, _: String) -> Result<(), Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicBool::new(true));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let gate: KeyringGate = {
+            let live = live.clone();
+            Arc::new(move || {
+                // The worker is at the check: tell the test, wait for it, then answer from the
+                // state the test left.
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+                live.load(Ordering::SeqCst)
+            })
+        };
+        let opening = {
+            let backend = Counting(calls.clone());
+            thread::spawn(move || KeyringCredentialStore::probe_gated(backend, gate).map(|_| ()))
+        };
+        entered_rx.recv().unwrap();
+        live.store(false, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        let outcome = opening.join().unwrap();
+        assert!(matches!(outcome, Err(CredentialError::KeychainCancelled)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the backend was not called"
+        );
+    }
+
+    // Given: a gate that stays open
+    // When: the probe, a write and a read go through the worker
+    // Then: each is asked and each is done
+    #[test]
+    fn an_open_gate_lets_every_call_through_and_is_asked_each_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let gate: KeyringGate = {
+            let asked = asked.clone();
+            Arc::new(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                true
+            })
+        };
+        let store = KeyringCredentialStore::probe_gated(FakeBackend::default(), gate)?;
+        store.set("token", &Secret::from("kept".to_owned()))?;
+        assert_eq!(store.get("token")?.unwrap().expose(), "kept");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        Ok(())
     }
 
     // A timed-out/abandoned caller must not kill the serial worker. Explicit

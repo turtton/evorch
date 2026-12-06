@@ -72,7 +72,11 @@ struct Core {
     definition: DiscordDefinition,
     binding: Option<DiscordBindingSettings>,
     account: String,
-    shared: bool,
+    /// The other bindings and providers that use the account.
+    shared: Vec<String>,
+    /// The lists of other users the Store and Remove commands quoted.
+    quoted: Vec<Vec<String>>,
+    settings_reads: usize,
     credential: DiscordTokenState,
     status: DiscordBindingStatus,
     status_rev: u64,
@@ -98,7 +102,9 @@ impl Core {
             definition: DiscordDefinition::None,
             binding: None,
             account: "discord-p1abc".into(),
-            shared: false,
+            shared: Vec::new(),
+            quoted: Vec::new(),
+            settings_reads: 0,
             credential: DiscordTokenState::Missing,
             status: DiscordBindingStatus::NotConfigured,
             status_rev: 1,
@@ -130,7 +136,7 @@ impl Core {
             definition: self.definition.clone(),
             binding: self.binding.clone(),
             account: self.account.clone(),
-            account_shared: self.shared,
+            shared_with: self.shared.clone(),
         }
     }
 
@@ -205,6 +211,7 @@ impl Core {
             FeatureRequest::Query(Query::Settings(SettingsQuery::GetProjectDiscordSettings {
                 project,
             })) => {
+                self.settings_reads += 1;
                 if std::mem::take(&mut self.bump_before_read) {
                     self.rev += 1;
                 }
@@ -257,6 +264,7 @@ impl Core {
                 );
             }
             AuthCommand::StoreProjectDiscordToken(c) => {
+                self.quoted.push(c.shared_with.clone());
                 let token = c.value.expose().to_owned();
                 self.stored.push(token.clone());
                 let (state, message) = if let Some(message) = self.fail_store {
@@ -291,7 +299,8 @@ impl Core {
                 );
             }
             AuthCommand::RemoveProjectDiscordToken(c) => {
-                let ok = c.account == self.account;
+                self.quoted.push(c.shared_with.clone());
+                let ok = c.account == self.account && c.shared_with == self.shared;
                 if ok {
                     self.removed.push(c.account.clone());
                     self.credential = DiscordTokenState::Missing;
@@ -1024,17 +1033,115 @@ fn an_end_that_arrives_before_its_reply_still_settles_the_form() {
     harness.get_by_label_contains("Saved.");
 }
 
-// Given: an account that another binding or a provider also uses
-// When: the form is drawn
-// Then: it says the token is not changed here and offers no way to store or remove it
+// Given: an account that another binding and a provider also use, and no token stored
+// When: a token is typed and Store is pressed, cancelled, then pressed again and confirmed
+// Then: nothing is sent until the confirmation, which names who is affected; the command quotes
+//       exactly that list
 #[test]
-fn a_shared_account_is_not_touched() {
+fn a_shared_account_is_stored_only_after_the_affected_users_are_confirmed() {
+    let mut core = Core::new();
+    core.shared = vec!["binding other".into(), "provider work".into()];
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("also used by binding other, provider work");
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    serve(&mut harness, &mut core);
+    assert!(core.stored.is_empty(), "asked first");
+    harness.get_by_label_contains("Replace the token that binding other, provider work also use");
+    capture(&mut harness, "discord-form-shared-confirm");
+    press(&mut harness, "Cancel");
+    serve(&mut harness, &mut core);
+    assert!(core.stored.is_empty());
+    assert!(!shown(&harness, "Store for all"));
+
+    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store for all");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.stored, [token_of("333")]);
+    assert_eq!(core.quoted, [core.shared.clone()]);
+    assert_eq!(harness.state().feature.discord_form.token_text(), "");
+    assert!(!screen_text(&harness).contains(MARKER));
+}
+
+// Given: an account that no other binding or provider uses
+// When: a token is typed and Store is pressed
+// Then: it is sent at once, with no list, and no confirmation is shown
+#[test]
+fn an_account_nobody_shares_is_stored_without_a_confirmation() {
+    let mut core = Core::new();
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.stored, [token_of("333")]);
+    assert_eq!(core.quoted, [Vec::<String>::new()]);
+    assert!(!shown(&harness, "Store for all"));
+}
+
+// Given: a stored token whose account another binding also uses
+// When: Remove is pressed
+// Then: the confirmation names the other user, nothing is removed until Remove token, and the
+//       command quotes the list
+#[test]
+fn removing_a_shared_token_names_the_affected_users_first() {
     let mut core = Core::with_binding(false, true);
-    core.shared = true;
-    let harness = opened(&mut core);
-    harness.get_by_label_contains("Not changed here");
-    assert!(!shown(&harness, "Store in keyring"));
-    assert!(!shown(&harness, "Remove"));
+    core.shared = vec!["binding other".into()];
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Remove");
+    serve(&mut harness, &mut core);
+    assert!(core.removed.is_empty());
+    harness.get_by_label_contains("also removes it for binding other");
+    press(&mut harness, "Remove token");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.removed, ["discord-p1abc"]);
+    assert_eq!(core.quoted, [vec!["binding other".to_owned()]]);
+}
+
+// Given: a token that was typed for a shared account and a Store waiting for confirmation
+// When: the list of other users changes (read again after an operation)
+// Then: the confirmation is dropped, so the person confirms the list that is true now
+#[test]
+fn a_confirmation_does_not_outlive_the_list_it_named() {
+    let mut core = Core::new();
+    core.shared = vec!["binding other".into()];
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    type_into(&mut harness, "Bot token", &token_of("333"));
+    press(&mut harness, "Store in keyring");
+    serve(&mut harness, &mut core);
+    harness.get_by_label("Store for all");
+    core.shared = vec!["binding other".into(), "provider work".into()];
+    core.rev += 1;
+    harness.state_mut().feature.discord_settings_changed();
+    serve(&mut harness, &mut core);
+    assert!(!shown(&harness, "Store for all"));
+    assert!(core.stored.is_empty());
+    harness.get_by_label_contains("binding other, provider work");
+}
+
+// Given: a form that has just opened
+// When: Check keyring is pressed
+// Then: both the keyring state and the settings are read again
+#[test]
+fn checking_the_keyring_reads_the_settings_and_the_credential_again() {
+    let mut core = Core::new();
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Set up");
+    serve(&mut harness, &mut core);
+    let before = core.settings_reads;
+    press(&mut harness, "Check keyring");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.refreshes, 1);
+    assert!(
+        core.settings_reads > before,
+        "{before} -> {}",
+        core.settings_reads
+    );
 }
 
 // Given: a core whose user configuration cannot be read

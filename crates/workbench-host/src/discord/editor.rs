@@ -25,22 +25,26 @@ use sandbox::{CredentialStore, Secret};
 use workbench_protocol::errors::ErrorCode;
 use workbench_protocol::namespaces::auth::DiscordTokenState;
 
-use super::credential::{BotToken, CredentialFailure, open_keyring};
+use super::credential::{BotToken, CredentialFailure, GatedOpenFailure, open_keyring_for};
 use super::identity::{BotIdentity, IdentityFailure};
 use super::target::{Target, TargetError};
 use crate::issue_submission::VerifiedLocal;
 
-/// How the OS keyring is opened. Production opens the system keyring; a test supplies a fake.
+/// How the OS keyring is opened for a verified local connection. Production opens the system
+/// keyring and checks the connection on the blocking thread and in the keyring worker itself; a
+/// test supplies a fake.
 pub type KeyringOpener = Arc<
-    dyn Fn() -> Pin<
-            Box<dyn Future<Output = Result<Arc<dyn CredentialStore>, CredentialFailure>> + Send>,
+    dyn Fn(
+            VerifiedLocal,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Arc<dyn CredentialStore>, GatedOpenFailure>> + Send>,
         > + Send
         + Sync,
 >;
 
 /// The system keyring and nothing else.
 pub fn system_keyring() -> KeyringOpener {
-    Arc::new(|| Box::pin(open_keyring()))
+    Arc::new(|proof| Box::pin(open_keyring_for(proof)))
 }
 
 /// Why a token operation or the resolution of a bot did not happen.
@@ -51,11 +55,9 @@ pub enum EditorError {
     /// More than one binding names the project, or another project's binding has the name a new
     /// one would get.
     Ambiguous,
-    /// The keyring account is also named by another binding or a provider.
-    AccountShared,
-    /// A value is already stored under the account that this core did not store for this project
-    /// (and no binding of the project names the account), so where it came from is unknown.
-    AccountUnknown,
+    /// Another binding or a provider uses the keyring account, and the confirmation did not name
+    /// exactly them (or none was given): nothing was changed.
+    SharedNotConfirmed,
     /// The connection that asked is not a live verified local one any more.
     NotLive,
     /// The binding, its account or its defining file changed while the operation waited.
@@ -74,13 +76,9 @@ impl EditorError {
     pub fn code(self) -> ErrorCode {
         match self {
             Self::Unreadable | Self::Keyring(_) => ErrorCode::StorageUnavailable,
-            Self::Ambiguous
-            | Self::AccountShared
-            | Self::AccountUnknown
-            | Self::NotAToken
-            | Self::OtherBot => ErrorCode::InvalidRequest,
+            Self::Ambiguous | Self::NotAToken | Self::OtherBot => ErrorCode::InvalidRequest,
             Self::NotLive => ErrorCode::PermissionDenied,
-            Self::Stale => ErrorCode::StaleRevision,
+            Self::Stale | Self::SharedNotConfirmed => ErrorCode::StaleRevision,
             Self::Identity(IdentityFailure::RateLimited | IdentityFailure::Unreachable) => {
                 ErrorCode::Busy
             }
@@ -98,14 +96,10 @@ impl EditorError {
                 "the configuration has more than one Discord binding for this project, or a name \
                  clash; fix it in the Config file"
             }
-            Self::AccountShared => {
-                "another Discord binding or a provider uses this keyring account, so it is not \
-                 changed here; change it in the Config file or with the OS's own keyring tool"
-            }
-            Self::AccountUnknown => {
-                "a value that this core did not store is already under the keyring account named \
-                 for this project, so it is not read, replaced or removed here; check it with \
-                 the OS's own keyring tool and remove it there if it is not yours"
+            Self::SharedNotConfirmed => {
+                "other Discord bindings or providers use this keyring account, and the \
+                 confirmation did not name exactly them; nothing was changed. Open the settings \
+                 again and confirm the list"
             }
             Self::NotLive => "this needs the verified local connection that is no longer there",
             Self::Stale => {
@@ -168,25 +162,11 @@ impl From<TargetError> for EditorError {
 /// What the core last learned of each project's token, by canonical root. Never the token.
 type Known = HashMap<PathBuf, (String, DiscordTokenState)>;
 
-/// Where a value under a project's keyring account came from, as far as this core knows.
-///
-/// A binding of the project that names the account owns it (it is registered). Before a binding
-/// exists, the account the core names belongs to the project only while this core stored a token
-/// there for it (provisional). A value found under it otherwise has an unknown origin.
-#[derive(Default)]
-struct Slots {
-    /// The account this core stored a token under for the project, by canonical root.
-    provisional: HashMap<PathBuf, String>,
-    /// Accounts where a value of unknown origin was seen, by canonical root.
-    foreign: HashMap<PathBuf, String>,
-}
-
 pub struct DiscordEditor {
     dir: PathBuf,
     identity: Arc<dyn BotIdentity>,
     keyring: KeyringOpener,
     known: Mutex<Known>,
-    slots: Mutex<Slots>,
 }
 
 impl DiscordEditor {
@@ -196,7 +176,6 @@ impl DiscordEditor {
             identity,
             keyring,
             known: Mutex::default(),
-            slots: Mutex::default(),
         })
     }
 
@@ -231,8 +210,23 @@ impl DiscordEditor {
             .map_or(DiscordTokenState::Unchecked, |(_, state)| *state)
     }
 
-    async fn open(&self) -> Result<Arc<dyn CredentialStore>, EditorError> {
-        (self.keyring)().await.map_err(EditorError::Keyring)
+    async fn open(&self, proof: &VerifiedLocal) -> Result<Arc<dyn CredentialStore>, EditorError> {
+        Self::live(proof)?;
+        (self.keyring)(proof.clone())
+            .await
+            .map_err(|failure| match failure {
+                GatedOpenFailure::NotLive => EditorError::NotLive,
+                GatedOpenFailure::Keyring(failure) => Self::keyring_failure(failure, proof),
+            })
+    }
+
+    /// A keyring that failed after the connection went is not a keyring that failed.
+    fn keyring_failure(failure: CredentialFailure, proof: &VerifiedLocal) -> EditorError {
+        if proof.is_live() {
+            EditorError::Keyring(failure)
+        } else {
+            EditorError::NotLive
+        }
     }
 
     fn live(proof: &VerifiedLocal) -> Result<(), EditorError> {
@@ -243,66 +237,17 @@ impl DiscordEditor {
         }
     }
 
-    /// Whether what is under the target's account is this project's: a binding of the project
-    /// names the account, or this core stored a token there for the project.
-    fn owns(&self, target: &Target) -> bool {
-        target.existing.is_some()
-            || self
-                .slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .provisional
-                .get(&target.root)
-                .is_some_and(|account| account == &target.account)
-    }
-
-    /// A keyring read found a value (or nothing) under the target's account: a value that is not
-    /// the project's is remembered as foreign, so that the form offers nothing to do with it.
-    fn note_slot(&self, target: &Target, found: bool) {
-        let foreign = found && !self.owns(target);
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        if foreign {
-            slots
-                .foreign
-                .insert(target.root.clone(), target.account.clone());
-        } else if slots
-            .foreign
-            .get(&target.root)
-            .is_some_and(|account| account == &target.account)
-        {
-            slots.foreign.remove(&target.root);
+    /// The other bindings and providers that use the target's account must be exactly the ones
+    /// the person confirmed (in any order); with none of them, nothing needs confirming.
+    fn confirmed(target: &Target, confirmed: &[String]) -> Result<(), EditorError> {
+        let mut named = confirmed.to_vec();
+        named.sort();
+        named.dedup();
+        if named == target.shared_with {
+            Ok(())
+        } else {
+            Err(EditorError::SharedNotConfirmed)
         }
-    }
-
-    /// A value of unknown origin was seen under the account a project without a binding would
-    /// use: it is not changed here, whatever the form shows.
-    pub(crate) fn foreign(&self, target: &Target) -> bool {
-        target.existing.is_none()
-            && self
-                .slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .foreign
-                .get(&target.root)
-                .is_some_and(|account| account == &target.account)
-    }
-
-    fn stored_here(&self, target: &Target, stored: bool) {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        if target.existing.is_none() {
-            if stored {
-                slots
-                    .provisional
-                    .insert(target.root.clone(), target.account.clone());
-            } else if slots
-                .provisional
-                .get(&target.root)
-                .is_some_and(|account| account == &target.account)
-            {
-                slots.provisional.remove(&target.root);
-            }
-        }
-        slots.foreign.remove(&target.root);
     }
 
     /// The target is still the one an earlier reading named, and the connection that asked is
@@ -320,11 +265,12 @@ impl DiscordEditor {
         Self::live(proof)
     }
 
-    /// Store `value` as the bot token of the project at `root`, replacing what is stored.
+    /// Store `value` as the bot token of the project at `root`, replacing whatever is stored.
     ///
-    /// The connection is checked again after every wait and right before the keyring or Discord
-    /// is touched, and once more inside the worker right before the write. A value under the
-    /// account whose origin is unknown is never overwritten.
+    /// The old value is neither read nor shown. The connection is checked again after every wait
+    /// and right before the keyring or Discord is touched, and once more inside the worker right
+    /// before the write. `shared_with` is what the person confirmed of the other bindings and
+    /// providers that use the account.
     ///
     /// # Errors
     /// [`EditorError`]; the keyring and the configuration are as they were.
@@ -332,14 +278,13 @@ impl DiscordEditor {
         &self,
         root: &Path,
         value: Secret,
+        shared_with: &[String],
         proof: &VerifiedLocal,
     ) -> Result<(), EditorError> {
         Self::live(proof)?;
         let target = self.read_target(root).await?;
         Self::live(proof)?;
-        if target.account_shared {
-            return Err(EditorError::AccountShared);
-        }
+        Self::confirmed(&target, shared_with)?;
         let token = BotToken::from_secret(value.clone()).map_err(|_| EditorError::NotAToken)?;
         Self::live(proof)?;
         let bot = self
@@ -354,46 +299,25 @@ impl DiscordEditor {
         {
             return Err(EditorError::OtherBot);
         }
-        let store = self.open().await?;
+        let store = self.open(proof).await?;
         self.still(root, &target, proof).await?;
-        let (account, owned, worker_proof) =
-            (target.account.clone(), self.owns(&target), proof.clone());
-        let found = tokio::task::spawn_blocking(move || {
+        let (account, worker_proof) = (target.account.clone(), proof.clone());
+        tokio::task::spawn_blocking(move || {
             if !worker_proof.is_live() {
                 return Err(EditorError::NotLive);
             }
-            let found = store
-                .get(&account)
-                .map_err(|error| EditorError::Keyring(CredentialFailure::from(&error)))?
-                .is_some();
-            if found && !owned {
-                return Err(EditorError::AccountUnknown);
-            }
-            if !worker_proof.is_live() {
-                return Err(EditorError::NotLive);
-            }
-            store
-                .set(&account, &value)
-                .map_err(|error| EditorError::Keyring(CredentialFailure::from(&error)))?;
-            Ok(found)
+            store.set(&account, &value).map_err(|error| {
+                Self::keyring_failure(CredentialFailure::from(&error), &worker_proof)
+            })
         })
         .await
-        .map_err(|_| EditorError::Keyring(CredentialFailure::Unavailable))?;
-        match found {
-            Ok(_) => {
-                self.stored_here(&target, true);
-                self.remember(&target.root, &target.account, DiscordTokenState::Present);
-                Ok(())
-            }
-            Err(EditorError::AccountUnknown) => {
-                self.note_slot(&target, true);
-                Err(EditorError::AccountUnknown)
-            }
-            Err(other) => Err(other),
-        }
+        .map_err(|_| EditorError::Keyring(CredentialFailure::Unavailable))??;
+        self.remember(&target.root, &target.account, DiscordTokenState::Present);
+        Ok(())
     }
 
-    /// Remove the token under `confirmed`, which must still be the account of the project.
+    /// Remove the token under `confirmed`, which must still be the account of the project, with
+    /// the other bindings and providers that use it exactly as `shared_with` listed them.
     ///
     /// # Errors
     /// [`EditorError`]; the keyring is as it was.
@@ -401,68 +325,42 @@ impl DiscordEditor {
         &self,
         root: &Path,
         confirmed: &str,
+        shared_with: &[String],
         proof: &VerifiedLocal,
     ) -> Result<(), EditorError> {
         Self::live(proof)?;
         let target = self.read_target(root).await?;
         Self::live(proof)?;
-        if target.account_shared {
-            return Err(EditorError::AccountShared);
-        }
         if target.account != confirmed {
             return Err(EditorError::Stale);
         }
-        let store = self.open().await?;
+        Self::confirmed(&target, shared_with)?;
+        let store = self.open(proof).await?;
         self.still(root, &target, proof).await?;
-        let (account, owned, worker_proof) =
-            (target.account.clone(), self.owns(&target), proof.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
+        let (account, worker_proof) = (target.account.clone(), proof.clone());
+        tokio::task::spawn_blocking(move || {
             if !worker_proof.is_live() {
                 return Err(EditorError::NotLive);
             }
-            let found = store
-                .get(&account)
-                .map_err(|error| EditorError::Keyring(CredentialFailure::from(&error)))?
-                .is_some();
-            if !found {
-                return Ok(false);
-            }
-            if !owned {
-                return Err(EditorError::AccountUnknown);
-            }
-            if !worker_proof.is_live() {
-                return Err(EditorError::NotLive);
-            }
-            store
-                .delete(&account)
-                .map_err(|error| EditorError::Keyring(CredentialFailure::from(&error)))?;
-            Ok(true)
+            store.delete(&account).map_err(|error| {
+                Self::keyring_failure(CredentialFailure::from(&error), &worker_proof)
+            })
         })
         .await
-        .map_err(|_| EditorError::Keyring(CredentialFailure::Unavailable))?;
-        match outcome {
-            Ok(_) => {
-                self.stored_here(&target, false);
-                self.remember(&target.root, &target.account, DiscordTokenState::Missing);
-                Ok(())
-            }
-            Err(EditorError::AccountUnknown) => {
-                self.note_slot(&target, true);
-                Err(EditorError::AccountUnknown)
-            }
-            Err(other) => Err(other),
-        }
+        .map_err(|_| EditorError::Keyring(CredentialFailure::Unavailable))??;
+        self.remember(&target.root, &target.account, DiscordTokenState::Missing);
+        Ok(())
     }
 
     /// Ask the keyring whether a token is stored for the project, which may make it ask the
-    /// person, and remember the answer. The value is read and dropped.
+    /// person, and remember the answer. The value is read and dropped, never shown.
     ///
     /// # Errors
     /// [`EditorError::Unreadable`] and its kin; a keyring that answers "locked" is an answer.
     pub async fn refresh(&self, root: &Path, proof: &VerifiedLocal) -> Result<(), EditorError> {
         Self::live(proof)?;
         let target = self.read_target(root).await?;
-        let state = match self.stored_token(&target, proof, false).await {
+        let state = match self.stored_token(&target, proof).await {
             Ok(_) => DiscordTokenState::Present,
             Err(EditorError::Keyring(failure)) => state_of(failure),
             Err(other) => return Err(other),
@@ -471,46 +369,39 @@ impl DiscordEditor {
         Ok(())
     }
 
-    /// The value under the target's account. With `owned_only` a value whose origin is unknown
-    /// is not returned (and not parsed).
+    /// The value under the target's account, for a check with Discord and nothing else.
     async fn stored_token(
         &self,
         target: &Target,
         proof: &VerifiedLocal,
-        owned_only: bool,
     ) -> Result<BotToken, EditorError> {
         Self::live(proof)?;
-        let store = self.open().await?;
-        Self::live(proof)?;
+        let store = self.open(proof).await?;
+        self.still(&target.root, target, proof).await?;
         let (account, worker_proof) = (target.account.clone(), proof.clone());
         let read = tokio::task::spawn_blocking(move || {
             if !worker_proof.is_live() {
                 return Err(EditorError::NotLive);
             }
-            store
-                .get(&account)
-                .map_err(|error| EditorError::Keyring(CredentialFailure::from(&error)))
+            store.get(&account).map_err(|error| {
+                Self::keyring_failure(CredentialFailure::from(&error), &worker_proof)
+            })
         })
         .await
         .map_err(|_| EditorError::Keyring(CredentialFailure::Unavailable))??;
         Self::live(proof)?;
-        self.note_slot(target, read.is_some());
         match read {
-            Some(secret) => {
-                if owned_only && !self.owns(target) {
-                    return Err(EditorError::AccountUnknown);
-                }
-                BotToken::from_secret(secret)
-                    .map_err(|_| EditorError::Keyring(CredentialFailure::Malformed))
-            }
+            Some(secret) => BotToken::from_secret(secret)
+                .map_err(|_| EditorError::Keyring(CredentialFailure::Malformed)),
             None => Err(EditorError::Keyring(CredentialFailure::Missing)),
         }
     }
 
-    /// The bot a first save binds: the owner of the token this core stored under the target's
-    /// account, as Discord names it now. Waits for the keyring and for Discord, so the caller
-    /// holds no lock. The connection is checked after the keyring answers and right before
-    /// Discord is asked; a value of unknown origin is never sent anywhere.
+    /// The bot a first save binds: the owner of the token stored under the target's account, as
+    /// Discord names it now. Waits for the keyring and for Discord, so the caller holds no lock.
+    /// The connection is checked after the keyring answers and right before Discord is asked,
+    /// and the target is read again in between: an account that changed meanwhile never reaches
+    /// Discord.
     ///
     /// # Errors
     /// [`EditorError::Keyring`] when nothing usable is stored, [`EditorError::Identity`] when
@@ -520,10 +411,7 @@ impl DiscordEditor {
         target: &Target,
         proof: &VerifiedLocal,
     ) -> Result<DiscordId, EditorError> {
-        if target.account_shared {
-            return Err(EditorError::AccountShared);
-        }
-        let token = match self.stored_token(target, proof, true).await {
+        let token = match self.stored_token(target, proof).await {
             Ok(token) => {
                 self.remember(&target.root, &target.account, DiscordTokenState::Present);
                 token
@@ -535,7 +423,7 @@ impl DiscordEditor {
                 return Err(error);
             }
         };
-        Self::live(proof)?;
+        self.still(&target.root, target, proof).await?;
         self.identity
             .bot_of(&token)
             .await

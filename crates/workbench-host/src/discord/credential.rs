@@ -132,6 +132,46 @@ pub async fn open_keyring() -> Result<Arc<dyn CredentialStore>, CredentialFailur
         .map_err(|error| CredentialFailure::from(&error))
 }
 
+/// Why the keyring could not be opened for a verified local connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatedOpenFailure {
+    /// The connection that asked is not live any more; the keyring was not asked (again).
+    NotLive,
+    Keyring(CredentialFailure),
+}
+
+/// Open a keychain on a blocking thread for `proof`: the connection is checked first, inside the
+/// same blocking task, and `open` receives a gate that the keyring worker asks right before each
+/// call to the OS (the probe included). A request refused by the gate is not a keyring failure.
+pub(crate) fn open_gated(
+    live: sandbox::KeyringGate,
+    open: impl FnOnce(sandbox::KeyringGate) -> Result<Arc<dyn CredentialStore>, CredentialError>,
+) -> Result<Arc<dyn CredentialStore>, GatedOpenFailure> {
+    if !live() {
+        return Err(GatedOpenFailure::NotLive);
+    }
+    open(live.clone()).map_err(|error| {
+        if live() {
+            GatedOpenFailure::Keyring(CredentialFailure::from(&error))
+        } else {
+            GatedOpenFailure::NotLive
+        }
+    })
+}
+
+/// [`open_keyring`] for the Project settings editor: the verified local connection is checked in
+/// the blocking task itself, and again by the keyring worker right before it calls the OS.
+pub async fn open_keyring_for(
+    proof: crate::issue_submission::VerifiedLocal,
+) -> Result<Arc<dyn CredentialStore>, GatedOpenFailure> {
+    tokio::task::spawn_blocking(move || {
+        let live: sandbox::KeyringGate = Arc::new(move || proof.is_live());
+        open_gated(live, sandbox::credential::open_keychain_only_gated)
+    })
+    .await
+    .map_err(|_| GatedOpenFailure::Keyring(CredentialFailure::Unavailable))?
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -252,5 +292,57 @@ mod tests {
             assert_eq!(failure, CredentialFailure::Malformed, "{value:?}");
             assert!(!format!("{failure} {failure:?}").contains("abc.def"));
         }
+    }
+}
+
+#[cfg(test)]
+mod gated_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    // Given: a connection revoked before the blocking task starts
+    // When: the keyring is opened for it
+    // Then: the open (the probe of the OS keyring) is not started and the answer is NotLive
+    #[test]
+    fn a_connection_that_is_gone_starts_no_probe() {
+        let probes = AtomicUsize::new(0);
+        let outcome = open_gated(Arc::new(|| false), |_| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            Err(CredentialError::KeychainCancelled)
+        });
+        assert_eq!(outcome.err(), Some(GatedOpenFailure::NotLive));
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+    }
+
+    // Given: a connection that is revoked while the probe is in flight (the keyring worker's
+    //        gate refused it)
+    // When: the probe answers cancelled
+    // Then: that is NotLive, not a keyring that denied the person
+    #[test]
+    fn a_probe_refused_by_the_gate_is_not_a_keyring_failure() {
+        let live = Arc::new(AtomicBool::new(true));
+        let gate: sandbox::KeyringGate = {
+            let live = live.clone();
+            Arc::new(move || live.load(Ordering::SeqCst))
+        };
+        let outcome = open_gated(gate, |gate| {
+            live.store(false, Ordering::SeqCst);
+            assert!(!gate(), "the worker would be refused");
+            Err(CredentialError::KeychainCancelled)
+        });
+        assert_eq!(outcome.err(), Some(GatedOpenFailure::NotLive));
+    }
+
+    // Given: a connection that stays live
+    // When: the OS keyring is locked
+    // Then: that stays a keyring failure
+    #[test]
+    fn a_locked_keyring_stays_a_keyring_failure() {
+        let outcome = open_gated(Arc::new(|| true), |_| Err(CredentialError::KeychainLocked));
+        assert_eq!(
+            outcome.err(),
+            Some(GatedOpenFailure::Keyring(CredentialFailure::Locked))
+        );
     }
 }

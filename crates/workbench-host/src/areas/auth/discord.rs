@@ -27,17 +27,25 @@ use super::{AuthArea, Failure, HostCommandPermit, Inner, Submitted, Work, digest
 use crate::discord::editor::DiscordEditor;
 use crate::issue_submission::VerifiedLocal;
 
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub(super) enum DiscordWork {
     Store {
         project: ProjectId,
         root: PathBuf,
         value: Secret,
+        shared_with: Vec<String>,
         proof: VerifiedLocal,
     },
     Remove {
         project: ProjectId,
         root: PathBuf,
         account: String,
+        shared_with: Vec<String>,
         proof: VerifiedLocal,
     },
     Refresh {
@@ -77,39 +85,51 @@ impl AuthArea {
             ));
         }
         match command {
-            AuthCommand::StoreProjectDiscordToken(store) => inner.start_operation(
-                store.operation_id,
-                AuthOperationKind::StoreDiscordToken,
-                Some(store.project.as_str().to_owned()),
-                digest_of(&[
-                    b"store_project_discord_token",
+            AuthCommand::StoreProjectDiscordToken(store) => {
+                let shared = sorted(store.shared_with);
+                let mut digest = vec![
+                    b"store_project_discord_token".as_slice(),
                     store.project.as_str().as_bytes(),
-                ]),
-                accepted,
-                Work::Discord(DiscordWork::Store {
-                    root,
-                    value: Secret::from(store.value.expose().to_owned()),
-                    project: store.project,
-                    proof,
-                }),
-            ),
-            AuthCommand::RemoveProjectDiscordToken(remove) => inner.start_operation(
-                remove.operation_id,
-                AuthOperationKind::RemoveDiscordToken,
-                Some(remove.project.as_str().to_owned()),
-                digest_of(&[
-                    b"remove_project_discord_token",
+                ];
+                digest.extend(shared.iter().map(String::as_bytes));
+                inner.start_operation(
+                    store.operation_id,
+                    AuthOperationKind::StoreDiscordToken,
+                    Some(store.project.as_str().to_owned()),
+                    digest_of(&digest),
+                    accepted,
+                    Work::Discord(DiscordWork::Store {
+                        root,
+                        value: Secret::from(store.value.expose().to_owned()),
+                        shared_with: shared,
+                        project: store.project,
+                        proof,
+                    }),
+                )
+            }
+            AuthCommand::RemoveProjectDiscordToken(remove) => {
+                let shared = sorted(remove.shared_with);
+                let mut digest = vec![
+                    b"remove_project_discord_token".as_slice(),
                     remove.project.as_str().as_bytes(),
                     remove.account.as_bytes(),
-                ]),
-                accepted,
-                Work::Discord(DiscordWork::Remove {
-                    root,
-                    account: remove.account,
-                    project: remove.project,
-                    proof,
-                }),
-            ),
+                ];
+                digest.extend(shared.iter().map(String::as_bytes));
+                inner.start_operation(
+                    remove.operation_id,
+                    AuthOperationKind::RemoveDiscordToken,
+                    Some(remove.project.as_str().to_owned()),
+                    digest_of(&digest),
+                    accepted,
+                    Work::Discord(DiscordWork::Remove {
+                        root,
+                        account: remove.account,
+                        shared_with: shared,
+                        project: remove.project,
+                        proof,
+                    }),
+                )
+            }
             AuthCommand::RefreshProjectDiscordCredential(refresh) => inner.start_operation(
                 refresh.operation_id,
                 AuthOperationKind::RefreshDiscordCredential,
@@ -186,14 +206,22 @@ impl Inner {
                 project,
                 root,
                 value,
+                shared_with,
                 proof,
-            } => (project, editor.store(&root, value, &proof).await),
+            } => (
+                project,
+                editor.store(&root, value, &shared_with, &proof).await,
+            ),
             DiscordWork::Remove {
                 project,
                 root,
                 account,
+                shared_with,
                 proof,
-            } => (project, editor.remove(&root, &account, &proof).await),
+            } => (
+                project,
+                editor.remove(&root, &account, &shared_with, &proof).await,
+            ),
             DiscordWork::Refresh {
                 project,
                 root,

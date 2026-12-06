@@ -111,7 +111,7 @@ impl SettingsArea {
             definition,
             binding,
             account: target.account.clone(),
-            account_shared: target.account_shared || editor.foreign(&target),
+            shared_with: target.shared_with.clone(),
         })
     }
 }

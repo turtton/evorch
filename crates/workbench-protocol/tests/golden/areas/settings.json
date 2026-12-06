@@ -747,7 +747,6 @@
         "project": "project-1",
         "view": {
           "account": "discord-abc",
-          "account_shared": false,
           "binding": {
             "auto_reply": false,
             "bot_user_id": "333333333333333333",
@@ -767,7 +766,10 @@
             },
             "state": "included_files"
           },
-          "revision": "2222222222222222222222222222222222222222222222222222222222222222"
+          "revision": "2222222222222222222222222222222222222222222222222222222222222222",
+          "shared_with": [
+            "binding other"
+          ]
         }
       },
       "type": "project_discord_settings"

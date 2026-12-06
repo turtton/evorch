@@ -13,7 +13,7 @@ use sandbox::{CredentialError, CredentialStore, Secret};
 use tokio::sync::Notify;
 
 use super::{DiscordEditor, KeyringOpener};
-use crate::discord::credential::{BotToken, CredentialFailure};
+use crate::discord::credential::{BotToken, CredentialFailure, GatedOpenFailure};
 use crate::discord::identity::{BotIdentity, IdentityFailure};
 use crate::issue_submission::VerifiedLocal;
 
@@ -36,6 +36,10 @@ pub(crate) struct FakeKeyring {
         Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Fails opening, as a locked or missing keyring does.
     pub(crate) open_failure: Mutex<Option<CredentialFailure>>,
+    /// The next opening says it is in (`open_entered`) and waits for `open_release`.
+    pub(crate) hold_open: std::sync::atomic::AtomicBool,
+    pub(crate) open_entered: Notify,
+    pub(crate) open_release: Notify,
 }
 
 impl FakeKeyring {
@@ -59,12 +63,16 @@ impl FakeKeyring {
 
     pub(crate) fn opener(self: &Arc<Self>) -> KeyringOpener {
         let keyring = self.clone();
-        Arc::new(move || {
+        Arc::new(move |_proof| {
             let keyring = keyring.clone();
             Box::pin(async move {
                 keyring.opens.fetch_add(1, Ordering::SeqCst);
+                if keyring.hold_open.swap(false, Ordering::SeqCst) {
+                    keyring.open_entered.notify_one();
+                    keyring.open_release.notified().await;
+                }
                 if let Some(failure) = *keyring.open_failure.lock().unwrap() {
-                    return Err(failure);
+                    return Err(GatedOpenFailure::Keyring(failure));
                 }
                 Ok(keyring as Arc<dyn CredentialStore>)
             })
@@ -105,6 +113,8 @@ pub(crate) struct FakeIdentity {
     pub(crate) entered: Notify,
     pub(crate) release: Notify,
     pub(crate) gated: Mutex<bool>,
+    /// The tokens Discord was asked about, in order.
+    pub(crate) seen: Mutex<Vec<String>>,
 }
 
 impl FakeIdentity {
@@ -132,6 +142,7 @@ impl FakeIdentity {
 impl BotIdentity for FakeIdentity {
     async fn bot_of(&self, token: &BotToken) -> Result<DiscordId, IdentityFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(token.expose().to_owned());
         if *self.gated.lock().unwrap() {
             self.entered.notify_one();
             self.release.notified().await;
@@ -253,5 +264,12 @@ impl Fixture {
             self.identity.calls.load(Ordering::SeqCst),
             self.keyring.writes(),
         )
+    }
+}
+
+impl FakeKeyring {
+    /// Take back a hold on the next read that the test does not use.
+    pub(crate) fn hold_next_get_cancel(&self) {
+        self.hold_get.lock().unwrap().take();
     }
 }

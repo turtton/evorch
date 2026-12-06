@@ -42,7 +42,7 @@ pub(crate) struct TargetKey {
     account: String,
     bot_user_id: Option<DiscordId>,
     defining_files: Vec<PathBuf>,
-    account_shared: bool,
+    shared_with: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,8 +56,9 @@ pub(crate) struct Target {
     pub existing: Option<DiscordBinding>,
     /// The included files that define the binding, in whole or in part.
     pub defining_files: Vec<PathBuf>,
-    /// Another binding or a provider names the same keyring account.
-    pub account_shared: bool,
+    /// The other bindings (`binding <name>`) and providers (`provider <name>`) that name the same
+    /// keyring account, sorted. Changing the token changes it for them too.
+    pub shared_with: Vec<String>,
 }
 
 fn options(dir: &Path) -> LoadOptions {
@@ -135,25 +136,34 @@ impl Target {
         } else {
             Vec::new()
         };
-        let shares = |other: &str| other == account;
-        let account_shared = effective
+        let mut shared_with: Vec<String> = effective
             .discord
             .bindings
             .iter()
-            .any(|(other, binding)| other != &name && shares(&binding.credential.account))
-            || effective.providers.values().any(|provider| {
-                matches!(
-                    &provider.credential,
-                    config::CredentialRefConfig::Keyring { account, .. } if shares(account)
-                )
-            });
+            .filter(|(other, binding)| *other != &name && binding.credential.account == account)
+            .map(|(other, _)| format!("binding {other}"))
+            .chain(
+                effective
+                    .providers
+                    .iter()
+                    .filter(|(_, provider)| {
+                        matches!(
+                            &provider.credential,
+                            config::CredentialRefConfig::Keyring { account: used, .. } if used == &account
+                        )
+                    })
+                    .map(|(other, _)| format!("provider {other}")),
+            )
+            .collect();
+        shared_with.sort();
+        shared_with.dedup();
         Ok(Self {
             root,
             name,
             account,
             existing,
             defining_files,
-            account_shared,
+            shared_with,
         })
     }
 
@@ -164,7 +174,7 @@ impl Target {
             account: self.account.clone(),
             bot_user_id: self.existing.as_ref().map(|b| b.bot_user_id.clone()),
             defining_files: self.defining_files.clone(),
-            account_shared: self.account_shared,
+            shared_with: self.shared_with.clone(),
         }
     }
 
@@ -202,7 +212,7 @@ mod tests {
             (target.name.as_str(), target.account.as_str()),
             (name.as_str(), account.as_str())
         );
-        assert!(target.existing.is_none() && !target.included() && !target.account_shared);
+        assert!(target.existing.is_none() && !target.included() && target.shared_with.is_empty());
     }
 
     // Given: a hand-written binding for the root, spelled with a trailing slash and a symlink
@@ -237,10 +247,9 @@ mod tests {
             binding(other.path(), "other", "4", "shared")
         );
         write(&dir.path().join("config.toml"), &text);
-        assert!(
-            Target::read(dir.path(), mine.path())
-                .unwrap()
-                .account_shared
+        assert_eq!(
+            Target::read(dir.path(), mine.path()).unwrap().shared_with,
+            ["binding other"]
         );
     }
 

@@ -315,6 +315,11 @@ pub struct StoreProjectDiscordToken {
     pub operation_id: OperationId,
     pub project: ProjectId,
     pub value: SecretValue,
+    /// The other bindings and providers that use the keyring account, as the form listed them
+    /// (`ProjectDiscordSettingsView::shared_with`). The core stores only when this is the set it
+    /// finds now (in any order); empty when nobody else uses it.
+    #[serde(default)]
+    pub shared_with: Vec<String>,
 }
 
 /// Remove the bot token of the Discord binding of `project` from the OS keyring. `account` is
@@ -326,6 +331,9 @@ pub struct RemoveProjectDiscordToken {
     pub operation_id: OperationId,
     pub project: ProjectId,
     pub account: String,
+    /// As [`StoreProjectDiscordToken::shared_with`].
+    #[serde(default)]
+    pub shared_with: Vec<String>,
 }
 
 /// Read the OS keyring for the token of the Discord binding of `project`, which may make the
@@ -415,6 +423,13 @@ pub enum AuthCommand {
     RefreshProjectDiscordCredential(RefreshProjectDiscordCredential),
 }
 
+fn check_shared(shared_with: &[String]) -> Result<(), ValidationError> {
+    check_count("shared_with", shared_with.len(), MAX_SLOTS)?;
+    shared_with
+        .iter()
+        .try_for_each(|name| check_line("shared_with", name, MAX_NAME_BYTES + 16, false))
+}
+
 impl AuthCommand {
     pub fn required_capability(&self) -> Capability {
         Capability::Commands
@@ -425,9 +440,13 @@ impl AuthCommand {
             Self::RefreshCredentials(_)
             | Self::CancelLogin(_)
             | Self::RefreshProjectDiscordCredential(_) => Ok(()),
-            Self::StoreProjectDiscordToken(c) => c.value.validate("value"),
+            Self::StoreProjectDiscordToken(c) => {
+                check_shared(&c.shared_with)?;
+                c.value.validate("value")
+            }
             Self::RemoveProjectDiscordToken(c) => {
-                check_line("account", &c.account, MAX_NAME_BYTES, false)
+                check_line("account", &c.account, MAX_NAME_BYTES, false)?;
+                check_shared(&c.shared_with)
             }
             Self::SaveApiKey(c) => {
                 check_line("profile", &c.profile, MAX_NAME_BYTES, false)?;

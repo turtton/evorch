@@ -39,7 +39,8 @@ pub use bwrap::{BwrapConfig, BwrapSandbox};
 pub use composition::production_sandbox;
 pub use cpu_budget::{ShellCpuBudget, ShellCpuPlacement};
 pub use credential::{
-    CredentialStore, FileCredentialStore, Secret, open_default, open_keychain_only,
+    CredentialStore, FileCredentialStore, KeyringGate, Secret, open_default, open_keychain_only,
+    open_keychain_only_gated,
 };
 pub use error::{CredentialError, SandboxError};
 pub use exec::{CommandSpec, DirectSandbox, Sandbox, WrappedCommand};

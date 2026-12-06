@@ -524,7 +524,7 @@ pub fn samples() -> AreaSamples {
                             roles: 1,
                         }),
                         account: "discord-abc".into(),
-                        account_shared: false,
+                        shared_with: vec!["binding other".into()],
                     }),
                 },
             ))),

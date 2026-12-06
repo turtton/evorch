@@ -120,6 +120,7 @@ pub fn samples() -> AreaSamples {
                     operation_id: op("op-discord-store"),
                     project: ProjectId::new("project-1").unwrap(),
                     value: SecretValue::new("placeholder-bot-token"),
+                    shared_with: vec![],
                 },
             )),
             Command::Auth(AuthCommand::RemoveProjectDiscordToken(
@@ -127,6 +128,7 @@ pub fn samples() -> AreaSamples {
                     operation_id: op("op-discord-remove"),
                     project: ProjectId::new("project-1").unwrap(),
                     account: "discord-abc".into(),
+                    shared_with: vec!["binding other".into(), "provider work".into()],
                 },
             )),
             Command::Auth(AuthCommand::RefreshProjectDiscordCredential(

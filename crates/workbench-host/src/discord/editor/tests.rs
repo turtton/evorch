@@ -26,7 +26,7 @@ async fn a_first_token_is_stored_under_the_account_the_core_names() {
     let (proof, _lease) = local_proof();
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &proof)
+        .store(&fixture.root(), secret(TOKEN), &[], &proof)
         .await
         .unwrap();
     let (_, account) = planned(&fixture);
@@ -54,7 +54,7 @@ async fn a_rotation_keeps_the_bot_and_another_bot_is_refused_without_a_write() {
     let (proof, _lease) = local_proof();
     fixture
         .editor
-        .store(&fixture.root(), secret("rotated-token-1111"), &proof)
+        .store(&fixture.root(), secret("rotated-token-1111"), &[], &proof)
         .await
         .unwrap();
     assert_eq!(
@@ -63,7 +63,7 @@ async fn a_rotation_keeps_the_bot_and_another_bot_is_refused_without_a_write() {
     );
     let refused = fixture
         .editor
-        .store(&fixture.root(), secret(OTHER_TOKEN), &proof)
+        .store(&fixture.root(), secret(OTHER_TOKEN), &[], &proof)
         .await
         .unwrap_err();
     assert_eq!(refused, EditorError::OtherBot);
@@ -95,7 +95,7 @@ async fn a_token_discord_does_not_vouch_for_never_reaches_the_keyring() {
         let (proof, _lease) = local_proof();
         let error = fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &proof)
+            .store(&fixture.root(), secret(TOKEN), &[], &proof)
             .await
             .unwrap_err();
         assert_eq!(error, EditorError::Identity(failure));
@@ -120,7 +120,7 @@ async fn a_value_that_cannot_be_a_token_is_refused_before_discord_is_asked() {
     ] {
         let error = fixture
             .editor
-            .store(&fixture.root(), secret(bad), &proof)
+            .store(&fixture.root(), secret(bad), &[], &proof)
             .await
             .unwrap_err();
         assert_eq!(error, EditorError::NotAToken, "{bad:?}");
@@ -144,50 +144,12 @@ async fn a_keyring_that_cannot_be_opened_stops_the_store() {
         let (proof, _lease) = local_proof();
         let error = fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &proof)
+            .store(&fixture.root(), secret(TOKEN), &[], &proof)
             .await
             .unwrap_err();
         assert_eq!(error, EditorError::Keyring(failure));
         assert_eq!(fixture.keyring.writes(), 0);
     }
-}
-
-// Given: another binding that names the same keyring account
-// When: a token is stored and removed for this project
-// Then: both are refused and the entry is untouched
-#[tokio::test]
-async fn an_account_another_binding_uses_is_neither_written_nor_removed() {
-    let keyring = FakeKeyring::with("shared", TOKEN);
-    let fixture = Fixture::with(keyring, FakeIdentity::knowing(TOKEN, BOT));
-    let other = tempfile::tempdir().unwrap();
-    std::fs::write(
-        fixture.config_file(),
-        format!(
-            "{}{}",
-            binding_text(&fixture.root(), "mine", "shared", BOT, "thread-1", "200"),
-            binding_text(other.path(), "theirs", "shared", BOT, "thread-2", "201")
-        ),
-    )
-    .unwrap();
-    let (proof, _lease) = local_proof();
-    assert_eq!(
-        fixture
-            .editor
-            .store(&fixture.root(), secret(TOKEN), &proof)
-            .await
-            .unwrap_err(),
-        EditorError::AccountShared
-    );
-    assert_eq!(
-        fixture
-            .editor
-            .remove(&fixture.root(), "shared", &proof)
-            .await
-            .unwrap_err(),
-        EditorError::AccountShared
-    );
-    assert_eq!(fixture.keyring.writes(), 0);
-    assert_eq!(fixture.identity.calls.load(Ordering::SeqCst), 0);
 }
 
 // Given: a connection that is revoked, then one revoked while Discord is being asked
@@ -201,7 +163,7 @@ async fn a_connection_that_lapses_never_reaches_the_keyring() {
     assert_eq!(
         fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &proof)
+            .store(&fixture.root(), secret(TOKEN), &[], &proof)
             .await
             .unwrap_err(),
         EditorError::NotLive
@@ -212,7 +174,7 @@ async fn a_connection_that_lapses_never_reaches_the_keyring() {
     let (proof, lease) = local_proof();
     let editor = fixture.editor.clone();
     let root = fixture.root();
-    let store = tokio::spawn(async move { editor.store(&root, secret(TOKEN), &proof).await });
+    let store = tokio::spawn(async move { editor.store(&root, secret(TOKEN), &[], &proof).await });
     fixture.identity.entered.notified().await;
     lease.revoke();
     fixture.identity.release.notify_one();
@@ -230,7 +192,7 @@ async fn a_target_that_moves_while_discord_is_asked_stops_the_store() {
     let (proof, _lease) = local_proof();
     let editor = fixture.editor.clone();
     let root = fixture.root();
-    let store = tokio::spawn(async move { editor.store(&root, secret(TOKEN), &proof).await });
+    let store = tokio::spawn(async move { editor.store(&root, secret(TOKEN), &[], &proof).await });
     fixture.identity.entered.notified().await;
     fixture.write_binding("mine", "my-bot", BOT);
     fixture.identity.release.notify_one();
@@ -252,7 +214,7 @@ async fn a_removal_deletes_only_the_account_the_confirmation_named() {
     assert_eq!(
         fixture
             .editor
-            .remove(&fixture.root(), "another-account", &proof)
+            .remove(&fixture.root(), "another-account", &[], &proof)
             .await
             .unwrap_err(),
         EditorError::Stale
@@ -260,7 +222,7 @@ async fn a_removal_deletes_only_the_account_the_confirmation_named() {
     assert_eq!(fixture.keyring.deletes.load(Ordering::SeqCst), 0);
     fixture
         .editor
-        .remove(&fixture.root(), "my-bot", &proof)
+        .remove(&fixture.root(), "my-bot", &[], &proof)
         .await
         .unwrap();
     assert_eq!(fixture.keyring.deletes.load(Ordering::SeqCst), 1);
@@ -289,7 +251,7 @@ async fn the_state_never_reads_the_keyring_and_a_refresh_says_what_it_found() {
     assert_eq!(fixture.editor.state(&target), DiscordTokenState::Missing);
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &proof)
+        .store(&fixture.root(), secret(TOKEN), &[], &proof)
         .await
         .unwrap();
     fixture
@@ -349,7 +311,7 @@ async fn the_bot_of_a_first_save_is_the_owner_of_the_stored_token() {
     );
     fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &proof)
+        .store(&fixture.root(), secret(TOKEN), &[], &proof)
         .await
         .unwrap();
     fixture
@@ -384,9 +346,9 @@ async fn the_bot_of_a_first_save_is_the_owner_of_the_stored_token() {
     assert_eq!(fixture.keyring.writes(), 1, "only the store wrote");
 }
 
-/// A project without a binding whose automatic account already holds a value that this core did
-/// not store for it.
-fn with_a_value_of_unknown_origin() -> Fixture {
+/// A project without a binding whose automatic account already holds a value somebody put there
+/// (another tool, an earlier run). It is not known and not shown, and it is the person's to replace.
+fn with_an_old_value() -> Fixture {
     let fixture = Fixture::new();
     let (_, account) = planned(&fixture);
     fixture
@@ -394,123 +356,225 @@ fn with_a_value_of_unknown_origin() -> Fixture {
         .entries
         .lock()
         .unwrap()
-        .insert(account, "someone-elses-value".into());
+        .insert(account, OLD_VALUE.into());
     fixture
 }
 
-// Given: a value of unknown origin under the account the core would name
-// When: a token is stored (Discord vouches for it)
-// Then: the value is neither overwritten nor deleted, and the refusal says what to do
+const OLD_VALUE: &str = "old-value-from-somewhere-else";
+
+// Given: an old value under the account the core names, whatever its origin
+// When: a new token (Discord vouches for it) is stored
+// Then: it replaces the old value; the old value is not read and never goes to Discord
 #[tokio::test]
-async fn a_store_does_not_overwrite_a_value_of_unknown_origin() {
-    let fixture = with_a_value_of_unknown_origin();
+async fn a_store_replaces_an_old_value_without_reading_it() {
+    let fixture = with_an_old_value();
     let (proof, _lease) = local_proof();
     let (_, account) = planned(&fixture);
-    let error = fixture
+    fixture
         .editor
-        .store(&fixture.root(), secret(TOKEN), &proof)
+        .store(&fixture.root(), secret(TOKEN), &[], &proof)
         .await
-        .unwrap_err();
-    assert_eq!(error, EditorError::AccountUnknown);
-    assert!(error.message().contains("OS's own keyring tool"));
-    assert_eq!(
-        fixture.keyring.value(&account).as_deref(),
-        Some("someone-elses-value")
-    );
-    assert_eq!(fixture.keyring.writes(), 0);
-    let target = fixture.editor.target(&fixture.root()).unwrap();
-    assert!(
-        fixture.editor.foreign(&target),
-        "the form is told not to offer it"
-    );
+        .unwrap();
+    assert_eq!(fixture.keyring.value(&account).as_deref(), Some(TOKEN));
+    assert_eq!(fixture.keyring.gets.load(Ordering::SeqCst), 0, "not read");
+    assert_eq!(*fixture.identity.seen.lock().unwrap(), [TOKEN]);
 }
 
-// Given: a value of unknown origin under the account the core would name
-// When: the person asks to remove it
-// Then: it stays
+// Given: an old value under the account the core names
+// When: the person removes it (the form asked first)
+// Then: it is deleted, without being read or sent anywhere
 #[tokio::test]
-async fn a_removal_does_not_delete_a_value_of_unknown_origin() {
-    let fixture = with_a_value_of_unknown_origin();
+async fn a_removal_deletes_an_old_value_without_reading_it() {
+    let fixture = with_an_old_value();
     let (proof, _lease) = local_proof();
     let (_, account) = planned(&fixture);
-    assert_eq!(
-        fixture
-            .editor
-            .remove(&fixture.root(), &account, &proof)
-            .await
-            .unwrap_err(),
-        EditorError::AccountUnknown
-    );
-    assert_eq!(
-        fixture.keyring.value(&account).as_deref(),
-        Some("someone-elses-value")
-    );
-    assert_eq!(fixture.keyring.writes(), 0);
+    fixture
+        .editor
+        .remove(&fixture.root(), &account, &[], &proof)
+        .await
+        .unwrap();
+    assert_eq!(fixture.keyring.value(&account), None);
+    assert_eq!(fixture.keyring.gets.load(Ordering::SeqCst), 0, "not read");
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
 }
 
-// Given: a value of unknown origin under the account the core would name
-// When: the bot of a first save is resolved
-// Then: the value is not sent to Discord and not parsed
+// Given: a value under the account (any origin)
+// When: the keyring is checked, and the bot of a first save is resolved
+// Then: the check reads and drops it, changes nothing and sends nothing; a first save names the
+//       bot of what is stored (that is the token the person stored for it)
 #[tokio::test]
-async fn a_first_save_does_not_send_a_value_of_unknown_origin_to_discord() {
-    let fixture = with_a_value_of_unknown_origin();
+async fn a_check_only_looks_and_a_first_save_uses_what_is_stored() {
+    let fixture = Fixture::new();
     let (proof, _lease) = local_proof();
+    let (_, account) = planned(&fixture);
+    fixture
+        .keyring
+        .entries
+        .lock()
+        .unwrap()
+        .insert(account, TOKEN.into());
+    fixture
+        .editor
+        .refresh(&fixture.root(), &proof)
+        .await
+        .unwrap();
+    assert_eq!(fixture.keyring.writes(), 0);
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
     let target = fixture.editor.target(&fixture.root()).unwrap();
-    assert_eq!(
-        fixture
-            .editor
-            .resolve_bot(&target, &proof)
-            .await
-            .unwrap_err(),
-        EditorError::AccountUnknown
-    );
-    assert_eq!(fixture.identity.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.keyring.writes(), 0);
+    assert_eq!(fixture.editor.state(&target), DiscordTokenState::Present);
+    let bot = fixture.editor.resolve_bot(&target, &proof).await.unwrap();
+    assert_eq!(bot.to_string(), BOT);
+    assert_eq!(*fixture.identity.seen.lock().unwrap(), [TOKEN]);
 }
 
-// Given: a value of unknown origin under the account the core would name
-// When: the state is refreshed
-// Then: the form is told to offer nothing for it, and nothing is written or sent
+// Given: a value replaced, then removed, then checked
+// When: the old value is gone (also when it is removed outside evorch)
+// Then: the check says missing and a store works again, with nothing remembered about the old one
 #[tokio::test]
-async fn a_refresh_marks_a_value_of_unknown_origin_and_changes_nothing() {
-    let fixture = with_a_value_of_unknown_origin();
+async fn a_value_removed_outside_evorch_is_just_missing() {
+    let fixture = with_an_old_value();
     let (proof, _lease) = local_proof();
+    let (_, account) = planned(&fixture);
+    fixture.keyring.entries.lock().unwrap().remove(&account);
     fixture
         .editor
         .refresh(&fixture.root(), &proof)
         .await
         .unwrap();
     let target = fixture.editor.target(&fixture.root()).unwrap();
-    assert!(fixture.editor.foreign(&target));
-    assert_eq!(fixture.keyring.writes(), 0);
-    assert_eq!(fixture.identity.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.editor.state(&target), DiscordTokenState::Missing);
+    fixture
+        .editor
+        .store(&fixture.root(), secret(TOKEN), &[], &proof)
+        .await
+        .unwrap();
+    assert_eq!(fixture.keyring.value(&account).as_deref(), Some(TOKEN));
 }
 
-// Given: a value this core stored for a project, and a binding that names the account
-// When: it is replaced and removed
-// Then: both work (the slot is the project's), and the foreign mark goes
+// Given: the first save's token is read, and the account becomes shared (another binding names it)
+//        while the keyring answers
+// When: the bot of the first save is resolved
+// Then: it ends stale before Discord is asked
 #[tokio::test]
-async fn the_projects_own_value_is_replaced_and_removed() {
+async fn an_account_that_becomes_shared_while_the_keyring_answers_never_reaches_discord() {
     let fixture = Fixture::new();
     let (proof, _lease) = local_proof();
     let (_, account) = planned(&fixture);
-    fixture.identity.owns("second-token-1111", Ok(BOT));
-    for token in [TOKEN, "second-token-1111"] {
-        fixture
-            .editor
-            .store(&fixture.root(), secret(token), &proof)
-            .await
-            .unwrap();
-        assert_eq!(fixture.keyring.value(&account).as_deref(), Some(token));
-    }
     fixture
-        .editor
-        .remove(&fixture.root(), &account, &proof)
+        .keyring
+        .entries
+        .lock()
+        .unwrap()
+        .insert(account.clone(), TOKEN.into());
+    let target = fixture.editor.target(&fixture.root()).unwrap();
+    let (entered, release) = fixture.keyring.hold_next_get();
+    let editor = fixture.editor.clone();
+    let operation = tokio::spawn({
+        let proof = proof.clone();
+        async move { editor.resolve_bot(&target, &proof).await }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
         .await
         .unwrap();
-    assert_eq!(fixture.keyring.value(&account), None);
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(
+        fixture.config_file(),
+        binding_text(other.path(), "theirs", &account, BOT, "thread-2", "201"),
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(operation.await.unwrap().unwrap_err(), EditorError::Stale);
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
+}
+
+// Given: a value that is replaced with the person's confirmation of a shared account
+// When: the same operations are tried with no list, a wrong list and the right list (any order)
+// Then: only the right list changes the keyring, and a binding that goes away from the list makes
+//       the old confirmation stale
+#[tokio::test]
+async fn a_shared_account_changes_only_with_the_list_that_was_confirmed() {
+    let keyring = FakeKeyring::with("shared", OLD_VALUE);
+    let fixture = Fixture::with(keyring, FakeIdentity::knowing(TOKEN, BOT));
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(
+        fixture.config_file(),
+        format!(
+            "{}{}{}",
+            binding_text(&fixture.root(), "mine", "shared", BOT, "thread-1", "200"),
+            binding_text(a.path(), "alpha", "shared", BOT, "thread-2", "201"),
+            binding_text(b.path(), "beta", "shared", BOT, "thread-3", "202"),
+        ),
+    )
+    .unwrap();
+    let (proof, _lease) = local_proof();
     let target = fixture.editor.target(&fixture.root()).unwrap();
-    assert!(!fixture.editor.foreign(&target));
+    assert_eq!(target.shared_with, ["binding alpha", "binding beta"]);
+    let root = fixture.root();
+    for wrong in [vec![], vec!["binding alpha".to_owned()]] {
+        assert_eq!(
+            fixture
+                .editor
+                .store(&root, secret(TOKEN), &wrong, &proof)
+                .await,
+            Err(EditorError::SharedNotConfirmed)
+        );
+        assert_eq!(
+            fixture.editor.remove(&root, "shared", &wrong, &proof).await,
+            Err(EditorError::SharedNotConfirmed)
+        );
+    }
+    assert_eq!(fixture.keyring.writes(), 0);
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
+    let both = vec!["binding beta".to_owned(), "binding alpha".to_owned()];
+    fixture
+        .editor
+        .store(&root, secret(TOKEN), &both, &proof)
+        .await
+        .unwrap();
+    assert_eq!(fixture.keyring.value("shared").as_deref(), Some(TOKEN));
+    fixture
+        .editor
+        .remove(&root, "shared", &both, &proof)
+        .await
+        .unwrap();
+    assert_eq!(fixture.keyring.value("shared"), None);
+
+    // Nobody else uses it any more: a confirmation of the old list is stale, none is needed.
+    std::fs::write(
+        fixture.config_file(),
+        binding_text(&fixture.root(), "mine", "shared", BOT, "thread-1", "200"),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .editor
+            .store(&root, secret(TOKEN), &both, &proof)
+            .await,
+        Err(EditorError::SharedNotConfirmed)
+    );
+    fixture
+        .editor
+        .store(&root, secret(TOKEN), &[], &proof)
+        .await
+        .unwrap();
+}
+
+// Given: a provider that uses the account of the project's binding
+// When: the target is read
+// Then: it is listed as a provider
+#[tokio::test]
+async fn a_provider_using_the_account_is_listed_by_name() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.config_file(),
+        format!(
+            "{}[providers.openai]\ntype = \"openai-codex\"\napi_protocol = \"openai-codex-responses\"\nbase_url = \"https://chatgpt.com/backend-api/codex\"\ncredential = {{ type = \"keyring\", service = \"evorch\", account = \"my-bot\" }}\n",
+            binding_text(&fixture.root(), "mine", "my-bot", BOT, "thread-1", "200"),
+        ),
+    )
+    .unwrap();
+    let target = fixture.editor.target(&fixture.root()).unwrap();
+    assert_eq!(target.shared_with, ["provider openai"]);
 }
 
 // Given: a connection that is revoked before anything starts
@@ -524,11 +588,17 @@ async fn a_revoked_connection_starts_nothing_in_any_path() {
     lease.revoke();
     let root = fixture.root();
     assert_eq!(
-        fixture.editor.store(&root, secret(TOKEN), &proof).await,
+        fixture
+            .editor
+            .store(&root, secret(TOKEN), &[], &proof)
+            .await,
         Err(EditorError::NotLive)
     );
     assert_eq!(
-        fixture.editor.remove(&root, &target.account, &proof).await,
+        fixture
+            .editor
+            .remove(&root, &target.account, &[], &proof)
+            .await,
         Err(EditorError::NotLive)
     );
     assert_eq!(
@@ -560,29 +630,40 @@ async fn a_connection_revoked_during_the_final_read_leaves_the_old_value() {
         let (_, account) = planned(&fixture);
         fixture
             .editor
-            .store(&fixture.root(), secret(TOKEN), &proof)
+            .store(&fixture.root(), secret(TOKEN), &[], &proof)
             .await
             .unwrap();
         let sets_before = fixture.keyring.sets.load(Ordering::SeqCst);
         let asked_before = fixture.identity.calls.load(Ordering::SeqCst);
+        let reads = matches!(path, "refresh" | "resolve");
         let (entered, release) = fixture.keyring.hold_next_get();
+        if !reads {
+            fixture.keyring.hold_next_get_cancel();
+            fixture.keyring.hold_open.store(true, Ordering::SeqCst);
+        }
         let (proof, lease) = local_proof();
         let editor = fixture.editor.clone();
         let root = fixture.root();
         let target = editor.target(&root).unwrap();
         let operation = tokio::spawn(async move {
             match path {
-                "store" => editor.store(&root, secret(TOKEN), &proof).await,
-                "remove" => editor.remove(&root, &target.account, &proof).await,
+                "store" => editor.store(&root, secret(TOKEN), &[], &proof).await,
+                "remove" => editor.remove(&root, &target.account, &[], &proof).await,
                 "refresh" => editor.refresh(&root, &proof).await,
                 _ => editor.resolve_bot(&target, &proof).await.map(|_| ()),
             }
         });
-        tokio::task::spawn_blocking(move || entered.recv().unwrap())
-            .await
-            .unwrap();
-        lease.revoke();
-        release.send(()).unwrap();
+        if reads {
+            tokio::task::spawn_blocking(move || entered.recv().unwrap())
+                .await
+                .unwrap();
+            lease.revoke();
+            release.send(()).unwrap();
+        } else {
+            fixture.keyring.open_entered.notified().await;
+            lease.revoke();
+            fixture.keyring.open_release.notify_one();
+        }
         assert_eq!(
             operation.await.unwrap(),
             Err(EditorError::NotLive),
