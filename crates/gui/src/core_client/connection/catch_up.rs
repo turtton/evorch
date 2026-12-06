@@ -45,7 +45,8 @@ pub(super) fn apply(
     mut orderly: bool,
     now: std::time::Instant,
 ) -> Applied {
-    let mut rows = RowPositions::default();
+    // A lone event searches the history as it always did: indexing it costs more than it saves.
+    let mut rows = (events.len() > 1).then(RowPositions::default);
     let mut reminders = Vec::new();
     let mut events = events.into_iter();
     while let Some(event) = events.next() {
@@ -76,7 +77,7 @@ pub(super) fn apply(
             ) => Some(thread.clone()),
             _ => None,
         };
-        if state.deliver_event_with(event, Some(&mut rows)) {
+        if state.deliver_event_with(event, rows.as_mut()) {
             if let Some(thread) = reminder
                 && !reminders.contains(&thread)
             {
@@ -92,7 +93,7 @@ pub(super) fn apply(
             // on screen, as it did when each event was read on its own.
             for event in events.by_ref() {
                 orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
-                let _ = state.deliver_event_with(event, Some(&mut rows));
+                let _ = state.deliver_event_with(event, rows.as_mut());
             }
         }
         return Applied {
@@ -112,11 +113,11 @@ pub(super) fn apply(
 /// was found closed (the core's goodbye, the evidence of a restart), which the session
 /// decides nothing from any more.
 pub(super) fn apply_events(state: &mut Shared, events: Vec<EventEnvelope>) -> bool {
-    let mut rows = RowPositions::default();
+    let mut rows = (events.len() > 1).then(RowPositions::default);
     let mut orderly = false;
     for event in events {
         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
-        let _ = state.deliver_event_with(event, Some(&mut rows));
+        let _ = state.deliver_event_with(event, rows.as_mut());
     }
     orderly
 }

@@ -133,6 +133,10 @@ pub struct State {
     pub served_bytes: usize,
     /// Answer a committed-history read with one message.
     pub answer_history: bool,
+    /// Hold the answers to committed-history reads (see [`State::answer_history`]) until
+    /// [`FakeCore::release_history`]: the asker waits on a round trip the test controls.
+    pub park_history: bool,
+    pub parked_history: Vec<(usize, workbench_protocol::ids::RequestId, ReplyResult)>,
     pub items_per_page: usize,
     /// Park the page queries instead of answering them; [`FakeCore::release_snapshot_pages`]
     /// answers every parked one, late, as the core of the cut it was asked for would.
@@ -234,6 +238,8 @@ impl FakeCore {
                 served_items: 0,
                 served_bytes: 0,
                 answer_history: false,
+                park_history: false,
+                parked_history: Vec::new(),
                 items_per_page: 0,
                 park_snapshot_pages: false,
                 parked_pages: Vec::new(),
@@ -383,6 +389,18 @@ impl FakeCore {
                 result,
             });
             if let Some((_, tx, _)) = connections.iter().find(|(conn, ..)| *conn == page.conn) {
+                let _ = tx.send(encode_frame(&frame, u32::MAX).unwrap());
+            }
+        }
+    }
+
+    /// Answer every committed-history read that was parked, in the order they came.
+    pub fn release_history(&self) {
+        let parked = std::mem::take(&mut self.state().parked_history);
+        let connections = self.shared.connections.lock().unwrap();
+        for (conn, request_id, result) in parked {
+            let frame = ServerFrame::Reply(ReplyEnvelope { request_id, result });
+            if let Some((_, tx, _)) = connections.iter().find(|(c, ..)| *c == conn) {
                 let _ = tx.send(encode_frame(&frame, u32::MAX).unwrap());
             }
         }
@@ -729,17 +747,23 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 "content": {"type": "inline", "payload": {"text": format!("The newest reply of cut {}", state.subscribes.len())}},
             }))
             .unwrap();
-            Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(
-                QueryReply::Conversation(
-                    workbench_protocol::namespaces::ConversationReply::CommittedHistory(
-                        workbench_protocol::views::Page {
-                            items: vec![message],
-                            next_cursor: None,
-                            snapshot_revision: Revision(0),
-                        },
-                    ),
+            let reply = ReplyResult::Success(ReplyPayload::Query(QueryReply::Conversation(
+                workbench_protocol::namespaces::ConversationReply::CommittedHistory(
+                    workbench_protocol::views::Page {
+                        items: vec![message],
+                        next_cursor: None,
+                        snapshot_revision: Revision(0),
+                    },
                 ),
-            )))
+            )));
+            if state.park_history {
+                state
+                    .parked_history
+                    .push((conn, request.request_id.clone(), reply));
+                Reaction::Silent
+            } else {
+                Reaction::Reply(reply)
+            }
         }
         RequestBody::Control(Control::Unsubscribe { subscription_id }) => {
             Reaction::Reply(ReplyResult::Success(ReplyPayload::Unsubscribed {

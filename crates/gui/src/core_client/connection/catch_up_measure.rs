@@ -12,6 +12,7 @@
 use super::*;
 use std::time::Instant;
 use workbench_protocol::{
+    envelope::ServerFrame,
     events::EventCursor,
     ids::SubscriptionId,
     namespaces::{ConversationEvent, ExecutionEvent, LifecycleEvent, WorkspaceEvent},
@@ -146,8 +147,13 @@ fn committed(count: u64) -> Vec<EventEnvelope> {
         .collect()
 }
 
+/// What the reader counts of an event against its queue: the length of the frame payload, the
+/// `ServerFrame::Event` around the envelope included (`workbench-client/src/client.rs`,
+/// `handle_frame`).
 fn frame_bytes(event: &EventEnvelope) -> usize {
-    serde_json::to_vec(event).unwrap().len()
+    serde_json::to_vec(&ServerFrame::Event(Box::new(event.clone())))
+        .unwrap()
+        .len()
 }
 
 /// Previews of about 16 KiB, each a different valid window, up to `limit` frame bytes.
@@ -184,25 +190,48 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// Measures `apply` over `events`, one fresh state per sample, and prints one line.
-fn measure(name: &str, events: &[EventEnvelope], apply: fn(&mut Shared, Vec<EventEnvelope>)) {
+#[derive(Clone, Copy)]
+enum Path {
+    /// Before the change: each event is applied on its own, committed rows found by searching
+    /// the history.
+    Base,
+    /// The live path of the actor: `catch_up::apply` under the lock `update` takes.
+    Live,
+}
+
+/// Measures `path` over `events`, one fresh state per sample, and prints one line.
+async fn measure(name: &str, path: Path, events: &[EventEnvelope]) {
+    let (client, _core) = tests::connect().await;
+    let ctx = egui::Context::default();
     let base = base_cache();
     let bytes: usize = events.iter().map(frame_bytes).sum();
     let mut millis = Vec::with_capacity(SAMPLES);
     for round in 0..WARMUP + SAMPLES {
-        let shared = std::sync::Mutex::new(fresh(&base));
+        let shared = Arc::new(Mutex::new(fresh(&base)));
         let batch = events.to_vec();
-        let mut state = shared.lock().unwrap();
-        let started = Instant::now();
-        apply(&mut state, batch);
-        let taken = started.elapsed();
+        let mut taken = std::time::Duration::ZERO;
+        // The clock starts once the lock is held and stops before it is returned, with the
+        // values the events replaced already released.
+        update(&shared, &ctx, |state| {
+            let started = Instant::now();
+            match path {
+                Path::Base => {
+                    for event in batch {
+                        let _ = state.deliver_event(event);
+                    }
+                }
+                Path::Live => {
+                    let applied = catch_up::apply(&client, state, batch, false, started);
+                    assert!(applied.end.is_none(), "every event was applied");
+                }
+            }
+            taken = started.elapsed();
+        });
         assert_eq!(
-            state.cache.cursor(),
+            shared.lock().unwrap().cache.cursor(),
             Some(cursor(100 + events.len() as u64)),
             "every event was applied"
         );
-        // The previous values are released with the state, outside the clock.
-        drop(state);
         if round >= WARMUP {
             millis.push(taken.as_secs_f64() * 1000.0);
         }
@@ -213,8 +242,12 @@ fn measure(name: &str, events: &[EventEnvelope], apply: fn(&mut Shared, Vec<Even
     } else {
         "OVER"
     };
+    let label = match path {
+        Path::Base => "BASE",
+        Path::Live => "LIVE",
+    };
     println!(
-        "PERF-1 {name}: events={} frame_bytes={bytes} p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms ({verdict} p95<=8ms p99<=16ms)",
+        "PERF-1 {label} {name}: events={} payload_bytes={bytes} p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms ({verdict} p95<=8ms p99<=16ms)",
         events.len(),
         percentile(&millis, 0.50),
         percentile(&millis, 0.95),
@@ -223,49 +256,81 @@ fn measure(name: &str, events: &[EventEnvelope], apply: fn(&mut Shared, Vec<Even
     );
 }
 
-/// What the actor applies for a run of received events.
-fn apply(state: &mut Shared, events: Vec<EventEnvelope>) {
-    super::catch_up::apply_events(state, events);
+async fn run_case(name: &str, events: &[EventEnvelope]) {
+    measure(name, Path::Base, events).await;
+    measure(name, Path::Live, events).await;
 }
 
-fn run_case(name: &str, events: &[EventEnvelope]) {
-    measure(name, events, apply);
-}
-
-#[test]
+#[tokio::test]
 #[ignore = "measurement"]
-fn catch_up_measure_mixed_256() {
-    run_case("P256-M", &mixed(64));
+async fn catch_up_measure_mixed_256() {
+    run_case("P256-M", &mixed(64)).await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "measurement"]
-fn catch_up_measure_mixed_1024() {
-    run_case("P1024-M", &mixed(256));
+async fn catch_up_measure_mixed_1024() {
+    run_case("P1024-M", &mixed(256)).await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "measurement"]
-fn catch_up_measure_committed_256() {
-    run_case("P256-C", &committed(256));
+async fn catch_up_measure_committed_256() {
+    run_case("P256-C", &committed(256)).await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "measurement"]
-fn catch_up_measure_committed_1024() {
-    run_case("P1024-C", &committed(1024));
+async fn catch_up_measure_committed_1024() {
+    run_case("P1024-C", &committed(1024)).await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "measurement"]
-fn catch_up_measure_preview_2m() {
-    let (events, _) = previews(2 * 1024 * 1024);
-    run_case("P2M", &events);
+async fn catch_up_measure_preview_2m() {
+    run_case("P2M", &previews(2 * 1024 * 1024).0).await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "measurement"]
-fn catch_up_measure_preview_4m() {
-    let (events, _) = previews(4 * 1024 * 1024);
-    run_case("P4M", &events);
+async fn catch_up_measure_preview_4m() {
+    run_case("P4M", &previews(4 * 1024 * 1024).0).await;
+}
+
+// Given: previews packed to 2 MiB and to 4 MiB of payload, the second the reader's own limit
+// When: the core sends them all and the reader is asked for what it holds
+// Then: the reader holds every one of them (none is a slow subscriber), and the packing sums to
+//       the limit as the reader counts it: the case measured is the case the reader admits
+#[tokio::test]
+async fn the_packed_previews_are_what_the_reader_admits() {
+    for limit in [2 * 1024 * 1024, 4 * 1024 * 1024] {
+        let (events, total) = previews(limit);
+        assert!(total <= limit && limit - total < 512, "{total} of {limit}");
+        let (client, mut core) = tests::connect().await;
+        let mut stream = super::resync_tests::subscription(&client, &mut core, 1, None).await;
+        let expected = events.len();
+        for event in events {
+            core.event(event);
+        }
+        let pinging = client.ping(workbench_protocol::wire::Nonce(1));
+        let answering = async {
+            let request = core.recv_request().await.unwrap();
+            core.reply(
+                &request.request_id,
+                workbench_protocol::envelope::ReplyResult::Success(
+                    workbench_protocol::envelope::ReplyPayload::Pong {
+                        nonce: workbench_protocol::wire::Nonce(1),
+                    },
+                ),
+            );
+        };
+        tokio::join!(pinging, answering).0.unwrap();
+        let held = stream.next_ready().await.unwrap();
+        assert_eq!(held.len(), expected, "{limit}: all held by the reader");
+        assert!(
+            held.iter()
+                .all(|event| matches!(event.event, UiEvent::Conversation(_))),
+            "{limit}: no notice that the reader fell behind"
+        );
+    }
 }

@@ -8,6 +8,14 @@ use egui_kittest::kittest::{NodeT, Queryable};
 
 use super::*;
 use crate::core_client::{NOT_SENT_SYNCING, SYNC_VISIBLE_AFTER, SYNCING};
+use workbench_protocol::{
+    commands::Command,
+    events::UiEvent,
+    namespaces::{
+        WorkspaceEvent,
+        workspace::{ThreadReviewOrigin, WorkspaceCommand},
+    },
+};
 
 fn syncing_at(screen: &mut Screen, start: Instant, elapsed: Duration) {
     screen.shared.lock().unwrap().begin_resync_at(start);
@@ -279,4 +287,178 @@ fn a_shown_replacement_turns_the_change_controls_off() {
     let during = controls(&screen);
     assert_eq!(during.len(), before.len());
     assert!(during.iter().all(|(_, off)| *off), "{during:?}");
+}
+
+fn workspace_commands(actions: &[Action]) -> Vec<&WorkspaceCommand> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                request: FeatureRequest::Command(Command::Workspace(command)),
+                ..
+            }) => Some(command),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The workspace feature has to read its threads' details again.
+fn details_out_of_date(screen: &Screen) {
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+            revision: Revision(99),
+        }));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Rename,
+    ModelChoice,
+    SandboxReview,
+}
+
+impl Change {
+    fn screen(self) -> Screen {
+        use workbench_protocol::namespaces::settings::SandboxEscalationMode;
+        let size = egui::vec2(1440.0, 900.0);
+        let mut screen = match self {
+            Self::SandboxReview => {
+                return super::composer::review_screen(
+                    size,
+                    SandboxEscalationMode::Auto,
+                    Some((SandboxEscalationMode::Off, ThreadReviewOrigin::Explicit)),
+                );
+            }
+            _ => self::screen(size),
+        };
+        super::composer::offer_models("fixture/default");
+        screen.settle();
+        screen.harness.run_steps(2);
+        screen
+    }
+
+    fn make(self, screen: &mut Screen) {
+        use egui::accesskit::Role;
+        match self {
+            Self::Rename => {
+                screen
+                    .harness
+                    .get_by_label("Refactor storage writer")
+                    .click_secondary();
+                screen.harness.run_steps(2);
+                screen.harness.get_by_label("Rename…").click();
+                screen.harness.run_steps(2);
+                screen.harness.event(egui::Event::Text("!".into()));
+                screen.harness.run_steps(2);
+                screen.harness.key_press(Key::Enter);
+                screen.harness.run_steps(2);
+            }
+            Self::ModelChoice => {
+                screen.harness.get_by_label("fixture/default").click();
+                screen.harness.run_steps(2);
+                screen.harness.key_press(Key::ArrowDown);
+                screen.harness.key_press(Key::Enter);
+                screen.harness.run_steps(2);
+            }
+            Self::SandboxReview => {
+                screen
+                    .harness
+                    .get_by_label("Sandbox review: Deny, own setting for this thread")
+                    .click();
+                screen.harness.run_steps(3);
+                screen
+                    .harness
+                    .get_by_role_and_label(
+                        Role::RadioButton,
+                        "Yolo \u{2014} No review or confirmation",
+                    )
+                    .click();
+                screen.harness.run_steps(3);
+            }
+        }
+    }
+}
+
+// Given: a thread whose detail has to be read again, and a change that waits for that detail
+// When: the change is made while the cut is being replaced, the queries of the old cut are
+//       refused, the new cut is installed and its details are read
+// Then: nothing was sent meanwhile and the change was not kept: no command comes out when the
+//       detail arrives. Made on an ordinary cut, the same change is sent once the detail is read.
+#[test]
+fn a_change_decided_during_the_replacement_is_not_kept_for_the_detail() {
+    for change in [Change::Rename, Change::ModelChoice, Change::SandboxReview] {
+        let mut screen = change.screen();
+        details_out_of_date(&screen);
+        screen.harness.run_steps(2);
+        change.make(&mut screen);
+        let sent = workspace_commands_of(pump(&mut screen));
+        assert_eq!(
+            sent.len(),
+            1,
+            "{change:?}: the control sends the change once"
+        );
+
+        let mut screen = change.screen();
+        details_out_of_date(&screen);
+        screen.harness.run_steps(2);
+        syncing_at(&mut screen, Instant::now(), Duration::from_millis(50));
+        change.make(&mut screen);
+        screen.harness.run_steps(3);
+        let held: Vec<Action> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();
+        assert!(
+            workspace_commands(&held).is_empty()
+                && !held
+                    .iter()
+                    .any(|action| matches!(action, Action::Command { .. })),
+            "{change:?}: nothing changing state is queued while the cut is replaced"
+        );
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            for action in held {
+                crate::core_client::connection::refuse_in(&mut shared, action);
+            }
+        }
+        super::history_refresh::replace_with_snapshot(&screen, |_| {});
+        let after = pump(&mut screen);
+        assert!(
+            workspace_commands(&after).is_empty(),
+            "{change:?}: the change decided on the old cut is sent with the new detail"
+        );
+    }
+}
+
+fn workspace_commands_of(actions: Vec<Action>) -> Vec<WorkspaceCommand> {
+    workspace_commands(&actions).into_iter().cloned().collect()
+}
+
+/// Answers the workspace's queries as the fixture does for a few frames, whether or not a
+/// command of the workspace is left unanswered; returns the other actions.
+fn pump(screen: &mut Screen) -> Vec<Action> {
+    let mut others = Vec::new();
+    for _ in 0..8 {
+        screen.harness.run_steps(1);
+        while let Ok(action) = screen.actions.try_recv() {
+            match action {
+                Action::Feature(FeatureAction {
+                    feature: FeatureId::Workspace,
+                    tag,
+                    request: FeatureRequest::Query(Query::Workspace(query)),
+                }) if !matches!(query, WorkspaceQuery::SearchThreads(_)) => {
+                    let reply = FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))));
+                    screen
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .features
+                        .reply(FeatureId::Workspace, tag, reply);
+                }
+                other => others.push(other),
+            }
+        }
+    }
+    others
 }

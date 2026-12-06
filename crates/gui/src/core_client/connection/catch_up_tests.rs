@@ -16,7 +16,7 @@ use workbench_protocol::{
 };
 
 /// Records, in order, the titles of the thread changes the workspace feature is given.
-struct Probe(Arc<Mutex<Vec<String>>>);
+pub(super) struct Probe(pub(super) Arc<Mutex<Vec<String>>>);
 
 impl super::super::features::Feature for Probe {
     fn id(&self) -> FeatureId {
@@ -105,51 +105,9 @@ impl World {
         applied.unwrap()
     }
 
-    fn published(&self) -> Vec<Option<workbench_protocol::events::EventCursor>> {
-        self.shared.lock().unwrap().published.clone()
-    }
-
     fn titles(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
-}
-
-// Given: the reader holds old, A and B (A applied would be a state the core never showed), and a
-//        stop made on the cut meanwhile
-// When: they are applied
-// Then: one publication, at B; the features saw each once in order; the stop goes out exactly
-//       once; nothing was held back or drawn for it
-#[tokio::test]
-async fn events_the_reader_holds_are_published_once_and_a_change_is_sent_once() {
-    let mut world = world().await;
-    for (n, title) in [(1, "old"), (2, "A"), (3, "B")] {
-        world.core.event(changed(CUT + n, title));
-    }
-    world.received().await;
-    let events = world.stream.next_ready().await.unwrap();
-    assert_eq!(events.len(), 3);
-
-    let before = world.published().len();
-    let applied = world.apply(events, false);
-    assert!(applied.end.is_none());
-    assert_eq!(
-        world.published()[before..],
-        [Some(cursor(CUT + 3))],
-        "a frame can see the cut before old or after B, never between"
-    );
-    assert_eq!(world.titles(), ["old", "A", "B"]);
-    assert!(!world.shared.lock().unwrap().syncing());
-
-    let sent = commands_sent_by_stop(
-        &world.client,
-        &mut world.core,
-        &world.stream,
-        &world.shared,
-        &world.ctx,
-        "first-0",
-    )
-    .await;
-    assert_eq!(sent, [stop_command("first-0")], "sent once");
 }
 
 // Given: one event ready, and then none
@@ -162,12 +120,14 @@ async fn a_single_ready_event_is_not_held_for_more() {
     world.received().await;
     let events = world.stream.next_ready().await.unwrap();
     assert_eq!(events.len(), 1);
-    assert!(
-        tokio::time::timeout(std::time::Duration::ZERO, world.stream.next_ready())
-            .await
-            .is_err(),
-        "nothing more is ready, and the read does not end"
-    );
+    let pending = {
+        let mut next = std::pin::pin!(world.stream.next_ready());
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(next.as_mut(), cx).is_pending())
+        })
+        .await
+    };
+    assert!(pending, "nothing more is ready, and the read does not end");
     world.apply(events, false);
     assert_eq!(world.titles(), ["alone"]);
 }

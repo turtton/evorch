@@ -4,6 +4,8 @@
 mod catch_up;
 #[cfg(test)]
 mod catch_up_measure;
+#[cfg(all(test, target_os = "linux"))]
+mod catch_up_serve_tests;
 #[cfg(test)]
 mod catch_up_tests;
 mod data;
@@ -2170,6 +2172,12 @@ pub(super) fn refuse_in(s: &mut Shared, action: Action) {
                 "disconnected",
             ),
             Action::Feature(action) => {
+                // A read keeps its wording: only what the person did is "not sent".
+                let reason = if matches!(action.request, FeatureRequest::Command(_)) {
+                    reason
+                } else {
+                    "disconnected"
+                };
                 s.features.refuse(&action, reason);
             }
             Action::Html(

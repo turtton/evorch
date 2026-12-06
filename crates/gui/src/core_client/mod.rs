@@ -1968,6 +1968,13 @@ fn apply_effect(
                 };
                 enqueue(actions, shared, action);
             }
+            shell::Effect::ModelChoice(..) | shell::Effect::SandboxReview { .. }
+                if shared.syncing() =>
+            {
+                // A choice for the thread waits for its detail, so it would be sent after the
+                // replacement: refused here, before it is recorded as asked.
+                shared.status = NOT_SENT_SYNCING.into();
+            }
             shell::Effect::ModelChoice(thread, choice) => {
                 if let Some(workspace) = shared.features.workspace_mut() {
                     workspace.ask(

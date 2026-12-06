@@ -1760,14 +1760,22 @@ impl Feature for WorkspaceFeature {
         if let Some((name, path)) = register {
             self.register_project(&name, &path);
         }
-        for (project, intent) in project {
-            self.ask_project(&project, intent);
-        }
-        for (thread, intent) in asks {
-            self.ask(&thread, intent);
-        }
-        for (project, trust) in trust {
-            self.ask_trust(&project, trust);
+        if crate::core_client::reads_held(ui.ctx()) {
+            // A change decided on the cut that is being replaced is not recorded: the detail it
+            // waits for would send it after the replacement.
+            if !(asks.is_empty() && project.is_empty() && trust.is_empty()) {
+                self.notice = Some(crate::core_client::NOT_SENT_SYNCING.into());
+            }
+        } else {
+            for (project, intent) in project {
+                self.ask_project(&project, intent);
+            }
+            for (thread, intent) in asks {
+                self.ask(&thread, intent);
+            }
+            for (project, trust) in trust {
+                self.ask_trust(&project, trust);
+            }
         }
         for navigation in navigations {
             ctx.navigate(navigation);

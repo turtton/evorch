@@ -338,7 +338,7 @@ pub fn show(
     root: Option<&RunId>,
     effects: &mut Vec<Effect>,
 ) {
-    pane.submit_intakes(ui.ctx(), io.sending, effects);
+    pane.submit_intakes(ui.ctx(), (io.sending, io.syncing), effects);
     pane_root(ui, "Conversation", |ui| {
         let (Some(project), Some(thread)) = (selection.project.clone(), selection.thread.clone())
         else {
@@ -1152,7 +1152,10 @@ fn approval_card(
                         );
                     }
                     if ui
-                        .add(ghost(icons::with_icon(icons::EYE, "Show full input")))
+                        .add_enabled(
+                            !crate::core_client::reads_held(ui.ctx()),
+                            ghost(icons::with_icon(icons::EYE, "Show full input")),
+                        )
                         .clicked()
                     {
                         effects.push(Effect::send(Action::ApprovalInput(approval.clone())));

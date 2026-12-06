@@ -130,14 +130,22 @@ impl ConversationPane {
     }
 
     /// Files arriving while the thread's message is being sent are refused: the core's
-    /// reply clears the thread's pending files, so they would be lost.
+    /// reply clears the thread's pending files, so they would be lost. So are those that
+    /// arrive while the cut on screen is being replaced: reading them would end in an upload
+    /// after the replacement that nobody asked for then.
     pub(super) fn submit_intakes(
         &mut self,
         ctx: &egui::Context,
-        sending: &std::collections::BTreeSet<String>,
+        (sending, syncing): (&std::collections::BTreeSet<String>, bool),
         effects: &mut Vec<Effect>,
     ) {
         for (project, thread, intake) in std::mem::take(&mut self.intakes) {
+            if syncing {
+                effects.push(Effect::Status(
+                    crate::core_client::NOT_SENT_SYNCING.to_owned(),
+                ));
+                continue;
+            }
             if sending.contains(thread.as_str()) {
                 effects.push(Effect::Status(
                     crate::core_client::WAIT_FOR_SEND_TO_ATTACH.to_owned(),
@@ -265,8 +273,12 @@ pub(super) fn composer(
                     })
                 {
                     if io.cache.threads.contains_key(thread.as_str()) {
-                        pane.model_saving = true;
-                        effects.push(Effect::ModelChoice(thread.clone(), choice));
+                        if io.syncing {
+                            pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
+                        } else {
+                            pane.model_saving = true;
+                            effects.push(Effect::ModelChoice(thread.clone(), choice));
+                        }
                     } else {
                         pane.draft_model_choices
                             .insert(thread.to_string(), choice.clone());
@@ -296,7 +308,14 @@ pub(super) fn composer(
                 let row = egui::vec2(ui.available_width(), wanted);
                 let bottom_up = egui::Layout::left_to_right(egui::Align::BOTTOM);
                 ui.allocate_ui_with_layout(row, bottom_up, |ui| {
-                    attach_button(ui, pane, (io.sending, io.sync_shown), project, thread, effects);
+                    attach_button(
+                        ui,
+                        pane,
+                        (io.sending, io.sync_shown, io.syncing),
+                        project,
+                        thread,
+                        effects,
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                         let draft_text = io
                             .drafts
@@ -556,7 +575,7 @@ fn selectors(
 fn attach_button(
     ui: &mut Ui,
     pane: &mut ConversationPane,
-    (sending, sync_shown): (&std::collections::BTreeSet<String>, bool),
+    (sending, sync_shown, syncing): (&std::collections::BTreeSet<String>, bool, bool),
     project: &ProjectId,
     thread: &ThreadId,
     effects: &mut Vec<Effect>,
@@ -576,7 +595,7 @@ fn attach_button(
     if picked {
         pane.intakes
             .push((project.clone(), thread.clone(), Intake::ChooseFiles));
-        pane.submit_intakes(ui.ctx(), sending, effects);
+        pane.submit_intakes(ui.ctx(), (sending, syncing), effects);
     }
 }
 
@@ -788,6 +807,7 @@ fn submit(
                 let Some(review) = super::review::creation(pane, thread) else {
                     super::review::wait_for_default(
                         pane,
+                        io.syncing,
                         thread,
                         draft.revision,
                         attachments,
@@ -838,6 +858,7 @@ fn submit(
             let Some(review) = super::review::inherited(pane) else {
                 super::review::wait_for_default(
                     pane,
+                    io.syncing,
                     thread,
                     draft.revision,
                     attachments,
@@ -891,7 +912,15 @@ fn submit(
         None
     } else {
         let Some(review) = super::review::creation(pane, thread) else {
-            super::review::wait_for_default(pane, thread, draft.revision, attachments, role, false);
+            super::review::wait_for_default(
+                pane,
+                io.syncing,
+                thread,
+                draft.revision,
+                attachments,
+                role,
+                false,
+            );
             return false;
         };
         Some(review)
