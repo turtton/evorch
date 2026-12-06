@@ -572,9 +572,7 @@ pub(crate) async fn run_agent(
     let completed_turn_end = restored.as_ref().and_then(|restored| {
         (history_only && restored.turn_completed).then_some(restored.messages.len())
     });
-    let restored_turn_observed = restored
-        .as_ref()
-        .is_some_and(|state| state.idle_turn_observed);
+    let restored_turn_observed = matches!(&restored, Some(state) if state.idle_turn_observed);
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
     let restored_host_inputs = restored
