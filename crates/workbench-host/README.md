@@ -275,6 +275,10 @@ mutex and must not wait. So every read is an *operation* (ADR 0045):
    other reader of a run's messages, so it is read with `AgentRuntime::run_context_view`,
    which takes the runtime store's shared connection for the length of that read. It
    only reads, but it is not a separate read-only connection.
+   The Context Preview (`get_context_preview`, `get_context_section`) is the other:
+   it composes the base context in memory from the settings and files the runtime already
+   holds, and opens the ledger read-only only to check that a named thread belongs to the
+   previewed project.
 2. When the operation settles, the area publishes `<area>_operation_changed`.
    The client asks the same request again under the same id; the core answers
    from the operation it kept, now `Ready` with the data (`ReadOutcome<T>`), or
@@ -332,8 +336,12 @@ are untouched.
 ### Not in PR 13
 
 - Update commands and their DTOs (PR 14 memory / improvement, PR 17c evaluation).
-- A run's message bodies and the Context Preview (`preview_base_context`); only
-  summaries are carried.
+- A run's message bodies and the Context Preview were not carried by PR 13; only
+  summaries were. They are now `get_context_message` and `get_context_preview` /
+  `get_context_section`. The preview is composed by
+  `AgentRuntime::preview_base_context_read_only`, which starts no run, calls no model,
+  loads no catalog or credential and creates no directory, and a section's text is read
+  apart, masked and cut to the reply bound, bound to the preview it was chosen from.
 - The replay body of an evaluation member (only whether it exists).
 - The evaluation launch monitor is not wired, so the process state of a member the
   core launched itself reads from its files and may stay `Unverified`.

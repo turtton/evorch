@@ -36,6 +36,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+mod context_preview;
+pub use context_preview::*;
 mod quota;
 pub use quota::*;
 mod system_stats;
@@ -63,6 +65,8 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_usage_summary",
     "get_run_context",
     "get_context_message",
+    "get_context_preview",
+    "get_context_section",
     "get_diagnostics_operation",
     "get_thread_usage",
     "get_run_usage",
@@ -543,6 +547,8 @@ pub enum DiagnosticsQuery {
     GetUsageSummary(GetUsageSummary),
     GetRunContext(GetRunContext),
     GetContextMessage(GetContextMessage),
+    GetContextPreview(GetContextPreview),
+    GetContextSection(GetContextSection),
     GetDiagnosticsOperation(OperationTarget),
     GetThreadUsage(GetThreadUsage),
     GetRunUsage(GetRunUsage),
@@ -573,6 +579,11 @@ impl DiagnosticsQuery {
             | Self::GetProviderQuotas(_) => Ok(()),
             Self::GetRunContext(query) => query.page.validate(),
             Self::GetContextMessage(query) => check_snapshot_ref(&query.snapshot_ref),
+            Self::GetContextPreview(query) => query.spec.validate(),
+            Self::GetContextSection(query) => {
+                query.spec.validate()?;
+                check_snapshot_ref(&query.snapshot_ref)
+            }
         }
     }
 }
@@ -590,6 +601,8 @@ pub enum DiagnosticsReply {
     Usage(Box<ReadOutcome<UsageSummary>>),
     Context(Box<ReadOutcome<RunContext>>),
     ContextMessage(Box<ReadOutcome<ContextMessageBody>>),
+    ContextPreview(Box<ReadOutcome<ContextPreview>>),
+    ContextSection(Box<ReadOutcome<ContextSectionBody>>),
     Operation(OperationView),
     ThreadUsage(Box<ReadOutcome<ThreadUsage>>),
     RunUsage(Box<ReadOutcome<RunUsage>>),
@@ -607,6 +620,8 @@ impl DiagnosticsReply {
             Self::Usage(outcome) => outcome.validate_with(UsageSummary::validate),
             Self::Context(outcome) => outcome.validate_with(RunContext::validate),
             Self::ContextMessage(outcome) => outcome.validate_with(ContextMessageBody::validate),
+            Self::ContextPreview(outcome) => outcome.validate_with(ContextPreview::validate),
+            Self::ContextSection(outcome) => outcome.validate_with(ContextSectionBody::validate),
             Self::Operation(view) => view.validate(),
             Self::ThreadUsage(outcome) => outcome.validate_with(|_| Ok(())),
             Self::RunUsage(outcome) => outcome.validate_with(RunUsage::validate),

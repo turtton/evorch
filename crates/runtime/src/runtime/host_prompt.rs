@@ -93,14 +93,14 @@ impl AgentRuntime {
     /// Discovered fresh without touching any run's registry or catalog.
     fn host_skill_registry(&self, project_root: Option<&Path>) -> Option<Arc<SkillRegistry>> {
         let active = self.shared.active_project_root();
-        let project = project_root
+        let scope = project_root
             .map(Path::to_path_buf)
             .or(active)
-            .map(|root| self.shared.project(&root));
+            .map(|root| self.shared.skill_scope(&root));
         match self.shared.skill_source.get() {
             Some(source) => Some(source.registry_for(
-                project.as_ref().map(|project| project.root.as_path()),
-                project.as_ref().is_none_or(|project| project.repo_skills),
+                scope.as_ref().map(|(root, _)| root.as_path()),
+                scope.as_ref().is_none_or(|(_, repo_skills)| *repo_skills),
             )),
             None => self.shared.skills.get().cloned(),
         }

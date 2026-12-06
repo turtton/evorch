@@ -1016,6 +1016,13 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
     {
         open(effects, FeatureId::Diagnostics);
     }
+    if shown(FeatureId::Diagnostics)
+        && menu_item(ui, icons::STACK, "Agent context", Some("Preview"))
+    {
+        effects.push(Effect::OpenContext(
+            super::features::diagnostics::ContextTarget::Preview,
+        ));
+    }
     if shown(FeatureId::Evaluation)
         && menu_item(ui, feature_icon(FeatureId::Evaluation), "Evaluations", None)
     {

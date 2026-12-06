@@ -471,9 +471,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 29 added the diagnostics query `get_context_message` and `RunContextOverview::snapshot_ref`,
 // which a version 28 client (it denies unknown fields) cannot decode, so a version 29 client refuses a
 // version 28 core at the handshake.
+// Version 30 added the diagnostics queries `get_context_preview` and `get_context_section`, which a
+// version 29 client (it denies unknown fields) cannot decode, so a version 30 client refuses a
+// version 29 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(29));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(30));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -504,6 +507,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(26),
         ProtocolVersion(27),
         ProtocolVersion(28),
+        ProtocolVersion(29),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

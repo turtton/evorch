@@ -623,11 +623,17 @@ fn root_from(base: Option<&OsStr>, euid: u32) -> io::Result<PathBuf> {
     Ok(base.join(format!("evorch-output-{euid}")))
 }
 
+/// Where [`output_root`] is, without creating it or starting its cleanup: for a screen that
+/// only names the path.
+pub fn output_root_path() -> io::Result<PathBuf> {
+    let base = std::env::var_os("EVORCH_OUTPUT_DIR");
+    root_from(base.as_deref(), rustix::process::geteuid().as_raw())
+}
+
 /// Host path mounted read-only into the command sandbox. Never uses TMPDIR.
 /// EVORCH_OUTPUT_DIR overrides the /var/tmp base directory when nonempty.
 pub fn output_root() -> io::Result<PathBuf> {
-    let base = std::env::var_os("EVORCH_OUTPUT_DIR");
-    let root = root_from(base.as_deref(), rustix::process::geteuid().as_raw())?;
+    let root = output_root_path()?;
     std::fs::create_dir_all(
         root.parent()
             .expect("output root has an absolute base directory"),

@@ -21,6 +21,7 @@
 use super::{AreaHandles, AreaTasks, ProjectionSource};
 use crate::bootstrap::BootstrapError;
 use crate::queries::{Pager, error, storage_error};
+pub use context_preview::PreviewTarget;
 use current_price::CurrentPricer;
 use providers::{ContentBlock, Message, Role as MessageRole};
 use read_ops::{ReadOps, digest_of, first_line, page_of};
@@ -38,18 +39,19 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::diagnostics::{
-        ContextCompaction, ContextMessage, ContextMessageBody, ContextMessageRole, ContextSegment,
-        ContextWindow, ContextWindowSource, CurrentCost, DiagnosticsEvent, GetContextMessage,
-        GetLiveUsage, GetRunContext, GetRunUsage, GetThreadUsage, GetUsageAnalysis,
-        GetUsageRequests, GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS,
-        MAX_CONTEXT_SUMMARY_BYTES, MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS,
-        ReadOutcome, RunContext, RunContextOverview, RunUsage, ThreadUsage, UsageAnalysis,
-        UsageDay, UsageFilter, UsageModel, UsageRange, UsageRequestPage, UsageSummary, UsageTotals,
-        day_label, day_number,
+        ContextCompaction, ContextMessage, ContextMessageBody, ContextMessageRole, ContextPreview,
+        ContextSectionBody, ContextSegment, ContextWindow, ContextWindowSource, CurrentCost,
+        DiagnosticsEvent, GetContextMessage, GetContextPreview, GetContextSection, GetLiveUsage,
+        GetRunContext, GetRunUsage, GetThreadUsage, GetUsageAnalysis, GetUsageRequests,
+        GetUsageSummary, LiveUsage, MAX_CONTEXT_SEGMENTS, MAX_CONTEXT_SUMMARY_BYTES,
+        MAX_CONTEXT_TOOLS, MAX_USAGE_DAYS, MAX_USAGE_MODELS, ReadOutcome, RunContext,
+        RunContextOverview, RunUsage, ThreadUsage, UsageAnalysis, UsageDay, UsageFilter,
+        UsageModel, UsageRange, UsageRequestPage, UsageSummary, UsageTotals, day_label, day_number,
     },
     operation::OperationView,
 };
 
+mod context_preview;
 mod current_price;
 mod live;
 mod message_body;
@@ -73,6 +75,8 @@ pub enum DiagnosticsRead {
         messages: Vec<ContextMessage>,
     },
     ContextMessage(Box<ContextMessageBody>),
+    ContextPreview(Box<ContextPreview>),
+    ContextSection(Box<ContextSectionBody>),
     ThreadUsage(Box<ThreadUsage>),
     RunUsage(Box<RunUsage>),
     LiveUsage(Box<LiveUsage>),
@@ -531,6 +535,74 @@ impl DiagnosticsArea {
             operation: snapshot.view,
             data: match snapshot.data {
                 Some(DiagnosticsRead::ContextMessage(body)) => Some(*body),
+                _ => None,
+            },
+        })
+    }
+
+    /// Start or join the read of the Context Preview of a run shape.
+    ///
+    /// `target` is what the core resolved of the spec's project before the read began.
+    ///
+    /// # Errors
+    /// See [`ReadOps::submit`]; the read itself fails as [`context_preview::preview`] says.
+    pub fn context_preview(
+        &self,
+        request: &GetContextPreview,
+        target: PreviewTarget,
+    ) -> Result<ReadOutcome<ContextPreview>, WorkbenchError> {
+        let wired = self.wired()?.clone();
+        let spec = request.spec.clone();
+        let snapshot = self.reads.submit(
+            &request.operation_id,
+            digest_of(&("context-preview", &request.spec)),
+            move || context_preview::preview(&wired.runtime, &wired.database, &spec, &target),
+        )?;
+        Ok(ReadOutcome {
+            operation: snapshot.view,
+            data: match snapshot.data {
+                Some(DiagnosticsRead::ContextPreview(preview)) => Some(*preview),
+                _ => None,
+            },
+        })
+    }
+
+    /// Start or join the read of the text of one section of a Context Preview.
+    ///
+    /// # Errors
+    /// See [`ReadOps::submit`]; the read itself fails as `Conflict` when the preview is no
+    /// longer the one `request` names (see [`context_preview::section`]).
+    pub fn context_section(
+        &self,
+        request: &GetContextSection,
+        target: PreviewTarget,
+    ) -> Result<ReadOutcome<ContextSectionBody>, WorkbenchError> {
+        let wired = self.wired()?.clone();
+        let spec = request.spec.clone();
+        let (snapshot_ref, index) = (request.snapshot_ref.clone(), request.index);
+        let snapshot = self.reads.submit(
+            &request.operation_id,
+            digest_of(&(
+                "context-section",
+                &request.spec,
+                &request.snapshot_ref,
+                index,
+            )),
+            move || {
+                context_preview::section(
+                    &wired.runtime,
+                    &wired.database,
+                    &spec,
+                    &target,
+                    &snapshot_ref,
+                    index,
+                )
+            },
+        )?;
+        Ok(ReadOutcome {
+            operation: snapshot.view,
+            data: match snapshot.data {
+                Some(DiagnosticsRead::ContextSection(body)) => Some(*body),
                 _ => None,
             },
         })

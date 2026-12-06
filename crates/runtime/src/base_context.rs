@@ -20,7 +20,7 @@ use crate::prompt::{PromptPartKind, SystemPromptCatalogError, classify};
 use crate::rules;
 use crate::skill::{SkillLoadError, render_skills_section};
 
-pub use preview::{BaseContextReport, BaseContextRequest};
+pub use preview::{BaseContextReport, BaseContextRequest, MODEL_UNRESOLVED};
 pub use run_view::{RunContextView, RunContextWindow, RunWindowSource};
 
 const BYTES_PER_TOKEN: u64 = 4;

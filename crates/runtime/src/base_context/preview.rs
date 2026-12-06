@@ -1,6 +1,6 @@
 //! Preview of the base context a new run would receive, computed without calling a model.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agents::Role;
@@ -61,6 +61,9 @@ pub struct BaseContextReport {
     pub selected_model: String,
     pub context_window: u64,
     pub window_source: event_bus::WindowSource,
+    /// Whether `context_window` is the model's own window. A read-only preview does not load
+    /// the model catalog, so before it was loaded the window is the default and not known.
+    pub window_known: bool,
     /// Effort of the routing candidate behind `selected_model`; `None` is the provider default.
     pub reasoning_effort: Option<String>,
     /// Logical model and generation overrides; `None` for fixed models.
@@ -90,6 +93,21 @@ impl BaseContextReport {
     }
 }
 
+/// Why a read-only preview of a project whose models the host has not composed yet is refused.
+pub const MODEL_UNRESOLVED: &str =
+    "the models of this project are not resolved yet; open a conversation in the project first";
+
+/// What a preview may do that starting a run does: load the model catalog and create the
+/// thread scratch. A read-only preview does neither.
+#[derive(Clone, Copy)]
+enum Reach {
+    Resolve,
+    ReadOnly {
+        /// Whether the lookups that finish the compaction settings were already made.
+        resolved: bool,
+    },
+}
+
 impl AgentRuntime {
     /// Compose the base context a new run of `request` would receive, without starting it.
     ///
@@ -103,17 +121,76 @@ impl AgentRuntime {
         &self,
         request: BaseContextRequest,
     ) -> Result<BaseContextReport, RuntimeError> {
-        let project = request
+        let (project_root, mut shared) = self.preview_shared(&request, false)?;
+        shared.resolve_compaction().await;
+        self.compose_preview(request, project_root, &shared, Reach::Resolve)
+    }
+
+    /// [`Self::preview_base_context`] for a screen that only reads: it creates no run, calls no
+    /// model, and starts no lookup. A project whose models the host has not composed yet is
+    /// refused with [`MODEL_UNRESOLVED`], because naming its model would build providers and
+    /// read credentials. The model catalog and the providers' own limits are used
+    /// only if they were already loaded (otherwise the report says its window is not known),
+    /// no credential is read, the thread scratch is not created, and nothing is written.
+    ///
+    /// # Errors
+    /// As [`Self::preview_base_context`].
+    pub fn preview_base_context_read_only(
+        &self,
+        request: BaseContextRequest,
+    ) -> Result<BaseContextReport, RuntimeError> {
+        let (project_root, mut shared) = self.preview_shared(&request, true)?;
+        let resolved = shared
+            .model_resolution
+            .take()
+            .is_none_or(|resolution| resolution.apply_if_resolved(&mut shared.compaction));
+        self.compose_preview(request, project_root, &shared, Reach::ReadOnly { resolved })
+    }
+
+    /// The loop inputs of a run in the previewed project, and that project's root. A `read_only`
+    /// preview takes a project only if its model is already composed, and builds its skill
+    /// snapshot without touching the shared one.
+    fn preview_shared(
+        &self,
+        request: &BaseContextRequest,
+        read_only: bool,
+    ) -> Result<(Option<PathBuf>, LoopShared), RuntimeError> {
+        let root = request
             .project_root
             .clone()
-            .or_else(|| self.shared.active_project_root())
-            .map(|root| self.shared.project(&root));
-        let mut shared =
-            crate::runtime::loop_shared(&Arc::downgrade(&self.shared), project.as_deref())
-                .ok_or_else(|| RuntimeError::Model {
-                    reason: "runtime is shutting down".into(),
-                })?;
-        shared.resolve_compaction().await;
+            .or_else(|| self.shared.active_project_root());
+        let project = match root {
+            None => None,
+            Some(root) if read_only => Some(self.shared.project_if_resolved(&root).ok_or_else(
+                || RuntimeError::Model {
+                    reason: MODEL_UNRESOLVED.into(),
+                },
+            )?),
+            Some(root) => Some(self.shared.project(&root)),
+        };
+        let weak = Arc::downgrade(&self.shared);
+        let shared = if read_only {
+            crate::runtime::loop_shared_read_only(&weak, project.as_deref())
+        } else {
+            crate::runtime::loop_shared(&weak, project.as_deref())
+        }
+        .ok_or_else(|| RuntimeError::Model {
+            reason: "runtime is shutting down".into(),
+        })?;
+        Ok((project.map(|project| project.root.clone()), shared))
+    }
+
+    fn compose_preview(
+        &self,
+        request: BaseContextRequest,
+        project_root: Option<PathBuf>,
+        shared: &LoopShared,
+        reach: Reach,
+    ) -> Result<BaseContextReport, RuntimeError> {
+        let scratch = || match reach {
+            Reach::Resolve => self.thread_scratch().ok(),
+            Reach::ReadOnly { .. } => self.existing_thread_scratch(),
+        };
         let category = request.category.as_deref();
         let lane_scope = match (self.shared.run_store.get(), request.thread_id.as_deref()) {
             (Some(store), Some(thread)) => store
@@ -138,7 +215,7 @@ impl AgentRuntime {
             .with_image_generation(shared.model.image_generation_enabled());
         let mut selected_model = shared.startup_model.selected_model(request.role, category);
         let (tools, excluded_tools, has_tools) =
-            self.preview_tools(&shared, &policy, &request, &selected_model)?;
+            self.preview_tools(shared, &policy, &request, &selected_model)?;
         let selected = shared.startup_model.initial_prompt_selection(
             &crate::AgentInvocationContext {
                 run_id: "runtime-selected-model".into(),
@@ -157,19 +234,21 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .map(|root| {
-                project
-                    .as_ref()
-                    .map_or(root, |project| project.root.clone())
-            });
+            .map(|root| project_root.unwrap_or(root));
         let own_sandbox = sandbox_root.is_some();
         let thread_read_dirs = match (sandbox_root.as_deref(), request.thread_id.as_deref()) {
             (Some(root), Some(thread)) => {
-                let scratch = self
-                    .thread_scratch()
-                    .ok()
-                    .map(|scratch| scratch.thread_dir(thread));
-                self.mountable_thread_read_only_directories(thread, root, scratch.as_deref())
+                let scratch = scratch().map(|scratch| scratch.thread_dir(thread));
+                match reach {
+                    Reach::Resolve => self.mountable_thread_read_only_directories(
+                        thread,
+                        root,
+                        scratch.as_deref(),
+                    ),
+                    Reach::ReadOnly { .. } => {
+                        self.viewed_thread_read_only_directories(thread, root, scratch.as_deref())
+                    }
+                }
             }
             _ => Vec::new(),
         };
@@ -184,7 +263,7 @@ impl AgentRuntime {
             )
         });
         let mut sections = compose_system_sections(
-            &shared,
+            shared,
             &SystemInputs {
                 role: request.role,
                 lane_scope: config.lane_scope.is_some(),
@@ -214,16 +293,21 @@ impl AgentRuntime {
                 workspace_note(root),
             ));
         }
-        if own_sandbox && let Ok(scratch) = self.thread_scratch() {
-            let dir = request.thread_id.as_deref().map_or_else(
-                || scratch.parent().join("<thread>"),
-                |thread| scratch.thread_dir(thread),
-            );
-            sections.push(ContextSection::new(
-                ContextSectionKind::TemporaryFiles,
-                ContextSource::Generated,
-                crate::scratch::scratch_note(&dir),
-            ));
+        let mut scratch_missing = false;
+        if own_sandbox {
+            if let Some(scratch) = scratch() {
+                let dir = request.thread_id.as_deref().map_or_else(
+                    || scratch.parent().join("<thread>"),
+                    |thread| scratch.thread_dir(thread),
+                );
+                sections.push(ContextSection::new(
+                    ContextSectionKind::TemporaryFiles,
+                    ContextSource::Generated,
+                    crate::scratch::scratch_note(&dir),
+                ));
+            } else {
+                scratch_missing = matches!(reach, Reach::ReadOnly { .. });
+            }
         }
         if let Some(memory) = request
             .memory
@@ -241,6 +325,12 @@ impl AgentRuntime {
             &selected_model,
             shared.model.catalog_context_window(&selected_model),
         );
+        let window_known = match reach {
+            Reach::Resolve => true,
+            Reach::ReadOnly { resolved } => {
+                resolved || window_source == event_bus::WindowSource::Override
+            }
+        };
         let binding = shared.startup_model.binding_preview(request.role, category);
         let reasoning_effort = match &selected {
             Some(selected) => selected
@@ -256,18 +346,25 @@ impl AgentRuntime {
             .as_ref()
             .map(|registry| registry.available_skills())
             .unwrap_or_default();
-        let exclusions = exclusions(&ExclusionInputs {
-            shared: &shared,
+        let mut exclusions = exclusions(&ExclusionInputs {
+            shared,
             request: &request,
             active_root: active_root.as_deref(),
             available_skills: available_skills.len(),
         });
+        if scratch_missing {
+            exclusions.push(ContextExclusion {
+                item: "Temporary files".into(),
+                reason: "The thread scratch directory is not created yet, and a preview does not create it.".into(),
+            });
+        }
         Ok(BaseContextReport {
             role: request.role,
             category: request.category,
             selected_model,
             context_window,
             window_source,
+            window_known,
             reasoning_effort,
             binding,
             sections,
@@ -434,3 +531,6 @@ fn exclusions(inputs: &ExclusionInputs<'_>) -> Vec<ContextExclusion> {
     );
     out
 }
+
+#[cfg(test)]
+mod tests;

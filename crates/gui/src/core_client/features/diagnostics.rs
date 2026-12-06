@@ -43,6 +43,7 @@ mod analysis;
 mod choices;
 mod context;
 mod context_body;
+mod context_preview;
 mod filter;
 mod live;
 pub(crate) mod metrics;
@@ -71,6 +72,8 @@ enum ContextScope {
 pub enum ContextTarget {
     LatestOf(ThreadId),
     Run(RunId),
+    /// The base context a new run of a chosen shape would start with, not a run that exists.
+    Preview,
 }
 
 pub const TODAY_REFRESH: Duration = Duration::from_secs(60);
@@ -165,6 +168,7 @@ enum Pending {
     Measure {
         generation: u64,
     },
+    Preview(context_preview::AskKind),
 }
 
 pub struct DiagnosticsFeature {
@@ -221,6 +225,9 @@ pub struct DiagnosticsFeature {
     /// The role filter of the message list and the bodies opened under it.
     bodies: context_body::Bodies,
     next_cursor: Option<PageCursor>,
+    /// What the Context tab shows: a run, the Preview of one shape, or two shapes compared.
+    context_mode: context_preview::Mode,
+    preview: context_preview::PreviewState,
     context_due: bool,
     more_requested: bool,
     today_read: Read,
@@ -282,6 +289,8 @@ impl Default for DiagnosticsFeature {
             overview: None,
             messages: Vec::new(),
             bodies: context_body::Bodies::default(),
+            context_mode: context_preview::Mode::default(),
+            preview: context_preview::PreviewState::default(),
             next_cursor: None,
             context_due: false,
             more_requested: false,
@@ -962,9 +971,14 @@ impl DiagnosticsFeature {
     /// it creates no run and asks nothing of a model.
     pub fn open_context(&mut self, cache: &Cache, target: ContextTarget) {
         let run = match target {
+            ContextTarget::Preview => {
+                self.context_mode = context_preview::Mode::Preview;
+                return;
+            }
             ContextTarget::LatestOf(thread) => context::latest_run(cache, &thread),
             ContextTarget::Run(run) => Some(run),
         };
+        self.context_mode = context_preview::Mode::Run;
         // The run is the one in hand: the tab is only to be shown, and what was read of it, a
         // page of its messages the reader is on included, stays. A button pressed again is not
         // a Refresh.
@@ -979,10 +993,16 @@ impl DiagnosticsFeature {
     /// The Context tab's body: the view of the run that the Usage tab's Context view draws, from
     /// the same state, so that showing both asks the core once.
     pub(super) fn render_context_tab(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let waiting = *self.context_read.phase() == Phase::Waiting;
+        let waiting = self.context_mode == context_preview::Mode::Run
+            && *self.context_read.phase() == Phase::Waiting;
         let refresh = ui
             .horizontal_wrapped(|ui| {
                 ui.label(h3("Context"));
+                for mode in context_preview::Mode::ALL {
+                    if segment(ui, self.context_mode == mode, mode.label()) {
+                        self.context_mode = mode;
+                    }
+                }
                 let refresh = ui.button("Refresh").clicked();
                 if waiting {
                     crate::theme::widgets::spinner(ui);
@@ -990,7 +1010,30 @@ impl DiagnosticsFeature {
                 refresh
             })
             .inner;
-        self.context_view(ui, ctx, refresh, ContextScope::Detached);
+        if self.context_mode == context_preview::Mode::Run {
+            self.context_view(ui, ctx, refresh, ContextScope::Detached);
+        } else {
+            self.preview_view(ui, ctx, refresh);
+        }
+    }
+
+    /// The Preview and Compare roles of the Context tab. They ask the core only while they are
+    /// drawn, and make no run and no model request: the core composes what it would send and
+    /// describes it.
+    fn preview_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>, refresh: bool) {
+        if refresh {
+            self.preview.refresh();
+        }
+        let selection = ctx.selection();
+        let scope = context_preview::Scope {
+            project: selection.project.clone(),
+            thread: selection.thread.clone(),
+        };
+        for ask in self.preview.keep(self.context_mode, &scope) {
+            let tag = self.tag(Pending::Preview(ask.kind));
+            ctx.query(tag, ask.query);
+        }
+        self.preview.render(ui, self.context_mode, &scope);
     }
 
     fn live_body(&mut self, ui: &mut egui::Ui) {
@@ -1396,6 +1439,7 @@ impl Feature for DiagnosticsFeature {
         self.live_asked = None;
         self.live_next = None;
         self.requests.reset();
+        self.preview.reset();
         self.forget_context();
         self.context_due = self.run.is_some();
     }
@@ -1411,6 +1455,7 @@ impl Feature for DiagnosticsFeature {
                 self.analysis_read.event(view);
                 self.context_read.event(view);
                 self.bodies.event(view);
+                self.preview.event(view);
                 self.today_read.event(view);
                 self.thread_usage.read().event(view);
                 self.run_usage.event(view);
@@ -1451,6 +1496,13 @@ impl Feature for DiagnosticsFeature {
         }
         let FeatureReply::Query(result) = reply else {
             return;
+        };
+        let pending = match pending {
+            Pending::Preview(kind) => {
+                self.preview.answer(&kind, result);
+                return;
+            }
+            other => other,
         };
         let reply = match result {
             Ok(QueryReply::Diagnostics(reply)) => reply,
@@ -1503,6 +1555,7 @@ impl Feature for DiagnosticsFeature {
                     Pending::Measure { generation } => {
                         self.measure.fail(generation, error.message);
                     }
+                    Pending::Preview(_) => {}
                     Pending::Trend { generation, scoped } => {
                         if scoped {
                             self.scoped.fail(generation, error.message);

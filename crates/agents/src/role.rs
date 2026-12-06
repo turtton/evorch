@@ -162,6 +162,24 @@ impl Role {
         }
     }
 
+    /// Every role, in the order of the enum.
+    pub const ALL: [Role; 9] = [
+        Role::Orchestrator,
+        Role::Explorer,
+        Role::Worker,
+        Role::Reviewer,
+        Role::WebResearcher,
+        Role::Planner,
+        Role::Advisor,
+        Role::MultimodalLooker,
+        Role::Evaluator,
+    ];
+
+    /// The role whose [`Role::config_key`] is `key`.
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.config_key() == key)
+    }
+
     /// The key of this role in `agents.<role>` and in `tools.run_js.scopes`.
     pub const fn config_key(&self) -> &'static str {
         match self {

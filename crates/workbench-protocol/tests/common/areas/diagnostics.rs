@@ -69,6 +69,18 @@ pub fn samples() -> AreaSamples {
                 "get_context_message",
                 json!({"operation_id": "op-8", "run": "run-1", "snapshot_ref": SNAPSHOT_REF, "index": 1}),
             ),
+            query(
+                "get_context_preview",
+                json!({"operation_id": "op-9", "spec": {
+                    "role": "worker", "category": "deep", "load_skills": ["review"],
+                    "conversation": false, "child": true,
+                    "project": "project-1", "thread": "thr-1"}}),
+            ),
+            query(
+                "get_context_section",
+                json!({"operation_id": "op-10", "spec": {"role": "planner", "child": true},
+                       "snapshot_ref": SNAPSHOT_REF, "index": 2}),
+            ),
             query("get_diagnostics_operation", json!({"operation_id": "op-1"})),
             query(
                 "get_thread_usage",
@@ -154,6 +166,29 @@ pub fn samples() -> AreaSamples {
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "snapshot_ref": SNAPSHOT_REF, "index": 1, "role": "tool_result",
                     "text": {"text": "[image image/png]", "total_bytes": 17, "truncated": false}}}),
+            ),
+            reply(
+                "context_preview",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "role": "worker", "category": "deep", "selected_model": "openai/gpt",
+                    "window": {"tokens": 200000, "source": "catalog"}, "reasoning_effort": "high",
+                    "sections": [
+                        {"index": 0, "kind": "Role baseline", "source": "Bundled preset worker",
+                         "tokens": 900, "in_system_message": true, "digest": "0123456789abcdef"},
+                        {"index": 1, "kind": "Memory lessons", "source": "Generated",
+                         "tokens": 40, "in_system_message": false, "digest": "fedcba9876543210"}],
+                    "sections_omitted": 0,
+                    "tools": [{"name": "read", "tokens": 120, "digest": "00112233445566ff"}],
+                    "tools_omitted": 0,
+                    "excluded_tools": [{"item": "delegate", "reason": "Not allowed for this role"}],
+                    "exclusions": [{"item": "Task prompt", "reason": "Sent as the first user message"}],
+                    "snapshot_ref": SNAPSHOT_REF}}),
+            ),
+            reply(
+                "context_section",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "snapshot_ref": SNAPSHOT_REF, "index": 2,
+                    "text": {"text": "You plan the work.", "total_bytes": 18, "truncated": false}}}),
             ),
             reply("operation", view(json!({"type": "pending"}))),
             reply(
