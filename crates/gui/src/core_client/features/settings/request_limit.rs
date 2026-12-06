@@ -29,13 +29,16 @@ impl LimitEdit {
         if self.written {
             return false;
         }
-        match (
-            parse_request_limit(&self.text),
-            parse_request_limit(&self.opened),
-        ) {
-            (Ok(current), Ok(opened)) => current != opened,
-            _ => self.text.trim() != self.opened.trim(),
-        }
+        !same_limit(&self.text, &self.opened)
+    }
+}
+
+/// Whether two texts of the field stand for the same limit: equal as numbers when both parse
+/// (`03` is `3`), else equal as trimmed text.
+fn same_limit(a: &str, b: &str) -> bool {
+    match (parse_request_limit(a), parse_request_limit(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.trim() == b.trim(),
     }
 }
 
@@ -92,7 +95,8 @@ impl SettingsFeature {
         // Follow the snapshot while nothing typed would be lost, and once it holds what was typed
         // (or a snapshot newer than the write came).
         let clean = edit.pending.is_none() && !edit.written && !edit.dirty();
-        if clean || edit.text.trim() == current || (edit.written && edit.based_on != *revision) {
+        if clean || same_limit(&edit.text, &current) || (edit.written && edit.based_on != *revision)
+        {
             edit.opened.clone_from(&current);
             edit.text.clone_from(&current);
             edit.based_on = revision.clone();

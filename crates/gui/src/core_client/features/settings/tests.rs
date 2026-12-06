@@ -3645,12 +3645,17 @@ fn limit_save(
 
 /// Another client changed the file: this screen reads `saved` with the same providers.
 fn read_other_clients_change(screen: &mut Harness<'static, Screen>, saved: char) {
+    read_other_clients_limit(screen, saved, 3);
+}
+
+/// Another client changed the file: this screen reads `saved` with `local` capped at `limit`.
+fn read_other_clients_limit(screen: &mut Harness<'static, Screen>, saved: char, limit: u32) {
     screen.state_mut().feature.reset();
     let read = settings_asked(screen);
     assert_eq!(read.len(), 1);
     let mut openai = provider("local");
     openai.kind = ProviderKind::Openai;
-    openai.max_concurrent_requests = Some(3);
+    openai.max_concurrent_requests = Some(limit);
     answer_provider_read(screen, &read[0], saved, openai);
     screen.run_steps(2);
 }
@@ -3714,6 +3719,31 @@ fn a_limit_of_a_read_only_provider_saves_against_the_revision_it_was_opened_from
     screen.get_by_label("Save limit").click();
     let sent = asked(&mut screen);
     assert_eq!(limit_save(&sent[0]).expected_revision, revision('b'));
+}
+
+// Given: `07` typed into the limit field, and another client saving the same number as `7`
+// When: that change is read as revision `b`
+// Then: the field follows it and no warning that saving will be refused remains
+#[test]
+fn another_clients_equal_number_clears_the_outdated_warning_despite_spelling() {
+    let mut screen = loaded_with_read_only_limit();
+    type_limit(&mut screen, "07");
+    read_other_clients_limit(&mut screen, 'b', 7);
+
+    assert!(
+        screen
+            .query_all_by_label_contains("saving will be refused")
+            .next()
+            .is_none(),
+        "the snapshot already holds the typed number"
+    );
+    assert!(
+        screen
+            .query_all_by_label_contains("Reopen with the latest settings")
+            .next()
+            .is_none()
+    );
+    assert!(screen.query_all_by_value("7").next().is_some());
 }
 
 #[test]
