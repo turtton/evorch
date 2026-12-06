@@ -316,7 +316,7 @@ enum Ungrounded {
     #[error("{0}")]
     Refused(store::Refusal),
     #[error("the bundle is refused: {0}")]
-    Bundle(String),
+    Bundle(ProviderError),
     #[error("the session's copy is not the confirmed position plus the refused request: {0}")]
     Copy(store::RefusedCopyFault),
     #[error("the copy is the confirmed one: the run resumes it in place as the next member")]
@@ -412,7 +412,7 @@ fn refused_attempt_ground(
             Ok(binding)
         }
         Ok(Err(refusal)) => Err(Ungrounded::Refused(refusal)),
-        Err(error) => Err(Ungrounded::Bundle(error.to_string())),
+        Err(error) => Err(Ungrounded::Bundle(error)),
     }
 }
 
