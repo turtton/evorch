@@ -1331,6 +1331,330 @@ pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript
     }
 }
 
+/// The turn the host has not seen the end of: the position of the copy when it began, and the ID
+/// of each assistant message the host has received in it since, oldest first. Only what the host
+/// itself recorded; nothing is read back from the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OpenTurn {
+    pub base: SdkPosition,
+    pub received: Vec<String>,
+}
+
+/// Why a copy is not one a summary may follow a refused request on.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(super) enum RefusedCopyFault {
+    #[error("the transcript copy is missing")]
+    Missing,
+    #[error("the transcript copy cannot be read: {0}")]
+    Unreadable(String),
+    #[error("line {line} of the transcript copy is not valid JSON ({category:?})")]
+    NotJson {
+        line: usize,
+        category: serde_json::error::Category,
+    },
+    #[error("the copy holds fewer conversation entries than the position the host confirmed")]
+    Shorter,
+    #[error("the confirmed part of the copy is not the one the host recorded ({0:?})")]
+    ConfirmedPartDiffers(Cause),
+    #[error("line {line} of the copy after the confirmed position is damaged: {what}")]
+    Malformed { line: usize, what: Damage },
+    #[error("line {line} of the copy holds an assistant message the host did not receive")]
+    UnreceivedAssistant { line: usize },
+    #[error("line {line} of the copy is of the kind {kind}, which the host does not know")]
+    UnknownLine { line: usize, kind: String },
+}
+
+/// What is wrong with an entry of the copy after the confirmed position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum Damage {
+    #[error("no type")]
+    NoType,
+    #[error("no message object")]
+    NoMessage,
+    #[error("no role, or one other than its type")]
+    Role,
+    #[error("an assistant message without an ID, or one that is only blanks")]
+    NoId,
+    #[error("an assistant message without content")]
+    NoContent,
+    #[error(
+        "a content block that is not one an assistant message of the host holds, or lacks a field of its kind"
+    )]
+    Block,
+    #[error("a bookkeeping line that carries a message")]
+    BookkeepingMessage,
+    #[error("an API-error flag that is not a boolean")]
+    ErrorFlag,
+}
+
+/// The position of a copy that holds nothing: what a session the host started from nothing has
+/// until its first request is written.
+pub(super) fn empty_position() -> SdkPosition {
+    position_of("").unwrap_or_default()
+}
+
+/// Checks the copy of a session whose last request was refused for certain. The copy is
+/// discarded afterwards and never resumed, and the summary that follows is made from the host's
+/// record alone, so two things are checked and nothing else:
+///
+/// 1. the copy is readable and its first `base.entries` conversation entries are exactly the
+///    position the host confirmed at the end of the last completed turn (the comparison a
+///    resume makes);
+/// 2. after that position it holds no assistant message the host did not receive (`received`:
+///    the IDs of the assistant messages of the open turn), apart from the CLI's own record of
+///    an API error (an assistant entry flagged `isApiErrorMessage` that is also the synthetic
+///    message the pinned CLI writes with the flag: `model` `<synthetic>`, text blocks only).
+///
+/// What is read: every line after the last confirmed entry, into the closed set of [`read_line`]
+/// (user, assistant, the known bookkeeping kinds); a line outside it, a block outside the four
+/// an assistant message holds, or a field of the wrong type is refused, never skipped. For an
+/// assistant message that is the ID, the flag, `model` and the block kinds and their required
+/// fields, and nothing of what the blocks say.
+///
+/// What is not read: the content of a user entry (what the host sent: text, images, results,
+/// queued input), the text, signature and `is_error` of anything, and the confirmed part beyond
+/// the resume comparison. The record of an API error is known by its shape alone, so a copy
+/// altered to wear that shape is accepted; the same is true of an assistant message whose ID the
+/// host did receive but whose blocks are not those it received.
+pub(super) fn check_refused_copy(
+    config_dir: &Path,
+    session_id: &str,
+    base: &SdkPosition,
+    received: &[String],
+) -> Result<(), RefusedCopyFault> {
+    let text = match transcript_text(config_dir, session_id) {
+        Ok(text) => text,
+        Err(Transcript::Missing) => return Err(RefusedCopyFault::Missing),
+        Err(Transcript::Unreadable(why)) => return Err(RefusedCopyFault::Unreadable(why)),
+        Err(Transcript::Found(_)) => {
+            return Err(RefusedCopyFault::Unreadable(
+                "a copy was found where none was reported".to_owned(),
+            ));
+        }
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut parsed: Vec<(usize, serde_json::Value)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| RefusedCopyFault::NotJson {
+                line: index + 1,
+                category: error.classify(),
+            })?;
+        parsed.push((index, entry));
+    }
+    let is_conversation =
+        |entry: &serde_json::Value| matches!(entry["type"].as_str(), Some("user" | "assistant"));
+    let confirmed = usize::try_from(base.entries).unwrap_or(usize::MAX);
+    let conversation = parsed
+        .iter()
+        .filter(|(_, entry)| is_conversation(entry))
+        .count();
+    if conversation < confirmed {
+        return Err(RefusedCopyFault::Shorter);
+    }
+    let cut = parsed
+        .iter()
+        .filter(|(_, entry)| is_conversation(entry))
+        .nth(confirmed)
+        .map_or(lines.len(), |(index, _)| *index);
+    let prefix = position_of(&lines[..cut].join("\n")).map_err(RefusedCopyFault::Unreadable)?;
+    if &prefix != base {
+        return Err(RefusedCopyFault::ConfirmedPartDiffers(mismatch(
+            &prefix, base,
+        )));
+    }
+    // The lines after the last confirmed entry, bookkeeping and conversation alike.
+    let tail_start = confirmed
+        .checked_sub(1)
+        .and_then(|last| {
+            parsed
+                .iter()
+                .filter(|(_, entry)| is_conversation(entry))
+                .nth(last)
+        })
+        .map_or(0, |(index, _)| index + 1);
+    for (index, entry) in parsed.iter().filter(|(index, _)| *index >= tail_start) {
+        let line = index + 1;
+        match read_line(entry) {
+            Ok(Line::Bookkeeping | Line::User) => {}
+            Ok(Line::Assistant { id, api_error }) => {
+                if !api_error && !received.iter().any(|held| held == id) {
+                    return Err(RefusedCopyFault::UnreceivedAssistant { line });
+                }
+            }
+            Err(LineFault::Damaged(what)) => {
+                return Err(RefusedCopyFault::Malformed { line, what });
+            }
+            Err(LineFault::UnknownKind(kind)) => {
+                return Err(RefusedCopyFault::UnknownLine { line, kind });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `type`s of the lines the pinned CLI (2.1.329) writes besides the conversation, as seen in
+/// the copies of the offline runs: none of them carries a `message` of its own, except
+/// `api-request-blob`, which carries the request body it recorded. Any other kind is not one the
+/// host knows how to read, and is refused (a different CLI may write more: the pin is checked by
+/// a test, so that an update asks for this list to be looked at again).
+const BOOKKEEPING: [&str; 8] = [
+    "queue-operation",
+    "atis-latch",
+    "last-prompt",
+    "tools-used",
+    "attachment",
+    "api-request",
+    "api-request-shape",
+    "api-request-blob",
+];
+
+/// What a line of the copy after the confirmed position is, as far as the check needs.
+enum Line<'a> {
+    Bookkeeping,
+    /// A user entry. Its content (text, images, results, queued input) is not read.
+    User,
+    /// An assistant entry: its message ID, and whether it is the CLI's own record of an API error.
+    Assistant {
+        id: &'a str,
+        api_error: bool,
+    },
+}
+
+/// Why a line is not one of the [`Line`]s.
+enum LineFault {
+    Damaged(Damage),
+    /// A `type` the host does not know, shown only if it is short and plain.
+    UnknownKind(String),
+}
+
+/// The block kinds an assistant message of the host holds (`convert::step_from_completed`), each
+/// with the fields `convert::block_key` reads. Nothing else is an assistant block.
+enum Block {
+    Text(String),
+    Thinking,
+    RedactedThinking,
+    ToolUse,
+}
+
+fn read_block(block: &serde_json::Value) -> Result<Block, Damage> {
+    let text_of = |field: &str| block[field].as_str();
+    let named = |field: &str| text_of(field).filter(|value| !value.trim().is_empty());
+    match block["type"].as_str() {
+        Some("text") => text_of("text")
+            .map(|text| Block::Text(text.to_owned()))
+            .ok_or(Damage::Block),
+        Some("thinking") => text_of("thinking")
+            .map(|_| Block::Thinking)
+            .ok_or(Damage::Block),
+        Some("redacted_thinking") => named("data")
+            .map(|_| Block::RedactedThinking)
+            .ok_or(Damage::Block),
+        Some("tool_use") => {
+            (named("id").is_some() && named("name").is_some() && block["input"].is_object())
+                .then_some(Block::ToolUse)
+                .ok_or(Damage::Block)
+        }
+        _ => Err(Damage::Block),
+    }
+}
+
+/// A `type` for the reason a line is refused: short, letters, digits, `-` and `_` only.
+fn shown_kind(kind: &str) -> String {
+    let plain = !kind.is_empty()
+        && kind.len() <= 40
+        && kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if plain { kind } else { "(not shown)" }.to_owned()
+}
+
+/// Reads one line of the tail into the closed set of [`Line`]s; anything outside it is an error,
+/// never skipped:
+///
+/// - a line is an object whose `type` is text;
+/// - `user`: `message` is an object whose `role` is `user`;
+/// - `assistant`: `message` is an object whose `role` is `assistant`, whose `id` is not blank
+///   and whose `content` is a non-empty array of [`Block`]s, and `isApiErrorMessage` is absent or
+///   a boolean; it is the CLI's record of an API error only if the flag is true, `model` is
+///   `<synthetic>` and every block is a text that is not blank;
+/// - one of the [`BOOKKEEPING`] kinds: no `message` at the top level, except `api-request-blob`,
+///   whose `message`, if there is one, is an object with the role `user` or `assistant`;
+/// - any other `type`: refused with its name.
+fn read_line(entry: &serde_json::Value) -> Result<Line<'_>, LineFault> {
+    let damaged = |what| Err(LineFault::Damaged(what));
+    if !entry.is_object() {
+        return damaged(Damage::NoType);
+    }
+    let Some(kind) = entry["type"].as_str() else {
+        return damaged(Damage::NoType);
+    };
+    let message = entry.get("message");
+    let object = || {
+        message
+            .filter(|message| message.is_object())
+            .ok_or(LineFault::Damaged(Damage::NoMessage))
+    };
+    match kind {
+        "user" => {
+            let message = object()?;
+            if message["role"] != "user" {
+                return damaged(Damage::Role);
+            }
+            Ok(Line::User)
+        }
+        "assistant" => {
+            let message = object()?;
+            if message["role"] != "assistant" {
+                return damaged(Damage::Role);
+            }
+            let Some(id) = message["id"].as_str().filter(|id| !id.trim().is_empty()) else {
+                return damaged(Damage::NoId);
+            };
+            let Some(content) = message["content"]
+                .as_array()
+                .filter(|content| !content.is_empty())
+            else {
+                return damaged(Damage::NoContent);
+            };
+            let blocks = content
+                .iter()
+                .map(read_block)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(LineFault::Damaged)?;
+            let flagged = match entry.get("isApiErrorMessage") {
+                None => false,
+                Some(serde_json::Value::Bool(flag)) => *flag,
+                Some(_) => return damaged(Damage::ErrorFlag),
+            };
+            let api_error = flagged
+                && message["model"] == "<synthetic>"
+                && blocks
+                    .iter()
+                    .all(|block| matches!(block, Block::Text(text) if !text.trim().is_empty()));
+            Ok(Line::Assistant { id, api_error })
+        }
+        "api-request-blob" => {
+            if message.is_some()
+                && !matches!(object()?["role"].as_str(), Some("user" | "assistant"))
+            {
+                return damaged(Damage::Role);
+            }
+            Ok(Line::Bookkeeping)
+        }
+        known if BOOKKEEPING.contains(&known) => {
+            if message.is_some() {
+                return damaged(Damage::BookkeepingMessage);
+            }
+            Ok(Line::Bookkeeping)
+        }
+        unknown => Err(LineFault::UnknownKind(shown_kind(unknown))),
+    }
+}
+
 /// The position of the transcript copy, if it holds the whole of the assistant message
 /// `message_id` (the response the host just confirmed) as its last one. One assistant message
 /// is written as several lines, one per content block, so the ID of the last line alone does
@@ -3502,5 +3826,842 @@ mod tests {
         let read = read.transition.unwrap();
         assert_eq!(read.member, None);
         assert_eq!(read.new_model, None);
+    }
+
+    const REFUSED_INPUT: &str =
+        r#"{"type":"user","uuid":"u3","message":{"role":"user","content":"refused input"}}"#;
+    const IMAGE_INPUT: &str = r#"{"type":"user","uuid":"u3","message":{"role":"user","content":[{"type":"text","text":"see"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}}"#;
+    const QUEUED_INPUT: &str = r#"{"type":"user","uuid":"u7","message":{"role":"user","content":[{"type":"text","text":"also this, queued with the results"}]}}"#;
+    const TURN_INPUT: &str =
+        r#"{"type":"user","uuid":"u4","message":{"role":"user","content":"read it"}}"#;
+    const CALL_1: &str = r#"{"type":"assistant","uuid":"a4","message":{"id":"msg_3","role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"read","input":{"path":"a"}}]}}"#;
+    const THINKING_1: &str = r#"{"type":"assistant","uuid":"a3","message":{"id":"msg_3","role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"another-signature"}]}}"#;
+    const RESULT_1: &str = r#"{"type":"user","uuid":"u5","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"a body the host did not send"}]}]}}"#;
+    const API_ERROR: &str = r#"{"type":"assistant","uuid":"a9","isApiErrorMessage":true,"message":{"id":"msg_err","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 429"}]}}"#;
+    const MODEL_ANSWER: &str = r#"{"type":"assistant","uuid":"a8","message":{"id":"msg_5","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#;
+    /// The one line after the confirmed position, as the tests of damage replace it.
+    const FIRST_TAIL_LINE: usize = 5;
+
+    // Lines of a real copy after a refused request, written by the pinned CLI (2.1.329) against the
+    // offline mock: the CLI's record of the 429 and the bookkeeping around it, verbatim.
+    const CLI_API_ERROR: &str = r##"{"parentUuid":"dcec3d6a-7fd3-4cc8-8f55-f30b742c39bb","isSidechain":false,"type":"assistant","uuid":"15bbf72d-4306-4700-bc6e-4cd0b215ddd8","timestamp":"2026-12-06T04:10:28.355Z","message":{"diagnostics":null,"id":"1c2fe721-a2ba-4042-a927-a1d5a1557f4d","container":null,"model":"<synthetic>","role":"assistant","stop_details":null,"stop_reason":"stop_sequence","stop_sequence":"","type":"message","usage":{"output_tokens_details":null,"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":null,"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0},"inference_geo":null,"iterations":null,"speed":null,"fallback_credit":null},"content":[{"type":"text","text":"You've hit your 5-hour limit · resets Jan 1, 2100, 12am (UTC)"}],"context_management":null},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":4102444800,"rateLimitType":"five_hour","isUsingOverage":false}},"quotaLimits":{"status":"rejected","resetsAt":4102444800,"unifiedRateLimitFallbackAvailable":false,"rateLimitType":"five_hour","isUsingOverage":false},"error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429,"apiErrorType":"rate_limit_error","perTurnEffort":null,"failedResponseHadNoToolCall":true,"madeBy":"model","userType":"external","entrypoint":"sdk-ts","cwd":"/work","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f","version":"2.1.329","gitBranch":"HEAD"}"##;
+    const CLI_BOOKKEEPING: [&str; 6] = [
+        r##"{"type":"queue-operation","operation":"dequeue","timestamp":"2026-12-06T04:10:27.970Z","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f"}"##,
+        r##"{"type":"atis-latch","atis":"","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f"}"##,
+        r##"{"type":"last-prompt","lastPrompt":"first question: summarize the design","leafUuid":"2814f79b-b386-4a2a-9083-317bbee96a3b","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f"}"##,
+        r##"{"type":"tools-used","tools":["mcp__evorch__read"],"sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f"}"##,
+        r##"{"parentUuid":"c4cefda2-674f-4022-ad2a-3ad66640a715","isSidechain":false,"attachment":{"type":"session_context","context":{}},"type":"attachment","uuid":"1a42bd3e-4f8a-4b44-93bc-54b98c37d531","timestamp":"2026-12-06T04:10:27.992Z","userType":"external","entrypoint":"sdk-ts","cwd":"/work","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f","version":"2.1.329","gitBranch":"HEAD"}"##,
+        r##"{"type":"api-request-blob","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f","hash":"c0856d61a4295bbc7720a279d0d161078fef29777889709d8a0cd30a7806ab74","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"},{"type":"text","text":"read it [call-tool:read:{\"path\":\"a.txt\"}]"}]}}"##,
+    ];
+
+    fn base_lines() -> Vec<&'static str> {
+        vec![USER_1, ASSISTANT_1, USER_2, ASSISTANT_2_TEXT]
+    }
+
+    fn base() -> SdkPosition {
+        position_of(&transcript(&base_lines())).unwrap()
+    }
+
+    /// `lines` after the confirmed position, for a turn in which the host received the
+    /// assistant messages `received`.
+    fn check(lines: &[&str], received: &[&str]) -> Result<(), RefusedCopyFault> {
+        let mut all = base_lines();
+        all.extend_from_slice(lines);
+        let copy = copy_with(&all);
+        let received: Vec<String> = received.iter().map(|id| (*id).to_owned()).collect();
+        check_refused_copy(copy.path(), "s", &base(), &received)
+    }
+
+    // Given: copies that hold the confirmed position and, after it, only the input of the refused
+    //        request (text, image, queued, a result whose body or signature is not the one the
+    //        host sent), assistant messages the host received, bookkeeping and the CLI's record
+    //        of the API error
+    // When: they are checked
+    // Then: all are accepted: what the host sent is not compared with the copy
+    #[test]
+    fn a_copy_without_an_unreceived_answer_is_accepted_whatever_the_inputs_hold() {
+        for (lines, received) in [
+            (vec![], vec![]),
+            (vec![NOISE], vec![]),
+            (vec![REFUSED_INPUT], vec![]),
+            (vec![REFUSED_INPUT, API_ERROR], vec![]),
+            (vec![REFUSED_INPUT, NOISE, API_ERROR], vec![]),
+            (vec![IMAGE_INPUT, API_ERROR], vec![]),
+            (vec![TURN_INPUT, CALL_1, RESULT_1, API_ERROR], vec!["msg_3"]),
+            (
+                vec![TURN_INPUT, CALL_1, RESULT_1, QUEUED_INPUT, API_ERROR],
+                vec!["msg_3"],
+            ),
+            (
+                vec![TURN_INPUT, THINKING_1, CALL_1, NOISE, RESULT_1, API_ERROR],
+                vec!["msg_3"],
+            ),
+            (vec![API_ERROR, API_ERROR], vec![]),
+        ] {
+            assert_eq!(check(&lines, &received), Ok(()), "{lines:?}");
+        }
+    }
+
+    // Given: a copy that holds, after the confirmed position, an assistant message the host did
+    //        not receive (an answer, a call, one that merely shares nothing with what it
+    //        received), before or after the CLI's record of the refusal
+    // When: it is checked
+    // Then: it is refused for that line
+    #[test]
+    fn a_copy_with_an_assistant_message_the_host_did_not_receive_is_refused() {
+        let unreceived = |line| Err(RefusedCopyFault::UnreceivedAssistant { line });
+        assert_eq!(
+            check(&[REFUSED_INPUT, MODEL_ANSWER], &[]),
+            unreceived(FIRST_TAIL_LINE + 1)
+        );
+        assert_eq!(
+            check(&[REFUSED_INPUT, API_ERROR, MODEL_ANSWER], &[]),
+            unreceived(FIRST_TAIL_LINE + 2)
+        );
+        assert_eq!(
+            check(&[MODEL_ANSWER], &["msg_3"]),
+            unreceived(FIRST_TAIL_LINE)
+        );
+        assert_eq!(
+            check(
+                &[TURN_INPUT, CALL_1, RESULT_1, MODEL_ANSWER, API_ERROR],
+                &["msg_3"]
+            ),
+            unreceived(FIRST_TAIL_LINE + 3)
+        );
+        // The one the host did receive is not enough for another that follows it.
+        assert_eq!(
+            check(
+                &[
+                    TURN_INPUT,
+                    CALL_1,
+                    CALL_1.replace("msg_3", "msg_4").as_str()
+                ],
+                &["msg_3"]
+            ),
+            unreceived(FIRST_TAIL_LINE + 2)
+        );
+        // A message received in an earlier turn is not one of this turn's.
+        assert_eq!(check(&[ASSISTANT_2_TEXT], &[]), unreceived(FIRST_TAIL_LINE));
+    }
+
+    /// The two request lines the pinned CLI writes that the other fixtures lack (`api-request`
+    /// and `api-request-shape`), verbatim.
+    const CLI_REQUEST_LINES: &str = include_str!("testdata/cli_request_lines.jsonl");
+
+    // Given: the lines a real copy holds after a refused request, written by the pinned CLI (its
+    //        record of the 429 and every kind of bookkeeping line seen in the offline runs, one
+    //        of which carries a `message` of its own)
+    // When: they are checked
+    // Then: they are accepted, and the pin the list was taken from is the one in use
+    #[test]
+    fn the_lines_a_real_cli_writes_after_a_refusal_are_accepted() {
+        assert_eq!(super::super::limits::PINNED_CLAUDE_CODE, "2.1.329");
+        let mut all: Vec<&str> = vec![REFUSED_INPUT];
+        all.extend(CLI_BOOKKEEPING);
+        all.extend(CLI_REQUEST_LINES.lines());
+        all.push(CLI_API_ERROR);
+        assert_eq!(check(&all, &[]), Ok(()));
+        let kinds: std::collections::BTreeSet<String> = all
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        for kind in BOOKKEEPING {
+            assert!(kinds.contains(kind), "no real line of the kind {kind}");
+        }
+        for line in all {
+            assert_eq!(check(&[line], &[]), Ok(()), "{line}");
+        }
+    }
+
+    // Given: lines whose `type` is not one the host knows (an assistant-looking line under an
+    //        unknown type, another case, blanks around a known one, an empty or non-plain name)
+    // When: they are checked
+    // Then: each is refused by name (or as not shown), however much else of it looks sound
+    #[test]
+    fn a_line_of_a_kind_the_host_does_not_know_is_refused_by_its_name() {
+        let assistant = |kind: &str| {
+            format!(
+                r#"{{"type":"{kind}","uuid":"a9","message":{{"id":"msg_3","role":"assistant","content":[{{"type":"text","text":"x"}}]}}}}"#
+            )
+        };
+        let unknown = |kind: &str| {
+            Err(RefusedCopyFault::UnknownLine {
+                line: FIRST_TAIL_LINE,
+                kind: kind.to_owned(),
+            })
+        };
+        for kind in [
+            "system",
+            "summary",
+            "Assistant",
+            "ASSISTANT",
+            "User",
+            "tool_result",
+            "message",
+            "queue_operation",
+            "api-request-blob2",
+        ] {
+            assert_eq!(
+                check(&[&assistant(kind)], &["msg_3"]),
+                unknown(kind),
+                "{kind}"
+            );
+            assert_eq!(
+                check(&[&format!(r#"{{"type":"{kind}"}}"#)], &[]),
+                unknown(kind),
+                "{kind}"
+            );
+        }
+        for kind in ["", " ", "assistant ", " user", "a b", "x\\ny", "名前"] {
+            assert_eq!(
+                check(&[&assistant(kind)], &["msg_3"]),
+                unknown("(not shown)"),
+                "{kind:?}"
+            );
+        }
+        let long = "k".repeat(41);
+        assert_eq!(check(&[&assistant(&long)], &[]), unknown("(not shown)"));
+        // Lines that are not objects, or whose type is not text, have no kind at all.
+        for line in [
+            "[]",
+            "7",
+            "null",
+            "\"user\"",
+            r#"{"type":null}"#,
+            r#"{"uuid":"x"}"#,
+        ] {
+            assert_eq!(
+                check(&[line], &[]),
+                Err(RefusedCopyFault::Malformed {
+                    line: FIRST_TAIL_LINE,
+                    what: Damage::NoType
+                }),
+                "{line}"
+            );
+        }
+    }
+
+    // Given: bookkeeping lines that carry a top-level `message`, and a request blob whose
+    //        message is or is not a conversation role
+    // When: they are checked
+    // Then: only the request blob may carry a message, and only of the role user or assistant
+    #[test]
+    fn only_a_request_blob_may_carry_a_message_among_the_bookkeeping_lines() {
+        let with = |kind: &str, message: &str| {
+            format!(r#"{{"type":"{kind}","sessionId":"s","message":{message}}}"#)
+        };
+        let user = r#"{"role":"user","content":[{"type":"text","text":"x"}]}"#;
+        for kind in BOOKKEEPING
+            .into_iter()
+            .filter(|kind| *kind != "api-request-blob")
+        {
+            for message in [user, "null", "{}", "\"x\""] {
+                assert_eq!(
+                    check(&[&with(kind, message)], &[]),
+                    Err(RefusedCopyFault::Malformed {
+                        line: FIRST_TAIL_LINE,
+                        what: Damage::BookkeepingMessage
+                    }),
+                    "{kind} {message}"
+                );
+            }
+        }
+        let blob = |message: &str| check(&[&with("api-request-blob", message)], &[]);
+        assert_eq!(blob(user), Ok(()));
+        assert_eq!(
+            blob(r#"{"role":"assistant","content":[{"type":"text","text":"x"}]}"#),
+            Ok(())
+        );
+        assert_eq!(
+            check(&[r#"{"type":"api-request-blob","hash":"h"}"#], &[]),
+            Ok(())
+        );
+        for message in [
+            r#"{"role":"system","content":"x"}"#,
+            r#"{"content":"x"}"#,
+            r#"{"role":7}"#,
+            r#"{"role":"User"}"#,
+        ] {
+            assert_eq!(
+                blob(message),
+                Err(RefusedCopyFault::Malformed {
+                    line: FIRST_TAIL_LINE,
+                    what: Damage::Role
+                }),
+                "{message}"
+            );
+        }
+        for message in ["null", "\"x\"", "[]", "7"] {
+            assert_eq!(
+                blob(message),
+                Err(RefusedCopyFault::Malformed {
+                    line: FIRST_TAIL_LINE,
+                    what: Damage::NoMessage
+                }),
+                "{message}"
+            );
+        }
+    }
+
+    // Given: assistant messages the host received, whose blocks are each of the four kinds the
+    //        host holds (a text that is empty, a thinking without a signature, a redacted
+    //        thinking, a tool call) and blocks of kinds or shapes it does not hold
+    // When: they are checked
+    // Then: the four are accepted for a message the host received; every other kind or shape is
+    //       refused as a block, received or not
+    #[test]
+    fn an_assistant_message_holds_only_the_four_kinds_of_block_the_host_holds() {
+        let line = |block: &str| {
+            format!(
+                r#"{{"type":"assistant","uuid":"a9","message":{{"id":"msg_3","role":"assistant","content":[{block}]}}}}"#
+            )
+        };
+        for block in [
+            r#"{"type":"text","text":""}"#,
+            r#"{"type":"text","text":" "}"#,
+            r#"{"type":"thinking","thinking":""}"#,
+            r#"{"type":"thinking","thinking":"hmm","signature":"s"}"#,
+            r#"{"type":"redacted_thinking","data":"opaque"}"#,
+            r#"{"type":"tool_use","id":"c1","name":"read","input":{}}"#,
+        ] {
+            assert_eq!(check(&[&line(block)], &["msg_3"]), Ok(()), "{block}");
+        }
+        let damaged = Err(RefusedCopyFault::Malformed {
+            line: FIRST_TAIL_LINE,
+            what: Damage::Block,
+        });
+        for block in [
+            r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}"#,
+            r#"{"type":"tool_result","tool_use_id":"c1","content":"x"}"#,
+            r#"{"type":"server_tool_use","id":"c1","name":"web","input":{}}"#,
+            r#"{"type":"Text","text":"x"}"#,
+            r#"{"type":"text"}"#,
+            r#"{"type":"text","text":null}"#,
+            r#"{"type":"thinking"}"#,
+            r#"{"type":"thinking","thinking":7}"#,
+            r#"{"type":"redacted_thinking"}"#,
+            r#"{"type":"redacted_thinking","data":""}"#,
+            r#"{"type":"redacted_thinking","data":" "}"#,
+            r#"{"type":"tool_use","name":"read","input":{}}"#,
+            r#"{"type":"tool_use","id":"c1","input":{}}"#,
+            r#"{"type":"tool_use","id":"c1","name":"read"}"#,
+            r#"{"type":"tool_use","id":" ","name":"read","input":{}}"#,
+            r#"{"type":"tool_use","id":"c1","name":" ","input":{}}"#,
+            r#"{"type":"tool_use","id":"c1","name":"read","input":"x"}"#,
+            r#"{"type":"tool_use","id":"c1","name":"read","input":[]}"#,
+            r#"{"type":"text","text":"x"},null"#,
+        ] {
+            assert_eq!(check(&[&line(block)], &["msg_3"]), damaged, "{block}");
+            assert_eq!(
+                check(&[&line(block)], &[]),
+                damaged,
+                "{block} (not received)"
+            );
+        }
+    }
+
+    // Given: the CLI's record of the error with a text that is empty or only blanks, with no
+    //        text block at all, or with a block of another kind beside it
+    // When: it is checked
+    // Then: it is not the record (an answer the host did not receive), however it is flagged
+    #[test]
+    fn the_record_of_an_error_has_text_that_says_something() {
+        let unreceived = Err(RefusedCopyFault::UnreceivedAssistant {
+            line: FIRST_TAIL_LINE,
+        });
+        let text = "You've hit your 5-hour limit · resets Jan 1, 2100, 12am (UTC)";
+        for replaced in ["\"text\":\"\"", "\"text\":\" \"", "\"text\":\"\\n\\t\""] {
+            let line = CLI_API_ERROR.replace(&format!("\"text\":\"{text}\""), replaced);
+            assert_ne!(line, CLI_API_ERROR);
+            assert_eq!(check(&[&line], &[]), unreceived, "{replaced}");
+        }
+        let thinking = CLI_API_ERROR.replace(
+            "{\"type\":\"text\",",
+            "{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",",
+        );
+        assert_eq!(check(&[&thinking], &[]), unreceived);
+    }
+
+    // Given: lines that carry the API-error flag, or the shape of the CLI's record, but are not
+    //        that record
+    // When: they are checked
+    // Then: each is an assistant message the host did not receive, and is refused as one; the
+    //       flag alone, a false flag and another model do not make a line the CLI's record
+    #[test]
+    fn the_flag_alone_does_not_make_a_line_the_clis_record_of_an_error() {
+        let unreceived = |line| Err(RefusedCopyFault::UnreceivedAssistant { line });
+        let flag_only = MODEL_ANSWER.replace(
+            "\"uuid\":\"a8\"",
+            "\"uuid\":\"a8\",\"isApiErrorMessage\":true",
+        );
+        let not_flagged =
+            CLI_API_ERROR.replace("\"isApiErrorMessage\":true", "\"isApiErrorMessage\":false");
+        let no_flag = CLI_API_ERROR.replace("\"isApiErrorMessage\":true,", "");
+        let other_model = CLI_API_ERROR.replace("<synthetic>", "claude-sonnet-4-6");
+        let no_model = CLI_API_ERROR.replace("\"model\":\"<synthetic>\",", "");
+        let with_call = CLI_API_ERROR.replace(
+            "\"content\":[{\"type\":\"text\",",
+            "\"content\":[{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"read\",\"input\":{}},{\"type\":\"text\",",
+        );
+        for line in [
+            &flag_only,
+            &not_flagged,
+            &no_flag,
+            &other_model,
+            &no_model,
+            &with_call,
+        ] {
+            assert_eq!(check(&[line], &[]), unreceived(FIRST_TAIL_LINE), "{line}");
+        }
+        // The host did receive a message with that ID: it is its own, flag or not.
+        assert_eq!(check(&[&flag_only], &["msg_5"]), Ok(()));
+    }
+
+    // Given: a copy whose confirmed part was changed, cut short, damaged or is not there.
+    // When: it is checked against the confirmed position.
+    // Then: it is refused, even when the refusal's entries follow.
+    #[test]
+    fn a_tampered_shortened_unreadable_or_missing_copy_is_refused() {
+        let baseline = base();
+        let altered = ASSISTANT_2_TEXT.replace("first block", "other block");
+        for lines in [
+            vec![USER_1, ASSISTANT_1, USER_2, &altered],
+            vec![
+                USER_1,
+                ASSISTANT_1,
+                USER_2,
+                &altered,
+                REFUSED_INPUT,
+                API_ERROR,
+            ],
+            vec![USER_1, ASSISTANT_1, REFUSED_INPUT, ASSISTANT_2_TEXT],
+        ] {
+            let copy = copy_with(&lines);
+            let verdict = check_refused_copy(copy.path(), "s", &baseline, &[]);
+            assert!(
+                matches!(verdict, Err(RefusedCopyFault::ConfirmedPartDiffers(_))),
+                "{lines:?}: {verdict:?}"
+            );
+        }
+        let short = copy_with(&[USER_1, ASSISTANT_1, USER_2]);
+        assert_eq!(
+            check_refused_copy(short.path(), "s", &baseline, &[]),
+            Err(RefusedCopyFault::Shorter)
+        );
+        let cut = &ASSISTANT_2_TEXT[..ASSISTANT_2_TEXT.len() - 9];
+        let torn = copy_with(&[USER_1, ASSISTANT_1, USER_2, cut]);
+        assert_eq!(
+            check_refused_copy(torn.path(), "s", &baseline, &[]),
+            Err(RefusedCopyFault::NotJson {
+                line: 4,
+                category: serde_json::error::Category::Eof
+            })
+        );
+        let nothing = tempfile::tempdir().unwrap();
+        assert_eq!(
+            check_refused_copy(nothing.path(), "s", &baseline, &[]),
+            Err(RefusedCopyFault::Missing)
+        );
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::write(blocked.path().join("projects"), b"not a directory").unwrap();
+        assert!(matches!(
+            check_refused_copy(blocked.path(), "s", &baseline, &[]),
+            Err(RefusedCopyFault::Missing | RefusedCopyFault::Unreadable(_))
+        ));
+        // A line after the position that is not JSON is as unreadable as one before it.
+        assert_eq!(
+            check(&["{not json"], &[]),
+            Err(RefusedCopyFault::NotJson {
+                line: FIRST_TAIL_LINE,
+                category: serde_json::error::Category::Syntax
+            })
+        );
+    }
+
+    // Given: lines after the confirmed position that do not have the type, role, ID or content
+    //        they must (each otherwise as sound as a line that is accepted)
+    // When: they are checked
+    // Then: each is refused as damaged for its own reason, not skipped or read as what it
+    //       resembles; the CLI's record of the API error is held to the same rules
+    #[test]
+    fn a_line_after_the_position_that_is_not_what_it_claims_to_be_is_refused() {
+        let damaged = |what| {
+            Err(RefusedCopyFault::Malformed {
+                line: FIRST_TAIL_LINE,
+                what,
+            })
+        };
+        let line = |text: &str| text.to_owned();
+        let cases: Vec<(String, Damage)> = vec![
+            // No type: not bookkeeping, a line that does not say what it is.
+            (
+                line(
+                    r#"{"uuid":"a8","message":{"id":"msg_5","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#,
+                ),
+                Damage::NoType,
+            ),
+            (
+                line(r#"{"type":7,"message":{"role":"user","content":"x"}}"#),
+                Damage::NoType,
+            ),
+            // No message object.
+            (line(r#"{"type":"user","uuid":"u9"}"#), Damage::NoMessage),
+            (
+                line(r#"{"type":"user","uuid":"u9","message":"x"}"#),
+                Damage::NoMessage,
+            ),
+            (
+                line(r#"{"type":"assistant","uuid":"a9","message":null}"#),
+                Damage::NoMessage,
+            ),
+            // No role, another role than the type, a role that is not text.
+            (
+                line(r#"{"type":"user","uuid":"u9","message":{"content":"x"}}"#),
+                Damage::Role,
+            ),
+            (
+                line(r#"{"type":"user","uuid":"u9","message":{"role":"assistant","content":"x"}}"#),
+                Damage::Role,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"role":"user","id":"msg_3","content":[{"type":"text","text":"x"}]}}"#,
+                ),
+                Damage::Role,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","content":[{"type":"text","text":"x"}]}}"#,
+                ),
+                Damage::Role,
+            ),
+            (
+                line(r#"{"type":"user","uuid":"u9","message":{"role":1,"content":"x"}}"#),
+                Damage::Role,
+            ),
+            // An assistant message with no ID, an empty one, one that is not text.
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"role":"assistant","content":[{"type":"text","text":"x"}]}}"#,
+                ),
+                Damage::NoId,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"","role":"assistant","content":[{"type":"text","text":"x"}]}}"#,
+                ),
+                Damage::NoId,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":3,"role":"assistant","content":[{"type":"text","text":"x"}]}}"#,
+                ),
+                Damage::NoId,
+            ),
+            // An assistant message with empty content, none, or content that is not blocks.
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":[]}}"#,
+                ),
+                Damage::NoContent,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant"}}"#,
+                ),
+                Damage::NoContent,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":"x"}}"#,
+                ),
+                Damage::NoContent,
+            ),
+            // Blanks are not names or IDs, and a block that is not a block is not content.
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"  ","role":"assistant","content":[{"type":"text","text":"x"}]}}"#,
+                ),
+                Damage::NoId,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":[null]}}"#,
+                ),
+                Damage::Block,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":["text"]}}"#,
+                ),
+                Damage::Block,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":[{}]}}"#,
+                ),
+                Damage::Block,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":[{"type":" "}]}}"#,
+                ),
+                Damage::Block,
+            ),
+            (
+                line(
+                    r#"{"type":"assistant","uuid":"a9","message":{"id":"msg_3","role":"assistant","content":[{"type":"text"}]}}"#,
+                ),
+                Damage::Block,
+            ),
+            (
+                API_ERROR.replace(
+                    "\"content\":[{\"type\":\"text\",\"text\":\"API Error: 429\"}]",
+                    "\"content\":[null]",
+                ),
+                Damage::Block,
+            ),
+            (
+                CLI_API_ERROR.replace(
+                    "\"id\":\"1c2fe721-a2ba-4042-a927-a1d5a1557f4d\"",
+                    "\"id\":\" \"",
+                ),
+                Damage::NoId,
+            ),
+            // The API-error record is an assistant entry like any other for these rules, and its
+            // flag is a boolean.
+            (API_ERROR.replace("\"id\":\"msg_err\",", ""), Damage::NoId),
+            (
+                API_ERROR.replace(
+                    "\"content\":[{\"type\":\"text\",\"text\":\"API Error: 429\"}]",
+                    "\"content\":[]",
+                ),
+                Damage::NoContent,
+            ),
+            (
+                API_ERROR.replace("\"role\":\"assistant\"", "\"role\":\"user\""),
+                Damage::Role,
+            ),
+            (
+                API_ERROR.replace(
+                    "\"isApiErrorMessage\":true",
+                    "\"isApiErrorMessage\":\"true\"",
+                ),
+                Damage::ErrorFlag,
+            ),
+            (
+                API_ERROR.replace("\"isApiErrorMessage\":true", "\"isApiErrorMessage\":1"),
+                Damage::ErrorFlag,
+            ),
+        ];
+        for (text, what) in &cases {
+            assert_eq!(check(&[text], &["msg_3"]), damaged(*what), "{text}");
+        }
+        // A damaged line later in the tail is found as well, at its own line.
+        assert_eq!(
+            check(&[REFUSED_INPUT, cases[5].0.as_str()], &[]),
+            Err(RefusedCopyFault::Malformed {
+                line: FIRST_TAIL_LINE + 1,
+                what: Damage::Role
+            })
+        );
+    }
+
+    /// `value` with the field at `path` removed, nulled, or replaced by each wrong type.
+    fn replacements() -> Vec<Option<serde_json::Value>> {
+        vec![
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!(7)),
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!({})),
+            Some(serde_json::json!("")),
+            Some(serde_json::json!(" ")),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!([null])),
+        ]
+    }
+
+    fn mutated(
+        value: &serde_json::Value,
+        path: &[&str],
+        replacement: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let (last, parents) = path.split_last().unwrap();
+        let mut copy = value.clone();
+        let mut at = &mut copy;
+        for key in parents {
+            at = &mut at[*key];
+        }
+        match replacement {
+            None => {
+                at.as_object_mut().unwrap().remove(*last);
+            }
+            Some(replacement) => at[*last] = replacement,
+        }
+        copy
+    }
+
+    fn mutations(value: &serde_json::Value, path: &[&str]) -> Vec<String> {
+        replacements()
+            .into_iter()
+            .map(|replacement| mutated(value, path, replacement).to_string())
+            .collect()
+    }
+
+    // Given: a sound user line and a sound API-error line after the position, and each of their
+    //        fields removed, nulled and given the wrong type in turn
+    // When: each copy is checked
+    // Then: a field the check relies on (type, message, role, ID, content, the flag) is
+    //       enforced for every mutation (the one exception: a flag that is gone makes the line
+    //       an answer the host did not receive, which is refused as that); a field it does not
+    //       rely on (uuid, timestamps, the body of an input) is not compared, whatever it holds
+    #[test]
+    fn each_field_the_check_relies_on_is_enforced_and_no_other_is_compared() {
+        let user: serde_json::Value = serde_json::from_str(REFUSED_INPUT).unwrap();
+        let api_error: serde_json::Value = serde_json::from_str(API_ERROR).unwrap();
+        let real_error: serde_json::Value = serde_json::from_str(CLI_API_ERROR).unwrap();
+        let relied_on: [(&serde_json::Value, &[&str]); 14] = [
+            (&user, &["type"]),
+            (&user, &["message"]),
+            (&user, &["message", "role"]),
+            (&api_error, &["type"]),
+            (&api_error, &["message"]),
+            (&api_error, &["message", "role"]),
+            (&api_error, &["message", "id"]),
+            (&api_error, &["message", "content"]),
+            (&api_error, &["message", "model"]),
+            (&real_error, &["type"]),
+            (&real_error, &["message", "role"]),
+            (&real_error, &["message", "id"]),
+            (&real_error, &["message", "content"]),
+            (&real_error, &["message", "model"]),
+        ];
+        for (sound, path) in relied_on {
+            assert!(check(&[&sound.to_string()], &[]).is_ok(), "{path:?} sound");
+            for mutated in mutations(sound, path) {
+                assert!(
+                    check(&[&mutated], &[]).is_err(),
+                    "{path:?} was not enforced: {mutated}"
+                );
+            }
+        }
+        // The flag: gone or of another type, the line is not the CLI's record of the error.
+        for mutated in mutations(&api_error, &["isApiErrorMessage"]) {
+            let verdict = check(&[&mutated], &[]);
+            let value: serde_json::Value = serde_json::from_str(&mutated).unwrap();
+            if value["isApiErrorMessage"] == serde_json::json!(true) {
+                continue;
+            }
+            assert!(verdict.is_err(), "the flag was not enforced: {mutated}");
+        }
+        // What the host sent is not compared: any change of these is accepted.
+        let not_compared: [(&serde_json::Value, &[&str]); 5] = [
+            (&user, &["uuid"]),
+            (&user, &["message", "content"]),
+            (&api_error, &["uuid"]),
+            (&api_error, &["parentUuid"]),
+            (&api_error, &["timestamp"]),
+        ];
+        for (sound, path) in not_compared {
+            for mutated in mutations(sound, path) {
+                assert_eq!(
+                    check(&[&mutated], &[]),
+                    Ok(()),
+                    "{path:?} was compared: {mutated}"
+                );
+            }
+        }
+    }
+
+    // Given: a sound assistant message the host received for each block kind, and each field of
+    //        its block removed, nulled and given the wrong type, blank and empty values in turn
+    // When: each is checked
+    // Then: a field of the kind is enforced for every value that is not what the kind reads (a
+    //       text for the text fields, a non blank text for the names, an object for the input),
+    //       and a value that is what it reads is accepted, whatever it says
+    #[test]
+    fn each_field_of_each_block_kind_is_enforced_by_the_type_it_is_read_as() {
+        let line = |block: &serde_json::Value| {
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a9",
+                "message": {"id": "msg_3", "role": "assistant", "content": [block]}
+            })
+            .to_string()
+        };
+        // (the sound block, the field, whether a value is one the kind reads for that field)
+        type Reads = fn(&serde_json::Value) -> bool;
+        let any_text: Reads = |value| value.is_string();
+        let named: Reads = |value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+        let object: Reads = |value| value.is_object();
+        let blocks: [(serde_json::Value, &str, Reads); 7] = [
+            (
+                serde_json::json!({"type": "text", "text": "x"}),
+                "text",
+                any_text,
+            ),
+            (
+                serde_json::json!({"type": "thinking", "thinking": "x"}),
+                "thinking",
+                any_text,
+            ),
+            (
+                serde_json::json!({"type": "redacted_thinking", "data": "x"}),
+                "data",
+                named,
+            ),
+            (
+                serde_json::json!({"type": "tool_use", "id": "c", "name": "n", "input": {}}),
+                "id",
+                named,
+            ),
+            (
+                serde_json::json!({"type": "tool_use", "id": "c", "name": "n", "input": {}}),
+                "name",
+                named,
+            ),
+            (
+                serde_json::json!({"type": "tool_use", "id": "c", "name": "n", "input": {}}),
+                "input",
+                object,
+            ),
+            // The kind itself: any other value is no kind of block the host holds.
+            (
+                serde_json::json!({"type": "text", "text": "x"}),
+                "type",
+                |_| false,
+            ),
+        ];
+        for (block, field, reads) in blocks {
+            assert_eq!(check(&[&line(&block)], &["msg_3"]), Ok(()), "{block}");
+            for replacement in replacements() {
+                let value = replacement.clone().unwrap_or(serde_json::Value::Null);
+                let expected_ok = replacement.is_some() && reads(&value);
+                let changed = mutated(&block, &[field], replacement);
+                let verdict = check(&[&line(&changed)], &["msg_3"]);
+                assert_eq!(
+                    verdict.is_ok(),
+                    expected_ok,
+                    "{field}: {changed} -> {verdict:?}"
+                );
+                if !expected_ok {
+                    assert_eq!(
+                        verdict,
+                        Err(RefusedCopyFault::Malformed {
+                            line: FIRST_TAIL_LINE,
+                            what: Damage::Block
+                        }),
+                        "{field}: {changed}"
+                    );
+                }
+            }
+        }
     }
 }

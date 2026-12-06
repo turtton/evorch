@@ -443,6 +443,18 @@ pub trait AgentModel: Send + Sync {
         Ok(None)
     }
 
+    /// Whether a role-chain member switch of the run (the request's boundary names the member
+    /// it goes to) is one the resident SDK backend follows with a host summary: the run's last
+    /// ordinary request there was refused for certain and its session is gone, so its copy
+    /// cannot move to the member in place. `false` when the destination is not the SDK backend
+    /// or the switch is not grounded that way, and then the switch goes on as it always did.
+    async fn sdk_member_summary_grounded(
+        &self,
+        _request: SdkBoundaryRequest<'_>,
+    ) -> Result<bool, SdkBoundaryRefusal> {
+        Ok(false)
+    }
+
     /// Validate D3 and replay boundaries before estimating the next window.
     async fn prepare_replay_context(
         &self,

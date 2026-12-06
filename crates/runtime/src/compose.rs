@@ -1933,6 +1933,19 @@ impl AgentModel for RoutedModel {
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
     }
 
+    async fn sdk_member_summary_grounded(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<bool, crate::SdkBoundaryRefusal> {
+        let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
+        let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+            return Ok(false);
+        };
+        host.member_summary_grounded(&chat, request.before, request.boundary)
+            .await
+            .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
+    }
+
     async fn compact_context(
         &self,
         invocation: &AgentInvocationContext,

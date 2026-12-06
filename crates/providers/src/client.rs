@@ -50,6 +50,28 @@ pub trait SummaryBoundaryHost: Send + Sync {
     ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
         Ok(None)
     }
+
+    /// Whether a role-chain member switch of the run is one a summary follows: `request` is the
+    /// next request, routed to the member `boundary` names, and `before` the host conversation
+    /// (without its instructions) as the run holds it. True only when the run's last ordinary
+    /// request was refused for certain by this process (nothing of an answer was seen) and its
+    /// session was then confirmed gone, so that the SDK's copy holds input the host never
+    /// confirmed and the model did nothing for it; everything else a resume is judged on holds.
+    /// False means there is no evidence of such a refusal, and the switch goes on as it did: in
+    /// place on a completed copy, or refused. Nothing is started, stopped or written.
+    ///
+    /// # Errors
+    /// The request is not a run's agent request, the boundary is another run's, or another request
+    /// of the run is in flight; or this process did see the run's request refused for certain and
+    /// its session gone, but the old copy cannot take a summary (it is not the confirmed position
+    /// without an answer the host did not receive, or its record is not the one the refusal left):
+    /// the run stops with that reason and its old session is never resumed.
+    async fn member_summary_grounded(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &crate::sdk_boundary::SdkBoundary,
+    ) -> Result<bool, ProviderError>;
 }
 
 #[async_trait]

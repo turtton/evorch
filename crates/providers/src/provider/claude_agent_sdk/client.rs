@@ -234,6 +234,7 @@ impl ClaudeAgentSdkClient {
         let summary = Summary {
             boundary_id: boundary.id(),
             checkpoint: facts.checkpoint,
+            member: facts.member,
             before: &before,
             after: &after,
             open_batch,
@@ -295,6 +296,172 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             restart,
         )
     }
+
+    async fn member_summary_grounded(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+    ) -> Result<bool, ProviderError> {
+        let (run_id, generation) = Self::validate(request)?;
+        if boundary.run_id() != run_id {
+            return Err(unavailable("the boundary belongs to another run"));
+        }
+        if boundary.member().is_none() {
+            return Ok(false);
+        }
+        let step = self.step_of(request, run_id, generation, None);
+        if step.system.trim().is_empty() {
+            return Ok(false);
+        }
+        // Looked at between requests: a session in the slot is one that moves in place or is
+        // refused at the request, never one a summary replaces.
+        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
+        if let Taken::Session(session) = taken {
+            reservation.put(session);
+            return Ok(false);
+        }
+        drop(reservation);
+        let before: Vec<&crate::Message> = before
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .collect();
+        let system_digest = convert::digest(&[&step.system]);
+        let catalog_digest = convert::catalog_digest(&step.tools);
+        match refused_attempt_ground(&step, &before, &system_digest, &catalog_digest) {
+            Ok(_) => Ok(true),
+            // This process saw the request refused and the session gone, and its copy (or
+            // record) cannot take a summary: the run stops here, with the reason. It is not
+            // handed to the resume judgement, which would carry the old session on.
+            Err(
+                why @ (Ungrounded::Copy(_)
+                | Ungrounded::BaselineIsNotTheRecords
+                | Ungrounded::Refused(_)),
+            ) => Err(unavailable(format!(
+                "{} was refused for certain and its session is gone, but its old copy cannot take a summary boundary for the next member: {why}; nothing was sent. Recovery: the run keeps its recorded history; start it again from that history or continue it on the member whose session it holds",
+                step.run_id
+            ))),
+            // No evidence of a refusal: a member switch goes on as it did (in place or refused).
+            Err(why) => {
+                tracing::debug!(run = %step.run_id, %why, "no summary follows this member switch");
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Why a role-chain member switch has no refused attempt to summarize after.
+#[derive(Debug, thiserror::Error)]
+enum Ungrounded {
+    #[error("the core's session services are not installed")]
+    NoHost,
+    #[error("no attempt of the run was refused for certain by this process")]
+    NoRefusedAttempt,
+    #[error("the run has no session record")]
+    NoRecord,
+    #[error("the session record is not the refused session's")]
+    OtherSession,
+    #[error("the request has the settings of the session: it is not a member switch")]
+    SameSettings,
+    #[error("a summary boundary of the run is not finished")]
+    BoundaryOpen,
+    #[error("{0}")]
+    Refused(store::Refusal),
+    #[error("the bundle is refused: {0}")]
+    Bundle(ProviderError),
+    #[error(
+        "the session's copy is not the confirmed position without an assistant message the host did not receive: {0}"
+    )]
+    Copy(store::RefusedCopyFault),
+    #[error("the position the refused attempt was checked against is not the one the record holds")]
+    BaselineIsNotTheRecords,
+}
+
+/// The record a role-chain member switch may summarize, with no live session: the run's last
+/// ordinary attempt was refused for certain (this process saw a 429 with nothing of an answer
+/// and then saw the session's tree gone), so the entries the SDK's copy holds beyond the
+/// confirmed position are the refused input and nothing else, and the unanswered batch of an
+/// open turn, if there is one, is answered in full by the host. Everything else the record
+/// is judged on stays as for a resume: ownership, profile, account, tool catalog, versions
+/// and that the host history extends what it confirmed. Only the member's own settings differ.
+fn refused_attempt_ground(
+    step: &Step,
+    before: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<store::Binding, Ungrounded> {
+    let host = hub::host_services().ok_or(Ungrounded::NoHost)?;
+    let noted = hub::refused_attempt(&step.run_id).ok_or(Ungrounded::NoRefusedAttempt)?;
+    let run_dir = host.run_dir(&step.run_id);
+    let binding = run_dir
+        .read()
+        .map_err(Ungrounded::Refused)?
+        .ok_or(Ungrounded::NoRecord)?;
+    if binding.session_id != noted.session_id {
+        return Err(Ungrounded::OtherSession);
+    }
+    if binding.awaiting.is_some()
+        || run_dir
+            .read_intent()
+            .map_err(|_| Ungrounded::BoundaryOpen)?
+            .is_some()
+    {
+        return Err(Ungrounded::BoundaryOpen);
+    }
+    if binding.model == step.model
+        && binding.system_digest == system_digest
+        && binding.max_output_tokens == step.generation.max_output_tokens
+        && binding.effort == step.generation.effort
+    {
+        return Err(Ungrounded::SameSettings);
+    }
+    // The old copy is discarded, never resumed, and the summary is made from the host's record
+    // alone, so it is checked for two things only: that it is readable and holds the position the
+    // host confirmed at the start of the turn, and that after that position it holds no assistant
+    // message the host did not receive (other than the CLI's own record of the API error). What
+    // the host sent is not compared with it.
+    let home = run_dir.home_of(&binding);
+    store::check_refused_copy(
+        &home.config_dir(),
+        &binding.session_id,
+        &noted.base,
+        &noted.received,
+    )
+    .map_err(Ungrounded::Copy)?;
+    let recorded_position_matches = if noted.open_batch.is_empty() {
+        binding.sdk.as_ref() == Some(&noted.base)
+    } else {
+        binding.sdk.is_none() && binding.pending == noted.open_batch
+    };
+    if !recorded_position_matches {
+        return Err(Ungrounded::BaselineIsNotTheRecords);
+    }
+    let verified = noted.base;
+    match judge_with(
+        step,
+        &binding,
+        before,
+        system_digest,
+        catalog_digest,
+        None,
+        true,
+        || store::Transcript::Found(verified),
+    ) {
+        Ok(Ok(_)) => Ok(binding),
+        Ok(Err(refusal))
+            if matches!(
+                &refusal.cause,
+                store::Cause::Candidate(store::Candidate {
+                    reason: store::Reason::CompletedBatch,
+                    catalog_changed: false,
+                })
+            ) =>
+        {
+            Ok(binding)
+        }
+        Ok(Err(refusal)) => Err(Ungrounded::Refused(refusal)),
+        Err(error) => Err(Ungrounded::Bundle(error)),
+    }
 }
 
 /// What a boundary the host asks to stage names. A host compaction is one fact. The restart of a
@@ -303,6 +470,9 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
 /// replace a session's history in this build.
 struct SummaryFacts<'a> {
     checkpoint: &'a str,
+    /// The role-chain member a compaction was required for (7b), whose old session is the one a
+    /// refused attempt left (see [`refused_attempt_ground`]).
+    member: Option<&'a str>,
     /// The calls of the wait the run was sealed on, for a restart's summary.
     seal: Option<&'a [String]>,
     /// A restart with no seal: the run's record is judged for a missing copy or another writer's
@@ -314,13 +484,14 @@ struct SummaryFacts<'a> {
 
 impl<'a> SummaryFacts<'a> {
     fn of(boundary: &'a SdkBoundary) -> Result<Self, ProviderError> {
-        let (mut checkpoint, mut seal, mut restart) = (None, None, None);
+        let (mut checkpoint, mut seal, mut restart, mut member) = (None, None, None, None);
         for fact in boundary.facts() {
             match fact {
                 BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
                 BoundaryFact::Seal { calls } if !calls.is_empty() => seal = Some(calls.as_slice()),
                 BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => restart = Some(fact),
-                BoundaryFact::Seal { .. } | BoundaryFact::Member { .. } => {
+                BoundaryFact::Member { to } => member = Some(to.as_str()),
+                BoundaryFact::Seal { .. } => {
                     return Err(unavailable(
                         "only a host compaction or the restart of a sealed tool wait can replace a session's history in this build",
                     ));
@@ -335,8 +506,14 @@ impl<'a> SummaryFacts<'a> {
                 "a sealed tool wait is summarized only at the restart that found it",
             ));
         }
+        if member.is_some() && (restart.is_some() || seal.is_some()) {
+            return Err(unavailable(
+                "a role-chain member switch is summarized only with its compaction, not with a restart in this build",
+            ));
+        }
         Ok(Self {
             checkpoint,
+            member,
             seal,
             restart_copy: restart.is_some() && seal.is_none(),
             restart,
@@ -554,7 +731,7 @@ struct Step {
 pub(super) enum Rejection {
     /// The bridge turned the turn away before it reached the CLI.
     BeforeSend,
-    /// The API answered 429 and no output or tool call had been seen.
+    /// The API answered 429 and no output of that request had been seen (the delivery of an earlier call is not).
     RateLimited,
 }
 
@@ -779,6 +956,9 @@ async fn run_step(
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<(Box<RunSession>, ChatResponse, bool), StepFailure> {
+    // An ordinary request of the run starts: a refused attempt noted before it has had its use
+    // (the member switch it was kept for has been decided), and must not ground a later failure.
+    hub::clear_refused_attempt(&step.run_id);
     let catalog = convert::catalog_of(&step.tools);
     let catalog_digest = convert::catalog_digest(&step.tools);
     if step.system.trim().is_empty() {
@@ -863,6 +1043,7 @@ async fn run_step(
         }
     };
     let first_request = unsent.is_some();
+    let ground = RefusalGround::of(&session, &plan.input);
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
     let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
@@ -906,7 +1087,7 @@ async fn run_step(
     .await
     {
         Ok(done) => done,
-        Err(failure) => return Err(after_refusal(step, session, unsent, failure).await),
+        Err(failure) => return Err(after_refusal(step, session, unsent, ground, failure).await),
     };
     let start = session.history.len();
     session.history.extend(plan.consumed);
@@ -920,6 +1101,7 @@ async fn run_step(
         .contents
         .push(convert::content_digest(&done.response.message));
     session.pending = done.calls;
+    session.turn = ground.answered(done.confirmed.as_ref(), session.pending.is_empty());
     session.confirmed = done.confirmed;
     session.started = None;
     Ok((session, done.response, first_request))
@@ -1003,6 +1185,75 @@ fn reclaimable(
     unsent.filter(|_| rejection.is_some())
 }
 
+/// What a refused request is checked against later, all of it stated by the host when it
+/// happened and never read back from the copy: the turn the request belongs to (the position the
+/// copy had when the turn began, and the assistant messages the host received in it since). A
+/// turn that began without a confirmed position has no ground and is never one for a summary.
+struct RefusalGround {
+    turn: Option<store::OpenTurn>,
+    /// The calls whose results the request carries (none for a new input).
+    calls: Vec<String>,
+}
+
+impl RefusalGround {
+    fn of(session: &RunSession, input: &Input) -> Self {
+        match input {
+            Input::Results { .. } => Self {
+                turn: session.turn.clone(),
+                calls: session.pending.clone(),
+            },
+            Input::Turn { .. } => Self {
+                turn: session
+                    .pending
+                    .is_empty()
+                    .then(|| session.turn_base())
+                    .flatten()
+                    .map(|base| store::OpenTurn {
+                        base,
+                        received: Vec::new(),
+                    }),
+                calls: Vec::new(),
+            },
+        }
+    }
+
+    /// The turn once this request was answered with the response `confirmed` (`None` when the
+    /// answer ended the turn or the turn is not fully recorded).
+    fn answered(
+        self,
+        confirmed: Option<&(String, Vec<String>)>,
+        turn_over: bool,
+    ) -> Option<store::OpenTurn> {
+        if turn_over {
+            return None;
+        }
+        let mut turn = self.turn?;
+        turn.received.push(confirmed?.0.clone());
+        Some(turn)
+    }
+
+    fn into_refused(self, session_id: String) -> Option<hub::Refused> {
+        let turn = self.turn?;
+        Some(hub::Refused {
+            session_id,
+            base: turn.base,
+            received: turn.received,
+            open_batch: self.calls,
+        })
+    }
+}
+
+/// Whether the session of a failed step is stopped kill-first and noted as refused: an ordinary
+/// request (not the first request of a summary boundary, which is reclaimed instead) that the API
+/// refused with a 429. A request the bridge turned away before the CLI got it is not one a
+/// member switch summarizes after. A failure of unknown outcome never is.
+fn retires_refused_session(
+    unsent: Option<&intent::IntentKey>,
+    rejection: Option<Rejection>,
+) -> bool {
+    unsent.is_none() && rejection == Some(Rejection::RateLimited)
+}
+
 /// A step that failed after its first write. If it was the boundary's first request (B) and
 /// was refused for certain, the session is reclaimed and the boundary stays open (see
 /// [`RunSession::reclaim_unsent`]): the request can be made again on a session started for the
@@ -1012,9 +1263,29 @@ async fn after_refusal(
     step: &Step,
     session: Box<RunSession>,
     unsent: Option<intent::IntentKey>,
+    ground: RefusalGround,
     failure: StepFailure,
 ) -> StepFailure {
-    let Some(key) = reclaimable(unsent, failure.rejection) else {
+    let Some(key) = reclaimable(unsent.clone(), failure.rejection) else {
+        // An ordinary request refused for certain: its session ends here, kill-first and with its
+        // tree seen gone, so that nothing of it can answer once routing moves the run to
+        // another member, and this process knows the model did nothing for the input the copy
+        // now holds (a role-chain member switch may summarize after it, see
+        // `refused_attempt_ground`). Any other failure leaves the outcome unknown and the
+        // session is dropped as it always was.
+        if retires_refused_session(unsent.as_ref(), failure.rejection) {
+            let session_id = session.identity.session_id.clone();
+            match session.retire_for_member_switch().await {
+                Ok(()) => {
+                    if let Some(refused) = ground.into_refused(session_id) {
+                        hub::note_refused_attempt(&step.run_id, refused);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(run = %step.run_id, %error, "a refused request's session could not be confirmed stopped");
+                }
+            }
+        }
         return failure;
     };
     if let Err(error) = session.reclaim_unsent(key, &LinuxProc).await {
@@ -1364,6 +1635,20 @@ async fn open_session(
     Ok(session)
 }
 
+/// The member switch a boundary's own record names, for the same boundary sent again after a
+/// refusal of B: what the first attempt replaced is still what this session replaces. The
+/// member the first attempt was staged for is not carried (the target is the new request's).
+fn moved_member(transition: &store::Transition) -> Option<hub::MemberMove> {
+    if !transition.reasons.iter().any(|reason| reason == "member") {
+        return None;
+    }
+    Some(hub::MemberMove {
+        member: None,
+        old_model: transition.old_model.clone()?,
+        old_system_digest: transition.old_system_digest.clone()?,
+    })
+}
+
 /// Completes a boundary whose session was reclaimed before it received its first request (its
 /// record `unsent`, its old tree observed gone): a new session is started for this request's
 /// target, on a new ID and a directory of its own, and takes the run over at the same boundary,
@@ -1405,6 +1690,7 @@ async fn start_unsent(
                 session_id: transition.replaced.clone(),
                 catalog_digest: Some(transition.old_catalog_digest.clone()),
                 event_bus: step.event_bus.clone(),
+                member: moved_member(transition),
             },
         )
     } else {
@@ -1423,6 +1709,7 @@ async fn start_unsent(
                 session_id: Some(old.session_id.clone()),
                 catalog_digest: Some(old.catalog_digest.clone()),
                 event_bus: step.event_bus.clone(),
+                member: None,
             },
         )
     };
@@ -1564,6 +1851,10 @@ impl Drop for DiscardUnlessStarted {
 struct Summary<'a> {
     boundary_id: &'a str,
     checkpoint: &'a str,
+    /// The role-chain member the boundary moves the run to, for a compaction that a member
+    /// switch required: the old session is then the one whose attempt was refused for certain
+    /// (see [`refused_attempt_ground`]), never a live one.
+    member: Option<&'a str>,
     before: &'a [&'a crate::Message],
     after: &'a [&'a crate::Message],
     /// The old session may wait on the results of its last tool batch (the batch is the last
@@ -1636,12 +1927,25 @@ async fn stage(
         session_id: None,
         catalog_digest: None,
         event_bus: step.event_bus.clone(),
+        member: None,
     };
     let mut avoid = None;
     let mut guard: Option<intent::IntentGuard> = None;
     let active;
     let stopped = match taken {
         Taken::Session(mut old) => {
+            if summary
+                .as_ref()
+                .is_some_and(|summary| summary.member.is_some())
+            {
+                // A live session moves to the next member in place or is refused at the
+                // request; a summary follows only a refused attempt whose session is gone.
+                reservation.put(old);
+                return Err(unavailable(format!(
+                    "{} has a live session, which a role-chain member switch does not replace; nothing was stopped",
+                    step.run_id
+                )));
+            }
             if let Some(summary) = &summary
                 && (summary.seal.is_some() || summary.restart_copy)
             {
@@ -1785,24 +2089,41 @@ async fn stage(
             if held.is_none()
                 && let Some(before) = before
             {
-                let (id, digest, finding) = verify_record(
-                    step,
-                    before,
-                    &system_digest,
-                    &catalog_digest,
-                    Replaces::of(seal, restart_copy),
-                    restart,
-                )?;
-                replaced.session_id = id;
-                replaced.catalog_digest = digest;
-                if let Some(finding) = finding {
-                    provenance.finding = Some(describe_finding(&finding));
-                    let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
-                    if saved != catalog_digest
-                        && let Some(proven) = proven_catalogs(restart, saved, &catalog_digest)
-                    {
-                        provenance.old_catalog.clone_from(&proven.old_catalog);
-                        provenance.new_catalog.clone_from(&proven.new_catalog);
+                if let Some(member) = summary.as_ref().and_then(|summary| summary.member) {
+                    let binding = refused_attempt_ground(step, before, &system_digest, &catalog_digest)
+                        .map_err(|why| {
+                            unavailable(format!(
+                                "{} cannot take a summary boundary for a member switch: {why}; nothing was stopped",
+                                step.run_id
+                            ))
+                        })?;
+                    replaced.session_id = Some(binding.session_id);
+                    replaced.catalog_digest = Some(binding.catalog_digest);
+                    replaced.member = Some(hub::MemberMove {
+                        member: Some(member.to_owned()),
+                        old_model: binding.model,
+                        old_system_digest: binding.system_digest,
+                    });
+                } else {
+                    let (id, digest, finding) = verify_record(
+                        step,
+                        before,
+                        &system_digest,
+                        &catalog_digest,
+                        Replaces::of(seal, restart_copy),
+                        restart,
+                    )?;
+                    replaced.session_id = id;
+                    replaced.catalog_digest = digest;
+                    if let Some(finding) = finding {
+                        provenance.finding = Some(describe_finding(&finding));
+                        let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
+                        if saved != catalog_digest
+                            && let Some(proven) = proven_catalogs(restart, saved, &catalog_digest)
+                        {
+                            provenance.old_catalog.clone_from(&proven.old_catalog);
+                            provenance.new_catalog.clone_from(&proven.new_catalog);
+                        }
                     }
                 }
             }
@@ -2119,6 +2440,31 @@ fn judge_with_seal(
     catalog_digest: &str,
     seal: Option<&[String]>,
 ) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
+    judge_with(
+        step,
+        binding,
+        conversation,
+        system_digest,
+        catalog_digest,
+        seal,
+        boundary_member(step).is_some(),
+        || store::read_transcript(&home.config_dir(), &binding.session_id),
+    )
+}
+
+/// [`judge_with_seal`] with the member switch and the transcript the judgement reads given by
+/// the caller.
+#[allow(clippy::too_many_arguments)]
+fn judge_with(
+    step: &Step,
+    binding: &store::Binding,
+    conversation: &[&crate::Message],
+    system_digest: &str,
+    catalog_digest: &str,
+    seal: Option<&[String]>,
+    member_switch: bool,
+    transcript: impl FnOnce() -> store::Transcript,
+) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
     let bundle = open_pinned_bundle(&step.settings.bundle_dir)
         .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
     let versions = store::Versions::of(&bundle);
@@ -2154,11 +2500,9 @@ fn judge_with_seal(
         catalog_change: restart_tool_change
             .and_then(|change| change.effective_catalogs())
             .map(|(old, new)| store::CatalogChange { old, new }),
-        member_switch: boundary_member(step).is_some(),
+        member_switch,
     };
-    Ok(binding.judge(&now, &evidence, || {
-        store::read_transcript(&home.config_dir(), &binding.session_id)
-    }))
+    Ok(binding.judge(&now, &evidence, transcript))
 }
 
 async fn start_session(
@@ -2267,7 +2611,7 @@ async fn launch_session(
     config.config_dir = Some(run_dir.config_dir());
     let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
     discard.started();
-    let session = RunSession::new(
+    let mut session = RunSession::new(
         bridge,
         work,
         run_dir,
@@ -2283,6 +2627,9 @@ async fn launch_session(
             generation: step.generation.clone(),
         },
     );
+    // A session this process starts from nothing (a fresh run, or a candidate at a boundary) has an
+    // empty copy until its first request; a resumed one has whatever its copy holds.
+    session.started_empty = matches!(launch, Launch::Fresh | Launch::Candidate(..));
     Ok(Box::new(match launch {
         Launch::Candidate(..) => session.staged_for(own_dir),
         Launch::Resume { home: Some(_), .. } => session.staged_for(own_dir).adopted(),
@@ -2330,9 +2677,9 @@ fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io:
 struct Done {
     response: ChatResponse,
     calls: Vec<String>,
-    /// The SDK message ID and block keys of the response that ends a turn: what the transcript
-    /// copy must hold in full before the position is confirmed. `None` while a tool batch is
-    /// open, when no position is confirmed.
+    /// The SDK message ID and block keys of the response that ends the step: what the transcript
+    /// copy must hold in full before the position is confirmed (while a tool batch is open the
+    /// position is only held in memory, see `RunSession::open_sdk`).
     confirmed: Option<(String, Vec<String>)>,
 }
 
@@ -2350,8 +2697,8 @@ async fn pump(
     let mut finished: Option<convert::Step> = None;
     let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
-    // Whether the model has shown anything of its answer: a stream event, a finished message or a
-    // tool call. A refusal is confirmed only while it has not.
+    // Whether the model has shown anything of its answer: a stream event or a finished message.
+    // A refusal is confirmed only while it has not.
     let mut output_seen = false;
     loop {
         match bridge.next_frame().await.map_err(bridge_error)? {
@@ -2395,7 +2742,10 @@ async fn pump(
                     return Ok(Done {
                         response: step.response,
                         calls: step.calls,
-                        confirmed: None,
+                        confirmed: Some((
+                            message_id,
+                            content.iter().filter_map(convert::block_key).collect(),
+                        )),
                     });
                 }
                 finished_message = Some((
@@ -2405,7 +2755,8 @@ async fn pump(
                 finished = Some(step);
             }
             BridgeFrame::ToolCall { call_id, .. } => {
-                output_seen = true;
+                // The delivery of a call the previous inference made, whose result this step
+                // carries back: not output of the request the CLI makes after it.
                 let Some(index) = outstanding.iter().position(|held| held.call_id == call_id)
                 else {
                     return Err(unavailable(format!(
@@ -2594,6 +2945,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Given: a failed step that was or was not the boundary's first request, and whose refusal
+    //        was confirmed or not
+    // When: it is asked whether the session is stopped and noted as refused (a member switch may
+    //      then summarize after it)
+    // Then: only an ordinary request the API refused with a 429; a request the bridge turned away,
+    //       a failure of unknown outcome and a boundary's first request never
+    #[test]
+    fn only_an_ordinary_request_with_a_confirmed_refusal_is_noted_as_refused() {
+        let key = intent::IntentKey::of("checkpoint-1", &[], &[]);
+        for unsent in [None, Some(key)] {
+            for rejection in [
+                None,
+                Some(Rejection::BeforeSend),
+                Some(Rejection::RateLimited),
+            ] {
+                assert_eq!(
+                    retires_refused_session(unsent.as_ref(), rejection),
+                    unsent.is_none() && rejection == Some(Rejection::RateLimited),
+                    "boundary {}, rejection {rejection:?}",
+                    unsent.is_some()
+                );
+            }
+        }
+    }
+
+    // Given: a transition record with and without the member reason
+    // When: the same boundary is sent again after a refusal of B
+    // Then: the member switch it replaced is carried (the target is not), nothing is invented
+    //       for a record that names none or lacks what the first attempt replaced
+    #[test]
+    fn a_boundary_sent_again_carries_the_member_switch_it_replaced() {
+        let transition = |reasons: &[&str], old_model: Option<&str>, old_system: Option<&str>| {
+            store::Transition {
+                boundary_id: "b".into(),
+                method: store::Method::HostSummary,
+                reasons: reasons.iter().map(|reason| (*reason).to_owned()).collect(),
+                old_build: None,
+                new_build: None,
+                finding: None,
+                old_catalog: None,
+                new_catalog: None,
+                old_catalog_digest: "c".into(),
+                new_catalog_digest: "c".into(),
+                session_id: "s".into(),
+                host_messages: 0,
+                sdk_entries: None,
+                member: Some("stale-target".into()),
+                old_model: old_model.map(str::to_owned),
+                new_model: None,
+                old_system_digest: old_system.map(str::to_owned),
+                new_system_digest: None,
+                replaced: None,
+                checkpoint: None,
+            }
+        };
+        let moved = moved_member(&transition(
+            &["compaction", "member"],
+            Some("m1"),
+            Some("d1"),
+        ))
+        .expect("a member switch");
+        assert_eq!(
+            (
+                moved.member,
+                moved.old_model.as_str(),
+                moved.old_system_digest.as_str()
+            ),
+            (None, "m1", "d1")
+        );
+        assert!(moved_member(&transition(&["compaction"], Some("m1"), Some("d1"))).is_none());
+        assert!(moved_member(&transition(&["compaction", "member"], None, Some("d1"))).is_none());
+        assert!(moved_member(&transition(&["compaction", "member"], Some("m1"), None)).is_none());
     }
 
     fn client() -> ClaudeAgentSdkClient {
@@ -3030,9 +3455,9 @@ mod tests {
     //        wait with and without calls, the checkpoint, a member), in the order given and
     //        reversed
     // When: the boundary is read as the one a summary stages
-    // Then: only a host compaction alone, or a restart (with a sealed wait that names its calls,
-    //       or none) and the checkpoint, is a summary boundary, and it names the checkpoint, the
-    //       calls and the facts' kinds in order; every other combination is refused
+    // Then: only a host compaction (alone or with a member switch), or a restart (with a sealed wait that
+    //       names its calls, or none) and the checkpoint, is a summary boundary, and it names the
+    //       checkpoint, the calls and the facts' kinds in order; every other combination is refused
     #[test]
     fn only_a_compaction_or_a_restart_with_its_checkpoint_is_a_summary_boundary() {
         let pool = [
@@ -3065,17 +3490,20 @@ mod tests {
                 let sealed =
                     has(&|f| matches!(f, BoundaryFact::Seal { calls } if !calls.is_empty()));
                 let compaction = has(&|f| matches!(f, BoundaryFact::Compaction { .. }));
-                let others = has(&|f| {
-                    matches!(f, BoundaryFact::Member { .. })
-                        || matches!(f, BoundaryFact::Seal { calls } if calls.is_empty())
-                });
-                let expected = compaction && !others && (restart || !sealed);
+                let member = has(&|f| matches!(f, BoundaryFact::Member { .. }));
+                let empty_seal =
+                    has(&|f| matches!(f, BoundaryFact::Seal { calls } if calls.is_empty()));
+                let expected = compaction
+                    && !empty_seal
+                    && (restart || !sealed)
+                    && !(member && (restart || sealed));
                 let read = SummaryFacts::of(&boundary);
                 assert_eq!(read.is_ok(), expected, "{facts:?}");
                 if let Ok(read) = read {
                     accepted += 1;
                     assert_eq!(read.checkpoint, "ckpt-1");
                     assert_eq!(read.seal.is_some(), sealed);
+                    assert_eq!(read.member, member.then_some("m"));
                     if sealed {
                         assert_eq!(read.seal, Some(&["toolu_1".to_owned()][..]));
                     }
@@ -3087,8 +3515,8 @@ mod tests {
                 }
             }
         }
-        // The compaction alone, each restart with the checkpoint, and each with its sealed wait
-        // too, each read in both orders.
-        assert_eq!(accepted, 10);
+        // The compaction alone, the compaction with a member switch (7b), each restart with the
+        // checkpoint, and each with its sealed wait too, each read in both orders.
+        assert_eq!(accepted, 12);
     }
 }
