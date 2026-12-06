@@ -7,7 +7,10 @@
 //! shared client or a screen element, never a duration.
 use async_trait::async_trait;
 use egui::accesskit::Role;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness, Node,
+    kittest::{NodeT, Queryable},
+};
 use gui::core_client::{
     Shared,
     connection::{Action, serve},
@@ -50,6 +53,7 @@ impl runtime::SandboxFactory for Unisolated {
 }
 
 struct Screen {
+    name: &'static str,
     shared: Arc<Mutex<Shared>>,
     actions: tokio::sync::mpsc::Sender<Action>,
     selection: Selection,
@@ -101,9 +105,6 @@ fn ready(window: &Window) -> bool {
 }
 
 fn click_nth(window: &mut Window, label: &str, nth: usize) {
-    // A modal is centered by the size it had one frame ago, and its content (the Discord form)
-    // grows when the core answers: let it settle so the click lands where the button is now.
-    window.run_steps(3);
     window.get_all_by_label(label).nth(nth).unwrap().click();
     window.run_steps(4);
 }
@@ -135,16 +136,39 @@ fn pinned(window: &Window, thread: &str) -> bool {
     shared.features.workspace().unwrap().model().pinned(thread)
 }
 
-/// Draw until `shown` holds; each wait ends on a change of the shared client.
 async fn until(window: &mut Window, shown: impl Fn(&Window) -> bool) {
+    wait_for(window, None, shown).await;
+}
+
+async fn wait_for(window: &mut Window, expected: Option<&str>, shown: impl Fn(&Window) -> bool) {
     let changed = window.state().shared.lock().unwrap().changed.clone();
     loop {
+        // Register before drawing or checking: the draw itself can send a query,
+        // and the core can answer before we get to the await.
         let notification = changed.notified();
         tokio::pin!(notification);
         notification.as_mut().enable();
-        window.run_steps(2);
+        // A local layout change can need another frame without a core notification.
+        window.run();
         if shown(window) {
             return;
+        }
+        if let Some(expected) = expected {
+            let shared = window.state().shared.lock().unwrap();
+            let workspace = shared.features.workspace().unwrap();
+            let trust = workspace
+                .model()
+                .access
+                .get("p1")
+                .map(|access| access.trust);
+            eprintln!(
+                "WAIT {}: {expected}; awaiting client change \
+                 (connected={}, status={:?}, settled={}, p1 trust={trust:?})",
+                window.state().name,
+                shared.connected,
+                shared.status,
+                workspace.settled(),
+            );
         }
         notification.await;
     }
@@ -153,6 +177,53 @@ async fn until(window: &mut Window, shown: impl Fn(&Window) -> bool) {
 async fn both(a: &mut Window, b: &mut Window, shown: impl Fn(&Window) -> bool + Copy) {
     until(a, shown).await;
     until(b, shown).await;
+}
+
+fn settings_button<'w>(window: &'w Window, label: &'w str) -> Option<Node<'w>> {
+    window.query_all_by_label(label).find(|node| {
+        let node = node.accesskit_node();
+        node.role() == Role::Button && !node.is_disabled()
+    })
+}
+
+async fn activate_settings_button(window: &mut Window, label: &str) {
+    eprintln!("STEP {}: activate {label:?}", window.state().name);
+    wait_for(window, Some(&format!("enabled {label:?} button")), |w| {
+        settings_button(w, label).is_some()
+    })
+    .await;
+    // Address the widget by ID, not by a pointer position that can change
+    // between press and release when a settings reply resizes the modal.
+    settings_button(window, label).unwrap().click_accesskit();
+    // Opening/closing updates the dialog state after drawing it, so render
+    // the new state after dispatching the input, without awaiting the core.
+    window.step();
+    window.run();
+}
+
+async fn set_project_trust(actor: &mut Window, peer: &mut Window, level: TrustLevel) {
+    activate_settings_button(actor, "Project settings").await;
+    assert!(
+        settings_button(actor, "Close").is_some(),
+        "{}: Project settings did not open",
+        actor.state().name,
+    );
+    let action = match level {
+        TrustLevel::Approved => "Approve project",
+        TrustLevel::Unapproved => "Revoke trust",
+    };
+    activate_settings_button(actor, action).await;
+    eprintln!("STEP A+B: wait for p1 trust={level:?}");
+    let expected = format!("p1 trust={level:?}");
+    for window in [&mut *actor, peer] {
+        wait_for(window, Some(&expected), |w| trust(w) == Some(level)).await;
+    }
+    activate_settings_button(actor, "Close").await;
+    assert!(
+        settings_button(actor, "Close").is_none(),
+        "{}: Project settings did not close",
+        actor.state().name,
+    );
 }
 
 async fn open_core(config: &Path, repo: &Path, owners: &Path) -> BootstrappedHost {
@@ -275,7 +346,7 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
         }
     });
 
-    let open_window = || {
+    let open_window = |name| {
         let launcher = core_launcher::Launcher::with_socket(
             identity.clone(),
             core_launcher::CoreBinary::explicit(&std::env::current_exe().unwrap()).unwrap(),
@@ -293,9 +364,11 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
         ));
         let window: Window = Harness::builder()
             .with_size(egui::vec2(1000.0, 800.0))
+            .with_wait_for_pending_images(false)
             .build_ui_state(
                 draw,
                 Screen {
+                    name,
                     shared,
                     actions: actions.clone(),
                     selection: Selection {
@@ -306,8 +379,8 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
             );
         (window, actions, desktop)
     };
-    let (mut a, actions_a, desktop_a) = open_window();
-    let (mut b, actions_b, desktop_b) = open_window();
+    let (mut a, actions_a, desktop_a) = open_window("A");
+    let (mut b, actions_b, desktop_b) = open_window("B");
 
     eprintln!("STAGE initial");
     both(&mut a, &mut b, |w| {
@@ -339,10 +412,7 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
 
     eprintln!("STAGE Trust in A");
     // Trust in A, from the project's settings.
-    click(&mut a, "Project settings", 0).await;
-    click(&mut a, "Approve project", 0).await;
-    both(&mut a, &mut b, |w| trust(w) == Some(TrustLevel::Approved)).await;
-    click(&mut a, "Close", 0).await;
+    set_project_trust(&mut a, &mut b, TrustLevel::Approved).await;
 
     eprintln!("STAGE Unpin in B");
     // Unpin in B.
@@ -354,14 +424,8 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
 
     eprintln!("STAGE Trust revoked in B");
     // Trust revoked in B, approved again in A.
-    click(&mut b, "Project settings", 0).await;
-    click(&mut b, "Revoke trust", 0).await;
-    both(&mut a, &mut b, |w| trust(w) == Some(TrustLevel::Unapproved)).await;
-    click(&mut b, "Close", 0).await;
-    click(&mut a, "Project settings", 0).await;
-    click(&mut a, "Approve project", 0).await;
-    both(&mut a, &mut b, |w| trust(w) == Some(TrustLevel::Approved)).await;
-    click(&mut a, "Close", 0).await;
+    set_project_trust(&mut b, &mut a, TrustLevel::Unapproved).await;
+    set_project_trust(&mut a, &mut b, TrustLevel::Approved).await;
 
     eprintln!("STAGE Archive in A");
     // Archive in A: the thread leaves both windows, the other one stays.
