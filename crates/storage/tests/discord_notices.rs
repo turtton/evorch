@@ -61,6 +61,7 @@ fn baseline(h: &StorageHandle, generation: u64, latest: Option<&str>) {
         &[],
         DiscordPageProgress::Baseline {
             latest: latest.map(String::from),
+            recovered_floor: 0,
         },
     ))
     .unwrap();
@@ -72,17 +73,24 @@ fn complete(upper: &str) -> DiscordPageProgress {
     }
 }
 
-fn pending(h: &StorageHandle, generation: u64, policy: u64) -> Vec<DiscordNotice> {
-    h.pending_discord_notices(THREAD.into(), generation, policy, 100)
-        .unwrap()
+fn current(generation: u64, policy: u64) -> Vec<DiscordSourceEpoch> {
+    vec![DiscordSourceEpoch {
+        channel_id: CHANNEL.into(),
+        generation,
+        policy,
+    }]
 }
 
-fn claim(notices: Vec<DiscordNotice>, generation: u64, policy: u64) -> DiscordNoticeClaim {
+fn pending(h: &StorageHandle, generation: u64, policy: u64) -> Vec<DiscordNotice> {
+    h.pending_discord_notices(THREAD.into(), current(generation, policy), 100)
+        .unwrap()
+        .notices
+}
+
+fn claim(notices: Vec<DiscordNotice>) -> DiscordNoticeClaim {
     DiscordNoticeClaim {
         run_id: "run-1".into(),
         destination_thread_id: THREAD.into(),
-        generation,
-        policy,
         notices,
     }
 }
@@ -173,7 +181,8 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "scan_upper_message_id",
             "scan_before_message_id",
             "sync_incomplete",
-            "unattended_batches"
+            "unattended_batches",
+            "floor_message_id"
         ]
     );
 }
@@ -325,6 +334,7 @@ fn a_new_connection_retires_what_was_pending_and_the_old_one_can_never_come_back
             &[],
             DiscordPageProgress::Baseline {
                 latest: Some("300".into()),
+                recovered_floor: 0,
             },
         )
     };
@@ -332,8 +342,17 @@ fn a_new_connection_retires_what_was_pending_and_the_old_one_can_never_come_back
     assert!(outcome.restarted);
     assert!(pending(&h, 1, 1).is_empty());
     assert_eq!(
-        h.pending_discord_notices("thread-other".into(), 2, 2, 10)
-            .unwrap(),
+        h.pending_discord_notices(
+            "thread-other".into(),
+            vec![DiscordSourceEpoch {
+                channel_id: CHANNEL.into(),
+                generation: 2,
+                policy: 2,
+            }],
+            10
+        )
+        .unwrap()
+        .notices,
         []
     );
     let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
@@ -403,7 +422,7 @@ fn stale_notices_are_retired_by_connection_and_policy_and_never_claimed() {
     // Another policy version (a block rule may have hidden the author since).
     assert!(pending(&h, 3, 6).is_empty());
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), 3, 6)
+        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6))
             .unwrap(),
         1
     );
@@ -411,13 +430,13 @@ fn stale_notices_are_retired_by_connection_and_policy_and_never_claimed() {
     h.commit_discord_page(commit(3, 6, &["11"], complete("11")))
         .unwrap();
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), 3, 6)
+        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6))
             .unwrap(),
         0
     );
     // An older connection is retired for a newer current one.
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), 4, 9)
+        h.obsolete_stale_discord_notices(THREAD.into(), current(4, 9))
             .unwrap(),
         1
     );
@@ -432,7 +451,7 @@ fn adoption_commits_snapshot_receipts_and_state_together_and_a_replay_adopts_not
     h.commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
         .unwrap();
     let notices = pending(&h, 1, 1);
-    let batch = claim(notices.clone(), 1, 1);
+    let batch = claim(notices.clone());
     // A snapshot that cannot commit (wrong revision) adopts nothing at all.
     assert!(
         h.adopt_discord_notices(batch.clone(), write(Some(99), &batch), 5)
@@ -506,22 +525,37 @@ fn adoption_refuses_another_connection_policy_destination_or_obsolete_notice() {
             "{result:?}"
         );
     };
-    refused(claim(notices.clone(), 1, 4));
-    refused(claim(notices.clone(), 2, 5));
+    // Each notice stands under the connection and policy its own source is at.
+    let under = |generation: u64, policy: u64| -> Vec<DiscordNotice> {
+        notices
+            .iter()
+            .cloned()
+            .map(|mut notice| {
+                notice.generation = generation;
+                notice.policy = policy;
+                notice
+            })
+            .collect()
+    };
+    refused(claim(under(1, 4)));
+    refused(claim(under(2, 5)));
     refused(DiscordNoticeClaim {
         destination_thread_id: "thread-other".into(),
-        ..claim(notices.clone(), 2, 4)
+        ..claim(notices.clone())
     });
     refused(DiscordNoticeClaim {
         notices: vec![],
-        ..claim(notices.clone(), 2, 4)
+        ..claim(notices.clone())
     });
     let mut forged = notices.clone();
     forged[0].notification_id = "discord:forged".into();
-    refused(claim(forged, 2, 4));
-    h.obsolete_stale_discord_notices(THREAD.into(), 2, 5)
+    refused(claim(forged));
+    let mut elsewhere = notices.clone();
+    elsewhere[0].channel_id = "999".into();
+    refused(claim(elsewhere));
+    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 5))
         .unwrap();
-    refused(claim(notices, 2, 4));
+    refused(claim(notices));
     assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
 }
 
@@ -537,7 +571,7 @@ fn only_the_owner_lifts_the_unattended_limit_and_new_messages_never_do() {
         h.commit_discord_page(commit(1, 1, &[&id], complete(&id)))
             .unwrap();
         next += 1;
-        let batch = claim(pending(&h, 1, 1), 1, 1);
+        let batch = claim(pending(&h, 1, 1));
         assert!(
             h.adopt_discord_notices(batch.clone(), write(None, &batch), 5)
                 .unwrap()
@@ -550,7 +584,7 @@ fn only_the_owner_lifts_the_unattended_limit_and_new_messages_never_do() {
     let id = next.to_string();
     h.commit_discord_page(commit(1, 1, &[&id], complete(&id)))
         .unwrap();
-    let batch = claim(pending(&h, 1, 1), 1, 1);
+    let batch = claim(pending(&h, 1, 1));
     assert_eq!(
         h.adopt_discord_notices(batch.clone(), write(None, &batch), 5),
         Err(StorageError::LaneDeliveryConflict("unattended_limit"))
@@ -590,7 +624,7 @@ fn pending_destinations_list_only_threads_with_pending_notices() {
             .unwrap()
             .is_empty()
     );
-    h.obsolete_stale_discord_notices(THREAD.into(), 2, 1)
+    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 1))
         .unwrap();
     assert!(
         h.pending_discord_destinations(String::new())
@@ -626,70 +660,484 @@ fn commit_to(
     }
 }
 
-#[test]
-fn moving_the_intake_to_another_channel_delivers_the_new_channels_notices() {
-    let db = Db::new();
-    let storage = db.open();
-    let h = storage.handle();
-    baseline(&h, 1, Some("100"));
-    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
-        .unwrap();
-    // The same intake thread is bound to channel 201 as connection 2.
+const OTHER: &str = "201";
+
+fn epoch(channel: &str, generation: u64, policy: u64) -> DiscordSourceEpoch {
+    DiscordSourceEpoch {
+        channel_id: channel.into(),
+        generation,
+        policy,
+    }
+}
+
+fn source_baseline(h: &StorageHandle, channel: &str, generation: u64, latest: &str) {
     h.commit_discord_page(commit_to(
-        "201",
-        2,
-        2,
+        channel,
+        generation,
+        generation,
         &[],
         DiscordPageProgress::Baseline {
-            latest: Some("10".into()),
+            latest: Some(latest.into()),
+            recovered_floor: 0,
         },
     ))
     .unwrap();
-    h.commit_discord_page(commit_to("201", 2, 2, &["20"], complete("20")))
+}
+
+fn notices_of(
+    h: &StorageHandle,
+    sources: Vec<DiscordSourceEpoch>,
+    limit: usize,
+) -> Vec<DiscordNotice> {
+    h.pending_discord_notices(THREAD.into(), sources, limit)
+        .unwrap()
+        .notices
+}
+
+#[test]
+fn two_sources_of_one_intake_keep_their_own_rows_positions_and_generations() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "100");
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
         .unwrap();
-    // Delivery sees the newest connection, never the first row of an older channel.
+    // The second source joins the same intake: no row, position or generation of the first moves,
+    // and the first is not refused for a newer generation elsewhere in its intake.
+    source_baseline(&h, OTHER, 2, "10");
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["20"], complete("20")))
+        .unwrap();
+    h.commit_discord_page(commit(1, 1, &["300"], complete("300")))
+        .unwrap();
+    let a = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert_eq!((a.generation, a.cursor.as_deref()), (1, Some("300")));
+    let b = h.discord_scan_state(OTHER.into()).unwrap().unwrap();
+    assert_eq!((b.generation, b.cursor.as_deref()), (2, Some("20")));
     let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
-    assert_eq!((state.generation, state.pending), (2, 1));
+    assert_eq!((state.pending, state.sources), (3, 2));
     assert_eq!(
         h.pending_discord_destinations(String::new()).unwrap(),
         [THREAD]
     );
-    let notices = h.pending_discord_notices(THREAD.into(), 2, 2, 10).unwrap();
-    assert_eq!(notices.len(), 1);
-    let batch = claim(notices, 2, 2);
-    assert!(
-        h.adopt_discord_notices(batch.clone(), write(None, &batch), 5)
-            .unwrap()
-            .is_some()
-    );
-    // The budget moved on the new connection only, and the old channel cannot come back.
+
+    // The second source is registered again as a new connection: only its own pending
+    // notices are retired, and the stale scanner of its old connection is refused. The first
+    // source is untouched.
+    let outcome = h
+        .commit_discord_page(commit_to(
+            OTHER,
+            3,
+            3,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("50".into()),
+                recovered_floor: 0,
+            },
+        ))
+        .unwrap();
+    assert!(outcome.restarted);
     assert_eq!(
-        db.count("SELECT unattended_batches FROM discord_scan_state WHERE channel_id='201'"),
+        h.commit_discord_page(commit_to(OTHER, 2, 2, &["60"], complete("60"))),
+        Err(StorageError::LaneDeliveryConflict("stale_generation"))
+    );
+    assert_eq!(
+        notices_of(&h, vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 3, 3)], 100).len(),
+        2
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE channel_id='201' AND state='pending'"),
+        0
+    );
+    h.commit_discord_page(commit(1, 1, &["400"], complete("400")))
+        .unwrap();
+}
+
+#[test]
+fn a_notice_only_stays_with_the_sources_the_host_still_names() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "100");
+    source_baseline(&h, OTHER, 2, "10");
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["20"], complete("20")))
+        .unwrap();
+    // The host no longer names the second source: its notice is retired, the first's is kept.
+    assert_eq!(
+        h.obsolete_stale_discord_notices(THREAD.into(), vec![epoch(CHANNEL, 1, 1)])
+            .unwrap(),
+        1
+    );
+    assert_eq!(notices_of(&h, vec![epoch(CHANNEL, 1, 1)], 10).len(), 1);
+    // A source whose policy moved retires its own pending notices only.
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["21"], complete("21")))
+        .unwrap();
+    assert_eq!(
+        h.obsolete_stale_discord_notices(
+            THREAD.into(),
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3)]
+        )
+        .unwrap(),
         1
     );
     assert_eq!(
-        db.count("SELECT unattended_batches FROM discord_scan_state WHERE channel_id='200'"),
-        0
+        notices_of(&h, vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3)], 10).len(),
+        1
     );
+    // Nothing named, nothing stays.
     assert_eq!(
-        h.commit_discord_page(commit(1, 1, &["300"], complete("300"))),
-        Err(StorageError::LaneDeliveryConflict("stale_generation"))
+        h.obsolete_stale_discord_notices(THREAD.into(), vec![])
+            .unwrap(),
+        1
     );
-    // Binding the first channel again is a third connection (the ledger never reissues 1).
-    h.commit_discord_page(commit(
-        3,
-        3,
+}
+
+#[test]
+fn a_batch_takes_turns_between_sources_and_one_sources_backlog_cannot_fill_it() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "1");
+    source_baseline(&h, OTHER, 2, "1");
+    let busy: Vec<String> = (10..40).map(|n| n.to_string()).collect();
+    let refs: Vec<&str> = busy.iter().map(String::as_str).collect();
+    h.commit_discord_page(commit(1, 1, &refs, complete("39")))
+        .unwrap();
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["500", "501"], complete("501")))
+        .unwrap();
+    let sources = vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 2)];
+    let batch = notices_of(&h, sources.clone(), DISCORD_CLAIM_MAX);
+    assert_eq!(batch.len(), DISCORD_CLAIM_MAX);
+    let from_other: Vec<_> = batch
+        .iter()
+        .filter(|n| n.channel_id == OTHER)
+        .map(|n| n.message_id.as_str())
+        .collect();
+    assert_eq!(from_other, ["500", "501"]);
+    // Within a source the order is oldest first.
+    let from_busy: Vec<_> = batch
+        .iter()
+        .filter(|n| n.channel_id == CHANNEL)
+        .map(|n| n.message_id.clone())
+        .collect();
+    let mut sorted = from_busy.clone();
+    sorted.sort_by_key(|id| id.parse::<u64>().unwrap());
+    assert_eq!(from_busy, sorted);
+    assert_eq!(from_busy.first().map(String::as_str), Some("10"));
+}
+
+#[test]
+fn the_pending_room_and_the_incomplete_flag_belong_to_each_source() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "1");
+    source_baseline(&h, OTHER, 2, "1");
+    let ids: Vec<String> = (2..(DISCORD_MAX_PENDING as u64 + 7))
+        .map(|n| n.to_string())
+        .collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let upper = ids.last().unwrap().clone();
+    let full = h
+        .commit_discord_page(commit(1, 1, &refs, complete(&upper)))
+        .unwrap();
+    assert_eq!((full.inserted, full.dropped), (DISCORD_MAX_PENDING, 5));
+    // The other source still has its whole room, and its own flag stays down.
+    let other = h
+        .commit_discord_page(commit_to(OTHER, 2, 2, &["9000"], complete("9000")))
+        .unwrap();
+    assert_eq!((other.inserted, other.dropped), (1, 0));
+    let flag = |channel: &str| {
+        h.discord_scan_state(channel.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    };
+    assert!(flag(CHANNEL));
+    assert!(!flag(OTHER));
+    // The intake reports it for any source, and the owner's action clears all of them.
+    assert!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    );
+    assert!(h.reset_discord_attention(THREAD.into()).unwrap());
+    assert!(!flag(CHANNEL));
+}
+
+#[test]
+fn the_unattended_limit_is_the_intakes_and_no_source_that_joins_or_restarts_lifts_it() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "1");
+    source_baseline(&h, OTHER, 2, "1");
+    for (next, round) in (10_u64..).zip(0..DISCORD_MAX_UNATTENDED_BATCHES) {
+        // Batches are drawn alternately from the two sources.
+        let (channel, generation) = if round % 2 == 0 {
+            (CHANNEL, 1)
+        } else {
+            (OTHER, 2)
+        };
+        let id = next.to_string();
+        h.commit_discord_page(commit_to(
+            channel,
+            generation,
+            generation,
+            &[&id],
+            complete(&id),
+        ))
+        .unwrap();
+        let batch = claim(notices_of(
+            &h,
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 2)],
+            DISCORD_CLAIM_MAX,
+        ));
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 6)
+            .unwrap();
+    }
+    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert!(state.paused());
+    // A third source joining, or one of the two being registered again, does not reset it.
+    source_baseline(&h, "202", 3, "1");
+    h.commit_discord_page(commit_to(
+        OTHER,
+        4,
+        4,
         &[],
         DiscordPageProgress::Baseline {
-            latest: Some("400".into()),
+            latest: Some("77".into()),
+            recovered_floor: 0,
         },
     ))
     .unwrap();
-    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
-    assert_eq!(state.generation, 3);
+    assert!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .paused()
+    );
+    h.commit_discord_page(commit(1, 1, &["99"], complete("99")))
+        .unwrap();
+    let batch = claim(notices_of(
+        &h,
+        vec![epoch(CHANNEL, 1, 1)],
+        DISCORD_CLAIM_MAX,
+    ));
     assert_eq!(
-        h.commit_discord_page(commit_to("201", 2, 2, &["30"], complete("30"))),
-        Err(StorageError::LaneDeliveryConflict("stale_generation"))
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 7),
+        Err(StorageError::LaneDeliveryConflict("unattended_limit"))
+    );
+    assert!(h.reset_discord_attention(THREAD.into()).unwrap());
+    assert!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 8)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_row_that_cannot_be_read_does_not_stop_the_others_and_is_not_taken_for_delivered() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "1");
+    source_baseline(&h, OTHER, 2, "1");
+    h.commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
+        .unwrap();
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["20"], complete("20")))
+        .unwrap();
+    // A message ID stored as bytes: the row matches its source but cannot be read as text.
+    db.sql()
+        .execute(
+            "UPDATE discord_notices SET message_id=x'ff00' WHERE message_id='10'",
+            [],
+        )
+        .unwrap();
+    let batch = h
+        .pending_discord_notices(
+            THREAD.into(),
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 2)],
+            DISCORD_CLAIM_MAX,
+        )
+        .unwrap();
+    assert_eq!(batch.quarantined, 1);
+    let ids: Vec<_> = batch
+        .notices
+        .iter()
+        .map(|n| n.message_id.as_str())
+        .collect();
+    assert_eq!(ids, ["11", "20"]);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+        2
+    );
+    // What it stood for is not forgotten: every source of the intake says it is incomplete, and
+    // the valid claim goes through.
+    assert!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    );
+    let claim = claim(batch.notices);
+    assert!(
+        h.adopt_discord_notices(claim.clone(), write(None, &claim), 5)
+            .unwrap()
+            .is_some()
+    );
+    // A second look finds nothing further to quarantine.
+    assert_eq!(
+        h.pending_discord_notices(
+            THREAD.into(),
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 2)],
+            DISCORD_CLAIM_MAX
+        )
+        .unwrap(),
+        DiscordPendingBatch::default()
+    );
+}
+
+#[test]
+fn the_floor_is_stored_with_the_baseline_and_a_position_without_one_is_never_served() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "100");
+    baseline_empty(&h, OTHER, 2);
+    let floor = |channel: &str| h.discord_scan_state(channel.into()).unwrap().unwrap().floor;
+    assert_eq!(floor(CHANNEL), Some(DiscordFloor::At("100".into())));
+    assert_eq!(floor(OTHER), Some(DiscordFloor::Empty));
+    // A later baseline does not move it, and the cursor moving does not either.
+    source_baseline(&h, CHANNEL, 1, "500");
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    assert_eq!(floor(CHANNEL), Some(DiscordFloor::At("100".into())));
+
+    // A row that says it was positioned but holds no floor is of an earlier layout: nothing
+    // can be committed on it, a baseline replaces it, and the source says its sync is incomplete.
+    db.sql()
+        .execute(
+            "UPDATE discord_scan_state SET floor_message_id=NULL WHERE channel_id='200'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(floor(CHANNEL), None);
+    assert_eq!(
+        h.commit_discord_page(commit(1, 1, &["300"], complete("300"))),
+        Err(StorageError::LaneDeliveryConflict("not_initialized"))
+    );
+    source_baseline(&h, CHANNEL, 1, "700");
+    let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert_eq!(state.floor, Some(DiscordFloor::At("700".into())));
+    assert_eq!(state.cursor.as_deref(), Some("700"));
+    assert!(state.sync_incomplete);
+
+    // A new connection starts without a floor and takes its own.
+    h.commit_discord_page(commit(
+        2,
+        2,
+        &[],
+        DiscordPageProgress::Baseline {
+            latest: None,
+            recovered_floor: 0,
+        },
+    ))
+    .unwrap();
+    assert_eq!(floor(CHANNEL), Some(DiscordFloor::Empty));
+}
+
+fn baseline_empty(h: &StorageHandle, channel: &str, generation: u64) {
+    h.commit_discord_page(commit_to(
+        channel,
+        generation,
+        generation,
+        &[],
+        DiscordPageProgress::Baseline {
+            latest: None,
+            recovered_floor: 0,
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_position_whose_record_was_lost_is_not_forgiven_but_a_plain_new_connection_is() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 4, "100");
+    source_baseline(&h, OTHER, 9, "100");
+    // The host made its ledger again above everything storage holds (9): the first source's
+    // position was held under a generation whose record is gone.
+    let lost = |channel: &str, generation: u64, recovered_floor: u64| {
+        h.commit_discord_page(commit_to(
+            channel,
+            generation,
+            generation,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("800".into()),
+                recovered_floor,
+            },
+        ))
+        .unwrap()
+    };
+    assert!(lost(CHANNEL, 10, 9).restarted);
+    let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert!(state.sync_incomplete);
+    assert_eq!(state.cursor.as_deref(), Some("800"));
+    // A source registered again in the ordinary way (the host lost nothing) starts clean.
+    assert!(lost(OTHER, 11, 0).restarted);
+    assert!(
+        !h.discord_scan_state(OTHER.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    );
+    // And a row above the recovered floor is not one of the lost.
+    assert!(lost(OTHER, 12, 9).restarted);
+    assert!(
+        !h.discord_scan_state(OTHER.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    );
+}
+
+#[test]
+fn the_high_water_covers_every_generation_and_policy_storage_holds_a_trace_of() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    assert_eq!(h.discord_high_water().unwrap(), DiscordHighWater::default());
+    source_baseline(&h, CHANNEL, 4, "100");
+    h.commit_discord_page(commit(4, 6, &["200"], complete("200")))
+        .unwrap();
+    assert_eq!(
+        h.discord_high_water().unwrap(),
+        DiscordHighWater {
+            generation: 4,
+            policy: 6
+        }
+    );
+    // A reply attempt of a later generation counts too, and a row that is not a number does not.
+    db.sql()
+        .execute_batch(
+            "INSERT INTO discord_reply_attempts(bot_user_id,channel_id,generation,policy,target_message_id,digest,mode,state,core_epoch,reserved_at,settled_at)
+               VALUES ('300','200',9,2,'1','d','auto','sent','e',1,2);
+             INSERT INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id)
+               VALUES ('discord:odd','200','nan',99,'5','general',0,'thread-intake');",
+        )
+        .unwrap();
+    assert_eq!(
+        h.discord_high_water().unwrap(),
+        DiscordHighWater {
+            generation: 9,
+            policy: 6
+        }
     );
 }
 
@@ -786,7 +1234,7 @@ fn a_failure_before_or_after_either_commit_loses_and_doubles_nothing_across_a_re
             .commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
             .unwrap();
         assert_eq!((outcome.inserted, outcome.duplicates), (0, 2));
-        let batch = claim(pending(&h, 1, 1), 1, 1);
+        let batch = claim(pending(&h, 1, 1));
         // Adoption fails after the receipts were written: no notice, receipt, snapshot or
         // budget change stays.
         db.sql()
@@ -807,7 +1255,7 @@ fn a_failure_before_or_after_either_commit_loses_and_doubles_nothing_across_a_re
     db.sql().execute_batch("DROP TRIGGER fail_adopt").unwrap();
     let storage = db.open();
     let h = storage.handle();
-    let batch = claim(pending(&h, 1, 1), 1, 1);
+    let batch = claim(pending(&h, 1, 1));
     assert!(
         h.adopt_discord_notices(batch.clone(), write(None, &batch), 6)
             .unwrap()

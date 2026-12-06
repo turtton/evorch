@@ -10,17 +10,20 @@
 //!   configuration, records it in the epoch ledger and resolves it against the registered
 //!   projects and the stored intake thread. A ledger that cannot be saved authorizes
 //!   nothing: no stale snapshot is used while an observation failed.
-//! - **One adapter per binding.** Each binding has its own HTTP client and so its own
-//!   rate-limit state. Discord's global limit is per bot, but one binding polls a channel
-//!   every half minute and sends a handful of messages: two bindings that share a bot are
-//!   expected to be rare, and sharing the limit state between them is left to the caller
-//!   that would wire one adapter to several bindings.
+//! - **One adapter per source.** A source is one parent channel of an intake (ADR 0049 §1); a
+//!   single source is the same path with one entry. Each has its own HTTP client, so its own
+//!   route limits, while what Discord limits for the whole bot is held here: a global `429`
+//!   holds every source of that bot, a route `429` and a `403` only their own source, and a
+//!   `401` every source made with that credential.
+//! - **Sources take turns.** A tick shares its pages and member lookups among the sources and
+//!   starts at a different one each time; what one source cannot finish keeps its stored
+//!   position for the next tick, so none is starved and a long gap in one never moves another's.
 //! - **No connection without a verified bot.** A binding is served only after the adapter's
 //!   `verify` succeeded; `401` and an identity mismatch stop replies in the ledger.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -52,14 +55,19 @@ use super::status::{
     problem_of_rest, problem_of_verify,
 };
 use crate::discord_binding::{ResolvedBinding, resolve_all};
-use crate::discord_epoch_store::DiscordEpochStore;
+use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
 /// Seconds between two looks at the channel.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// History pages read per tick; the rest of a long gap is read on the next ticks.
 const PAGES_PER_TICK: usize = 5;
-/// Members looked up per tick while judging a page.
+/// Members looked up per source per tick while judging a page.
 const MEMBER_LOOKUPS_PER_TICK: usize = 50;
+/// History pages read per tick over every source of the host; sources take turns, so one
+/// source with a long gap cannot keep another from being read.
+const PAGES_PER_TICK_ALL: usize = 12;
+/// Members looked up per tick over every source of the host.
+const MEMBER_LOOKUPS_PER_TICK_ALL: usize = 100;
 /// Minimum gap between two tries to bring a binding's connection up.
 const CONNECT_RETRY_MS: i64 = 60_000;
 
@@ -154,76 +162,6 @@ impl Connector for KeyringConnector {
     }
 }
 
-/// Where the connection began, kept beside the epoch ledger: messages at or before it are
-/// not shown by `discord_read`. Without an entry for the current generation nothing is read.
-pub struct FloorStore {
-    path: PathBuf,
-    floors: Mutex<BTreeMap<String, String>>,
-}
-
-impl FloorStore {
-    fn open(path: PathBuf) -> Self {
-        let floors = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self {
-            path,
-            floors: Mutex::new(floors),
-        }
-    }
-
-    fn key(channel: &DiscordId, generation: ConnectionGeneration) -> String {
-        format!("{channel}:{}", generation.get())
-    }
-
-    pub fn get(&self, channel: &DiscordId, generation: ConnectionGeneration) -> Option<Floor> {
-        let floors = self
-            .floors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let value = floors.get(&Self::key(channel, generation))?;
-        if value == "empty" {
-            return Some(Floor::Empty);
-        }
-        DiscordId::try_from(value.as_str()).ok().map(Floor::At)
-    }
-
-    /// Record the floor of a new connection and forget the floors of the channel's older
-    /// connections. Saved before the baseline is committed, so a committed baseline always
-    /// has its floor.
-    fn set(
-        &self,
-        channel: &DiscordId,
-        generation: ConnectionGeneration,
-        floor: &Floor,
-    ) -> std::io::Result<()> {
-        let mut floors = self
-            .floors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = floors.clone();
-        let prefix = format!("{channel}:");
-        next.retain(|key, _| !key.starts_with(&prefix));
-        next.insert(
-            Self::key(channel, generation),
-            match floor {
-                Floor::Empty => "empty".to_owned(),
-                Floor::At(id) => id.as_str().to_owned(),
-            },
-        );
-        let bytes = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
-        let staged = self.path.with_extension("tmp");
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&staged, bytes)?;
-        std::fs::rename(&staged, &self.path)?;
-        *floors = next;
-        Ok(())
-    }
-}
-
 /// A binding that resolved, with what the owner wrote.
 #[derive(Debug, Clone)]
 pub struct Live {
@@ -240,6 +178,12 @@ impl Live {
     }
 }
 
+/// What one tick may still spend over every source of the host.
+struct TickBudget {
+    pages: usize,
+    lookups: usize,
+}
+
 struct Connection {
     credential: CredentialDigest,
     /// Whether the credential it was made with is still the stored one; the reply service asks
@@ -247,6 +191,8 @@ struct Connection {
     credential_valid: Arc<AtomicBool>,
     name: String,
     channel: DiscordId,
+    /// The bot this connection reads with.
+    bot: String,
     generation: ConnectionGeneration,
     adapter: Arc<DiscordAdapter>,
     reply: ReplyService,
@@ -257,7 +203,6 @@ pub struct DiscordHost {
     config_dir: PathBuf,
     sidebar: PathBuf,
     epochs: DiscordEpochStore,
-    floors: FloorStore,
     runtime: WeakAgentRuntime,
     storage: StorageHandle,
     registry: Arc<ApprovalRegistry>,
@@ -267,6 +212,15 @@ pub struct DiscordHost {
     connector: Arc<dyn Connector>,
     connections: Mutex<HashMap<String, Arc<Connection>>>,
     retry_at_ms: Mutex<HashMap<String, i64>>,
+    /// Until when a bot's global rate limit holds, by bot: every source of that bot waits.
+    bot_backoff_until_ms: Mutex<HashMap<String, i64>>,
+    /// Where the next tick starts among the sources, so that none is always last.
+    rotation: AtomicUsize,
+    /// A test's own configuration in place of the files: several sources of one intake can only
+    /// be made this way, because the configuration format of this build holds one binding per
+    /// project; a later change gives users the settings that name several.
+    #[cfg(test)]
+    config_override: Mutex<Option<DiscordConfig>>,
     /// What the supervisor last saw of each binding, for the read-only status.
     observations: ObservationBook,
     status: Arc<StatusHub>,
@@ -288,18 +242,28 @@ pub struct DiscordHostParts {
 
 impl DiscordHost {
     /// # Errors
-    /// The epoch ledger exists but cannot be read: starting from nothing would issue values
-    /// that were issued before.
+    /// The ledger exists but cannot be used (unreadable, of an earlier layout, or older than
+    /// the records storage holds), or the storage high-water cannot be read: starting from
+    /// nothing would issue values that were issued before. Discord then stays closed; the error
+    /// names the way out ([`crate::discord_epoch_store::EpochStoreError::recovery`]).
     pub fn open(
         parts: DiscordHostParts,
     ) -> Result<Arc<Self>, crate::discord_epoch_store::EpochStoreError> {
-        let epochs = DiscordEpochStore::open(parts.config_dir.join("discord-epochs.json"))?;
-        let floors = FloorStore::open(parts.config_dir.join("discord-floors.json"));
+        let high_water = parts
+            .storage
+            .discord_high_water()
+            .map_err(|_| crate::discord_epoch_store::EpochStoreError::Unreadable)?;
+        let epochs = DiscordEpochStore::open(
+            parts.config_dir.join("discord-epochs.json"),
+            StorageHighWater {
+                generation: high_water.generation,
+                policy: high_water.policy,
+            },
+        )?;
         let host = Arc::new(Self {
             config_dir: parts.config_dir,
             sidebar: parts.sidebar,
             epochs,
-            floors,
             runtime: parts.runtime,
             storage: parts.storage,
             registry: parts.registry,
@@ -308,6 +272,10 @@ impl DiscordHost {
             connector: parts.connector,
             connections: Mutex::default(),
             retry_at_ms: Mutex::default(),
+            bot_backoff_until_ms: Mutex::default(),
+            rotation: AtomicUsize::new(0),
+            #[cfg(test)]
+            config_override: Mutex::new(None),
             observations: ObservationBook::default(),
             status: Arc::default(),
             tick_gate: tokio::sync::Mutex::new(()),
@@ -326,7 +294,18 @@ impl DiscordHost {
     /// when it cannot be read or the observation cannot be saved: nothing is authorized on
     /// an older snapshot.
     fn observed(&self) -> Option<DiscordConfig> {
-        let discord = config::Config::load_discord_settings(&self.config_dir).ok()?;
+        #[cfg(test)]
+        let overridden = self
+            .config_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        #[cfg(not(test))]
+        let overridden: Option<DiscordConfig> = None;
+        let discord = match overridden {
+            Some(discord) => discord,
+            None => config::Config::load_discord_settings(&self.config_dir).ok()?,
+        };
         self.epochs.observe(&discord).ok()?;
         Some(discord)
     }
@@ -337,6 +316,20 @@ impl DiscordHost {
         let _ = self.observed();
         self.wake.notify_one();
         self.status.signal().raise();
+    }
+
+    #[cfg(test)]
+    pub(super) fn override_config(&self, discord: Option<DiscordConfig>) {
+        *self
+            .config_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = discord;
+    }
+
+    /// The next tick starts its round at source `n` (modulo the sources there are).
+    #[cfg(test)]
+    pub(super) fn rotate_to(&self, n: usize) {
+        self.rotation.store(n, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -419,16 +412,47 @@ impl DiscordHost {
             .cloned()
     }
 
-    /// The connection and the binding a tool call belongs to, or nothing.
-    fn caller_connection(&self, caller: &DiscordCaller) -> Option<(Arc<Connection>, Live)> {
+    /// Where the source of `live` began: messages at or before it are not shown by
+    /// `discord_read`. It is stored with the baseline, so a source without one under its
+    /// current connection shows nothing.
+    fn floor_of(&self, live: &Live) -> Option<Floor> {
+        let state = self
+            .storage
+            .discord_scan_state(live.binding.channel_id.to_string())
+            .ok()??;
+        if !state.initialized || state.generation != live.resolved.generation.get() {
+            return None;
+        }
+        match state.floor? {
+            storage::discord_notice::DiscordFloor::Empty => Some(Floor::Empty),
+            storage::discord_notice::DiscordFloor::At(id) => {
+                DiscordId::try_from(id.as_str()).ok().map(Floor::At)
+            }
+        }
+    }
+
+    /// The connection and the source a tool call belongs to, or nothing. The caller names its
+    /// intake; `source` is the parent channel a handle it holds was issued for. An intake with
+    /// several sources and no handle to say which one is not answered: the tool takes no
+    /// destination, and a guess would be a source nobody chose.
+    fn caller_connection(
+        &self,
+        caller: &DiscordCaller,
+        source: Option<&DiscordId>,
+    ) -> Option<(Arc<Connection>, Live)> {
         let root = std::fs::canonicalize(&caller.project_root).ok()?;
-        let live = self.live().into_iter().find(|live| {
+        let mut candidates = self.live().into_iter().filter(|live| {
             live.resolved.root == root
-                && live.resolved.generation == caller.generation
+                && live.resolved.intake == caller.generation
                 && live.resolved.thread == caller.thread
-        })?;
+                && source.is_none_or(|channel| live.resolved.channel == *channel)
+        });
+        let live = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
         let connection = self.connection(&live.resolved.name)?;
-        (connection.generation == caller.generation).then_some((connection, live))
+        (connection.generation == live.resolved.generation).then_some((connection, live))
     }
 
     /// The owner saved the configuration with a live verified local connection. Replies
@@ -555,7 +579,20 @@ impl DiscordHost {
         for connection in stale {
             connection.reply.shutdown().await;
         }
-        for l in &live {
+        // The sources take turns at being first, and the pages and member lookups of a tick are
+        // shared among them: a source with a long gap leaves the rest of its gap to the next
+        // tick (its position is stored) and never keeps another source from being read.
+        let mut budget = TickBudget {
+            pages: PAGES_PER_TICK_ALL,
+            lookups: MEMBER_LOOKUPS_PER_TICK_ALL,
+        };
+        let start = if live.is_empty() {
+            0
+        } else {
+            self.rotation.fetch_add(1, Ordering::Relaxed) % live.len()
+        };
+        for index in 0..live.len() {
+            let l = &live[(start + index) % live.len()];
             let connection = match self.connection(&l.resolved.name) {
                 Some(connection) => connection,
                 None => match self.bring_up(l).await {
@@ -563,7 +600,7 @@ impl DiscordHost {
                     None => continue,
                 },
             };
-            self.poll(&connection, l).await;
+            self.poll(&connection, l, &mut budget).await;
         }
         self.status.signal().raise();
     }
@@ -666,6 +703,7 @@ impl DiscordHost {
             credential_valid,
             name: name.clone(),
             channel: live.binding.channel_id.clone(),
+            bot: live.binding.bot_user_id.to_string(),
             generation: live.resolved.generation,
             adapter,
             reply,
@@ -738,6 +776,17 @@ impl DiscordHost {
         false
     }
 
+    /// The held connections that read with `bot`.
+    fn connections_of_bot(&self, bot: &DiscordId) -> Vec<Arc<Connection>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|held| held.bot == bot.as_str())
+            .cloned()
+            .collect()
+    }
+
     fn is_current(&self, connection: &Arc<Connection>) -> bool {
         self.connection(&connection.name)
             .is_some_and(|held| Arc::ptr_eq(&held, connection))
@@ -763,7 +812,12 @@ impl DiscordHost {
     }
 
     /// Walk the channel from the stored position, a bounded number of pages.
-    async fn poll(self: &Arc<Self>, connection: &Arc<Connection>, live: &Live) {
+    async fn poll(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        live: &Live,
+        budget: &mut TickBudget,
+    ) {
         let Some(runtime) = self.runtime() else {
             return;
         };
@@ -771,11 +825,22 @@ impl DiscordHost {
             return;
         }
         let now = self.clock.now_ms();
+        let bot = live.binding.bot_user_id.to_string();
+        let bot_until = self
+            .bot_backoff_until_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&bot)
+            .copied()
+            .unwrap_or(0);
         if now
-            < *connection
-                .backoff_until_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            < bot_until.max(
+                *connection
+                    .backoff_until_ms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            || budget.pages == 0
         {
             return;
         }
@@ -789,6 +854,7 @@ impl DiscordHost {
                 .as_ref()
                 .is_some_and(|s| s.initialized && s.generation == epochs.generation.get());
             if !initialized {
+                budget.pages -= 1;
                 return self.baseline(&runtime, connection, live).await;
             }
             let state = state.expect("initialized implies a state");
@@ -810,6 +876,10 @@ impl DiscordHost {
                 let Some(scan) = scan.as_mut() else {
                     break;
                 };
+                if budget.pages == 0 {
+                    break;
+                }
+                budget.pages -= 1;
                 let step = connection.adapter.scan_page(scan).await?;
                 let mut scanned = Vec::new();
                 for message in step.page.messages {
@@ -817,21 +887,23 @@ impl DiscordHost {
                         && live.binding.requires_role_resolution(&message.author)
                     {
                         if !lookups.contains_key(&message.author) {
-                            let found = if lookups.len() < MEMBER_LOOKUPS_PER_TICK {
-                                match connection.adapter.member_roles(&message.author).await {
-                                    Ok(MemberRoles::Resolved(roles)) => Some(roles),
-                                    Ok(MemberRoles::NotAMember) => None,
-                                    Err(
-                                        error @ (RestError::Unauthorized
-                                        | RestError::CredentialLost),
-                                    ) => {
-                                        return Err(error);
+                            let found =
+                                if lookups.len() < MEMBER_LOOKUPS_PER_TICK && budget.lookups > 0 {
+                                    budget.lookups -= 1;
+                                    match connection.adapter.member_roles(&message.author).await {
+                                        Ok(MemberRoles::Resolved(roles)) => Some(roles),
+                                        Ok(MemberRoles::NotAMember) => None,
+                                        Err(
+                                            error @ (RestError::Unauthorized
+                                            | RestError::CredentialLost),
+                                        ) => {
+                                            return Err(error);
+                                        }
+                                        Err(_) => None,
                                     }
-                                    Err(_) => None,
-                                }
-                            } else {
-                                None
-                            };
+                                } else {
+                                    None
+                                };
                             lookups.insert(message.author.clone(), found);
                         }
                         lookups.get(&message.author).cloned().flatten()
@@ -894,9 +966,9 @@ impl DiscordHost {
         connection: &Connection,
         live: &Live,
     ) -> Result<(), RestError> {
-        let (latest, floor) = match connection.adapter.baseline().await? {
-            Baseline::EmptyChannel => (None, Floor::Empty),
-            Baseline::At(id) => (Some(id.to_string()), Floor::At(id)),
+        let latest = match connection.adapter.baseline().await? {
+            Baseline::EmptyChannel => None,
+            Baseline::At(id) => Some(id.to_string()),
         };
         let epochs = live.epochs();
         if self
@@ -905,19 +977,16 @@ impl DiscordHost {
         {
             return Ok(());
         }
-        // The floor first: a committed baseline must always have one.
-        if self
-            .floors
-            .set(&live.binding.channel_id, epochs.generation, &floor)
-            .is_err()
-        {
-            return Ok(());
-        }
+        // The floor is committed with the baseline, in the one transaction: a committed
+        // baseline always has its floor, and a floor never outlives its baseline.
         let _ = runtime.commit_discord_page(
             &live.binding,
             epochs,
             &[],
-            DiscordPageProgress::Baseline { latest },
+            DiscordPageProgress::Baseline {
+                latest,
+                recovered_floor: self.epochs.recovered_floor(),
+            },
         );
         Ok(())
     }
@@ -926,31 +995,69 @@ impl DiscordHost {
         let channel = live.binding.channel_id.to_string();
         let generation = live.resolved.generation.get();
         match error {
-            RestError::RateLimited { retry_after, .. } => {
+            RestError::RateLimited {
+                retry_after,
+                global,
+            } => {
                 let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
                 let until = now.saturating_add(wait);
-                *connection
-                    .backoff_until_ms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = until;
+                if global {
+                    // Discord's global limit is the bot's: every source that reads with
+                    // this bot waits, whichever channel the request was for.
+                    let mut held = self
+                        .bot_backoff_until_ms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entry = held
+                        .entry(live.binding.bot_user_id.to_string())
+                        .or_insert(0);
+                    *entry = (*entry).max(until);
+                    drop(held);
+                    for sibling in self.connections_of_bot(&live.binding.bot_user_id) {
+                        self.note_problem(&sibling, DiscordProblem::RateLimited, Some(until));
+                    }
+                } else {
+                    *connection
+                        .backoff_until_ms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = until;
+                }
                 self.note_problem(connection, DiscordProblem::RateLimited, Some(until));
             }
             RestError::Unauthorized => {
-                self.note_problem(
-                    connection,
-                    DiscordProblem::TokenRejected,
-                    Some(now + CONNECT_RETRY_MS),
-                );
-                let _ = self.storage.pause_discord_replies(
-                    live.binding.bot_user_id.to_string(),
-                    channel.clone(),
-                    DiscordReplyPause::Unauthorized,
-                    now,
-                );
-                let _ = self
-                    .storage
-                    .mark_discord_sync_incomplete(channel, generation);
-                self.drop_connection(connection);
+                // A rejected token is the credential's, not one channel's: every source that
+                // was made with it stops, and each one's position is no longer known whole.
+                let credential = connection.credential;
+                let rejected: Vec<Arc<Connection>> = self
+                    .connections
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .values()
+                    .filter(|held| held.credential == credential)
+                    .cloned()
+                    .collect();
+                for held in std::iter::once(connection.clone()).chain(
+                    rejected
+                        .into_iter()
+                        .filter(|held| !Arc::ptr_eq(held, connection)),
+                ) {
+                    self.note_problem(
+                        &held,
+                        DiscordProblem::TokenRejected,
+                        Some(now + CONNECT_RETRY_MS),
+                    );
+                    let _ = self.storage.pause_discord_replies(
+                        held.bot.clone(),
+                        held.channel.to_string(),
+                        DiscordReplyPause::Unauthorized,
+                        now,
+                    );
+                    let _ = self.storage.mark_discord_sync_incomplete(
+                        held.channel.to_string(),
+                        held.generation.get(),
+                    );
+                    self.drop_connection(&held);
+                }
             }
             RestError::Forbidden | RestError::HistoryUnavailable => {
                 self.note_problem(
@@ -986,16 +1093,16 @@ impl DiscordToolSink for DiscordHost {
         cursor: Option<String>,
         limit: Option<u8>,
     ) -> DiscordToolAnswer {
-        let Some((connection, live)) = self.caller_connection(caller) else {
+        let source = cursor
+            .as_deref()
+            .and_then(|handle| self.refs.source_of(handle));
+        let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
             return DiscordToolAnswer::Unavailable;
         };
         if !self.credential_holds(&connection, &live.binding).await {
             return DiscordToolAnswer::Unavailable;
         }
-        let Some(floor) = self
-            .floors
-            .get(&live.binding.channel_id, live.resolved.generation)
-        else {
+        let Some(floor) = self.floor_of(&live) else {
             return DiscordToolAnswer::Unavailable;
         };
         let epochs = live.epochs();
@@ -1029,7 +1136,8 @@ impl DiscordToolSink for DiscordHost {
         message_ref: String,
         text: String,
     ) -> DiscordToolAnswer {
-        let Some((connection, live)) = self.caller_connection(caller) else {
+        let source = self.refs.source_of(&message_ref);
+        let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
             return DiscordToolAnswer::Unavailable;
         };
         if !self.credential_holds(&connection, &live.binding).await {
@@ -1245,7 +1353,11 @@ pub fn install(
     }) {
         Ok(host) => host,
         Err(error) => {
-            tracing::warn!(%error, "Discord is unavailable: its epoch ledger cannot be read");
+            tracing::warn!(
+                %error,
+                recovery = error.recovery(),
+                "Discord is unavailable for this start: its epoch ledger cannot be used"
+            );
             return None;
         }
     };
@@ -1266,7 +1378,7 @@ impl DiscordHost {
         Some(runtime::RunConfig {
             project_root: Some(live.resolved.root),
             purpose: runtime::RunPurpose::DiscordIntake {
-                generation: live.resolved.generation,
+                generation: live.resolved.intake,
             },
             conversation: true,
             interactive: true,

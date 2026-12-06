@@ -25,6 +25,14 @@ impl StorageHandle {
         })
     }
 
+    /// Every source of the intake thread is no longer known to be complete.
+    pub fn mark_discord_thread_sync_incomplete(
+        &self,
+        thread: String,
+    ) -> Result<usize, StorageError> {
+        self.lane_job(true, move |c| repo::mark_thread_sync_incomplete(c, &thread))
+    }
+
     pub fn adopt_discord_notices(
         &self,
         claim: DiscordNoticeClaim,
@@ -34,15 +42,14 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now))
     }
 
+    /// Retire the pending notices of `thread` that are not under the connection and policy
+    /// `current` names for their source.
     pub fn obsolete_stale_discord_notices(
         &self,
         thread: String,
-        generation: u64,
-        policy: u64,
+        current: Vec<DiscordSourceEpoch>,
     ) -> Result<usize, StorageError> {
-        self.lane_job(true, move |c| {
-            repo::obsolete_stale(c, &thread, generation, policy)
-        })
+        self.lane_job(true, move |c| repo::obsolete_stale(c, &thread, &current))
     }
 
     /// The owner acted: unattended adoption may run again. `true` when something changed.
@@ -75,15 +82,20 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::pending_destinations(c, &after))
     }
 
+    /// Up to `limit` pending notices of the intake, taking turns between its sources.
     pub fn pending_discord_notices(
         &self,
         thread: String,
-        generation: u64,
-        policy: u64,
+        current: Vec<DiscordSourceEpoch>,
         limit: usize,
-    ) -> Result<Vec<DiscordNotice>, StorageError> {
-        self.lane_job(false, move |c| {
-            repo::pending_notices(c, &thread, generation, policy, limit)
+    ) -> Result<DiscordPendingBatch, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::pending_notices(c, &thread, &current, limit)
         })
+    }
+
+    /// What a ledger made again must keep above.
+    pub fn discord_high_water(&self) -> Result<DiscordHighWater, StorageError> {
+        self.lane_job(false, repo::high_water)
     }
 }

@@ -15,7 +15,16 @@ fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     )?)
 }
 
-const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,unattended_batches";
+const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,unattended_batches,floor_message_id";
+const EMPTY_FLOOR: &str = "empty";
+
+fn floor_of(text: Option<String>) -> Option<DiscordFloor> {
+    match text.as_deref() {
+        Some(EMPTY_FLOOR) => Some(DiscordFloor::Empty),
+        Some(id) if valid_id(id) => Some(DiscordFloor::At(id.to_owned())),
+        _ => None,
+    }
+}
 
 pub(crate) fn scan_state(
     conn: &Connection,
@@ -37,6 +46,7 @@ pub(crate) fn scan_state(
                     scan_before: r.get(7)?,
                     sync_incomplete: r.get(8)?,
                     unattended_batches: r.get(9)?,
+                    floor: floor_of(r.get(10)?),
                 })
             },
         )
@@ -51,9 +61,10 @@ fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize, StorageEr
     )?)
 }
 
-/// Notices and the sweep's progress in one transaction. A connection newer than the
-/// stored one retires everything pending for the channel and starts over; an older one is
-/// a stale scanner and changes nothing.
+/// Notices and the sweep's progress in one transaction. A connection newer than the stored
+/// one retires everything pending for the source and starts over; an older one is a stale
+/// scanner and changes nothing. Another source of the same intake is never looked at: the
+/// rows, the position and the room of each source are its own.
 pub(crate) fn commit_page(
     conn: &Connection,
     commit: &DiscordPageCommit,
@@ -63,14 +74,12 @@ pub(crate) fn commit_page(
     let mut outcome = DiscordPageOutcome::default();
     let channel = commit.channel_id.as_str();
     let thread = commit.destination_thread_id.as_str();
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM discord_scan_state WHERE destination_thread_id=?1 AND channel_id<>?2 AND generation>?3)",
-        params![thread, channel, commit.generation],
-        |r| r.get::<_, bool>(0),
-    )? {
-        // The intake moved to a connection newer than this scanner's.
-        return Err(conflict("stale_generation"));
-    }
+    let recovered_floor = match &commit.progress {
+        DiscordPageProgress::Baseline {
+            recovered_floor, ..
+        } => *recovered_floor,
+        _ => 0,
+    };
     let mut state = match scan_state(&tx, channel)? {
         None => {
             tx.execute(
@@ -84,7 +93,16 @@ pub(crate) fn commit_page(
         }
         Some(state) if commit.generation > state.generation => {
             // A new connection: nothing pending carries over to it, whatever the
-            // destination was, and the position, the budget and the flag start over.
+            // destination was, and the position and the flag start over. A position that
+            // existed under a generation whose record the host lost is not forgiven: the
+            // new connection starts with its sync marked incomplete. What was adopted
+            // without the owner acting stays counted: the limit is the intake's, not the
+            // source's.
+            let lost = if state.initialized {
+                state.generation <= recovered_floor
+            } else {
+                state.sync_incomplete
+            };
             tx.execute(
                 "UPDATE discord_notices SET state='obsolete' WHERE channel_id=?1 AND state='pending'",
                 [channel],
@@ -92,8 +110,8 @@ pub(crate) fn commit_page(
             tx.execute(
                 "UPDATE discord_scan_state SET destination_thread_id=?2,generation=?3,policy=?4,initialized=0,
                    cursor_message_id=NULL,scan_upper_message_id=NULL,scan_before_message_id=NULL,
-                   sync_incomplete=0,unattended_batches=0 WHERE channel_id=?1",
-                params![channel, thread, commit.generation, commit.policy],
+                   floor_message_id=NULL,sync_incomplete=?5 WHERE channel_id=?1",
+                params![channel, thread, commit.generation, commit.policy, lost],
             )?;
             outcome.restarted = true;
             scan_state(&tx, channel)?.ok_or_else(|| conflict("scan_state_missing"))?
@@ -122,17 +140,28 @@ pub(crate) fn commit_page(
             state
         }
     };
-    if let DiscordPageProgress::Baseline { latest } = &commit.progress {
-        if !state.initialized {
+    // A row that says it has a position but no floor is of an earlier layout: its position
+    // cannot be served, and it is not forgiven either.
+    let positioned = state.initialized && state.floor.is_some();
+    if let DiscordPageProgress::Baseline { latest, .. } = &commit.progress {
+        if !positioned {
+            let legacy = state.initialized;
             tx.execute(
-                "UPDATE discord_scan_state SET initialized=1,cursor_message_id=?2 WHERE channel_id=?1",
-                params![channel, latest],
+                "UPDATE discord_scan_state SET initialized=1,cursor_message_id=?2,floor_message_id=?3,
+                   scan_upper_message_id=NULL,scan_before_message_id=NULL,
+                   sync_incomplete=(sync_incomplete OR ?4) WHERE channel_id=?1",
+                params![
+                    channel,
+                    latest,
+                    latest.as_deref().unwrap_or(EMPTY_FLOOR),
+                    legacy
+                ],
             )?;
         }
         tx.commit()?;
         return Ok(outcome);
     }
-    if !state.initialized {
+    if !positioned {
         return Err(conflict("not_initialized"));
     }
     let upper = match &commit.progress {
@@ -245,30 +274,29 @@ pub(crate) fn mark_sync_incomplete(
     Ok(())
 }
 
+/// Every source of `thread` taken together: what is pending under the connection and policy
+/// each is at now, the unattended count of the intake (the largest any of its rows holds,
+/// since a batch is counted on all of them) and whether any source is known to be incomplete.
 pub(crate) fn delivery_state(
     conn: &Connection,
     thread: &str,
 ) -> Result<Option<DiscordDeliveryState>, StorageError> {
-    Ok(conn
-        .query_row(
-            "SELECT s.generation,s.unattended_batches,s.sync_incomplete,
-                    (SELECT COUNT(*) FROM discord_notices n WHERE n.channel_id=s.channel_id
+    let (sources, unattended, incomplete, pending): (u32, u32, bool, u64) = conn.query_row(
+        "SELECT COUNT(*),COALESCE(MAX(s.unattended_batches),0),COALESCE(MAX(s.sync_incomplete),0),
+                COALESCE(SUM((SELECT COUNT(*) FROM discord_notices n WHERE n.channel_id=s.channel_id
                        AND n.generation=s.generation AND n.policy=s.policy
-                       AND n.destination_thread_id=?1 AND n.state='pending')
-             FROM discord_scan_state s WHERE s.destination_thread_id=?1
-               AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
-             ORDER BY s.generation DESC LIMIT 1",
-            [thread],
-            |r| {
-                Ok(DiscordDeliveryState {
-                    generation: r.get(0)?,
-                    unattended_batches: r.get(1)?,
-                    sync_incomplete: r.get(2)?,
-                    pending: r.get(3)?,
-                })
-            },
-        )
-        .optional()?)
+                       AND n.destination_thread_id=?1 AND n.state='pending')),0)
+         FROM discord_scan_state s WHERE s.destination_thread_id=?1
+           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)",
+        [thread],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    Ok((sources > 0).then_some(DiscordDeliveryState {
+        pending,
+        unattended_batches: unattended,
+        sync_incomplete: incomplete,
+        sources,
+    }))
 }
 
 pub(crate) fn pending_destinations(
@@ -281,8 +309,6 @@ pub(crate) fn pending_destinations(
              AND s.policy=n.policy AND s.destination_thread_id=n.destination_thread_id
          WHERE n.state='pending' AND n.destination_thread_id>?1
            AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
-           AND NOT EXISTS (SELECT 1 FROM discord_scan_state newer
-             WHERE newer.destination_thread_id=n.destination_thread_id AND newer.generation>s.generation)
          ORDER BY n.destination_thread_id LIMIT 20",
     )?;
     Ok(statement
@@ -290,40 +316,70 @@ pub(crate) fn pending_destinations(
         .collect::<Result<_, _>>()?)
 }
 
-/// Retire what the connection or the policy has left behind: a notice of an older
-/// connection, or one judged under another policy version. Visibility is judged at
-/// detection, so a policy that moved on may have hidden its author.
+fn sources_json(sources: &[DiscordSourceEpoch]) -> String {
+    serde_json::Value::Array(
+        sources
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "c": source.channel_id,
+                    "g": source.generation,
+                    "p": source.policy,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
+/// Retire what the connection or the policy has left behind: a notice of an older connection
+/// or policy of a source, or one of a source the host no longer names for the intake. Only the
+/// sources in `current` keep their pending notices; one source's change never retires
+/// another's. Visibility is judged at detection, so a policy that moved on may have hidden an
+/// author.
 pub(crate) fn obsolete_stale(
     conn: &Connection,
     thread: &str,
-    generation: u64,
-    policy: u64,
+    current: &[DiscordSourceEpoch],
 ) -> Result<usize, StorageError> {
     Ok(conn.execute(
         "UPDATE discord_notices SET state='obsolete'
-         WHERE destination_thread_id=?1 AND state='pending' AND (generation<?2 OR (generation=?2 AND policy<>?3))",
-        params![thread, generation, policy],
+         WHERE destination_thread_id=?1 AND state='pending' AND NOT EXISTS (
+           SELECT 1 FROM json_each(?2) j
+           WHERE json_extract(j.value,'$.c')=discord_notices.channel_id
+             AND json_extract(j.value,'$.g')=discord_notices.generation
+             AND json_extract(j.value,'$.p')=discord_notices.policy)",
+        params![thread, sources_json(current)],
+    )?)
+}
+
+/// The sync of every source of `thread` is no longer known to be complete.
+pub(crate) fn mark_thread_sync_incomplete(
+    conn: &Connection,
+    thread: &str,
+) -> Result<usize, StorageError> {
+    Ok(conn.execute(
+        "UPDATE discord_scan_state SET sync_incomplete=1 WHERE destination_thread_id=?1 AND sync_incomplete=0",
+        [thread],
     )?)
 }
 
 fn row_notice(r: &rusqlite::Row<'_>) -> rusqlite::Result<(DiscordNotice, String)> {
-    let standing: String = r.get(5)?;
+    let standing: String = r.get(6)?;
     Ok((
         DiscordNotice {
-            notification_id: r.get(0)?,
-            channel_id: r.get(1)?,
-            generation: r.get(2)?,
-            policy: r.get(3)?,
-            message_id: r.get(4)?,
+            notification_id: r.get(1)?,
+            channel_id: r.get(2)?,
+            generation: r.get(3)?,
+            policy: r.get(4)?,
+            message_id: r.get(5)?,
             standing: DiscordNoticeStanding::General,
-            direct_mention: r.get(6)?,
-            destination_thread_id: r.get(7)?,
+            direct_mention: r.get(7)?,
+            destination_thread_id: r.get(8)?,
         },
         standing,
     ))
 }
-
-const NOTICE_COLUMNS: &str = "notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id";
 
 fn notice_of(
     (mut notice, standing): (DiscordNotice, String),
@@ -333,32 +389,70 @@ fn notice_of(
     Ok(notice)
 }
 
-/// Oldest first, only notices of exactly this connection and policy.
+/// Oldest first within a source and taking turns between sources, so a source with a long
+/// backlog cannot keep another's notices out of a batch. Only notices of exactly the
+/// connection and policy `current` names for their source. A row that cannot be read does not
+/// stop the rest: it is retired and the sync of the intake is marked incomplete, so what it
+/// stood for is not taken for delivered.
 pub(crate) fn pending_notices(
     conn: &Connection,
     thread: &str,
-    generation: u64,
-    policy: u64,
+    current: &[DiscordSourceEpoch],
     limit: usize,
-) -> Result<Vec<DiscordNotice>, StorageError> {
-    let mut statement = conn.prepare(&format!(
-        "SELECT {NOTICE_COLUMNS} FROM discord_notices
-         WHERE destination_thread_id=?1 AND state='pending' AND generation=?2 AND policy=?3
-           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
-         ORDER BY LENGTH(message_id),message_id LIMIT ?4"
-    ))?;
-    let rows = statement
-        .query_map(
+) -> Result<DiscordPendingBatch, StorageError> {
+    if current.is_empty() {
+        return Ok(DiscordPendingBatch::default());
+    }
+    let tx = immediate(conn)?;
+    let mut batch = DiscordPendingBatch::default();
+    let mut unreadable = Vec::new();
+    {
+        let mut statement = tx.prepare(
+            "SELECT rid,notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id
+             FROM (
+               SELECT n.rowid AS rid,n.notification_id,n.channel_id,n.generation,n.policy,n.message_id,
+                      n.standing,n.direct_mention,n.destination_thread_id,
+                      ROW_NUMBER() OVER (PARTITION BY n.channel_id ORDER BY LENGTH(n.message_id),n.message_id) AS turn
+               FROM discord_notices n
+               WHERE n.destination_thread_id=?1 AND n.state='pending'
+                 AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
+                 AND EXISTS (SELECT 1 FROM json_each(?2) j
+                   WHERE json_extract(j.value,'$.c')=n.channel_id
+                     AND json_extract(j.value,'$.g')=n.generation
+                     AND json_extract(j.value,'$.p')=n.policy))
+             ORDER BY turn,channel_id LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
             params![
                 thread,
-                generation,
-                policy,
+                sources_json(current),
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
-            row_notice,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(notice_of).collect()
+            |r| {
+                let rowid: i64 = r.get(0)?;
+                Ok((rowid, row_notice(r)))
+            },
+        )?;
+        for row in rows {
+            let (rowid, decoded) = row?;
+            match decoded.map_err(StorageError::from).and_then(notice_of) {
+                Ok(notice) => batch.notices.push(notice),
+                Err(_) => unreadable.push(rowid),
+            }
+        }
+    }
+    if !unreadable.is_empty() {
+        for rowid in &unreadable {
+            tx.execute(
+                "UPDATE discord_notices SET state='obsolete' WHERE rowid=?1 AND state='pending'",
+                [rowid],
+            )?;
+        }
+        mark_thread_sync_incomplete(&tx, thread)?;
+        batch.quarantined = unreadable.len();
+    }
+    tx.commit()?;
+    Ok(batch)
 }
 
 fn receipt_id(notice: &DiscordNotice) -> String {
@@ -366,8 +460,9 @@ fn receipt_id(notice: &DiscordNotice) -> String {
 }
 
 /// The snapshot, the receipts and the adopted state of the notices in one transaction.
-/// A notice that is not pending under exactly the claimed connection and policy fails the
-/// whole batch; one already adopted is skipped, so a replay adopts nothing twice.
+/// A notice that is not pending under exactly the connection and policy its source is at
+/// fails the whole batch; one already adopted is skipped, so a replay adopts nothing twice.
+/// The unattended count is the intake's: one batch counts once, whatever sources it drew on.
 pub(crate) fn accept(
     conn: &Connection,
     claim: &DiscordNoticeClaim,
@@ -381,26 +476,35 @@ pub(crate) fn accept(
     }
     let state = delivery_state(&tx, &claim.destination_thread_id)?
         .ok_or_else(|| conflict("destination_unknown"))?;
-    if state.generation != claim.generation {
-        return Err(conflict("stale_generation"));
-    }
     let mut missing = Vec::new();
     for notice in &claim.notices {
-        if notice.destination_thread_id != claim.destination_thread_id
-            || notice.generation != claim.generation
-            || notice.policy != claim.policy
-        {
+        if notice.destination_thread_id != claim.destination_thread_id {
             return Err(conflict("stale_notice"));
+        }
+        let source_current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM discord_scan_state WHERE channel_id=?1 AND destination_thread_id=?2
+               AND generation=?3 AND policy=?4)",
+            params![
+                notice.channel_id,
+                claim.destination_thread_id,
+                notice.generation,
+                notice.policy
+            ],
+            |r| r.get(0),
+        )?;
+        if !source_current {
+            return Err(conflict("stale_generation"));
         }
         let row: Option<(String, Option<String>)> = tx
             .query_row(
                 "SELECT state,receipt_prompt_id FROM discord_notices WHERE notification_id=?1
-                   AND destination_thread_id=?2 AND generation=?3 AND policy=?4",
+                   AND destination_thread_id=?2 AND channel_id=?3 AND generation=?4 AND policy=?5",
                 params![
                     notice.notification_id,
                     claim.destination_thread_id,
-                    claim.generation,
-                    claim.policy
+                    notice.channel_id,
+                    notice.generation,
+                    notice.policy
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -443,15 +547,15 @@ pub(crate) fn accept(
     }
     tx.execute(
         "UPDATE discord_scan_state SET unattended_batches=unattended_batches+1
-         WHERE destination_thread_id=?1 AND generation=?2",
-        params![claim.destination_thread_id, claim.generation],
+         WHERE destination_thread_id=?1",
+        params![claim.destination_thread_id],
     )?;
     tx.commit()?;
     Ok(Some(snapshot))
 }
 
 /// The owner acted (real input, explicit resume): adoption may run again and the
-/// incomplete-sync flag is acknowledged.
+/// incomplete-sync flag of every source is acknowledged.
 pub(crate) fn reset_attention(conn: &Connection, thread: &str) -> Result<bool, StorageError> {
     Ok(conn.execute(
         "UPDATE discord_scan_state SET unattended_batches=0,sync_incomplete=0
@@ -471,4 +575,21 @@ pub(crate) fn adopted_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Strin
     Ok(statement
         .query_map([json], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
+}
+
+/// The highest generation and policy version any Discord row holds, the replies' included.
+/// A row whose number is not an integer is not counted: it can never equal one that is issued.
+pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageError> {
+    let (generation, policy): (u64, u64) = conn.query_row(
+        "SELECT COALESCE(MAX(g),0),COALESCE(MAX(p),0) FROM (
+           SELECT generation AS g,policy AS p FROM discord_scan_state
+             WHERE typeof(generation)='integer' AND typeof(policy)='integer'
+           UNION ALL SELECT generation,policy FROM discord_notices
+             WHERE typeof(generation)='integer' AND typeof(policy)='integer'
+           UNION ALL SELECT generation,policy FROM discord_reply_attempts
+             WHERE typeof(generation)='integer' AND typeof(policy)='integer')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(DiscordHighWater { generation, policy })
 }

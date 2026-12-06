@@ -238,9 +238,14 @@ pub struct RunRestoreDescriptor {
     /// Comparison material only; a snapshot never grants Setup authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_binding: Option<uuid::Uuid>,
-    /// Comparison material only; a snapshot never grants Discord intake authority.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discord_intake: Option<config::ConnectionGeneration>,
+    /// Comparison material only; a snapshot never grants Discord intake authority. A value of
+    /// an earlier layout reads as the legacy generation, which no host issues.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "config::deserialize_saved_intake"
+    )]
+    pub discord_intake: Option<config::IntakeGeneration>,
     #[serde(default)]
     pub lane_scope: Option<event_bus::LaneScope>,
     #[serde(default)]
@@ -1074,6 +1079,32 @@ fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolC
 mod tests {
     use super::safe_context_end;
     use providers::{ContentBlock, Message, Role, ToolResultContent};
+
+    #[test]
+    fn an_intake_marker_of_an_earlier_layout_restores_as_the_legacy_one_and_never_fails_the_run() {
+        for (marker, expected) in [
+            (serde_json::json!(5), config::IntakeGeneration::LEGACY),
+            (
+                serde_json::json!("garbage"),
+                config::IntakeGeneration::LEGACY,
+            ),
+            (
+                serde_json::json!("i0000000000000007-3"),
+                config::IntakeGeneration::new(7, 3),
+            ),
+        ] {
+            let config = serde_json::json!({
+                "role": "orchestrator", "name": null, "parent_run_id": null,
+                "interactive": true, "keep_alive": true, "category": null,
+                "load_skills": [], "model_preference": null,
+                "restorable": true, "non_restorable_reason": null,
+                "discord_intake": marker,
+            });
+            let descriptor: super::RunRestoreDescriptor = serde_json::from_value(config)
+                .expect("an earlier layout of the marker does not fail the restore");
+            assert_eq!(descriptor.discord_intake, Some(expected));
+        }
+    }
 
     #[test]
     fn restored_state_preserves_mcp_snapshot_and_pending_harness_notice() {

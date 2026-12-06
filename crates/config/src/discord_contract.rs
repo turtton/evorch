@@ -279,6 +279,17 @@ impl RefTable {
         Ok(issued.scope.clone())
     }
 
+    /// The parent channel `handle` was issued for, if it is a live handle. This only routes a
+    /// call to the source that issued it; opening the handle is still [`Self::open`], which
+    /// judges the kind, the intake, the connection and the policy.
+    pub fn channel_of(&self, handle: &str, now_ms: i64) -> Option<DiscordId> {
+        if !well_formed(handle) {
+            return None;
+        }
+        let issued = self.entries.get(handle)?;
+        (now_ms < issued.expires_at_ms).then(|| issued.scope.channel.clone())
+    }
+
     /// Drops what has expired at the front of the issue order, then the oldest until one
     /// more handle fits.
     fn make_room(&mut self, now_ms: i64) {

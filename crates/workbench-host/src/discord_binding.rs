@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use config::{
     ConnectionGeneration, DiscordBinding, DiscordConfig, DiscordEpochLedger, DiscordEpochs,
-    PolicyVersion,
+    DiscordId, IntakeGeneration, PolicyVersion,
 };
-use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim};
+use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim, IntakeSource};
 use storage::threads::ThreadRow;
 use workspace_state::{ProjectId, ProjectRecord, ThreadChatRole, ThreadRecord};
 
@@ -38,6 +38,12 @@ pub struct ResolvedBinding {
     pub project: ProjectId,
     pub root: PathBuf,
     pub thread: String,
+    /// The parent channel this source reads.
+    pub channel: DiscordId,
+    /// The intake's generation: its project, thread, bot and credential. Sources that come
+    /// or go leave it as it is.
+    pub intake: IntakeGeneration,
+    /// This source's own connection generation and policy version.
     pub generation: ConnectionGeneration,
     pub policy: PolicyVersion,
 }
@@ -60,7 +66,7 @@ pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
 pub fn resolve_binding(
     name: &str,
     binding: &DiscordBinding,
-    epochs: Option<DiscordEpochs>,
+    epochs: Option<(IntakeGeneration, DiscordEpochs)>,
     projects: &[ProjectRecord],
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
@@ -69,7 +75,7 @@ pub fn resolve_binding(
     if !binding.enabled {
         return Err(BindingRejection::Disabled);
     }
-    let epochs = epochs.ok_or(BindingRejection::EpochNotRecorded)?;
+    let (intake, epochs) = epochs.ok_or(BindingRejection::EpochNotRecorded)?;
     let root = canonical(&binding.project_root).ok_or(BindingRejection::RootUnavailable)?;
     let project = projects
         .iter()
@@ -121,6 +127,8 @@ pub fn resolve_binding(
         project: project.id.clone(),
         root,
         thread: binding.intake_thread.clone(),
+        channel: binding.channel_id.clone(),
+        intake,
         generation: epochs.generation,
         policy: epochs.policy,
     })
@@ -129,9 +137,11 @@ pub fn resolve_binding(
 /// Resolve every binding. A binding that does not resolve is simply absent: it never
 /// blocks another one, and it is reported with its reason.
 ///
-/// One project has one binding. The configuration can only compare roots as written, so
-/// two bindings that reach the same canonical root through different spellings are both
-/// refused here rather than one being chosen.
+/// The bindings of one project are the sources of one intake only while they agree on its
+/// thread, bot and credential. The configuration can only compare roots as written, so
+/// two bindings that reach the same canonical root through different spellings and name
+/// different intakes, and any two that name one parent channel, are both refused here rather
+/// than one being chosen.
 pub fn resolve_all(
     discord: &DiscordConfig,
     ledger: &DiscordEpochLedger,
@@ -149,7 +159,9 @@ pub fn resolve_all(
                 resolve_binding(
                     name,
                     binding,
-                    ledger.epochs(binding),
+                    ledger
+                        .intake_generation(binding)
+                        .zip(ledger.epochs(binding)),
                     projects,
                     threads,
                     &stored_thread,
@@ -158,17 +170,38 @@ pub fn resolve_all(
             )
         })
         .collect();
-    let roots: Vec<Option<PathBuf>> = resolved
-        .iter()
-        .map(|(_, result)| result.as_ref().ok().map(|binding| binding.root.clone()))
+    // One project has one intake: its bindings are the sources of that intake only while they
+    // agree on its thread, bot and credential (the intake fingerprint names exactly that). Two
+    // that reach the same canonical root with a different intake, or one parent channel named
+    // twice, are all refused here rather than one being chosen. This is judged on what the
+    // configuration says, not on which of them the ledger happens to have recorded.
+    let facts: Vec<_> = discord
+        .bindings
+        .values()
+        .map(|binding| {
+            binding.enabled.then(|| {
+                (
+                    canonical(&binding.project_root),
+                    binding.intake_fingerprint(),
+                    binding.channel_id.clone(),
+                )
+            })
+        })
         .collect();
     for (index, (_, result)) in resolved.iter_mut().enumerate() {
-        if roots[index].is_some()
-            && roots
-                .iter()
-                .enumerate()
-                .any(|(other, root)| other != index && *root == roots[index])
-        {
+        let Some((root, intake, channel)) = &facts[index] else {
+            continue;
+        };
+        let clash = facts.iter().enumerate().any(|(other, candidate)| {
+            other != index
+                && candidate
+                    .as_ref()
+                    .is_some_and(|(other_root, other_intake, other_channel)| {
+                        (root.is_some() && other_root == root && other_intake != intake)
+                            || other_channel == channel
+                    })
+        });
+        if clash {
             *result = Err(BindingRejection::ProjectAlreadyBound);
         }
     }
@@ -195,11 +228,18 @@ where
     F: Fn() -> Vec<ResolvedBinding> + Send + Sync + 'static,
 {
     fn is_current(&self, claim: IntakeClaim<'_>) -> bool {
-        self.current(claim).is_some()
+        !self.current(claim).is_empty()
     }
 
-    fn current_policy(&self, claim: IntakeClaim<'_>) -> Option<PolicyVersion> {
-        self.current(claim).map(|binding| binding.policy)
+    fn current_sources(&self, claim: IntakeClaim<'_>) -> Vec<IntakeSource> {
+        self.current(claim)
+            .into_iter()
+            .map(|binding| IntakeSource {
+                channel: binding.channel,
+                generation: binding.generation,
+                policy: binding.policy,
+            })
+            .collect()
     }
 }
 
@@ -207,13 +247,20 @@ impl<F> BindingAuthority<F>
 where
     F: Fn() -> Vec<ResolvedBinding> + Send + Sync + 'static,
 {
-    fn current(&self, claim: IntakeClaim<'_>) -> Option<ResolvedBinding> {
-        let root = canonical(claim.project_root)?;
-        (self.resolve)().into_iter().find(|binding| {
-            binding.root == root
-                && binding.generation == claim.generation
-                && binding.thread == claim.thread
-        })
+    /// Every source the host names for the intake `claim` is about, and nothing when the
+    /// intake is not current.
+    fn current(&self, claim: IntakeClaim<'_>) -> Vec<ResolvedBinding> {
+        let Some(root) = canonical(claim.project_root) else {
+            return Vec::new();
+        };
+        (self.resolve)()
+            .into_iter()
+            .filter(|binding| {
+                binding.root == root
+                    && binding.intake == claim.generation
+                    && binding.thread == claim.thread
+            })
+            .collect()
     }
 }
 
@@ -329,6 +376,15 @@ mod tests {
         ledger
     }
 
+    fn issued_for(
+        ledger: &DiscordEpochLedger,
+        binding: &DiscordBinding,
+    ) -> Option<(IntakeGeneration, DiscordEpochs)> {
+        ledger
+            .intake_generation(binding)
+            .zip(ledger.epochs(binding))
+    }
+
     fn resolve_with(
         f: &Fixture,
         projects: &[ProjectRecord],
@@ -339,7 +395,7 @@ mod tests {
         resolve_binding(
             "main",
             &f.binding,
-            ledger_for(&f.binding).epochs(&f.binding),
+            issued_for(&ledger_for(&f.binding), &f.binding),
             projects,
             threads,
             |_| stored,
@@ -371,6 +427,11 @@ mod tests {
         let issued = ledger_for(&f.binding).epochs(&f.binding).unwrap();
         assert_eq!(resolved.generation, issued.generation);
         assert_eq!(resolved.policy, issued.policy);
+        assert_eq!(
+            Some(resolved.intake),
+            ledger_for(&f.binding).intake_generation(&f.binding)
+        );
+        assert_eq!(resolved.channel, f.binding.channel_id);
     }
 
     #[test]
@@ -607,6 +668,73 @@ mod tests {
     }
 
     #[test]
+    fn bindings_that_share_an_intake_are_its_sources_and_one_channel_is_never_two() {
+        let f = fixture();
+        let resolve_config = |config: &DiscordConfig| {
+            let mut ledger = DiscordEpochLedger::default();
+            ledger.observe(config);
+            resolve_all(
+                config,
+                &ledger,
+                std::slice::from_ref(&f.project),
+                &[record(&f.project)],
+                |_| Some(row(&f.root)),
+                |_| false,
+            )
+        };
+        let mut second = f.binding.clone();
+        second.channel_id = id("201");
+        second.guild_id = id("101");
+        let mut config = DiscordConfig::default();
+        config.bindings.insert("a_main".into(), f.binding.clone());
+        config.bindings.insert("b_second".into(), second.clone());
+        let resolved: Vec<ResolvedBinding> = resolve_config(&config)
+            .into_iter()
+            .map(|(_, result)| result.expect("both are sources of one intake"))
+            .collect();
+        assert_eq!(resolved[0].intake, resolved[1].intake);
+        assert_ne!(resolved[0].generation, resolved[1].generation);
+        assert_ne!(resolved[0].channel, resolved[1].channel);
+        let authority = BindingAuthority::new({
+            let resolved = resolved.clone();
+            move || resolved.clone()
+        });
+        let claim = IntakeClaim {
+            project_root: &f.root,
+            thread: "thread-intake",
+            generation: resolved[0].intake,
+        };
+        let sources = authority.current_sources(claim);
+        assert_eq!(
+            sources
+                .iter()
+                .map(|source| source.channel.to_string())
+                .collect::<Vec<_>>(),
+            ["200", "201"]
+        );
+
+        // Another bot makes another intake of the same project: neither is chosen.
+        let mut other_bot = second.clone();
+        other_bot.bot_user_id = id("301");
+        config.bindings.insert("b_second".into(), other_bot);
+        assert!(
+            resolve_config(&config)
+                .iter()
+                .all(|(_, result)| *result == Err(BindingRejection::ProjectAlreadyBound))
+        );
+
+        // One parent channel is never two sources.
+        let mut same_channel = f.binding.clone();
+        same_channel.guild_id = id("100");
+        config.bindings.insert("b_second".into(), same_channel);
+        assert!(
+            resolve_config(&config)
+                .iter()
+                .all(|(_, result)| *result == Err(BindingRejection::ProjectAlreadyBound))
+        );
+    }
+
+    #[test]
     fn authority_follows_the_current_resolution_not_a_remembered_one() {
         let f = fixture();
         let resolved = resolve(
@@ -626,26 +754,20 @@ mod tests {
             thread,
             generation,
         };
-        assert!(authority.is_current(claim("thread-intake", resolved.generation)));
+        assert!(authority.is_current(claim("thread-intake", resolved.intake)));
         // The destination thread is mandatory and must be the binding's own.
-        assert!(!authority.is_current(claim("thread-other", resolved.generation)));
-        assert!(!authority.is_current(claim("", resolved.generation)));
-        // Another connection generation is another connection.
-        let mut ledger = ledger_for(&f.binding);
-        let mut moved = f.binding.clone();
-        moved.channel_id = id("999");
-        let mut config = DiscordConfig::default();
-        config.bindings.insert("main".into(), moved.clone());
-        ledger.observe(&config);
-        let moved_generation = ledger.epochs(&moved).unwrap().generation;
-        assert!(!authority.is_current(claim("thread-intake", moved_generation)));
+        assert!(!authority.is_current(claim("thread-other", resolved.intake)));
+        assert!(!authority.is_current(claim("", resolved.intake)));
+        // Another intake generation is another intake.
+        let other = IntakeGeneration::new(2, 1);
+        assert!(!authority.is_current(claim("thread-intake", other)));
         assert!(!authority.is_current(IntakeClaim {
             project_root: &f.other_root,
             thread: "thread-intake",
-            generation: resolved.generation,
+            generation: resolved.intake,
         }));
         current.lock().unwrap().clear();
-        assert!(!authority.is_current(claim("thread-intake", resolved.generation)));
+        assert!(!authority.is_current(claim("thread-intake", resolved.intake)));
     }
 
     #[test]
@@ -653,7 +775,7 @@ mod tests {
         let f = fixture();
         let projects = [f.project.clone()];
         let mut ledger = ledger_for(&f.binding);
-        let before = ledger.epochs(&f.binding).unwrap();
+        let before = ledger.intake_generation(&f.binding).unwrap();
         let mut elsewhere = f.binding.clone();
         elsewhere.intake_thread = "thread-other".into();
         let mut config = DiscordConfig::default();
@@ -664,14 +786,14 @@ mod tests {
         let after = resolve_binding(
             "main",
             &f.binding,
-            ledger.epochs(&f.binding),
+            issued_for(&ledger, &f.binding),
             &projects,
             &[record(&f.project)],
             |_| Some(row(&f.root)),
             |_| false,
         )
         .unwrap();
-        assert_ne!(after.generation, before.generation);
+        assert_ne!(after.intake, before);
         let authority = BindingAuthority::new({
             let after = after.clone();
             move || vec![after.clone()]
@@ -679,12 +801,12 @@ mod tests {
         assert!(!authority.is_current(IntakeClaim {
             project_root: &f.root,
             thread: "thread-intake",
-            generation: before.generation,
+            generation: before,
         }));
         assert!(authority.is_current(IntakeClaim {
             project_root: &f.root,
             thread: "thread-intake",
-            generation: after.generation,
+            generation: after.intake,
         }));
     }
 }
