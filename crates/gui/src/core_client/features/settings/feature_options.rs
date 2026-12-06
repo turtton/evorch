@@ -23,6 +23,8 @@ use workbench_protocol::namespaces::settings::{
 const DEFAULT_DAYS: u32 = 7;
 /// Room kept at the right of a card for its switch.
 const SWITCH_GUTTER: f32 = 56.0;
+/// Room a polling number and its suffix take, for keeping a label with it.
+const POLL_NUMBER_WIDTH: f32 = 72.0;
 const MODAL_WIDTH: f32 = 720.0;
 const MODAL_MAX_HEIGHT: f32 = 760.0;
 const MODAL_MARGIN: f32 = SP_4 * 1.5;
@@ -503,13 +505,13 @@ fn chip(ui: &mut egui::Ui, restart: bool) {
     }
 }
 
-/// One card: the icon, the title with its chip, the switch at the right, a description and
-/// what the card shows under them.
+/// One card: the icon, the title with its chip, the switch at the right, a one-line summary
+/// with an ⓘ that holds the rest, and what the card shows under them.
 fn card(
     ui: &mut egui::Ui,
     (icon, title): (&str, &str),
     restart: bool,
-    description: &str,
+    (summary, about): (&str, &str),
     on: Option<&mut bool>,
     editable: bool,
     body: impl FnOnce(&mut egui::Ui),
@@ -528,7 +530,10 @@ fn card(
                     ui.label(medium(title).size(FONT_H4));
                     chip(ui, restart);
                 });
-                ui.label(muted(description));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(muted(summary));
+                    info_mark(ui, &format!("About {title}"), about);
+                });
             });
             if let Some(on) = on {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -540,16 +545,26 @@ fn card(
     });
 }
 
-/// A labelled switch with a line of help under it, inside a card.
-fn option_row(ui: &mut egui::Ui, label: &str, help: &str, on: &mut bool) {
+/// A small ⓘ that only explains: `about` shows on hover and `name` is its accessible name.
+/// It sends nothing when clicked.
+pub(super) fn info_mark(ui: &mut egui::Ui, name: &str, about: &str) -> egui::Response {
+    let response =
+        ui.add(egui::Label::new(muted(icons::INFO)).sense(egui::Sense::focusable_noninteractive()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name));
+    response.on_hover_text(about)
+}
+
+/// A switch with a label, inside a card. `label` is what is painted, `name` is the switch's
+/// accessible name, and `help` shows when the label is hovered.
+fn option_row(ui: &mut egui::Ui, (label, name): (&str, &str), help: &str, on: &mut bool) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width(ui.available_width() - SWITCH_GUTTER);
-            ui.label(label);
-            ui.label(muted(help));
+            ui.add(egui::Label::new(label).sense(egui::Sense::hover()))
+                .on_hover_text(help);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            switch(ui, on, label);
+            switch(ui, on, name);
         });
     });
 }
@@ -563,6 +578,26 @@ fn number<T: egui::emath::Numeric>(
 ) {
     let response = ui.add(egui::DragValue::new(value).range(range).suffix(suffix));
     accessible(&response, label);
+}
+
+/// A polling label with its number. The pair moves to the next row together when it does not
+/// fit, so a number never ends up alone under the wrong label.
+fn poll_pair(ui: &mut egui::Ui, label: &str, hover: &str, number: impl FnOnce(&mut egui::Ui)) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::WHITE)
+        .size()
+        .x;
+    let needed = label_width + POLL_NUMBER_WIDTH + ui.spacing().item_spacing.x * 3.0;
+    if ui.available_width() < needed && ui.cursor().min.x > ui.max_rect().left() + 0.5 {
+        ui.end_row();
+    }
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(label).sense(egui::Sense::hover()))
+            .on_hover_text(hover);
+        number(ui);
+    });
 }
 
 fn step_row(ui: &mut egui::Ui, step: &mut Step, before: &str, after: &str, label: &str) {
@@ -654,7 +689,10 @@ fn sandbox_review_card(ui: &mut egui::Ui, options: &mut FeatureOptions, editable
         ui,
         (icons::SHIELD, "Sandbox review"),
         false,
-        "How a call that needs to leave the sandbox is reviewed. This is the default of every thread; a thread can set its own from the shield in its composer. Applied to the running core as soon as it is saved.",
+        (
+            "Default for every thread",
+            "How a call that needs to leave the sandbox is reviewed. A thread can set its own from the shield in its composer.",
+        ),
         None,
         editable,
         |ui| {
@@ -679,7 +717,10 @@ fn pull_request_card(
         ui,
         (icons::LINK, "Pull request view"),
         restart,
-        "Track the CI and review state of the pull request linked to a thread and show it above the conversation. Uses the GitHub CLI (gh).",
+        (
+            "CI and review state above the conversation",
+            "Track the CI and review state of the pull request linked to a thread. Uses the GitHub CLI (gh).",
+        ),
         Some(&mut enabled),
         editable,
         |ui| {
@@ -689,13 +730,16 @@ fn pull_request_card(
             ui.add_space(SP_1);
             option_row(
                 ui,
-                "Auto-fix notifications",
+                ("Auto-fix notifications", "Auto-fix notifications"),
                 "The global switch for automatic fix notifications. Each pull request still needs its own opt-in.",
                 &mut pr.auto_fix_enabled,
             );
             option_row(
                 ui,
-                "Use PR state in escalation review",
+                (
+                    "Use PR state in escalation review",
+                    "Use PR state in escalation review",
+                ),
                 "Include the fetched pull request state when a permission escalation is reviewed.",
                 &mut pr.include_in_review,
             );
@@ -708,42 +752,45 @@ fn pull_request_card(
             } else {
                 icons::CARET_RIGHT
             };
-            let header =
-                ui.add(egui::Button::new(format!("{arrow} Polling   {summary}")).frame(false));
+            let heading = if *polling_open {
+                format!("{arrow} Polling")
+            } else {
+                format!("{arrow} Polling   {summary}")
+            };
+            let header = ui.add(egui::Button::new(heading).frame(false));
             accessible(&header, "Polling");
             if header.clicked() {
                 *polling_open = !*polling_open;
             }
             if *polling_open {
-                ui.horizontal(|ui| {
-                    ui.label("Check pending pull requests every");
-                    number(
-                        ui,
-                        &mut pr.pending_poll_seconds,
-                        5..=3_600,
-                        "Pending poll seconds",
-                        " s",
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Check stable pull requests every");
-                    number(
-                        ui,
-                        &mut pr.stable_poll_seconds,
-                        30..=86_400,
-                        "Stable poll seconds",
-                        " s",
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Give up one fetch after");
-                    number(
-                        ui,
-                        &mut pr.timeout_seconds,
-                        1..=300,
-                        "Fetch timeout seconds",
-                        " s",
-                    );
+                ui.horizontal_wrapped(|ui| {
+                    poll_pair(ui, "Pending", "Check pending pull requests every", |ui| {
+                        number(
+                            ui,
+                            &mut pr.pending_poll_seconds,
+                            5..=3_600,
+                            "Pending poll seconds",
+                            " s",
+                        );
+                    });
+                    poll_pair(ui, "Stable", "Check stable pull requests every", |ui| {
+                        number(
+                            ui,
+                            &mut pr.stable_poll_seconds,
+                            30..=86_400,
+                            "Stable poll seconds",
+                            " s",
+                        );
+                    });
+                    poll_pair(ui, "Timeout", "Give up one fetch after", |ui| {
+                        number(
+                            ui,
+                            &mut pr.timeout_seconds,
+                            1..=300,
+                            "Fetch timeout seconds",
+                            " s",
+                        );
+                    });
                 });
             }
         },
@@ -752,9 +799,12 @@ fn pull_request_card(
 }
 
 fn web_tools_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, editable: bool) {
-    let running = options
+    // Only a running value that differs from the saved one is worth a line; the draft being
+    // edited is not compared.
+    let now = options
         .view
         .as_ref()
+        .filter(|view| view.running.agent_web_tools != view.saved.agent_web_tools)
         .map(|view| view.running.agent_web_tools);
     let Some(draft) = &mut options.draft else {
         return;
@@ -763,15 +813,15 @@ fn web_tools_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool
         ui,
         (icons::GLOBE, "Agent web tools"),
         restart,
-        "Lets roles that are allowed use web search and fetch. Each call still follows the tool policy. A run that already started keeps the tools it was sent.",
+        (
+            "Web search and fetch for allowed roles",
+            "Each call still follows the tool policy. A run that already started keeps the tools it was sent.",
+        ),
         Some(&mut draft.web_tools),
         editable,
         |ui| {
-            if let Some(running) = running {
-                ui.label(muted(format!(
-                    "Running core: {}",
-                    if running { "on" } else { "off" }
-                )));
+            if let Some(now) = now {
+                ui.label(muted(format!("Now: {}", if now { "on" } else { "off" })));
             }
         },
     );
@@ -794,14 +844,17 @@ fn idle_compaction_card(
         ui,
         (icons::MOON, "Idle compaction"),
         restart,
-        "Compacts a conversation that waits for input shortly before its prompt cache expires. The delay is counted from the last request, and nothing starts before the conversation has been idle for a minute. The delay of each provider and model is set in Model Settings, under Compaction, which appears while this is on.",
+        (
+            "Compact idle threads before the cache expires",
+            "Starts only after a minute idle, counted from the last request. Set the delay per provider and model in Model Settings › Compaction.",
+        ),
         Some(&mut draft.idle_enabled),
         editable,
         |ui| {
             if !compaction_enabled {
                 ui.label(muted(icons::with_icon(
                     icons::INFO,
-                    "Compaction is turned off in the settings file (compaction.enabled), so nothing is compacted whatever this says.",
+                    "Compaction is off in Config file",
                 )));
             }
         },
@@ -818,7 +871,10 @@ fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
         ui,
         (icons::EYE, "Agent browser"),
         restart,
-        "Tools that let the agent operate a browser. They are registered when a Chromium or Chrome executable is found.",
+        (
+            "Let agents operate a browser",
+            "Registered when a Chromium or Chrome executable is found.",
+        ),
         Some(&mut enabled),
         editable,
         |ui| {
@@ -826,10 +882,11 @@ fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
                 ui.label(muted("Browser executable"));
                 let executable = ui.add(
                     egui::TextEdit::singleline(&mut browser.executable)
-                        .hint_text("Auto-detect (CHROME \u{2192} PATH)")
+                        .hint_text("Auto-detect")
                         .desired_width(f32::INFINITY),
                 );
                 accessible(&executable, "Browser executable");
+                executable.on_hover_text("CHROME \u{2192} PATH");
                 ui.horizontal(|ui| {
                     ui.label("Open tabs, all runs");
                     number(ui, &mut browser.max_pages, 1..=1024, "Open tabs, all runs", "");
@@ -838,7 +895,7 @@ fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
                 });
                 option_row(
                     ui,
-                    "Coordinate clicks",
+                    ("Click by screenshot position", "Coordinate clicks"),
                     "Also register browser_click_at, which clicks at coordinates read from a screenshot.",
                     &mut browser.coordinate_actions,
                 );
@@ -857,7 +914,10 @@ fn cleanup_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
         ui,
         (icons::ARCHIVE, "Thread cleanup"),
         restart,
-        "Archive threads that are no longer used, and delete archived threads after a while. Pinned threads, evaluation samples and running threads are left alone.",
+        (
+            "Pinned, eval and running threads are kept",
+            "Deletion is confirmed when the core starts, and while it runs when nothing else is working on the thread.",
+        ),
         None,
         editable,
         |ui| {
@@ -875,10 +935,6 @@ fn cleanup_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
                 "days",
                 "Delete archived threads",
             );
-            ui.label(muted(icons::with_icon(
-                icons::INFO,
-                "Deletion is confirmed when the core starts, and while it runs at a moment when nothing else is working on the thread. Turning a step off writes 0 to the settings file.",
-            )));
         },
     );
 }
@@ -897,12 +953,15 @@ fn band(ui: &mut egui::Ui, view: &FeatureSettingsView, dirty: bool) -> bool {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(icons::ARROWS_CLOCKWISE).color(palette().WARNING_FG));
-            ui.colored_label(
-                palette().WARNING_FG,
-                format!(
-                    "{} saved. A core restart applies the saved values; work in progress stops at a safe point and continues in the new core.",
-                    joined(&names)
-                ),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{}: restart to apply", joined(&names)))
+                        .color(palette().WARNING_FG),
+                )
+                .sense(egui::Sense::hover()),
+            )
+            .on_hover_text(
+                "A core restart applies the saved values; work in progress stops at a safe point and continues in the new core.",
             );
             let button = ui.add_enabled(
                 !dirty,
@@ -980,12 +1039,6 @@ fn draw_header(ui: &mut egui::Ui, rect: egui::Rect, busy: bool, action: &mut Opt
     header.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.label(egui::RichText::new(icons::SLIDERS_HORIZONTAL).size(FONT_ICON));
         ui.label(h3("Features"));
-        ui.add(
-            egui::Label::new(muted(
-                "On or off per feature. Saved to the settings file (config.toml).",
-            ))
-            .truncate(),
-        );
     });
 }
 

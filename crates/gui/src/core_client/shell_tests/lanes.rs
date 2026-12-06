@@ -259,13 +259,11 @@ fn a_lane_threads_conversation_shows_its_card_and_continues_a_stopped_lead() {
     screen.harness.get_by_label(LANE_TITLE).click();
     screen.settle_lanes();
     screen.harness.get_by_label("lane · attached");
-    screen
-        .harness
-        .get_by_label("The lead was stopped: 2 notice(s) are held, not lost, and it is not woken.");
+    screen.harness.get_by_label("Lead stopped · 2 held");
     screen.harness.get_by_label("working");
     screen
         .harness
-        .get_by_label("Report #3: Redirect tests written; running the suite");
+        .get_by_label("#3 Redirect tests written; running the suite");
     assert!(
         screen
             .harness
@@ -416,9 +414,9 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
     screen.settle_lanes();
     for label in [
         "Cover the redirect with tests",
-        "lane · attached",
         "started",
         "working",
+        "Report milestones (attached)",
         "Report completion only (summary)",
         "Detach lane",
         "Close by human decision…",
@@ -426,6 +424,8 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
     ] {
         screen.harness.get_by_label(label);
     }
+    // The policy is the selected side of the choice, so the row has no badge for it.
+    assert!(screen.harness.query_by_label("lane · attached").is_none());
     assert!(
         screen
             .harness
@@ -435,13 +435,25 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
 
     screen
         .harness
-        .get_by_label("Cover the redirect with tests")
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cover the redirect with tests",
+        )
         .click();
     screen.settle_lanes();
-    screen.harness.get_by_label("Lane lane-4");
+    // The detail is headed by the objective, and the lane's id and revisions are on hover.
     screen
         .harness
-        .get_by_label("attached · management revision 5 · brief revision 2 · generation 1");
+        .get_by_role_and_label(
+            egui::accesskit::Role::Label,
+            "Cover the redirect with tests",
+        )
+        .hover();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_label("lane-4 · management revision 5 · brief revision 2 · generation 1");
+    screen.harness.get_by_label("lane · attached");
     screen.harness.get_by_label("Open lane");
     screen.harness.get_by_label("Resume notifications");
     // The lead's own conversation already continues it: the tab offers no Continue lead.
@@ -503,11 +515,12 @@ fn a_lane_card_names_what_wants_attention_and_offers_the_operation_that_clears_i
         .get_by_label("Wake paused: 3 notices in a row woke no progress");
     screen
         .harness
-        .get_by_label("Report #4: Which fixture user should the tests log in as? (needs a person)");
+        .get_by_label("#4 Which fixture user should the tests log in as?");
+    assert!(screen.harness.query_all_by_label("Needs you").count() >= 1);
     assert!(
         screen
             .harness
-            .query_by_label_contains("The lead was stopped")
+            .query_by_label_contains("Lead stopped")
             .is_none()
     );
     assert!(screen.harness.query_by_label("Continue lead").is_none());

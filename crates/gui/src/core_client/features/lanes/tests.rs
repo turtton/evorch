@@ -3,7 +3,7 @@
 //! an answer for a lane or lead no longer shown is dropped.
 use super::*;
 use crate::core_client::features::execution::tests::{
-    answer, asked, command_of, ok_command, query_of, query_reply, screen,
+    Screen, answer, asked, command_of, ok_command, query_of, query_reply, screen,
 };
 use crate::core_client::features::{FeatureAction, FeatureRequest};
 use crate::panes::lane_widgets::STALE_NOTICE;
@@ -104,10 +104,50 @@ fn a_lane_is_listed_from_the_ledger_and_its_operations_name_the_revision_shown()
     screen.get_by_label("objective l1");
     screen.get_by_label("objective l2");
 
+    // A row says its policy as the selected side; the other side is the choice. A row of a
+    // managed lane has no `lane · attached` badge: the selection already says it.
+    let selected = |screen: &egui_kittest::Harness<'static, Screen>, name: &str| -> Vec<bool> {
+        screen
+            .get_all_by_label(name)
+            .map(|node| node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+            .collect()
+    };
+    assert_eq!(
+        selected(&screen, "Report milestones (attached)"),
+        [true, false]
+    );
+    assert_eq!(
+        selected(&screen, "Report completion only (summary)"),
+        [false, true]
+    );
+    assert!(screen.query_by_label("lane · attached").is_none());
+
+    // Choosing the policy a lane already has sends nothing.
     screen
-        .get_by_label("Report completion only (summary)")
+        .get_all_by_label("Report milestones (attached)")
+        .next()
+        .expect("the first row's choice")
+        .click();
+    screen.run();
+    assert!(
+        !asked(&mut screen)
+            .iter()
+            .any(|a| matches!(a.request, FeatureRequest::Command(_)))
+    );
+
+    screen
+        .get_all_by_label("Report completion only (summary)")
+        .next()
+        .expect("the first row's choice")
         .click();
     let policy = asked(&mut screen);
+    assert_eq!(
+        policy
+            .iter()
+            .filter(|a| matches!(a.request, FeatureRequest::Command(_)))
+            .count(),
+        1
+    );
     let manage = manage_of(&policy[0]);
     assert_eq!(manage.request.lane_id.as_str(), "l1");
     assert_eq!(manage.request.expected_management_revision, Revision(3));
@@ -129,6 +169,169 @@ fn a_lane_is_listed_from_the_ledger_and_its_operations_name_the_revision_shown()
         asked(&mut screen)
             .iter()
             .any(|a| matches!(&a.request, FeatureRequest::Query(q) if is_list(q)))
+    );
+}
+
+// Given: a pane 440 wide and a lane whose objective is far longer than a line
+// When: its row is drawn
+// Then: the objective wraps in the room the three actions leave, the actions stay in the row
+//       and do not overlap each other or the objective, and the policy choice is whole
+#[test]
+fn a_long_objective_wraps_beside_the_row_actions_in_a_narrow_pane() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(440.0, 600.0));
+    let first = asked(&mut screen);
+    let mut long = summary("l1", "attached", 3);
+    let objective =
+        "Migrate every settings page to the new form and keep the old routes working ".repeat(4);
+    long["objective_preview"] = json!(objective.trim());
+    answer(&mut screen, tag_of(&first, is_list), lanes(vec![long]));
+    screen.run_steps(4);
+    let actions: Vec<egui::Rect> = ["Detach lane", "Close by human decision…", "Discard…"]
+        .into_iter()
+        .map(|name| screen.get_by_label(name).rect())
+        .collect();
+    let title = screen
+        .get_by_role_and_label(Role::Button, objective.trim())
+        .rect();
+    let choices: Vec<egui::Rect> = [
+        "Report milestones (attached)",
+        "Report completion only (summary)",
+    ]
+    .into_iter()
+    .map(|name| screen.get_by_label(name).rect())
+    .collect();
+    for (index, rect) in actions.iter().enumerate() {
+        assert!(rect.width() > 0.0 && rect.right() <= 440.0, "{rect:?}");
+        assert!(
+            !rect.intersects(title),
+            "{rect:?} overlaps the objective {title:?}"
+        );
+        for other in &actions[index + 1..] {
+            assert!(!rect.intersects(*other), "{rect:?} overlaps {other:?}");
+        }
+    }
+    assert!(
+        title.height() > 2.0 * actions[0].height(),
+        "the objective wraps: {title:?}"
+    );
+    for rect in &choices {
+        assert!(rect.width() > 0.0 && rect.right() <= 440.0, "{rect:?}");
+        assert!(
+            rect.height() < 2.0 * actions[0].height(),
+            "a choice is one line: {rect:?}"
+        );
+    }
+    assert!(!choices[0].intersects(choices[1]));
+}
+
+// Given: a lane whose latest Report asks for a person and whose Ready answers the current brief
+// When: each detail is drawn
+// Then: the Report is its number and words with a `Needs you` badge, the Ready of the current
+//       brief has no warning line, and its note is on the Ready badge's hover
+#[test]
+fn a_report_that_needs_a_person_has_a_badge_and_a_current_ready_has_no_warning_line() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes(vec![summary("l1", "attached", 3)]),
+    );
+    screen
+        .get_by_role_and_label(Role::Button, "objective l1")
+        .click();
+    let detail_ask = asked(&mut screen);
+    let current = query_reply(
+        json!({"type": "lanes", "payload": {"type": "lane", "payload": {
+        "summary": {
+            "lane_id": "l1", "thread_id": "thread-l1", "lead_thread_id": "lead",
+            "policy": "attached", "management_revision": "3", "brief_revision": "2",
+            "objective_preview": "objective l1", "root_run": "run-lane", "generation": "1",
+            "start": "started", "last_activity_at": "1700000000000", "revision": "1",
+            "latest_report_status": "ready"},
+        "latest_report": {"seq": "4", "status": "ready", "summary": "done", "needs_human": true,
+            "management_revision": "3", "brief_revision": "2", "created_at": "1700000000001"},
+        "ready": {"report_seq": "4", "brief_revision": "2", "brief_changed_since": false,
+            "readiness": "awaiting_close"},
+        "delivery": {"held": false, "pending_count": 0},
+        "attention": []}}}),
+    );
+    answer(&mut screen, detail_ask[0].tag, current);
+    screen.run();
+    screen.get_by_label("#4 done");
+    screen.get_by_label("Needs you");
+    screen.get_by_label("Review: approved");
+    assert!(
+        screen
+            .query_by_label("Ready is for an older brief")
+            .is_none()
+    );
+    screen.get_by_label("ready (unverified)").hover();
+    screen.run_steps(4);
+    screen.get_by_label(
+        "The lane says its work is done. Nothing has verified it yet.\nThe Ready answers brief revision 2. It does not block a close.",
+    );
+}
+
+// Given: a managed lane in the list / When: its close and discard icons are hovered
+// Then: they keep their old button names and say that closing only records an end
+#[test]
+fn the_close_and_discard_icons_keep_their_names_and_say_what_closing_does_not_do() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes(vec![summary("l1", "attached", 3)]),
+    );
+    for name in ["Close by human decision…", "Discard…"] {
+        assert!(screen.query_by_label_contains(close::MEANING).is_none());
+        screen.get_by_label(name).hover();
+        screen.run_steps(4);
+        screen.get_by_label(&format!("{name} — {}", close::MEANING));
+        screen.get_by_label("objective l1").hover();
+        screen.run_steps(4);
+    }
+}
+
+// Given: an opened lane / When: its detail is drawn
+// Then: the heading is the objective, the routing is a short line whose full sentence is only
+//       on hover of the line or of its ⓘ, and the revisions are on hover of the heading
+#[test]
+fn the_detail_names_the_lane_by_its_objective_and_explains_routing_on_hover() {
+    const ROUTING: &str = "Questions go to the lead first, which answers them or passes them to you. Questions, ready and failed reports are saved for the lead and wake it once it has finished.";
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes(vec![summary("l1", "attached", 3)]),
+    );
+    screen
+        .get_by_role_and_label(Role::Button, "objective l1")
+        .click();
+    let detail_ask = asked(&mut screen);
+    answer(&mut screen, detail_ask[0].tag, detail("l1", false, 3));
+    screen.run();
+    screen.get_by_role_and_label(Role::Label, "objective l1");
+    screen.get_by_label("Questions → lead first");
+    assert!(screen.query_by_label(ROUTING).is_none());
+    screen.get_by_label("About lane routing").hover();
+    screen.run_steps(4);
+    screen.get_by_label(ROUTING);
+    screen
+        .get_by_role_and_label(Role::Label, "objective l1")
+        .hover();
+    screen.run_steps(4);
+    screen.get_by_label("l1 · management revision 3 · brief revision 2 · generation 1");
+    assert!(
+        screen
+            .query_by_label_contains(
+                "The Ready answers brief revision 1, and the brief was revised"
+            )
+            .is_none()
     );
 }
 
@@ -400,8 +603,13 @@ fn held_notices_are_resumed_for_the_current_lead_root_and_revision_only() {
     };
     assert_eq!(lane_id.as_str(), "l1");
     answer(&mut screen, detail_ask[0].tag, detail("l1", true, 3));
+    // The lead's stop is a short line; the full sentence is on hover.
+    screen.get_by_label("Lead stopped · 2 held").hover();
+    screen.run_steps(4);
     screen
         .get_by_label("The lead was stopped: 2 notice(s) are held, not lost, and it is not woken.");
+    screen.get_by_label("Ready is for an older brief").hover();
+    screen.run_steps(4);
     screen.get_by_label(
         "The Ready answers brief revision 1, and the brief was revised after it. It does not block a close.",
     );
@@ -1490,12 +1698,16 @@ fn an_opened_lane_is_in_view_in_a_pane_with_both_lists() {
         ),
     );
     screen.run();
-    screen.get_by_label("objective m0").click();
+    screen
+        .get_by_role_and_label(Role::Button, "objective m0")
+        .click();
     let detail_ask = asked(&mut screen);
     answer(&mut screen, detail_ask[0].tag, detail("m0", false, 3));
     screen.run();
     crate::core_client::features::execution::tests::capture(&mut screen, "lanes-detail");
-    let heading = screen.get_by_label("Lane m0").rect();
+    let heading = screen
+        .get_by_role_and_label(Role::Label, "objective m0")
+        .rect();
     assert!(
         heading.top() >= 0.0 && heading.bottom() <= 600.0,
         "the detail is in the pane: {heading:?}"
@@ -1549,11 +1761,15 @@ fn opening_the_same_lane_again_after_a_thread_switch_scrolls_to_its_detail() {
         'static,
         crate::core_client::features::execution::tests::Screen,
     >| {
-        screen.get_by_label("objective m0").click();
+        screen
+            .get_by_role_and_label(Role::Button, "objective m0")
+            .click();
         let detail_ask = asked(screen);
         answer(screen, detail_ask[0].tag, detail("m0", false, 3));
         screen.run_steps(4);
-        let heading = screen.get_by_label("Lane m0").rect();
+        let heading = screen
+            .get_by_role_and_label(Role::Label, "objective m0")
+            .rect();
         assert!(
             heading.top() >= 0.0 && heading.center().y <= HEIGHT,
             "the detail's top is in view: {heading:?}"

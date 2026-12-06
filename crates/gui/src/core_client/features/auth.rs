@@ -76,6 +76,8 @@ struct Session {
 /// The first tag of the auth controller; the settings' own tags stay below it.
 pub(super) const TAG_BASE: u64 = 1 << 32;
 
+const SIGN_IN_HOVER: &str = "Saves the provider, then signs in";
+
 /// What [`AuthFeature::credential_of`] can say of a profile's credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CredentialNow {
@@ -514,20 +516,14 @@ impl AuthFeature {
                     if let Some(absolute) = &summary.tooltip {
                         label.on_hover_text(absolute);
                     }
+                    if let Some(CredentialRef::Env { var }) =
+                        slot.as_ref().map(|slot| &slot.storage)
+                    {
+                        ui.label(muted(format!("${var}")));
+                    }
                 });
                 if let Some(note) = summary.note {
                     ui.add(egui::Label::new(muted(note)).wrap());
-                }
-                if let Some(slot) = &slot {
-                    let storage = match &slot.storage {
-                        CredentialRef::Env { var } => {
-                            format!("Read from environment variable {var}.")
-                        }
-                        CredentialRef::Keyring { service, account } => format!(
-                            "Stored in the credential store (service \"{service}\", account {account}). Secrets are never shown."
-                        ),
-                    };
-                    ui.add(egui::Label::new(muted(storage)).wrap());
                 }
                 outcome = self.account_actions(ui, ctx, account, slot.as_ref(), login, &shared);
                 if let Some(name) = account.profile {
@@ -556,12 +552,6 @@ impl AuthFeature {
             // needs the saved provider, so it is saved first and signed in only after that
             // worked.
             if login.is_some() {
-                ui.add(
-                    egui::Label::new(muted(
-                        "Sign-in needs a saved provider: this saves it first, and continues only once that worked.",
-                    ))
-                    .wrap(),
-                );
                 let enabled = account.savable && self.can_start_login();
                 let sign_in = ui.add_enabled(
                     enabled,
@@ -569,16 +559,15 @@ impl AuthFeature {
                         .fill(palette().ACCENT),
                 );
                 accessible(&sign_in, "Save & sign in");
+                sign_in
+                    .clone()
+                    .on_hover_text(SIGN_IN_HOVER)
+                    .on_disabled_hover_text(SIGN_IN_HOVER);
                 if sign_in.clicked() {
                     outcome = Some(AccountAction::SaveAndSignIn);
                 }
             } else {
-                ui.add(
-                    egui::Label::new(muted(
-                        "Save the provider first; its API key is stored from this card afterwards.",
-                    ))
-                    .wrap(),
-                );
+                ui.add(egui::Label::new(muted("Save to add an API key")).wrap());
             }
             return outcome;
         };
@@ -629,9 +618,12 @@ impl AuthFeature {
                 let empty = typed.trim().is_empty();
                 let button = ui.add_enabled(
                     !empty && !busy,
-                    egui::Button::new(icons::with_icon(icons::KEY, "Store key")),
+                    egui::Button::new(icons::with_icon(icons::KEY, "Save key")),
                 );
                 accessible(&button, "Save API key");
+                let button = button
+                    .on_hover_text("Save API key")
+                    .on_disabled_hover_text("Save API key");
                 store = button.clicked();
             });
             if store {

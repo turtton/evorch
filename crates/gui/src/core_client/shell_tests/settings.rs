@@ -304,7 +304,7 @@ fn settings(section: &str) -> (Screen, std::collections::BTreeSet<String>) {
 fn the_providers_section_lists_providers_and_confirms_a_delete() {
     let (mut screen, before) = settings("Providers");
     let harness = &screen.harness;
-    harness.get_by_label("Where models come from, with their sign-in and model list");
+    harness.get_by_label("Sign-in and models");
     for name in ["local", "codex", "claude", "api"] {
         harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
     }
@@ -348,14 +348,22 @@ fn the_providers_section_lists_providers_and_confirms_a_delete() {
     screen.harness.get_by_label("Delete provider").click();
     screen.harness.run_steps(4);
     screen.harness.get_by_label("Delete local?");
-    screen.harness.get_by_label("Confirm delete");
-    screen.harness.get_by_label("Keep profile");
+    screen.harness.get_by_label("Delete");
+    screen.harness.get_by_label("Cancel");
+    screen
+        .harness
+        .get_by_label("Sign-in / API key is kept.")
+        .hover();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(
+        "The provider is removed from the settings. Its stored sign-in or API key is not deleted: sign out first to remove it.",
+    );
     assert!(
         screen.settle().is_empty(),
         "nothing is sent before the confirmation"
     );
     screen.capture("delete-confirm");
-    screen.harness.get_by_label("Keep profile").click();
+    screen.harness.get_by_label("Cancel").click();
     screen.harness.run_steps(4);
     assert!(screen.harness.query_by_label("Delete local?").is_none());
     assert_english(&screen, &before);
@@ -379,9 +387,7 @@ fn the_account_card_reads_state_and_expiry_in_english() {
     screen
         .harness
         .get_by_label("Environment variable LOCAL_KEY is not set");
-    screen
-        .harness
-        .get_by_label("Read from environment variable LOCAL_KEY.");
+    screen.harness.get_by_label("$LOCAL_KEY");
     screen.capture("provider-api-key-missing");
 
     select(&mut screen, "codex");
@@ -669,7 +675,16 @@ fn fetch_models_lists_what_the_core_found_and_the_quota_switch_names_its_default
         )
         .scroll_to_me();
     screen.harness.run_steps(8);
-    screen.harness.get_by_label("Default: on");
+    // The switch keeps its name and state; its default is no longer spelled out under it.
+    let quota = screen.harness.get_by_role_and_label(
+        egui::accesskit::Role::CheckBox,
+        "Show quota in the status bar",
+    );
+    assert_eq!(
+        quota.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(screen.harness.query_by_label("Default: on").is_none());
     screen.capture("quota-switch");
 }
 
@@ -1567,9 +1582,14 @@ fn the_request_cap_is_shown_changed_and_cleared_in_the_provider_form() {
 
     let (screen, sent) = save_claude_work_with_cap(None);
     screen.harness.get_by_label("Max concurrent requests");
-    screen
-        .harness
-        .get_by_label_contains("Leave empty for no limit");
+    screen.harness.get_by_label("About max concurrent requests");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Leave empty for no limit")
+            .is_none(),
+        "the help is behind the \u{24d8}, not under the field"
+    );
     assert!(
         screen.harness.query_all_by_value("3").next().is_some(),
         "the field starts from the saved cap"
@@ -1669,11 +1689,24 @@ fn save_openai_limit(
 //       the provider's name and the typed number), and an empty field is sent as no limit
 #[test]
 fn the_limit_of_a_read_only_provider_is_shown_changed_and_cleared() {
-    let (screen, sent) = save_openai_limit(None);
+    let (mut screen, sent) = save_openai_limit(None);
     screen.harness.get_by_label("Max concurrent requests");
+    screen.harness.get_by_label("About max concurrent requests");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Leave empty for no limit")
+            .is_none(),
+        "the help is behind the \u{24d8}, not under the field"
+    );
     screen
         .harness
-        .get_by_label_contains("Leave empty for no limit");
+        .get_by_label("About max concurrent requests")
+        .hover();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(
+        "The most inference requests sent to this provider at once. Leave empty for no limit.",
+    );
     assert!(screen.harness.query_all_by_value("3").next().is_some());
     assert!(sent.is_none());
     assert!(

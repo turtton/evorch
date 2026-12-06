@@ -1072,7 +1072,7 @@ fn a_new_provider_form_names_what_is_missing_and_sends_nothing() {
     add_provider(&mut screen, "OpenAI-compatible");
     assert!(
         screen
-            .query_all_by_label_contains("its API key is stored from this card afterwards")
+            .query_all_by_label_contains("Save to add an API key")
             .next()
             .is_some()
     );
@@ -1081,6 +1081,57 @@ fn a_new_provider_form_names_what_is_missing_and_sends_nothing() {
     assert!(asked(&mut screen).is_empty());
     screen.run_steps(2);
     screen.get_by_label("Enter a base URL.");
+}
+
+// Given: a saved provider whose key is read from an environment variable
+// When: Stored is chosen
+// Then: the keyring account, which a save needs and which is empty, is on screen without
+//       opening Advanced
+#[test]
+fn choosing_stored_for_an_env_var_provider_shows_the_empty_account_unfolded() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    select_provider(&mut screen, "local");
+    screen.get_by_role_and_label(Role::Button, "Stored").click();
+    screen.run();
+    screen.get_by_role_and_label(Role::TextInput, "Keyring service");
+    let account = screen.get_by_role_and_label(Role::TextInput, "Keyring account");
+    assert_eq!(account.value().unwrap_or_default(), "");
+}
+
+// Given: a new provider, whose keyring service and account are filled in
+// When: its Advanced fold is hovered, opened, edited and closed
+// Then: the fold starts closed and says both values, opening shows them for editing, and
+//       closing keeps what was typed
+#[test]
+fn the_keyring_advanced_fold_starts_closed_and_keeps_what_is_typed() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    add_provider(&mut screen, "OpenAI-compatible");
+    assert!(screen.query_by_label("Keyring account").is_none());
+    screen.get_by_label("Advanced").hover();
+    screen.run_steps(4);
+    screen.get_by_label_contains("Keyring service: evorch · account: ");
+
+    screen.get_by_label("Advanced").click();
+    screen.run_steps(4);
+    let account = screen.get_by_role_and_label(Role::TextInput, "Keyring account");
+    account.focus();
+    screen.run_steps(2);
+    screen
+        .get_by_role_and_label(Role::TextInput, "Keyring account")
+        .type_text("-2");
+    screen.run_steps(2);
+    screen.get_by_label("Advanced").click();
+    screen.run_steps(4);
+    assert!(screen.query_by_label("Keyring account").is_none());
+    screen.get_by_label("Advanced").click();
+    screen.run_steps(4);
+    let value = screen
+        .get_by_role_and_label(Role::TextInput, "Keyring account")
+        .value()
+        .unwrap_or_default();
+    assert!(value.ends_with("-2"), "{value}");
 }
 
 // Given: a provider form opened at revision `a`

@@ -2,20 +2,24 @@
 //! notices held for its lead, and the brief. The Lanes tab draws it for the opened lane, and
 //! the conversation of a lane's thread draws it under its header, as the embedded
 //! workbench's lane card.
-use egui::Ui;
+use egui::{Label, RichText, Sense, Ui};
 use workbench_protocol::{
     ids::ThreadId,
     lane_attention::LaneAttentionAction,
-    namespaces::lanes::{LaneDetail, LaneSummary},
+    namespaces::lanes::{LaneDetail, LaneReportStatus, LaneSummary},
 };
 
 use crate::panes::lane_widgets::{
-    CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS, attention_tag_label,
-    brief_body, close_record_badge, held_line, policy_badge, policy_word, review_line,
-    routing_notice, status_badge,
+    ABOUT_ROUTING, CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS,
+    attention_tag_label, brief_body, close_record_badge, held_line, held_short, info_mark,
+    needs_you_badge, policy_badge, policy_word, review_line, review_short, routing_notice,
+    routing_short, status_badge_noting,
 };
+use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::palette;
+
+const OLDER_BRIEF_SHORT: &str = "Ready is for an older brief";
 
 pub struct LaneCardView<'a> {
     pub lead: &'a ThreadId,
@@ -44,11 +48,30 @@ pub enum CardPlace {
     Conversation { can_continue: bool },
 }
 
+/// A line of muted text with `hover` on it.
+fn note(ui: &mut Ui, text: RichText, hover: impl Into<String>) -> egui::Response {
+    ui.add(Label::new(text).wrap().sense(Sense::hover()))
+        .on_hover_text(hover.into())
+}
+
 /// Draws the lane, with the operations `place` offers. The core always runs lane delivery,
 /// so the routing line says where questions and notices go with delivery running.
 pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Option<CardChoice> {
     let mut choice = None;
     let summary = view.summary;
+    let ready = view.detail.and_then(|detail| detail.ready.as_ref());
+    // What a Ready that is not for an older brief says about itself. It sits on the Ready
+    // badge, or on the review line when the badge is not the Ready's.
+    let ready_note = ready
+        .filter(|ready| !ready.brief_changed_since)
+        .map(|ready| {
+            format!(
+                "The Ready answers brief revision {}. It does not block a close.",
+                ready.brief_revision.0
+            )
+        });
+    let badge_is_ready = summary.current_close.is_none()
+        && summary.latest_report_status == Some(LaneReportStatus::Ready);
     ui.horizontal_wrapped(|ui| {
         // A badge keeps its text on one line, however narrow the tab.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -58,7 +81,7 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
                 close_record_badge(ui, close.kind);
             }
             (None, Some(status)) => {
-                status_badge(ui, status);
+                status_badge_noting(ui, status, ready_note.as_deref());
             }
             (None, None) => {
                 ui.label(muted("no report yet"));
@@ -66,7 +89,11 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
         }
     });
     // The routing line follows the badges, as in the embedded workbench's card.
-    ui.add(egui::Label::new(muted(routing_notice(summary.policy, true))).wrap());
+    let routing = routing_notice(summary.policy, true);
+    ui.horizontal_wrapped(|ui| {
+        note(ui, muted(routing_short(summary.policy, true)), routing);
+        info_mark(ui, ABOUT_ROUTING, routing);
+    });
     if let Some(detail) = view.detail {
         for item in &detail.attention {
             ui.colored_label(
@@ -75,12 +102,6 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
             );
         }
         let held = detail.delivery.held;
-        if held {
-            ui.colored_label(
-                palette().WARNING_FG,
-                held_line(detail.delivery.pending_count),
-            );
-        }
         let attention_resumes = detail.attention.iter().any(|item| {
             item.available_actions
                 .contains(&LaneAttentionAction::Resume)
@@ -92,8 +113,16 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
                 held && can_continue,
             ),
         };
-        if resumable || continuable {
+        if held || resumable || continuable {
             ui.horizontal_wrapped(|ui| {
+                if held {
+                    let count = detail.delivery.pending_count;
+                    note(
+                        ui,
+                        RichText::new(held_short(count)).color(palette().WARNING_FG),
+                        held_line(count),
+                    );
+                }
                 if resumable
                     && ui
                         .small_button(RESUME_NOTIFICATIONS)
@@ -113,26 +142,35 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
             });
         }
         if let Some(report) = &detail.latest_report {
-            let mut line = format!("Report #{}: {}", report.seq.0, report.summary);
-            if report.needs_human {
-                line.push_str(" (needs a person)");
-            }
-            ui.label(muted(line));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted(format!("#{} {}", report.seq.0, report.summary)));
+                if report.needs_human {
+                    needs_you_badge(ui);
+                }
+            });
         }
-        if let Some(ready) = &detail.ready {
-            ui.add(
-                egui::Label::new(muted(format!(
-                    "The Ready answers brief revision {}{}. It does not block a close.",
-                    ready.brief_revision.0,
-                    if ready.brief_changed_since {
-                        ", and the brief was revised after it"
-                    } else {
-                        ""
-                    }
-                )))
-                .wrap(),
-            );
-            ui.label(muted(review_line(ready.readiness)));
+        if let Some(ready) = ready {
+            if ready.brief_changed_since {
+                let warning = note(
+                    ui,
+                    RichText::new(icons::with_icon(icons::WARNING, OLDER_BRIEF_SHORT))
+                        .color(palette().WARNING_FG),
+                    format!(
+                        "The Ready answers brief revision {}, and the brief was revised after it. It does not block a close.",
+                        ready.brief_revision.0
+                    ),
+                );
+                // The glyph is for the eye; assistive technology reads the words.
+                warning.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, OLDER_BRIEF_SHORT)
+                });
+            }
+            let review = review_line(ready.readiness);
+            let hover = match &ready_note {
+                Some(sentence) if !badge_is_ready => format!("{review}\n{sentence}"),
+                _ => review.to_owned(),
+            };
+            note(ui, muted(review_short(ready.readiness)), hover);
         }
     }
     egui::CollapsingHeader::new("Brief")

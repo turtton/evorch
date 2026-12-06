@@ -31,7 +31,7 @@ pub fn section_label(tab: SettingsTab) -> &'static str {
 /// One line under the heading saying what the section is for.
 pub fn section_subtitle(tab: SettingsTab) -> &'static str {
     match tab {
-        SettingsTab::Providers => "Where models come from, with their sign-in and model list",
+        SettingsTab::Providers => "Sign-in and models",
         SettingsTab::Routing => {
             "Logical model name to real provider and model. Candidates are tried from the top"
         }

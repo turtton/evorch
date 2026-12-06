@@ -1304,15 +1304,13 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
     // The operator stops the lead: the open lane shows its notices held, and the refusal of a
     // resume while the stop stands comes back to the screen. Continuing frees them.
     desktop.click(OBJECTIVE).await;
-    desktop.until(|d| d.shows_part("management revision")).await;
+    desktop.until(|d| d.shows_part("Questions → ")).await;
     world
         .boot
         .runtime
         .stop(world.lead, runtime::StopScope::SelfOnly)
         .unwrap();
-    desktop
-        .until(|d| d.shows_part("The lead was stopped"))
-        .await;
+    desktop.until(|d| d.shows_part("Lead stopped")).await;
     desktop.click("Resume notifications").await;
     desktop
         .until(|d| d.shows_part("Resume notifications: ") && d.shows_part("lead_stopped"))
@@ -1331,9 +1329,7 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
     ) else {
         panic!("expected a command reply");
     };
-    desktop
-        .until(|d| !d.shows_part("The lead was stopped"))
-        .await;
+    desktop.until(|d| !d.shows_part("Lead stopped")).await;
     for run in [lane.root_run_id, world.lead] {
         let _ = world.boot.runtime.cancel(run);
     }
@@ -1713,15 +1709,13 @@ async fn pending_lane_attention_read_and_shown_leaves_the_provider_input_and_sav
     // The lead is stopped, so a report is held and the roots stay idle (a static fixture: no
     // delivery is scheduled that could add a request of its own).
     desktop.click(OBJECTIVE).await;
-    desktop.until(|d| d.shows_part("management revision")).await;
+    desktop.until(|d| d.shows_part("Questions → ")).await;
     world
         .boot
         .runtime
         .stop(world.lead, runtime::StopScope::SelfOnly)
         .unwrap();
-    desktop
-        .until(|d| d.shows_part("The lead was stopped"))
-        .await;
+    desktop.until(|d| d.shows_part("Lead stopped")).await;
 
     // The lane reports Ready and nobody closes it: an unresolved attention item.
     let seen = world

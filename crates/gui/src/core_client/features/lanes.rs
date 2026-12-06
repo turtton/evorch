@@ -36,9 +36,11 @@ use crate::panes::lane_widgets::{
     MEANING, STALE_NOTICE, already_closed_notice, closed_notice, not_recorded, policy_badge,
     policy_word, status_badge,
 };
+use crate::theme::icons;
 use crate::theme::text::{h3, medium, muted};
-use crate::theme::tokens::palette;
-use crate::theme::widgets::{empty_state, ghost, soft_frame, surface_frame};
+use crate::theme::tokens::{ROW_DENSE, SP_1, palette};
+use crate::theme::widgets::{accessible, empty_state, ghost, icon_text, soft_frame, surface_frame};
+use egui::{Align, Layout};
 use workbench_protocol::{
     commands::{Command, CommandResult},
     errors::ErrorCode,
@@ -938,17 +940,91 @@ impl LanesFeature {
         ui.push_id(lane.lane_id.as_str(), |ui| {
             soft_frame(palette().SURFACE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if ui.add(ghost(medium(&lane.objective_preview))).clicked() {
+                let managed = lane.policy != LaneManagementPolicy::Detached;
+                let mut opened = false;
+                let mut detach = false;
+                let mut close_choice = None;
+                // The three actions keep the right edge; a long objective wraps in the
+                // space they leave instead of pushing them out of the row.
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if managed {
+                            if action_icon(
+                                ui,
+                                icons::X_CIRCLE,
+                                CloseChoice::Discard.menu_label(),
+                                &format!("{} — {MEANING}", CloseChoice::Discard.menu_label()),
+                            )
+                            .clicked()
+                            {
+                                close_choice = Some(CloseChoice::Discard);
+                            }
+                            if action_icon(
+                                ui,
+                                icons::CHECK_CIRCLE,
+                                CloseChoice::Complete.menu_label(),
+                                &format!("{} — {MEANING}", CloseChoice::Complete.menu_label()),
+                            )
+                            .clicked()
+                            {
+                                close_choice = Some(CloseChoice::Complete);
+                            }
+                            detach =
+                                action_icon(ui, icons::LINK_BREAK, "Detach lane", "Detach lane")
+                                    .clicked();
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            opened = ui.add(ghost(medium(&lane.objective_preview))).clicked();
+                        });
+                    });
+                });
+                if opened {
                     self.opened = Some(lane.lane_id.clone());
                     self.reveal_serial += 1;
                     self.detail = None;
                     self.detail_stale = true;
                 }
+                if detach {
+                    self.manage(
+                        ctx,
+                        Pending::Command("Detach lane"),
+                        &lane.lane_id,
+                        lane.management_revision,
+                        LaneManagementAction::Detach,
+                        None,
+                    );
+                }
+                if let Some(choice) = close_choice {
+                    self.open_close(lane.lane_id.clone(), choice, lane.objective_preview.clone());
+                }
                 // The badges keep their text on one line: a narrow tab moves them to the
                 // next row instead of breaking a word into letters.
+                let mut set_policy = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    policy_badge(ui, policy_word(lane.policy));
+                    if managed {
+                        // The selection is the core's policy; a click only asks to change it.
+                        for (shown, name, target) in [
+                            (
+                                "All reports",
+                                "Report milestones (attached)",
+                                ManagedLanePolicy::Attached,
+                            ),
+                            (
+                                "Summary",
+                                "Report completion only (summary)",
+                                ManagedLanePolicy::Summary,
+                            ),
+                        ] {
+                            let selected = policy_is(lane.policy, target);
+                            if policy_choice(ui, shown, name, selected).clicked() && !selected {
+                                set_policy = Some(target);
+                            }
+                        }
+                    } else {
+                        policy_badge(ui, policy_word(lane.policy));
+                    }
                     ui.label(muted(start_label(lane.start)));
                     if let Some(status) = lane.latest_report_status {
                         status_badge(ui, status);
@@ -957,51 +1033,16 @@ impl LanesFeature {
                         close::badge(ui, current);
                     }
                 });
-                if lane.policy == LaneManagementPolicy::Detached {
-                    return;
+                if let Some(policy) = set_policy {
+                    self.manage(
+                        ctx,
+                        Pending::Command("Lane policy"),
+                        &lane.lane_id,
+                        lane.management_revision,
+                        LaneManagementAction::SetPolicy { policy },
+                        None,
+                    );
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let (toggle, target) = match lane.policy {
-                        LaneManagementPolicy::Attached => (
-                            "Report completion only (summary)",
-                            ManagedLanePolicy::Summary,
-                        ),
-                        _ => ("Report milestones (attached)", ManagedLanePolicy::Attached),
-                    };
-                    if ui.add(ghost(toggle)).clicked() {
-                        self.manage(
-                            ctx,
-                            Pending::Command("Lane policy"),
-                            &lane.lane_id,
-                            lane.management_revision,
-                            LaneManagementAction::SetPolicy { policy: target },
-                            None,
-                        );
-                    }
-                    if ui.add(ghost("Detach lane")).clicked() {
-                        self.manage(
-                            ctx,
-                            Pending::Command("Detach lane"),
-                            &lane.lane_id,
-                            lane.management_revision,
-                            LaneManagementAction::Detach,
-                            None,
-                        );
-                    }
-                    for choice in [CloseChoice::Complete, CloseChoice::Discard] {
-                        if ui
-                            .add(ghost(choice.menu_label()))
-                            .on_hover_text(MEANING)
-                            .clicked()
-                        {
-                            self.open_close(
-                                lane.lane_id.clone(),
-                                choice,
-                                lane.objective_preview.clone(),
-                            );
-                        }
-                    }
-                });
             });
         });
     }
@@ -1033,14 +1074,22 @@ impl LanesFeature {
             egui::Rect::from_min_size(top, egui::vec2(1.0, ui.spacing().interact_size.y)),
         );
         surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
-            ui.label(h3(format!("Lane {}", detail.summary.lane_id.as_str())));
-            ui.label(muted(format!(
+            let objective = detail.summary.objective_preview.trim();
+            ui.add(
+                egui::Label::new(h3(if objective.is_empty() {
+                    "Lane"
+                } else {
+                    objective
+                }))
+                .sense(egui::Sense::hover()),
+            )
+            .on_hover_text(format!(
                 "{} · management revision {} · brief revision {} · generation {}",
-                policy_word(detail.summary.policy),
+                detail.summary.lane_id.as_str(),
                 detail.summary.management_revision.0,
                 detail.summary.brief_revision.0,
                 detail.summary.generation.0
-            )));
+            ));
             let view = LaneCardView {
                 lead: &lead,
                 summary: &detail.summary,
@@ -1225,6 +1274,33 @@ fn roots_query(thread: ThreadId, cursor: Option<PageCursor>) -> Query {
             ..PageRequest::default()
         },
     }))
+}
+
+/// An icon-only row action named `label` for assistive technology, with `hover` as its tooltip.
+fn action_icon(ui: &mut egui::Ui, icon: &str, label: &str, hover: &str) -> egui::Response {
+    let side = ROW_DENSE - SP_1;
+    let response = ui.add(ghost(icon_text(icon)).min_size(egui::vec2(side, side)));
+    accessible(&response, label);
+    response.on_hover_text(hover)
+}
+
+/// One side of the report-policy choice: `shown` is painted, `name` is what assistive
+/// technology reads, together with whether it is the selected one.
+fn policy_choice(ui: &mut egui::Ui, shown: &str, name: &str, selected: bool) -> egui::Response {
+    let response = ui.add(egui::Button::selectable(selected, shown));
+    let enabled = response.enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, name)
+    });
+    response.on_hover_text("Who receives this lane's reports")
+}
+
+fn policy_is(policy: LaneManagementPolicy, target: ManagedLanePolicy) -> bool {
+    matches!(
+        (policy, target),
+        (LaneManagementPolicy::Attached, ManagedLanePolicy::Attached)
+            | (LaneManagementPolicy::Summary, ManagedLanePolicy::Summary)
+    )
 }
 
 fn start_label(start: LaneStartState) -> &'static str {
