@@ -693,6 +693,75 @@ impl RoutedModel {
 }
 
 impl RoutedModel {
+    /// The request the run's next inference will be on the resident SDK backend (the same model,
+    /// instructions, tool catalog and settings the SDK client compares a candidate's identity
+    /// with), and the backend's staging host. `None` when the route is not that backend.
+    async fn sdk_next_request(
+        &self,
+        request: &crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<(&dyn providers::SummaryBoundaryHost, ChatRequest)>, RuntimeError> {
+        let ResolvedInvocation {
+            route,
+            generation,
+            reasoning_effort,
+            ..
+        } = self.resolve_invocation(request.invocation, request.role, request.tools)?;
+        let Some(provider) = self.providers.get(&route.profile) else {
+            return Ok(None);
+        };
+        let Some(host) = provider
+            .client
+            .summary_boundary_host()
+            .filter(|_| provider.profile.backend.is_some())
+        else {
+            return Ok(None);
+        };
+        let base_model_id = route.model_id.as_str();
+        let model_allows_tools = !matches!(
+            self.router
+                .catalog()
+                .capability_support(base_model_id, Capability::ToolCalling),
+            CapabilitySupport::Unsupported
+        );
+        let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+            let edit_tool = crate::edit_tools::selection(
+                true,
+                Some(provider.profile.edit_tool_for(&route.model_id)),
+            )
+            .expect("resolved provider has an edit interface");
+            crate::edit_tools::narrow(request.tools, edit_tool)
+        } else {
+            Vec::new()
+        };
+        let accepts_images = self
+            .accepts_images(request.after, &route.profile, base_model_id)
+            .await;
+        let chat = ChatRequest {
+            sdk_boundary: None,
+            tool_choice: None,
+            responses_replay: Some(replay_metadata(&route)),
+            output_schema: None,
+            model: base_model_id.to_owned(),
+            messages: images::for_model(request.after, &tools, accepts_images),
+            tools,
+            temperature: generation.temperature,
+            max_tokens: self
+                .output_limit(&request.invocation.run_id, &route, generation.max_tokens)
+                .await,
+            reasoning_effort,
+            service_tier: replay_service_tier(route.attributes.speed),
+            access_program: access_program(route.attributes.daybreak),
+            observation: Some(ObservationContext {
+                attempts: None,
+                turn: request.invocation.turn.clone(),
+                run_id: request.invocation.run_id.clone(),
+                purpose: event_bus::RequestPurpose::Agent,
+                cache_observation: None,
+            }),
+        };
+        Ok(Some((host, chat)))
+    }
+
     fn route_edit_tool(&self, profile: &str, model: &str) -> Option<config::EditToolConfig> {
         let provider = self.providers.get(profile)?;
         // Keep the configured ID: an exact +fast entry overrides its base model.
@@ -1842,72 +1911,25 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let ResolvedInvocation {
-            route,
-            generation,
-            reasoning_effort,
-            ..
-        } = self
-            .resolve_invocation(request.invocation, request.role, request.tools)
-            .map_err(refusal)?;
-        let Some(provider) = self.providers.get(&route.profile) else {
+        let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(None);
-        };
-        let Some(host) = provider
-            .client
-            .summary_boundary_host()
-            .filter(|_| provider.profile.backend.is_some())
-        else {
-            return Ok(None);
-        };
-        // The request the run's next inference will be: the same model, instructions, tool
-        // catalog and settings the SDK client compares the candidate's identity with.
-        let base_model_id = route.model_id.as_str();
-        let model_allows_tools = !matches!(
-            self.router
-                .catalog()
-                .capability_support(base_model_id, Capability::ToolCalling),
-            CapabilitySupport::Unsupported
-        );
-        let tools = if model_allows_tools && provider.client.capabilities().tool_use {
-            let edit_tool = crate::edit_tools::selection(
-                true,
-                Some(provider.profile.edit_tool_for(&route.model_id)),
-            )
-            .expect("resolved provider has an edit interface");
-            crate::edit_tools::narrow(request.tools, edit_tool)
-        } else {
-            Vec::new()
-        };
-        let accepts_images = self
-            .accepts_images(request.after, &route.profile, base_model_id)
-            .await;
-        let chat = ChatRequest {
-            sdk_boundary: None,
-            tool_choice: None,
-            responses_replay: Some(replay_metadata(&route)),
-            output_schema: None,
-            model: base_model_id.to_owned(),
-            messages: images::for_model(request.after, &tools, accepts_images),
-            tools,
-            temperature: generation.temperature,
-            max_tokens: self
-                .output_limit(&request.invocation.run_id, &route, generation.max_tokens)
-                .await,
-            reasoning_effort,
-            service_tier: replay_service_tier(route.attributes.speed),
-            access_program: access_program(route.attributes.daybreak),
-            observation: Some(ObservationContext {
-                attempts: None,
-                turn: request.invocation.turn.clone(),
-                run_id: request.invocation.run_id.clone(),
-                purpose: event_bus::RequestPurpose::Agent,
-                cache_observation: None,
-            }),
         };
         host.stage_summary_boundary(&chat, request.before, request.boundary)
             .await
             .map(|candidate| Some(crate::PreparedSdkBoundary::new(candidate)))
+            .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
+    }
+
+    async fn restart_summary_finding(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
+        let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
+        let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+            return Ok(None);
+        };
+        host.restart_summary_finding(&chat, request.before)
+            .await
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
     }
 

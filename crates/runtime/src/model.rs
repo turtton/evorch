@@ -432,6 +432,17 @@ pub trait AgentModel: Send + Sync {
         Ok(None)
     }
 
+    /// What a restarted run's saved SDK record is, before any boundary is prepared: `Some` only
+    /// for a transcript copy that is truly missing or was written by another SDK, Claude Code or
+    /// Node (the findings a restart's host summary replaces). Nothing is started or written.
+    /// `None` for every other judgement and when the destination is not the resident SDK backend.
+    async fn restart_summary_finding(
+        &self,
+        _request: SdkBoundaryRequest<'_>,
+    ) -> Result<Option<providers::sdk_boundary::Finding>, SdkBoundaryRefusal> {
+        Ok(None)
+    }
+
     /// Validate D3 and replay boundaries before estimating the next window.
     async fn prepare_replay_context(
         &self,

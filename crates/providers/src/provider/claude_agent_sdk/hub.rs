@@ -632,6 +632,8 @@ pub(super) struct Provenance {
     pub reasons: Vec<String>,
     pub old_build: Option<String>,
     pub new_build: Option<String>,
+    /// What a restart found that only a host summary could carry (see `Transition::finding`).
+    pub finding: Option<String>,
 }
 
 /// What the staging stopped: the session whose place the candidate takes, as far as it is known.
@@ -713,6 +715,7 @@ pub(super) fn take_over(
         new_system_digest: None,
         replaced: replaced.session_id.clone(),
         checkpoint: Some(checkpoint.to_owned()),
+        finding: provenance.finding.clone(),
     });
     // The checkpoint is committed, so a failure from here on leaves the record of the boundary as
     // it is (see `IntentGuard::keep_committed`): the run goes on by completing it.
@@ -778,8 +781,12 @@ pub(super) fn take_over(
             severity: event_bus::DiagnosticSeverity::Info,
             code: event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY.into(),
             detail: format!(
-                "boundary {boundary_id} of {run_id} ({}): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
+                "boundary {boundary_id} of {run_id} ({}{}): {how}; instructions, tool catalog and settings are unchanged; the new session's copy is {}",
                 provenance.reasons.join("+"),
+                provenance
+                    .finding
+                    .as_ref()
+                    .map_or_else(String::new, |finding| format!(", {finding}")),
                 session.run_dir.0.display(),
             ),
             run_id: Some(run_id.clone()),

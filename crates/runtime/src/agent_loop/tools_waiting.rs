@@ -230,9 +230,36 @@ impl LoopState {
             }
         }
         if !summarizable {
-            return true;
+            return self.summarize_unreadable_restore().await;
         }
         self.summarize_sealed_restart().await
+    }
+
+    /// A run restarted idle (no tool wait) whose saved SDK record cannot be resumed in place
+    /// because its transcript copy is truly missing or another SDK, Claude Code or Node wrote it:
+    /// the history is replaced once by a host checkpoint and a new session takes the run over
+    /// before its next request (ADR 0048 b2 3b). Nothing is sent here and no call is
+    /// dispatched. Any other judgement is left to the request, exactly as without this step.
+    ///
+    /// A summary that cannot be made leaves the history as it was and ends the run with the
+    /// reason; the run is not continued on a record that cannot be resumed.
+    async fn summarize_unreadable_restore(&mut self) -> bool {
+        let Some(restart) = self.sdk_boundary.lone_restart() else {
+            return true;
+        };
+        let error = match crate::compaction::compact_restart_copy(self, restart).await {
+            Ok(_) => return true,
+            Err(error) => error,
+        };
+        if let Some(kind) = self.interrupted() {
+            self.finish_interrupted(kind);
+        } else {
+            self.finish_error(format!(
+                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary that replaces its unreadable session copy was refused ({error}). Its history stays recorded on the host and no tool was run again.",
+                self.task.run_id
+            ));
+        }
+        false
     }
 
     /// A run restarted out of a sealed tool wait whose session was the SDK's: the wait has ended

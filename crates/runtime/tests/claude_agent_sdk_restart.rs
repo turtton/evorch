@@ -1030,64 +1030,6 @@ async fn a_second_cold_boot_after_the_catalog_change_keeps_the_new_catalog() {
     finish(again).await;
 }
 
-// Given: a cold boot of a chat whose transcript copy was lost while the core was down
-// When: the run receives its next turn
-// Then: it ends before anything is sent and no call runs again; the reason, which a parent's
-// model would read as the child's outcome, is the plain refusal, and the user is told by a
-// diagnostic which cold restart (its boundary and run) the missing copy was found for
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cold_boot_whose_copy_is_missing_reports_it_by_diagnostic_not_in_the_reason() {
-    let restarted = cold_boot(false).await;
-    let (run, process) = (restarted.run, &restarted.process);
-    let sent_before = restarted.rig.mock.requests().len();
-    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
-    std::fs::remove_dir_all(copy.join("config")).unwrap();
-    let mut reasons = process.bus.subscribe();
-    let mut events = process.bus.subscribe();
-    process
-        .runtime
-        .send_message(run, "after the loss".into())
-        .unwrap();
-    until_phase(&mut events, run, AgentRunPhase::Error).await;
-    let seen = reasons.drain_pending_snapshot();
-    let reason = error_reason(&seen);
-    for needle in [
-        "Recovery:",
-        "cannot be resumed",
-        "transcript copy",
-        "is missing",
-    ] {
-        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
-    }
-    assert!(!reason.contains("boundary"), "{reason:?}");
-    let diagnostics: Vec<_> = seen
-        .iter()
-        .filter_map(|event| match &event.kind {
-            event_bus::EventKind::Diagnostic(d) if d.source == "providers.claude_agent_sdk" => {
-                Some(d)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].run_id, Some(run.to_string()));
-    assert!(
-        diagnostics[0]
-            .detail
-            .contains(&format!(" of {run} (cold): the session copy is missing")),
-        "{:?}",
-        diagnostics[0].detail
-    );
-    restarted.rig.settle().await;
-    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
-    assert_eq!(
-        restarted.rig.executed.count(),
-        1,
-        "the call was not run again"
-    );
-    assert!(restarted.rig.children().is_empty());
-}
-
 const SNAPSHOT_VERSION: u32 = 5;
 
 /// The restart record a clean stop is sealed under: the build that stopped, and the identity and
@@ -1243,6 +1185,11 @@ struct Cold<'a> {
     /// `rig.runtime`'s run.
     record: Option<StopRecord<'a>>,
     old: Option<&'a runtime::AgentRuntime>,
+    /// What happens to the run's copy while the core is down (after the stop, before the new
+    /// process opens it): the directory of the run's copy is given.
+    edit_copy: Option<&'a dyn Fn(&std::path::Path)>,
+    /// The new process's compaction settings, when they are not the defaults.
+    compaction: Option<config::CompactionConfig>,
 }
 
 async fn cold_boot_of(
@@ -1260,6 +1207,8 @@ async fn cold_boot_of(
         consume_evidence,
         record,
         old,
+        edit_copy,
+        compaction,
     } = cold;
     let record = record.unwrap_or(PREDECESSOR);
     let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
@@ -1300,10 +1249,16 @@ async fn cold_boot_of(
         "a clean stop is not the run's end: the copy stays"
     );
     // The new process opens the storage the old one closed.
+    if let Some(edit) = edit_copy {
+        edit(&rig.copy_of(run).expect("the run has a copy"));
+    }
     rig.db.take().unwrap().close();
     rig.db = Some(storage::Storage::open(config.clone()).unwrap());
 
-    let process = rig.next_process(changed_read);
+    let process = rig.next_process_with(changed_read, |runtime| match compaction {
+        Some(settings) => runtime.with_compaction(settings),
+        None => runtime,
+    });
     let restarted = &process.runtime;
     let events = process.bus.subscribe();
     let audit = process.bus.subscribe();
@@ -2686,5 +2641,563 @@ async fn a_consumption_whose_result_was_lost_is_not_granted_again_and_nothing_is
         "no call was dispatched again"
     );
     assert_eq!(restarted.rig.executed.count(), 1);
+    finish(restarted).await;
+}
+
+/// A chat with a tool call and result in its history, stopped cleanly and sealed, whose copy
+/// `edit` changes while the core is down, brought up by a new process (with `compaction` when it
+/// has other settings). Returns once the run is active again.
+async fn restart_over_edited_copy(
+    edit: &dyn Fn(&std::path::Path),
+    compaction: Option<config::CompactionConfig>,
+) -> Restarted {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
+    let cold = Cold {
+        consume_evidence: true,
+        edit_copy: Some(edit),
+        compaction,
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, run, original, session_before, cold, || {}).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    restarted
+}
+
+fn lose_the_copy(copy: &std::path::Path) {
+    std::fs::remove_dir_all(copy.join("config")).unwrap();
+}
+
+fn version_edit(edit: impl Fn(&mut Value) + 'static) -> impl Fn(&std::path::Path) {
+    move |copy| {
+        let mut binding = binding_of(copy);
+        edit(&mut binding);
+        std::fs::write(
+            copy.join("binding.json"),
+            serde_json::to_vec_pretty(&binding).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn find_transcript(copy: &std::path::Path) -> Option<std::path::PathBuf> {
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    find(&copy.join("config"))
+}
+
+fn transcript_of(copy: &std::path::Path) -> std::path::PathBuf {
+    find_transcript(copy).expect("the copy holds a transcript")
+}
+
+/// The one boundary notice of the new process, and the wire's absence of every internal name.
+fn assert_notice_not_wire(
+    seen: &[event_bus::Event],
+    requests: &[Recorded],
+    names: &[&str],
+    internal: &[&str],
+) {
+    let notices: Vec<&str> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY =>
+            {
+                Some(diagnostic.detail.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let [notice] = notices.as_slice() else {
+        panic!("one boundary notice expected: {notices:?}");
+    };
+    for needle in names {
+        assert!(notice.contains(needle), "{needle} not in {notice}");
+    }
+    for request in requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for needle in internal {
+            assert!(!wire.contains(needle), "{needle} reached the model");
+        }
+    }
+}
+
+/// What a cold boot over a copy the host cannot resume in place must do: the run's history is
+/// replaced once by a checkpoint, a new session (a new ID) takes it over before anything is sent,
+/// its first request (B) is the goal, the checkpoint and the new input as one user input, the
+/// next request reuses all of B, nothing stored is dispatched again, and a second stop leaves
+/// the record whole and the same session resumes.
+async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, deleted: bool) {
+    let run = restarted.run;
+    let session_before = restarted.session_before.clone();
+    let sent_before = restarted.rig.mock.requests().len();
+    assert_eq!(sent_before, 3, "the chat's three requests before the stop");
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+
+    // The activation only restores the run: nothing reached the model and the record is still the
+    // old session's. The summary is made when the run gets its next input, before B.
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(binding_of(&copy)["session_id"], session_before);
+    let checkpoint = format!("ckpt-{run}-0");
+
+    // B: written out from the fixture's own records, not from the wire.
+    restarted
+        .process
+        .runtime
+        .send_message(run, "after the loss".into())
+        .unwrap();
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(binding["session_id"], session_before, "a new ID");
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["replaced"], session_before);
+    assert_eq!(transition["checkpoint"], checkpoint);
+    assert_eq!(transition["reasons"], json!(["cold", "compaction"]));
+    assert_eq!(transition["finding"], finding);
+    assert_eq!(transition["old_build"], "predecessor-build");
+    assert_eq!(
+        transition["new_build"],
+        core_instance::handoff::running_elf_identity().unwrap()
+    );
+    let boundary_id = transition["boundary_id"].as_str().unwrap().to_owned();
+    let requests = restarted.rig.mock.requests();
+    let b = requests[sent_before].clone();
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert_eq!(b.body["messages"][0]["role"], "user");
+    let raw = stored_messages(restarted.rig.dir.path(), run);
+    let non_system: Vec<&Value> = raw.iter().filter(|m| m["role"] != "system").collect();
+    let goal = "go [call-tool:read:{\"path\":\"a.txt\"}]";
+    let (position, call) = non_system
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            message["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "tool_result")
+                .map(|block| (index, block["tool_call_id"].as_str().unwrap().to_owned()))
+        })
+        .expect("the history holds the read result");
+    let stored_calls = vec![call.clone()];
+    assert_eq!(
+        stored_calls,
+        original_calls(&restarted.original),
+        "the one stored call is the one the old session made"
+    );
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n"
+    );
+    assert_eq!(
+        request_texts(&b)
+            .into_iter()
+            .filter(|text| !text.starts_with(REMINDER_OPEN))
+            .collect::<Vec<_>>(),
+        [format!("{goal}\n\n{checkpoint_message}\n\nafter the loss")],
+    );
+    // The host's input of the request after B: B's own, then the call the model made in B and its
+    // result (the mock answers B with a read call).
+    let continued = requests[sent_before + 1].clone();
+    assert_eq!(requests.len(), sent_before + 2);
+    let [made]: [String; 1] = original_calls(&continued)
+        .try_into()
+        .expect("B made one call");
+    assert!(
+        !stored_calls.contains(&made),
+        "a call of the new session, not a stored one"
+    );
+    let host_b = host_input(&restarted.process, run);
+    let host_user: Vec<&providers::Message> = host_b
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        host_user,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: goal.into() }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![
+                    providers::ContentBlock::Text {
+                        text: checkpoint_message.clone()
+                    },
+                    providers::ContentBlock::Text {
+                        text: "after the loss".into()
+                    },
+                ],
+            },
+            &providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![providers::ContentBlock::ToolUse {
+                    id: made.clone(),
+                    name: "read".into(),
+                    input: json!({"path": "a.txt"}),
+                }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::ToolResult {
+                    tool_call_id: made.clone(),
+                    content: vec![providers::ToolResultContent::Text {
+                        text: "contents of a.txt".into()
+                    }],
+                    is_error: false,
+                }],
+            },
+        ]
+    );
+
+    // The bus: one summary of one checkpoint, no stored call dispatched again, nothing missed.
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    for id in &stored_calls {
+        assert!(
+            !started_calls(&seen).contains(id),
+            "{id} was dispatched again"
+        );
+    }
+    assert_eq!(
+        restarted.rig.executed.count(),
+        2,
+        "the old call and B's own"
+    );
+    let compacted: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                checkpoint_id,
+                ..
+            }) => Some(checkpoint_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted, std::slice::from_ref(&checkpoint));
+    assert_notice_not_wire(
+        &seen,
+        &requests,
+        &[
+            boundary_id.as_str(),
+            session_before.as_str().unwrap(),
+            new_session.as_str(),
+            checkpoint.as_str(),
+            "cold+compaction",
+            finding,
+        ],
+        &[
+            boundary_id.as_str(),
+            "host_summary",
+            "cold+compaction",
+            finding,
+        ],
+    );
+
+    // The catalog the new session's CLI listed is the host's, and the wire carries it.
+    assert_eq!(wire_catalog(&b), wire_catalog(&restarted.original));
+    let instructions = vec![
+        host_b
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                providers::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("a system message holds only text: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    ];
+    // B→N: the request after B reuses all of B, held against B by its content as well.
+    assert_eq!(
+        host_continuity_broken_with(&b, &continued, &instructions),
+        None
+    );
+    assert!(
+        reuses_previous_input(&b, &continued),
+        "N reused {} of {} bytes",
+        continued.cached_bytes,
+        b.prompt_bytes
+    );
+
+    // A second stop: the record keeps the boundary's reason, and the same session resumes.
+    sdk::suspend_all().await;
+    restarted.rig.settle().await;
+    let stopped = binding_of(&copy);
+    assert_eq!(stopped["session_id"], new_session);
+    assert_eq!(stopped["transition"], binding_of(&copy)["transition"]);
+    assert_eq!(stopped["transition"]["finding"], finding);
+    assert_eq!(stopped["transition"]["boundary_id"], boundary_id);
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "after the second stop",
+    )
+    .await;
+    let requests = restarted.rig.mock.requests();
+    let after = requests[sent_before + 2].clone();
+    assert_eq!(binding_of(&copy)["session_id"], new_session);
+    assert_eq!(
+        host_continuity_broken_with(&continued, &after, &instructions),
+        None
+    );
+    assert!(
+        reuses_previous_input(&continued, &after),
+        "the turn after the second stop reused {} of {} bytes",
+        after.cached_bytes,
+        continued.prompt_bytes
+    );
+    let (later, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    for id in &stored_calls {
+        assert!(!started_calls(&later).contains(id), "{id} ran again");
+    }
+    assert!(!later.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+    )));
+
+    // The run's end leaves no copy, directory or process: the old copy went with the boundary.
+    let Restarted {
+        rig, process, run, ..
+    } = restarted;
+    if deleted {
+        // The thread is deleted while the run lives: its session, tree and copy are released.
+        sdk::forget_run(&run.to_string());
+        sdk::wait_retired().await;
+    } else {
+        process.runtime.cancel(run).unwrap();
+        process.runtime.wait(run).await.unwrap();
+    }
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+fn original_calls(request: &Recorded) -> Vec<String> {
+    request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// Given: a cold boot of a chat whose transcript copy was lost while the core was down (the
+//        record is readable and its versions are the running build's)
+// When: the run is activated, and then receives its next input
+// Then: see `assert_summarized_restart`; the finding is the missing copy
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_over_a_lost_copy_continues_on_a_new_session_from_a_host_summary() {
+    let restarted = restart_over_edited_copy(&lose_the_copy, None).await;
+    assert_summarized_restart(restarted, "copy_missing", false).await;
+}
+
+// Given: a run continued on the new session of a restart summary
+// When: its thread is deleted while it lives
+// Then: the new session, its tree and the copy are released (the end of the run is covered by the
+//       other tests), and the stored calls did not run again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_continued_after_a_restart_summary_is_released_with_its_deleted_thread() {
+    let restarted = restart_over_edited_copy(&lose_the_copy, None).await;
+    assert_summarized_restart(restarted, "copy_missing", true).await;
+}
+
+// Given: the same lost copy, and a core whose compaction is disabled in its settings
+// When: the run is activated and continued
+// Then: the restart is verified all the same and summarized once: a restart is not the run's own
+//       compaction, so its setting does not stop it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_summary_does_not_depend_on_the_compaction_setting() {
+    let disabled = config::CompactionConfig {
+        enabled: false,
+        max_compactions_per_run: 0,
+        ..config::CompactionConfig::default()
+    };
+    let restarted = restart_over_edited_copy(&lose_the_copy, Some(disabled)).await;
+    assert_summarized_restart(restarted, "copy_missing", false).await;
+}
+
+// Given: a cold boot of a chat whose readable record was written by another SDK and Node
+// When: the run is activated and continued
+// Then: see `assert_summarized_restart`; the finding names the two parts that differ
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_over_a_record_of_another_sdk_and_node_continues_on_a_new_session() {
+    let edit = version_edit(|binding| {
+        binding["versions"]["sdk"] = json!("0.0.1-other");
+        binding["versions"]["node"] = json!("0.0.1-other");
+    });
+    let restarted = restart_over_edited_copy(&edit, None).await;
+    assert_summarized_restart(restarted, "version_difference:sdk,node", false).await;
+}
+
+/// A cold boot over a copy `edit` changes, which the host refuses: no checkpoint, no new
+/// session, nothing sent, nothing dispatched again, the record as it was, and the reason names
+/// the cause; only this run ends.
+async fn assert_refused_restart(
+    edit: &dyn Fn(&std::path::Path),
+    reasons: &[&str],
+    restore: &dyn Fn(&std::path::Path),
+) {
+    let mut restarted = restart_over_edited_copy(edit, None).await;
+    let run = restarted.run;
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    let sent_before = restarted.rig.mock.requests().len();
+    let mut reasons_seen = restarted.process.bus.subscribe();
+    restarted
+        .process
+        .runtime
+        .send_message(run, "after the change".into())
+        .unwrap();
+    until_phase(&mut restarted.events, run, AgentRunPhase::Error).await;
+    let seen = reasons_seen.drain_pending_snapshot();
+    let reason = error_reason(&seen);
+    for needle in reasons {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert!(!seen.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+    )));
+    restarted.rig.settle().await;
+    if copy.exists() {
+        restore(&copy);
+    }
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(restarted.rig.executed.count(), 1, "nothing ran again");
+    assert!(restarted.rig.children().is_empty());
+    let (audit, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(!started_calls(&audit).iter().any(|id| *id == "toolu_mock1a"));
+}
+
+fn no_restore(_: &std::path::Path) {}
+
+// Given: cold boots over a copy that cannot be read for a reason other than being absent: no
+//        permission to read the transcript, no permission to list its directory, a transcript
+//        that does not parse
+// When: each run receives its next input
+// Then: it is refused with the copy's own reason, not summarized: only an absent copy is
+//       a finding a restart replaces
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_copy_is_refused_and_never_summarized() {
+    use std::os::unix::fs::PermissionsExt;
+    let transcript = |copy: &std::path::Path| transcript_of(copy);
+    let mode = |path: std::path::PathBuf, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    let projects = |copy: &std::path::Path| copy.join("config").join("projects");
+    assert_refused_restart(
+        &|copy| mode(transcript(copy), 0o000),
+        &["Recovery:", "cannot be resumed"],
+        &|copy| {
+            if let Some(path) = find_transcript(copy) {
+                mode(path, 0o600);
+            }
+        },
+    )
+    .await;
+    assert_refused_restart(
+        &|copy| mode(projects(copy), 0o000),
+        &["Recovery:", "cannot be resumed"],
+        &|copy| {
+            if projects(copy).exists() {
+                mode(projects(copy), 0o700);
+            }
+        },
+    )
+    .await;
+    assert_refused_restart(
+        &|copy| std::fs::write(transcript(copy), "{not json\n").unwrap(),
+        &["Recovery:", "cannot be resumed"],
+        &no_restore,
+    )
+    .await;
+}
+
+// Given: a cold boot over a copy with an entry altered under the same IDs, one over a record
+//        of another account that is also of another version, and one whose record cannot be
+//        parsed
+// When: each run receives its next input
+// Then: each is refused and none summarized: a version difference never covers a tampered copy,
+//       another account, or a record nobody can read
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tampered_copy_another_account_and_a_broken_record_are_refused() {
+    assert_refused_restart(
+        &|copy| {
+            let path = transcript_of(copy);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("Mock"));
+            std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
+        },
+        &["Recovery:", "cannot be resumed"],
+        &no_restore,
+    )
+    .await;
+    assert_refused_restart(
+        &version_edit(|binding| {
+            binding["account"] = json!("another-account");
+            binding["versions"]["sdk"] = json!("0.0.1-other");
+        }),
+        &["Recovery:", "account"],
+        &no_restore,
+    )
+    .await;
+}
+
+// Given: a cold boot over a record whose only difference is the frame protocol it was written
+//        under
+// When: the run is activated and continued
+// Then: the same SDK session resumes: no checkpoint, no new session, no summary notice
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protocol_only_difference_resumes_the_same_session_after_a_restart() {
+    let edit = version_edit(|binding| binding["versions"]["protocol"] = json!(6));
+    let mut restarted = restart_over_edited_copy(&edit, None).await;
+    let run = restarted.run;
+    let copy = restarted.rig.copy_of(run).unwrap();
+    let session = restarted.session_before.clone();
+    let sent_before = restarted.rig.mock.requests().len();
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "after the restart",
+    )
+    .await;
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before + 1);
+    let binding = binding_of(&copy);
+    assert_eq!(binding["session_id"], session, "the same session");
+    assert!(binding["transition"].is_null(), "{}", binding["transition"]);
+    assert_eq!(binding["versions"]["protocol"], 7);
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(!seen.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+    )));
     finish(restarted).await;
 }

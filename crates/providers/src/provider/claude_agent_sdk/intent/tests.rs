@@ -539,6 +539,7 @@ fn a_record_of_a_boundary_the_binding_already_names_is_removed_only_over_a_tree_
             new_system_digest: None,
             replaced: Some("old-session".into()),
             checkpoint: Some("checkpoint-1".into()),
+            finding: None,
         });
         adopted
     };
@@ -931,6 +932,7 @@ fn named(session: &str, boundary: &str, checkpoint: &str) -> Binding {
         new_system_digest: None,
         replaced: None,
         checkpoint: Some(checkpoint.into()),
+        finding: None,
     });
     record
 }

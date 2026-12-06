@@ -206,6 +206,10 @@ pub(super) struct Transition {
     pub replaced: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
+    /// What the restart found that no same-session resume could carry (`copy_missing`,
+    /// `version_difference:sdk,node`), for a restart's host summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
 }
 
 /// Why a record is not resumed in place. Each case a restore can meet is its own variant, so
@@ -360,6 +364,26 @@ impl Refusal {
             Reason::VersionDifference(fields) => Finding::VersionDifference(fields.clone()),
             Reason::CompletedBatch => Finding::CompletedBatch,
         })
+    }
+}
+
+impl Refusal {
+    /// The one finding a restart's host summary may replace a record for: the transcript copy is
+    /// truly absent, or another SDK, Claude Code or Node wrote it, and nothing else differs (not
+    /// even the tool catalog, whose proof belongs to the restart that carries it).
+    pub(super) fn restart_finding(&self) -> Option<crate::sdk_boundary::Finding> {
+        use crate::sdk_boundary::Finding;
+        let Cause::Candidate(candidate) = &self.cause else {
+            return None;
+        };
+        if candidate.catalog_changed {
+            return None;
+        }
+        match &candidate.reason {
+            Reason::CopyMissing => Some(Finding::CopyMissing),
+            Reason::VersionDifference(fields) => Some(Finding::VersionDifference(fields.clone())),
+            Reason::CompletedBatch => None,
+        }
     }
 }
 
@@ -1711,6 +1735,7 @@ mod tests {
             new_system_digest: None,
             replaced: None,
             checkpoint: None,
+            finding: None,
         });
         let resume = judge_plain(&carried, &history()[..2]).unwrap();
         assert!(!resume.catalog_changed && resume.current_system);
@@ -1841,6 +1866,51 @@ mod tests {
                 candidate_of(Reason::VersionDifference(fields.clone()))
             );
             assert_eq!(refusal.finding(), Some(Finding::VersionDifference(fields)));
+        }
+    }
+
+    // Given: a refusal for each candidate reason (with and without a catalog difference beside
+    // it), and refusals that are no candidate
+    // When: the finding a restart's host summary replaces is read from each
+    // Then: only a missing copy or another writer's version that stands alone is one; a completed
+    // batch, a catalog difference beside either, and every other cause are not
+    #[test]
+    fn only_a_lone_missing_copy_or_other_version_is_what_a_restart_summary_replaces() {
+        use crate::sdk_boundary::{Finding, VersionField};
+        let refusal = |cause| refuse(cause, "reason", RECOVER_VERSION);
+        let with = |reason: Reason, catalog_changed| {
+            refusal(Cause::Candidate(Candidate {
+                reason,
+                catalog_changed,
+            }))
+        };
+        let fields = vec![VersionField::Sdk, VersionField::Node];
+        assert_eq!(
+            with(Reason::CopyMissing, false).restart_finding(),
+            Some(Finding::CopyMissing)
+        );
+        assert_eq!(
+            with(Reason::VersionDifference(fields.clone()), false).restart_finding(),
+            Some(Finding::VersionDifference(fields.clone()))
+        );
+        for reason in [
+            Reason::CopyMissing,
+            Reason::VersionDifference(fields),
+            Reason::CompletedBatch,
+        ] {
+            assert_eq!(with(reason, true).restart_finding(), None);
+        }
+        assert_eq!(with(Reason::CompletedBatch, false).restart_finding(), None);
+        for cause in [
+            Cause::CopyUnreadable,
+            Cause::ContentAltered,
+            Cause::AccountChanged,
+            Cause::Composite(vec![
+                Cause::AccountChanged,
+                candidate_of(Reason::CopyMissing),
+            ]),
+        ] {
+            assert_eq!(refusal(cause).restart_finding(), None);
         }
     }
 
@@ -2292,6 +2362,7 @@ mod tests {
                 new_system_digest: None,
                 replaced: None,
                 checkpoint: Some("ckpt".into()),
+                finding: None,
             });
             record
         };
@@ -3207,6 +3278,7 @@ mod tests {
             new_system_digest: Some("sys-2".into()),
             replaced: None,
             checkpoint: None,
+            finding: None,
         });
         let resume = judge_plain(&moved, &history()[..2]).unwrap();
         assert!(resume.current_system && !resume.member_changed && !resume.catalog_changed);
