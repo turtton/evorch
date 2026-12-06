@@ -15,6 +15,8 @@ use crate::{CredentialError, CredentialStore, Secret, credential::KeyringGate};
 const SERVICE: &str = "evorch";
 const PROBE_KEY: &str = "__evorch_probe__";
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// セッション喪失後に backend を作り直す間隔の下限。
+const RECONNECT_MIN_INTERVAL: Duration = Duration::from_secs(10);
 static PANIC_HOOK: Once = Once::new();
 
 /// OS の資格情報サービスへ保存するストア。
@@ -47,6 +49,7 @@ impl KeyringBackend for OsKeyring {
 }
 
 /// 所有された文字列だけを運ぶ操作。
+#[derive(Clone)]
 enum Operation {
     Get(String),
     Set(String, String),
@@ -62,14 +65,15 @@ struct Request {
 impl KeyringCredentialStore {
     /// 専用スレッドを起動し、読み取りでサービスの可用性を確認する。
     pub fn probe() -> Result<Self, CredentialError> {
-        let store = Self::spawn(OsKeyring)?;
+        let store =
+            Self::spawn_gated(OsKeyring, WORKER_TIMEOUT, false, None, Some(os_reconnect()))?;
         store.get(PROBE_KEY)?;
         Ok(store)
     }
 
     /// MCP composition: typed, safe errors; no plaintext fallback.
     pub fn probe_keychain_only() -> Result<Self, CredentialError> {
-        let store = Self::spawn_classified(OsKeyring, WORKER_TIMEOUT, true)?;
+        let store = Self::spawn_gated(OsKeyring, WORKER_TIMEOUT, true, None, Some(os_reconnect()))?;
         store.get("__evorch_mcp_probe__")?;
         Ok(store)
     }
@@ -77,23 +81,26 @@ impl KeyringCredentialStore {
     /// [`Self::probe_keychain_only`] whose worker asks `gate` right before every backend call, the
     /// probe included: once it says `false` no call reaches the OS keyring.
     pub fn probe_keychain_only_gated(gate: KeyringGate) -> Result<Self, CredentialError> {
-        Self::probe_gated(OsKeyring, gate)
+        Self::probe_gated(OsKeyring, gate, Some(os_reconnect()))
     }
 
     fn probe_gated(
         backend: impl KeyringBackend,
         gate: KeyringGate,
+        reconnect: Option<Reconnect>,
     ) -> Result<Self, CredentialError> {
-        let store = Self::spawn_gated(backend, WORKER_TIMEOUT, true, Some(gate))?;
+        let store = Self::spawn_gated(backend, WORKER_TIMEOUT, true, Some(gate), reconnect)?;
         store.get("__evorch_mcp_probe__")?;
         Ok(store)
     }
 
     /// backend を一つの通常スレッドへ移し、全操作を直列化する。
+    #[cfg(test)]
     fn spawn(backend: impl KeyringBackend) -> Result<Self, CredentialError> {
         Self::spawn_with_timeout(backend, WORKER_TIMEOUT)
     }
 
+    #[cfg(test)]
     fn spawn_with_timeout(
         backend: impl KeyringBackend,
         timeout: Duration,
@@ -101,21 +108,24 @@ impl KeyringCredentialStore {
         Self::spawn_classified(backend, timeout, false)
     }
 
+    #[cfg(test)]
     fn spawn_classified(
         backend: impl KeyringBackend,
         timeout: Duration,
         strict: bool,
     ) -> Result<Self, CredentialError> {
-        Self::spawn_gated(backend, timeout, strict, None)
+        Self::spawn_gated(backend, timeout, strict, None, None)
     }
 
     fn spawn_gated(
-        mut backend: impl KeyringBackend,
+        backend: impl KeyringBackend,
         timeout: Duration,
         strict: bool,
         gate: Option<KeyringGate>,
+        mut reconnect: Option<Reconnect>,
     ) -> Result<Self, CredentialError> {
         let (requests, receiver) = mpsc::sync_channel::<Request>(0);
+        let mut backend: Box<dyn KeyringBackend> = Box::new(backend);
         thread::Builder::new()
             .name("evorch-keyring".to_owned())
             .spawn(move || {
@@ -128,30 +138,15 @@ impl KeyringCredentialStore {
                     }));
                 });
                 for request in receiver {
-                    if gate.as_ref().is_some_and(|gate| !gate()) {
-                        let _ = request.reply.send(Err(CredentialError::KeychainCancelled));
-                        continue;
-                    }
-                    let result = catch_unwind(AssertUnwindSafe(|| match request.operation {
-                        Operation::Get(key) => match backend.get(key) {
-                            Ok(value) => Ok(Some(value)),
-                            Err(Error::NoEntry) => Ok(None),
-                            Err(error) => Err(map_backend_error(error, strict)),
-                        },
-                        Operation::Set(key, value) => backend
-                            .set(key, value)
-                            .map(|()| None)
-                            .map_err(|error| map_backend_error(error, strict)),
-                        Operation::Delete(key) => match backend.delete(key) {
-                            Ok(()) | Err(Error::NoEntry) => Ok(None),
-                            Err(error) => Err(map_backend_error(error, strict)),
-                        },
-                    }))
-                    .unwrap_or_else(|_| Err(unavailable("資格情報の操作が panic しました")));
+                    let result = serve(
+                        &mut backend,
+                        &mut reconnect,
+                        gate.as_ref(),
+                        request.operation,
+                        strict,
+                    );
                     // 応答先の終了は他の呼び出しの処理を妨げない。
-                    if request.reply.send(result).is_err() {
-                        continue;
-                    }
+                    let _ = request.reply.send(result);
                 }
             })
             .map_err(|error| unavailable(&error.to_string()))?;
@@ -195,6 +190,121 @@ impl KeyringCredentialStore {
                 }
             })?
     }
+}
+
+/// セッション喪失後に backend を作り直す手段。worker 専用で、worker は単一スレッドのため
+/// 再接続は常に直列化され、同時に来た複数の呼び出しが重複して再接続することはない。
+struct Reconnect {
+    connect: Box<dyn FnMut() -> Result<Box<dyn KeyringBackend>, Error> + Send>,
+    /// 頻度制限の時計。テストが実時間を待たずに進められるよう注入する。
+    now: Box<dyn Fn() -> Instant + Send>,
+    min_interval: Duration,
+    last_attempt: Option<Instant>,
+}
+
+impl Reconnect {
+    fn new(
+        connect: impl FnMut() -> Result<Box<dyn KeyringBackend>, Error> + Send + 'static,
+        now: impl Fn() -> Instant + Send + 'static,
+        min_interval: Duration,
+    ) -> Self {
+        Self {
+            connect: Box::new(connect),
+            now: Box::new(now),
+            min_interval,
+            last_attempt: None,
+        }
+    }
+
+    /// 前回の試行から `min_interval` 以上経っていれば新しい backend を作る。
+    /// 失敗も試行として数え、障害中に再接続を連打しない。
+    fn try_connect(&mut self) -> Option<Box<dyn KeyringBackend>> {
+        let now = (self.now)();
+        if let Some(last) = self.last_attempt
+            && now.saturating_duration_since(last) < self.min_interval
+        {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        catch_unwind(AssertUnwindSafe(|| (self.connect)()))
+            .ok()
+            .and_then(Result::ok)
+    }
+}
+
+fn os_reconnect() -> Reconnect {
+    Reconnect::new(connect_os, Instant::now, RECONNECT_MIN_INTERVAL)
+}
+
+/// Secret Service の default store は接続（セッション）を一つ保持し続けるため、新しい store で
+/// 差し替えて初めて再接続になる。Entry は操作ごとに作られ build 時点の store の Arc を握るので、
+/// 差し替えは処理中の Entry に影響せず、以降の操作から新しい接続を使う。
+#[cfg(target_os = "linux")]
+fn connect_os() -> Result<Box<dyn KeyringBackend>, Error> {
+    // 遅延初期化を先に済ませる。後から走ると差し替えた store を上書きしてしまう。
+    let _ = Entry::store_status();
+    keyring_core::set_default_store(zbus_secret_service_keyring_store::Store::new()?);
+    Ok(Box::new(OsKeyring))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connect_os() -> Result<Box<dyn KeyringBackend>, Error> {
+    Ok(Box::new(OsKeyring))
+}
+
+/// 一件の要求を処理する。セッション喪失なら（頻度制限内で）backend を作り直して一度だけ再試行する。
+fn serve(
+    backend: &mut Box<dyn KeyringBackend>,
+    reconnect: &mut Option<Reconnect>,
+    gate: Option<&KeyringGate>,
+    operation: Operation,
+    strict: bool,
+) -> Result<Option<String>, CredentialError> {
+    let open = || gate.is_none_or(|gate| gate());
+    if !open() {
+        return Err(CredentialError::KeychainCancelled);
+    }
+    let result = attempt(backend.as_mut(), operation.clone(), strict);
+    if !matches!(
+        result,
+        Err(CredentialError::KeychainSessionUnavailable { .. })
+    ) {
+        return result;
+    }
+    // 再接続も再試行も backend を呼ぶため、gate が閉じたら行わない。
+    if !open() {
+        return Err(CredentialError::KeychainCancelled);
+    }
+    match reconnect.as_mut().and_then(Reconnect::try_connect) {
+        Some(fresh) => {
+            *backend = fresh;
+            attempt(backend.as_mut(), operation, strict)
+        }
+        None => result,
+    }
+}
+
+fn attempt(
+    backend: &mut dyn KeyringBackend,
+    operation: Operation,
+    strict: bool,
+) -> Result<Option<String>, CredentialError> {
+    catch_unwind(AssertUnwindSafe(|| match operation {
+        Operation::Get(key) => match backend.get(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::NoEntry) => Ok(None),
+            Err(error) => Err(map_backend_error(error, strict)),
+        },
+        Operation::Set(key, value) => backend
+            .set(key, value)
+            .map(|()| None)
+            .map_err(|error| map_backend_error(error, strict)),
+        Operation::Delete(key) => match backend.delete(key) {
+            Ok(()) | Err(Error::NoEntry) => Ok(None),
+            Err(error) => Err(map_backend_error(error, strict)),
+        },
+    }))
+    .unwrap_or_else(|_| Err(unavailable("資格情報の操作が panic しました")))
 }
 
 fn should_suppress_panic_output(thread_name: Option<&str>) -> bool {
@@ -289,6 +399,8 @@ fn unavailable(detail: &str) -> CredentialError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::Ordering;
     use std::{
         collections::HashMap,
         sync::{Arc, mpsc},
@@ -369,7 +481,9 @@ mod tests {
         };
         let opening = {
             let backend = Counting(calls.clone());
-            thread::spawn(move || KeyringCredentialStore::probe_gated(backend, gate).map(|_| ()))
+            thread::spawn(move || {
+                KeyringCredentialStore::probe_gated(backend, gate, None).map(|_| ())
+            })
         };
         entered_rx.recv().unwrap();
         live.store(false, Ordering::SeqCst);
@@ -398,7 +512,7 @@ mod tests {
                 true
             })
         };
-        let store = KeyringCredentialStore::probe_gated(FakeBackend::default(), gate)?;
+        let store = KeyringCredentialStore::probe_gated(FakeBackend::default(), gate, None)?;
         store.set("token", &Secret::from("kept".to_owned()))?;
         assert_eq!(store.get("token")?.unwrap().expose(), "kept");
         assert_eq!(asked.load(Ordering::SeqCst), 3);
@@ -679,5 +793,223 @@ mod tests {
                 assert!(!format!("{error:?} {error}").contains("sentinel-native-secret"));
             }
         }
+    }
+
+    /// Secret Service の振る舞いを真似る。再起動で epoch が進み、古い接続は NoSession になる。
+    #[cfg(target_os = "linux")]
+    struct FakeSecretService {
+        up: std::sync::atomic::AtomicBool,
+        epoch: std::sync::atomic::AtomicUsize,
+        connects: std::sync::atomic::AtomicUsize,
+        values: std::sync::Mutex<HashMap<String, String>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FakeSecretService {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                up: true.into(),
+                epoch: 0.into(),
+                connects: 0.into(),
+                values: Default::default(),
+            })
+        }
+        fn stop(&self) {
+            self.up.store(false, Ordering::SeqCst);
+        }
+        /// 再起動して復旧する。保存済みの値は残り、既存のセッションだけが無効になる。
+        fn restart(&self) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.up.store(true, Ordering::SeqCst);
+        }
+        fn session(self: &Arc<Self>) -> SessionBackend {
+            SessionBackend {
+                service: self.clone(),
+                epoch: self.epoch.load(Ordering::SeqCst),
+            }
+        }
+        fn connect(self: &Arc<Self>) -> Result<Box<dyn KeyringBackend>, Error> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            let backend = self.session();
+            backend.check()?;
+            Ok(Box::new(backend))
+        }
+        fn connects(&self) -> usize {
+            self.connects.load(Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct SessionBackend {
+        service: Arc<FakeSecretService>,
+        epoch: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SessionBackend {
+        fn check(&self) -> Result<(), Error> {
+            if self.service.up.load(Ordering::SeqCst)
+                && self.service.epoch.load(Ordering::SeqCst) == self.epoch
+            {
+                Ok(())
+            } else {
+                Err(Error::PlatformFailure(Box::new(no_session())))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl KeyringBackend for SessionBackend {
+        fn get(&mut self, key: String) -> Result<String, Error> {
+            self.check()?;
+            let values = self.service.values.lock().unwrap();
+            values.get(&key).cloned().ok_or(Error::NoEntry)
+        }
+        fn set(&mut self, key: String, value: String) -> Result<(), Error> {
+            self.check()?;
+            self.service.values.lock().unwrap().insert(key, value);
+            Ok(())
+        }
+        fn delete(&mut self, key: String) -> Result<(), Error> {
+            self.check()?;
+            let mut values = self.service.values.lock().unwrap();
+            values.remove(&key).map(|_| ()).ok_or(Error::NoEntry)
+        }
+    }
+
+    /// 実時間を待たずに進められる再接続間隔用の時計。
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct TestClock {
+        base: Instant,
+        elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                elapsed_ms: Arc::new(0.into()),
+            }
+        }
+        fn advance(&self, by: Duration) {
+            let by = u64::try_from(by.as_millis()).unwrap();
+            self.elapsed_ms.fetch_add(by, Ordering::SeqCst);
+        }
+        fn now(&self) -> Instant {
+            self.base + Duration::from_millis(self.elapsed_ms.load(Ordering::SeqCst))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconnecting_store(
+        service: &Arc<FakeSecretService>,
+        clock: &TestClock,
+    ) -> KeyringCredentialStore {
+        let connect_service = service.clone();
+        let clock = clock.clone();
+        let reconnect = Reconnect::new(
+            move || connect_service.connect(),
+            move || clock.now(),
+            RECONNECT_MIN_INTERVAL,
+        );
+        KeyringCredentialStore::spawn_gated(
+            service.session(),
+            WORKER_TIMEOUT,
+            false,
+            None,
+            Some(reconnect),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_session_lost<T: std::fmt::Debug>(result: Result<T, CredentialError>) -> bool {
+        matches!(
+            result,
+            Err(CredentialError::KeychainSessionUnavailable { .. })
+        )
+    }
+
+    // Given: 保存済みの資格情報と、セッションを失った（再起動して復旧済みの）Secret Service
+    // When: 再起動せず同じ store で読み書きする
+    // Then: worker が再接続し、失敗せずに読み書きできる
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_reconnects_after_the_session_is_lost() -> Result<(), CredentialError> {
+        let service = FakeSecretService::new();
+        let store = reconnecting_store(&service, &TestClock::new());
+        store.set("token", &Secret::from("before".to_owned()))?;
+        assert_eq!(service.connects(), 0);
+
+        service.restart();
+        assert_eq!(store.get("token")?.unwrap().expose(), "before");
+        assert_eq!(service.connects(), 1);
+
+        store.set("token", &Secret::from("after".to_owned()))?;
+        assert_eq!(store.get("token")?.unwrap().expose(), "after");
+        store.delete("token")?;
+        assert_eq!(store.get("token")?, None);
+        assert_eq!(service.connects(), 1, "復旧後は再接続しない");
+        Ok(())
+    }
+
+    // Given: 停止中の Secret Service
+    // When: 失敗を繰り返し、時計を進め、復旧させる
+    // Then: 間隔内は再接続を試さず、間隔後の最初の呼び出しで復旧する
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reconnect_attempts_are_rate_limited_by_the_injected_clock() -> Result<(), CredentialError> {
+        let service = FakeSecretService::new();
+        let clock = TestClock::new();
+        let store = reconnecting_store(&service, &clock);
+        store.set("token", &Secret::from("kept".to_owned()))?;
+        assert_eq!(service.connects(), 0);
+
+        service.stop();
+        assert!(is_session_lost(store.get("token")));
+        assert_eq!(service.connects(), 1, "最初の失敗で一度だけ試す");
+        assert!(is_session_lost(store.get("token")));
+        assert!(is_session_lost(store.delete("token")));
+        assert!(is_session_lost(
+            store.set("token", &Secret::from("x".to_owned()))
+        ));
+        clock.advance(RECONNECT_MIN_INTERVAL - Duration::from_millis(1));
+        assert!(is_session_lost(store.get("token")));
+        assert_eq!(service.connects(), 1, "間隔内は再接続しない");
+
+        clock.advance(Duration::from_millis(1));
+        assert!(is_session_lost(store.get("token")));
+        assert_eq!(service.connects(), 2, "間隔後は再度試す");
+
+        service.restart();
+        assert!(is_session_lost(store.get("token")));
+        assert_eq!(service.connects(), 2, "復旧直後でも間隔内は試さない");
+        clock.advance(RECONNECT_MIN_INTERVAL);
+        assert_eq!(store.get("token")?.unwrap().expose(), "kept");
+        assert_eq!(service.connects(), 3);
+        Ok(())
+    }
+
+    // Given: 停止中の Secret Service と、同じ store を共有する複数の同時呼び出し
+    // When: 全員がセッション喪失を観測する
+    // Then: worker が直列化するため再接続は一度だけで、全員がセッション喪失を受け取る
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_callers_do_not_reconnect_more_than_once() {
+        let service = FakeSecretService::new();
+        let store = reconnecting_store(&service, &TestClock::new());
+        service.stop();
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                thread::spawn(move || store.get("token"))
+            })
+            .collect();
+        for caller in callers {
+            assert!(is_session_lost(caller.join().unwrap()));
+        }
+        assert_eq!(service.connects(), 1, "再接続は一度だけ");
     }
 }

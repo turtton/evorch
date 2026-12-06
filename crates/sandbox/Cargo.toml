@@ -8,7 +8,14 @@ publish = false
 name = "sandbox"
 
 [features]
-keychain = ["dep:keyring", "dep:secret-service", "dep:security-framework", "dep:zbus"]
+keychain = [
+    "dep:keyring",
+    "dep:keyring-core",
+    "dep:secret-service",
+    "dep:security-framework",
+    "dep:zbus",
+    "dep:zbus-secret-service-keyring-store",
+]
 
 [dependencies]
 event-bus = { path = "../event-bus" }
@@ -32,6 +39,10 @@ process-guard = { path = "../process-guard" }
 secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-rust"], optional = true }
 # Typed D-Bus error names (e.g. NoSession) are the only reliable transient-failure signal.
 zbus = { version = "5", default-features = false, optional = true }
+# keyring's Secret Service default store holds one session for the process lifetime; rebuilding
+# it after the session is lost needs these two (same versions/features as keyring's own).
+keyring-core = { version = "1", optional = true }
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.7", optional = true }
