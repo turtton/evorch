@@ -2,7 +2,7 @@
 //! consumed at once, and an idle thread that was just seen protected is passed over.
 //! Synthetic DB, explicit ticks and admission guards only: no clock decides a result.
 use super::super::*;
-use super::tests::{Direct, NOW, Pause, append_tool_output};
+use super::tests::{Direct, NOW, Pause, append_tool_output, stored_payload_text};
 use crate::thread_retention::{AutoArchiveCoordinator, ToolBodyTick};
 use workspace_state::{SidebarDocument, SidebarStore, ThreadRecord};
 
@@ -124,13 +124,7 @@ impl Env {
         c.tick(&self.core.host, Some(&authority), now)
     }
     fn rewritten(&self, id: i64) -> bool {
-        self.db
-            .query_row(
-                "SELECT instr(CAST(payload AS TEXT), ?1) > 0 FROM events WHERE id=?2",
-                rusqlite::params![storage::thread_retention::tool_bodies::REMOVED, id],
-                |r| r.get(0),
-            )
-            .unwrap()
+        stored_payload_text(&self.db, id).contains(storage::thread_retention::tool_bodies::REMOVED)
     }
 }
 

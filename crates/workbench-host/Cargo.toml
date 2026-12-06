@@ -74,6 +74,7 @@ runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test
 test-socket-dir = { path = "../test-socket-dir" }
 storage = { path = "../storage", features = ["test-support"] }
 rusqlite = { workspace = true }
+zstd = "0.13"
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

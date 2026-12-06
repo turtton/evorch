@@ -443,6 +443,48 @@ fn rebuilding_from_checkpoints_matches_incremental_inline_tokenized_and_part_row
             parent_call_id: None,
         },
     );
+    // Tool events under the old 2 KiB bound: a start and its completion stored as small zstd BLOBs.
+    let mid_start = append(
+        &db,
+        start(
+            "mid",
+            serde_json::json!({"path": "m", "text": crate::codec::tests::varied_text(600, 3)}),
+        ),
+    );
+    let (kind, class): (String, String) = db
+        .conn
+        .query_row(
+            "SELECT kind, typeof(payload) FROM events WHERE id=?1",
+            [mid_start],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((kind.as_str(), class.as_str()), ("Tool", "blob"));
+    let mid_done = append(
+        &db,
+        event_bus::ToolEvent::ToolCompleted {
+            tool_name: "edit".into(),
+            call_id: "mid".into(),
+            is_error: false,
+            output: Some(crate::codec::tests::varied_text(500, 4)),
+            detail: None,
+            run_id: Some("run".into()),
+            parent_call_id: None,
+        },
+    );
+    let class_of = |id: i64| -> String {
+        db.conn
+            .query_row(
+                "SELECT typeof(payload) FROM events WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        (class_of(mid_start).as_str(), class_of(mid_done).as_str()),
+        ("blob", "blob")
+    );
     append(&db, start("open", serde_json::json!({"path": "b"})));
     let expected = derived(&db);
     assert!(
@@ -451,6 +493,24 @@ fn rebuilding_from_checkpoints_matches_incremental_inline_tokenized_and_part_row
         expected[4]
     );
     let reducer = state(&db.conn, "run").unwrap().unwrap().reducer;
+    // The start is now what an earlier writer stored (TEXT) beside the BLOB completion, so the
+    // rebuild reads both forms of one call.
+    let text = db
+        .conn
+        .query_row("SELECT payload FROM events WHERE id=?1", [mid_start], |r| {
+            crate::codec::text_column(r, 0)
+        })
+        .unwrap();
+    db.conn
+        .execute(
+            "UPDATE events SET payload=?1 WHERE id=?2",
+            rusqlite::params![text, mid_start],
+        )
+        .unwrap();
+    assert_eq!(
+        (class_of(mid_start).as_str(), class_of(mid_done).as_str()),
+        ("text", "blob")
+    );
     db.conn
         .execute(
             "UPDATE history_run_state SET phase=0,generation=generation+1 WHERE run_id='run'",

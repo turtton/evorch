@@ -247,6 +247,20 @@ async fn tool_body_retention_running_waiting_and_snapshot_races_do_not_delete() 
     core.shutdown().await.unwrap();
 }
 
+/// The text of an event payload whether it is stored as TEXT or as a zstd BLOB.
+pub(super) fn stored_payload_text(db: &rusqlite::Connection, id: i64) -> String {
+    let value: rusqlite::types::Value = db
+        .query_row("SELECT payload FROM events WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    match value {
+        rusqlite::types::Value::Text(text) => text,
+        rusqlite::types::Value::Blob(bytes) => {
+            String::from_utf8(zstd::stream::decode_all(bytes.as_slice()).unwrap()).unwrap()
+        }
+        other => panic!("unexpected payload column value: {other:?}"),
+    }
+}
+
 pub(super) fn append_tool_output(
     core: &BootstrappedHost,
     db: &rusqlite::Connection,
@@ -307,12 +321,7 @@ fn check_single_tick_starts(
     ).unwrap();
     let idle = append_tool_output(core, &db, &idle_run.to_string(), "b".repeat(2048));
     let rewritten = |id: i64| -> bool {
-        db.query_row(
-            "SELECT instr(CAST(payload AS TEXT), ?1) > 0 FROM events WHERE id=?2",
-            rusqlite::params![storage::thread_retention::tool_bodies::REMOVED, id],
-            |r| r.get(0),
-        )
-        .unwrap()
+        stored_payload_text(&db, id).contains(storage::thread_retention::tool_bodies::REMOVED)
     };
     let leases = core.writer_leases.clone();
     let authority = leases.authority().unwrap();
@@ -348,7 +357,7 @@ fn check_archived_admission_races(
     let store = SidebarStore::new(sidebar.clone());
     let thread = workspace_state::ThreadId::new("t");
     let id = append_tool_output(core, &db, &run.to_string(), "x".repeat(256));
-    let payload = || -> String {
+    let payload = || -> rusqlite::types::Value {
         db.query_row("SELECT payload FROM events WHERE id=?1", [id], |r| r.get(0))
             .unwrap()
     };

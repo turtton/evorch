@@ -523,7 +523,7 @@ fn tool_body_retention_stored_decoded_and_reference_caps_skip_without_losing_pro
         let raw: String = db
             .conn
             .query_row("SELECT payload FROM events WHERE id=?1", [oversized], |r| {
-                r.get(0)
+                crate::codec::text_column(r, 0)
             })
             .unwrap();
         let mut doc: Value = serde_json::from_str(&raw).unwrap();
@@ -1131,4 +1131,88 @@ fn tool_body_candidate_passes_excluded_threads_inside_one_bounded_window() {
         .tool_body_candidate(&mut cursor, 0, &BTreeSet::new())
         .unwrap();
     assert_eq!(again.candidate.map(|c| c.thread_id), Some("t".into()));
+}
+
+#[test]
+fn a_retention_rewrite_stores_what_the_writer_policy_stores_for_the_replaced_text() {
+    use crate::codec::{Encoded, tests::varied_text};
+    // Both retention paths (a tokenized skeleton of an idle thread, an inline body of an archived
+    // one) rewrite through the writer policy: the replaced text of a long-named tool stays a BLOB
+    // and that of a short-named one is TEXT again, whatever the row was before.
+    for archived in [false, true] {
+        for name in ["t".to_owned(), "shell-".repeat(50)] {
+            let (db, request) = if archived {
+                archived_fixture()
+            } else {
+                fixture()
+            };
+            let mut ids = vec![add(
+                &db,
+                ToolEvent::ToolCompleted {
+                    tool_name: name.clone(),
+                    call_id: "tokenized".into(),
+                    is_error: false,
+                    output: Some(varied_text(2600, 1)),
+                    detail: None,
+                    run_id: Some("r".into()),
+                    parent_call_id: None,
+                },
+            )];
+            if archived {
+                ids.push(add(
+                    &db,
+                    ToolEvent::ToolStarted {
+                        tool_name: name.clone(),
+                        call_id: "inline".into(),
+                        input: Some(json!({ "comment": varied_text(600, 2) })),
+                        run_id: Some("r".into()),
+                        parent_call_id: None,
+                    },
+                ));
+            }
+            let formats: Vec<i64> = ids
+                .iter()
+                .map(|id| {
+                    db.conn
+                        .query_row("SELECT body_format FROM events WHERE id=?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(formats, if archived { vec![1, 0] } else { vec![1] });
+
+            let p = unit(&db, &request);
+            assert_eq!(p.changed, ids.len(), "archived={archived}");
+
+            for id in ids {
+                let (sub, stored): (String, SqlValue) = db
+                    .conn
+                    .query_row(
+                        "SELECT subkind,payload FROM events WHERE id=?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                let text: String = db
+                    .conn
+                    .query_row("SELECT payload FROM events WHERE id=?1", [id], |r| {
+                        crate::codec::text_column(r, 0)
+                    })
+                    .unwrap();
+                assert!(text.contains(REMOVED), "row {id} was rewritten");
+                let expected = match crate::repo::event::encode_payload("Tool", &sub, &text) {
+                    Encoded::Plain(plain) => SqlValue::Text(plain.to_owned()),
+                    Encoded::Compressed(bytes) => SqlValue::Blob(bytes),
+                };
+                assert_eq!(stored, expected, "row {id} archived={archived} name={name}");
+                assert_eq!(
+                    matches!(stored, SqlValue::Blob(_)),
+                    text.len() >= 256,
+                    "row {id} of {} bytes",
+                    text.len()
+                );
+            }
+        }
+    }
 }
