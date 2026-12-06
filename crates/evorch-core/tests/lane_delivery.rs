@@ -606,18 +606,50 @@ impl Client {
         .await;
     }
 
-    async fn execution_changed(&mut self, thread: &str) {
-        let waiting_for = format!("execution change for thread {thread:?}");
-        self.until(&waiting_for, |event| match event {
-            workbench_protocol::events::UiEvent::Execution(
-                workbench_protocol::namespaces::ExecutionEvent::ThreadExecutionChanged {
-                    thread: changed,
+    async fn working_note_changed(
+        &mut self,
+        core: &Core,
+        thread: &str,
+        previous_seq: Option<workbench_protocol::wire::Sequence>,
+    ) -> workbench_protocol::namespaces::execution::ThreadExecution {
+        use workbench_protocol::events::{ResyncReason, UiEvent};
+        use workbench_protocol::namespaces::ExecutionEvent;
+
+        let waiting_for =
+            format!("working note change for thread {thread:?} after {previous_seq:?}");
+        loop {
+            match self
+                .until_or_resync(&waiting_for, |event| match event {
+                    UiEvent::Execution(ExecutionEvent::ThreadExecutionChanged {
+                        thread: changed,
+                        ..
+                    }) if changed.as_str() == thread => Some(()),
+                    _ => None,
+                })
+                .await
+            {
+                WaitResult::Event(()) => {}
+                WaitResult::Resync {
+                    reason: ResyncReason::EpochChanged,
+                    epoch_diagnostics,
                     ..
-                },
-            ) if changed.as_str() == thread => Some(()),
-            _ => None,
-        })
-        .await;
+                } => {
+                    eprintln!("{epoch_diagnostics}");
+                    // An epoch change can discard the queued invalidation. Install the fresh
+                    // cut before rereading execution (the note itself is not a snapshot item),
+                    // so a write that hasn't happened yet can still be heard on the new stream.
+                    self.subscription = core.client().subscription;
+                }
+                WaitResult::Resync {
+                    epoch_diagnostics, ..
+                } => panic!("{epoch_diagnostics}"),
+            }
+            // The invalidation for an entry already read during resync may still be queued.
+            let execution = core.execution(thread);
+            if execution.ledger.as_ref().map(|note| note.seq) > previous_seq {
+                return execution;
+            }
+        }
     }
 }
 
@@ -856,18 +888,16 @@ async fn a_working_note_written_or_cleared_alone_reaches_every_client() {
         ),
         "write the working note",
     );
+    let mut written_seqs = Vec::new();
     for client in &mut clients {
-        client.execution_changed(LEAD).await;
+        let written = client.working_note_changed(&core, LEAD, None).await;
+        assert!(written.goal.is_none());
+        let note = written.ledger.expect("the write is an entry");
+        assert_eq!(note.body, "first working note");
+        written_seqs.push(note.seq);
     }
-    let written = core.execution(LEAD);
-    assert!(written.goal.is_none());
-    assert_eq!(
-        written.ledger.as_ref().map(|ledger| ledger.body.as_str()),
-        Some("first working note")
-    );
 
     // Clearing is a note too: the view follows it although the goal never changed.
-    let mut clients = [core.client(), core.client()];
     core.script(
         lead,
         tool(
@@ -877,12 +907,15 @@ async fn a_working_note_written_or_cleared_alone_reaches_every_client() {
         ),
         "clear the working note",
     );
-    for client in &mut clients {
-        client.execution_changed(LEAD).await;
+    for (client, written_seq) in clients.iter_mut().zip(written_seqs) {
+        let cleared = client
+            .working_note_changed(&core, LEAD, Some(written_seq))
+            .await;
+        assert!(cleared.goal.is_none());
+        let note = cleared.ledger.expect("the clear is an entry");
+        assert!(note.body.is_empty());
+        assert!(note.seq > written_seq);
     }
-    let cleared = core.execution(LEAD).ledger.expect("the clear is an entry");
-    assert!(cleared.body.is_empty());
-    assert!(cleared.seq > written.ledger.unwrap().seq);
     core.boot.shutdown().await.unwrap();
 }
 
@@ -901,6 +934,16 @@ async fn a_detach_reaches_the_lead_that_detached_the_lane_and_the_lane_thread_wh
     let revision = core.lane_detail(&lane.lane_id).summary.management_revision;
 
     // Each client sees only its own thread: the lead's and the lane's.
+    // Waiting is a runtime event, not a projection barrier. Finish a refresh
+    // before asking for thread scopes, which are checked against the last
+    // completed projection if the background refresh is still in flight.
+    core.boot
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .refresh()
+        .unwrap();
     let (mut of_lead, mut of_lane) = (core.client_of(LEAD), core.client_of(&lane.thread_id));
     let ReplyPayload::Command(_) = core.request(
         "detach",
