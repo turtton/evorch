@@ -3331,11 +3331,19 @@ async fn another_version_never_covers_a_copy_that_is_altered_unreadable_or_a_rec
         assert_refused_restart(&both(damage), &reasons, &*restore).await;
     }
     for field in ["sdk", "claude_code", "node"] {
-        let blank = version_edit(move |binding| binding["versions"][field] = json!(""));
-        assert_refused_restart(&blank, &["Recovery:", "names no SDK"], &no_restore).await;
+        for value in ["", " ", "\t\n"] {
+            let blank = version_edit(move |binding| binding["versions"][field] = json!(value));
+            assert_refused_restart(&blank, &["Recovery:", "names no SDK"], &no_restore).await;
+        }
     }
-    let no_session = version_edit(|binding| binding["session_id"] = json!(""));
-    assert_refused_restart(&no_session, &["Recovery:", "names no session"], &no_restore).await;
+    for value in ["", " ", "\t\n"] {
+        let no_session = version_edit(move |binding| binding["session_id"] = json!(value));
+        assert_refused_restart(&no_session, &["Recovery:", "names no session"], &no_restore).await;
+    }
+    for value in ["", " ", "another-session"] {
+        let elsewhere = version_edit(move |binding| binding["home"] = json!(value));
+        assert_refused_restart(&elsewhere, &["Recovery:", "not its session"], &no_restore).await;
+    }
 }
 
 // Given: a cold boot onto another effective `read` schema whose startup consumed the restart's

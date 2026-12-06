@@ -48,7 +48,7 @@ pub struct RestartFact {
 }
 
 fn named(value: &Option<String>) -> Option<&str> {
-    value.as_deref().filter(|text| !text.is_empty())
+    value.as_deref().filter(|text| !text.trim().is_empty())
 }
 
 impl RestartFact {
@@ -700,6 +700,18 @@ mod tests {
             }),
             BoundaryFact::Planned(RestartFact {
                 old_build: Some(String::new()),
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                old_build: Some("  \n".into()),
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                new_catalog: Some(" ".into()),
+                ..evidence("a", "b")
+            }),
+            BoundaryFact::Planned(RestartFact {
+                old_effective: Some("\t".into()),
                 ..evidence("a", "b")
             }),
             BoundaryFact::Seal {

@@ -42,7 +42,7 @@ impl Versions {
     fn unrecorded(&self) -> bool {
         [&self.sdk, &self.claude_code, &self.node]
             .iter()
-            .any(|version| version.is_empty())
+            .any(|version| version.trim().is_empty())
     }
 
     /// The versions that decide what a transcript copy holds, without the frame protocol.
@@ -534,10 +534,26 @@ impl Binding {
                 self.awaiting_first_request(awaiting)
             });
         }
-        if self.session_id.is_empty() {
+        if self.session_id.trim().is_empty() {
             return Err(refuse(
                 Cause::SessionUnrecorded,
                 format!("The session record of {} names no session.", self.run_id),
+                RECOVER_NEW_RUN,
+            ));
+        }
+        // The copy is looked for under the session that took the run over, which is the session
+        // the record names: another name is a copy nobody confirmed.
+        if self
+            .home
+            .as_deref()
+            .is_some_and(|home| home != self.session_id)
+        {
+            return Err(refuse(
+                Cause::SessionUnrecorded,
+                format!(
+                    "The session record of {} names a copy that is not its session's.",
+                    self.run_id
+                ),
                 RECOVER_NEW_RUN,
             ));
         }
@@ -2128,6 +2144,18 @@ mod tests {
                 node: String::new(),
                 ..versions()
             },
+            Versions {
+                sdk: " ".into(),
+                ..versions()
+            },
+            Versions {
+                claude_code: "\t".into(),
+                ..versions()
+            },
+            Versions {
+                node: " \n".into(),
+                ..versions()
+            },
         ] {
             let mut unrecorded = settled();
             unrecorded.versions = blank;
@@ -2136,11 +2164,41 @@ mod tests {
                 Cause::VersionUnrecorded
             );
         }
-        let mut no_session = settled();
-        no_session.session_id = String::new();
+        for name in ["", " ", "\t\n"] {
+            let mut no_session = settled();
+            no_session.session_id = name.into();
+            assert_eq!(
+                run(&no_session, &versions(), Transcript::Found(confirmed())),
+                Cause::SessionUnrecorded
+            );
+        }
+        // The copy is the session's own: a record that names another one is refused, and the one
+        // that names itself (what a host summary writes) is not.
+        let mut elsewhere = settled();
+        elsewhere.home = Some(format!("{}-other", elsewhere.session_id));
         assert_eq!(
-            run(&no_session, &versions(), Transcript::Found(confirmed())),
+            run(&elsewhere, &versions(), Transcript::Found(confirmed())),
             Cause::SessionUnrecorded
+        );
+        for home in [String::new(), " ".into()] {
+            let mut blank = settled();
+            blank.home = Some(home);
+            assert_eq!(
+                run(&blank, &versions(), Transcript::Found(confirmed())),
+                Cause::SessionUnrecorded
+            );
+        }
+        let mut own = settled();
+        own.home = Some(own.session_id.clone());
+        assert!(
+            judged(
+                &own,
+                &now(&versions(), &alive),
+                &conversation,
+                None,
+                Transcript::Found(confirmed())
+            )
+            .is_ok()
         );
     }
 
