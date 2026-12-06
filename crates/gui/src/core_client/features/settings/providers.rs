@@ -628,7 +628,10 @@ impl SettingsFeature {
         let show_fetch = decide(self, Operation::FetchPanel).allowed();
         ui.add_space(SP_2);
         ui.label(section("CONNECTION"));
-        ui.add_enabled_ui(!busy, |ui| form.draw_connection(ui, name_locked));
+        let existing = state.list.map_or(&[][..], |list| list.providers.as_slice());
+        ui.add_enabled_ui(!busy, |ui| {
+            form.draw_connection(ui, name_locked, existing);
+        });
         ui.add_space(SP_2);
         ui.horizontal(|ui| {
             ui.label(section(format!("MODELS ({})", form.models.len())));

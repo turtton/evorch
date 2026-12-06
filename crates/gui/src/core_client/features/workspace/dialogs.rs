@@ -3,6 +3,7 @@
 use egui::Ui;
 use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
 
+use super::folder_picker::{Choosing, FolderPicker};
 use super::{
     Dialog, ProjectForms, ProjectIntent, Requests, RoleProfileState, WorkspaceFeature, discord,
     discord_form,
@@ -14,6 +15,7 @@ use crate::theme::widgets::{badge, icon_button, primary_button, reason_label, su
 
 const NAME_LABEL: &str = "Project name";
 const PATH_LABEL: &str = "Project path";
+const FOLDER_BUTTON_LABEL: &str = "Select folder";
 
 impl WorkspaceFeature {
     /// Draws the open modal, if any. Called only on a visible pass.
@@ -36,7 +38,13 @@ impl WorkspaceFeature {
                 ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_2);
                 match &dialog {
                     Dialog::AddProject => {
-                        add_project(ui, &mut self.forms, requests, &mut close);
+                        add_project(
+                            ui,
+                            &mut self.forms,
+                            self.host.picker.as_ref(),
+                            requests,
+                            &mut close,
+                        );
                     }
                     Dialog::Settings(project) => {
                         let id = project.as_str();
@@ -99,6 +107,7 @@ impl WorkspaceFeature {
                 egui::scroll_area::State::default().store(ctx, id);
             }
             self.dialog = None;
+            self.forms.choosing = Choosing::default();
         }
     }
 }
@@ -113,10 +122,40 @@ fn field(ui: &mut Ui, text: &mut String, label: &str) -> egui::Response {
     response
 }
 
-fn add_project(ui: &mut Ui, forms: &mut ProjectForms, requests: &mut Requests, close: &mut bool) {
+fn add_project(
+    ui: &mut Ui,
+    forms: &mut ProjectForms,
+    picker: &dyn FolderPicker,
+    requests: &mut Requests,
+    close: &mut bool,
+) {
     ui.label(h3("New project"));
     field(ui, &mut forms.register_name, NAME_LABEL);
-    let path = field(ui, &mut forms.register_path, PATH_LABEL);
+    if let Some(folder) = forms.choosing.take() {
+        forms.register_path = folder.to_string_lossy().into_owned();
+    }
+    let path = ui
+        .horizontal(|ui| {
+            let width = (ui.available_width() - ROW_DENSE - SP_2).max(80.0);
+            let path = ui.add(
+                egui::TextEdit::singleline(&mut forms.register_path)
+                    .hint_text(PATH_LABEL)
+                    .desired_width(width),
+            );
+            path.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, PATH_LABEL)
+            });
+            let choose = ui
+                .add_enabled_ui(!forms.choosing.is_open(), |ui| {
+                    icon_button(ui, icons::FOLDER_OPEN, FOLDER_BUTTON_LABEL)
+                })
+                .inner;
+            if choose.on_hover_text(FOLDER_BUTTON_LABEL).clicked() {
+                forms.choosing.open(picker, ui.ctx());
+            }
+            path
+        })
+        .inner;
     let submitted = path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     let ready = !forms.register_name.trim().is_empty() && !forms.register_path.trim().is_empty();
     ui.horizontal(|ui| {
