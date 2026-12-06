@@ -120,6 +120,9 @@ struct Restarted {
         storage::recovery::restart::tools::RestartToolsEvidence,
         runtime::quiesce::ProviderInput,
     )>,
+    /// Why the successor refused to adopt the stopped process's record (a forged one): the run
+    /// was not restored, so none of the activation happened.
+    refusal: Option<String>,
     /// Locks and guards of the new process that must outlive the test body.
     _keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -384,6 +387,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         old_build,
         new_build: NEW_BUILD.into(),
         consumed: Some((evidence, candidate)),
+        refusal: None,
         old_input: Some(old_input),
         _keep: Vec::new(),
     }
@@ -1196,6 +1200,10 @@ struct Cold<'a> {
     edit_copy: Option<&'a dyn Fn(&std::path::Path)>,
     /// The new process's compaction settings, when they are not the defaults.
     compaction: Option<config::CompactionConfig>,
+    /// Forges the run's saved record in the store after the old process sealed it and before the
+    /// new one reads it; the host is expected to refuse it, so the plan holds no component to
+    /// prepare.
+    forged: Option<&'a dyn Fn(&storage::StorageHandle)>,
 }
 
 async fn cold_boot_of(
@@ -1216,6 +1224,7 @@ async fn cold_boot_of(
         old,
         edit_copy,
         compaction,
+        forged,
     } = cold;
     let record = record.unwrap_or(PREDECESSOR);
     let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
@@ -1262,6 +1271,9 @@ async fn cold_boot_of(
     }
     rig.db.take().unwrap().close();
     rig.db = Some(storage::Storage::open(config.clone()).unwrap());
+    if let Some(forged) = forged {
+        forged(&rig.db.as_ref().unwrap().handle());
+    }
 
     let process = rig.next_process_with(changed_read, |runtime| match compaction {
         Some(settings) => runtime.with_compaction(settings),
@@ -1293,7 +1305,43 @@ async fn cold_boot_of(
         .unwrap()
         .try_into()
         .unwrap();
-    restarted.adopt_clean_restart(boot, seal).unwrap();
+    let adopted = restarted.adopt_clean_restart(boot, seal);
+    if forged.is_some()
+        && let Err(error) = &adopted
+    {
+        let old_tools = old_intent
+            .as_ref()
+            .and_then(|intent| intent.provider_input.as_ref())
+            .map(|input| input.request.tools.clone())
+            .unwrap_or_default();
+        return Restarted {
+            new_tools: old_tools.clone(),
+            old_tools,
+            old_lists,
+            rig,
+            process,
+            events,
+            audit,
+            run,
+            original,
+            session_before,
+            binding_before,
+            boundary_applied: false,
+            consumed: None,
+            refusal: Some(format!("{error:?}")),
+            reason: "cold",
+            old_build: record.old_build.into(),
+            new_build: String::new(),
+            old_input: old_intent.and_then(|intent| intent.provider_input),
+            _keep: vec![
+                Box::new(leases),
+                Box::new(instance),
+                Box::new(launch),
+                Box::new(dirs),
+            ],
+        };
+    }
+    adopted.unwrap();
     restarted.bind_thread_root(THREAD, run).unwrap();
     let plan = restarted.recovery_plan().unwrap();
     let [component] = plan.components.as_slice() else {
@@ -1370,6 +1418,7 @@ async fn cold_boot_of(
             .as_ref()
             .is_some_and(|(evidence, consumed)| evidence.boundary && *consumed),
         consumed: None,
+        refusal: None,
         reason: "cold",
         old_build: record.old_build.into(),
         new_build: evidence
@@ -3577,7 +3626,13 @@ impl How {
 /// [`planned_handoff_with`] for a run and the children it holds a wave on: the repository's
 /// planned-handoff capture of every member, adoption, and the recovery activation of the
 /// component. The catalog does not change.
-async fn planned_of(rig: Rig, run: RunId, children: &[RunId], original: Recorded) -> Restarted {
+async fn planned_of(
+    rig: Rig,
+    run: RunId,
+    children: &[RunId],
+    original: Recorded,
+    forged: Option<&dyn Fn(&storage::StorageHandle)>,
+) -> Restarted {
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -3663,6 +3718,9 @@ async fn planned_of(rig: Rig, run: RunId, children: &[RunId], original: Recorded
     sdk::suspend_all().await;
     rig.settle().await;
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+    if let Some(forged) = forged {
+        forged(&rig.db.as_ref().unwrap().handle());
+    }
 
     let process = rig.next_process(false);
     let restarted = &process.runtime;
@@ -3672,7 +3730,34 @@ async fn planned_of(rig: Rig, run: RunId, children: &[RunId], original: Recorded
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
         .unwrap()
         .unwrap();
-    restarted.adopt_restart_handoff(proof).unwrap();
+    let adopted = restarted.adopt_restart_handoff(proof);
+    if forged.is_some()
+        && let Err(error) = &adopted
+    {
+        let new_tools = old_input.request.tools.clone();
+        return Restarted {
+            old_tools: new_tools.clone(),
+            new_tools,
+            old_lists: Vec::new(),
+            rig,
+            process,
+            events,
+            audit,
+            run,
+            original,
+            session_before,
+            binding_before,
+            boundary_applied: false,
+            consumed: None,
+            refusal: Some(format!("{error:?}")),
+            reason: "planned",
+            old_build,
+            new_build: NEW_BUILD.into(),
+            old_input: Some(old_input),
+            _keep: vec![],
+        };
+    }
+    adopted.unwrap();
     let tx = fixture_db
         .restart_transaction("sdk-restart")
         .unwrap()
@@ -3774,6 +3859,7 @@ async fn planned_of(rig: Rig, run: RunId, children: &[RunId], original: Recorded
         binding_before,
         boundary_applied: false,
         consumed: None,
+        refusal: None,
         reason: "planned",
         old_build,
         new_build: NEW_BUILD.into(),
@@ -3827,7 +3913,7 @@ async fn restart_wave(held: HeldWave, how: How) -> RestartedWave {
             };
             cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
         }
-        How::Planned => planned_of(rig, parent, &children, original).await,
+        How::Planned => planned_of(rig, parent, &children, original, None).await,
     };
     let batch_calls = open_calls(&restarted.rig, parent);
     let mut stored_calls = batch_calls.clone();
@@ -4313,4 +4399,227 @@ async fn a_wave_behind_a_finished_sibling_sealed_by_a_planned_restart_is_summari
  {
     assert_wave_summarized(restart_wave(held_wave(Batch::ReadThenWave).await, How::Planned).await)
         .await;
+}
+// ---- 5b: a forged wave is refused at the restore entrance --------------------------------------
+
+/// The parent's saved history, changed by `edit` in the store after the old process sealed it and
+/// before the new one reads it: the seal, the manifest and the stored waits are the old
+/// process's, and the batch they were taken for is no longer the saved one.
+fn forge_saved_history<E: Fn(&mut Vec<Value>)>(
+    dir: std::path::PathBuf,
+    run: RunId,
+    edit: E,
+) -> impl Fn(&storage::StorageHandle) + use<E> {
+    move |handle| {
+        let db = storage::Database::open(&storage::StorageConfig {
+            db_path: dir.join("sdk-e2e.db"),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut record = db.run_context(&run.to_string()).unwrap().unwrap();
+        let mut messages: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+        let before = messages.clone();
+        edit(&mut messages);
+        assert_ne!(messages, before, "the forgery changes the record");
+        record.messages_json = serde_json::to_string(&messages).unwrap();
+        handle.upsert_run_context(&record).unwrap();
+        let saved: Vec<Value> = serde_json::from_str(
+            &db.run_context(&run.to_string())
+                .unwrap()
+                .unwrap()
+                .messages_json,
+        )
+        .unwrap();
+        assert_eq!(saved, messages, "the forged record is what the store holds");
+    }
+}
+
+/// The `delegate` calls of the batch, in order (the batch is the last assistant message that
+/// holds any).
+fn delegate_blocks(messages: &mut [Value]) -> Vec<&mut Value> {
+    messages
+        .iter_mut()
+        .rev()
+        .map(|message| {
+            message["content"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "tool_use" && block["name"] == "delegate")
+                .collect::<Vec<_>>()
+        })
+        .find(|blocks| !blocks.is_empty())
+        .expect("the batch holds delegate calls")
+}
+
+/// A restart over a record whose batch `forge` changed, which the successor refuses to adopt (a
+/// typed adoption failure): nothing is restored or started, nothing reached the model, no stored
+/// call was dispatched again and no child was started (the bus followed from before the new
+/// process adopted anything, without losing an event), and the stored calls are as they were. With
+/// `neighbour`, the process still answers a chat of its own.
+async fn assert_wave_refused(
+    batch: Batch,
+    how: How,
+    forge: &dyn Fn(&mut Vec<Value>),
+    neighbour: bool,
+) {
+    let HeldWave {
+        rig,
+        parent,
+        children,
+        original,
+        sent_before,
+        executed_before,
+        ..
+    } = held_wave(batch).await;
+    let forge = forge_saved_history(rig.dir.path().to_owned(), parent, forge);
+    let mut restarted = match how {
+        How::Cold => {
+            let cold = Cold {
+                children: &children,
+                delegated: true,
+                forged: Some(&forge),
+                ..Cold::default()
+            };
+            cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
+        }
+        How::Planned => planned_of(rig, parent, &children, original, Some(&forge)).await,
+    };
+    let members: Vec<RunId> = std::iter::once(parent)
+        .chain(children.iter().copied())
+        .collect();
+    // The successor does not adopt a record that is no longer the one the old process captured
+    // (the receipt of the saved history is part of the capture), and says why.
+    let error = restarted
+        .refusal
+        .clone()
+        .expect("the host refused the forged wave");
+    assert!(error.contains("snapshot changed"), "{how:?}: {error}");
+    let typed = match how {
+        How::Cold => "ColdRestartAdoptionError",
+        How::Planned => "RestartAdoptionError { failure: Unconfirmed",
+    };
+    assert!(error.contains(typed), "{how:?}: {error}");
+    if how == How::Cold {
+        assert!(error.contains("failure: Rejected"), "{error}");
+    }
+
+    // Nothing was restored: no run, no session, no request, no dispatch, no child.
+    restarted.rig.settle().await;
+    assert!(
+        restarted.process.runtime.list_agents().is_empty(),
+        "no run was restored"
+    );
+    assert!(restarted.rig.children().is_empty());
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(restarted.rig.executed.count(), executed_before);
+    let stored: Vec<String> = members
+        .iter()
+        .flat_map(|member| open_calls(&restarted.rig, *member))
+        .collect();
+    assert_eq!(
+        stored.len(),
+        children.len() + open_calls(&restarted.rig, parent).len(),
+        "the parent's step and each child's wait are stored: {stored:?}"
+    );
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    assert_eq!(
+        started_calls(&seen),
+        Vec::<String>::new(),
+        "no call was dispatched (the stored calls are {stored:?})"
+    );
+    assert_eq!(
+        new_children_of(&seen, &members),
+        Vec::<String>::new(),
+        "no child was started"
+    );
+
+    // Only this run is stopped: the process answers a chat of its own (once per kind of restart:
+    // the chat starts a session of its own).
+    if neighbour {
+        let sent = restarted.rig.mock.requests().len();
+        let other = restarted
+            .process
+            .runtime
+            .delegate_chat(
+                "sdk-restart-neighbour",
+                runtime::Role::Worker,
+                "hello".into(),
+                run_config(),
+            )
+            .unwrap();
+        until_phase(&mut restarted.events, other, AgentRunPhase::Waiting).await;
+        assert_eq!(restarted.rig.mock.requests().len(), sent + 1);
+        restarted.process.runtime.cancel(other).unwrap();
+        restarted.process.runtime.wait(other).await.unwrap();
+    }
+    restarted.rig.settle().await;
+    assert!(restarted.rig.children().is_empty());
+}
+
+type Forgery = (Batch, Box<dyn Fn(&mut Vec<Value>)>);
+
+fn forgeries() -> Vec<Forgery> {
+    vec![
+        // The batch lists its two same-named, same-argument calls in the other order: the wave
+        // no longer follows the batch.
+        (
+            Batch::Wave,
+            Box::new(|messages| {
+                let mut blocks = delegate_blocks(messages);
+                let (first, second) = (blocks[0]["id"].clone(), blocks[1]["id"].clone());
+                blocks[0]["id"] = second;
+                blocks[1]["id"] = first;
+            }),
+        ),
+        // The wave names a call the batch does not hold.
+        (
+            Batch::Wave,
+            Box::new(|messages| {
+                delegate_blocks(messages)[1]["id"] = json!("forged-call");
+            }),
+        ),
+        // The two calls become one ID: a wave over one call twice.
+        (
+            Batch::ReadThenWave,
+            Box::new(|messages| {
+                let mut blocks = delegate_blocks(messages);
+                let first = blocks[0]["id"].clone();
+                blocks[1]["id"] = first;
+            }),
+        ),
+        // One call was another one (another task, so another child): its input is not the wave's.
+        (
+            Batch::ReadThenWave,
+            Box::new(|messages| {
+                delegate_blocks(messages)[0]["input"]["prompt"] = json!("another child's task");
+            }),
+        ),
+    ]
+}
+
+// Given: a run held on a foreground delegate wave and sealed by a cold stop, whose saved batch is
+//        forged afterwards: the same-named calls in the other order, a call the wave does not
+//        name, one call twice, a call with another input
+// When: a new process adopts the seal
+// Then: each is refused with a typed adoption failure before anything is restored: no run, no
+//       session, no request, no dispatch, no child, and the stored calls are as they were; the
+//       bus (followed from before the adoption) shows no dispatch and no new child, and the
+//       process still answers a chat of its own
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_wave_sealed_by_a_cold_stop_is_refused_and_nothing_is_dispatched() {
+    for (at, (batch, forge)) in forgeries().into_iter().enumerate() {
+        assert_wave_refused(batch, How::Cold, &*forge, at == 0).await;
+    }
+}
+
+// Given: the same forgeries over a run stopped by a planned restart
+// When: the successor adopts and restores
+// Then: the same refusal, nothing restored, nothing sent, nothing dispatched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_wave_sealed_by_a_planned_restart_is_refused_and_nothing_is_dispatched() {
+    for (at, (batch, forge)) in forgeries().into_iter().enumerate() {
+        assert_wave_refused(batch, How::Planned, &*forge, at == 0).await;
+    }
 }
