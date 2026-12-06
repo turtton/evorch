@@ -76,14 +76,16 @@ pub struct ProjectTree<'a> {
     pub archived: Vec<(ThreadRow<'a>, usize)>,
 }
 
-/// A run that keeps its thread working, as the embedded workbench counts it: a run
-/// waiting on an approval still runs there, one waiting for the user between turns
-/// does not.
-pub(super) fn run_is_working(phase: RunPhase) -> bool {
+/// `wait` and human waits share the wire phase `WaitingForUser`. A running shell owned
+/// by a run with an unclassified wait is still work, but an explicit human wait keeps
+/// its own status.
+fn run_is_working(cache: &Cache, run: &RunSummary) -> bool {
     matches!(
-        phase,
+        run.phase,
         RunPhase::Pending | RunPhase::Running | RunPhase::WaitingForApproval
-    )
+    ) || (run.phase == RunPhase::WaitingForUser
+        && run.waiting_kind.is_none()
+        && cache.shell_jobs.has_running_job(&run.thread, &run.id))
 }
 
 /// What a thread's runs make of it, derived as the embedded workbench derives its
@@ -138,8 +140,10 @@ pub(super) fn run_state(cache: &Cache, model: &SidebarModel, thread: &str) -> Ru
 /// [`run_state`] for a `root` the caller already resolved, which the conversation view does
 /// from the root it follows.
 pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary>) -> RunState {
+    if root.is_some_and(|run| run_is_working(cache, run)) {
+        return RunState::Running;
+    }
     let state = match root.map(|run| run.phase) {
-        Some(phase) if run_is_working(phase) => return RunState::Running,
         Some(RunPhase::Cancelled) => return RunState::Stopped,
         Some(RunPhase::Failed) => return RunState::Failed,
         _ => RunState::Settled,
@@ -148,7 +152,7 @@ pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary
     let other_works = cache.runs.values().any(|run| {
         run.thread.as_str() == thread
             && root.is_none_or(|root| root.id != run.id)
-            && run_is_working(run.phase)
+            && run_is_working(cache, run)
     });
     if other_works {
         RunState::Running
@@ -157,13 +161,13 @@ pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary
     }
 }
 
-/// Threads with a run of their own that works, as the embedded workbench blocks
-/// archiving on: every run counts, a child's or a superseded root's too.
+/// Threads with a run of their own that works: every run counts, a child's or
+/// a superseded root's too.
 pub(super) fn working_threads(cache: &Cache) -> HashSet<&str> {
     cache
         .runs
         .values()
-        .filter(|run| run_is_working(run.phase))
+        .filter(|run| run_is_working(cache, run))
         .map(|run| run.thread.as_str())
         .collect()
 }
@@ -618,10 +622,15 @@ pub fn ordered_projects<'a>(
 mod tests {
     use super::*;
     use workbench_protocol::{
-        ids::{ProjectId, RunId, ThreadId},
-        namespaces::workspace::ThreadDetail,
-        views::{RunRole, RunSummary},
-        wire::{Revision, UnixMillis},
+        events::{EventCursor, EventEnvelope, SnapshotItem, UiEvent},
+        ids::{ProjectId, RunId, SubscriptionId, ThreadId},
+        namespaces::{
+            ExecutionEvent,
+            execution::shell::{ShellJobState, ShellJobView},
+            workspace::ThreadDetail,
+        },
+        views::{RunRole, RunSummary, RunWaitingKind},
+        wire::{InstanceEpoch, Revision, Sequence, UnixMillis},
     };
 
     fn summary(id: &str, project: &str, updated: u64) -> ThreadSummary {
@@ -681,6 +690,20 @@ mod tests {
             waiting_kind: None,
             idle_compact_due_at: None,
             revision: Revision(1),
+        }
+    }
+
+    fn shell_job(run: &RunSummary) -> ShellJobView {
+        ShellJobView {
+            thread: run.thread.clone(),
+            run: run.id.clone(),
+            job_uid: "shell-1".into(),
+            handle: "job-1".into(),
+            source_call_id: Some("shell-call".into()),
+            command: None,
+            state: ShellJobState::Running,
+            exit_code: None,
+            observed_seq: 1,
         }
     }
 
@@ -900,6 +923,99 @@ mod tests {
         assert_eq!(waiting.status, RowStatus::Other);
     }
 
+    #[test]
+    fn a_subagent_waiting_for_its_background_shell_keeps_the_thread_running() {
+        let mut world = World::new(&[("chat", 1)]);
+        let root = run("orchestrator", "chat", RunPhase::Running);
+        let worker = RunSummary {
+            parent_run: Some(root.id.clone()),
+            role: RunRole::Worker,
+            ..run("subagent", "chat", RunPhase::Running)
+        };
+        let job = shell_job(&worker);
+        world.cache.snapshot(SnapshotItem::Run(root.clone()));
+        world.cache.snapshot(SnapshotItem::Run(worker.clone()));
+        world.cache.at(EventCursor {
+            core_epoch: InstanceEpoch(1),
+            sequence: Sequence(0),
+        });
+
+        let deliver = |cache: &mut Cache, sequence, event| {
+            assert!(cache.event(EventEnvelope {
+                subscription_id: SubscriptionId::new("sub").unwrap(),
+                caused_by_request_id: None,
+                cursor: EventCursor {
+                    core_epoch: InstanceEpoch(1),
+                    sequence: Sequence(sequence),
+                },
+                event: UiEvent::Execution(event),
+            }));
+        };
+        deliver(
+            &mut world.cache,
+            1,
+            ExecutionEvent::ShellJobChanged { job: job.clone() },
+        );
+        // The parent's wait for the child and the child's wait for its own shell have
+        // the same wire phase and no waiting kind. Only the child has an active shell.
+        for (sequence, run) in [(2, root), (3, worker)] {
+            deliver(
+                &mut world.cache,
+                sequence,
+                ExecutionEvent::RunChanged {
+                    run: RunSummary {
+                        phase: RunPhase::WaitingForUser,
+                        revision: Revision(2),
+                        ..run
+                    },
+                },
+            );
+        }
+        let tree = world.tree();
+        let row = find(&tree.main, "chat");
+        assert_eq!(row.status, RowStatus::Running);
+        assert!(row.running && row.family_running);
+
+        deliver(
+            &mut world.cache,
+            4,
+            ExecutionEvent::ShellJobChanged {
+                job: ShellJobView {
+                    state: ShellJobState::Completed,
+                    exit_code: Some(0),
+                    ..job
+                },
+            },
+        );
+        // A retained terminal job is not evidence of work, even before RunChanged arrives.
+        let tree = world.tree();
+        let row = find(&tree.main, "chat");
+        assert_eq!(row.status, RowStatus::Other);
+        assert!(!row.running && !row.family_running);
+    }
+
+    #[test]
+    fn human_waits_keep_their_sidebar_status_even_with_a_background_shell() {
+        for (kind, expected) in [
+            (RunWaitingKind::TurnCompleted, RowStatus::Idle),
+            (RunWaitingKind::BlockingQuestions, RowStatus::Asking),
+        ] {
+            let mut world = World::new(&[("chat", 1)]);
+            let root = RunSummary {
+                waiting_kind: Some(kind),
+                ..run("orchestrator", "chat", RunPhase::WaitingForUser)
+            };
+            world
+                .cache
+                .snapshot(SnapshotItem::ShellJob(shell_job(&root)));
+            world.cache.snapshot(SnapshotItem::Run(root));
+            let tree = world.tree();
+            let row = find(&tree.main, "chat");
+            assert_eq!(row.status, expected);
+            assert!(!row.running && !row.family_running);
+        }
+    }
+
     // Given: threads whose roots finished a turn, wait for an answer, wait for another
     //        reason, finished and were stopped, and one whose idle root has a subagent working
     // When: the tree is built
@@ -907,7 +1023,6 @@ mod tests {
     //       says nothing, and work that goes on keeps the row Running and what it was
     #[test]
     fn a_settled_row_shows_how_its_root_ended_or_why_it_waits() {
-        use workbench_protocol::views::RunWaitingKind;
         let ids = ["idle", "asking", "other", "done", "stopped", "busy"];
         let mut world = World::new(&ids.map(|id| (id, 1)));
         let waits = RunPhase::WaitingForUser;
