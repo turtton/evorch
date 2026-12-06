@@ -1181,6 +1181,9 @@ struct Cold<'a> {
     changed_read: bool,
     /// Members stopped and restored with the run.
     children: &'a [RunId],
+    /// The members were started by a `delegate` call: their run configuration is the default one,
+    /// not the chat's.
+    delegated: bool,
     /// Runs the tools-only evidence step before activation: `prepare_planned_component_tool_evidence`,
     /// which the core's startup runs for a cold seal as for a planned handoff.
     consume_evidence: bool,
@@ -1207,6 +1210,7 @@ async fn cold_boot_of(
     let Cold {
         changed_read,
         children,
+        delegated,
         consume_evidence,
         record,
         old,
@@ -1304,7 +1308,14 @@ async fn cold_boot_of(
     let authority = CurrentRecoveryAuthority {
         members: members
             .iter()
-            .map(|member| (*member, run_config()))
+            .map(|member| {
+                let config = if delegated && *member != run {
+                    RunConfig::default()
+                } else {
+                    run_config()
+                };
+                (*member, config)
+            })
             .collect(),
     };
     let models = restarted.pin_recovery_models(&authority);
@@ -3425,4 +3436,881 @@ async fn a_protocol_only_difference_resumes_the_same_session_after_a_restart() {
         event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
     )));
     finish(restarted).await;
+}
+
+// ---- 5b: a foreground `delegate` wave sealed by a restart --------------------------------------
+
+/// The delegate call of the wave: a child told to `wait` on its parent at once (the marker of the
+/// mock, its brackets and quotes escaped so that the parent's own text carries no marker). The
+/// parent is alive in its wave, so each child stays in a sealed wait of its own, until a message
+/// reaches it: the foreground wave stays open across the stop.
+fn delegate_call(parent: RunId) -> String {
+    format!(
+        r#"{{"name":"delegate","input":{{"target":{{"role":"worker"}},"prompt":"hold on \u005bcall-tool:wait:{{\"run_id\":\"{parent}\"}}\u005d"}}}}"#
+    )
+}
+const READ_CALL: &str = r#"{"name":"read","input":{"path":"a.txt"}}"#;
+
+/// What the parent's one step asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Batch {
+    /// Two `delegate` calls with the same name and arguments, told apart by their IDs only.
+    Wave,
+    /// A `read` that finished before the stop, then the same two `delegate` calls.
+    ReadThenWave,
+}
+
+impl Batch {
+    fn instruction(self, parent: RunId) -> String {
+        let delegate = delegate_call(parent);
+        let calls = match self {
+            Batch::Wave => vec![delegate.as_str(), delegate.as_str()],
+            Batch::ReadThenWave => vec![READ_CALL, delegate.as_str(), delegate.as_str()],
+        };
+        format!("go [call-many:[{}]]", calls.join(","))
+    }
+}
+
+/// An Orchestrator on the SDK backend whose one step called `delegate` twice (foreground), with
+/// both children held in a `wait` of their own, when the core stops.
+struct HeldWave {
+    rig: Rig,
+    parent: RunId,
+    children: Vec<RunId>,
+    /// The wave as the parent's waiting cause named it: each delegate call and its child, in the
+    /// order of the calls.
+    delegates: Vec<(String, RunId)>,
+    original: Recorded,
+    old_session: String,
+    old_copy: std::path::PathBuf,
+    sent_before: usize,
+    executed_before: usize,
+    batch: Batch,
+}
+
+async fn held_wave(batch: Batch) -> HeldWave {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat_as(runtime::Role::Orchestrator, THREAD, GOAL);
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let first = rig.mock.requests().len();
+    rig.runtime
+        .send_message(parent, batch.instruction(parent))
+        .unwrap();
+    let mut delegates: Vec<(String, RunId)> = Vec::new();
+    let mut holding = std::collections::HashSet::new();
+    while delegates.is_empty()
+        || !delegates
+            .iter()
+            .all(|(_, child)| holding.contains(&child.to_string()))
+    {
+        let event = events.recv().await.expect("the bus stays open");
+        let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: AgentRunPhase::Waiting,
+            waiting,
+            ..
+        }) = &event.kind
+        else {
+            continue;
+        };
+        match waiting {
+            Some(event_bus::WaitingCause::WaitTool { .. }) => {
+                holding.insert(run_id.clone());
+            }
+            Some(event_bus::WaitingCause::Delegates { delegates: named })
+                if *run_id == parent.to_string() && named.len() == 2 =>
+            {
+                delegates = named
+                    .iter()
+                    .map(|call| (call.call_id.clone(), call.run_id.parse().unwrap()))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    let children: Vec<RunId> = delegates.iter().map(|(_, child)| *child).collect();
+    let old_copy = rig.copy_of(parent).expect("the parent has a copy");
+    HeldWave {
+        old_session: binding_of(&old_copy)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        original: rig.mock.requests()[first].clone(),
+        sent_before: rig.mock.requests().len(),
+        executed_before: rig.executed.count(),
+        rig,
+        parent,
+        children,
+        delegates,
+        old_copy,
+        batch,
+    }
+}
+
+/// The calls a run's SDK record holds unanswered, in the record's order. Read after the stop (a
+/// stop quiesces the run, so the record is complete), not while the run is still being held.
+fn open_calls(rig: &Rig, run: RunId) -> Vec<String> {
+    binding_of(&rig.copy_of(run).expect("the run has a copy"))["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum How {
+    Cold,
+    Planned,
+}
+
+impl How {
+    fn reason(self) -> &'static str {
+        match self {
+            How::Cold => "cold",
+            How::Planned => "planned",
+        }
+    }
+}
+
+/// [`planned_handoff_with`] for a run and the children it holds a wave on: the repository's
+/// planned-handoff capture of every member, adoption, and the recovery activation of the
+/// component. The catalog does not change.
+async fn planned_of(rig: Rig, run: RunId, children: &[RunId], original: Recorded) -> Restarted {
+    let storage = rig.db.as_ref().unwrap();
+    let config = storage::StorageConfig {
+        db_path: rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    };
+    let members: Vec<RunId> = std::iter::once(run)
+        .chain(children.iter().copied())
+        .collect();
+    let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
+    let session_before = binding_before["session_id"].clone();
+    let recipes: BTreeMap<RunId, RecoveryRecipe> = members
+        .iter()
+        .map(|member| {
+            (
+                *member,
+                RecoveryRecipe {
+                    settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                    policy: ResumePolicy::CoreOwned,
+                    goal_id: None,
+                    lane: None,
+                    descriptor: None,
+                },
+            )
+        })
+        .collect();
+    rig.runtime.begin_planned_restart_quiesce(&recipes).unwrap();
+    rig.runtime.wait_quiesced().await.unwrap();
+    let fence = rig.runtime.fence_dispatch_restart().await.unwrap();
+    let gate = HostRestartGate::default();
+    assert!(gate.transition(1, HostRestartPhase::Sealing));
+    let sealed = gate.sealed(&rig.runtime, 1, fence).await.unwrap();
+    let intents = rig.runtime.resume_intents().unwrap();
+    let old_inputs: BTreeMap<RunId, runtime::quiesce::ProviderInput> = members
+        .iter()
+        .map(|member| {
+            let input = intents
+                .iter()
+                .find(|intent| intent.run_id == *member)
+                .and_then(|intent| intent.provider_input.clone())
+                .expect("every member holds its last provider input");
+            (*member, input)
+        })
+        .collect();
+    let old_input = old_inputs[&run].clone();
+    let mut metadata = support::fixture_restart_metadata("sdk-restart");
+    metadata.old_builtin_tool_names = rig.runtime.restart_builtin_tool_names();
+    metadata.planned_target_mut().unwrap().successor_build = NEW_BUILD.into();
+    let old_build = metadata.old_build.clone();
+    let tx = storage
+        .handle()
+        .mutate_restart(
+            "sdk-restart".into(),
+            None,
+            RestartMutation::Create(Box::new(metadata)),
+        )
+        .unwrap();
+    let mut session = sealed.begin_capture(&rig.runtime, &tx, recipes).unwrap();
+    rig.runtime
+        .persist_restart_capture_expected(&mut session)
+        .unwrap();
+    for member in &members {
+        rig.runtime
+            .persist_restart_tool_snapshot(
+                &mut session,
+                *member,
+                &rig.runtime
+                    .restart_builtin_tool_catalog(&old_inputs[member].request.tools),
+                "fixture-permissions",
+            )
+            .unwrap();
+    }
+    let committed = rig.runtime.commit_restart_capture(&mut session).unwrap();
+    storage
+        .handle()
+        .mutate_restart(
+            "sdk-restart".into(),
+            Some(committed.revision),
+            RestartMutation::Arm {
+                nonce_hash: "fixture-nonce".into(),
+            },
+        )
+        .unwrap();
+    sdk::suspend_all().await;
+    rig.settle().await;
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+
+    let process = rig.next_process(false);
+    let restarted = &process.runtime;
+    let events = process.bus.subscribe();
+    let audit = process.bus.subscribe();
+    let fixture_db = storage::Database::open(&config).unwrap();
+    let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
+        .unwrap()
+        .unwrap();
+    restarted.adopt_restart_handoff(proof).unwrap();
+    let tx = fixture_db
+        .restart_transaction("sdk-restart")
+        .unwrap()
+        .unwrap();
+    let mut evidences = Vec::new();
+    for member in &members {
+        let incarnation = tx
+            .expected
+            .iter()
+            .find(|expected| expected.run_id == member.to_string())
+            .unwrap()
+            .incarnation
+            .clone();
+        let candidate = old_inputs[member].clone();
+        let catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
+        let evidence = restarted
+            .prepare_restart_tool_evidence(
+                *member,
+                &incarnation,
+                &candidate,
+                &catalog,
+                "fixture-permissions",
+            )
+            .unwrap();
+        assert!(!evidence.boundary, "the catalog did not change");
+        evidences.push((evidence, candidate));
+    }
+    let tx = fixture_db
+        .restart_transaction("sdk-restart")
+        .unwrap()
+        .unwrap();
+    storage
+        .handle()
+        .mutate_restart(
+            "sdk-restart".into(),
+            Some(tx.revision),
+            RestartMutation::Ready { at_ms: 123 },
+        )
+        .unwrap();
+    for (evidence, candidate) in &evidences {
+        assert!(
+            restarted
+                .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let ownership = rig.dir.path().join("ownership");
+    let leases =
+        storage::shared_with_wait(&config.db_path, &ownership, std::time::Duration::ZERO).unwrap();
+    let startup = leases
+        .recovery_startup_complete(&config.db_path, &ownership)
+        .unwrap();
+    let plan = restarted.recovery_plan().unwrap();
+    assert_eq!(plan.components.len(), 1, "{plan:?}");
+    let mut paused = restarted
+        .prepare_component(&plan.components[0], startup, &ownership)
+        .unwrap();
+    restarted
+        .restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    restarted.bind_thread_root(THREAD, run).unwrap();
+    let authority = CurrentRecoveryAuthority {
+        members: members
+            .iter()
+            .map(|member| {
+                let config = if *member == run {
+                    run_config()
+                } else {
+                    RunConfig::default()
+                };
+                (*member, config)
+            })
+            .collect(),
+    };
+    let reservation = restarted
+        .reserve_automatic_activation(&paused.claim().manifest_id)
+        .unwrap();
+    let (mut activated, publication) = restarted
+        .activate_component(paused, authority, reservation)
+        .unwrap();
+    activated.sort();
+    let mut expected = members.clone();
+    expected.sort();
+    assert_eq!(activated, expected);
+    publication.release();
+    let new_tools = old_input.request.tools.clone();
+    Restarted {
+        old_tools: new_tools.clone(),
+        new_tools,
+        old_lists: Vec::new(),
+        rig,
+        process,
+        events,
+        audit,
+        run,
+        original,
+        session_before,
+        binding_before,
+        boundary_applied: false,
+        consumed: None,
+        reason: "planned",
+        old_build,
+        new_build: NEW_BUILD.into(),
+        old_input: Some(old_input),
+        _keep: vec![Box::new(leases)],
+    }
+}
+
+/// The wave after a restart: the run and its children are active again, nothing has reached the
+/// model, and the records the old process left are read once.
+struct RestartedWave {
+    restarted: Restarted,
+    how: How,
+    batch: Batch,
+    parent: RunId,
+    children: Vec<RunId>,
+    delegates: Vec<(String, RunId)>,
+    sent_before: usize,
+    executed_before: usize,
+    old_session: String,
+    old_copy: std::path::PathBuf,
+    /// The calls of the parent's step, in the SDK record's order.
+    batch_calls: Vec<String>,
+    /// Every call stored before the stop: the parent's step and each child's open wait.
+    stored_calls: Vec<String>,
+    /// What the old session's MCP server had answered when the process came back.
+    old_responses: Vec<Value>,
+    /// The `tools/call`s it had received.
+    old_calls: Vec<Value>,
+}
+
+async fn restart_wave(held: HeldWave, how: How) -> RestartedWave {
+    let HeldWave {
+        rig,
+        parent,
+        children,
+        delegates,
+        original,
+        old_session,
+        old_copy,
+        sent_before,
+        executed_before,
+        batch,
+    } = held;
+    let restarted = match how {
+        How::Cold => {
+            let cold = Cold {
+                children: &children,
+                delegated: true,
+                ..Cold::default()
+            };
+            cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
+        }
+        How::Planned => planned_of(rig, parent, &children, original).await,
+    };
+    let batch_calls = open_calls(&restarted.rig, parent);
+    let mut stored_calls = batch_calls.clone();
+    for child in &children {
+        let open = open_calls(&restarted.rig, *child);
+        assert_eq!(open.len(), 1, "each child holds one open wait: {open:?}");
+        stored_calls.extend(open);
+    }
+    let old_responses = observed(&old_copy, "mcp-responses.jsonl");
+    let old_calls = observed(&old_copy, "mcp-calls.jsonl");
+    RestartedWave {
+        restarted,
+        how,
+        batch,
+        parent,
+        children,
+        delegates,
+        sent_before,
+        executed_before,
+        old_session,
+        old_copy,
+        batch_calls,
+        stored_calls,
+        old_responses,
+        old_calls,
+    }
+}
+
+/// Where each tool result of the raw history sits for `history_read` (every content block of the
+/// non-system messages is one record) and what it says, by call.
+fn result_records(raw: &[Value]) -> BTreeMap<String, (usize, String)> {
+    let mut at = 0;
+    let mut found = BTreeMap::new();
+    for message in raw.iter().filter(|message| message["role"] != "system") {
+        for block in message["content"].as_array().unwrap() {
+            if block["type"] == "tool_result" {
+                let text: String = block["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| part["text"].as_str().unwrap())
+                    .collect();
+                let id = block["tool_call_id"].as_str().unwrap().to_owned();
+                assert!(found.insert(id, (at, text)).is_none(), "a result twice");
+            }
+            at += 1;
+        }
+    }
+    found
+}
+
+fn new_children_of(events: &[event_bus::Event], members: &[RunId]) -> Vec<String> {
+    let known: Vec<String> = members.iter().map(ToString::to_string).collect();
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::Delegated {
+                target: child_run_id,
+                ..
+            }) => Some(child_run_id.clone()),
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                ..
+            }) if !known.contains(run_id) => Some(run_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: an Orchestrator on the SDK backend held on a foreground `delegate` wave (two calls with
+//        the same name and arguments, each with its own child, the children held in a `wait`
+//        of their own; the step may also hold a `read` that finished before the stop), stopped by
+//        a restart (planned or cold) and adopted by a new process
+// When: the children's waits end, one after the other, once they are restored
+// Then: nothing reached the model and no session was started for the parent while the run was
+//       activated and held on its wave; every delegate call ends with its own original child and
+//       its own call ID, no child was started and no stored call was dispatched again (the bus
+//       followed from before the activation without losing an event; each delegate call and each
+//       child wait is completed once, the finished `read` not at all); the host records the
+//       wave's results once and replaces the parent's history once by a checkpoint that carries
+//       every result of the step; the new session's first request (B) is the goal and that
+//       checkpoint as one user input, written out from the fixture's own records; the old session
+//       got no further call; the notice names the restart, the seal and the checkpoint and the
+//       wire does not; the next request (N) reuses the whole input of B.
+async fn assert_wave_summarized(mut w: RestartedWave) {
+    let RestartedWave {
+        how,
+        batch,
+        parent,
+        ref children,
+        ref delegates,
+        sent_before,
+        executed_before,
+        ref old_session,
+        ref old_copy,
+        ref batch_calls,
+        ref stored_calls,
+        ref old_responses,
+        ref old_calls,
+        ..
+    } = w;
+    let members: Vec<RunId> = std::iter::once(parent)
+        .chain(children.iter().copied())
+        .collect();
+    let r = &mut w.restarted;
+    // The activation only waits: the parent holds its wave again (the calls and children it
+    // held) and each child holds its wait. Nothing reaches the model.
+    until_all_waiting_with(
+        &mut r.events,
+        &[
+            (parent, "Delegates"),
+            (children[0], "WaitTool"),
+            (children[1], "WaitTool"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        r.rig.mock.requests().len(),
+        sent_before,
+        "nothing reached the model"
+    );
+    assert_eq!(
+        open_calls(&r.rig, parent),
+        *batch_calls,
+        "the parent's record is untouched while the wave is open"
+    );
+    let mut known: Vec<RunId> = r
+        .process
+        .runtime
+        .list_agents()
+        .iter()
+        .map(|a| a.run_id)
+        .collect();
+    known.sort();
+    let mut expected_members = members.clone();
+    expected_members.sort();
+    assert_eq!(
+        known, expected_members,
+        "no child besides the original ones"
+    );
+
+    // The first wake of each child ends its sealed wait (a restart summary of its own and a
+    // request B); the checkpoint quotes the child's task, so the mock makes it wait again. The
+    // second ends that wait and the child answers: the wave's results.
+    for child in children {
+        r.process
+            .runtime
+            .send_message(*child, "go on".into())
+            .unwrap();
+    }
+    until_all_waiting_with(
+        &mut r.events,
+        &[(children[0], "WaitTool"), (children[1], "WaitTool")],
+    )
+    .await;
+    assert_eq!(
+        r.rig.mock.requests().len(),
+        sent_before + 2,
+        "only the two children's requests B so far"
+    );
+    for child in children {
+        r.process
+            .runtime
+            .send_message(*child, "finish".into())
+            .unwrap();
+    }
+    until_phase(&mut r.events, parent, AgentRunPhase::Waiting).await;
+    let requests = r.rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 5,
+        "two children each B and N, then the parent's B"
+    );
+    let b = requests.last().unwrap().clone();
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert_eq!(b.body["messages"][0]["role"], "user");
+
+    // What the host recorded for the wave, and what B is made of, written out from the
+    // fixture's own records (the raw history, the calls and the children), not from B.
+    let raw = stored_messages(r.rig.dir.path(), parent);
+    let records = result_records(&raw);
+    let finished_read = (batch == Batch::ReadThenWave) as usize;
+    assert_eq!(
+        records.len(),
+        batch_calls.len(),
+        "one result per call, once"
+    );
+    let mut rows = String::new();
+    let total = batch_calls.len();
+    for (index, call) in batch_calls.iter().enumerate() {
+        let (offset, text) = &records[call];
+        let quoted: String = text
+            .split_inclusive('\n')
+            .map(|line| format!("> {line}"))
+            .collect();
+        let (name, target, values) = if index < finished_read {
+            ("read", r#"{"path":"a.txt"}"#.to_owned(), String::new())
+        } else {
+            let (expected_call, child) = &delegates[index - finished_read];
+            assert_eq!(
+                call, expected_call,
+                "the wave's calls are the step's own, in order"
+            );
+            let recorded: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                recorded["run_id"],
+                child.to_string(),
+                "the call ends with its own original child"
+            );
+            assert_eq!(recorded["status"], "completed");
+            (
+                "delegate",
+                r#"{"target":{"role":"worker"}}"#.to_owned(),
+                format!(
+                    " 記録値={{\"run_id\":{},\"output_ref\":{},\"output_bytes\":{}}}",
+                    recorded["run_id"], recorded["output_ref"], recorded["output_bytes"]
+                ),
+            )
+        };
+        rows.push_str(&format!(
+            "### {}/{total} 呼出し=\"{call}\" 名前=\"{name}\" 結果=completed 対象={target}{values} 原本=history_read(source=self, offset={offset})\n{quoted}\n",
+            index + 1
+        ));
+    }
+    let checkpoint = format!("ckpt-{parent}-0");
+    let instruction = batch.instruction(parent);
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（{total} 件）\n{rows}"
+    );
+    let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{instruction}");
+    assert_eq!(
+        request_texts(&b)
+            .into_iter()
+            .filter(|text| !text.starts_with(REMINDER_OPEN))
+            .collect::<Vec<_>>(),
+        [expected_b]
+    );
+    let host_b = host_input(&r.process, parent);
+    let host_user: Vec<&providers::Message> = host_b
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        host_user,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: GOAL.into() }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![
+                    providers::ContentBlock::Text {
+                        text: checkpoint_message.clone()
+                    },
+                    providers::ContentBlock::Text { text: instruction },
+                ],
+            },
+        ]
+    );
+    let wire_types: Vec<&str> = b.body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert!(
+        wire_types.iter().all(|kind| *kind == "text"),
+        "B holds text blocks only: {wire_types:?}"
+    );
+
+    // The bus, followed from before the activation: no event lost, no stored call dispatched
+    // again, each delegate call and each child's wait completed once, the `read` that was
+    // finished before the stop not again, no child started, one summary of each checkpoint.
+    let (seen, lag) = r.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    let started = started_calls(&seen);
+    for call in stored_calls {
+        assert!(
+            !started.contains(call),
+            "{call} was dispatched again: {started:?}"
+        );
+    }
+    let completed = completed_calls(&seen);
+    for (call, _) in delegates {
+        assert_eq!(
+            completed.iter().filter(|id| *id == call).count(),
+            1,
+            "{completed:?}"
+        );
+    }
+    for call in &stored_calls[batch_calls.len()..] {
+        assert_eq!(
+            completed.iter().filter(|id| *id == call).count(),
+            1,
+            "{completed:?}"
+        );
+    }
+    if batch == Batch::ReadThenWave {
+        assert!(
+            !completed.contains(&batch_calls[0]),
+            "the finished sibling was completed again: {completed:?}"
+        );
+    }
+    assert_eq!(
+        new_children_of(&seen, &members),
+        Vec::<String>::new(),
+        "no new child"
+    );
+    let mut compacted: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                checkpoint_id,
+                ..
+            }) => Some(checkpoint_id.clone()),
+            _ => None,
+        })
+        .collect();
+    compacted.sort();
+    let mut expected_compacted: Vec<String> =
+        members.iter().map(|run| format!("ckpt-{run}-0")).collect();
+    expected_compacted.sort();
+    assert_eq!(
+        compacted, expected_compacted,
+        "one summary of each run, the parent's once"
+    );
+    assert_eq!(
+        r.rig.executed.count(),
+        executed_before,
+        "the host's fixture tools did not run again"
+    );
+
+    // The record of the parent names the restart, the seal, the checkpoint and the sessions.
+    let copy = r.rig.copy_of(parent).unwrap();
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, *old_session);
+    assert_eq!(binding["pending"], json!([]));
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(binding["transition"]["replaced"], *old_session);
+    assert_eq!(binding["transition"]["checkpoint"], checkpoint);
+    assert_eq!(
+        binding["transition"]["reasons"],
+        json!([how.reason(), "seal", "compaction"])
+    );
+    let (old_build, new_build) = match how {
+        How::Cold => (
+            "predecessor-build".to_owned(),
+            core_instance::handoff::running_elf_identity().unwrap(),
+        ),
+        How::Planned => (r.old_build.clone(), NEW_BUILD.to_owned()),
+    };
+    assert_eq!(binding["transition"]["old_build"], old_build);
+    assert_eq!(binding["transition"]["new_build"], new_build);
+    assert_ne!(old_build, new_build);
+    let boundary_id = binding["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The MCP log, call by call: the old session got no call after the stop and no answer, and
+    // the new session was never asked for a tool (B and N are text).
+    assert_eq!(observed(old_copy, "mcp-calls.jsonl"), *old_calls);
+    assert_eq!(observed(old_copy, "mcp-responses.jsonl"), *old_responses);
+    let new_dir = copy.join("stage").join(&new_session);
+    assert!(observed(&new_dir, "mcp-calls.jsonl").is_empty());
+
+    // The notice shows the boundary; no text of the wire does.
+    let notices: Vec<&str> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+                    && diagnostic.detail.contains(&checkpoint) =>
+            {
+                Some(diagnostic.detail.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let [notice] = notices.as_slice() else {
+        panic!("one boundary notice of the parent expected: {notices:?}");
+    };
+    for needle in [
+        boundary_id.as_str(),
+        old_session.as_str(),
+        new_session.as_str(),
+        checkpoint.as_str(),
+        &format!("{}+seal+compaction", how.reason()),
+    ] {
+        assert!(notice.contains(needle), "{needle} not in {notice}");
+    }
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for needle in [boundary_id.as_str(), "host_summary", "+seal"] {
+            assert!(!wire.contains(needle), "{needle} reached the model");
+        }
+    }
+
+    // The catalog, against the host's own tool specs: listed to the new session's CLI and carried
+    // by B's wire as the old wire carried it.
+    let host_tools = host_input(&r.process, parent).request.tools;
+    let listed = mcp_tools(&host_tools);
+    let new_lists = mcp_lists(&new_dir);
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &listed, "the same tools in the same order");
+    }
+    let original = &r.original;
+    assert_eq!(wire_catalog(original), wire_catalog(&b));
+
+    // N, the parent's next normal turn, reuses all of B.
+    let instructions = vec![
+        host_b
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                providers::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("a system message holds only text: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    ];
+    turn(&r.process, &mut r.events, parent, "the next normal turn").await;
+    let requests = r.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 6);
+    let n = requests.last().unwrap();
+    assert_eq!(host_continuity_broken_with(&b, n, &instructions), None);
+    assert!(
+        reuses_previous_input(&b, n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    let (later, lag) = r.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(
+        started_calls(&later)
+            .iter()
+            .all(|id| !stored_calls.contains(id)),
+        "a stored call was dispatched after the turn"
+    );
+    for child in children {
+        r.process.runtime.wait(*child).await.unwrap();
+    }
+    r.process.runtime.cancel(parent).unwrap();
+    r.process.runtime.wait(parent).await.unwrap();
+    r.rig.settle().await;
+    assert!(r.rig.children().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_of_two_delegates_sealed_by_a_cold_stop_ends_with_its_own_children_and_is_summarized_once()
+ {
+    assert_wave_summarized(restart_wave(held_wave(Batch::Wave).await, How::Cold).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_behind_a_finished_sibling_sealed_by_a_cold_stop_is_summarized_with_the_whole_step()
+{
+    assert_wave_summarized(restart_wave(held_wave(Batch::ReadThenWave).await, How::Cold).await)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_of_two_delegates_sealed_by_a_planned_restart_ends_with_its_own_children_and_is_summarized_once()
+ {
+    assert_wave_summarized(restart_wave(held_wave(Batch::Wave).await, How::Planned).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_behind_a_finished_sibling_sealed_by_a_planned_restart_is_summarized_with_the_whole_step()
+ {
+    assert_wave_summarized(restart_wave(held_wave(Batch::ReadThenWave).await, How::Planned).await)
+        .await;
 }

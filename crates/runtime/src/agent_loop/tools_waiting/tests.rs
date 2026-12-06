@@ -860,10 +860,10 @@ fn durable_wait(kind: Option<WaitKind>) -> DurableWait {
 // Given: every kind of sealed wait a restarted run can hold (and none), alone and beside a wait
 //        of every other kind
 // When: it is asked whether the end of the waits is summarized
-// Then: only waits of the `wait` tool (on runs or on events) are, so a foreground `delegate`
-//       wave, a reply wait, a wait with no payload and no wait at all keep the refusal
+// Then: only waits of the `wait` tool (on runs or on events) and a foreground `delegate` wave
+//       are, so a reply wait, a wait with no payload and no wait at all keep the refusal
 #[test]
-fn only_the_wait_tools_waits_are_summarized_at_a_restart() {
+fn only_a_wait_and_a_delegate_wave_are_summarized_at_a_restart() {
     let kinds = [
         Some(WaitKind::Runs),
         Some(WaitKind::Events),
@@ -880,8 +880,12 @@ fn only_the_wait_tools_waits_are_summarized_at_a_restart() {
         }),
         None,
     ];
-    let summarized =
-        |kind: &Option<WaitKind>| matches!(kind, Some(WaitKind::Runs | WaitKind::Events));
+    let summarized = |kind: &Option<WaitKind>| {
+        matches!(
+            kind,
+            Some(WaitKind::Runs | WaitKind::Events | WaitKind::Delegates { .. })
+        )
+    };
     assert!(!summarizes_restart(&[]));
     for first in &kinds {
         assert_eq!(
