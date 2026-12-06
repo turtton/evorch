@@ -278,7 +278,11 @@ async fn raw_limits_bound_copies_at_each_boundary_including_multibyte() {
                 size
             );
         } else {
-            assert_eq!(err(&runtime, root, child)["code"], "attachment_too_large");
+            let error = err(&runtime, root, child);
+            assert_eq!(error["code"], "attachment_too_large");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("excerpt"), "{message}");
+            assert!(message.contains("compressed revision"), "{message}");
         }
     }
     let second = runtime
