@@ -27,6 +27,7 @@ mod save_agent_features;
 mod save_agents;
 mod save_codex;
 mod save_context;
+mod save_discord;
 mod save_feature_settings;
 mod save_role_profiles;
 mod save_routing;
@@ -47,8 +48,9 @@ pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
 pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
-    LoadOptions, PROJECT_CONFIG_DIR, inspect_includes, project_cpu_limit, project_main_config_path,
-    project_role_profile, role_profile_defining_files, user_config_dir, user_main_config_path,
+    LoadOptions, PROJECT_CONFIG_DIR, discord_binding_defining_files, inspect_includes,
+    project_cpu_limit, project_main_config_path, project_role_profile, role_profile_defining_files,
+    user_config_dir, user_main_config_path,
 };
 pub use presets::{PresetOrigin, PresetStore};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};
@@ -64,6 +66,7 @@ pub use save_codex::{
     save_codex_provider_edit, save_codex_provider_edit_with_options,
 };
 pub use save_context::{LayeredSaveContext, StandaloneSaveContext};
+pub use save_discord::{DiscordBindingChange, discord_binding_text};
 pub use save_feature_settings::{
     FeatureSettingsEdit, IdleCompactionEdit, IdleDelayEdit, edit_feature_settings_text,
 };

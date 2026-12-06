@@ -1,10 +1,12 @@
 //! What the sidebar and Project settings show of a project's Discord binding (issue #1413).
 //!
-//! The view is read-only: it reports the connection, the replies and the sync as the core
-//! observed them, and says where the owner changes what is wrong. Nothing here sends a command,
-//! stores or reads a token, or lifts a stop. The one operation is **Open intake thread**, which
-//! only selects an existing thread. The same project view feeds the project row, the intake
-//! thread row and the settings card, so the three never disagree.
+//! The card reports the connection, the replies and the sync as the core observed them, and says
+//! where the owner changes what is wrong: in the form below it when the form can (`Editing`),
+//! otherwise in the Config file. Drawing it sends nothing. It has two buttons: **Open intake
+//! thread**, which only selects an existing thread, and **Resume replies**, which the form
+//! turns into the two ordinary saves of `Enabled` (the card itself changes nothing). The same
+//! project view feeds the project row, the intake thread row and the settings card, so the three
+//! never disagree.
 use egui::{Color32, Ui};
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordObservationFailure,
@@ -87,21 +89,56 @@ pub(super) struct Card {
     pub(super) blocks: Vec<Block>,
     /// The intake thread to open, when the sync is incomplete.
     pub(super) open_intake: Option<String>,
+    /// The **Resume replies** button, while the replies are stopped and the form can resume
+    /// them. `blocked` says why it cannot be pressed now.
+    pub(super) resume: Option<ResumeButton>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResumeButton {
+    pub(super) blocked: Option<&'static str>,
+}
+
+/// What the form below the card can change, which decides where the card sends the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Editing {
+    /// The fields, the token and Enabled.
+    Form,
+    /// An included file defines the binding: only a same-bot token is changed in the form.
+    TokenOnly,
+    /// The form is not available (the settings are unread or unreadable): the Config file.
+    File,
+}
+
+impl Editing {
+    fn token(self) -> bool {
+        self != Self::File
+    }
+    fn fields(self) -> bool {
+        self == Self::Form
+    }
 }
 
 const CONFIG_WHERE: &str = "in the Config file";
-const RE_ENABLE: &str = "Then turn the binding off and on again: save enabled = false, then enabled = true, in the Config file. That is your re-enable; nothing else lifts a stop. See docs/discord.md.";
+const RE_ENABLE_FILE: &str = "Then turn the binding off and on again: save enabled = false, then enabled = true, in the Config file. That is your re-enable; nothing else lifts a stop. See docs/discord.md.";
+const RE_ENABLE_FORM: &str =
+    "Then press Resume replies; that is your re-enable, and nothing else lifts a stop.";
+const RE_ENABLE_INCLUDED: &str = "Then turn the binding off and on again in the file that defines it (the form is read-only for it): enabled = false, then enabled = true. That is your re-enable; nothing else lifts a stop.";
 
-fn thread_advice() -> &'static str {
-    "Create a new thread for this project, copy its ID with “Copy thread ID”, and paste it into intake_thread in the Config file."
+fn thread_advice(edit: Editing) -> &'static str {
+    if edit.fields() {
+        "Create a new thread for this project, copy its ID with “Copy thread ID”, and paste it into Intake thread below."
+    } else {
+        "Create a new thread for this project, copy its ID with “Copy thread ID”, and paste it into intake_thread in the Config file."
+    }
 }
 
-fn unresolved(reason: DiscordUnresolvedReason, intake: &str) -> Block {
+fn unresolved(reason: DiscordUnresolvedReason, intake: &str, edit: Editing) -> Block {
     use DiscordUnresolvedReason as R;
     let waiting = |detail: String| {
         Block::new(Tone::Warn, "Waiting for a usable intake thread")
             .line(detail)
-            .step(thread_advice())
+            .step(thread_advice(edit))
     };
     match reason {
         R::EpochNotRecorded => Block::new(Tone::Running, "Applying the settings…").line(
@@ -121,7 +158,7 @@ fn unresolved(reason: DiscordUnresolvedReason, intake: &str) -> Block {
     }
 }
 
-fn problem(problem: DiscordProblem, retrying: bool) -> Block {
+fn problem(problem: DiscordProblem, retrying: bool, edit: Editing) -> Block {
     use DiscordProblem as P;
     let tone = Tone::Warn;
     let (title, line, step): (&str, &str, Option<&str>) = match problem {
@@ -143,7 +180,11 @@ fn problem(problem: DiscordProblem, retrying: bool) -> Block {
         P::CredentialMissing => (
             "Bot token not found",
             "No token is stored in the OS keyring for this binding.",
-            Some("Store the bot token in the OS keyring (docs/discord.md §3)."),
+            Some(if edit.token() {
+                "Store the bot token below."
+            } else {
+                "Store the bot token in the OS keyring (docs/discord.md §3)."
+            }),
         ),
         P::CredentialLocked => (
             "OS keyring is locked",
@@ -163,7 +204,11 @@ fn problem(problem: DiscordProblem, retrying: bool) -> Block {
         P::CredentialMalformed => (
             "The stored value is not a bot token",
             "The keyring entry cannot be a Discord bot token.",
-            Some("Store the bare bot token again (docs/discord.md §3)."),
+            Some(if edit.token() {
+                "Store the bare bot token again below."
+            } else {
+                "Store the bare bot token again (docs/discord.md §3)."
+            }),
         ),
         P::NotKeyringReference => (
             "The credential is not an OS keyring entry",
@@ -175,7 +220,11 @@ fn problem(problem: DiscordProblem, retrying: bool) -> Block {
         P::TokenRejected => (
             "Bot token rejected (401)",
             "Discord does not accept the stored token.",
-            Some("Replace the bot token in the OS keyring."),
+            Some(if edit.token() {
+                "Replace the bot token below."
+            } else {
+                "Replace the bot token in the OS keyring."
+            }),
         ),
         P::PermissionDenied => (
             "Missing permission (403)",
@@ -197,12 +246,20 @@ fn problem(problem: DiscordProblem, retrying: bool) -> Block {
         P::BotMismatch => (
             "The token belongs to another bot",
             "The token is not the bot named by bot_user_id.",
-            Some("Fix bot_user_id or the token."),
+            Some(if edit.token() {
+                "Store the token of the bot the binding names. A binding’s bot is changed only by editing bot_user_id in the Config file."
+            } else {
+                "Fix bot_user_id or the token."
+            }),
         ),
         P::ChannelMismatch => (
             "Not a text channel of this guild",
             "The channel is not an ordinary text channel of the binding’s guild.",
-            Some("Fix guild_id or channel_id in the Config file."),
+            Some(if edit.fields() {
+                "Fix Guild ID or Channel ID below."
+            } else {
+                "Fix guild_id or channel_id in the Config file."
+            }),
         ),
         P::LedgerUnavailable => (
             "The reply ledger can’t be used",
@@ -217,12 +274,16 @@ fn problem(problem: DiscordProblem, retrying: bool) -> Block {
     block
 }
 
-fn pause(reason: DiscordReplyPause, channel: &str) -> Block {
+fn pause(reason: DiscordReplyPause, channel: &str, edit: Editing) -> Block {
     let (title, line, step): (&str, &str, &str) = match reason {
         DiscordReplyPause::Unauthorized => (
             "Replies stopped · bot token rejected (401)",
             "Discord does not accept the stored token.",
-            "Replace the bot token in the OS keyring.",
+            if edit.token() {
+                "Replace the bot token below."
+            } else {
+                "Replace the bot token in the OS keyring."
+            },
         ),
         DiscordReplyPause::Forbidden => (
             "Replies stopped · missing permission (403)",
@@ -232,7 +293,13 @@ fn pause(reason: DiscordReplyPause, channel: &str) -> Block {
         DiscordReplyPause::Identity => (
             "Replies stopped · bot or channel mismatch",
             "The token or the channel is not the one the binding names.",
-            "Fix bot_user_id, channel_id or the token.",
+            if edit.fields() {
+                "Fix Channel ID below, or store the token of the bot the binding names."
+            } else if edit.token() {
+                "Fix channel_id or bot_user_id in the Config file, or store the token of the bot the binding names."
+            } else {
+                "Fix bot_user_id, channel_id or the token."
+            },
         ),
         DiscordReplyPause::OutcomeUnknown => (
             "Replies stopped · a reply’s outcome is unknown",
@@ -246,26 +313,32 @@ fn pause(reason: DiscordReplyPause, channel: &str) -> Block {
         ))
         .line(line)
         .step(step)
-        .step(RE_ENABLE)
+        .step(match edit {
+            Editing::Form => RE_ENABLE_FORM,
+            Editing::TokenOnly => RE_ENABLE_INCLUDED,
+            Editing::File => RE_ENABLE_FILE,
+        })
 }
 
-fn connection(view: &DiscordBindingView) -> Block {
+fn connection(view: &DiscordBindingView, edit: Editing) -> Block {
     match &view.connection {
         DiscordConnectionState::Disabled => Block::new(Tone::Muted, "Disabled")
             .line("Nothing is read or sent. The settings are kept."),
-        DiscordConnectionState::Unresolved { reason } => unresolved(*reason, &view.intake_thread),
+        DiscordConnectionState::Unresolved { reason } => {
+            unresolved(*reason, &view.intake_thread, edit)
+        }
         DiscordConnectionState::Unknown => Block::new(Tone::Muted, "Not checked yet")
             .line("The core has not looked at this connection yet."),
         DiscordConnectionState::Connecting => Block::new(Tone::Running, "Connecting…")
             .line("Checking the bot, the channel, MESSAGE_CONTENT and read permissions."),
         DiscordConnectionState::Connected { .. } => Block::new(Tone::Ok, "Connected")
             .line(format!("#{} · checked every 30 s", view.channel_id)),
-        DiscordConnectionState::Retrying { reason, .. } => problem(*reason, true),
-        DiscordConnectionState::Unavailable { reason, .. } => problem(*reason, false),
+        DiscordConnectionState::Retrying { reason, .. } => problem(*reason, true, edit),
+        DiscordConnectionState::Unavailable { reason, .. } => problem(*reason, false, edit),
     }
 }
 
-fn replies(view: &DiscordBindingView) -> Option<Block> {
+fn replies(view: &DiscordBindingView, edit: Editing) -> Option<Block> {
     let active = matches!(
         view.connection,
         DiscordConnectionState::Connecting
@@ -274,7 +347,7 @@ fn replies(view: &DiscordBindingView) -> Option<Block> {
             | DiscordConnectionState::Unavailable { .. }
     );
     match &view.replies {
-        DiscordReplyState::Paused { reason } => Some(pause(*reason, &view.channel_id)),
+        DiscordReplyState::Paused { reason } => Some(pause(*reason, &view.channel_id, edit)),
         DiscordReplyState::Unknown => Some(
             Block::new(Tone::Warn, "Replies: the stop state could not be read")
                 .line("Nothing is shown as sendable until the core can read it."),
@@ -351,10 +424,15 @@ impl SyncGuidance {
 }
 
 /// The card of a project, or what stands in for it while the core has not answered.
-pub(super) fn card(state: Option<&DiscordState>) -> Card {
+pub(super) fn card(
+    state: Option<&DiscordState>,
+    edit: Editing,
+    resume_blocked: Option<&'static str>,
+) -> Card {
     let one = |block| Card {
         blocks: vec![block],
         open_intake: None,
+        resume: None,
     };
     let status = match state {
         None => return one(Block::new(Tone::Muted, "Reading the Discord status…")),
@@ -369,9 +447,11 @@ pub(super) fn card(state: Option<&DiscordState>) -> Card {
     match status {
         DiscordBindingStatus::NotConfigured => one(Block::new(Tone::Muted, "Not set up")
             .line("No Discord binding names this project’s root.")
-            .step(format!(
-                "Add a [discord.bindings.<name>] block {CONFIG_WHERE} (docs/discord.md §4). A binding whose project_root does not resolve to a registered project’s root is not shown here."
-            ))),
+            .step(if edit.fields() {
+                "Fill in the settings below, store the bot token, save, then turn Enabled on. A binding in the Config file whose project_root does not resolve to a registered project’s root is not shown here.".to_owned()
+            } else {
+                format!("Add a [discord.bindings.<name>] block {CONFIG_WHERE} (docs/discord.md §4). A binding whose project_root does not resolve to a registered project’s root is not shown here.")
+            })),
         DiscordBindingStatus::Unobserved { reason } => one(Block::new(
             Tone::Warn,
             "The Discord status is not available",
@@ -388,17 +468,28 @@ pub(super) fn card(state: Option<&DiscordState>) -> Card {
             }
         })),
         DiscordBindingStatus::Binding(view) => {
-            let mut blocks = vec![connection(view)];
-            blocks.extend(replies(view));
+            let mut blocks = vec![connection(view, edit)];
+            blocks.extend(replies(view, edit));
+            let resume = (edit == Editing::Form
+                && matches!(view.replies, DiscordReplyState::Paused { .. }))
+            .then_some(ResumeButton {
+                blocked: resume_blocked,
+            });
             let guidance = sync_guidance(view);
             let open_intake = guidance.map(|_| view.intake_thread.clone());
             blocks.extend(guidance.map(SyncGuidance::block));
             Card {
                 blocks,
                 open_intake,
+                resume,
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn file_card(state: Option<&DiscordState>) -> Card {
+    card(state, Editing::File, None)
 }
 
 /// The project row's mark. A project without a binding has none, and one the core could not
@@ -417,9 +508,12 @@ pub(super) fn mark(state: Option<&DiscordState>) -> Option<(Tone, String)> {
         }
         DiscordBindingStatus::Binding(view) => view,
     };
-    let connection = connection(view);
+    let connection = connection(view, Editing::File);
     let (tone, headline) = if let DiscordReplyState::Paused { reason } = &view.replies {
-        (Tone::Err, pause(*reason, &view.channel_id).title)
+        (
+            Tone::Err,
+            pause(*reason, &view.channel_id, Editing::File).title,
+        )
     } else if view.sync_incomplete && connection.tone != Tone::Err {
         let headline = if connection.tone == Tone::Ok {
             "Sync incomplete".to_owned()
@@ -446,10 +540,24 @@ pub(super) fn row_mark<'a>(mark: &'a Option<(Tone, String)>) -> Option<DiscordMa
     })
 }
 
-/// Draws the card. Returns whether **Open intake thread** was pressed. With `scroll_to` set the
-/// section is brought into view once and the flag is cleared.
-pub(super) fn draw_card(ui: &mut Ui, card: &Card, scroll_to: &mut bool) -> bool {
-    let mut open = false;
+/// What the owner pressed on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardAction {
+    None,
+    OpenIntake,
+    /// **Resume replies** was confirmed.
+    Resume,
+}
+
+/// Draws the card. Returns what was pressed. With `scroll_to` set the section is brought into
+/// view once and the flag is cleared. `confirming` is the Resume confirmation the form keeps.
+pub(super) fn draw_card(
+    ui: &mut Ui,
+    card: &Card,
+    scroll_to: &mut bool,
+    confirming: &mut bool,
+) -> CardAction {
+    let mut action = CardAction::None;
     let heading = ui.label(section("DISCORD"));
     if std::mem::take(scroll_to) {
         heading.scroll_to_me(Some(egui::Align::TOP));
@@ -476,11 +584,40 @@ pub(super) fn draw_card(ui: &mut Ui, card: &Card, scroll_to: &mut bool) -> bool 
                 .on_hover_text(format!("Select the thread {thread}; nothing is sent"))
                 .clicked()
             {
-                open = true;
+                action = CardAction::OpenIntake;
+            }
+        }
+        if let Some(resume) = card.resume {
+            ui.add_space(SP_1);
+            if *confirming && resume.blocked.is_none() {
+                ui.label(muted(
+                    "Resume replies saves Enabled off and then on again, as two ordinary saves. A reply whose outcome is unknown is never sent again.",
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Resume replies").clicked() {
+                        action = CardAction::Resume;
+                        *confirming = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        *confirming = false;
+                    }
+                });
+            } else {
+                *confirming = false;
+                let button = ui.add_enabled(
+                    resume.blocked.is_none(),
+                    egui::Button::new("Resume replies…"),
+                );
+                if let Some(reason) = resume.blocked {
+                    button.on_disabled_hover_text(reason);
+                    ui.label(muted(reason));
+                } else if button.clicked() {
+                    *confirming = true;
+                }
             }
         }
     });
-    open
+    action
 }
 
 #[cfg(test)]
@@ -516,7 +653,7 @@ mod tests {
             },
             true,
         );
-        let card = card(Some(&state));
+        let card = card(Some(&state), Editing::File, None);
         let titles: Vec<_> = card.blocks.iter().map(|b| b.title.as_str()).collect();
         assert_eq!(
             titles,
@@ -562,7 +699,7 @@ mod tests {
             },
             false,
         );
-        let card = card(Some(&state));
+        let card = card(Some(&state), Editing::File, None);
         let titles: Vec<_> = card.blocks.iter().map(|b| b.title.as_str()).collect();
         assert_eq!(
             titles,
@@ -613,7 +750,7 @@ mod tests {
         };
         let complete = view(connected.clone(), DiscordReplyState::Approval, false);
         assert_eq!(sync_guidance(&binding_of(&complete)), None);
-        let shown = card(Some(&complete));
+        let shown = card(Some(&complete), Editing::File, None);
         assert!(shown.blocks.iter().all(|b| b.title != "Sync incomplete"));
         assert_eq!(shown.open_intake, None);
 
@@ -630,7 +767,7 @@ mod tests {
             let state = lost(connection);
             let guidance = sync_guidance(&binding_of(&state));
             assert_eq!(guidance, Some(SyncGuidance::PermissionFirst));
-            let card = card(Some(&state));
+            let card = card(Some(&state), Editing::File, None);
             assert_eq!(card.open_intake.as_deref(), Some("thread-intake"));
             let text = all_text(
                 card.blocks
@@ -660,7 +797,7 @@ mod tests {
             let state = lost(connection);
             let guidance = sync_guidance(&binding_of(&state));
             assert_eq!(guidance, Some(SyncGuidance::Uncollected));
-            let card = card(Some(&state));
+            let card = card(Some(&state), Editing::File, None);
             let text = all_text(
                 card.blocks
                     .iter()
@@ -690,14 +827,14 @@ mod tests {
             },
             true,
         );
-        let blocks = card(Some(&stopped)).blocks;
+        let blocks = card(Some(&stopped), Editing::File, None).blocks;
         assert!(
             blocks
                 .iter()
                 .any(|b| all_text(b).contains("#222") && b.title.contains("stopped"))
         );
         let alone = view(lost, DiscordReplyState::Approval, true);
-        let blocks = card(Some(&alone)).blocks;
+        let blocks = card(Some(&alone), Editing::File, None).blocks;
         assert!(
             blocks
                 .iter()
@@ -720,6 +857,6 @@ mod tests {
             DiscordReplyState::Approval,
             false,
         );
-        assert_eq!(card(Some(&off)).blocks.len(), 1);
+        assert_eq!(card(Some(&off), Editing::File, None).blocks.len(), 1);
     }
 }

@@ -11,9 +11,9 @@
 //! * Every state-changing command is an operation with a client-chosen
 //!   [`OperationId`](crate::ids::OperationId), answered at once in state
 //!   `pending` (see [`crate::operation`]). Keychain access runs on a worker.
-//! * A secret is input only: [`SecretValue`] appears in exactly two commands
-//!   (`save_api_key` and `submit_login_input`), serializes only there, and has
-//!   no `Debug` output. No reply, event, query result, operation view, receipt
+//! * A secret is input only: [`SecretValue`] appears in exactly three commands
+//!   (`save_api_key`, `submit_login_input` and `store_project_discord_token`), serializes only
+//!   there, and has no `Debug` output. No reply, event, query result, operation view, receipt
 //!   or log line carries one.
 //! * **A login waits for a person.** `start_login` begins it and returns the
 //!   operation `pending`; the address to open is read with `get_login` (it is
@@ -29,7 +29,7 @@
 //!   written only after the operation entered the restart gate again.
 use crate::{
     handshake::{Capability, WireLimits},
-    ids::OperationId,
+    ids::{OperationId, ProjectId},
     limits::MAX_NAME_BYTES,
     namespaces::settings::{CredentialRef, ProviderKind},
     operation::OperationView,
@@ -46,17 +46,22 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "start_login",
     "submit_login_input",
     "cancel_login",
+    "store_project_discord_token",
+    "remove_project_discord_token",
+    "refresh_project_discord_credential",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "get_credential_status",
     "get_login",
     "get_auth_operation",
     "list_auth_operations",
+    "get_project_discord_credential",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "credential_status_changed",
     "login_changed",
     "auth_operation_completed",
+    "project_discord_credential_changed",
 ];
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
 
@@ -175,6 +180,9 @@ pub enum AuthOperationKind {
     SaveApiKey,
     DeleteCredential,
     Login,
+    StoreDiscordToken,
+    RemoveDiscordToken,
+    RefreshDiscordCredential,
 }
 
 /// An operation with what an auth client needs to explain its end. The
@@ -296,6 +304,87 @@ pub struct DeleteCredential {
     pub shared_with: Vec<String>,
 }
 
+/// Store the bot token of the Discord binding of `project` in the OS keyring, and only there.
+/// The core names the keyring account and checks the token with Discord first; when the project
+/// already has a binding, the token must be that binding's bot. The value is never repeated
+/// anywhere, and the same operation id with another value does not run again. Storing a token
+/// does not save, enable or resume anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreProjectDiscordToken {
+    pub operation_id: OperationId,
+    pub project: ProjectId,
+    pub value: SecretValue,
+    /// The keyring account the form showed (and the confirmation named). The core stores only
+    /// while that is still the account of the project's binding, as for
+    /// [`RemoveProjectDiscordToken::account`].
+    pub account: String,
+    /// The other bindings and providers that use the keyring account, as the form listed them
+    /// (`ProjectDiscordSettingsView::shared_with`). The core stores only when this is the set it
+    /// finds now (in any order); empty when nobody else uses it.
+    #[serde(default)]
+    pub shared_with: Vec<String>,
+}
+
+/// Remove the bot token of the Discord binding of `project` from the OS keyring. `account` is
+/// the keyring account the confirmation named; the core removes only while that is still the
+/// account of the project's binding and `shared_with` is the set of other users it finds now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveProjectDiscordToken {
+    pub operation_id: OperationId,
+    pub project: ProjectId,
+    pub account: String,
+    /// As [`StoreProjectDiscordToken::shared_with`].
+    #[serde(default)]
+    pub shared_with: Vec<String>,
+}
+
+/// Read the OS keyring for the token of the Discord binding of `project`, which may make the
+/// keyring ask the person, and keep what it says (never the token) for
+/// `get_project_discord_credential`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshProjectDiscordCredential {
+    pub operation_id: OperationId,
+    pub project: ProjectId,
+}
+
+/// What the core knows of the bot token of a project's Discord binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordTokenState {
+    /// Nobody asked the keyring since this core started (or since the account changed). The
+    /// sidebar and a status read never ask it, because it can prompt the person.
+    Unchecked,
+    Missing,
+    Present,
+    /// The keyring is locked.
+    Locked,
+    /// The keyring request was denied or cancelled.
+    Denied,
+    /// There is no usable OS keyring.
+    Unavailable,
+    /// The stored value cannot be a bot token.
+    Malformed,
+}
+
+/// The answer to `get_project_discord_credential`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDiscordCredential {
+    pub project: ProjectId,
+    /// The keyring account the state is about.
+    pub account: String,
+    pub state: DiscordTokenState,
+}
+
+impl ProjectDiscordCredential {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("account", &self.account, MAX_NAME_BYTES, false)
+    }
+}
+
 /// Begin a browser login for `profile`. `operation_id` names the login too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,6 +422,16 @@ pub enum AuthCommand {
     StartLogin(StartLogin),
     SubmitLoginInput(SubmitLoginInput),
     CancelLogin(CancelLogin),
+    StoreProjectDiscordToken(StoreProjectDiscordToken),
+    RemoveProjectDiscordToken(RemoveProjectDiscordToken),
+    RefreshProjectDiscordCredential(RefreshProjectDiscordCredential),
+}
+
+fn check_shared(shared_with: &[String]) -> Result<(), ValidationError> {
+    check_count("shared_with", shared_with.len(), MAX_SLOTS)?;
+    shared_with
+        .iter()
+        .try_for_each(|name| check_line("shared_with", name, MAX_NAME_BYTES + 16, false))
 }
 
 impl AuthCommand {
@@ -342,7 +441,18 @@ impl AuthCommand {
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
-            Self::RefreshCredentials(_) | Self::CancelLogin(_) => Ok(()),
+            Self::RefreshCredentials(_)
+            | Self::CancelLogin(_)
+            | Self::RefreshProjectDiscordCredential(_) => Ok(()),
+            Self::StoreProjectDiscordToken(c) => {
+                check_line("account", &c.account, MAX_NAME_BYTES, false)?;
+                check_shared(&c.shared_with)?;
+                c.value.validate("value")
+            }
+            Self::RemoveProjectDiscordToken(c) => {
+                check_line("account", &c.account, MAX_NAME_BYTES, false)?;
+                check_shared(&c.shared_with)
+            }
             Self::SaveApiKey(c) => {
                 check_line("profile", &c.profile, MAX_NAME_BYTES, false)?;
                 c.value.validate("value")
@@ -394,6 +504,11 @@ pub enum AuthQuery {
     },
     /// The retained operations, newest first.
     ListAuthOperations {},
+    /// What the core last learned of the bot token of a project's Discord binding. It never
+    /// reads the keyring: a state nobody asked for is `unchecked`.
+    GetProjectDiscordCredential {
+        project: ProjectId,
+    },
 }
 
 impl AuthQuery {
@@ -418,6 +533,7 @@ pub enum AuthReply {
     Login(LoginView),
     Operation(AuthOperationView),
     Operations { operations: Vec<AuthOperationView> },
+    ProjectDiscordCredential(ProjectDiscordCredential),
 }
 
 impl AuthReply {
@@ -425,6 +541,7 @@ impl AuthReply {
         match self {
             Self::Status(status) => check_count("slots", status.slots.len(), MAX_SLOTS),
             Self::Login(login) => login.validate(),
+            Self::ProjectDiscordCredential(credential) => credential.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {
                 check_count("operations", operations.len(), MAX_OPERATIONS)?;
@@ -451,6 +568,8 @@ pub enum AuthEvent {
     LoginChanged { login_id: OperationId },
     /// An operation ended; also readable with `get_operation`.
     AuthOperationCompleted { operation: AuthOperationView },
+    /// What the core knows of a project's Discord token changed; query it again.
+    ProjectDiscordCredentialChanged { project: ProjectId },
 }
 
 impl AuthEvent {

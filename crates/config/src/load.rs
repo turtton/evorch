@@ -767,6 +767,41 @@ pub fn role_profile_defining_files(
     Ok(defining)
 }
 
+/// The included files (not the main file) that define the Discord binding `name`, in whole or in
+/// part.
+///
+/// A binding an included file defines is owned by that file: Project settings does not edit it in
+/// the main file, whose copy the included file would override or extend. Reads the included files
+/// only.
+///
+/// # Errors
+/// The list or one of its files cannot be resolved or read.
+pub fn discord_binding_defining_files(
+    opts: &LoadOptions,
+    main_text: &str,
+    name: &str,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let report = inspect_includes(opts, Some(main_text))?;
+    let mut defining = Vec::new();
+    for file in report.files {
+        let Some(layer) =
+            read_included_migrated(&file, &opts.file_overrides, &mut FileSource::default())?
+        else {
+            continue;
+        };
+        if layer
+            .value
+            .get("discord")
+            .and_then(|discord| discord.get("bindings"))
+            .and_then(|bindings| bindings.get(name))
+            .is_some()
+        {
+            defining.push(file);
+        }
+    }
+    Ok(defining)
+}
+
 fn sandbox_table(config: &mut toml::Value) -> Result<&mut toml::Table, ConfigError> {
     config
         .get_mut("sandbox")

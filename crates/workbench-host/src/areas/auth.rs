@@ -12,6 +12,7 @@
 //! section between them waits for a person and holds no permit: a planned
 //! restart or shutdown ends it as `Cancelled(Restart | Shutdown)` without
 //! waiting, and if the gate refuses at the exchange nothing is written.
+mod discord;
 mod login;
 mod provider_logins;
 
@@ -89,6 +90,8 @@ struct Profile {
 
 struct Inner {
     config_dir: std::path::PathBuf,
+    /// Names the targets and bots of the Discord token operations; absent in a core without it.
+    discord_editor: std::sync::OnceLock<Arc<crate::discord::editor::DiscordEditor>>,
     startup: Arc<config::Config>,
     credentials: Arc<dyn CredentialStore>,
     tasks: AreaTasks,
@@ -373,6 +376,7 @@ impl AuthArea {
         Self {
             inner: Some(Arc::new(Inner {
                 config_dir: parts.config_dir,
+                discord_editor: std::sync::OnceLock::new(),
                 startup: parts.startup,
                 credentials: parts.credentials,
                 tasks: parts.tasks,
@@ -391,6 +395,14 @@ impl AuthArea {
                     starting: HashMap::new(),
                 }),
             })),
+        }
+    }
+
+    /// Give the Discord token operations what they need to name targets and bots. Without it
+    /// they are refused.
+    pub fn set_discord_editor(&self, editor: Arc<crate::discord::editor::DiscordEditor>) {
+        if let Some(inner) = &self.inner {
+            let _ = inner.discord_editor.set(editor);
         }
     }
 
@@ -463,6 +475,15 @@ impl AuthArea {
                     value: Secret::from(save.value.expose().to_owned()),
                 },
             ),
+            // The Discord token commands name a project, whose root only the ingress resolves, and
+            // need a live verified local human: they come in through `submit_project_discord`.
+            AuthCommand::StoreProjectDiscordToken(_)
+            | AuthCommand::RemoveProjectDiscordToken(_)
+            | AuthCommand::RefreshProjectDiscordCredential(_) => Err(error(
+                ErrorCode::InvalidRequest,
+                "a Discord token operation needs its project",
+                RetryAdvice::Never,
+            )),
             AuthCommand::DeleteCredential(delete) => {
                 let mut shared = delete.shared_with;
                 shared.sort();
@@ -561,6 +582,8 @@ enum Work {
         account: String,
         shared_with: Vec<String>,
     },
+    /// A Discord token operation of a registered project (see `discord.rs`).
+    Discord(discord::DiscordWork),
 }
 
 enum Settle {
@@ -719,6 +742,7 @@ impl Inner {
 
     async fn execute(&self, work: Work) -> Result<(), Failure> {
         match work {
+            Work::Discord(work) => return self.execute_discord(work).await,
             Work::Refresh => {}
             Work::Save { profile, value } => {
                 let (account, kind) = self.key_account(&profile).await?;

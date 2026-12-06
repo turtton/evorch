@@ -3,7 +3,10 @@
 use egui::Ui;
 use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
 
-use super::{Dialog, ProjectForms, ProjectIntent, Requests, RoleProfileState, WorkspaceFeature};
+use super::{
+    Dialog, ProjectForms, ProjectIntent, Requests, RoleProfileState, WorkspaceFeature, discord,
+    discord_form,
+};
 use crate::theme::icons;
 use crate::theme::text::{h3, muted, section};
 use crate::theme::tokens::{PROVIDER_MODAL_MAX_WIDTH, ROW_DENSE, SP_2, SP_4, palette};
@@ -15,6 +18,9 @@ const PATH_LABEL: &str = "Project path";
 impl WorkspaceFeature {
     /// Draws the open modal, if any. Called only on a visible pass.
     pub(super) fn draw_dialog(&mut self, ctx: &egui::Context, requests: &mut Requests) {
+        for project in self.discord_form.take_scrub() {
+            discord_form::forget_token(ctx, &project);
+        }
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
@@ -37,19 +43,32 @@ impl WorkspaceFeature {
                         let access = self.model.access.get(id);
                         let role_busy = self.role_profile_busy(id);
                         let role = self.role_profile_state(id).cloned();
-                        let card = super::discord::card(self.discord_state(id));
+                        let card = discord::card(
+                            self.discord_state(id),
+                            self.discord_form.editing(),
+                            self.discord_form.resume_blocked(),
+                        );
                         // The body scrolls inside a window shorter than the settings.
                         let height = (ctx.viewport_rect().height() * 0.8).max(ROW_DENSE * 4.0);
                         let scrolled = egui::ScrollArea::vertical()
                             .id_salt("project-settings-scroll")
                             .max_height(height)
+                            // The modal is as tall as it was a frame ago, so content that grows
+                            // after the first frame (the Discord form is read from the core)
+                            // would stay as short as that frame: ask for the room the window has.
+                            .min_scrolled_height(height)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 settings(
                                     ui,
                                     id,
                                     access,
-                                    (role.as_ref(), role_busy, &card),
+                                    Panel {
+                                        role: role.as_ref(),
+                                        role_busy,
+                                        card: &card,
+                                        editor: &mut self.discord_form,
+                                    },
                                     &mut self.forms,
                                     requests,
                                     &mut close,
@@ -71,6 +90,9 @@ impl WorkspaceFeature {
                 }
             });
         if close || modal.should_close() {
+            if let Some(Dialog::Settings(project)) = &self.dialog {
+                discord_form::forget_token(ctx, project.as_str());
+            }
             // The scroll area keeps its offset under its id: a later opening starts at the top,
             // and only the Discord icon scrolls to the card.
             if let Some(id) = scroll_id {
@@ -110,12 +132,20 @@ fn add_project(ui: &mut Ui, forms: &mut ProjectForms, requests: &mut Requests, c
     });
 }
 
+/// What the settings of a project draw besides its name, trust and directories.
+struct Panel<'a> {
+    role: Option<&'a RoleProfileState>,
+    role_busy: bool,
+    card: &'a discord::Card,
+    editor: &'a mut discord_form::Editor,
+}
+
 /// Returns whether to hide the project from this window's list.
 fn settings(
     ui: &mut Ui,
     project: &str,
     access: Option<&ProjectAccessView>,
-    role: (Option<&RoleProfileState>, bool, &super::discord::Card),
+    panel: Panel<'_>,
     forms: &mut ProjectForms,
     requests: &mut Requests,
     close: &mut bool,
@@ -177,7 +207,12 @@ fn settings(
             forms.rename.clear();
         }
     });
-    let (role_state, role_busy, discord) = role;
+    let Panel {
+        role: role_state,
+        role_busy,
+        card: discord,
+        editor,
+    } = panel;
     ui.label(muted(icons::with_icon(icons::FOLDER_SIMPLE, &access.root)));
     role_configuration(ui, project, role_state, role_busy, requests);
     ui.label(section("ALLOWED DIRECTORIES"));
@@ -232,14 +267,30 @@ fn settings(
             forms.directory.clear();
         }
     });
-    if super::discord::draw_card(ui, discord, &mut forms.scroll_to_discord)
-        && let Some(thread) = &discord.open_intake
-        && let Ok(thread) = workbench_protocol::ids::ThreadId::new(thread)
-        && let Ok(project) = workbench_protocol::ids::ProjectId::new(project)
-    {
-        requests
-            .navigations
-            .push(super::Navigation::SelectThread { project, thread });
+    match discord::draw_card(
+        ui,
+        discord,
+        &mut forms.scroll_to_discord,
+        &mut editor.confirm_resume,
+    ) {
+        discord::CardAction::OpenIntake => {
+            if let Some(thread) = &discord.open_intake
+                && let Ok(thread) = workbench_protocol::ids::ThreadId::new(thread)
+                && let Ok(project) = workbench_protocol::ids::ProjectId::new(project)
+            {
+                requests
+                    .navigations
+                    .push(super::Navigation::SelectThread { project, thread });
+                *close = true;
+            }
+        }
+        discord::CardAction::Resume => requests.discord.push(discord_form::Action::Resume),
+        discord::CardAction::None => {}
+    }
+    discord_form::draw(ui, editor, project, requests);
+    // The Config file is a screen of its own: leaving through the one close branch drops the
+    // typed token, the field's state and the scroll offset, and the modal is not left over it.
+    if requests.config_file {
         *close = true;
     }
     false
@@ -360,6 +411,7 @@ mod tests {
         role: Option<RoleProfileState>,
         role_busy: bool,
         discord: discord::Card,
+        editor: discord_form::Editor,
         forms: ProjectForms,
         requests: Requests,
         close: bool,
@@ -372,7 +424,12 @@ mod tests {
                     ui,
                     "p",
                     Some(&state.access),
-                    (state.role.as_ref(), state.role_busy, &state.discord),
+                    Panel {
+                        role: state.role.as_ref(),
+                        role_busy: state.role_busy,
+                        card: &state.discord,
+                        editor: &mut state.editor,
+                    },
                     &mut state.forms,
                     &mut state.requests,
                     &mut state.close,
@@ -382,7 +439,8 @@ mod tests {
                 access: access(trust),
                 role: None,
                 role_busy: false,
-                discord: discord::card(None),
+                discord: discord::file_card(None),
+                editor: discord_form::Editor::default(),
                 forms: ProjectForms::default(),
                 requests: Requests::default(),
                 close: false,
@@ -532,7 +590,7 @@ mod tests {
     #[test]
     fn the_card_shows_the_three_facts_and_opens_the_intake_thread_only() {
         let mut harness = dialog(TrustLevel::Approved);
-        harness.state_mut().discord = discord::card(Some(&DiscordState::Ready {
+        harness.state_mut().discord = discord::file_card(Some(&DiscordState::Ready {
             revision: 3,
             status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
@@ -572,7 +630,7 @@ mod tests {
     #[test]
     fn an_unusable_intake_thread_is_explained_in_words_not_with_a_create_button() {
         let mut harness = dialog(TrustLevel::Approved);
-        harness.state_mut().discord = discord::card(Some(&DiscordState::Ready {
+        harness.state_mut().discord = discord::file_card(Some(&DiscordState::Ready {
             revision: 1,
             status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
@@ -606,7 +664,12 @@ mod tests {
                         ui,
                         "p",
                         Some(&state.access),
-                        (None, false, &state.discord),
+                        Panel {
+                            role: None,
+                            role_busy: false,
+                            card: &state.discord,
+                            editor: &mut state.editor,
+                        },
                         &mut state.forms,
                         &mut state.requests,
                         &mut state.close,
@@ -616,7 +679,7 @@ mod tests {
                     access: access(TrustLevel::Approved),
                     role: None,
                     role_busy: false,
-                    discord: discord::card(Some(&DiscordState::Ready {
+                    discord: discord::file_card(Some(&DiscordState::Ready {
                         revision: 1,
                         status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                             binding: "main".into(),
@@ -629,6 +692,7 @@ mod tests {
                             sync_incomplete: true,
                         })),
                     })),
+                    editor: discord_form::Editor::default(),
                     forms: ProjectForms::default(),
                     requests: Requests::default(),
                     close: false,
@@ -656,7 +720,7 @@ mod tests {
         let mut harness = dialog(TrustLevel::Approved);
         harness.run_steps(2);
         harness.get_by_label("Reading the Discord status…");
-        harness.state_mut().discord = discord::card(Some(&DiscordState::Unavailable));
+        harness.state_mut().discord = discord::file_card(Some(&DiscordState::Unavailable));
         harness.run_steps(2);
         harness.get_by_label("The Discord status could not be read");
         assert!(harness.query_by_label("Not set up").is_none());
@@ -669,7 +733,7 @@ mod tests {
     #[test]
     fn a_project_without_a_binding_says_where_a_hand_written_one_goes() {
         let mut harness = dialog(TrustLevel::Approved);
-        harness.state_mut().discord = discord::card(Some(&DiscordState::Ready {
+        harness.state_mut().discord = discord::file_card(Some(&DiscordState::Ready {
             revision: 1,
             status: DiscordBindingStatus::NotConfigured,
         }));

@@ -339,7 +339,10 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "delete_credential"
             | "start_login"
             | "submit_login_input"
-            | "cancel_login",
+            | "cancel_login"
+            | "store_project_discord_token"
+            | "remove_project_discord_token"
+            | "refresh_project_discord_credential",
         ) => Some(false),
         (
             "browser",
@@ -451,7 +454,9 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "save_role_binding"
             | "create_role_profile"
             | "delete_role_profile"
-            | "set_project_role_profile",
+            | "set_project_role_profile"
+            | "save_project_discord_settings"
+            | "set_project_discord_enabled",
         ) => Some(false),
         (
             "workspace",

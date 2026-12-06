@@ -101,6 +101,9 @@ fn ready(window: &Window) -> bool {
 }
 
 fn click_nth(window: &mut Window, label: &str, nth: usize) {
+    // A modal is centered by the size it had one frame ago, and its content (the Discord form)
+    // grows when the core answers: let it settle so the click lands where the button is now.
+    window.run_steps(3);
     window.get_all_by_label(label).nth(nth).unwrap().click();
     window.run_steps(4);
 }

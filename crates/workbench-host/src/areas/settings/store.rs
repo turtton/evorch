@@ -427,7 +427,8 @@ impl ConfigStore {
         self.guard_issue_submission(&current_text, text, &effective, verified)?;
         self.guard_discord(&current_text, text, &effective, verified)?;
         let discord_before = crate::discord::host::effective_before(&self.dir);
-        self.write(text, expected, restart)?;
+        let discord = Self::discord_proof(&current_text, text, verified);
+        self.write(text, expected, restart, discord)?;
         crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         Ok(self.revision_for(text.as_bytes()))
     }
@@ -603,7 +604,7 @@ impl ConfigStore {
                 self.strict_check(text).map_err(|_| changed())?;
                 self.guard_issue_submission(&current, text, save.config(), None)?;
                 self.guard_discord(&current, text, save.config(), None)?;
-                self.write(text, expected, None)?;
+                self.write(text, expected, None, None)?;
                 Ok(self.revision_for(text.as_bytes()))
             },
         )
@@ -654,7 +655,8 @@ impl ConfigStore {
             self.guard_issue_submission(&current_text, &text, &effective, verified)?;
             self.guard_discord(&current_text, &text, &effective, verified)?;
             let discord_before = crate::discord::host::effective_before(&self.dir);
-            self.write(&text, expected, restart)?;
+            let discord = Self::discord_proof(&current_text, &text, verified);
+            self.write(&text, expected, restart, discord)?;
             crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         }
         Ok(self.revision_for(text.as_bytes()))
@@ -973,7 +975,7 @@ impl ConfigStore {
         self.strict_check(&text)?;
         // A typed save edits what it names and carries no local proof: the configuration
         // crate refuses a change of the restart targets in what it writes.
-        self.write(&text, expected, None)?;
+        self.write(&text, expected, None, None)?;
         Ok(self.revision_for(text.as_bytes()))
     }
 
@@ -1129,6 +1131,24 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// The live proof a save that changes the `discord` section relies on; [`Self::write`] checks
+    /// it is still live just before the rename, so a connection that went while the save waited
+    /// leaves the file as it is. `None` when the section is unchanged.
+    fn discord_proof<'a>(
+        current_text: &str,
+        candidate_text: &str,
+        verified: Option<&'a crate::issue_submission::VerifiedLocal>,
+    ) -> Option<&'a crate::issue_submission::VerifiedLocal> {
+        let section = |text: &str| {
+            toml::from_str::<toml::Table>(text)
+                .ok()
+                .and_then(|mut parsed| parsed.remove("discord"))
+        };
+        (section(current_text) != section(candidate_text))
+            .then_some(verified)
+            .flatten()
+    }
+
     /// A restart target is an executable the core may start, so only a verified local
     /// connection (the same OS user, checked by the core on the Unix socket) may change the
     /// targets. Judged on both the file's own text and the effective configuration, so neither
@@ -1196,6 +1216,7 @@ impl ConfigStore {
         text: &str,
         expected: &SettingsRevision,
         restart: Option<&crate::issue_submission::VerifiedLocal>,
+        discord: Option<&crate::issue_submission::VerifiedLocal>,
     ) -> Result<(), SaveError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.path();
@@ -1235,6 +1256,9 @@ impl ConfigStore {
         }
         if restart.is_some_and(|proof| !proof.is_live()) {
             return Err(remove(SaveError::RestartTargets));
+        }
+        if discord.is_some_and(|proof| !proof.is_live()) {
+            return Err(remove(SaveError::DiscordBinding));
         }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
         crate::discord::host::observe_saved(&self.dir);
@@ -2000,6 +2024,35 @@ mod tests {
             ));
             assert_eq!(store.read().unwrap(), WITH_TARGET.as_bytes());
             assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+        }
+    }
+
+    // Given: a save that adds a Discord binding with a live proof
+    // When: the connection goes after the replacement was written beside the file, just before the
+    //       rename (whole-text and typed saves; a save that leaves `discord` alone is not asked)
+    // Then: the file stays as it was, the error is the Discord one (not the restart-target one),
+    //       and no temporary file is left
+    #[test]
+    fn a_discord_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was() {
+        const BEFORE: &str = "version = 3\n";
+        const WITH_BINDING: &str = "version = 3\n[discord.bindings.mine]\nproject_root = \"/work/project\"\nguild_id = \"100\"\nchannel_id = \"200\"\nbot_user_id = \"300\"\nintake_thread = \"thread-1\"\ncredential = { type = \"keyring\", service = \"evorch\", account = \"discord\" }\n";
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(CONFIG_FILE), BEFORE).unwrap();
+            let store = store(dir.path());
+            let (proof, lease) = local_proof();
+            *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
+            assert!(matches!(
+                save_as(&store, typed, WITH_BINDING, Some(&proof)),
+                Err(SaveError::DiscordBinding)
+            ));
+            assert_eq!(store.read().unwrap(), BEFORE.as_bytes());
+            assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+
+            let (proof, lease) = local_proof();
+            *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
+            let unrelated = "version = 3\n# a comment\n";
+            assert!(save_as(&store, typed, unrelated, Some(&proof)).is_ok());
         }
     }
 
