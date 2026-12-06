@@ -15,16 +15,16 @@ use workbench_protocol::{
     wire::{InstanceEpoch, Nonce, Revision, Sequence, UnixMillis},
 };
 
-const CUT: u64 = 40;
+pub(super) const CUT: u64 = 40;
 
-fn cursor(sequence: u64) -> EventCursor {
+pub(super) fn cursor(sequence: u64) -> EventCursor {
     EventCursor {
         core_epoch: InstanceEpoch(7),
         sequence: Sequence(sequence),
     }
 }
 
-fn thread(id: &str, title: &str) -> ThreadSummary {
+pub(super) fn thread(id: &str, title: &str) -> ThreadSummary {
     ThreadSummary {
         id: ThreadId::new(id).unwrap(),
         project: ProjectId::new("p").unwrap(),
@@ -41,7 +41,7 @@ fn thread(id: &str, title: &str) -> ThreadSummary {
     }
 }
 
-fn changed(sequence: u64, title: &str) -> EventEnvelope {
+pub(super) fn changed(sequence: u64, title: &str) -> EventEnvelope {
     EventEnvelope {
         subscription_id: SubscriptionId::new("s").unwrap(),
         cursor: cursor(sequence),
@@ -52,7 +52,7 @@ fn changed(sequence: u64, title: &str) -> EventEnvelope {
     }
 }
 
-fn committed(sequence: u64, text: &str) -> EventEnvelope {
+pub(super) fn committed(sequence: u64, text: &str) -> EventEnvelope {
     let message = serde_json::from_value(serde_json::json!({
         "thread": "t",
         "run": "r",
@@ -71,7 +71,7 @@ fn committed(sequence: u64, text: &str) -> EventEnvelope {
     }
 }
 
-fn ending(sequence: u64, event: ProjectionEvent) -> EventEnvelope {
+pub(super) fn ending(sequence: u64, event: ProjectionEvent) -> EventEnvelope {
     EventEnvelope {
         subscription_id: SubscriptionId::new("s").unwrap(),
         cursor: cursor(sequence),
@@ -105,7 +105,7 @@ fn page_reply(prefix: &str, count: usize, next: Option<&str>) -> ReplyResult {
 }
 
 /// A subscription whose first page of `first` items continues at `next`.
-async fn subscription(
+pub(super) async fn subscription(
     client: &WorkbenchClient,
     core: &mut FakeServer,
     first: usize,
@@ -408,7 +408,7 @@ async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_aga
     assert_eq!(again(&OpenFailed::Resync(Cause::BufferEvents)), None);
 }
 
-fn stop_command(thread: &str) -> Command {
+pub(super) fn stop_command(thread: &str) -> Command {
     Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
         workbench_protocol::commands::StopChat::root_only(
             ThreadId::new(thread).unwrap(),
@@ -417,7 +417,7 @@ fn stop_command(thread: &str) -> Command {
     ))
 }
 
-fn stop_chat(thread: &str) -> Action {
+pub(super) fn stop_chat(thread: &str) -> Action {
     Action::Command {
         command: stop_command(thread),
         draft: Some((thread.into(), 1)),
@@ -426,7 +426,7 @@ fn stop_chat(thread: &str) -> Action {
 
 /// The Ping comes after the actor finishes handling the action. By then the
 /// fake core has recorded and answered every command that action could send.
-async fn commands_sent_by_stop(
+pub(super) async fn commands_sent_by_stop(
     client: &WorkbenchClient,
     core: &mut FakeServer,
     stream: &Subscription,
@@ -639,7 +639,7 @@ async fn a_stop_refused_for_a_changed_target_rereads_the_session_and_is_not_sent
     assert_eq!(state.status, crate::core_client::CONNECTED);
 }
 
-fn new_cut() -> (
+pub(super) fn new_cut() -> (
     Cache,
     Vec<workbench_protocol::handshake::Capability>,
     Vec<UiEvent>,

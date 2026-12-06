@@ -845,6 +845,7 @@ fn content_text_when<'a>(
                 }
             });
             if (!in_view_only || ui.is_rect_visible(line.response.rect))
+                && !crate::core_client::reads_held(ui.ctx())
                 && requested_bodies.insert(body.body_id.to_string())
             {
                 effects.push(Effect::send(Action::Body(body.body_id.clone())));

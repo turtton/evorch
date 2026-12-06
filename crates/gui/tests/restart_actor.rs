@@ -1054,7 +1054,7 @@ async fn what_is_on_screen_stays_as_it_was_until_the_new_cut_is_complete() {
     core.state().park_snapshot_pages = true;
     core.push(slow_subscriber());
     core.wait_for(|s| s.parked_pages.len() == 1).await;
-    gui.until(|s| s.status.contains("Resyncing")).await;
+    gui.until(|s| s.syncing()).await;
     {
         let shared = gui.shared.lock().unwrap();
         assert!(shared.connected, "the window does not report a lost core");
@@ -1758,4 +1758,42 @@ async fn a_core_that_goes_away_while_its_record_lags_is_decided_as_before() {
     assert_eq!(log.count("no running core answered"), 1);
     gui.actions.send(Action::Shutdown).await.unwrap();
     gui.actor.await.unwrap();
+}
+
+// A long run of events is applied on the connection that stands, however many are queued at
+// once: the size of a run never ends a subscription or reads the session again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_run_of_events_is_applied_without_subscribing_again() {
+    let world = world();
+    let core = world.core(7);
+    let gui = Gui::start(world.launcher());
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    gui.pass().await;
+    let start = gui
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .cursor()
+        .map_or(0, |cursor| cursor.sequence.0);
+    let projection = gui.shared.lock().unwrap().projection;
+    for index in 1..=900 {
+        core.push(message_committed(index, "bulk"));
+    }
+    gui.until(|s| {
+        s.cache
+            .cursor()
+            .is_some_and(|cursor| cursor.sequence.0 >= start + 900)
+    })
+    .await;
+    {
+        let shared = gui.shared.lock().unwrap();
+        assert_eq!(shared.projection, projection, "no new cut was read");
+        assert!(!shared.syncing());
+    }
+    assert_eq!(core.state().subscribes.len(), 1, "no further subscription");
+    assert_eq!(starts(&world), 0);
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+    core.stop();
 }

@@ -287,6 +287,10 @@ pub fn start(
     shared: &mut super::Shared,
     request: BranchRequest,
 ) {
+    if shared.syncing() {
+        shared.status = super::NOT_SENT_SYNCING.into();
+        return;
+    }
     if !shared.connected {
         shared.status = NOT_SENT.into();
         return;

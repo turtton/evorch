@@ -236,7 +236,8 @@ pub(super) fn composer(
                 let picker = PickerAvailability {
                     enabled: !pane.model_saving
                         && !io.sending.contains(thread.as_str())
-                        && io.connected,
+                        && io.connected
+                        && !io.sync_shown,
                     suggest_effort: io.new_conversations.get(project) == Some(thread)
                         && !io.cache.threads.contains_key(thread.as_str())
                         && !activity.started,
@@ -295,7 +296,7 @@ pub(super) fn composer(
                 let row = egui::vec2(ui.available_width(), wanted);
                 let bottom_up = egui::Layout::left_to_right(egui::Align::BOTTOM);
                 ui.allocate_ui_with_layout(row, bottom_up, |ui| {
-                    attach_button(ui, pane, io.sending, project, thread, effects);
+                    attach_button(ui, pane, (io.sending, io.sync_shown), project, thread, effects);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                         let draft_text = io
                             .drafts
@@ -307,9 +308,16 @@ pub(super) fn composer(
                             .is_some_and(|files| !files.is_empty());
                         let can_send = !pane.model_saving && io.can_send(thread.as_str())
                             && (!draft_text.trim().is_empty() || has_attachments);
+                        // Enter and a click still reach the send and are refused with a word to the
+                        // person; the button only looks off once the replacement is shown.
+                        let send_enabled = can_send && !io.sync_shown;
                         let mut send = false;
                         if let Some(stop) = stop.filter(|_| can_stop)
-                            && shared_stop_button(ui, stops_subagents, activity.running_children)
+                            && ui
+                                .add_enabled_ui(!io.sync_shown, |ui| {
+                                    shared_stop_button(ui, stops_subagents, activity.running_children)
+                                })
+                                .inner
                                 .clicked()
                         {
                             effects.push(Effect::send(stop_action(stop)));
@@ -319,9 +327,9 @@ pub(super) fn composer(
                             && !completing
                             && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
                         let send_button = if queues {
-                            ui.add_enabled(can_send, egui::Button::new("Queue"))
+                            ui.add_enabled(send_enabled, egui::Button::new("Queue"))
                                 .on_hover_text("Queue as a follow-up (Enter)")
-                        } else if can_send {
+                        } else if send_enabled {
                             primary_icon_button(ui, icons::PAPER_PLANE_RIGHT, "Send")
                         } else {
                             ui.add_enabled(
@@ -548,16 +556,20 @@ fn selectors(
 fn attach_button(
     ui: &mut Ui,
     pane: &mut ConversationPane,
-    sending: &std::collections::BTreeSet<String>,
+    (sending, sync_shown): (&std::collections::BTreeSet<String>, bool),
     project: &ProjectId,
     thread: &ThreadId,
     effects: &mut Vec<Effect>,
 ) {
-    let enabled = !sending.contains(thread.as_str());
+    let enabled = !sending.contains(thread.as_str()) && !sync_shown;
     let picked = ui
         .add_enabled_ui(enabled, |ui| {
             attach_plus_button(ui)
-                .on_disabled_hover_text(crate::core_client::WAIT_FOR_SEND_TO_ATTACH)
+                .on_disabled_hover_text(if sync_shown {
+                    crate::core_client::SYNCING
+                } else {
+                    crate::core_client::WAIT_FOR_SEND_TO_ATTACH
+                })
                 .clicked()
         })
         .inner;

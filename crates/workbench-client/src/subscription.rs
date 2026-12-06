@@ -148,11 +148,45 @@ impl Subscription {
 
     /// The next event, or `None` once the subscription is over.
     pub async fn next(&mut self) -> Option<EventEnvelope> {
-        if let Some(queued) = self.rx.recv().await {
-            self.queued_bytes.fetch_sub(queued.bytes, Ordering::Relaxed);
-            self.last_cursor = queued.envelope.cursor;
-            return Some(queued.envelope);
+        match self.rx.recv().await {
+            Some(queued) => Some(self.taken(queued)),
+            None => self.ending(),
         }
+    }
+
+    /// The next event and every event that is already queued behind it, in order. It waits
+    /// only for the first: what arrives while it returns is left for the next call, so one
+    /// call ends even while the core keeps sending. `None` once the subscription is over, with
+    /// the same synthesized final event as [`Subscription::next`] (always alone: the queue is
+    /// closed and empty by then).
+    ///
+    /// Cancel-safe like `next`: nothing is awaited after the first event is taken.
+    pub async fn next_ready(&mut self) -> Option<Vec<EventEnvelope>> {
+        let Some(first) = self.rx.recv().await else {
+            return self.ending().map(|event| vec![event]);
+        };
+        let ready = self.rx.len();
+        let mut events = Vec::with_capacity(ready + 1);
+        events.push(self.taken(first));
+        for _ in 0..ready {
+            let Ok(queued) = self.rx.try_recv() else {
+                break;
+            };
+            events.push(self.taken(queued));
+        }
+        Some(events)
+    }
+
+    /// Account for an event leaving the queue.
+    fn taken(&mut self, queued: Queued) -> EventEnvelope {
+        self.queued_bytes.fetch_sub(queued.bytes, Ordering::Relaxed);
+        self.last_cursor = queued.envelope.cursor;
+        queued.envelope
+    }
+
+    /// What follows the last queued event: the `ResyncRequired` a slow or restarted stream
+    /// ends with (once), then nothing.
+    fn ending(&mut self) -> Option<EventEnvelope> {
         if self.synthesized {
             return None;
         }

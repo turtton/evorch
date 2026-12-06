@@ -3733,6 +3733,7 @@ mod attention;
 
 mod footer;
 mod history_refresh;
+mod sync_display;
 
 #[cfg(target_os = "linux")]
 mod resync_visible;

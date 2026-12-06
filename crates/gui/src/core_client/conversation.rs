@@ -281,6 +281,12 @@ pub struct ConversationIo<'a> {
     pub(crate) now: Instant,
     /// The branches being created from the selected project's conversations.
     pub branching: &'a Branching,
+    /// The cut on screen is being replaced: the transcript asks for nothing (no body, no
+    /// approval input, no context), and a conversation not read yet is still loading.
+    pub syncing: bool,
+    /// The replacement has lasted long enough to be shown: the controls that change state
+    /// are drawn disabled.
+    pub sync_shown: bool,
 }
 
 impl ConversationIo<'_> {
@@ -868,7 +874,7 @@ fn header(
                     }
                     if let Some(stop) = stop.filter(|stop| stop.expected == ObservedStop::RootOnly) {
                         if ui
-                            .add(stop_button())
+                            .add_enabled(!io.sync_shown, stop_button())
                             .on_hover_text(
                                 "Stop the run. Its subagents keep running until stopped separately.",
                             )
@@ -879,7 +885,10 @@ fn header(
                     } else if !activity.root_active
                         && io.cache.threads.contains_key(thread.as_str())
                         && ui
-                            .add(ghost(icons::with_icon(icons::PLAY, "Continue")))
+                            .add_enabled(
+                                !io.sync_shown,
+                                ghost(icons::with_icon(icons::PLAY, "Continue")),
+                            )
                             .on_hover_text("Resume the conversation without a new message")
                             .clicked()
                     {
@@ -1035,7 +1044,12 @@ fn thread_transcript(
     // The first page is read on its own (a selection, a reconnect, a resync); only a read
     // that failed needs the person, and the empty-conversation text would misreport it.
     let failed = io.cache.history_read_failed(thread.as_str());
-    let loading = io.cache.history_loading(thread.as_str());
+    // A conversation whose first page was not asked for (the cut is being replaced, and the
+    // new one is asked for it once it is in) is still loading, not empty.
+    let loading = io.cache.history_loading(thread.as_str())
+        || (io.syncing
+            && io.cache.want_history(thread.as_str())
+            && io.cache.threads.contains_key(thread.as_str()));
     if failed {
         ui.horizontal(|ui| {
             ui.label(muted("Could not read this conversation's history"));
@@ -1114,6 +1128,7 @@ fn approval_card(
     let input = cache.approval_inputs.get(approval.id.as_str());
     if input.is_none()
         && connected
+        && !crate::core_client::reads_held(ui.ctx())
         && eval_approval::reads_input_unasked(&approval.tool_name)
         && reads.insert(approval.id.to_string())
     {
@@ -1149,7 +1164,8 @@ fn approval_card(
                     ("Approve", ApprovalDecision::Approve),
                     ("Reject", ApprovalDecision::Deny),
                 ] {
-                    let enabled = decision == ApprovalDecision::Deny || input.is_some();
+                    let enabled = (decision == ApprovalDecision::Deny || input.is_some())
+                        && !crate::core_client::changes_off(ui.ctx());
                     if ui
                         .add_enabled(enabled, egui::Button::new(label))
                         .on_disabled_hover_text("Read the full input first")
@@ -2031,6 +2047,8 @@ mod tests {
                         thread_wall: None,
                         now: Instant::now(),
                         branching: &branching,
+                        syncing: false,
+                        sync_shown: false,
                     };
                     let activity = activity(&cache, &thread, Some(&root));
                     let mut effects = Vec::new();
