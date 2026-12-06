@@ -162,11 +162,19 @@ impl Mock {
         let _ = seen.wait_for(|n| *n >= count).await;
     }
 
-    /// Records the request normally but holds its reply until `release`.
+    /// Records the request normally but holds its reply until `release`. It arms the hold again
+    /// after an earlier `release`, so a test can hold one request of each of several steps.
     pub fn hold_response(&self, ordinal: usize) {
         let mut state = self.state.lock().unwrap();
         assert!(ordinal > state.requests.len());
-        assert!(state.held_ordinal.replace(ordinal).is_none());
+        assert!(
+            state
+                .held_ordinal
+                .is_none_or(|held| held <= state.requests.len()),
+            "an earlier held request is still to arrive"
+        );
+        state.held_ordinal = Some(ordinal);
+        self.release.send_replace(false);
     }
 
     /// Answers the request with this ordinal with an HTTP 429, whatever it carries. The request

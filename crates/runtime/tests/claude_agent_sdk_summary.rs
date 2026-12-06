@@ -2375,6 +2375,113 @@ fn staged_sessions(copy: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A process by what names it for good: its ID with its start time, so a reused ID is another.
+type Identity = (u32, u64);
+
+fn identities(procs: &[claude_agent_sdk_support::tree::Proc]) -> Vec<Identity> {
+    procs
+        .iter()
+        .filter_map(|proc| Some((proc.pid, start_time(proc.pid)?)))
+        .collect()
+}
+
+/// The start time field of `/proc/<pid>/stat`, read after the command name's closing bracket.
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.rfind(')')? + 2..];
+    after.split(' ').nth(19)?.parse().ok()
+}
+
+fn still_running((pid, started): Identity) -> bool {
+    claude_agent_sdk_support::tree::alive(pid) && start_time(pid) == Some(started)
+}
+
+/// Sends `text` as the input that carries a manual compaction, holds the reply of the request it
+/// makes (ordinal `ordinal`: B, the new session's first), and while that request is at the model
+/// checks the processes: none of the session that was replaced is left, and the new session's
+/// are not the old ones. Then lets B answer and waits for the turn.
+async fn input_held_at_b(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    text: &str,
+    ordinal: usize,
+) {
+    let old = identities(&rig.children());
+    assert!(!old.is_empty(), "the old session's tree is observed");
+    rig.mock.hold_response(ordinal);
+    rig.runtime.send_message(run, text.into()).unwrap();
+    rig.mock.wait_requests(ordinal).await;
+    let new = identities(&rig.children());
+    let left: Vec<_> = old.iter().filter(|id| still_running(**id)).collect();
+    assert!(left.is_empty(), "the old tree is gone at B: {left:?}");
+    assert!(!new.is_empty(), "the new session's tree is running at B");
+    assert!(
+        new.iter().all(|id| !old.contains(id)),
+        "the new tree is not the old one: {new:?} / {old:?}"
+    );
+    rig.mock.release();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+}
+
+/// The texts of the tool results the request carries for the call `id`.
+fn tool_result_texts(request: &Recorded, id: &str) -> Vec<String> {
+    request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
+        .map(|block| match &block["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+            other => panic!("content of a tool result: {other}"),
+        })
+        .collect()
+}
+
+/// A first request of a new session carries no tool call and no tool result of its own: what
+/// the old session's results said is in the host's checkpoint text, once, and nowhere else.
+fn assert_no_result_resent(request: &Recorded) {
+    let blocks: Vec<String> = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter_map(|block| block["type"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !blocks
+            .iter()
+            .any(|kind| kind == "tool_result" || kind == "tool_use"),
+        "{blocks:?}"
+    );
+    let wire = serde_json::to_string(&request.body["messages"]).unwrap();
+    assert_eq!(wire.matches("contents of a.txt").count(), 1, "{wire}");
+}
+
+/// A session's request carries the host's tools as the host's specs give them: the same names
+/// and each fixture tool's description and schema (the wire lists them sorted).
+fn assert_wire_carries(request: &Recorded, listed: &[Value]) {
+    let names = |list: &[Value]| -> Vec<String> {
+        list.iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let fixture_tools = |list: Vec<Value>| -> Vec<Value> {
+        list.into_iter()
+            .filter(|tool| [READ, SHOT, BIG, FAIL].contains(&tool["name"].as_str().unwrap()))
+            .collect()
+    };
+    let wire = wire_catalog(request);
+    let expected = sorted(listed.to_vec());
+    assert_eq!(names(&wire), names(&expected));
+    assert_eq!(fixture_tools(wire), fixture_tools(expected));
+}
+
 fn note_record_of(text: &str) -> Value {
     let (_, tail) = text
         .split_once("[working-note]\n")
@@ -2433,6 +2540,13 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     let mut started = tool_started(&before);
     assert_eq!(started.len(), 2, "the note and the read ran once each");
     let sent = rig.mock.requests().len();
+    let listed = mcp_tools(&host_tools_of_run(&rig, run));
+    assert!(listed.len() > 4, "the host tools and the runtime's own");
+    assert_eq!(
+        mcp_lists(&copy).last(),
+        Some(&Value::Array(listed.clone())),
+        "the first session's CLI was listed the host's tools in the host's order"
+    );
 
     // A compaction requested while the run waits does nothing until the next input.
     rig.runtime.compact(run).unwrap();
@@ -2440,7 +2554,7 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     assert_eq!(binding_of(&copy)["session_id"], first_session);
     assert!(staged_sessions(&copy).is_empty(), "no session was prepared");
     assert!(stored_checkpoints(&rig, run).is_empty());
-    turn(&rig, &mut events, run, "third question").await;
+    input_held_at_b(&rig, &mut events, run, "third question", sent + 1).await;
     let requests = rig.mock.requests();
     assert_eq!(
         requests.len(),
@@ -2448,6 +2562,7 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
         "B is the one request the input made"
     );
     let b1 = requests[sent].clone();
+    assert_no_result_resent(&b1);
     let second_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     assert_ne!(second_session, first_session);
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
@@ -2478,15 +2593,45 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     assert_eq!(second_calls.len(), 2);
     let raw_before = stored_messages(&rig, run);
     let sent = rig.mock.requests().len();
+    // The second session's CLI was listed the same tools in the same order, from the real MCP
+    // server, and so was its wire; this is read before the boundary replaces its copy.
+    let second_lists = mcp_lists(&copy.join("stage").join(&second_session));
+    assert!(
+        !second_lists.is_empty(),
+        "the second session listed the tools"
+    );
+    for list in &second_lists {
+        assert_eq!(list, &Value::Array(listed.clone()));
+    }
+    assert_eq!(mcp_tools(&host_tools_of_run(&rig, run)), listed);
+    assert_wire_carries(&rig.mock.requests()[sent - 1], &listed);
+    let latest_call = tool_use_ids(&rig.mock.requests()[sent - 1]).pop().unwrap();
+    assert_eq!(
+        Some(&latest_call),
+        second_calls.last(),
+        "the call the host dispatched is the call the wire made"
+    );
+    // The CLI adds its own reminder after the result text; the result is what comes first.
+    let paired = tool_result_texts(&rig.mock.requests()[sent - 1], &latest_call);
+    let [paired] = paired.as_slice() else {
+        panic!("one result for the call: {paired:?}");
+    };
+    assert_eq!(
+        paired.lines().next(),
+        Some("contents of a.txt"),
+        "the result the wire paired with that call"
+    );
 
     rig.runtime.compact(run).unwrap();
     assert_eq!(rig.mock.requests().len(), sent, "no request for a request");
     assert_eq!(binding_of(&copy)["session_id"], second_session);
     assert_eq!(stored_checkpoints(&rig, run).len(), 1, "not yet");
-    turn(&rig, &mut events, run, "fifth question").await;
+    input_held_at_b(&rig, &mut events, run, "fifth question", sent + 1).await;
     let requests = rig.mock.requests();
     assert_eq!(requests.len(), sent + 1, "the second B is the one request");
     let b2 = requests[sent].clone();
+    assert_no_result_resent(&b2);
+    assert_wire_carries(&b2, &listed);
 
     // One more checkpoint, once; the raw history only grew.
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
@@ -2514,7 +2659,6 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     // record only its time of writing is left out: nothing in the fixture knows it. Neither
     // the first heading nor the first revision's body.
     assert_eq!(tool_use_ids(&b2), Vec::<String>::new(), "B carries no call");
-    let latest_call = tool_use_ids(&requests[sent - 1]).pop().unwrap();
     let expected = format!(
         "{GOAL}\n\n[COMPACTION CHECKPOINT {second_checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{latest_call}\" 名前=\"{READ}\" 結果=completed \
@@ -2578,7 +2722,19 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     sdk::wait_retired().await;
     assert_eq!(sdk::live_sessions(), 1);
     assert_eq!(staged_sessions(&copy), std::slice::from_ref(&third_session));
-
+    let third_lists = mcp_lists(&copy.join("stage").join(&third_session));
+    assert!(
+        !third_lists.is_empty(),
+        "the third session listed the tools"
+    );
+    for list in &third_lists {
+        assert_eq!(
+            list,
+            &Value::Array(listed.clone()),
+            "the same tools in the same order across the second boundary"
+        );
+    }
+    assert_eq!(mcp_tools(&host_tools_of_run(&rig, run)), listed);
     // The next normal turn reuses the second B's whole input, and so does the run after a stop.
     turn(&rig, &mut events, run, "the next normal turn").await;
     let requests = rig.mock.requests();
@@ -2591,6 +2747,7 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
         b.prompt_bytes
     );
     assert_eq!(wire_catalog(b), wire_catalog(n));
+    assert_wire_carries(n, &listed);
     assert_eq!(
         wire_catalog(&b1),
         wire_catalog(b),

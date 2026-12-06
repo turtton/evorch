@@ -1055,10 +1055,11 @@ impl RunDir {
         self.0.exists()
     }
 
-    /// Whether the record file is there, without reading it. A failure other than its absence
-    /// is an error, never "no record".
+    /// Whether the record's entry is there, without reading it or following it: a link that
+    /// points nowhere is still the record's entry. A failure other than its absence is an
+    /// error, never "no record".
     pub(super) fn has_record(&self) -> std::io::Result<bool> {
-        match std::fs::metadata(self.0.join(BINDING_FILE)) {
+        match std::fs::symlink_metadata(self.0.join(BINDING_FILE)) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
@@ -2879,6 +2880,23 @@ mod tests {
         let error = position_of(&transcript(&[USER_1, truncated])).unwrap_err();
         assert!(error.contains("line 2"), "{error}");
         assert!(position_of(&transcript(&[r#"{"type":"assistant","uuid":"x"}"#])).is_err());
+    }
+
+    // Given: a run directory with no record, one with a record, and one whose record entry is a
+    //        link that points nowhere
+    // When: each is asked whether it holds a record
+    // Then: only the first holds none; the broken link is still the record's entry
+    #[test]
+    fn a_dangling_link_is_still_the_runs_session_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunDir(dir.path().to_owned());
+        assert!(!run.has_record().unwrap());
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join(BINDING_FILE))
+            .unwrap();
+        assert!(run.has_record().unwrap(), "a dangling link is an entry");
+        std::fs::remove_file(dir.path().join(BINDING_FILE)).unwrap();
+        std::fs::write(dir.path().join(BINDING_FILE), b"{}").unwrap();
+        assert!(run.has_record().unwrap());
     }
 
     fn copy_with(lines: &[&str]) -> tempfile::TempDir {
