@@ -46,6 +46,7 @@ pub trait SummaryBoundaryHost: Send + Sync {
         &self,
         _request: &ChatRequest,
         _before: &[crate::Message],
+        _boundary: &crate::sdk_boundary::SdkBoundary,
     ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
         Ok(None)
     }

@@ -239,6 +239,7 @@ impl ClaudeAgentSdkClient {
             open_batch,
             seal: facts.seal,
             restart_copy: facts.restart_copy,
+            restart: facts.restart,
             provenance: facts.provenance,
         };
         stage(&step, launchable, reservation, taken, Some(summary), proc).await
@@ -261,8 +262,16 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         &self,
         request: &ChatRequest,
         before: &[crate::Message],
+        boundary: &SdkBoundary,
     ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
+        if boundary.run_id() != run_id {
+            return Err(unavailable("the boundary belongs to another run"));
+        }
+        let restart = boundary.facts().iter().find_map(|fact| match fact {
+            BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => Some(fact),
+            _ => None,
+        });
         let step = self.step_of(request, run_id, generation, None);
         if step.system.trim().is_empty() {
             return Ok(None);
@@ -283,6 +292,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             &before,
             &convert::digest(&[&step.system]),
             &convert::catalog_digest(&step.tools),
+            restart,
         )
     }
 }
@@ -298,6 +308,7 @@ struct SummaryFacts<'a> {
     /// A restart with no seal: the run's record is judged for a missing copy or another writer's
     /// version (the only things beside a sealed wait a restart's summary replaces).
     restart_copy: bool,
+    restart: Option<&'a crate::sdk_boundary::RestartFact>,
     provenance: hub::Provenance,
 }
 
@@ -328,6 +339,7 @@ impl<'a> SummaryFacts<'a> {
             checkpoint,
             seal,
             restart_copy: restart.is_some() && seal.is_none(),
+            restart,
             provenance: hub::Provenance {
                 reasons: boundary
                     .kinds()
@@ -337,6 +349,8 @@ impl<'a> SummaryFacts<'a> {
                 old_build: restart.and_then(|fact| fact.old_build.clone()),
                 new_build: restart.and_then(|fact| fact.new_build.clone()),
                 finding: None,
+                old_catalog: None,
+                new_catalog: None,
             },
         })
     }
@@ -1441,6 +1455,8 @@ async fn start_unsent(
         new_build: restart
             .and_then(|fact| fact.new_build.clone())
             .or_else(|| named.and_then(|transition| transition.new_build.clone())),
+        old_catalog: named.and_then(|transition| transition.old_catalog.clone()),
+        new_catalog: named.and_then(|transition| transition.new_catalog.clone()),
         finding: named.and_then(|transition| transition.finding.clone()),
     };
     hub::take_over(
@@ -1556,6 +1572,9 @@ struct Summary<'a> {
     /// The record is a restart's: judged for a missing copy or another writer's version, which
     /// is what this boundary replaces.
     restart_copy: bool,
+    /// The restart's own fact: what it proved about the tool catalog, which a summary of the
+    /// restart may carry.
+    restart: Option<&'a crate::sdk_boundary::RestartFact>,
     /// The kinds of the boundary's facts.
     provenance: hub::Provenance,
 }
@@ -1596,6 +1615,7 @@ async fn stage(
     let before = summary.as_ref().map(|summary| summary.before);
     let seal = summary.as_ref().and_then(|summary| summary.seal);
     let restart_copy = summary.as_ref().is_some_and(|summary| summary.restart_copy);
+    let restart = summary.as_ref().and_then(|summary| summary.restart);
     let mut provenance = summary
         .as_ref()
         .map(|summary| summary.provenance.clone())
@@ -1768,11 +1788,19 @@ async fn stage(
                     &system_digest,
                     &catalog_digest,
                     Replaces::of(seal, restart_copy),
+                    restart,
                 )?;
                 replaced.session_id = id;
                 replaced.catalog_digest = digest;
                 if let Some(finding) = finding {
                     provenance.finding = Some(describe_finding(&finding));
+                    let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
+                    if saved != catalog_digest
+                        && let Some(proven) = proven_catalogs(restart, saved, &catalog_digest)
+                    {
+                        provenance.old_catalog.clone_from(&proven.old_catalog);
+                        provenance.new_catalog.clone_from(&proven.new_catalog);
+                    }
                 }
             }
             guard = held;
@@ -1927,6 +1955,7 @@ fn verify_record(
     system_digest: &str,
     catalog_digest: &str,
     replaces: Replaces<'_>,
+    restart: Option<&crate::sdk_boundary::RestartFact>,
 ) -> Result<Verified, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -1962,9 +1991,11 @@ fn verify_record(
             &[]
         }
         (Replaces::UnreadableCopy, Err(refusal)) => {
+            let proven =
+                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
             finding = Some(
                 refusal
-                    .restart_finding()
+                    .restart_finding(proven)
                     .ok_or_else(|| refused(step, refusal))?,
             );
             &[]
@@ -2016,6 +2047,7 @@ fn restart_finding(
     before: &[&crate::Message],
     system_digest: &str,
     catalog_digest: &str,
+    restart: Option<&crate::sdk_boundary::RestartFact>,
 ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -2034,7 +2066,22 @@ fn restart_finding(
         catalog_digest,
         None,
     )?;
-    Ok(judged.err().and_then(|refusal| refusal.restart_finding()))
+    let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+    Ok(judged
+        .err()
+        .and_then(|refusal| refusal.restart_finding(proven)))
+}
+
+/// The restart's consumed evidence, when it proves why the tool catalog differs: the record's
+/// catalog is the one the old build last sent and the request's is the one the new build sends.
+fn proven_catalogs<'a>(
+    restart: Option<&'a crate::sdk_boundary::RestartFact>,
+    saved: &str,
+    current: &str,
+) -> Option<&'a crate::sdk_boundary::RestartFact> {
+    let fact = restart?;
+    let (old, new) = fact.effective_catalogs()?;
+    (saved == old && current == new).then_some(fact)
 }
 
 /// Judges a run's record against the host conversation and the build now serving it.

@@ -102,6 +102,8 @@ struct Restarted {
     /// The run's binding as the old process left it.
     binding_before: Value,
     boundary_applied: bool,
+    /// Every `tools/list` reply the old process's MCP server had given, when the core went down.
+    old_lists: Vec<Value>,
     /// The host's tools of the request before the restart and of the one after it.
     old_tools: Vec<providers::ToolSpec>,
     new_tools: Vec<providers::ToolSpec>,
@@ -375,6 +377,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         session_before,
         binding_before,
         boundary_applied,
+        old_lists: Vec::new(),
         old_tools: old_input.request.tools.clone(),
         new_tools: candidate_tools,
         reason: "planned",
@@ -1249,6 +1252,7 @@ async fn cold_boot_of(
         "a clean stop is not the run's end: the copy stays"
     );
     // The new process opens the storage the old one closed.
+    let old_lists = mcp_lists(&rig.copy_of(run).expect("the run has a copy"));
     if let Some(edit) = edit_copy {
         edit(&rig.copy_of(run).expect("the run has a copy"));
     }
@@ -1342,6 +1346,7 @@ async fn cold_boot_of(
     Restarted {
         old_tools,
         new_tools,
+        old_lists,
         rig,
         process,
         events,
@@ -1726,7 +1731,14 @@ fn request_texts(request: &Recorded) -> Vec<String> {
 
 /// The host tools as a request's own catalog carries them (the CLI's built-in tools left out).
 fn wire_catalog(request: &Recorded) -> Vec<Value> {
-    let mut tools: Vec<Value> = request.body["tools"]
+    let mut tools = wire_tools(request);
+    tools.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
+    tools
+}
+
+/// The host tools in the order the wire carries them.
+fn wire_tools(request: &Recorded) -> Vec<Value> {
+    request.body["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -1738,9 +1750,7 @@ fn wire_catalog(request: &Recorded) -> Vec<Value> {
                 "inputSchema": tool["input_schema"],
             }))
         })
-        .collect();
-    tools.sort_by_key(|tool| tool["name"].as_str().unwrap().to_owned());
-    tools
+        .collect()
 }
 
 fn started_calls(events: &[event_bus::Event]) -> Vec<String> {
@@ -2650,12 +2660,15 @@ async fn a_consumption_whose_result_was_lost_is_not_granted_again_and_nothing_is
 async fn restart_over_edited_copy(
     edit: &dyn Fn(&std::path::Path),
     compaction: Option<config::CompactionConfig>,
+    changed_read: bool,
+    consume_evidence: bool,
 ) -> Restarted {
-    let rig = Rig::start().await.with_storage();
+    let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
     let cold = Cold {
-        consume_evidence: true,
+        changed_read,
+        consume_evidence,
         edit_copy: Some(edit),
         compaction,
         ..Cold::default()
@@ -2695,7 +2708,7 @@ fn find_transcript(copy: &std::path::Path) -> Option<std::path::PathBuf> {
         }
         None
     }
-    find(&copy.join("config"))
+    find(&copy.join("config").join("projects"))
 }
 
 fn transcript_of(copy: &std::path::Path) -> std::path::PathBuf {
@@ -2743,6 +2756,7 @@ fn assert_notice_not_wire(
 async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, deleted: bool) {
     let run = restarted.run;
     let session_before = restarted.session_before.clone();
+    let old_lists = restarted.old_lists.clone();
     let sent_before = restarted.rig.mock.requests().len();
     assert_eq!(sent_before, 3, "the chat's three requests before the stop");
     let copy = restarted.rig.copy_of(run).expect("the run has a copy");
@@ -2764,6 +2778,7 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
     let new_session = binding["session_id"].as_str().unwrap().to_owned();
     assert_ne!(binding["session_id"], session_before, "a new ID");
     let transition = &binding["transition"];
+    let recorded = transition.clone();
     assert_eq!(transition["method"], "host_summary");
     assert_eq!(transition["replaced"], session_before);
     assert_eq!(transition["checkpoint"], checkpoint);
@@ -2912,8 +2927,64 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
         ],
     );
 
-    // The catalog the new session's CLI listed is the host's, and the wire carries it.
-    assert_eq!(wire_catalog(&b), wire_catalog(&restarted.original));
+    // The tools of the restart (the new build's when the same restart proves another catalog),
+    // from the host's ToolSpecs: the old session's MCP server listed the old ones, the new
+    // session's the new ones, each in the host's order with its descriptions and schemas; the
+    // wire carries them in the order the old wire had, apart from the one schema that changed.
+    let changed = restarted.old_tools != restarted.new_tools;
+    assert_eq!(host_b.request.tools, restarted.new_tools);
+    assert_eq!(old_lists.last(), Some(&mcp_tools(&restarted.old_tools)));
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&restarted.new_tools));
+    }
+    let mut expected_wire = wire_tools(&restarted.original);
+    if changed {
+        let read = expected_wire
+            .iter_mut()
+            .find(|tool| tool["name"] == READ)
+            .expect("read is on the wire");
+        assert_eq!(read["inputSchema"], host_tool_schema());
+        read["inputSchema"] = changed_read_schema();
+    }
+    assert_eq!(wire_tools(&b), expected_wire, "the host's tools, in order");
+    assert_eq!(wire_tools(&continued), expected_wire);
+    let mut wire_names: Vec<&str> = expected_wire
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let mut host_names: Vec<&str> = restarted
+        .new_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    wire_names.sort_unstable();
+    host_names.sort_unstable();
+    assert_eq!(wire_names, host_names);
+    if changed {
+        let digest = sdk::effective_catalog_digest;
+        assert_eq!(
+            transition["old_catalog_digest"],
+            digest(&restarted.old_tools)
+        );
+        assert_eq!(
+            transition["new_catalog_digest"],
+            digest(&restarted.new_tools)
+        );
+        assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
+        assert!(transition["old_catalog"].is_string() && transition["new_catalog"].is_string());
+        assert_ne!(transition["old_catalog"], transition["new_catalog"]);
+    } else {
+        assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+        assert_eq!(
+            transition["old_catalog_digest"],
+            transition["new_catalog_digest"]
+        );
+    }
     let instructions = vec![
         host_b
             .request
@@ -2945,7 +3016,10 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
     restarted.rig.settle().await;
     let stopped = binding_of(&copy);
     assert_eq!(stopped["session_id"], new_session);
-    assert_eq!(stopped["transition"], binding_of(&copy)["transition"]);
+    assert_eq!(
+        stopped["transition"], recorded,
+        "the record kept what B's boundary wrote"
+    );
     assert_eq!(stopped["transition"]["finding"], finding);
     assert_eq!(stopped["transition"]["boundary_id"], boundary_id);
     turn(
@@ -2985,7 +3059,9 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
     if deleted {
         // The thread is deleted while the run lives: its session, tree and copy are released.
         sdk::forget_run(&run.to_string());
-        sdk::wait_retired().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), sdk::wait_retired())
+            .await
+            .expect("the deleted thread's session was not retired");
     } else {
         process.runtime.cancel(run).unwrap();
         process.runtime.wait(run).await.unwrap();
@@ -3013,7 +3089,7 @@ fn original_calls(request: &Recorded) -> Vec<String> {
 // Then: see `assert_summarized_restart`; the finding is the missing copy
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_over_a_lost_copy_continues_on_a_new_session_from_a_host_summary() {
-    let restarted = restart_over_edited_copy(&lose_the_copy, None).await;
+    let restarted = restart_over_edited_copy(&lose_the_copy, None, false, true).await;
     assert_summarized_restart(restarted, "copy_missing", false).await;
 }
 
@@ -3023,7 +3099,7 @@ async fn a_cold_boot_over_a_lost_copy_continues_on_a_new_session_from_a_host_sum
 //       other tests), and the stored calls did not run again
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_continued_after_a_restart_summary_is_released_with_its_deleted_thread() {
-    let restarted = restart_over_edited_copy(&lose_the_copy, None).await;
+    let restarted = restart_over_edited_copy(&lose_the_copy, None, false, true).await;
     assert_summarized_restart(restarted, "copy_missing", true).await;
 }
 
@@ -3038,7 +3114,7 @@ async fn a_restart_summary_does_not_depend_on_the_compaction_setting() {
         max_compactions_per_run: 0,
         ..config::CompactionConfig::default()
     };
-    let restarted = restart_over_edited_copy(&lose_the_copy, Some(disabled)).await;
+    let restarted = restart_over_edited_copy(&lose_the_copy, Some(disabled), false, true).await;
     assert_summarized_restart(restarted, "copy_missing", false).await;
 }
 
@@ -3051,7 +3127,7 @@ async fn a_cold_boot_over_a_record_of_another_sdk_and_node_continues_on_a_new_se
         binding["versions"]["sdk"] = json!("0.0.1-other");
         binding["versions"]["node"] = json!("0.0.1-other");
     });
-    let restarted = restart_over_edited_copy(&edit, None).await;
+    let restarted = restart_over_edited_copy(&edit, None, false, true).await;
     assert_summarized_restart(restarted, "version_difference:sdk,node", false).await;
 }
 
@@ -3063,7 +3139,19 @@ async fn assert_refused_restart(
     reasons: &[&str],
     restore: &dyn Fn(&std::path::Path),
 ) {
-    let mut restarted = restart_over_edited_copy(edit, None).await;
+    assert_refused_restart_on(edit, reasons, restore, false, true).await;
+}
+
+/// [`assert_refused_restart`] for a core whose `read` has another schema (`changed_read`) and
+/// whose startup consumed (or did not consume) the restart's tools evidence.
+async fn assert_refused_restart_on(
+    edit: &dyn Fn(&std::path::Path),
+    reasons: &[&str],
+    restore: &dyn Fn(&std::path::Path),
+    changed_read: bool,
+    consume_evidence: bool,
+) {
+    let mut restarted = restart_over_edited_copy(edit, None, changed_read, consume_evidence).await;
     let run = restarted.run;
     let copy = restarted.rig.copy_of(run).expect("the run has a copy");
     let sent_before = restarted.rig.mock.requests().len();
@@ -3073,8 +3161,22 @@ async fn assert_refused_restart(
         .runtime
         .send_message(run, "after the change".into())
         .unwrap();
-    until_phase(&mut restarted.events, run, AgentRunPhase::Error).await;
+    // A run that was summarized instead goes back to waiting: fail on that, not on a hang.
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        until_phase(&mut restarted.events, run, AgentRunPhase::Error),
+    )
+    .await;
     let seen = reasons_seen.drain_pending_snapshot();
+    assert!(
+        refused.is_ok(),
+        "the run was not refused: {} requests sent, summarized: {}",
+        restarted.rig.mock.requests().len() - sent_before,
+        seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        ))
+    );
     let reason = error_reason(&seen);
     for needle in reasons {
         assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
@@ -3169,6 +3271,119 @@ async fn a_tampered_copy_another_account_and_a_broken_record_are_refused() {
     .await;
 }
 
+// Given: cold boots over a record of another version whose copy is also altered, cannot be read
+//        or listed, or is lost; over records that name no version or no session; and over a
+//        copy of another version for which the copy's own check is not a version one
+// When: each run receives its next input
+// Then: each is refused and none summarized: a version difference does not stand in for the
+//       copy being held to the confirmed position, and a record that names no version is not
+//       "another version"
+#[tokio::test(flavor = "multi_thread")]
+async fn another_version_never_covers_a_copy_that_is_altered_unreadable_or_a_record_left_blank() {
+    use std::os::unix::fs::PermissionsExt;
+    let other = || {
+        version_edit(|binding| {
+            binding["versions"]["sdk"] = json!("0.0.1-other");
+            binding["versions"]["node"] = json!("0.0.1-other");
+        })
+    };
+    let both = |second: Box<dyn Fn(&std::path::Path)>| {
+        let first = other();
+        move |copy: &std::path::Path| {
+            first(copy);
+            second(copy);
+        }
+    };
+    let mode = |path: std::path::PathBuf, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    let cases: Vec<(
+        Box<dyn Fn(&std::path::Path)>,
+        &str,
+        Box<dyn Fn(&std::path::Path)>,
+    )> = vec![
+        (
+            Box::new(|copy| {
+                let path = transcript_of(copy);
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
+            }),
+            "another version or account",
+            Box::new(no_restore),
+        ),
+        (
+            Box::new(move |copy| mode(transcript_of(copy), 0o000)),
+            "another version or account",
+            Box::new(move |copy| {
+                if let Some(path) = find_transcript(copy) {
+                    mode(path, 0o600);
+                }
+            }),
+        ),
+        (
+            Box::new(move |copy| mode(copy.join("config").join("projects"), 0o000)),
+            "another version or account",
+            Box::new(move |copy| {
+                let projects = copy.join("config").join("projects");
+                if projects.exists() {
+                    mode(projects, 0o700);
+                }
+            }),
+        ),
+        (
+            Box::new(lose_the_copy),
+            "another version or account",
+            Box::new(no_restore),
+        ),
+    ];
+    for (damage, reason, restore) in cases {
+        assert_refused_restart(&both(damage), &["Recovery:", reason], &*restore).await;
+    }
+    for field in ["sdk", "claude_code", "node"] {
+        let blank = version_edit(move |binding| binding["versions"][field] = json!(""));
+        assert_refused_restart(&blank, &["Recovery:", "names no SDK"], &no_restore).await;
+    }
+    let no_session = version_edit(|binding| binding["session_id"] = json!(""));
+    assert_refused_restart(&no_session, &["Recovery:", "names no session"], &no_restore).await;
+}
+
+// Given: a cold boot onto another effective `read` schema whose startup consumed the restart's
+//        tools evidence, over a copy of another SDK and Node, and over a lost copy
+// When: the run is activated and continued
+// Then: the one restart that proves the catalog change carries it with the finding: a summary on
+//       a new session with the current catalog, which the new session's MCP server lists and the
+//       wire carries; the record keeps both catalogs' digests and fingerprints (see
+//       `assert_summarized_restart`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proven_catalog_change_beside_a_version_difference_or_lost_copy_is_summarized_with_the_current_catalog()
+ {
+    let edit = version_edit(|binding| {
+        binding["versions"]["sdk"] = json!("0.0.1-other");
+        binding["versions"]["node"] = json!("0.0.1-other");
+    });
+    let restarted = restart_over_edited_copy(&edit, None, true, true).await;
+    assert_summarized_restart(restarted, "version_difference:sdk,node", false).await;
+    let restarted = restart_over_edited_copy(&lose_the_copy, None, true, true).await;
+    assert_summarized_restart(restarted, "copy_missing", false).await;
+}
+
+// Given: the same restarts onto another `read` schema without the consumed evidence, and one
+//        over another account
+// When: each run receives its next input
+// Then: each is refused and none summarized: the catalog difference is explained by nothing, or
+//       the record is of another account
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unproven_catalog_change_or_another_account_beside_a_version_difference_is_refused() {
+    let other = version_edit(|binding| binding["versions"]["sdk"] = json!("0.0.1-other"));
+    assert_refused_restart_on(&other, &["Recovery:"], &no_restore, true, false).await;
+    assert_refused_restart_on(&lose_the_copy, &["Recovery:"], &no_restore, true, false).await;
+    let account = version_edit(|binding| {
+        binding["versions"]["sdk"] = json!("0.0.1-other");
+        binding["account"] = json!("another-account");
+    });
+    assert_refused_restart_on(&account, &["Recovery:", "account"], &no_restore, true, true).await;
+}
+
 // Given: a cold boot over a record whose only difference is the frame protocol it was written
 //        under
 // When: the run is activated and continued
@@ -3176,7 +3391,7 @@ async fn a_tampered_copy_another_account_and_a_broken_record_are_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_protocol_only_difference_resumes_the_same_session_after_a_restart() {
     let edit = version_edit(|binding| binding["versions"]["protocol"] = json!(6));
-    let mut restarted = restart_over_edited_copy(&edit, None).await;
+    let mut restarted = restart_over_edited_copy(&edit, None, false, true).await;
     let run = restarted.run;
     let copy = restarted.rig.copy_of(run).unwrap();
     let session = restarted.session_before.clone();

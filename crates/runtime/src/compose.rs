@@ -1928,7 +1928,7 @@ impl AgentModel for RoutedModel {
         let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(None);
         };
-        host.restart_summary_finding(&chat, request.before)
+        host.restart_summary_finding(&chat, request.before, request.boundary)
             .await
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
     }

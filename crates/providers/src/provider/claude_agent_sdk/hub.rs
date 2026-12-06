@@ -634,6 +634,10 @@ pub(super) struct Provenance {
     pub new_build: Option<String>,
     /// What a restart found that only a host summary could carry (see `Transition::finding`).
     pub finding: Option<String>,
+    /// The fingerprints of the tool catalogs the same restart proved different, when it did
+    /// (the digests of both sessions are in the record either way).
+    pub old_catalog: Option<String>,
+    pub new_catalog: Option<String>,
 }
 
 /// What the staging stopped: the session whose place the candidate takes, as far as it is known.
@@ -701,8 +705,8 @@ pub(super) fn take_over(
         reasons: provenance.reasons.clone(),
         old_build: provenance.old_build.clone(),
         new_build: provenance.new_build.clone(),
-        old_catalog: None,
-        new_catalog: None,
+        old_catalog: provenance.old_catalog.clone(),
+        new_catalog: provenance.new_catalog.clone(),
         old_catalog_digest: replaced.catalog_digest.clone().unwrap_or_default(),
         new_catalog_digest: session.identity.catalog_digest.clone(),
         session_id: session_id.clone(),
