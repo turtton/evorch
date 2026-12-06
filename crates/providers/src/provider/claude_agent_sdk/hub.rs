@@ -259,6 +259,10 @@ pub(super) struct RunSession {
     /// which is all a refused request of the turn is checked against. `None` when the turn is not
     /// fully recorded (it carries input the host cannot state back from the copy).
     pub turn: Option<super::store::OpenTurn>,
+    /// The session was launched by this process from nothing (`Launch::Fresh`): its copy held
+    /// nothing before the first request of the run, which no record or restore can say of a
+    /// session that was resumed.
+    pub started_empty: bool,
     /// The response ending the last step, until its position is confirmed.
     pub confirmed: Option<(String, Vec<String>)>,
     /// The latest boundary the session was continued through; every save of the binding keeps it.
@@ -274,6 +278,16 @@ pub(super) struct RunSession {
 }
 
 impl RunSession {
+    /// The position the copy holds when a new turn begins: the one the last completed turn
+    /// confirmed, or the empty one for a session this process started from nothing that has not
+    /// taken a request yet. A session without either (a restored one with no position) has none.
+    pub(super) fn turn_base(&self) -> Option<SdkPosition> {
+        self.sdk.clone().or_else(|| {
+            (self.started_empty && self.history.is_empty() && self.turns == 0)
+                .then(super::store::empty_position)
+        })
+    }
+
     pub(super) fn new(
         bridge: BridgeSession,
         work: WorkDir,
@@ -293,6 +307,7 @@ impl RunSession {
             turns: 0,
             sdk: None,
             turn: None,
+            started_empty: false,
             confirmed: None,
             transition: None,
             unsent: None,

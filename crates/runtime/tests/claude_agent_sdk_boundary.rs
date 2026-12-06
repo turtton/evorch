@@ -1342,3 +1342,10 @@ async fn host_role_chain_member_summary_is_refused_when_an_earlier_step_of_the_t
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_on_the_first_batch_of_a_new_session_continues_on_a_host_summary()
+ {
+    boundary_member_summary::product_member_summary_after_429_on_the_first_batch_of_a_new_session()
+        .await;
+}

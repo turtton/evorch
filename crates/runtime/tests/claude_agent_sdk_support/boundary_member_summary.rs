@@ -129,11 +129,15 @@ async fn member_rig(members: Members<'_>) -> (Rig, tempfile::TempDir) {
     (rig, presets)
 }
 fn chain_chat(rig: &Rig, name: &str) -> RunId {
+    chain_chat_with(rig, name, GOAL)
+}
+
+fn chain_chat_with(rig: &Rig, name: &str, goal: &str) -> RunId {
     rig.runtime
         .delegate_chat(
             name,
             runtime::Role::Worker,
-            GOAL.to_owned(),
+            goal.to_owned(),
             runtime::RunConfig {
                 conversation: true,
                 interactive: true,
@@ -223,8 +227,18 @@ fn boundary_notices(events: &[event_bus::Event]) -> Vec<String> {
 /// B's input as the fixture alone writes it: the run's goal, the host checkpoint with the one
 /// completed result the history holds, and the latest input.
 fn expected_b(checkpoint_id: &str, call_id: &str, position: usize, latest: &str) -> String {
+    expected_b_for(GOAL, checkpoint_id, call_id, position, latest)
+}
+
+fn expected_b_for(
+    goal: &str,
+    checkpoint_id: &str,
+    call_id: &str,
+    position: usize,
+    latest: &str,
+) -> String {
     format!(
-        "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+        "{goal}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
          対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
          > contents of a.txt\n\n\n{latest}"
@@ -1134,4 +1148,93 @@ async fn next_settled_phase(events: &mut event_bus::EventReceiver, run: RunId) -
             return *to;
         }
     }
+}
+
+/// The run's first request asks for a tool and the request that carries the result back is
+/// refused with a 429: no turn of the session was ever completed, so the host's own records of
+/// what it sent and received (from the empty copy of a session it started from nothing) are what
+/// the copy is checked against. The run continues on the next member from a host summary, the
+/// call is not run again, and the next member's follow-ups reuse its prefix.
+pub async fn product_member_summary_after_429_on_the_first_batch_of_a_new_session() {
+    let (rig, _presets) = member_rig(TWO).await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let read_it = format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#);
+    // The first request (a call) is answered, the second (the result's) is refused.
+    rig.mock.rate_limit_response(2);
+    let run = chain_chat_with(&rig, "sdk-member-summary-first-batch", &read_it);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "the call, the refused result, B on the next member and the result of B's call"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.model.as_str())
+            .collect::<Vec<_>>(),
+        [MODEL, MODEL, OPUS, OPUS]
+    );
+    let b = &requests[2];
+    assert_eq!(
+        b.message_count, 1,
+        "B is the one input of a session that holds nothing"
+    );
+    let raw = stored_messages(&rig, run);
+    let call_ids = stored_call_ids(&raw);
+    assert_eq!(call_ids.len(), 2, "the first call and the one B asks for");
+    let checkpoint_id = format!("ckpt-{run}-0");
+    assert_eq!(
+        host_texts(b),
+        [format!(
+            "{read_it}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+             ### 1/1 呼出し=\"{}\" 名前=\"{READ}\" 結果=completed \
+             対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={})\n\
+             > contents of a.txt\n",
+            call_ids[0],
+            result_position(&raw)
+        )],
+        "the goal is the latest input: no input follows the checkpoint"
+    );
+    assert_eq!(tool_pairs(&requests[1]), [fixture_pair(&call_ids[0])]);
+    assert!(tool_pairs(b).is_empty(), "B holds no call of the old copy");
+    assert_eq!(tool_pairs(&requests[3]), [fixture_pair(&call_ids[1])]);
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&seen), call_ids, "each call ran once");
+    assert_eq!(rig.executed.count(), 2);
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1, "one summary");
+    let copy = rig.copy_of(run).unwrap();
+    let binding = binding_of(&copy);
+    assert_eq!(binding["model"], OPUS);
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(
+        binding["transition"]["reasons"],
+        json!(["compaction", "member"])
+    );
+    assert_eq!(binding["transition"]["checkpoint"], checkpoint_id);
+
+    // F and N on the next member: N reuses F's input.
+    let f_ordinal = rig.mock.requests().len();
+    turn(&rig, &mut events, run, "F follow-up on the next member").await;
+    turn(&rig, &mut events, run, "N the next normal turn").await;
+    let requests = rig.mock.requests();
+    let (f, n) = (&requests[f_ordinal], &requests[f_ordinal + 1]);
+    assert_eq!((f.model.as_str(), n.model.as_str()), (OPUS, OPUS));
+    assert_eq!(prefix_broken(f, n), None);
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= f.prompt_bytes,
+        "N reused {} of F's {} bytes",
+        n.cached_bytes,
+        f.prompt_bytes
+    );
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
 }

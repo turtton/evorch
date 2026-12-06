@@ -1319,6 +1319,14 @@ pub(super) enum Unexplained {
     Result,
     #[error("an input that is not the one the refused request carried")]
     AttemptDiffers,
+    #[error("an entry whose type or required field is damaged")]
+    Malformed,
+}
+
+/// The position of a copy that holds nothing: what a session the host started from nothing has
+/// until its first request is written.
+pub(super) fn empty_position() -> SdkPosition {
+    position_of("").unwrap_or_default()
 }
 
 /// An entry of the copy after the confirmed position, as far as the host can state it.
@@ -1327,76 +1335,123 @@ enum Seen {
     ApiError,
 }
 
+/// The text blocks of a tool result's content. The content must be there, and be a string or
+/// blocks that are text with a text: a result whose shape cannot be read is not the host's.
 fn result_texts(content: &serde_json::Value) -> Result<Vec<String>, Unexplained> {
     match content {
-        serde_json::Value::Null => Ok(Vec::new()),
         serde_json::Value::String(text) => Ok(vec![text.clone()]),
         serde_json::Value::Array(blocks) => blocks
             .iter()
-            .map(
-                |block| match (block["type"].as_str(), block["text"].as_str()) {
-                    (Some("text"), Some(text)) => Ok(text.to_owned()),
-                    _ => Err(Unexplained::Input),
-                },
-            )
+            .map(|block| match block["type"].as_str() {
+                Some("text") => block["text"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(Unexplained::Malformed),
+                Some(_) => Err(Unexplained::Input),
+                None => Err(Unexplained::Malformed),
+            })
             .collect(),
-        _ => Err(Unexplained::Input),
+        _ => Err(Unexplained::Malformed),
     }
 }
 
+/// `is_error` of a tool result: absent is false, anything but a boolean is a damaged entry.
+fn is_error_of(block: &serde_json::Value) -> Result<bool, Unexplained> {
+    match block.get("is_error") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(Unexplained::Malformed),
+    }
+}
+
+/// The blocks of a user entry. Types and required fields are checked first (a block that names
+/// no kind, a text that is not text, a result without a call ID or with an `is_error` that is not
+/// a boolean is damaged, and is not read as something that happens to compare equal); only then
+/// is a string content, which the CLI writes for a plain input, read as the one text block.
 fn user_blocks(content: &serde_json::Value) -> Result<Vec<Sent>, Unexplained> {
     if let Some(text) = content.as_str() {
         return Ok(vec![Sent::Text(text.to_owned())]);
     }
-    let blocks = content.as_array().filter(|blocks| !blocks.is_empty());
+    let blocks = content.as_array().ok_or(Unexplained::Malformed)?;
+    if blocks.is_empty() {
+        return Err(Unexplained::Input);
+    }
     blocks
-        .ok_or(Unexplained::Input)?
         .iter()
         .map(|block| match block["type"].as_str() {
-            Some("text") => Ok(Sent::Text(
-                block["text"].as_str().unwrap_or_default().to_owned(),
-            )),
+            Some("text") => block["text"]
+                .as_str()
+                .map(|text| Sent::Text(text.to_owned()))
+                .ok_or(Unexplained::Malformed),
             Some("tool_result") => Ok(Sent::Result {
-                call_id: block["tool_use_id"].as_str().unwrap_or_default().to_owned(),
-                is_error: block["is_error"] == true,
+                call_id: block["tool_use_id"]
+                    .as_str()
+                    .ok_or(Unexplained::Malformed)?
+                    .to_owned(),
+                is_error: is_error_of(block)?,
                 text: result_texts(&block["content"])?,
             }),
-            _ => Err(Unexplained::Input),
+            Some(_) => Err(Unexplained::Input),
+            None => Err(Unexplained::Malformed),
         })
         .collect()
 }
 
+/// The CLI's record of an API error: an assistant entry with a message whose content is text
+/// blocks with a text. Anything the record is not required to have is damage; a block of another
+/// kind is an answer of the model.
+fn api_error_ok(message: &serde_json::Value) -> Result<(), Unexplained> {
+    let blocks = message["content"]
+        .as_array()
+        .filter(|blocks| !blocks.is_empty())
+        .ok_or(Unexplained::Malformed)?;
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") if block["text"].is_string() => {}
+            Some("text") | None => return Err(Unexplained::Malformed),
+            Some(_) => return Err(Unexplained::ModelOutput),
+        }
+    }
+    Ok(())
+}
+
 /// The entries of the copy after the confirmed position. The lines of one assistant message are
 /// one entry, and consecutive user entries are one (the CLI may write the results of a batch as
-/// one entry or as several).
+/// one entry or as several). Each entry is validated (a message that is an object, an
+/// `isApiErrorMessage` that is a boolean, an assistant message with an ID and blocks that name
+/// their kind) before it is normalized into what the host states.
 fn seen_entries(tail: &[(usize, serde_json::Value)]) -> Result<Vec<Seen>, Unexplained> {
     let mut out: Vec<Seen> = Vec::new();
     for (_, entry) in tail {
         let message = &entry["message"];
+        if !message.is_object() {
+            return Err(Unexplained::Malformed);
+        }
         if entry["type"] == "assistant" {
-            let blocks: Vec<&serde_json::Value> = message["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .collect();
-            if entry["isApiErrorMessage"] == true {
-                if blocks.iter().any(|block| block["type"] != "text") {
-                    return Err(Unexplained::ModelOutput);
-                }
+            let api_error = match entry.get("isApiErrorMessage") {
+                None => false,
+                Some(serde_json::Value::Bool(flag)) => *flag,
+                Some(_) => return Err(Unexplained::Malformed),
+            };
+            if api_error {
+                api_error_ok(message)?;
                 out.push(Seen::ApiError);
                 continue;
             }
-            let id = message["id"].as_str().ok_or(Unexplained::ModelOutput)?;
-            let keys = blocks
+            let id = message["id"].as_str().ok_or(Unexplained::Malformed)?;
+            let keys = message["content"]
+                .as_array()
+                .ok_or(Unexplained::Malformed)?
                 .iter()
-                .filter_map(|block| super::convert::block_key(block));
+                .map(|block| super::convert::strict_block_key(block).ok_or(Unexplained::Malformed))
+                .collect::<Result<Vec<_>, _>>()?;
             match out.last_mut() {
                 Some(Seen::Entry(Logged::Assistant { id: last, blocks })) if last == id => {
                     blocks.extend(keys);
                 }
                 _ => out.push(Seen::Entry(Logged::Assistant {
                     id: id.to_owned(),
-                    blocks: keys.collect(),
+                    blocks: keys,
                 })),
             }
         } else {
@@ -3875,5 +3930,125 @@ mod tests {
             check_refused_copy(blocked.path(), "s", &baseline, &logged, &attempt),
             Err(RefusedCopyFault::Missing | RefusedCopyFault::Unreadable(_))
         ));
+    }
+
+    // Given: copy entries whose type or a required field is damaged, in a way that would still
+    //        compare equal to a sound entry once normalized
+    // When: they are checked as the refused request's input, its refusal or a step of the turn
+    // Then: each is refused as damaged, not read as the sound entry it resembles
+    #[test]
+    fn a_damaged_entry_is_refused_before_it_is_normalized() {
+        let (logged, attempt) = open_batch();
+        let turn = [TURN_INPUT, CALL_1];
+        let with = |extra: &[&str]| -> Vec<String> {
+            turn.iter()
+                .chain(extra)
+                .map(|line| (*line).to_owned())
+                .collect()
+        };
+        let run = |lines: &[String]| {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            check(&lines, &logged, &attempt)
+        };
+        let damaged = Err(RefusedCopyFault::Unexplained(Unexplained::Malformed));
+        // `is_error` that is not a boolean reads as false when defaulted.
+        for flag in ["\"false\"", "0", "null", "[]"] {
+            let line = RESULT_1.replace(
+                "\"tool_use_id\":\"call-1\"",
+                &format!("\"tool_use_id\":\"call-1\",\"is_error\":{flag}"),
+            );
+            assert_eq!(run(&with(&[&line])), damaged, "is_error {flag}");
+        }
+        // A result with no call ID, a content that is neither text nor blocks, a text block with
+        // no text, a block with no kind.
+        let no_id = RESULT_1.replace("\"tool_use_id\":\"call-1\",", "");
+        let no_content =
+            RESULT_1.replace(",\"content\":[{\"type\":\"text\",\"text\":\"out\"}]", "");
+        let number_content = RESULT_1.replace("[{\"type\":\"text\",\"text\":\"out\"}]", "7");
+        let no_text = RESULT_1.replace(",\"text\":\"out\"", "");
+        let no_kind =
+            RESULT_1.replace("{\"type\":\"text\",\"text\":\"out\"}", "{\"text\":\"out\"}");
+        for line in [&no_id, &no_content, &number_content, &no_text, &no_kind] {
+            assert_eq!(run(&with(&[line])), damaged, "{line}");
+        }
+        // The refusal record without a message, with content that is not text, with a flag that
+        // is not a boolean.
+        let no_message = r#"{"type":"assistant","uuid":"a9","isApiErrorMessage":true}"#;
+        let no_blocks = API_ERROR.replace(
+            "\"content\":[{\"type\":\"text\",\"text\":\"API Error: 429\"}]",
+            "\"content\":[]",
+        );
+        let no_error_text = API_ERROR.replace(",\"text\":\"API Error: 429\"", "");
+        let flag_text = API_ERROR.replace(
+            "\"isApiErrorMessage\":true",
+            "\"isApiErrorMessage\":\"true\"",
+        );
+        for line in [no_message, &no_blocks, &no_error_text, &flag_text] {
+            assert_eq!(run(&with(&[RESULT_1, line])), damaged, "{line}");
+        }
+        // An entry with no message, or whose message is not an object.
+        let user_no_message = r#"{"type":"user","uuid":"u9"}"#;
+        let user_text_message = r#"{"type":"user","uuid":"u9","message":"x"}"#;
+        for line in [user_no_message, user_text_message] {
+            assert_eq!(run(&with(&[line])), damaged, "{line}");
+        }
+        // An assistant step of the turn with no ID, with no content, with a block of no kind.
+        let no_msg_id = CALL_1.replace("\"id\":\"msg_3\",", "");
+        let no_content_blocks = CALL_1.replace(
+            "\"content\":[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}]",
+            "\"content\":\"x\"",
+        );
+        let no_block_kind = CALL_1.replace("\"type\":\"tool_use\",", "");
+        for line in [&no_msg_id, &no_content_blocks, &no_block_kind] {
+            let lines = [TURN_INPUT, line.as_str(), RESULT_1];
+            assert_eq!(check(&lines, &logged, &attempt), damaged, "{line}");
+        }
+    }
+
+    // Given: a step of the open turn that carries a thinking block, and a copy that holds the
+    //        same thinking text under another signature
+    // When: the copy is checked against what the host received
+    // Then: it is refused (the signature is opaque provider state the model is shown again)
+    #[test]
+    fn a_thinking_blocks_signature_is_part_of_what_the_host_received() {
+        const THINKING_CALL: &str = r#"{"type":"assistant","uuid":"a4","message":{"id":"msg_3","role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig-1"}]}}"#;
+        let logged = vec![
+            Logged::User(vec![s_text("read it")]),
+            Logged::Assistant {
+                id: "msg_3".to_owned(),
+                blocks: vec![
+                    "thinking:hmm|sig-1".to_owned(),
+                    "tool_use:{\"id\":\"call-1\",\"input\":{\"path\":\"a\"},\"name\":\"read\"}"
+                        .to_owned(),
+                ],
+            },
+        ];
+        let attempt = vec![s_result("call-1", &["out"], false)];
+        let tool_use_line = r#"{"type":"assistant","uuid":"a5","message":{"id":"msg_3","role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"read","input":{"path":"a"}}]}}"#;
+        let sound = [TURN_INPUT, THINKING_CALL, tool_use_line, RESULT_1];
+        assert_eq!(check(&sound, &logged, &attempt), Ok(RefusedCopy::Refusal));
+        let resigned = THINKING_CALL.replace("sig-1", "sig-2");
+        let unsigned = THINKING_CALL.replace(",\"signature\":\"sig-1\"", "");
+        let bad_signature = THINKING_CALL.replace("\"sig-1\"", "7");
+        for line in [&resigned, &unsigned, &bad_signature] {
+            let lines = [TURN_INPUT, line.as_str(), tool_use_line, RESULT_1];
+            let verdict = check(&lines, &logged, &attempt);
+            assert!(
+                matches!(
+                    verdict,
+                    Err(RefusedCopyFault::TurnDiffers { index: 1 })
+                        | Err(RefusedCopyFault::Unexplained(Unexplained::Malformed))
+                ),
+                "{line}: {verdict:?}"
+            );
+        }
+        assert_eq!(
+            check(
+                &[TURN_INPUT, resigned.as_str(), tool_use_line, RESULT_1],
+                &logged,
+                &attempt
+            ),
+            Err(RefusedCopyFault::TurnDiffers { index: 1 })
+        );
     }
 }

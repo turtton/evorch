@@ -66,6 +66,21 @@ pub(super) fn block_key(block: &Value) -> Option<String> {
     }
 }
 
+/// [`block_key`] plus what an assistant entry of the copy must also hold that the key leaves out: a
+/// thinking block's signature, which is opaque provider state the model is shown again. `None` for a
+/// block that names no kind, or whose signature is not text.
+pub(super) fn strict_block_key(block: &Value) -> Option<String> {
+    let key = block_key(block)?;
+    if block["type"] != "thinking" {
+        return Some(key);
+    }
+    let signature = match block.get("signature") {
+        None => "",
+        Some(signature) => signature.as_str()?,
+    };
+    Some(format!("{key}|{signature}"))
+}
+
 pub(super) fn system_text(messages: &[Message]) -> String {
     messages
         .iter()

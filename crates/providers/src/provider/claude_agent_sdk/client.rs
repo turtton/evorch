@@ -1041,7 +1041,11 @@ async fn run_step(
         .contents
         .push(convert::content_digest(&done.response.message));
     session.pending = done.calls;
-    session.turn = ground.answered(done.confirmed.as_ref(), session.pending.is_empty());
+    session.turn = ground.answered(
+        done.confirmed.as_ref(),
+        done.strict,
+        session.pending.is_empty(),
+    );
     session.confirmed = done.confirmed;
     session.started = None;
     Ok((session, done.response, first_request))
@@ -1185,7 +1189,7 @@ impl RefusalGround {
                 turn: session
                     .pending
                     .is_empty()
-                    .then(|| session.sdk.clone())
+                    .then(|| session.turn_base())
                     .flatten()
                     .map(|base| store::OpenTurn {
                         base,
@@ -1202,15 +1206,17 @@ impl RefusalGround {
     fn answered(
         self,
         confirmed: Option<&(String, Vec<String>)>,
+        strict: Vec<String>,
         turn_over: bool,
     ) -> Option<store::OpenTurn> {
         if turn_over {
             return None;
         }
         let (mut turn, attempt) = self.turn.zip(self.attempt)?;
-        let (id, blocks) = confirmed?.clone();
+        let (id, _) = confirmed?.clone();
         turn.entries.push(store::Logged::User(attempt));
-        turn.entries.push(store::Logged::Assistant { id, blocks });
+        turn.entries
+            .push(store::Logged::Assistant { id, blocks: strict });
         Some(turn)
     }
 
@@ -2445,7 +2451,7 @@ async fn launch_session(
     config.config_dir = Some(run_dir.config_dir());
     let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
     discard.started();
-    let session = RunSession::new(
+    let mut session = RunSession::new(
         bridge,
         work,
         run_dir,
@@ -2461,6 +2467,7 @@ async fn launch_session(
             generation: step.generation.clone(),
         },
     );
+    session.started_empty = matches!(launch, Launch::Fresh);
     Ok(Box::new(match launch {
         Launch::Candidate(..) => session.staged_for(own_dir),
         Launch::Resume { home: Some(_), .. } => session.staged_for(own_dir).adopted(),
@@ -2512,6 +2519,10 @@ struct Done {
     /// copy must hold in full before the position is confirmed (while a tool batch is open the
     /// position is only held in memory, see `RunSession::open_sdk`).
     confirmed: Option<(String, Vec<String>)>,
+    /// The key of each block of that response with everything an assistant entry of the copy
+    /// must also hold (a thinking block's signature), for the host's record of an open turn.
+    /// Empty when the step ended the turn.
+    strict: Vec<String>,
 }
 
 /// Reads frames until the host has what it asked for: the finished assistant
@@ -2577,6 +2588,10 @@ async fn pump(
                             message_id,
                             content.iter().filter_map(convert::block_key).collect(),
                         )),
+                        strict: content
+                            .iter()
+                            .filter_map(convert::strict_block_key)
+                            .collect(),
                     });
                 }
                 finished_message = Some((
@@ -2634,6 +2649,7 @@ async fn pump(
                         response: step.response,
                         calls: step.calls,
                         confirmed: finished_message.take(),
+                        strict: Vec::new(),
                     })
                     .ok_or_else(|| unavailable("the turn ended without a response").into());
             }
