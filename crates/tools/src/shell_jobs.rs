@@ -47,7 +47,11 @@ pub struct ShellJobResult {
 pub struct ShellJobSnapshot {
     pub identity: ShellJobIdentity,
     pub owner_run: String,
+    pub thread: Option<String>,
+    pub handle: String,
     pub call_id: Option<String>,
+    /// Eligible for the live job catalog, not an ordinary synchronous shell call.
+    pub visible: bool,
     pub state: ShellJobState,
     pub exit_code: Option<i32>,
     pub observed: bool,

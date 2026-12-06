@@ -451,20 +451,25 @@ fn stored() -> (
     Arc<EventBus>,
     AgentRuntime,
 ) {
+    let bus = Arc::new(EventBus::new(128));
+    let executor = Arc::new(tools::ToolExecutor::new(bus.clone()));
+    let (dir, store, runtime) = stored_with_executor(&bus, executor);
+    (dir, store, bus, runtime)
+}
+
+fn stored_with_executor(
+    bus: &Arc<EventBus>,
+    executor: Arc<tools::ToolExecutor>,
+) -> (tempfile::TempDir, storage::Storage, AgentRuntime) {
     let dir = tempfile::tempdir().unwrap();
     let config = storage::StorageConfig {
         db_path: dir.path().join("host.db"),
         ..Default::default()
     };
     let store = storage::Storage::open(config.clone()).unwrap();
-    let bus = Arc::new(EventBus::new(128));
-    let runtime = AgentRuntime::new(
-        bus.clone(),
-        Arc::new(tools::ToolExecutor::new(bus.clone())),
-        Arc::new(NoModel),
-    )
-    .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
-    (dir, store, bus, runtime)
+    let runtime = AgentRuntime::new(bus.clone(), executor, Arc::new(NoModel))
+        .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    (dir, store, runtime)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1761,13 +1766,39 @@ fn activity_fixture_with_limits(
         .build()
         .unwrap();
     let (dir, store, bus, runtime) = stored();
-    for (thread, run) in [("thread", "run"), ("other-thread", "other-run")] {
+    seed_run_models(
+        &store,
+        dir.path(),
+        [("thread", "run"), ("other-thread", "other-run")],
+    );
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(2000));
+    let clock = now.clone();
+    let p = Projection::with_activity_clock(
+        runtime,
+        rt.handle(),
+        limits,
+        None,
+        Arc::new(move || std::time::Duration::from_millis(clock.load(Ordering::Relaxed))),
+    );
+    p.configure_projects(
+        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    (rt, dir, store, p, now, bus)
+}
+fn seed_run_models(
+    store: &storage::Storage,
+    project_root: &std::path::Path,
+    runs: impl IntoIterator<Item = (&'static str, &'static str)>,
+) {
+    for (thread, run) in runs {
         store
             .handle()
             .upsert_threads_host(&[storage::threads::ThreadUpsert {
                 thread_id: thread.into(),
                 project_id: Some("project".into()),
-                project_root: Some(dir.path().to_string_lossy().into_owned()),
+                project_root: Some(project_root.to_string_lossy().into_owned()),
                 root_run_id: Some(run.into()),
                 ..Default::default()
             }])
@@ -1789,21 +1820,6 @@ fn activity_fixture_with_limits(
             })
             .unwrap();
     }
-    let now = Arc::new(std::sync::atomic::AtomicU64::new(2000));
-    let clock = now.clone();
-    let p = Projection::with_activity_clock(
-        runtime,
-        rt.handle(),
-        limits,
-        None,
-        Arc::new(move || std::time::Duration::from_millis(clock.load(Ordering::Relaxed))),
-    );
-    p.configure_projects(
-        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
-        Default::default(),
-    )
-    .unwrap();
-    (rt, dir, store, p, now, bus)
 }
 fn activity_start(call: &str, name: &str, input: serde_json::Value) -> Event {
     activity_at(
@@ -2387,7 +2403,9 @@ fn shell_snapshot_query_scope_and_lag_share_the_publication_boundary() {
     assert!(
         matches!(p.query(&query).unwrap(), QueryReply::Execution(ExecutionReply::ShellOutput(output)) if output.chunk == "a tail")
     );
+    let queued_before_invalidation = shell_output_event(6, "queued old output", "running");
     p.invalidate(); // same clearing path used for bus lag
+    p.observe_shell(queued_before_invalidation, now);
     assert_eq!(p.query(&query).unwrap_err().code, ErrorCode::NotFound);
     assert!(
         !p.subscribe_with_snapshot(&all(None))
@@ -2400,6 +2418,104 @@ fn shell_snapshot_query_scope_and_lag_share_the_publication_boundary() {
             .any(|i| matches!(i, SnapshotItem::ShellJob(_)))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_snapshot_restores_a_silent_job_but_not_a_terminal_job_after_invalidation() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::execution::shell::ShellJobState;
+
+    let bus = Arc::new(EventBus::new(128));
+    let mut executor = tools::ToolExecutor::new(bus.clone());
+    executor
+        .register(Arc::new(tools::tools::Shell::new(Arc::new(
+            sandbox::DirectSandbox::new_unchecked(),
+        ))))
+        .unwrap();
+    let executor = Arc::new(executor);
+    let (dir, store, runtime) = stored_with_executor(&bus, executor.clone());
+    seed_run_models(
+        &store,
+        dir.path(),
+        [("thread", "run-1"), ("other-thread", "run-2")],
+    );
+    let p = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    p.configure_projects(
+        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    let ctx = tools::ToolExecutionContext {
+        run_id: "run-1".into(),
+        thread_id: Some("thread".into()),
+        ..Default::default()
+    };
+    let shell = |call, args| executor.execute(&ctx, "shell", call, args);
+    let start = || json!({"command": "IFS= read -r line", "yield_ms": 0});
+    let send_line =
+        |job| json!({"action": "stdin", "job_id": job, "input": "done\n", "yield_ms": 0});
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+
+    let old = shell("old", start()).await.unwrap().detail.unwrap();
+    let old = &old["shell_job"];
+    let live = shell("live", start()).await.unwrap().detail.unwrap();
+    let live = &live["shell_job"];
+    shell("finish-old", send_line(&old["job_id"]))
+        .await
+        .unwrap();
+
+    let mut saw_old_terminal = false;
+    let mut saw_live_running = false;
+    while !saw_old_terminal || !saw_live_running {
+        if let UiEvent::Execution(ExecutionEvent::ShellJobChanged { job }) =
+            sub.recv().await.unwrap().event
+        {
+            saw_old_terminal |=
+                job.job_uid == old["job_uid"] && job.state == ShellJobState::Completed;
+            saw_live_running |=
+                job.job_uid == live["job_uid"] && job.state == ShellJobState::Running;
+        }
+    }
+
+    let previous = sub.started.high_water;
+    p.invalidate_for(&InvalidateReason::BusLagged { dropped: 1 });
+    let restored = p.subscribe_with_snapshot(&all(Some(previous))).unwrap();
+    assert_ne!(restored.started.high_water.core_epoch, previous.core_epoch);
+    let items = restored.started.initial_page.unwrap().items;
+    let jobs: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            SnapshotItem::ShellJob(job) => Some(job),
+            _ => None,
+        })
+        .collect();
+    let [job] = jobs.as_slice() else {
+        panic!("expected only the live job after invalidation: {jobs:?}");
+    };
+    assert_eq!(job.job_uid, live["job_uid"]);
+    assert_eq!(job.handle, live["job_id"]);
+    assert_eq!(job.run.as_str(), "run-1");
+    assert_eq!(job.thread.as_str(), "thread");
+    assert_eq!(job.state, ShellJobState::Running);
+
+    // Until now the child has had no input to release it and emits no output.
+    // Release and reap it only after observing the replacement cut.
+    shell("finish-live", send_line(&live["job_id"]))
+        .await
+        .unwrap();
+    let identity = executor
+        .shell_job_snapshots(&ctx.run_id)
+        .into_iter()
+        .find(|job| job.identity.id() == live["job_uid"])
+        .unwrap()
+        .identity;
+    executor.wait_shell_job_terminal(&identity).await.unwrap();
+}
+
 fn shell_output_for(uid: &str, status: &str) -> Event {
     Event::new(event_bus::ToolEvent::ShellJobOutput {
         run_id: Some("run".into()),

@@ -117,7 +117,10 @@ impl Job {
                 teardown: Arc::clone(&self.teardown),
             },
             owner_run: self.owner.clone(),
+            thread: self.thread.clone(),
+            handle: self.handle.clone(),
             call_id: self.call_id.clone(),
+            visible: state.exposed || (self.stream_output && !state.output.text.is_empty()),
             state: if state.completion.is_some() {
                 ShellJobState::Terminal
             } else {

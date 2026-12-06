@@ -97,7 +97,7 @@ async fn admission_uses_typed_yield_or_output_not_synchronous_result_text() {
         jobs.views().next().unwrap().command.as_deref(),
         Some("echo hello")
     );
-    jobs.clear();
+    let mut jobs = ShellJobs::default();
     jobs.observe(start("run"), &models, now);
     assert_eq!(
         jobs.observe(done("run", "yielded", "running"), &models, now)
@@ -239,7 +239,7 @@ async fn terminal_count_is_bounded_and_run_end_interrupts_uncertain_jobs() {
         matches!(&terminal[..], [UiEvent::Execution(ExecutionEvent::ShellJobChanged { job })] if job.state == ShellJobState::Interrupted)
     );
     assert_eq!(jobs.views().count(), MAX_RETAINED_SHELL_JOBS);
-    jobs.clear();
+    jobs.invalidate(event_bus::EventMeta::now().monotonic);
     assert_eq!(jobs.views().count(), 0);
     assert!(jobs.starts.is_empty());
 }
