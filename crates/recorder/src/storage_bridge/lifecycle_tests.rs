@@ -35,6 +35,7 @@ fn reasoning(text: &str) -> Event {
 #[test]
 fn owned_shutdown_drains_accepted_events_with_a_continuously_live_producer() {
     let (_dir, storage, db) = fixture();
+    let handle = storage.handle();
     let bus = Arc::new(EventBus::new(256));
     let owner = OwnedStorageBridge::spawn(
         bus.clone(),
@@ -44,8 +45,17 @@ fn owned_shutdown_drains_accepted_events_with_a_continuously_live_producer() {
     )
     .unwrap();
     let monitor = owner.monitor();
+    // The writer is held, so the first event stays accepted-but-unwritten until shutdown
+    // drains it, and the producer below starts only after the bridge has taken that event
+    // (the bus keeps 256 slots, so a faster producer could otherwise overwrite it unseen).
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    handle.pause_writer_for_test(entered, released).unwrap();
+    entered_rx.recv().unwrap();
     let event = reasoning("accepted before application close");
     assert_eq!(bus.emit(event.clone()), 1);
+    monitor.wait_for_blocking(|state| state.pending_events >= 1);
+    assert_eq!(monitor.snapshot().persisted_events, 0);
     let running = Arc::new(AtomicBool::new(true));
     let emit = running.clone();
     let producer_bus = bus.clone();
@@ -72,6 +82,7 @@ fn owned_shutdown_drains_accepted_events_with_a_continuously_live_producer() {
         drop(owner);
         let _ = closed.send(());
     });
+    release.send(()).unwrap();
     let result = completion.recv();
     running.store(false, Ordering::Relaxed);
     producer.join().unwrap();

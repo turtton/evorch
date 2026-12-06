@@ -53,7 +53,7 @@ impl Default for TestChanges {
 #[derive(Clone, Default)]
 pub struct StorageBridgeMonitor(Arc<Inner>);
 
-/// A point-in-time view, including the current write and the delta accumulator.
+/// A point-in-time view of the queue and the write counters.
 #[derive(Debug, Default, Clone)]
 pub struct StorageBridgeSnapshot {
     /// Events accepted but not yet completed.
@@ -103,6 +103,14 @@ impl StorageBridgeMonitor {
             }
             changes.changed().await.unwrap();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_blocking(&self, ready: impl Fn(&StorageBridgeSnapshot) -> bool) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(self.wait_for(ready));
     }
 
     pub fn snapshot(&self) -> StorageBridgeSnapshot {
