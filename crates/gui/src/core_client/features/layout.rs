@@ -179,17 +179,24 @@ pub(super) fn list_of_height<R>(
     rows: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     ui.ctx().data_mut(|d| d.remove::<AwaitsMore>(awaiting_id()));
-    let output = egui::ScrollArea::vertical()
-        .id_salt(key)
-        .max_height(height)
-        .show(ui, rows);
+    // The scope's rect is where egui takes the wheel for the list: settled to its rows and with
+    // its scroll bar. The `inner_rect` of the output is the one the list began with, before it
+    // shrank to short rows and without the bar.
+    let scope = ui.scope(|ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(key)
+            .max_height(height)
+            .show(ui, rows)
+    });
+    let list_rect = scope.response.rect;
+    let output = scope.inner;
     // The list took the scroll it could use; what is left is a push past its end. While the end
     // waits for more rows, that push belongs to the list, not to the pane around it.
     let awaits = ui
         .ctx()
         .data_mut(|d| d.remove_temp::<AwaitsMore>(awaiting_id()))
         .is_some();
-    if awaits && ui.rect_contains_pointer(output.inner_rect) {
+    if awaits && ui.rect_contains_pointer(list_rect) {
         ui.input_mut(|input| input.smooth_scroll_delta.y = input.smooth_scroll_delta.y.max(0.0));
     }
     let id = content_id(ui, key);
@@ -696,49 +703,95 @@ mod tests {
         assert_eq!(harness.state().nexts, 0);
     }
 
-    // Given: every row is shown, no page is left, and an outer pane that scrolls
-    // When: the pointer is over the list and it is scrolled past its end
-    // Then: the outer pane follows (the control of the next test)
-    #[test]
-    fn a_finished_list_passes_scrolling_past_its_end_to_the_pane() {
-        assert!(outer_offset_after_scrolling_past_the_end(false) > 0.0);
+    /// Where the pointer rests over a list while it is scrolled past its end.
+    #[derive(Clone, Copy)]
+    enum Over {
+        Rows,
+        ScrollBar,
+        BelowRows,
     }
 
-    // Given: the same, but the core has more rows and the next page is being read
-    // When: scrolled past the end of the list again and again
+    // Given: every row is shown, no page is left, and an outer pane that scrolls
+    // When: the pointer is over the list's rows or its scroll bar and it is scrolled past its end
+    // Then: the outer pane follows (the control of the next tests)
+    #[test]
+    fn a_finished_list_passes_scrolling_past_its_end_to_the_pane() {
+        for over in [Over::Rows, Over::ScrollBar] {
+            assert!(outer_offset_after_scrolling_past_the_end(false, false, 5, over) > 0.0);
+        }
+    }
+
+    // Given: the same, but the core has more rows or the next page is being read
+    // When: scrolled past the end of the list again and again, over its rows or its scroll bar
     // Then: the outer pane stays where it is, so the rows about to arrive stay in view
     #[test]
     fn a_list_waiting_for_more_rows_keeps_scrolling_past_its_end_to_itself() {
-        assert_eq!(outer_offset_after_scrolling_past_the_end(true), 0.0);
+        for (more, reading) in [(true, true), (true, false), (false, true)] {
+            for over in [Over::Rows, Over::ScrollBar] {
+                assert_eq!(
+                    outer_offset_after_scrolling_past_the_end(more, reading, 5, over),
+                    0.0,
+                    "more {more}, reading {reading}"
+                );
+            }
+        }
     }
 
-    fn outer_offset_after_scrolling_past_the_end(awaiting: bool) -> f32 {
+    // Given: a waiting list whose few rows end above the height it may take
+    // When: the pane is scrolled with the pointer below the last row
+    // Then: the outer pane follows, as nothing of the list is under the pointer
+    #[test]
+    fn scrolling_below_a_short_waiting_list_reaches_the_pane() {
+        assert!(outer_offset_after_scrolling_past_the_end(true, true, 1, Over::BelowRows) > 0.0);
+    }
+
+    /// The offset an outer pane ends at when a list of `list_rows` rows in it, ending as `more`
+    /// and `reading` tell, is scrolled past its end with the pointer at `over`.
+    fn outer_offset_after_scrolling_past_the_end(
+        more: bool,
+        reading: bool,
+        list_rows: usize,
+        over: Over,
+    ) -> f32 {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(800.0, 240.0))
             .build_ui_state(
-                move |ui, offset: &mut f32| {
+                move |ui, drawn: &mut (f32, egui::Rect)| {
+                    // The theme's scroll bars take room beside the rows.
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
                     let output = egui::ScrollArea::vertical()
                         .id_salt("outer")
                         .max_height(240.0)
                         .show(ui, |ui| {
-                            list_of_height(ui, "inner", 100.0, None, |ui| {
-                                rows(ui, 5);
-                                let tail = Tail {
-                                    more: awaiting,
-                                    reading: awaiting,
-                                    finished: true,
-                                    ..Tail::default()
-                                };
-                                list_tail(ui, &tail);
-                            });
+                            drawn.1 = ui
+                                .scope(|ui| {
+                                    list_of_height(ui, "inner", 100.0, None, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        rows(ui, list_rows);
+                                        let tail = Tail {
+                                            more,
+                                            reading,
+                                            finished: true,
+                                            ..Tail::default()
+                                        };
+                                        list_tail(ui, &tail);
+                                    });
+                                })
+                                .response
+                                .rect;
                             ui.allocate_space(egui::vec2(10.0, 1000.0));
                         });
-                    *offset = output.state.offset.y;
+                    drawn.0 = output.state.offset.y;
                 },
-                0.0_f32,
+                (0.0_f32, egui::Rect::ZERO),
             );
-        harness.run_steps(2);
-        harness.hover_at(egui::pos2(100.0, 50.0));
+        harness.run_steps(4);
+        let list = harness.state().1;
+        harness.hover_at(match over {
+            Over::Rows => egui::pos2(list.left() + 10.0, list.top() + 20.0),
+            Over::ScrollBar => egui::pos2(list.right() - 1.0, list.top() + 20.0),
+            Over::BelowRows => egui::pos2(list.left() + 10.0, list.bottom() + 20.0),
+        });
         for _ in 0..3 {
             harness.event(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -748,7 +801,7 @@ mod tests {
             });
             harness.run_steps(4);
         }
-        *harness.state()
+        harness.state().0
     }
 
     // Given: all rows shown and no page left / When: it is drawn / Then: it says it ends,
