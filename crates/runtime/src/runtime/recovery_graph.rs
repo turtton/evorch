@@ -380,6 +380,10 @@ impl AgentRuntime {
                 completion_generation: runs
                     .get(&intent.run_id)
                     .map(|entry| entry.completion_notice.generation),
+                idle_turn_observed: runs
+                    .get(&intent.run_id)
+                    .and_then(|entry| entry.idle_turn.as_ref())
+                    .is_some_and(|turn| turn.notice.observed()),
                 auto_wakes: wakes.get(&root).copied().unwrap_or_default(),
                 user_reset_generation: resets.get(&root).copied().unwrap_or_default(),
                 input_ids: intent

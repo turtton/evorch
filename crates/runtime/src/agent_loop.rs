@@ -106,12 +106,12 @@ pub(crate) struct RunTask {
     pub(crate) initial_prompt_id: Option<String>,
 }
 
-/// Which existing decision led to the input boundary; it only picks the
-/// recorded `WaitingCause` and never re-reads question state.
+/// Which decision led to the input boundary.
 #[derive(Clone, Copy)]
 enum InputWait {
     BlockingQuestions,
     Turn,
+    RestoredTurn { observed: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -572,6 +572,9 @@ pub(crate) async fn run_agent(
     let completed_turn_end = restored.as_ref().and_then(|restored| {
         (history_only && restored.turn_completed).then_some(restored.messages.len())
     });
+    let restored_turn_observed = restored
+        .as_ref()
+        .is_some_and(|state| state.idle_turn_observed);
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
     let restored_host_inputs = restored
@@ -1269,7 +1272,15 @@ pub(crate) async fn run_agent(
             // consumes, so the first request after restoring never presents a
             // stale in-progress item as current work.
             state.reconcile_finished_turn();
-            if !state.wait_for_input_boundary(true).await {
+            if !state
+                .wait_for_input_boundary_as(
+                    true,
+                    InputWait::RestoredTurn {
+                        observed: restored_turn_observed,
+                    },
+                )
+                .await
+            {
                 return;
             }
         }
@@ -2372,12 +2383,15 @@ impl LoopState {
         let turn_end = self.persist_turn_boundary();
         let completed_turn = (completed_turn
             && !runtime.has_unanswered_questions(self.task.run_id))
-        .then(|| self.final_assistant_text());
+        .then(|| crate::runtime::output::CompletedTurn {
+            output: self.final_assistant_text(),
+            observed: matches!(wait, InputWait::RestoredTurn { observed: true }),
+        });
         let scratch_idle = completed_turn.is_some();
         let cause = match (wait, completed_turn.is_some()) {
             (InputWait::BlockingQuestions, _) => WaitingCause::BlockingQuestions,
-            (InputWait::Turn, true) => WaitingCause::TurnCompleted,
-            (InputWait::Turn, false) => WaitingCause::InputBoundary,
+            (_, true) => WaitingCause::TurnCompleted,
+            (_, false) => WaitingCause::InputBoundary,
         };
         let turn_completed_wait = cause == WaitingCause::TurnCompleted;
         if self
@@ -2556,7 +2570,7 @@ impl LoopState {
         phase: AgentRunPhase,
         reason: Option<String>,
         waiting: Option<WaitingCause>,
-        completed_turn: Option<Option<String>>,
+        completed_turn: Option<crate::runtime::output::CompletedTurn>,
     ) -> Result<(), ()> {
         let previous = self.run_state;
         let event = match waiting {

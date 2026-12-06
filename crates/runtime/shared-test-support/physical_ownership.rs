@@ -115,6 +115,7 @@ pub fn recovery_record(root: &Path, thread: &str) -> RunRecoveryRecord {
         next_message_id: 1,
         completion: None,
         completion_generation: None,
+        idle_turn_observed: false,
         auto_wakes: 0,
         user_reset_generation: 0,
         input_ids: vec![],

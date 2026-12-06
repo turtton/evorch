@@ -167,6 +167,9 @@ pub struct RunRecoveryRecord {
     pub completion: Option<ObservedGeneration>,
     #[serde(default)]
     pub completion_generation: Option<u64>,
+    /// ACK of the captured idle turn, separate from the terminal completion receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_turn_observed: bool,
     pub auto_wakes: u32,
     pub user_reset_generation: u64,
     pub input_ids: Vec<String>,
