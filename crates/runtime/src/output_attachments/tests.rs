@@ -170,6 +170,26 @@ fn expanded_prompt_limits_use_bytes_and_do_not_truncate() {
     }
 }
 #[test]
+fn oversize_error_tells_the_caller_to_request_a_compressed_revision_not_an_excerpt() {
+    let v = code(too_large(
+        Some(0),
+        "output",
+        MAX_OUTPUT_BYTES + 1,
+        MAX_OUTPUT_BYTES,
+    ));
+    assert_eq!(v["code"], "attachment_too_large");
+    assert_eq!(v["limit"], MAX_OUTPUT_BYTES);
+    let message = v["message"].as_str().unwrap();
+    for guidance in [
+        "never truncated",
+        "excerpt",
+        "compressed revision",
+        "removed items",
+    ] {
+        assert!(message.contains(guidance), "{guidance}");
+    }
+}
+#[test]
 fn serialized_event_limit_preserves_markdown_but_rejects_escape_expansion() {
     let caller = RunId::new(1);
     let markdown = "# Plan\n- 日本語 and code \"x\"\n".repeat(5000);

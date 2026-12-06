@@ -59,6 +59,7 @@ fn each_role_receives_its_part_of_the_review_flow_contract() {
         "未受入で止め",
         "working note",
         "前の判定根拠とラウンド数を引き継ぐ",
+        "削った項目の一覧を付けた圧縮改訂",
     ] {
         assert!(orchestrator.contains(term), "Orchestrator: {term}");
     }
@@ -69,7 +70,14 @@ fn each_role_receives_its_part_of_the_review_flow_contract() {
     }
 
     let planner = prompt(Role::Planner, None);
-    for term in ["制約の候補", "条件 ID ごとの反映箇所", "最終応答本文"] {
+    for term in [
+        "制約の候補",
+        "条件 ID ごとの反映箇所",
+        "最終応答本文",
+        "32KiB",
+        "48KiB",
+        "前の版から増えたバイト数",
+    ] {
         assert!(planner.contains(term), "Planner: {term}");
     }
     // The Planner is still the body-returning role.
