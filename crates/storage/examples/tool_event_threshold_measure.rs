@@ -10,15 +10,15 @@
 //! Run the same binary built from two commits on the same `--seed` and `--scale-div` and
 //! compare. Use `--release`.
 //!
-//! `--db PATH` must not exist (nor `PATH-wal`, `PATH-shm`, `PATH-journal`): the example creates it
-//! and never opens, writes or removes an existing database. Its other databases (the calibration
-//! database, and the extra `--writes` samples) live in private temporary directories that are
-//! removed at the end.
+//! No database path is accepted: every database (calibration, the reported one, the extra
+//! `--writes` samples) is created under names chosen here in a private 0700 temporary directory
+//! of the run, which is removed on exit. `--db` is rejected as an unknown option before any
+//! database is created or opened.
 //!
-//! `tool_event_threshold_measure --db PATH [--seed 1] [--scale-div 10] [--reads 5] [--writes 1]`
+//! `tool_event_threshold_measure [--seed 1] [--scale-div 10] [--reads 5] [--writes 1]`
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use event_bus::{Event, EventKind, EventMeta, MessageEvent, ToolEvent};
@@ -338,7 +338,6 @@ fn calibrate(dir: &Path) -> Result<Calibration> {
 }
 
 struct Options {
-    db: PathBuf,
     seed: u64,
     scale_div: u64,
     reads: usize,
@@ -346,12 +345,11 @@ struct Options {
 }
 
 fn options() -> Result<Options> {
-    let (mut db, mut seed, mut scale_div, mut reads, mut writes) = (None, 1, 10, 5, 1);
+    let (mut seed, mut scale_div, mut reads, mut writes) = (1, 10, 5, 1);
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         let value = args.next().ok_or("missing option value")?;
         match argument.as_str() {
-            "--db" => db = Some(PathBuf::from(value)),
             "--seed" => seed = value.parse()?,
             "--scale-div" => scale_div = value.parse()?,
             "--reads" => reads = value.parse()?,
@@ -360,7 +358,6 @@ fn options() -> Result<Options> {
         }
     }
     Ok(Options {
-        db: db.ok_or("--db PATH is required")?,
         seed,
         scale_div: scale_div.max(1),
         reads,
@@ -463,40 +460,24 @@ fn write_corpus(path: &Path, events: &[Event]) -> Result<(Option<u64>, Option<u6
     Ok((process, writer))
 }
 
-/// The output database is created here and must not exist, with no `-wal`, `-shm` or `-journal`
-/// beside it: an existing database is never opened, written or removed.
-fn create_output(path: &Path) -> Result<()> {
-    let name = path.file_name().ok_or("--db needs a file name")?;
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut sibling = name.to_os_string();
-        sibling.push(suffix);
-        if parent.join(&sibling).symlink_metadata().is_ok() {
-            return Err(format!(
-                "refusing to use {}: it already exists",
-                parent.join(sibling).display()
-            )
-            .into());
-        }
+fn scratch_dir() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("tool-event-measure-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    Ok(())
+    Ok(builder.tempdir()?)
 }
 
 fn main() -> Result<()> {
     let options = options()?;
-    create_output(&options.db)?;
-    // The calibration database lives in a private temporary directory of this run.
-    let calibration = {
-        let scratch = tempfile::tempdir()?;
-        calibrate(scratch.path())?
-    };
+    // Every database lives in this private (0700) directory of the run under names chosen here;
+    // no database path is taken from the command line. It is removed when `main` returns, after
+    // the last reading connection is closed.
+    let scratch = scratch_dir()?;
+    let calibration = calibrate(scratch.path())?;
 
     // The corpus: rows of all strata in one seeded interleaved order.
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ options.seed);
@@ -520,21 +501,19 @@ fn main() -> Result<()> {
         });
     }
 
-    // The first write is the reported database; any further writes (`--writes`) only add CPU
-    // samples of the same corpus and go to private temporary databases that are removed.
-    let (write_cpu, first_writer_cpu) = write_corpus(&options.db, &events)?;
+    // The first write is the reported database; further writes (`--writes`) only add CPU samples
+    // of the same corpus.
+    let reported_db = scratch.path().join("reported.db");
+    let (write_cpu, first_writer_cpu) = write_corpus(&reported_db, &events)?;
     let mut writer_cpu: Vec<Option<u64>> = vec![first_writer_cpu];
-    if options.writes > 1 {
-        let scratch = tempfile::tempdir()?;
-        for repeat in 1..options.writes {
-            let path = scratch.path().join(format!("repeat-{repeat}.db"));
-            writer_cpu.push(write_corpus(&path, &events)?.1);
-        }
+    for repeat in 1..options.writes {
+        let path = scratch.path().join(format!("repeat-{repeat}.db"));
+        writer_cpu.push(write_corpus(&path, &events)?.1);
     }
 
-    let connection = Connection::open_with_flags(&options.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    // Full reads through the deferred reader first, before any other read of the file: the first
-    // one follows the writes only, the others are warm.
+    let connection = Connection::open_with_flags(&reported_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // The first payload scan after `count(*)` follows the writes only (it still has the page cache
+    // warmed by the writer, so it is not a cold-disk read); the later scans are warm.
     let events_total: i64 =
         connection.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
     let mut scans = Vec::new();
