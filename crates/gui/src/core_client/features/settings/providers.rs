@@ -642,7 +642,13 @@ impl SettingsFeature {
         ui.add_enabled_ui(!busy, |ui| form.draw_models(ui));
         ui.add_space(SP_2);
         ui.label(section("REQUESTS"));
-        ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui));
+        // Only a save in progress is said; a form that cannot be edited because the settings
+        // could not be read has no wait to name.
+        let saving = self.running()
+            || self.provider_saving.is_some()
+            || matches!(state.form, FormState::Written);
+        let limit_reason = saving.then_some("Saving…");
+        ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui, limit_reason));
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));
@@ -719,13 +725,15 @@ impl SettingsFeature {
         ui.add_space(SP_2);
         ui.label(section("CONNECTION"));
         ui.label(format!("Base URL: {}", view.base_url));
-        let credential = match &view.credential {
-            CredentialRef::Env { var } => format!("Environment variable {var}"),
-            CredentialRef::Keyring { service, account } => {
-                format!("Keyring \"{service}\", account {account}")
+        match &view.credential {
+            CredentialRef::Env { var } => {
+                ui.label(format!("Credential: ${var}"));
             }
-        };
-        ui.label(format!("Credential: {credential}"));
+            CredentialRef::Keyring { service, account } => {
+                ui.label("Credential: Stored")
+                    .on_hover_text(format!("Keyring \"{service}\", account {account}"));
+            }
+        }
         if let Some(list) = state.list {
             match self.request_limit_section(ui, view, &list.revision) {
                 Some(request_limit::LimitAction::Save) => self.save_request_limit(ctx, &view.name),

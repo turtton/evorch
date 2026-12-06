@@ -1742,3 +1742,162 @@ fn a_limit_that_is_not_a_whole_number_from_one_is_refused_for_a_read_only_provid
             .get_by_label_contains("a whole number from 1 to");
     }
 }
+
+fn label_exists(screen: &Screen, role: egui::accesskit::Role, text: &str) -> bool {
+    screen
+        .harness
+        .query_all_by_role_and_label(role, text)
+        .next()
+        .is_some()
+}
+
+// Given: read-only API-key providers, one whose key is in an environment variable and one in the
+//        keyring
+// When: each is opened, and the keyring one's credential line is hovered
+// Then: the first says which variable holds its key, the second only that it is stored, and the
+//       service and account show only on hover
+#[test]
+fn the_credential_line_names_the_variable_or_says_stored() {
+    use egui::accesskit::Role;
+    let stored = ProviderView {
+        base_url: "https://api.openai.com/v1".into(),
+        ..provider(
+            "api-stored",
+            ProviderKind::Openai,
+            &["gpt-5"],
+            keyring("work"),
+        )
+    };
+    let (mut screen, _) = settings_with(stored);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "api")
+        .click();
+    screen.harness.run_steps(8);
+    screen.harness.get_by_label("Credential: $OPENAI_API_KEY");
+
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "api-stored")
+        .click();
+    screen.harness.run_steps(8);
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("account work")
+            .is_none(),
+        "the names are not painted"
+    );
+    screen.harness.get_by_label("Credential: Stored").hover();
+    screen.harness.run_steps(6);
+    screen
+        .harness
+        .get_by_label("Keyring \"evorch\", account work");
+    screen.capture("credential-stored");
+}
+
+// Given: a read-only provider whose cap is being saved
+// When: its Max concurrent requests field is hovered
+// Then: it is off and says why
+#[test]
+fn the_limit_field_of_a_read_only_provider_says_it_is_saving() {
+    use egui::accesskit::Role;
+    let (mut screen, _) = save_openai_limit(Some("12"));
+    assert!(limit_field(&screen).accesskit_node().is_disabled());
+    limit_field(&screen).hover();
+    screen.harness.run_steps(6);
+    assert!(label_exists(&screen, Role::Label, "Saving…"));
+}
+
+// Given: a provider form being saved, and another whose settings can no longer be read
+// When: the Max concurrent requests field of each is hovered
+// Then: both are off, and only the first says it is saving: an unreadable list is not a wait
+#[test]
+fn the_limit_field_of_a_form_says_saving_only_while_it_saves() {
+    use egui::accesskit::Role;
+    use workbench_protocol::{
+        events::UiEvent,
+        namespaces::settings::{SettingsEvent, SettingsProblem},
+    };
+    let (mut screen, _) = settings("Providers");
+    screen.harness.get_by_label("Add").click();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Claude API")
+        .click();
+    screen.harness.run_steps(8);
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Save").click();
+    assert!(sent_save(screen.settle()).is_some());
+    screen.harness.run_steps(6);
+    limit_field(&screen).scroll_to_me();
+    screen.harness.run_steps(4);
+    assert!(limit_field(&screen).accesskit_node().is_disabled());
+    limit_field(&screen).hover();
+    screen.harness.run_steps(6);
+    assert!(label_exists(&screen, Role::Label, "Saving…"));
+
+    let (mut screen, _) = settings("Providers");
+    let revision = SettingsRevision::new("b".repeat(64)).unwrap();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision.clone(),
+            applied_revision: Some(revision.clone()),
+        }));
+    screen.harness.run_steps(2);
+    let replies: Vec<_> = screen
+        .settle()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Feature(action) => {
+                let mut unreadable = snapshot();
+                unreadable.revision = revision.clone();
+                unreadable.providers.clear();
+                unreadable.problem = Some(SettingsProblem::InvalidConfig);
+                matches!(
+                    action.request,
+                    FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+                )
+                .then(|| {
+                    (
+                        action.feature,
+                        action.tag,
+                        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(
+                            Box::new(unreadable),
+                        )))),
+                    )
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!replies.is_empty(), "the snapshot was read again");
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        for (feature, tag, reply) in replies {
+            shared.features.reply(feature, tag, reply);
+        }
+    }
+    screen.harness.run_steps(8);
+    screen
+        .harness
+        .get_by_label_contains("Provider list unavailable");
+    limit_field(&screen).scroll_to_me();
+    screen.harness.run_steps(4);
+    assert!(limit_field(&screen).accesskit_node().is_disabled());
+    limit_field(&screen).hover();
+    screen.harness.run_steps(6);
+    assert!(!label_exists(&screen, Role::Label, "Saving…"));
+}
+
+fn limit_field(screen: &Screen) -> egui_kittest::Node<'_> {
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "Max concurrent requests")
+}

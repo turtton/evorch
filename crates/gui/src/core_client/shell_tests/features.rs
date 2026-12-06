@@ -541,3 +541,100 @@ fn the_sandbox_review_is_a_global_default_saved_with_the_other_features() {
         assert!(save.changes.pull_requests.is_none() && save.changes.thread_cleanup.is_none());
     }
 }
+
+fn browser_field(screen: &Screen) -> egui_kittest::Node<'_> {
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Browser executable")
+}
+
+fn hover_says(screen: &mut Screen, text: &str) -> bool {
+    screen.harness.run_steps(6);
+    screen
+        .harness
+        .query_all_by_role_and_label(Role::Label, text)
+        .next()
+        .is_some()
+}
+
+// Given: the Features modal with the browser on
+// When: the executable field is hovered, the browser is switched off and the field is hovered
+//       again, then the browser is switched on and a save of another card is under way
+// Then: it says where it looks while it can be edited, to turn the browser on while the browser
+//       is off, and only that a save is under way when the browser is on
+#[test]
+fn the_browser_executable_field_says_why_it_is_off() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = Core {
+        current: view('a', values(true), &[]).into(),
+        tracking: Cell::new(true),
+        reads: Cell::new(0),
+    };
+    screen.open_features_from_menu(&core);
+    reveal_browser(&mut screen);
+    screen.harness.run_steps(4);
+    assert!(!browser_field(&screen).accesskit_node().is_disabled());
+    browser_field(&screen).hover();
+    assert!(hover_says(&mut screen, "CHROME \u{2192} PATH"));
+
+    screen.switch("Agent browser");
+    reveal_browser(&mut screen);
+    screen.harness.run_steps(4);
+    assert!(browser_field(&screen).accesskit_node().is_disabled());
+    browser_field(&screen).hover();
+    assert!(hover_says(&mut screen, "Turn on the browser to set this"));
+    assert!(!hover_says(&mut screen, "Saving…"));
+
+    screen.switch("Agent browser");
+    screen.switch("Agent web tools");
+    screen.harness.get_by_label("Save").click();
+    screen.harness.run_steps(6);
+    reveal_browser(&mut screen);
+    screen.harness.run_steps(4);
+    assert!(browser_field(&screen).accesskit_node().is_disabled());
+    browser_field(&screen).hover();
+    assert!(hover_says(&mut screen, "Saving…"));
+    assert!(!hover_says(&mut screen, "Turn on the browser to set this"));
+}
+
+// Given: the Features modal
+// Then: each card's ⓘ is named briefly and carries the full explanation as its description from
+//       the first frame, without being hovered
+#[test]
+fn the_info_marks_of_the_cards_describe_themselves_before_any_hover() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = Core {
+        current: view('a', values(true), &[]).into(),
+        tracking: Cell::new(true),
+        reads: Cell::new(0),
+    };
+    screen.open_features_from_menu(&core);
+    for (title, about) in [
+        (
+            "Agent web tools",
+            "Each call still follows the tool policy. A run that already started keeps the tools it was sent.",
+        ),
+        (
+            "Agent browser",
+            "Registered when a Chromium or Chrome executable is found.",
+        ),
+    ] {
+        let name = format!("About {title}");
+        let mark = screen.harness.get_by_label(&name);
+        let node = mark.accesskit_node();
+        assert_eq!(node.description().as_deref(), Some(about));
+        assert!(
+            screen.harness.query_by_label(about).is_none(),
+            "{title}: not shown before it is hovered"
+        );
+    }
+}
+
+/// Scrolls the Agent browser card into view, as a person would, before its field is reached.
+fn reveal_browser(screen: &mut Screen) {
+    screen
+        .harness
+        .get_by_role_and_label(Role::CheckBox, "Agent browser")
+        .scroll_to_me();
+    screen.harness.run_steps(6);
+}

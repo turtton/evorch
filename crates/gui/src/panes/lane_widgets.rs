@@ -302,15 +302,6 @@ pub const fn routing_short(policy: LaneManagementPolicy, delivery_bound: bool) -
 /// The accessible name of the ⓘ next to the routing line.
 pub const ABOUT_ROUTING: &str = "About lane routing";
 
-/// A small ⓘ that only explains: `tooltip` shows on hover and `name` is its accessible name.
-/// It sends nothing when clicked.
-pub fn info_mark(ui: &mut Ui, name: &str, tooltip: &str) -> egui::Response {
-    let response =
-        ui.add(egui::Label::new(muted(icons::INFO)).sense(Sense::focusable_noninteractive()));
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
-    response.on_hover_text(tooltip)
-}
-
 /// Why a lane wants attention, in the words of the Notifications attention section.
 #[must_use]
 pub const fn attention_tag_label(tag: LaneAttentionTag) -> &'static str {

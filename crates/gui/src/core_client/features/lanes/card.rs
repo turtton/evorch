@@ -11,13 +11,14 @@ use workbench_protocol::{
 
 use crate::panes::lane_widgets::{
     ABOUT_ROUTING, CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS,
-    attention_tag_label, brief_body, close_record_badge, held_line, held_short, info_mark,
-    needs_you_badge, policy_badge, policy_word, review_line, review_short, routing_notice,
-    routing_short, status_badge_noting,
+    attention_tag_label, brief_body, close_record_badge, held_line, held_short, needs_you_badge,
+    policy_badge, policy_word, review_line, review_short, routing_notice, routing_short,
+    status_badge_noting,
 };
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::palette;
+use crate::theme::widgets::info_mark;
 
 const OLDER_BRIEF_SHORT: &str = "Ready is for an older brief";
 

@@ -11,7 +11,7 @@ use super::*;
 use crate::core_client::features::{FeatureError, pull_requests::PullRequestIntent};
 use crate::theme::{
     text::h3,
-    widgets::{badge, icon_button, surface_frame, switch},
+    widgets::{badge, icon_button, info_mark, surface_frame, switch},
 };
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
@@ -545,15 +545,6 @@ fn card(
     });
 }
 
-/// A small ⓘ that only explains: `about` shows on hover and `name` is its accessible name.
-/// It sends nothing when clicked.
-pub(super) fn info_mark(ui: &mut egui::Ui, name: &str, about: &str) -> egui::Response {
-    let response =
-        ui.add(egui::Label::new(muted(icons::INFO)).sense(egui::Sense::focusable_noninteractive()));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name));
-    response.on_hover_text(about)
-}
-
 /// A switch with a label, inside a card. `label` is what is painted, `name` is the switch's
 /// accessible name, and `help` shows when the label is hovered.
 fn option_row(ui: &mut egui::Ui, (label, name): (&str, &str), help: &str, on: &mut bool) {
@@ -878,7 +869,8 @@ fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
         Some(&mut enabled),
         editable,
         |ui| {
-            ui.add_enabled_ui(browser.enabled, |ui| {
+            let browser_on = browser.enabled;
+            ui.add_enabled_ui(browser_on, |ui| {
                 ui.label(muted("Browser executable"));
                 let executable = ui.add(
                     egui::TextEdit::singleline(&mut browser.executable)
@@ -886,7 +878,15 @@ fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
                         .desired_width(f32::INFINITY),
                 );
                 accessible(&executable, "Browser executable");
-                executable.on_hover_text("CHROME \u{2192} PATH");
+                // Off because the browser is, or only because a save is under way.
+                let reason = if browser_on {
+                    "Saving…"
+                } else {
+                    "Turn on the browser to set this"
+                };
+                executable
+                    .on_hover_text("CHROME \u{2192} PATH")
+                    .on_disabled_hover_text(reason);
                 ui.horizontal(|ui| {
                     ui.label("Open tabs, all runs");
                     number(ui, &mut browser.max_pages, 1..=1024, "Open tabs, all runs", "");
