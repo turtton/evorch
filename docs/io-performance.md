@@ -113,6 +113,27 @@ ledger が無効、行を作れない、保存に失敗した、または reques
 変えない。保存済みの会計は `usage_requests` から読む。DB だけを読む外部の SQL は、この 2 種の
 新しい行を `events` に見つけられない。
 
+### 通常の cache 比較を保存しない
+
+`CacheReuseObserved` のうち、異常のない通常の比較は `events` に保存しない。bus は引き続き配送し
+（画面の cache miss 通知、OTEL、eval の live 観測は変わらない）、
+`StorageBridgeSnapshot::skipped_ordinary_cache_reuses` が件数を数える。判定は `persist_event` の中で、
+イベント 1 件だけを見て行う（`storage_bridge/cache_reuse.rs`）。cache read トークン数は usage ledger が、
+比較に使った入力の診断は `RequestStarted` が持つ。
+
+省くのは、次をすべて満たす行だけ。
+
+- 比較が成立している（`Compared`）。
+- 入力診断があり（Agent 要求のみ）、結果が `Stable` で、変更・境界・比較不能・説明のつかない成分がなく、
+  診断が指す比較相手と `Compared` の比較相手が同じ。
+- cache read が 1 トークン以上ある。retention 低下の警告閾値を下回っていない（`retention_drop` なし）、比較窓が切れていない（`window_expired` なし）。
+  比較相手が温まっているのに cache read が 0 の行（再利用の全損、または usage を測れなかった行）は、診断が `Stable` でも保存する。
+
+比較相手がない行（`NoBaseline`）、結果が `Stable` 以外の行、診断のない行（Btw・Compaction など）、
+判定できない行はすべて保存する。遅れて届いた古い request も自分自身の比較だけで判定する。
+保存を省いた行は DB だけを読む外部の SQL や offline の時系列から見えなくなる。
+ログは増やさない（`providers` の既存の info ログは変えず、保存対象にも加えない）。
+
 ### 保存を分割するイベント（#419）
 
 - 上限を超える `ReasoningCompleted` は、秘密検査を全文に行った後で、独立した複数の行に分割して保存する
@@ -145,8 +166,9 @@ writer の保守 tick（`maintenance::retention_events`）が、1 transaction �
 - Provider の `RequestCompleted` / `FirstTokenObserved` / `CacheReuseObserved` のうち、
   `StorageConfig::provider_event_retention_days`（既定 90 日、0 でこの期限削除だけ無効）
   を過ぎた行。usage ledger が有効な新しい書き込みでは前の節のとおり
-  `FirstTokenObserved` と通常の `RequestCompleted` は保存されないため、この期限削除が対象にするのは
-  旧版の行と、ledger が代替できない行になる。
+  `FirstTokenObserved` と通常の `RequestCompleted` は、通常の cache 比較の `CacheReuseObserved` は
+  ledger の有無によらず保存されないため、この期限削除が対象にするのは
+  旧版の行と、ledger が代替できない行、異常・境界・比較不能の cache 観測になる。
 
 `RequestStarted` は削除しない。GUI の履歴復元が、run の最終応答が完了済みかを
 判定する境界に使うため。大きな既存の滞留はこの tick では少しずつ減るため、

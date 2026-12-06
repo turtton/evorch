@@ -32,6 +32,7 @@ struct Inner {
     skipped_run_progress: AtomicU64,
     skipped_subscriber_lags: AtomicU64,
     skipped_ledger_covered: AtomicU64,
+    skipped_ordinary_cache_reuses: AtomicU64,
     skipped_tombstoned: AtomicU64,
     lagged_events: AtomicU64,
     failed_events: AtomicU64,
@@ -81,6 +82,10 @@ pub struct StorageBridgeSnapshot {
     /// `FirstTokenObserved` and ordinary `RequestCompleted` events whose values the usage
     /// ledger already holds. Live subscribers still see them; only the durable row is dropped.
     pub skipped_ledger_covered: u64,
+    /// `CacheReuseObserved` events that are an ordinary comparison (compared, stable input, no
+    /// boundary, expiry or retention drop). Live subscribers still see them; only the durable
+    /// row is dropped. Every other cache observation is stored.
+    pub skipped_ordinary_cache_reuses: u64,
     /// Events refused because their run or thread was deleted by retention.
     /// They are neither retried nor counted in `failed_events`.
     pub skipped_tombstoned: u64,
@@ -131,6 +136,10 @@ impl StorageBridgeMonitor {
             skipped_run_progress: self.0.skipped_run_progress.load(Ordering::Relaxed),
             skipped_subscriber_lags: self.0.skipped_subscriber_lags.load(Ordering::Relaxed),
             skipped_ledger_covered: self.0.skipped_ledger_covered.load(Ordering::Relaxed),
+            skipped_ordinary_cache_reuses: self
+                .0
+                .skipped_ordinary_cache_reuses
+                .load(Ordering::Relaxed),
             skipped_tombstoned: self.0.skipped_tombstoned.load(Ordering::Relaxed),
             lagged_events: self.0.lagged_events.load(Ordering::Relaxed),
             failed_events: self.0.failed_events.load(Ordering::Relaxed),
@@ -183,6 +192,12 @@ impl StorageBridgeMonitor {
     pub(super) fn skipped_ledger_covered(&self) {
         self.0
             .skipped_ledger_covered
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn skipped_ordinary_cache_reuse(&self) {
+        self.0
+            .skipped_ordinary_cache_reuses
             .fetch_add(1, Ordering::Relaxed);
     }
 

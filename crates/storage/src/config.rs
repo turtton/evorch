@@ -82,7 +82,8 @@ pub struct StorageConfig {
     /// provider 観測イベント（`RequestCompleted` / `FirstTokenObserved` /
     /// `CacheReuseObserved`）を保持する日数です。過ぎた行は削除します。
     /// usage ledger が有効なとき、通常の `RequestCompleted` と `FirstTokenObserved` は新規に
-    /// 保存されないため、対象は旧版の行と ledger が代替できない行です。
+    /// 保存されないため、対象は旧版の行と ledger が代替できない行です。通常の cache 比較の
+    /// `CacheReuseObserved` も新規には保存されず、異常・境界・比較不能の観測だけが残ります。
     /// `RequestStarted` は履歴復元が参照するため削除しません。
     /// 0 はこの削除だけを無効化します。
     pub provider_event_retention_days: u32,
