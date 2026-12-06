@@ -8,6 +8,7 @@ use event_bus::{
 };
 use storage::{LimitKind, StorageError, StorageHandle};
 
+mod cache_reuse;
 mod drain;
 mod halt;
 mod lifecycle;
@@ -241,6 +242,13 @@ impl StorageBridge {
         }
         if usage_ledger::ledger_covers(event, self.ledger.is_some(), ledger_row_stored) {
             self.monitor.skipped_ledger_covered();
+            return Ok(());
+        }
+        // An ordinary cache comparison is a pure function of the event and has no ledger
+        // counterpart to wait for, so it is judged here, after the ledger's observation, like
+        // the rows above.
+        if cache_reuse::is_ordinary_comparison(event) {
+            self.monitor.skipped_ordinary_cache_reuse();
             return Ok(());
         }
         let result = self.storage.append_stream_event(&self.session_id, event);
@@ -612,3 +620,7 @@ mod live_only_tests;
 #[cfg(test)]
 #[path = "storage_bridge/usage_ledger_tests.rs"]
 mod usage_ledger_tests;
+
+#[cfg(test)]
+#[path = "storage_bridge/cache_reuse_tests.rs"]
+mod cache_reuse_tests;
