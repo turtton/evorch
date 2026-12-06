@@ -444,3 +444,45 @@ fn the_roles_offered_leave_out_the_ones_without_a_base_context() {
     assert!(keys.contains(&"orchestrator") && keys.contains(&"worker"));
     assert!(!keys.contains(&"compactor") && !keys.contains(&"image_generator"));
 }
+
+fn windowed(tokens: u64, omitted: u32) -> ContextPreview {
+    let mut preview = preview("m", &[("Rules", "aa")], &[("wait", "t1")], REF);
+    preview.window = Some(ContextWindow {
+        tokens,
+        source: ContextWindowSource::Catalog,
+    });
+    preview.sections_omitted = omitted;
+    preview
+}
+
+// Given: two previews whose windows differ by less than the rounding of their display
+// Then: the windows are compared as values and shown exactly
+#[test]
+fn windows_are_compared_by_value_not_by_their_rounded_text() {
+    let comparison = compare(&windowed(200_000, 0), &windowed(200_400, 0));
+    assert!(!comparison.is_same());
+    let fact = comparison.facts.iter().find(|fact| fact.label == "Window");
+    let fact = fact.expect("the windows differ");
+    assert!(
+        fact.a.contains("200000") && fact.b.contains("200400"),
+        "{fact:?}"
+    );
+    assert!(compare(&windowed(200_000, 0), &windowed(200_000, 0)).is_same());
+}
+
+// Given: previews that left sections out of their lists
+// Then: no difference is only said of what was listed, and how much was not compared
+#[test]
+fn what_a_reply_left_out_was_not_compared() {
+    assert_eq!(compare(&windowed(1, 0), &windowed(1, 0)).omitted, 0);
+    let comparison = compare(&windowed(1, 3), &windowed(1, 2));
+    assert!(comparison.is_same());
+    assert_eq!(comparison.omitted, 5);
+}
+
+#[test]
+fn a_share_that_rounds_to_nothing_is_not_shown_as_zero() {
+    assert_eq!(percent_text(0, 1000), "0%");
+    assert_eq!(percent_text(5, 1000), "<1%");
+    assert_eq!(percent_text(250, 1000), "25%");
+}

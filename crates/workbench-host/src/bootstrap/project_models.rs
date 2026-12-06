@@ -161,6 +161,21 @@ impl ProjectModelRegistry {
         })
     }
 
+    /// What [`Self::resolver`] would answer for a root that is composed already, or the
+    /// runtime's own for the startup project; `None` for one it would compose now. Composes
+    /// nothing.
+    pub(super) fn peek(&self) -> runtime::ProjectModelPeek {
+        let this = self.clone();
+        Arc::new(move |root| {
+            if let Some(model) = this.lock().current.get(root) {
+                return Some(Some(model.clone() as Arc<dyn runtime::AgentModel>));
+            }
+            let startup = &this.startup_project;
+            (root == startup || startup.canonicalize().is_ok_and(|path| path == root))
+                .then_some(None)
+        })
+    }
+
     /// The project at `root` is about to select another role configuration, which makes its
     /// `config.toml` hold `candidate`: compose its models from that text now, changing nothing,
     /// and return what hands them to the runs the project starts from now on. A run that is

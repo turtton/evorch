@@ -93,6 +93,10 @@ impl BaseContextReport {
     }
 }
 
+/// Why a read-only preview of a project whose models the host has not composed yet is refused.
+pub const MODEL_UNRESOLVED: &str =
+    "the models of this project are not resolved yet; open a conversation in the project first";
+
 /// What a preview may do that starting a run does: load the model catalog and create the
 /// thread scratch. A read-only preview does neither.
 #[derive(Clone, Copy)]
@@ -117,13 +121,15 @@ impl AgentRuntime {
         &self,
         request: BaseContextRequest,
     ) -> Result<BaseContextReport, RuntimeError> {
-        let (project_root, mut shared) = self.preview_shared(&request)?;
+        let (project_root, mut shared) = self.preview_shared(&request, false)?;
         shared.resolve_compaction().await;
         self.compose_preview(request, project_root, &shared, Reach::Resolve)
     }
 
     /// [`Self::preview_base_context`] for a screen that only reads: it creates no run, calls no
-    /// model, and starts no lookup. The model catalog and the providers' own limits are used
+    /// model, and starts no lookup. A project whose models the host has not composed yet is
+    /// refused with [`MODEL_UNRESOLVED`], because naming its model would build providers and
+    /// read credentials. The model catalog and the providers' own limits are used
     /// only if they were already loaded (otherwise the report says its window is not known),
     /// no credential is read, the thread scratch is not created, and nothing is written.
     ///
@@ -133,7 +139,7 @@ impl AgentRuntime {
         &self,
         request: BaseContextRequest,
     ) -> Result<BaseContextReport, RuntimeError> {
-        let (project_root, mut shared) = self.preview_shared(&request)?;
+        let (project_root, mut shared) = self.preview_shared(&request, true)?;
         let resolved = shared
             .model_resolution
             .take()
@@ -141,20 +147,36 @@ impl AgentRuntime {
         self.compose_preview(request, project_root, &shared, Reach::ReadOnly { resolved })
     }
 
-    /// The loop inputs of a run in the previewed project, and that project's root.
+    /// The loop inputs of a run in the previewed project, and that project's root. A `read_only`
+    /// preview takes a project only if its model is already composed, and builds its skill
+    /// snapshot without touching the shared one.
     fn preview_shared(
         &self,
         request: &BaseContextRequest,
+        read_only: bool,
     ) -> Result<(Option<PathBuf>, LoopShared), RuntimeError> {
-        let project = request
+        let root = request
             .project_root
             .clone()
-            .or_else(|| self.shared.active_project_root())
-            .map(|root| self.shared.project(&root));
-        let shared = crate::runtime::loop_shared(&Arc::downgrade(&self.shared), project.as_deref())
-            .ok_or_else(|| RuntimeError::Model {
-                reason: "runtime is shutting down".into(),
-            })?;
+            .or_else(|| self.shared.active_project_root());
+        let project = match root {
+            None => None,
+            Some(root) if read_only => Some(self.shared.project_if_resolved(&root).ok_or_else(
+                || RuntimeError::Model {
+                    reason: MODEL_UNRESOLVED.into(),
+                },
+            )?),
+            Some(root) => Some(self.shared.project(&root)),
+        };
+        let weak = Arc::downgrade(&self.shared);
+        let shared = if read_only {
+            crate::runtime::loop_shared_read_only(&weak, project.as_deref())
+        } else {
+            crate::runtime::loop_shared(&weak, project.as_deref())
+        }
+        .ok_or_else(|| RuntimeError::Model {
+            reason: "runtime is shutting down".into(),
+        })?;
         Ok((project.map(|project| project.root.clone()), shared))
     }
 

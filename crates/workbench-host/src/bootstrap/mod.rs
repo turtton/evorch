@@ -783,6 +783,7 @@ impl BootstrappedHost {
             provider_capacity.clone(),
         );
         let project_models = project_registry.resolver();
+        let project_model_peek = project_registry.peek();
         let initial_runtime = if planned || recovery.is_some() || defer_cold {
             use std::os::unix::ffi::OsStrExt;
             let canonical = std::fs::canonicalize(&options.config_dir)?;
@@ -834,6 +835,7 @@ impl BootstrappedHost {
             )
         }
         .with_project_models(project_models)
+        .with_project_model_peek(project_model_peek)
         .with_sandbox_root(options.project_root.clone())
         .with_artifact_store(artifacts.clone());
         let runtime = if seeded {

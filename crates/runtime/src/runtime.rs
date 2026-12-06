@@ -65,7 +65,7 @@ pub(crate) mod saved_children;
 use saved_children::RunRegistry;
 mod saved_compaction;
 mod wait_sources;
-pub use project::{ProjectModelResolver, ProjectSlugResolver};
+pub use project::{ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver};
 pub use questions::{AnswerQuestionError, GroupAnswerOutcome, RunWait};
 #[cfg(test)]
 mod handoff_tests;
@@ -292,6 +292,7 @@ pub(crate) struct Shared {
     pub(crate) active_project_root: Mutex<Option<PathBuf>>,
     pub(crate) projects: Mutex<HashMap<PathBuf, Arc<project::ProjectContext>>>,
     pub(crate) project_models: OnceLock<project::ProjectModelResolver>,
+    pub(crate) project_model_peek: OnceLock<project::ProjectModelPeek>,
     pub(crate) project_slugs: OnceLock<project::ProjectSlugResolver>,
     /// The core's spawn ledger, once the host handed it over: the git reads of
     /// the runtime (thread start, lane verification, checkout lookup) register
@@ -992,6 +993,7 @@ impl AgentRuntime {
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
                 project_models: OnceLock::new(),
+                project_model_peek: OnceLock::new(),
                 project_slugs: OnceLock::new(),
                 spawn_ledger: OnceLock::new(),
                 next_message_id: AtomicU64::new(1),
@@ -1463,6 +1465,7 @@ impl AgentRuntime {
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
                 project_models: OnceLock::new(),
+                project_model_peek: OnceLock::new(),
                 project_slugs: OnceLock::new(),
                 spawn_ledger: OnceLock::new(),
                 next_message_id: AtomicU64::new(1),
@@ -4812,11 +4815,30 @@ pub(crate) fn loop_shared(
     loop_shared_for(shared, project, Some(&[]), None)
 }
 
+/// [`loop_shared`] for a read: the skill snapshot is built without replacing the shared one and
+/// without emitting diagnostics.
+pub(crate) fn loop_shared_read_only(
+    shared: &Weak<Shared>,
+    project: Option<&project::ProjectContext>,
+) -> Option<LoopShared> {
+    loop_shared_with(shared, project, Some(&[]), None, true)
+}
+
 pub(crate) fn loop_shared_for(
     shared: &Weak<Shared>,
     project: Option<&project::ProjectContext>,
     review_entries: Option<&[config::ChainEntryConfig]>,
     fixed_model: Option<&Arc<dyn AgentModel>>,
+) -> Option<LoopShared> {
+    loop_shared_with(shared, project, review_entries, fixed_model, false)
+}
+
+fn loop_shared_with(
+    shared: &Weak<Shared>,
+    project: Option<&project::ProjectContext>,
+    review_entries: Option<&[config::ChainEntryConfig]>,
+    fixed_model: Option<&Arc<dyn AgentModel>>,
+    read_only: bool,
 ) -> Option<LoopShared> {
     shared.upgrade().map(|shared| {
         let model = fixed_model.map_or_else(
@@ -4841,12 +4863,17 @@ pub(crate) fn loop_shared_for(
                 None,
             ),
             Some(source) => {
-                let snapshot = source.snapshot_for_config(
+                let (root, repo_skills, config, entries) = (
                     project.map(|project| project.root.as_path()),
                     project.is_none_or(|project| project.repo_skills),
                     startup_model.prompt_config(),
                     review_entries.unwrap_or_default(),
                 );
+                let snapshot = if read_only {
+                    source.read_only_snapshot(root, repo_skills, config, entries)
+                } else {
+                    source.snapshot_for_config(root, repo_skills, config, entries)
+                };
                 (
                     snapshot.catalog,
                     Some(snapshot.registry),

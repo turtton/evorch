@@ -9,6 +9,7 @@
 //! credential or writes anything ([`runtime::AgentRuntime::preview_base_context_read_only`]).
 use super::{DiagnosticsRead, read_ops};
 use crate::queries::{error, masked, text};
+use config::agent_categories::CategoryId;
 use runtime::{
     AgentRuntime, Role,
     base_context::{BaseContextReport, BaseContextRequest, ContextSource},
@@ -101,6 +102,7 @@ fn compose(
         )
     })?;
     let thread = check_thread(database, spec, target)?;
+    let spec = &effective_spec(runtime, spec, role, target);
     let report = runtime
         .preview_base_context_read_only(BaseContextRequest {
             category: spec.category.clone(),
@@ -118,6 +120,29 @@ fn compose(
             )
         })?;
     Ok(reduce(spec, &report))
+}
+
+/// A Worker that starts a conversation in a project is started with the `conversation` category,
+/// whatever the composer shows (the picker never lists it), so a preview of that shape names it
+/// too. A category chosen on purpose, a run a parent started and the setup project keep what the
+/// spec says.
+fn effective_spec(
+    runtime: &AgentRuntime,
+    spec: &ContextPreviewSpec,
+    role: Role,
+    target: &PreviewTarget,
+) -> ContextPreviewSpec {
+    let setup = target.project_root.as_deref().is_some_and(|root| {
+        runtime.setup_workspace().is_some_and(|setup| {
+            root == setup || root.canonicalize().is_ok_and(|path| path == setup)
+        })
+    });
+    let mut spec = spec.clone();
+    if role == Role::Worker && spec.conversation && !spec.child && !setup && spec.category.is_none()
+    {
+        spec.category = Some(CategoryId::Conversation.to_string());
+    }
+    spec
 }
 
 /// The thread of `spec`, once the ledger says it exists and lives in the project directory `target` names.

@@ -29,6 +29,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(|runtime| runtime)
+}
+
+fn fixture_with(more: impl FnOnce(AgentRuntime) -> AgentRuntime) -> Fixture {
     let user = tempfile::tempdir().unwrap();
     let secret = format!("gh{}_{}", "p", "D".repeat(36));
     std::fs::write(
@@ -49,7 +53,7 @@ fn fixture() -> Fixture {
                 Vec::new(),
                 bus,
             );
-            runtime
+            more(runtime)
                 .with_skill_source(Arc::new(source))
                 .with_project_rules(Arc::new(RulesSource::new(
                     ProjectTrust::Approved,
@@ -399,4 +403,61 @@ fn a_thread_must_be_known_and_live_in_the_previewed_project() {
     let mut orphan = named("mine");
     orphan.project = None;
     assert!(orphan.validate().is_err());
+}
+
+// Given: a Worker, a Planner and a child Worker, each started as a conversation or not
+// When: their previews are read
+// Then: only a Worker that starts a conversation carries the `conversation` category the
+//       composer gives it, whichever way the spec leaves the category, and its text differs
+#[test]
+fn a_worker_conversation_is_previewed_with_the_conversation_category() {
+    let f = fixture();
+    let root = ContextPreviewSpec {
+        conversation: true,
+        child: false,
+        ..spec("worker")
+    };
+    let conversation = preview(&f.world, "root", &root);
+    assert_eq!(conversation.category.as_deref(), Some("conversation"));
+
+    let planner = ContextPreviewSpec {
+        role: "planner".into(),
+        ..root.clone()
+    };
+    assert_eq!(preview(&f.world, "planner", &planner).category, None);
+    let child = ContextPreviewSpec {
+        child: true,
+        ..root.clone()
+    };
+    assert_eq!(preview(&f.world, "child", &child).category, None);
+    let plain = ContextPreviewSpec {
+        conversation: false,
+        ..root.clone()
+    };
+    let plain = preview(&f.world, "plain", &plain);
+    assert_eq!(plain.category, None);
+    assert_ne!(plain.snapshot_ref, conversation.snapshot_ref);
+    assert!(conversation.sections.len() > plain.sections.len());
+}
+
+// Given: a host that composes a project's models on first use (counted) and has not done so
+// When: the project is previewed
+// Then: the preview is refused as unresolved and the host composed nothing
+#[test]
+fn a_preview_does_not_compose_the_models_of_a_project() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let composed = Arc::new(AtomicUsize::new(0));
+    let counted = composed.clone();
+    let f = fixture_with(move |runtime| {
+        runtime.with_project_models(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        }))
+    });
+    assert_eq!(
+        failed(&f.world, "cold", &spec("worker")),
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(composed.load(Ordering::SeqCst), 0);
 }

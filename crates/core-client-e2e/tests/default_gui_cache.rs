@@ -1497,6 +1497,7 @@ async fn context_previews_between_two_turns_leave_the_model_prefix_alone() {
         .collect();
     assert_eq!(requests.len(), 2, "one request per turn, none per preview");
     let (first, second) = (&requests[0], &requests[1]);
+    assert_matches_preview(first, &a, &a_bodies);
     assert_append_only(CacheProtocol::OpenAi, first, second).unwrap();
     for key in ["model", "tools", "prompt_cache_key"] {
         assert_eq!(second.get(key), first.get(key), "{key}");
@@ -1511,6 +1512,71 @@ async fn context_previews_between_two_turns_leave_the_model_prefix_alone() {
     actions.send(Action::Shutdown).await.unwrap();
     window_ended(window).await;
     core.finish();
+}
+
+fn system_text(body: &serde_json::Value) -> String {
+    let mut text = String::new();
+    if let Some(instructions) = body.get("instructions").and_then(|v| v.as_str()) {
+        text.push_str(instructions);
+    }
+    let items = body
+        .get("messages")
+        .or_else(|| body.get("input"))
+        .and_then(|v| v.as_array());
+    for item in items.into_iter().flatten() {
+        if matches!(
+            item.get("role").and_then(|v| v.as_str()),
+            Some("system" | "developer")
+        ) {
+            text.push_str(&item["content"].to_string());
+        }
+    }
+    text
+}
+
+fn tool_names(body: &serde_json::Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            tool.pointer("/function/name")
+                .or_else(|| tool.get("name"))
+                .and_then(|name| name.as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The preview of the shape a conversation was started with names what that run's first request
+/// carried: its tools and the text of each system section, the `conversation`
+/// category's instructions among them.
+fn assert_matches_preview(
+    request: &serde_json::Value,
+    preview: &ContextPreview,
+    bodies: &[ContextSectionBody],
+) {
+    assert_eq!(preview.category.as_deref(), Some("conversation"));
+    // The provider request lists its tools by name, so compare as sets of names.
+    let mut previewed: Vec<String> = preview.tools.iter().map(|tool| tool.name.clone()).collect();
+    previewed.sort();
+    let mut sent = tool_names(request);
+    sent.sort();
+    assert_eq!(sent, previewed, "the tools of the first request");
+    let system = system_text(request);
+    assert!(!system.is_empty(), "{request}");
+    for (section, body) in preview.sections.iter().zip(bodies) {
+        if section.in_system_message && !body.text.truncated {
+            let escaped = serde_json::to_string(&body.text.text).unwrap();
+            let escaped = escaped.trim_matches('"');
+            assert!(
+                system.contains(&body.text.text) || system.contains(escaped),
+                "section {} ({}) is not in the first request's system message",
+                section.index,
+                section.kind
+            );
+        }
+    }
 }
 
 struct ReleaseOnDrop(mock_openai::ResponseGate);

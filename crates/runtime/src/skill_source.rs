@@ -17,6 +17,22 @@ const fn is_repo_scope(scope: SkillScope) -> bool {
     matches!(scope, SkillScope::Repo | SkillScope::RepoAgents)
 }
 
+/// The preset failure a run's snapshot carries: any failure under a run's own configuration,
+/// otherwise only an invalid preset field.
+fn preset_error_of(error: Option<&PromptCompositionError>, has_config: bool) -> Option<String> {
+    error
+        .filter(|error| {
+            has_config
+                || matches!(
+                    error,
+                    PromptCompositionError::PresetResolution(
+                        config::ConfigError::InvalidField { .. }
+                    )
+                )
+        })
+        .map(ToString::to_string)
+}
+
 fn replace_repo_dirs(dirs: &mut Vec<(SkillScope, PathBuf)>, repo_root: &Path) {
     dirs.retain(|(scope, _)| !is_repo_scope(*scope));
     dirs.splice(0..0, repo_skill_dirs(repo_root));
@@ -125,6 +141,45 @@ impl SkillCatalogSource {
         self.snapshot_for_config(repo_root, repo_skills, None, &[])
     }
 
+    /// What [`Self::snapshot_for_config`] would hand a run, for a read: the registry and catalog
+    /// are built the same way but nothing is remembered and no diagnostic is emitted, so it
+    /// neither replaces the shared snapshot nor reaches the self-improvement intake. A catalog
+    /// that does not build falls back to the last good one, as a run's snapshot does.
+    pub(crate) fn read_only_snapshot(
+        &self,
+        repo_root: Option<&Path>,
+        repo_skills: bool,
+        config: Option<&config::Config>,
+        review_entries: &[config::ChainEntryConfig],
+    ) -> SourceSnapshot {
+        let registry = Arc::new(self.discover_for(repo_root, repo_skills));
+        let catalog = build_catalog_with_review_entries(
+            &CatalogBuildInput {
+                config: config.unwrap_or(&self.config),
+                user_presets_dir: self.user_presets_dir.as_deref(),
+                available_agents: &self.available_agents,
+                available_skills: &registry.available_skills(),
+            },
+            review_entries,
+        );
+        let (catalog, error) = match catalog {
+            Ok(catalog) => (Some(Arc::new(catalog)), None),
+            Err(error) => (
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .catalog
+                    .clone(),
+                Some(error),
+            ),
+        };
+        SourceSnapshot {
+            registry,
+            catalog,
+            preset_error: preset_error_of(error.as_ref(), config.is_some()),
+        }
+    }
+
     pub(crate) fn snapshot_for_config(
         &self,
         repo_root: Option<&Path>,
@@ -165,18 +220,7 @@ impl SkillCatalogSource {
                 SourceSnapshot {
                     registry: Arc::clone(&state.registry),
                     catalog: state.catalog.clone(),
-                    preset_error: error
-                        .as_ref()
-                        .filter(|error| {
-                            config.is_some()
-                                || matches!(
-                                    error,
-                                    PromptCompositionError::PresetResolution(
-                                        config::ConfigError::InvalidField { .. }
-                                    )
-                                )
-                        })
-                        .map(ToString::to_string),
+                    preset_error: preset_error_of(error.as_ref(), config.is_some()),
                 },
                 diagnostics,
                 error,

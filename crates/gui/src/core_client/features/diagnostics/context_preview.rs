@@ -676,6 +676,9 @@ pub(super) struct Comparison {
     pub facts: Vec<Fact>,
     pub sections: Vec<Row>,
     pub tools: Vec<Row>,
+    /// Sections and tools the previews did not list (a reply keeps to its bound), which the
+    /// comparison therefore cannot see.
+    pub omitted: u32,
 }
 
 impl Comparison {
@@ -692,10 +695,14 @@ impl Comparison {
 }
 
 fn window_text(window: Option<ContextWindow>) -> String {
+    window_with(window, compact_tokens)
+}
+
+fn window_with(window: Option<ContextWindow>, size: fn(u64) -> String) -> String {
     match window {
         Some(window) => format!(
             "{} tokens ({})",
-            compact_tokens(window.tokens),
+            size(window.tokens),
             match window.source {
                 ContextWindowSource::Override => "override",
                 ContextWindowSource::Catalog => "catalog",
@@ -726,7 +733,9 @@ pub(super) fn compare(a: &ContextPreview, b: &ContextPreview) -> Comparison {
         a.reasoning_effort.clone().unwrap_or_else(|| NONE.into()),
         b.reasoning_effort.clone().unwrap_or_else(|| NONE.into()),
     );
-    fact("Window", window_text(a.window), window_text(b.window));
+    // Windows are compared by their exact size, so a small difference is not rounded away.
+    let exact = |window| window_with(window, |tokens| tokens.to_string());
+    fact("Window", exact(a.window), exact(b.window));
     fact(
         "Category",
         a.category.clone().unwrap_or_else(|| NONE.into()),
@@ -806,6 +815,11 @@ pub(super) fn compare(a: &ContextPreview, b: &ContextPreview) -> Comparison {
         facts,
         sections,
         tools,
+        omitted: a
+            .sections_omitted
+            .saturating_add(a.tools_omitted)
+            .saturating_add(b.sections_omitted)
+            .saturating_add(b.tools_omitted),
     }
 }
 
@@ -814,6 +828,14 @@ pub(super) fn compare(a: &ContextPreview, b: &ContextPreview) -> Comparison {
 
 fn size_text(tokens: Option<u64>) -> String {
     tokens.map_or_else(|| NONE.to_owned(), compact_tokens)
+}
+
+/// A share of the window; one that rounds to nothing is "<1%", not "0%".
+fn percent_text(part: u64, whole: u64) -> String {
+    match part.saturating_mul(100) / whole.max(1) {
+        0 if part > 0 => "<1%".to_owned(),
+        percent => format!("{percent}%"),
+    }
 }
 
 impl PreviewState {
@@ -946,7 +968,9 @@ fn editor(ui: &mut egui::Ui, side: &mut Side, id: usize, choices: &Choices) -> b
     changed |= skills_picker(ui, side, id, choices);
     changed |= ui
         .checkbox(&mut side.shape.conversation, "Root conversation")
-        .on_hover_text("Started the way the composer starts a conversation.")
+        .on_hover_text(
+            "Started the way the composer starts a conversation: a Worker gets the conversation category, which this list does not offer.",
+        )
         .changed();
     changed |= ui
         .checkbox(&mut side.shape.child, "Started by a parent run")
@@ -1047,11 +1071,11 @@ fn summary(ui: &mut egui::Ui, preview: &ContextPreview) {
                 Some(window) => {
                     ui.label(medium(format!("{} tokens", compact_tokens(window.tokens))));
                     ui.label(muted(format!(
-                        "{} \u{b7} {}% taken by the base context",
+                        "{} \u{b7} {} taken by the base context",
                         window_text(Some(window))
                             .split_once('(')
                             .map_or("", |(_, source)| source.trim_end_matches(')')),
-                        total.saturating_mul(100) / window.tokens.max(1)
+                        percent_text(total, window.tokens)
                     )));
                 }
                 None => {
@@ -1253,10 +1277,19 @@ fn comparison_panel(ui: &mut egui::Ui, a: &Side, b: &Side) {
     soft_frame(palette().SURFACE_RAISED).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if comparison.is_same() {
-            ui.label(medium("No difference"));
-            ui.label(muted(
-                "Both give the model the same model, window, sections and tools.",
-            ));
+            ui.label(medium(if comparison.omitted == 0 {
+                "No difference"
+            } else {
+                "No difference among the listed parts"
+            }));
+            ui.label(muted(if comparison.omitted == 0 {
+                "Both give the model the same model, window, sections and tools.".to_owned()
+            } else {
+                format!(
+                    "{} sections or tools are beyond what a reply lists and were not compared.",
+                    comparison.omitted
+                )
+            }));
             return;
         }
         if !comparison.facts.is_empty() {
