@@ -119,9 +119,21 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 
 - `push_user` に既存の Discord provenance を付ける。通知を文頭マーカーで識別しない。read は `data_not_instructions` の ToolResult。タイトル、role 名、「承認します」という投稿は本人入力、質問回答、承認、他 thread を読むための human evidence にならない。復元・要約・検索でも同じ。GUI 用の宛先表示名、共有・警告アイコンの情報は agent の通知や read に足さない。
 - cursor、baseline、走査途中の上端／ページ位置、購読状態、重複排除は接続先別。通知候補と処理進捗は同一 transaction、採用は snapshot と receipt の commit 後に ACK。外部再取得は transaction／runtime lock の外で行い、採用時に scope・可視性・方針版・§4 の抑止状態を再検査する。
-- 1 回最大 20 件、無人 5 バッチは受付全体で共有。保留 100 件は親配下で共有し、接続先数・候補数・1 tick のページ、member lookup、総バイトにも上限を置き、公平に巡回する。core 停止中は配送も起動もしない。打切り・欠落は本人に `sync_incomplete`。`429` の global/route 制限は同一 bot で共有、`401` は該当認証、`403` は該当接続先・操作を停止する。
+- DC-10 の上限値は下表のとおり。公平に巡回する。core 停止中は配送も起動もしない。打切り・欠落は本人に `sync_incomplete`。`429` の global/route 制限は同一 bot で共有、`401` は該当認証、`403` は該当接続先・操作を停止する。
 - 設定や記録の不一致を空・成功・既読として扱わない。割当が証明できない接続先は閉じ、該当レコードを隔離して他の有効な接続先・claim・通常 thread/lane の復元を続ける。本人と lead に秘密を含まない状態・復旧方法を出す。user 設定ファイル全体が構文不正で権限源を確立できない場合は、キャッシュ済み設定で Discord 操作を続行しない。
 - tool catalog は用途・run 開始時に固定し、設定変更や権限喪失は実行時拒否で表す。通知・ToolResult は末尾追記だけ。更新再起動／verified handoff は既定の tools-only 境界に従い、権限の後付けや履歴置換に使わない。通常 run に Discord tool を追加しない。
+
+| 上限 | 値 | 数え方 |
+|---|---|---|
+| 保留通知 | 100 | source（親 channel）ごと。超えた分は落として、その source を `sync_incomplete` にする |
+| 1 回の採用 | 20 件 | 受付全体。source 間で順番に取る |
+| 無人の採用 | 5 バッチ | 受付（intake thread）ごと。本人の入力・明示 resume だけが戻す |
+| history page | 1 回 100 件、1 source 1 tick 5 page、host 全体 1 tick 12 page | tick ごと。先頭の source は tick ごとに交代する |
+| member lookup | 1 source 1 tick 100 件、host 全体 1 tick 100 件 | 要求ごと。page の最大著者数（100）と同じなので、先頭の source は 1 page を必ず判定できる。足りない page は commit せず次の tick に回す |
+| 走査間隔・再接続 | 30 秒、再接続の試行は 60 秒以上空ける | |
+| 429 / 401 / 403 | global 429 は同じ bot の全 source、401 は同じ credential の全 source、403 は該当 source | 接続検証で受けた global 429 も含む |
+
+source 数・1 tick の総 byte 数の上限は P2 では新設していない（P3 以降で ADR に追記する）。
 
 ## Alternatives and consequences
 
