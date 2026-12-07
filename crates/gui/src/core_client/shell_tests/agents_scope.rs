@@ -570,8 +570,16 @@ fn the_lane_mark_of_a_pane_opens_that_lane_thread() {
     assert_eq!(screen.lane_marks_in_tab(), 4);
     let mark = "Open lane: Lane Gamma";
 
+    let cursor = |screen: &Screen| screen.harness.output().platform_output.cursor_icon;
+    assert_ne!(cursor(&screen), egui::CursorIcon::PointingHand);
+
     screen.harness.get_by_label(mark).hover();
     screen.harness.run_steps(3);
+    assert_eq!(
+        cursor(&screen),
+        egui::CursorIcon::PointingHand,
+        "the mark shows it can be pressed"
+    );
     assert_eq!(
         screen.harness.get_all_by_label(mark).count(),
         2,
