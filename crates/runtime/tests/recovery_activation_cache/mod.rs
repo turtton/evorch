@@ -34,6 +34,8 @@ mod plan_link_tools;
 mod plan_reminder_due;
 mod plan_review_verdict_schema;
 mod plan_schema;
+mod planner_delegate_description;
+mod planner_scratch;
 mod question_listing_schema;
 mod reminder_recurrence_schema;
 mod reminder_tools_schema;
@@ -78,6 +80,13 @@ enum SchemaCase {
     LaneSendUnchanged,
     LaneRevisions,
     LaneRevisionsUnchanged,
+    /// The `delegate` description of the Planner branch changed (#1550).
+    PlannerDelegate,
+    PlannerDelegateUnchanged,
+    /// A Planner whose run holds a dedicated scratch (the mark is saved with the run).
+    PlannerScratch,
+    /// A Planner of a build before the mark: no dedicated scratch, the old catalog.
+    PlannerLegacy,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -136,8 +145,22 @@ pub(super) fn settings(h: &Harness) -> Config {
             daybreak: Default::default(),
             speed: Default::default(),
         });
+    current
+        .routing
+        .routes
+        .get_mut("planner")
+        .unwrap()
+        .push(config::RouteCandidateConfig {
+            profile: "fallback".into(),
+            model: None,
+            auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        });
     current.agents.orchestrator.generation.temperature = Some(0.25);
     current.agents.orchestrator.generation.max_tokens = Some(321);
+    current.agents.roles.planner.generation.temperature = Some(0.25);
+    current.agents.roles.planner.generation.max_tokens = Some(321);
     super::model_tool_descriptions_cache::configure(&mut current);
     current
 }
@@ -227,6 +250,37 @@ fn process_with_prompts(
     predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
     prompts: Arc<SystemPromptCatalog>,
 ) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
+    build_process(
+        h,
+        current,
+        storage,
+        config,
+        read,
+        extra_tools,
+        predecessor,
+        prompts,
+        None,
+    )
+}
+
+/// A project root and sandbox factory for a run that needs a sandbox (a Planner with a dedicated scratch).
+pub(super) struct Sandboxed {
+    pub root: std::path::PathBuf,
+    pub factory: Arc<dyn runtime::SandboxFactory>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_process(
+    h: &Harness,
+    current: &Config,
+    storage: &storage::Storage,
+    config: &storage::StorageConfig,
+    read: Arc<dyn Tool>,
+    extra_tools: Vec<Arc<dyn Tool>>,
+    predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
+    prompts: Arc<SystemPromptCatalog>,
+    sandboxed: Option<Sandboxed>,
+) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
     let bus = Arc::new(EventBus::new(1024));
     let receiver = bus.subscribe();
     let mut executor = ToolExecutor::new(bus.clone());
@@ -259,10 +313,19 @@ fn process_with_prompts(
         }),
         None => model.clone(),
     };
-    let runtime = AgentRuntime::new(bus, Arc::new(executor), execution)
-        .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
-        .with_system_prompts(prompts)
-        .with_compaction(current.compaction.clone());
+    let runtime = match sandboxed {
+        Some(sandboxed) => AgentRuntime::with_sandbox_factory(
+            bus,
+            Arc::new(executor),
+            execution,
+            sandboxed.factory,
+        )
+        .with_sandbox_root(sandboxed.root),
+        None => AgentRuntime::new(bus, Arc::new(executor), execution),
+    }
+    .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
+    .with_system_prompts(prompts)
+    .with_compaction(current.compaction.clone());
     runtime.reload_model_settings(current);
     runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
         h._directory.path().join("attachment-scratch"),
@@ -387,6 +450,12 @@ async fn recover_case(
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
+    let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
+    let planner_case = matches!(
+        schema_case,
+        SchemaCase::PlannerScratch | SchemaCase::PlannerLegacy
+    );
+    let planner_scratch = matches!(schema_case, SchemaCase::PlannerScratch);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
@@ -425,6 +494,7 @@ async fn recover_case(
         || question_listing
         || ask_user
         || lane_send
+        || planner_delegate
         || lane_revisions
         || lane_list_closed
         || categories
@@ -438,6 +508,7 @@ async fn recover_case(
             schema_case,
             SchemaCase::LaneSendUnchanged
                 | SchemaCase::LaneRevisionsUnchanged
+                | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -498,6 +569,9 @@ async fn recover_case(
     }
     if lane_revisions {
         script.insert(0, lane_revision_description::legacy_call());
+    }
+    if planner_delegate {
+        script.insert(0, planner_delegate_description::legacy_call());
     }
     if lane_list_closed {
         script.insert(0, lane_list_closed_schema::legacy_call());
@@ -583,6 +657,7 @@ async fn recover_case(
             ask_user,
             lane_send,
             lane_revisions,
+            planner_delegate,
             lane_list_closed,
             categories,
             wait_liveness,
@@ -603,6 +678,8 @@ async fn recover_case(
     });
     let extra_tools = if evaluator {
         evaluation_wait::evaluator_tools(&h, &storage, &config)
+    } else if planner_case {
+        planner_scratch::extra_tools()
     } else if apply_patch_description {
         vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
     } else if shell_poll {
@@ -612,15 +689,29 @@ async fn recover_case(
     } else {
         Vec::new()
     };
-    let (old, old_model, mut events) = process_with_tools_and_catalog(
-        &h,
-        &current,
-        &storage,
-        &config,
-        Arc::new(BulkRead),
-        extra_tools.clone(),
-        predecessor.clone(),
-    );
+    let (old, old_model, mut events) = if planner_case {
+        build_process(
+            &h,
+            &current,
+            &storage,
+            &config,
+            Arc::new(BulkRead),
+            extra_tools.clone(),
+            predecessor.clone(),
+            contract_prompts(),
+            Some(planner_scratch::sandboxed(&h)),
+        )
+    } else {
+        process_with_tools_and_catalog(
+            &h,
+            &current,
+            &storage,
+            &config,
+            Arc::new(BulkRead),
+            extra_tools.clone(),
+            predecessor.clone(),
+        )
+    };
     let attachment = CacheAttachment::new(&old, "wire-recovery-thread");
     let prompt = attachment.prompt("Keep original task");
     // Current-thread test: pin is installed before the admitted task is polled.
@@ -631,6 +722,8 @@ async fn recover_case(
                 Role::Evaluator
             } else if orchestrator {
                 Role::Orchestrator
+            } else if planner_case {
+                Role::Planner
             } else {
                 Role::Worker
             },
@@ -640,6 +733,7 @@ async fn recover_case(
                 interactive: true,
                 keep_alive: true,
                 lane_scope,
+                planner_scratch,
                 ..RunConfig::default()
             },
         )
@@ -649,6 +743,8 @@ async fn recover_case(
             "evaluator"
         } else if orchestrator {
             "orchestrator"
+        } else if planner_case {
+            "planner"
         } else {
             "worker"
         }
@@ -844,7 +940,7 @@ async fn recover_case(
     if changed_settings {
         current.agents.worker.base.generation.temperature = Some(0.75);
     }
-    let (mut restarted, model, mut events) = process_with_prompts(
+    let (mut restarted, model, mut events) = build_process(
         &h,
         &current,
         &storage,
@@ -856,6 +952,7 @@ async fn recover_case(
         extra_tools,
         None,
         successor_prompts(),
+        planner_case.then(|| planner_scratch::sandboxed(&h)),
     );
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
@@ -930,6 +1027,7 @@ async fn recover_case(
             || ask_user
             || lane_send
             || lane_revisions
+            || planner_delegate
             || lane_list_closed
             || categories
             || review_of
@@ -1017,6 +1115,7 @@ async fn recover_case(
                 || ask_user
                 || lane_send
                 || lane_revisions
+                || planner_delegate
                 || lane_list_closed
                 || categories
                 || shell_poll
@@ -1080,6 +1179,7 @@ async fn recover_case(
                 interactive: true,
                 keep_alive: true,
                 lane_scope,
+                planner_scratch,
                 ..Default::default()
             },
         )]),
@@ -1276,12 +1376,15 @@ async fn recover_case(
             assert_eq!(diagnosis.changed, [event_bus::CacheInputComponent::Tools]);
         }
     }
-    assert!(
-        requests.last().unwrap()[history_key]
-            .to_string()
-            .contains("persistent attachment cache fixture"),
-        "the successor must return the contents from the original attachment path"
-    );
+    // A sandboxed run reads with the standard `read`, which the fixture's `index` calls do not fit.
+    if !planner_case {
+        assert!(
+            requests.last().unwrap()[history_key]
+                .to_string()
+                .contains("persistent attachment cache fixture"),
+            "the successor must return the contents from the original attachment path"
+        );
+    }
     // Lite leads `input` with the definitions, which are not conversation history.
     let skip = usize::from(lite);
     let prefix = &original[history_key].as_array().unwrap()[skip..];
@@ -1306,6 +1409,14 @@ async fn recover_case(
             assert!(
                 tools.contains("\"lane_list\"") && tools.contains("\"lane_close\""),
                 "the unchanged control must carry lane_list and lane_close"
+            );
+        }
+    }
+    if matches!(schema_case, SchemaCase::PlannerDelegateUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"delegate\""),
+                "the unchanged control must carry delegate"
             );
         }
     }
@@ -1484,6 +1595,20 @@ async fn recover_case(
     }
     if lane_list_closed {
         lane_list_closed_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if planner_delegate {
+        planner_delegate_description::assert_transition(
             h.wire,
             &requests,
             after_index,

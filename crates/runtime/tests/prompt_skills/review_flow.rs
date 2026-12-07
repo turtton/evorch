@@ -84,13 +84,13 @@ fn each_role_receives_its_part_of_the_review_flow_contract() {
         "再掲せず",
         "1 か所にまとめる",
         "前の版から増えたバイト数",
+        "専用 scratch",
+        "試作",
     ] {
         assert!(planner.contains(term), "Planner: {term}");
     }
-    // The Planner is still the body-returning role.
-    for absent in ["submit_plan", "scratch", "試作"] {
-        assert!(!planner.contains(absent), "Planner: {absent}");
-    }
+    // The Planner returns its plan in the body; the file submission of #1179 is not part of it.
+    assert!(!planner.contains("submit_plan"), "Planner: submit_plan");
 
     let worker = prompt(Role::Worker, Some("wide"));
     for term in ["制約ごとの証拠", "計画からの逸脱", "指摘ごとの修正結果"] {

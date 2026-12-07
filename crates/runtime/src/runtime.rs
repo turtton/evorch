@@ -367,6 +367,9 @@ pub struct WorkspaceMounts {
     pub scratch: Option<PathBuf>,
     /// The project's allowed directories, read again on every command, with this run's access.
     pub allowed: Option<sandbox::AllowedRegions>,
+    /// The scratch is the only writable region; everything else is read-only and
+    /// `rw_binds` are ignored (see [`sandbox::SandboxBoundary::scratch_only_writes`]).
+    pub scratch_only_writes: bool,
 }
 
 impl WorkspaceMounts {
@@ -380,6 +383,7 @@ impl WorkspaceMounts {
             rw_binds: Vec::new(),
             scratch: None,
             allowed: None,
+            scratch_only_writes: false,
         }
     }
 }
@@ -1940,11 +1944,16 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
         {
+            let key = if config.planner_scratch {
+                crate::scratch::ScratchKey::Run(run_id)
+            } else {
+                self.scratch_key(parent.unwrap_or(run_id))
+            };
             Some((
                 self.thread_scratch().map_err(|error| RuntimeError::Model {
                     reason: format!("scratch admission failed: {error}"),
                 })?,
-                self.scratch_key(parent.unwrap_or(run_id)),
+                key,
             ))
         } else {
             None

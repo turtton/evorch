@@ -775,6 +775,15 @@ pub(crate) async fn run_agent(
             );
             return;
         }
+        // A run confined to its scratch never starts without the sandbox that confines it:
+        // no shared scratch, writable project root or direct executor stands in.
+        if state.task.config.planner_scratch && (sandbox_root.is_none() || benchmark_mode) {
+            state.finish_error(
+                "a Planner with its own scratch needs its own sandbox, and this runtime has none"
+                    .into(),
+            );
+            return;
+        }
         // Runs that get their own sandbox share their thread's scratch (ADR 0033).
         if sandbox_root.is_some() && !benchmark_mode {
             match state.prepare_scratch(is_restored) {
@@ -783,6 +792,10 @@ pub(crate) async fn run_agent(
                     state.finish_error(format!("scratch setup failed: {error}"));
                     return;
                 }
+            }
+            if state.task.config.planner_scratch && state.scratch.is_none() {
+                state.finish_error("scratch setup failed: no dedicated scratch".into());
+                return;
             }
         }
         if let Some(root) = sandbox_root.clone() {
@@ -849,6 +862,7 @@ pub(crate) async fn run_agent(
                     rw_binds: Vec::new(),
                     scratch: state.scratch_dir().map(std::path::Path::to_path_buf),
                     allowed: state.allowed_directories.clone(),
+                    scratch_only_writes: state.task.config.planner_scratch,
                 };
                 let sandbox = match state
                     .shared
@@ -894,8 +908,14 @@ pub(crate) async fn run_agent(
             match executor {
                 Ok(executor) => {
                     if let Some(runtime) = state.runtime() {
-                        runtime.configure_shell_escalation(&executor, state.scratch_dir());
+                        // A confined run gets no escalation gate to review a way out.
+                        if !state.task.config.planner_scratch {
+                            runtime.configure_shell_escalation(&executor, state.scratch_dir());
+                        }
                         runtime.configure_shell_environment(&executor);
+                    }
+                    if state.task.config.planner_scratch {
+                        executor.deny_host_access();
                     }
                     state.shared.executor = executor;
                     state.start_scratch_monitor();

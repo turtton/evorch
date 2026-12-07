@@ -241,6 +241,11 @@ pub struct RunConfig {
     /// Set by the runtime at final-review delegation, never copied from the parent.
     #[doc(hidden)]
     pub review_basis: Option<ReviewBasis>,
+    /// Set by the runtime when it delegates a Planner that gets a dedicated scratch with
+    /// read-only access to everything else. Never inherited, never taken from delegate
+    /// arguments or settings; a restored run takes it only from its saved descriptor.
+    #[doc(hidden)]
+    pub planner_scratch: bool,
     /// Explicit model selection for this run; absent means normal routing.
     pub model_preference: Option<crate::ModelPreference>,
     /// ユーザー入力を待ち受ける対話モードか。既定は `false` (非対話)。

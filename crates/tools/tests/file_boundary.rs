@@ -1477,3 +1477,233 @@ async fn a_search_only_ancestor_does_not_block_a_known_file() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.unwrap().content.contains("behind a search-only"));
 }
+
+/// The boundary of a Planner confined to its scratch: the project root (read-only), one
+/// allowed directory (`readonly`, read-only), the Cargo cache and the scratch.
+fn confined_executor(layout: &Layout, gate: Option<&Arc<RecordingGate>>) -> ToolExecutor {
+    let executor = ToolExecutor::with_standard_tools_in(
+        Arc::new(EventBus::new(256)),
+        Arc::new(DirectSandbox::new_unchecked()),
+        Some(layout.project.clone()),
+    );
+    let boundary = SandboxBoundary::new(layout.project.clone())
+        .cargo_cache(&layout.cargo)
+        .with_allowed(
+            LivePaths::new(vec![layout.readonly.clone()]),
+            PathAccess::ReadOnly,
+        )
+        .with_scratch(&layout.scratch)
+        .scratch_only_writes();
+    executor.set_file_boundary(&boundary);
+    if let Some(gate) = gate {
+        executor.set_shell_escalation(gate.clone(), Arc::new(DirectSandbox::new_unchecked()));
+    }
+    executor.deny_host_access();
+    if let Some(gate) = gate {
+        // Setting a gate after the confinement changes nothing.
+        executor.set_shell_escalation(gate.clone(), Arc::new(DirectSandbox::new_unchecked()));
+    }
+    executor
+}
+
+// Given: a file-tool executor confined to its scratch, with a project, an allowed directory
+//        and links that point out of the scratch
+// When: the file tools write, edit, read and search in each of them
+// Then: the scratch takes write, edit and read; the project and the allowed directory can be
+//       read and searched but no file is created, changed or removed in them or through a
+//       link, and nothing outside the boundary is readable
+#[tokio::test]
+async fn a_confined_run_writes_only_in_its_scratch() {
+    let layout = layout();
+    let gate = Arc::new(RecordingGate {
+        approve: true,
+        ..RecordingGate::default()
+    });
+    let executor = confined_executor(&layout, Some(&gate));
+    let ctx = context();
+    let call =
+        async |tool: &str, args: serde_json::Value| executor.execute(&ctx, tool, tool, args).await;
+
+    let note = layout.scratch.join("note.txt");
+    let created = call("write", json!({"path": note, "content": "alpha\n"})).await;
+    assert!(!created.unwrap().is_error);
+    let edited = call(
+        "edit",
+        json!({"path": note, "old_string": "alpha", "new_string": "beta"}),
+    )
+    .await;
+    assert!(!edited.unwrap().is_error);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "beta\n");
+    let read_back = call("read", json!({"path": note})).await.unwrap();
+    assert!(read_back.content.contains("beta"));
+    for (tool, args) in [
+        ("read", json!({"path": layout.project.join("inside.txt")})),
+        ("read", json!({"path": layout.readonly.join("shared.txt")})),
+        (
+            "grep",
+            json!({"pattern": "project file", "path": layout.project}),
+        ),
+    ] {
+        let result = call(tool, args).await.unwrap();
+        assert!(!result.is_error, "{tool}: {}", result.content);
+    }
+
+    let link_to_project = layout.scratch.join("to-project");
+    let link_to_outside = layout.scratch.join("to-outside");
+    std::os::unix::fs::symlink(layout.project.join("inside.txt"), &link_to_project).unwrap();
+    std::os::unix::fs::symlink(layout.outside.join("secret.txt"), &link_to_outside).unwrap();
+    let refused = [
+        (
+            "write",
+            json!({"path": layout.project.join("new.txt"), "content": "x"}),
+        ),
+        (
+            "write",
+            json!({"path": layout.project.join("inside.txt"), "content": "x"}),
+        ),
+        (
+            "edit",
+            json!({"path": layout.project.join("inside.txt"), "old_string": "project", "new_string": "changed"}),
+        ),
+        (
+            "write",
+            json!({"path": layout.readonly.join("new.txt"), "content": "x"}),
+        ),
+        (
+            "edit",
+            json!({"path": layout.readonly.join("shared.txt"), "old_string": "read-only", "new_string": "changed"}),
+        ),
+        (
+            "write",
+            json!({"path": layout.cargo.join("new.txt"), "content": "x"}),
+        ),
+        (
+            "write",
+            json!({"path": layout.outside.join("new.txt"), "content": "x"}),
+        ),
+        ("write", json!({"path": link_to_project, "content": "x"})),
+        ("write", json!({"path": link_to_outside, "content": "x"})),
+        ("read", json!({"path": layout.outside.join("secret.txt")})),
+        ("grep", json!({"pattern": "token", "path": layout.outside})),
+    ];
+    for (tool, args) in refused {
+        let reason = denial(call(tool, args.clone()).await);
+        assert!(
+            !reason.contains("unsandboxed"),
+            "{tool} {args}: no reviewed retry is offered: {reason}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(layout.project.join("inside.txt")).unwrap(),
+        "project file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.readonly.join("shared.txt")).unwrap(),
+        "read-only file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.outside.join("secret.txt")).unwrap(),
+        SECRET
+    );
+    for absent in [
+        layout.project.join("new.txt"),
+        layout.readonly.join("new.txt"),
+        layout.cargo.join("new.txt"),
+        layout.outside.join("new.txt"),
+    ] {
+        assert!(!absent.exists(), "{}", absent.display());
+    }
+    assert!(gate.requests.lock().unwrap().is_empty());
+}
+
+// Given: a confined executor (and a fork of it for a nested call), with a review gate that
+//        would approve everything and a justification for every call
+// When: shell and the file tools ask for `unsandboxed` access, inside and outside the boundary,
+//       or the shell asks for network access
+// Then: each call is refused before any review, with no host execution; isolated calls still run
+#[tokio::test]
+async fn a_confined_run_refuses_every_escalation_without_a_review() {
+    let layout = layout();
+    let gate = Arc::new(RecordingGate {
+        approve: true,
+        ..RecordingGate::default()
+    });
+    let executor = confined_executor(&layout, Some(&gate));
+    let fork = executor.fork_with_run_tools(std::iter::empty()).unwrap();
+    let ctx = context();
+    let marker = layout.scratch.join("host-ran");
+    let command = format!("touch '{}'", marker.display());
+    for executor in [&executor, &fork] {
+        let inside = layout.project.join("inside.txt");
+        let outside = layout.outside.join("secret.txt");
+        let attempts = [
+            (
+                "shell",
+                json!({"command": command, "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "shell",
+                json!({"command": command, "sandbox_access": "network", "justification": "needed"}),
+            ),
+            (
+                "read",
+                json!({"path": inside, "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "read",
+                json!({"path": outside, "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "grep",
+                json!({"pattern": "token", "path": layout.outside, "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "write",
+                json!({"path": layout.outside.join("w.txt"), "content": "x", "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "write",
+                json!({"path": layout.scratch.join("w.txt"), "content": "x", "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "edit",
+                json!({"path": inside, "old_string": "project", "new_string": "x", "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+        ];
+        for (tool, args) in attempts {
+            let reason = denial(executor.execute(&ctx, tool, tool, args.clone()).await);
+            assert!(
+                reason.contains("confined to its own scratch"),
+                "{tool} {args}: {reason}"
+            );
+        }
+    }
+    assert!(
+        gate.requests.lock().unwrap().is_empty(),
+        "no review was requested"
+    );
+    assert!(!marker.exists(), "nothing ran outside the sandbox");
+    assert!(!layout.outside.join("w.txt").exists());
+    assert!(!layout.scratch.join("w.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(layout.project.join("inside.txt")).unwrap(),
+        "project file"
+    );
+
+    let isolated = executor
+        .execute(
+            &ctx,
+            "write",
+            "isolated",
+            json!({"path": layout.scratch.join("ok.txt"), "content": "ok", "sandbox_access": "isolated"}),
+        )
+        .await
+        .unwrap();
+    assert!(!isolated.is_error);
+    let shell = executor
+        .execute(&ctx, "shell", "shell", json!({"command": command}))
+        .await
+        .unwrap();
+    assert!(!shell.is_error, "{}", shell.content);
+    assert!(marker.exists(), "an isolated shell call still runs");
+}

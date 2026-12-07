@@ -35,6 +35,8 @@ evorch の lane **23 thread（審査あり 20、比較 3）**を調べた。plan
 
 ### 2. Planner は scratch で試作を実行し、計画をファイルで提出する
 
+> **採用範囲（#1550）：** 付録 A の PR2 軽量版として、専用 scratch での試作と workspace・許可ディレクトリの RO を採用する。以下のうち、ファイル提出（`submit_plan`）と `apply_patch` の開放は今回採用しない。計画は最終応答本文で返し、親は `output_ref` で渡す。
+
 **書ける場所は自 run の scratch だけとする。** ファイル提出型の Planner には、既存の `write` / `edit`、試作用の隔離 `shell` を開放する。モデルが `apply_patch` 方式を使う場合は、既存の編集インターフェース選択に従い、同じ境界で `write` / `edit` の代わりに使う。workspace は `.git` を含めて read-only。追加の許可ディレクトリ、その HOME 側の別名、共有ビルドキャッシュも read-only とする。thread の共有 `$TMPDIR` をそのまま RW では渡さない。shell と直接のファイルツールは同じ境界を使う。
 
 これにより、git リポジトリでないプロジェクトでも、チェックアウトや worktree を作らずに計画を書き、試作品を実行できる。ビルド出力と試験データも自分の scratch に置く。workspace 内のソースを変更しなければ成立しない実験や、隔離外のコマンドが必要なら、その限界を親に報告する。Planner に非隔離 shell、境界外の書込み許可、汎用 `delegate` を与えない。本番変更は Worker の役割である。
@@ -124,7 +126,7 @@ R3 不合格後に lead が継続を決めた場合、例えば Worker に修正
 
 **依存順序：採択 → PR1 と利用設定の切替 → PR2・PR3 → PR4 → 新フローの運用開始。** category を設定だけで増減する後続作業の着手条件は §3 に定めた一つだけであり、この列に自動で PR5 を足さない。
 
-PR2 は保留する（issue #1179）。現行コードには、提出型 Planner の scratch が他の run の実効 RW 範囲と run の存続中ずっと重ならないことを保証する強制点がないため、PR1・PR3・PR4 は PR2 に依存せず先に進め、PR4 では Planner を本文型のままにする。
+PR2 は、#1179 の全体案からファイル提出（`submit_plan`）と `apply_patch` の開放を除いた**軽量版（issue #1550）**として採用する。Planner は専用 scratch で試作・実測でき、計画は従来どおり最終応答本文で返し、親は既存の `output_ref` で渡す。提出機能がないため、PR1・PR3・PR4 は PR2 と独立に進められる。
 
 ### 0. 採択・設定の事前確認
 
@@ -140,16 +142,16 @@ PR2 は保留する（issue #1179）。現行コードには、提出型 Planner
 - **運用切替の単位：** 旧設定の控えを取り、PR1 build で移行候補を strict 検証する。廃止 category で実行中の仕事を完了・停止できることを確認し、**利用者が PR1 build へ切り替える時点で、選択中および利用する profile と明示 scope の設定も移す**。PR4 まで待たず、逆に旧 build 稼働中に新設定を reload させない。検証不合格なら旧 build と旧設定の組を維持する。利用者の設定は無断で編集しない。
 - **cache：** 新規 run は新 preset と schema。既送信 run は system を差し替えず、再起動時に変わった実効 catalog だけを tools-only 境界で扱う。旧 instructions に従った廃止 ID の新規委譲には、有効な選択肢を通常のエラーとして返す。別のモデル・scope に黙って移さない。
 
-### PR2 — Planner の編集・隔離 shell を専用 scratch に閉じ、ファイルを提出できるようにする
+### PR2（軽量版・#1550）— Planner の編集・隔離 shell を専用 scratch に閉じる
 
-PR2 は保留する（issue #1179）。現行コードには、提出型 Planner の scratch が他の run の実効 RW 範囲と run の存続中ずっと重ならないことを保証する強制点がないため、PR1・PR3・PR4 は PR2 に依存せず先に進め、PR4 では Planner を本文型のままにする。
+本 PR は §2 のうち、専用 scratch・編集・隔離 shell・workspace と許可ディレクトリの RO だけを実装する。**§2 のファイル提出（`submit_plan`）と `apply_patch` の開放は今回採用しない。** 計画は最終応答本文で返し、親は既存の `(run_id, output_ref)` で Worker と Reviewer に同じ版を渡す。#1179 の全体案は、scratch が他 run の実効 RW 範囲と run の存続中ずっと重ならないことの強制点を要するため採らず、本 PR は run ごとの専用 key と mount の順序（最後の RO workspace bind が勝つ）で足りる範囲に限る。
 
-- **run と権限の持ち主：** `crates/runtime/src/{run,policy,agent_loop}.rs` で、新規のファイル提出型 Planner にだけ runtime が提出モードを設定する。通常復元の run 記述と planned resume で同じモードを復元し、記録がない旧 Planner は本文型にする。role 名・現在の preset・草稿の存在からモードを推測しない。`Role::Planner` 全体を一律に Worker 相当にしない。
+- **run と権限の持ち主：** `crates/runtime/src/{run,policy,agent_loop}.rs` で、新しく delegate される通常の Planner で sandbox root があり benchmark でないときだけ、runtime が専用 scratch モードを設定する（親から継承せず、delegate 引数と設定には出さない）。通常復元の run 記述と planned resume で同じモードを保存値から復元し、記録がない旧 Planner は従来の読み取り専用 catalog のままにする。このモードで増えるのは `shell` / `write` / `edit` だけで、`apply_patch`・`submit_plan`・`delegate` は増えない。role 名・現在の preset・草稿の存在からモードを推測しない。`Role::Planner` 全体を一律に Worker 相当にしない。
 - **scratch と回収：** `runtime/src/scratch.rs` の準備・実行登録・shell 利用追跡に、提出型だけ `ScratchKey::Run(当該Plannerのrun_id)` を使う経路を接続する。通常の thread の key 解決は変えない。既存の管理親の下に `r.<run_id>` を置き、利用者に示す `$TMPDIR` と「専用／共有」の説明を実態に合わせる。並行 2 Planner の書込み先が異なること、使用中に掃除しないこと、排他的 sweep で試作も配下ごと回収されることを試す。提出済み本文は scratch の削除後も既存出力として扱い、未提出草稿が消えた復元では再作成を求める。attach­ments・別の live thread・他の所有者の領域に回収対象を広げない。
 - **境界を作る箇所：** `runtime/src/policy.rs` の `allowed_access()` のツール名由来の既定は他 role で維持し、提出型では RO を明示する。`WorkspaceMounts` → `runtime/src/network.rs::sandbox_boundary` → `crates/sandbox/src/boundary{,/mounts}.rs` に workspace の access を渡し、最後の workspace bind **自体**を RO にする。自 run の scratch のみ RW、余分な `rw_binds` なしとする。`bwrap` の `$TMPDIR`・`/tmp` はその scratch を指す。直接の編集・読取り・提出では host 側の正しい run パスを使う。別名・重複 mount・許可ディレクトリの動的更新でも workspace や cache が RW にならないことを確かめる。
 - **境界を使う箇所：** `crates/tools/src/executor/workspace_boundary.rs` の直接ツールと shell に同じ実効境界を適用する。提出型では境界外書込みや `sandbox_access: unsandboxed` による shell・編集への昇格を、通常の審査・承認に渡す前に拒否する。`run_js` 内のツール呼出し、複数パスを取る patch、復元後の dispatch にも同じ上限を適用する。sandbox 未構成・作成失敗・隔離されない executor で通常の編集ツールや host shell に fallback しない。Planner 用の新コマンド言語や汎用権限管理機構は作らない。
-- **提出：** `runtime/src/meta/` の登録・dispatch・完了処理、`runtime/src/output_attachments.rs`、Planner preset とその delegate 説明を更新する。`submit_plan(path)` は runtime が所有する scratch を基準に通常ファイルを開き、リンク・領域外・変更競合で別ファイルを採らない形で、一度取得したバイト列を検査して確定する。空、不正 UTF-8、機密保護に抵触、上限超過、未解決の blocking question は成功終了にしない。直接子限定、既存添付上限（1 出力 64 KiB、合計 128 KiB 等）、古い ref の拒否を維持する。既存の進捗用 `plan_read` / `plan_update` は転用しない。
-- **受入・cache：** git なしの fixture で「scratch に書く → 編集 → 隔離 shell で試作を実行 → submit → 同じ版を二つの子に渡す」を通す。直接ツール・実 sandbox の双方で、workspace・追加ディレクトリは読めるが変更できず、他 run や境界外に書けないことを確認する。Worker / Reviewer の従来の access は不変。復元時は**現 build の catalog を保存済みモードと許可で絞る**。旧本文型の再開で権限が増えず、新提出型の再開で境界が緩まず、過去の system・ToolResult を再生成しないことを wire で試す。
+- **提出（今回は採用しない）：** `submit_plan`、提出ファイルの形式、提出の完了処理は作らない。Planner preset と `delegate` の Planner 説明は、専用 scratch で試作でき、計画は本文で返すことだけを伝える。
+- **受入・cache：** git なしの fixture で「scratch に書く → 編集 → 隔離 shell で試作を実行 → 計画を本文で返す」を通す。直接ツール・実 sandbox の双方で、workspace・追加ディレクトリは読めるが変更できず、他 run や境界外に書けないことを確認する。Worker / Reviewer の従来の access は不変。復元時は**現 build の catalog を保存済みモードと許可で絞る**。旧本文型の再開で権限が増えず、新提出型の再開で境界が緩まず、過去の system・ToolResult を再生成しないことを wire で試す。
 
 ### PR3 — Worker の category から最終 Reviewer の候補を解決する
 
@@ -158,7 +160,7 @@ PR2 は保留する（issue #1179）。現行コードには、提出型 Planner
 - **検証の境界：** profile 解決後に候補 route の存在を検査する。主担当 Worker の有効チェーンと同一 route 名が重複する場合は警告し、設定順で続行する。重複しても設定の保存・読み込み・`review_of` は失敗させない（[issue #1367](https://github.com/turtton/evorch/issues/1367)、[PR #1370](https://github.com/turtton/evorch/pull/1370)）。候補内の fallback は ADR 0030 に従う。モデル名からの系統推定、全担当の系統突合、新しいモデル分類表は作らない。指定なしの通常 Reviewer は既存用途に必要であり、その判定を最終合格に流用しないのは親の規則とする。
 - **受入・cache：** base 継承、同一 route の重複警告と設定順での続行、未設定・枯渇、複数担当、R1 後に別 category が修正しても基準が変わらないこと、通常・内部 Reviewer が不変であることを試す。対抗 Reviewer の起動は親のモデル切替ではない。Reviewer 自身のチェーン切替時だけ既存の switch 境界を通し、次ターンで新 prefix を再利用する。
 
-PR2 と PR3 は PR1 の設定・category 確定後に並行できる。PR2 は Planner branch・提出・sandbox、PR3 は Reviewer branch・モデル解決を担当する。delegate schema、run 記述、復元 fixture は合流して確認する。
+PR2 と PR3 は PR1 の設定・category 確定後に並行できる。PR2 は Planner branch・sandbox・専用 scratch、PR3 は Reviewer branch・モデル解決を担当する。delegate schema、run 記述、復元 fixture は合流して確認する。
 
 ### PR4 — 計画の三値判定と最終ラウンドを運用に接続する
 
@@ -175,7 +177,7 @@ PR2 と PR3 は PR1 の設定・category 確定後に並行できる。PR2 は P
 
 通常ターンは既送信 prefix、system/instructions、model/settings、tool schema・順序、affinity key を維持する。異なる build の verified planned handoff で実効 schema が変わる場合だけ、旧新 build ID・fingerprint を記録して 1 request の tools-only 境界を許す。非 handoff の build 更新再起動も現 build の実効 catalog で継続し、差があれば一回の tools-only 境界、なければ境界なしとする。既送信の履歴・ToolResults・権限は置き換えず、**境界の次の request が新 prefix を再利用するところまで**試す。
 
-PR1 は enum・順序・選択説明、PR2 は Planner の提出モード・編集面・scratch 案内、PR3 は `review_of` と Reviewer のチェーン切替、PR4 は三値判定・起用条件を含む新規 run の prompt が検証対象となる。設定 reload、同一 build の再開、preset 更新を既存 run の system 差替えに使わない。後続の F 節改修でも、設定変更で既送信 run の schema を無断で変えない。新規 run への適用と進行中 run の復元・検証を、動的 category の受入条件に含める。
+PR1 は enum・順序・選択説明、PR2 は Planner の専用 scratch モード・編集面・scratch 案内、PR3 は `review_of` と Reviewer のチェーン切替、PR4 は三値判定・起用条件を含む新規 run の prompt が検証対象となる。設定 reload、同一 build の再開、preset 更新を既存 run の system 差替えに使わない。後続の F 節改修でも、設定変更で既送信 run の schema を無断で変えない。新規 run への適用と進行中 run の復元・検証を、動的 category の受入条件に含める。
 
 ## 付録 B. 採択前の確認結果
 
@@ -184,7 +186,7 @@ PR1 は enum・順序・選択説明、PR2 は Planner の提出モード・編�
 | C1　plan-review | 初回独立審査を残す。§4 の三値とし、Reviewer が条件と最終制約を確定した場合のみ、反映のための再審査を省く |
 | C2　category 増減 | 初版はレジストリ変更・再ビルド。設定だけで増減する仕組みは F 節の Agent roles 下書きの多層化に着手するときに合わせる。Planner category と全 `-lite` 版は今回は作らない |
 | C3　最終レビュー | R1 で主担当を固定。設定候補のみを使い、枯渇時は停止。同一受入単位の不合格 2 回で Advisor に相談し、R3 不合格は未受入停止 |
-| C4　Planner の試作 | git 不要。既存編集ツールと隔離 shell で自 run の管理済み scratch にのみ書込み、計画を `submit_plan` で確定する。workspace・追加ディレクトリは RO。既存 cleanup を使い、即時削除・草稿の永続保存は保証しない |
+| C4　Planner の試作 | git 不要。既存編集ツールと隔離 shell で自 run の管理済み scratch にのみ書込み、計画は最終応答本文で返す（`submit_plan` による確定は #1179 の全体案で、今回は採らない）。workspace・追加ディレクトリは RO。既存 cleanup を使い、即時削除・草稿の永続保存は保証しない |
 
 C1〜C4 の選択は回答済み。前草案の「専用書込み操作・shell なし」から**PR2 の権限設計が変わる**ため、改訂内容はユーザーが確認し、Accepted とした。
 

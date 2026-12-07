@@ -204,6 +204,8 @@ pub struct SandboxBoundary {
     pub(crate) cargo_home: Option<PathBuf>,
     pub(crate) rustup_home: Option<PathBuf>,
     pub(crate) scratch: Option<PathBuf>,
+    /// See [`SandboxBoundary::scratch_only_writes`].
+    pub(crate) scratch_only_writes: bool,
     pub(crate) host_home: Option<PathBuf>,
 }
 
@@ -220,6 +222,7 @@ impl SandboxBoundary {
             cargo_home: tool_home("CARGO_HOME", ".cargo"),
             rustup_home: tool_home("RUSTUP_HOME", ".rustup"),
             scratch: None,
+            scratch_only_writes: false,
             host_home: canonical_home(std::env::var_os("HOME").as_deref().map(Path::new)),
         }
     }
@@ -274,6 +277,20 @@ impl SandboxBoundary {
     pub fn with_scratch(mut self, path: impl Into<PathBuf>) -> Self {
         self.scratch = Some(path.into());
         self
+    }
+
+    /// Make the scratch the only writable region: the project root (with its `.git`)
+    /// and the allowed directories are mounted read-only, and `read_write` binds are
+    /// ignored. The project root is the last mount, so wherever it overlaps another
+    /// region the read-only mount wins, for the shell and for file tools alike.
+    #[must_use]
+    pub const fn scratch_only_writes(mut self) -> Self {
+        self.scratch_only_writes = true;
+        self
+    }
+
+    pub const fn is_scratch_only_writes(&self) -> bool {
+        self.scratch_only_writes
     }
 
     #[must_use]

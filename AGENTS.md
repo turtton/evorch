@@ -48,7 +48,7 @@ Prompt cache preservation is a cost-sensitive correctness contract enforced in C
 
 ## Current role boundary (ADR 0035, ADR 0040, ADR 0046)
 
-- Flow: **Plan → Work → Final review** (`intents/evorch/decisions/0046-development-roles-and-review-rounds.md` §1). PR2 (file-submitting Planner) is on hold (#1179), so Planner returns plans in its response body (ADR 0046 Appendix A).
+- Flow: **Plan → Work → Final review** (`intents/evorch/decisions/0046-development-roles-and-review-rounds.md` §1). The Planner may prototype in its own dedicated scratch (read-only workspace and allowed directories, no escalation; lightweight PR2, #1550) and returns the plan in its response body, which the parent passes on by `output_ref`; file submission (`submit_plan`, #1179) is not adopted (ADR 0046 Appendix A).
 - Ownership: **Worker** implements; **Planner** writes detailed execution plans; **Reviewer** exclusively verifies plans/implementations against requirements and issues acceptance verdicts. Plans with design choices receive an initial `plan-review` yielding a three-way verdict (`Approve`, `Conditional approval`, `Send back`; ADR 0046 §4).
 - **Final review** allows at most **3 rounds**: specify the primary Worker via `review_of` to pick the Reviewer from configured opposing `review_models`, consult Advisor after a 2nd failure before the next fix, and stop unaccepted if round 3 fails unless the lead decides to continue (ADR 0046 §5 exception).
 - Category selection follows the effective `delegate` catalog; model assignments in config are provisional pending eval review (ADR 0046 §3).

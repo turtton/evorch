@@ -235,6 +235,7 @@ impl AgentRuntime {
                 keep_alive: descriptor.keep_alive,
                 category: descriptor.category,
                 review_basis: descriptor.review_basis,
+                planner_scratch: descriptor.planner_scratch,
                 load_skills: descriptor.load_skills,
                 model_preference: descriptor.model_preference,
                 project_root: descriptor.project_root,

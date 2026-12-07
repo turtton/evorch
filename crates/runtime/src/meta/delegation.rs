@@ -314,6 +314,7 @@ pub(crate) fn spawn_delegate(
         name: args.name.clone(),
         category,
         review_basis,
+        planner_scratch: role == agents::Role::Planner && runtime.planner_scratch_available(),
         allowed_skill_roots: state.allowed_skill_roots(&load_skills),
         load_skills,
         ..RunConfig::default()

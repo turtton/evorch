@@ -276,6 +276,10 @@ pub struct RunRestoreDescriptor {
     pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_basis: Option<crate::ReviewBasis>,
+    /// The mode a Planner was created in. Only restore reads it, and only to pick the run's
+    /// authority ceiling; a record without it is a Planner created before the mode existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planner_scratch: bool,
     pub load_skills: Vec<String>,
     pub model_preference: Option<ModelPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -809,6 +813,7 @@ fn write_snapshot_gated(
         ),
         category: config.category.clone(),
         review_basis: config.review_basis.clone(),
+        planner_scratch: config.planner_scratch,
         load_skills: config.load_skills.clone(),
         model_preference: state.channels.model_preference_rx.borrow().clone(),
         input_selection_transition: state.input_selection_transition.clone(),
@@ -1186,5 +1191,31 @@ mod tests {
         // Then: the told list survives the snapshot
         let restored: super::RunRestoreDescriptor = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.allowed_directories, descriptor.allowed_directories);
+    }
+
+    // Given: descriptors of a Planner written before the dedicated scratch existed, and of one
+    //        created with it / When: they are read and written back
+    // Then: a missing mark reads as false and a false mark is not written, so an older Planner
+    //       resumes with the catalog it was created with; a true mark survives the round trip
+    #[test]
+    fn planner_scratch_mark_is_read_as_false_when_missing_and_omitted_when_false() {
+        let legacy = serde_json::json!({
+            "role": "Planner", "name": null, "parent_run_id": null, "interactive": false,
+            "keep_alive": false, "category": null, "load_skills": [],
+            "model_preference": null, "restorable": true, "non_restorable_reason": null,
+        });
+        let mut descriptor: super::RunRestoreDescriptor = serde_json::from_value(legacy).unwrap();
+        assert!(!descriptor.planner_scratch);
+        assert!(
+            serde_json::to_value(&descriptor)
+                .unwrap()
+                .get("planner_scratch")
+                .is_none(),
+            "false is not written"
+        );
+        descriptor.planner_scratch = true;
+        let restored: super::RunRestoreDescriptor =
+            serde_json::from_str(&serde_json::to_string(&descriptor).unwrap()).unwrap();
+        assert!(restored.planner_scratch);
     }
 }

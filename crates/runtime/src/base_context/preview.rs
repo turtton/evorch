@@ -207,6 +207,9 @@ impl AgentRuntime {
             category: request.category.clone(),
             load_skills: request.load_skills.clone(),
             conversation: request.conversation || lane_scope.is_some(),
+            planner_scratch: request.role == Role::Planner
+                && request.child
+                && self.planner_scratch_available(),
             ..RunConfig::default()
         };
         let policy = self
@@ -296,14 +299,19 @@ impl AgentRuntime {
         let mut scratch_missing = false;
         if own_sandbox {
             if let Some(scratch) = scratch() {
-                let dir = request.thread_id.as_deref().map_or_else(
-                    || scratch.parent().join("<thread>"),
-                    |thread| scratch.thread_dir(thread),
-                );
+                let note = if config.planner_scratch {
+                    crate::scratch::dedicated_scratch_note(&scratch.parent().join("r.<run>"))
+                } else {
+                    let dir = request.thread_id.as_deref().map_or_else(
+                        || scratch.parent().join("<thread>"),
+                        |thread| scratch.thread_dir(thread),
+                    );
+                    crate::scratch::scratch_note(&dir)
+                };
                 sections.push(ContextSection::new(
                     ContextSectionKind::TemporaryFiles,
                     ContextSource::Generated,
-                    crate::scratch::scratch_note(&dir),
+                    note,
                 ));
             } else {
                 scratch_missing = matches!(reach, Reach::ReadOnly { .. });

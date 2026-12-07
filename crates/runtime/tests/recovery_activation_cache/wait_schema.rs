@@ -22,6 +22,7 @@ pub(super) struct PredecessorCatalog {
     pub ask_user: bool,
     pub lane_send: bool,
     pub lane_revisions: bool,
+    pub planner_delegate: bool,
     pub lane_list_closed: bool,
     pub reminder_tools: bool,
     pub reminder_recurrence: bool,
@@ -127,6 +128,9 @@ impl PredecessorCatalog {
         }
         if self.reminder_recurrence {
             return super::reminder_recurrence_schema::old_tools(successor);
+        }
+        if self.planner_delegate {
+            return super::planner_delegate_description::old_tools(successor);
         }
         if self.lane_revisions {
             return super::lane_revision_description::old_tools(successor);

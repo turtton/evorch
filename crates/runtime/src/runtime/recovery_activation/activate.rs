@@ -589,6 +589,7 @@ impl AgentRuntime {
             && (config.category != saved.category
                 || config.model_preference != saved.model_preference
                 || config.review_basis != saved.review_basis
+                || config.planner_scratch != saved.planner_scratch
                 || config.load_skills != saved.load_skills
                 || config.interactive != saved.interactive
                 || config.keep_alive != saved.keep_alive)
