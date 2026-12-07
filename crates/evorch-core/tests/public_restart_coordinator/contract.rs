@@ -550,7 +550,7 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
             let message = &failure.message;
             assert!(
                 message.starts_with(&format!(
-                    "{PROTOCOL_MISMATCH_PREFIX} running core v31, restart target v16."
+                    "{PROTOCOL_MISMATCH_PREFIX} running core v32, restart target v16."
                 )),
                 "{message}"
             );

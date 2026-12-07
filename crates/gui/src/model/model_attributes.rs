@@ -5,13 +5,15 @@
 //!
 //! Standard and off are always offered. A value the adapter cannot carry is not listed at all
 //! (the core refuses it as a configuration error). A value it can carry is offered only when
-//! something establishes it: the model list for a Codex subscription's catalog values, the
-//! adapter itself for the `fast` tier of a non-catalog adapter. Otherwise it is listed as not
+//! something establishes it: the model list for a Codex subscription's catalog values and for
+//! the `fast` tier of OpenCode Go and Neuralwatt (whose adapters can send the tier, but whose
+//! models are not all served fast), the adapter itself for the `fast` tier of any other
+//! non-catalog adapter. Otherwise it is listed as not
 //! offered (the list says so) or unconfirmed (the list was not read, was silent or unreadable);
 //! neither is offered for a new choice, but a value already saved is kept and shown with it.
 
 use workbench_protocol::model_attributes::{AttributeReach, DaybreakAccess, ModelSpeed};
-use workbench_protocol::namespaces::settings::{CapabilityState, ModelCapabilities};
+use workbench_protocol::namespaces::settings::{CapabilityState, ModelCapabilities, ProviderKind};
 
 /// Whether one value can be chosen for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,14 +109,20 @@ pub struct AttributeOptions {
 impl Default for AttributeOptions {
     /// Nothing but standard and off: an adapter that carries no attribute.
     fn default() -> Self {
-        Self::of(AttributeReach::default(), None)
+        Self::of(AttributeReach::default(), None, None)
     }
 }
 
 impl AttributeOptions {
     /// The options of a model whose adapter carries `reach` and whose model list entry is
-    /// `details` (`None`: not read, or the model is not in it).
-    pub fn of(reach: AttributeReach, details: Option<&ModelCapabilities>) -> Self {
+    /// `details` (`None`: not read, or the model is not in it). `kind` is the provider the
+    /// profile is of (`None`: not known), the one thing besides the model list that decides
+    /// whether `fast` is established.
+    pub fn of(
+        reach: AttributeReach,
+        kind: Option<ProviderKind>,
+        details: Option<&ModelCapabilities>,
+    ) -> Self {
         let catalog =
             |state: fn(&ModelCapabilities) -> CapabilityState| Offer::of(details.map(state));
         let mut speed = vec![(ModelSpeed::Standard, Offer::Offered)];
@@ -122,8 +130,17 @@ impl AttributeOptions {
             speed.push((ModelSpeed::Fast, catalog(|d| d.fast)));
             speed.push((ModelSpeed::Ultrafast, catalog(|d| d.ultrafast)));
         } else if reach.fast {
-            // An adapter that sends a service tier but has no catalog: fast is what it sends.
-            speed.push((ModelSpeed::Fast, Offer::Offered));
+            if matches!(
+                kind,
+                Some(ProviderKind::OpencodeGo | ProviderKind::Neuralwatt)
+            ) {
+                // These adapters can send the tier, but only some of their models are served
+                // fast: only the model's own list entry establishes it.
+                speed.push((ModelSpeed::Fast, catalog(|d| d.fast)));
+            } else {
+                // An adapter that sends a service tier but has no catalog: fast is what it sends.
+                speed.push((ModelSpeed::Fast, Offer::Offered));
+            }
         }
         let mut daybreak = vec![(DaybreakAccess::Off, Offer::Offered)];
         if reach.catalog {
@@ -193,7 +210,7 @@ mod tests {
     //       and off are always offered
     #[test]
     fn options_follow_the_adapter_and_the_model_list() {
-        let none = AttributeOptions::of(AttributeReach::default(), None);
+        let none = AttributeOptions::of(AttributeReach::default(), None, None);
         assert!(!none.speed.has_choice(ModelSpeed::Standard));
         assert!(!none.daybreak.has_choice(DaybreakAccess::Off));
         assert!(none.speed.has_choice(ModelSpeed::Fast));
@@ -202,6 +219,7 @@ mod tests {
                 fast: true,
                 catalog: false,
             },
+            Some(ProviderKind::Openai),
             None,
         );
         assert_eq!(
@@ -212,7 +230,7 @@ mod tests {
             ]
         );
         assert_eq!(tier.daybreak.values.len(), 1);
-        let unread = AttributeOptions::of(CODEX, None);
+        let unread = AttributeOptions::of(CODEX, Some(ProviderKind::OpenaiCodex), None);
         assert_eq!(
             unread.speed.offer(ModelSpeed::Fast),
             Some(Offer::Unconfirmed)
@@ -220,6 +238,7 @@ mod tests {
         assert!(unread.daybreak.offers(DaybreakAccess::Off));
         let codex = AttributeOptions::of(
             CODEX,
+            Some(ProviderKind::OpenaiCodex),
             Some(&details(
                 CapabilityState::Supported,
                 CapabilityState::Unknown,
@@ -242,6 +261,7 @@ mod tests {
     fn a_saved_value_is_never_dropped_from_the_choices() {
         let codex = AttributeOptions::of(
             CODEX,
+            Some(ProviderKind::OpenaiCodex),
             Some(&details(
                 CapabilityState::Unsupported,
                 CapabilityState::Supported,
@@ -261,6 +281,70 @@ mod tests {
                 (DaybreakAccess::Off, Some(Offer::Offered)),
                 (DaybreakAccess::Red, None)
             ]
+        );
+    }
+
+    // Given: the adapters of OpenCode Go and Neuralwatt, which can send a service tier, and
+    //        other non-catalog providers that can
+    // Then: Fast is offered for the former only when the model's own list entry says it is
+    //       supported; for the others the adapter itself is the ground, as before
+    #[test]
+    fn fast_of_opencode_go_and_neuralwatt_needs_the_model_list() {
+        const TIER: AttributeReach = AttributeReach {
+            fast: true,
+            catalog: false,
+        };
+        for kind in [ProviderKind::OpencodeGo, ProviderKind::Neuralwatt] {
+            let fast = |details: Option<&ModelCapabilities>| {
+                AttributeOptions::of(TIER, Some(kind), details).speed
+            };
+            let entry = |state| details(state, CapabilityState::Unknown);
+            assert_eq!(
+                fast(None).offer(ModelSpeed::Fast),
+                Some(Offer::Unconfirmed),
+                "{kind:?}: not listed"
+            );
+            assert_eq!(
+                fast(Some(&entry(CapabilityState::Unknown))).offer(ModelSpeed::Fast),
+                Some(Offer::Unconfirmed),
+                "{kind:?}: unknown"
+            );
+            assert_eq!(
+                fast(Some(&entry(CapabilityState::Unsupported))).offer(ModelSpeed::Fast),
+                Some(Offer::NotOffered),
+                "{kind:?}: unsupported"
+            );
+            assert!(
+                fast(Some(&entry(CapabilityState::Supported))).offers(ModelSpeed::Fast),
+                "{kind:?}: supported"
+            );
+            assert!(
+                !fast(None).has_choice(ModelSpeed::Standard),
+                "{kind:?}: no speed to choose when fast is not established"
+            );
+            assert!(
+                fast(None).has_choice(ModelSpeed::Fast),
+                "{kind:?}: a saved fast stays visible"
+            );
+            let none = AttributeOptions::of(AttributeReach::default(), Some(kind), None);
+            assert_eq!(none.speed.offer(ModelSpeed::Fast), None, "{kind:?}");
+        }
+        for kind in [
+            ProviderKind::Openai,
+            ProviderKind::OpenaiCompatible,
+            ProviderKind::Openrouter,
+        ] {
+            assert!(
+                AttributeOptions::of(TIER, Some(kind), None)
+                    .speed
+                    .offers(ModelSpeed::Fast),
+                "{kind:?}"
+            );
+        }
+        assert!(
+            AttributeOptions::of(TIER, None, None)
+                .speed
+                .offers(ModelSpeed::Fast)
         );
     }
 

@@ -412,6 +412,7 @@ pub fn attribute_options(
     let model = preference.model.as_ref().or(profile.default_model.as_ref());
     AttributeOptions::of(
         profile.attributes,
+        Some(profile.provider_type),
         model.and_then(|model| profile.details.get(model)),
     )
 }
@@ -1015,6 +1016,71 @@ mod tests {
                 }))
             );
             assert!(!state.open);
+        }
+
+        // Given: Neuralwatt and OpenCode Go profiles whose adapter sends a service tier, and a
+        //        model list that supports fast for one model only
+        // Then: the chat picker offers no Fast for a model without that support, as Routing does,
+        //       and offers it for the model with it; a saved Fast stays among the choices
+        //       and is not carried over to another model
+        #[test]
+        fn neuralwatt_and_opencode_go_offer_fast_only_for_a_supporting_model() {
+            for kind in [ProviderKind::Neuralwatt, ProviderKind::OpencodeGo] {
+                let mut summary = profile("turbo", kind, &["plain", "speedy"], &[]);
+                summary.attributes = AttributeReach {
+                    fast: true,
+                    catalog: false,
+                };
+                summary.details = [
+                    caps("plain", [Unsupported; 4]),
+                    caps("speedy", [Supported, Unsupported, Unsupported, Unsupported]),
+                ]
+                .into_iter()
+                .collect();
+                let profiles = [summary];
+                let speeds = |model: &str, saved: ModelSpeed| {
+                    let preference = ModelPreference {
+                        speed: saved,
+                        ..preference("turbo", model)
+                    };
+                    option_choices(&preference, &profiles).speeds
+                };
+                assert_eq!(
+                    speeds("plain", ModelSpeed::Standard),
+                    vec![(ModelSpeed::Standard, Some(Offer::Offered))],
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    speeds("speedy", ModelSpeed::Standard),
+                    vec![
+                        (ModelSpeed::Standard, Some(Offer::Offered)),
+                        (ModelSpeed::Fast, Some(Offer::Offered))
+                    ],
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    speeds("plain", ModelSpeed::Fast),
+                    vec![
+                        (ModelSpeed::Standard, Some(Offer::Offered)),
+                        (ModelSpeed::Fast, Some(Offer::NotOffered))
+                    ],
+                    "{kind:?}"
+                );
+                let saved = ModelPreference {
+                    speed: ModelSpeed::Fast,
+                    ..preference("turbo", "speedy")
+                };
+                assert_eq!(
+                    switch_model(Some(&saved), preference("turbo", "plain"), &profiles).speed,
+                    ModelSpeed::Standard,
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    switch_model(Some(&saved), preference("turbo", "speedy"), &profiles).speed,
+                    ModelSpeed::Fast,
+                    "{kind:?}"
+                );
+            }
         }
 
         // Given: a saved Fast the model list does not confirm

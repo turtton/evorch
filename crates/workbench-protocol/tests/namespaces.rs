@@ -477,9 +477,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 31 added the settings commands and query that edit a project's Discord settings and the
 // `auth` commands that store and remove its bot token, which a version 30 core cannot parse, so a
 // version 31 client refuses to talk to it at the handshake.
+// Version 32 replaced the settings command `save_route` with `save_routing` (every unsaved route of
+// a profile in one write), which a version 31 core cannot parse, so a version 32 client refuses it
+// at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(31));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(32));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -512,6 +515,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(28),
         ProtocolVersion(29),
         ProtocolVersion(30),
+        ProtocolVersion(31),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

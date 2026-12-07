@@ -348,13 +348,22 @@ pub fn samples() -> AreaSamples {
                     approved: true,
                 },
             )),
-            Command::Settings(SettingsCommand::SaveRoute(SaveRoute {
+            Command::Settings(SettingsCommand::SaveRouting(SaveRouting {
                 operation_id: op("op-route"),
                 expected_revision: revision(0x11),
                 profile: "default".into(),
-                original_name: Some("fast".into()),
-                name: "quick".into(),
-                candidates: vec![candidate(None), candidate(Some("model-a"))],
+                edits: vec![
+                    RouteEdit {
+                        original_name: Some("fast".into()),
+                        name: "quick".into(),
+                        candidates: vec![candidate(None), candidate(Some("model-a"))],
+                    },
+                    RouteEdit {
+                        original_name: None,
+                        name: "slow".into(),
+                        candidates: vec![candidate(Some("model-b"))],
+                    },
+                ],
             })),
             Command::Settings(SettingsCommand::DeleteRoute(DeleteRoute {
                 operation_id: op("op-route-delete"),

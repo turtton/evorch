@@ -1,8 +1,8 @@
 //! One role profile as the core read it from the settings file: the source of the Routing and
 //! Agent roles drafts, and what a draft is rebased onto when the file changes under it.
 //!
-//! The view is the core's: it is read, never parsed or composed here, and the screens save one
-//! item at a time with commands that quote its revision.
+//! The view is the core's: it is read, never parsed or composed here, and the screens save with
+//! commands that quote its revision (every unsaved route in one command, one role at a time).
 
 use std::collections::BTreeMap;
 
@@ -49,28 +49,41 @@ impl Bindings {
 
     /// Takes what the file holds into a routing draft, keeping the edits of the routes that
     /// have some. A route with edits is kept as drafted unless the file's version of it is not
-    /// the one the draft started from: it is then marked conflicted, and is only discarded.
+    /// the one the draft started from: it is then marked conflicted, and is only discarded. A
+    /// route whose name field holds a name not yet accepted (`typing`) has an edit too.
     ///
-    /// `saved` is a route this client just wrote, as (name it had, name it has now): it is what
-    /// the file holds, so it is no longer an edit.
-    pub fn adopt_routing(&self, model: &mut RoutingSettingsModel, saved: Option<(&str, &str)>) {
+    /// `saved` are the routes this client just wrote, each as (name it had, name it has now):
+    /// the file holds them, so they are no longer edits.
+    pub fn adopt_routing(
+        &self,
+        model: &mut RoutingSettingsModel,
+        saved: &[(&str, &str)],
+        typing: Option<&str>,
+    ) {
         let fresh = RoutingSettingsModel::seed_from_view(&self.view).routes;
-        if let Some((old, new)) = saved {
-            model.route_name_edits.remove(old);
-            model.routes.remove(old);
-            model.base_routes.remove(old);
-            if let Some(candidates) = fresh.get(new) {
-                model.routes.insert(new.into(), candidates.clone());
-                model.base_routes.insert(new.into(), candidates.clone());
+        for (old, new) in saved {
+            model.route_name_edits.remove(*old);
+            model.routes.remove(*old);
+            model.base_routes.remove(*old);
+            model.new_routes.remove(*old);
+            if let Some(candidates) = fresh.get(*new) {
+                model.routes.insert((*new).into(), candidates.clone());
+                model.base_routes.insert((*new).into(), candidates.clone());
             }
-            if model.selected.as_deref() == Some(old) {
-                model.selected = Some(new.into());
+            if model.selected.as_deref() == Some(*old) {
+                model.selected = Some((*new).into());
             }
-            if model.pending_new_route.as_deref() == Some(old) {
+            if model.pending_new_route.as_deref() == Some(*old) {
                 model.pending_new_route = None;
             }
         }
-        let drafted = model.dirty_routes();
+        let mut drafted = model.dirty_routes();
+        if let Some(key) = typing
+            && model.routes.contains_key(key)
+            && !drafted.iter().any(|name| name == key)
+        {
+            drafted.push(key.to_owned());
+        }
         // An ordinary conflict stays until the draft is discarded or comes to equal the file.
         // An unconfirmed save retains its draft independently of the new base.
         let held = std::mem::take(&mut model.conflicted);
@@ -87,9 +100,15 @@ impl Bindings {
             }
         }
         for name in &drafted {
-            // A route not saved yet whose name the file now has (another client wrote it, or
-            // this client's own save was overwritten): it cannot be saved as a new route.
-            if !model.base_routes.contains_key(name) && fresh.contains_key(model.shown_name(name)) {
+            // A route not saved yet whose temporary key or name the file now has (another client
+            // wrote it, or this client's own save was overwritten): it cannot be saved as a new
+            // route. It is marked new for good (a draft without the mark gets it here), so no
+            // later view makes it look like an edit of the route that has the key.
+            if model.route_is_new(name) && fresh.contains_key(name) {
+                model.new_routes.insert(name.clone());
+                conflicted.insert(name.clone());
+            }
+            if model.route_is_new(name) && fresh.contains_key(model.shown_name(name)) {
                 conflicted.insert(name.clone());
             }
             if !fresh.contains_key(name)
