@@ -13,12 +13,14 @@ use std::sync::Mutex;
 
 use config::{
     DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding, NoticeCandidate, RoleResolution,
+    ThreadOrigin, Visibility,
 };
 use event_bus::AgentRunPhase;
 use storage::discord_notice::{
-    DISCORD_CLAIM_MAX, DiscordNotice, DiscordNoticeClaim, DiscordNoticeInput,
+    DISCORD_CLAIM_MAX, DiscordNotice, DiscordNoticeClaim, DiscordNoticeInput, DiscordNoticeKind,
     DiscordNoticeStanding, DiscordPageCommit, DiscordPageOutcome, DiscordPageProgress,
-    DiscordSourceEpoch,
+    DiscordSourceEpoch, DiscordThreadFinding, DiscordThreadMessageNotice, DiscordThreadNotice,
+    DiscordThreadPage, DiscordThreadPageOutcome, DiscordThreadsCommit, DiscordThreadsOutcome,
 };
 use tokio::sync::oneshot;
 
@@ -121,6 +123,56 @@ fn standing(standing: DiscordStanding) -> DiscordNoticeStanding {
     }
 }
 
+/// The notices a scanned page yields, and whether a message of it was left out because its
+/// author needed a role check that did not happen: the position then moves past the message,
+/// so the source is marked incomplete with it.
+fn page_notices(
+    binding: &DiscordBinding,
+    epochs: &DiscordEpochs,
+    messages: &[ScannedMessage],
+) -> (Vec<DiscordNoticeInput>, bool) {
+    let undecided = messages.iter().any(|scanned| {
+        scanned.roles.is_none()
+            && scanned.message.kind == config::AuthorKind::Human
+            && binding.requires_role_resolution(&scanned.message.author)
+            && NoticeCandidate::from_detected(
+                binding,
+                epochs,
+                &scanned.message,
+                RoleResolution::Unresolved,
+            )
+            .is_none()
+    });
+    let notices = messages
+        .iter()
+        .filter_map(|scanned| {
+            let roles = match &scanned.roles {
+                Some(roles) => RoleResolution::Resolved(roles),
+                None => RoleResolution::Unresolved,
+            };
+            NoticeCandidate::from_detected(binding, epochs, &scanned.message, roles)
+        })
+        .map(|candidate| DiscordNoticeInput {
+            message_id: candidate.message.as_str().to_owned(),
+            standing: standing(candidate.standing),
+            direct_mention: candidate.direct_mention,
+        })
+        .collect();
+    (notices, undecided)
+}
+
+/// A new public thread as detection knows it: its safe title, the one role name of its
+/// creator and where it comes from, and the references the host issued. It holds no body.
+#[derive(Debug, Clone)]
+pub struct ScannedThread {
+    pub thread: DiscordId,
+    pub title: String,
+    pub creator_role: Option<String>,
+    pub source_ref: String,
+    pub thread_ref: String,
+    pub origin: ThreadOrigin,
+}
+
 impl AgentRuntime {
     /// Commit one scanned page: the notices it yields (suppressed authors yield none) and
     /// the sweep position, in one storage transaction, then schedule delivery. `epochs` is
@@ -136,35 +188,7 @@ impl AgentRuntime {
         progress: DiscordPageProgress,
     ) -> Result<DiscordPageOutcome, LaneError> {
         let store = self.delivery_store()?;
-        // An author that needed a role check and did not get one is left out, not judged: the
-        // position moves past the message, so the source is marked incomplete with it.
-        let undecided = messages.iter().any(|scanned| {
-            scanned.roles.is_none()
-                && scanned.message.kind == config::AuthorKind::Human
-                && binding.requires_role_resolution(&scanned.message.author)
-                && NoticeCandidate::from_detected(
-                    binding,
-                    &epochs,
-                    &scanned.message,
-                    RoleResolution::Unresolved,
-                )
-                .is_none()
-        });
-        let notices = messages
-            .iter()
-            .filter_map(|scanned| {
-                let roles = match &scanned.roles {
-                    Some(roles) => RoleResolution::Resolved(roles),
-                    None => RoleResolution::Unresolved,
-                };
-                NoticeCandidate::from_detected(binding, &epochs, &scanned.message, roles)
-            })
-            .map(|candidate| DiscordNoticeInput {
-                message_id: candidate.message.as_str().to_owned(),
-                standing: standing(candidate.standing),
-                direct_mention: candidate.direct_mention,
-            })
-            .collect();
+        let (notices, undecided) = page_notices(binding, &epochs, messages);
         let outcome = store.handle.commit_discord_page(DiscordPageCommit {
             channel_id: binding.channel_id.as_str().to_owned(),
             destination_thread_id: binding.intake_thread.clone(),
@@ -183,8 +207,99 @@ impl AgentRuntime {
         Ok(outcome)
     }
 
-    /// The live intake root of `thread` and the sources the host names for it now A root that is finished, stopped or not current for the binding is not live
-    /// for delivery.
+    /// Commit the new public threads of a source found by one look: each is announced by a
+    /// discovery notice only when every origin of it may be notified (an ignored one is
+    /// recorded as judged and left quiet, a blocked one the same, without a title or a count
+    /// anywhere), and each is recorded in the transaction that announces it.
+    ///
+    /// # Errors
+    /// Storage refusal or failure.
+    pub fn commit_discord_threads(
+        &self,
+        binding: &DiscordBinding,
+        epochs: DiscordEpochs,
+        threads: &[ScannedThread],
+    ) -> Result<DiscordThreadsOutcome, LaneError> {
+        let store = self.delivery_store()?;
+        let findings = threads
+            .iter()
+            .map(|thread| {
+                let judged = binding.judge_thread(&thread.origin, None);
+                DiscordThreadFinding {
+                    thread_id: thread.thread.as_str().to_owned(),
+                    notice: (judged.visibility == Visibility::Normal).then(|| {
+                        DiscordThreadNotice {
+                            title: thread.title.clone(),
+                            creator_role: thread.creator_role.clone(),
+                            source_ref: thread.source_ref.clone(),
+                            thread_ref: thread.thread_ref.clone(),
+                        }
+                    }),
+                }
+            })
+            .collect();
+        let outcome = store.handle.commit_discord_threads(DiscordThreadsCommit {
+            channel_id: binding.channel_id.as_str().to_owned(),
+            destination_thread_id: binding.intake_thread.clone(),
+            generation: epochs.generation.get(),
+            policy: epochs.policy.get(),
+            findings,
+        })?;
+        if outcome.announced > 0 {
+            self.schedule_discord_delivery(&binding.intake_thread);
+        }
+        Ok(outcome)
+    }
+
+    /// Commit one page of a subscribed thread: the notices its messages yield, judged one by one
+    /// like those of the parent channel, and the thread's cursor, together. A page read under a
+    /// subscription that has since ended is refused, so nothing is delivered after it.
+    ///
+    /// # Errors
+    /// Storage refusal or failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_discord_thread_page(
+        &self,
+        binding: &DiscordBinding,
+        epochs: DiscordEpochs,
+        thread: &DiscordId,
+        subscription: u64,
+        thread_ref: &str,
+        messages: &[ScannedMessage],
+        cursor: &DiscordId,
+    ) -> Result<DiscordThreadPageOutcome, LaneError> {
+        let store = self.delivery_store()?;
+        let (notices, undecided) = page_notices(binding, &epochs, messages);
+        let outcome = store.handle.commit_discord_thread_page(DiscordThreadPage {
+            channel_id: binding.channel_id.as_str().to_owned(),
+            destination_thread_id: binding.intake_thread.clone(),
+            generation: epochs.generation.get(),
+            policy: epochs.policy.get(),
+            thread_id: thread.as_str().to_owned(),
+            subscription,
+            thread_ref: thread_ref.to_owned(),
+            notices: notices
+                .into_iter()
+                .map(|notice| DiscordThreadMessageNotice {
+                    message_id: notice.message_id,
+                    standing: notice.standing,
+                    direct_mention: notice.direct_mention,
+                })
+                .collect(),
+            cursor: cursor.as_str().to_owned(),
+            undecided,
+        })?;
+        if outcome.dropped > 0 || undecided {
+            self.lane_delivery_diagnostic(None, "discord_sync_incomplete", &binding.intake_thread);
+        }
+        if outcome.inserted > 0 {
+            self.schedule_discord_delivery(&binding.intake_thread);
+        }
+        Ok(outcome)
+    }
+
+    /// The live intake root of `thread` and the sources the host names for it now. A root that
+    /// is finished, stopped or not current for the binding is not live for delivery.
     fn live_discord_intake(&self, thread: &str) -> Option<(RunId, Vec<IntakeSource>)> {
         let candidates: Vec<RunId> = lock_runs(&self.shared.runs)
             .iter()
@@ -404,12 +519,30 @@ fn notice_body(notices: &[DiscordNotice]) -> Result<String, DiscordNack> {
     body.push_str(DISCORD_NOTICE_SENTENCE);
     body.push('\n');
     for notice in notices {
-        let line = serde_json::json!({
-            "notice": notice.notification_id,
-            "standing": notice.standing.as_str(),
-            "direct_mention": notice.direct_mention,
-        });
-        body.push_str(&serde_json::to_string(&line).map_err(|_| DiscordNack::StorageFailed)?);
+        let line = match notice.kind {
+            DiscordNoticeKind::Message => {
+                let mut line = serde_json::json!({
+                    "notice": notice.notification_id,
+                    "standing": notice.standing.as_str(),
+                    "direct_mention": notice.direct_mention,
+                });
+                if let Some(thread) = &notice.thread_ref {
+                    line["thread_ref"] = thread.clone().into();
+                }
+                line
+            }
+            DiscordNoticeKind::ThreadDiscovered => serde_json::json!({
+                "notice": notice.notification_id,
+                "event": "thread_discovered",
+                "source_ref": notice.source_ref,
+                "thread_ref": notice.thread_ref,
+                "title": notice.title,
+                "creator_role": notice.creator_role,
+            }),
+        };
+        let text = serde_json::to_string(&line).map_err(|_| DiscordNack::StorageFailed)?;
+        // A title and a role name are outside text: no wrapper end or marker can be spelled.
+        body.push_str(&text.replace('<', "\\u003c").replace('>', "\\u003e"));
         body.push('\n');
     }
     Ok(body)

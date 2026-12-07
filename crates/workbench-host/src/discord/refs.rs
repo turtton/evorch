@@ -89,6 +89,39 @@ impl IssuedRefs {
         self.lock().open(handle, kind, binding, epochs, now)
     }
 
+    /// A fresh reference that stands in `thread` of the binding's parent channel, under the
+    /// subscription of it that is current now. `None` when no unused random value could be had.
+    pub fn issue_in_thread(
+        &self,
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        thread: DiscordId,
+        message: DiscordId,
+        subscription: u64,
+    ) -> Option<String> {
+        let scope =
+            ScopedRef::issue_in_thread(kind, binding, epochs, thread, message, subscription);
+        let now = self.now_ms();
+        self.lock().issue(scope, now, || self.fresh_bytes())
+    }
+
+    /// [`Self::open`] for a handle that was issued in a thread.
+    ///
+    /// # Errors
+    /// [`RefUnavailable`], with no reason.
+    pub fn open_in_thread(
+        &self,
+        handle: &str,
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+    ) -> Result<ScopedRef, RefUnavailable> {
+        let now = self.now_ms();
+        self.lock()
+            .open_in_thread(handle, kind, binding, epochs, now)
+    }
+
     /// The parent channel `handle` was issued for, while it is live: it routes a call to the
     /// source that issued it and opens nothing.
     pub fn source_of(&self, handle: &str) -> Option<DiscordId> {

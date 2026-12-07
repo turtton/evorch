@@ -62,8 +62,11 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
         // undone (its undo script does not move user_version) and the rows are written in the
         // earlier layout. The new core then migrates it on its own start; the test calls no
         // migration.
-        db.execute_batch(include_str!("../../../storage/undo/undo_v107.sql"))
-            .unwrap();
+        db.execute_batch(concat!(
+            include_str!("../../../storage/undo/undo_v108.sql"),
+            include_str!("../../../storage/undo/undo_v107.sql")
+        ))
+        .unwrap();
         db.execute_batch("PRAGMA user_version=106").unwrap();
         db.execute_batch(&format!(
             "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,unattended_batches)
@@ -149,7 +152,7 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
     // and the notice nobody delivered is still pending, with no receipt.
     let db = sql(&core.config_dir);
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("PRAGMA user_version"), 107);
+    assert_eq!(count("PRAGMA user_version"), 108);
     #[allow(clippy::type_complexity)]
     let (initialized, incomplete, cursor, upper, before, floor): (
         i64,

@@ -247,6 +247,7 @@ threshold=0.95
             },
             content_disclosure_confirmed: true,
             auto_reply: false,
+            discover_public_threads: false,
             users: BTreeMap::from([
                 (
                     id(OWNER_AUTHOR),

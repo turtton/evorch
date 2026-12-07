@@ -4,18 +4,18 @@ use crate::discord_notice::*;
 use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
 use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
 
-fn conflict(reason: &'static str) -> StorageError {
+pub(super) fn conflict(reason: &'static str) -> StorageError {
     StorageError::LaneDeliveryConflict(reason)
 }
 
-fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
+pub(super) fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     Ok(Transaction::new_unchecked(
         conn,
         TransactionBehavior::Immediate,
     )?)
 }
 
-const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,floor_message_id";
+const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,floor_message_id,thread_floor_ms";
 const EMPTY_FLOOR: &str = "empty";
 
 fn floor_of(text: Option<String>) -> Option<DiscordFloor> {
@@ -46,13 +46,14 @@ pub(crate) fn scan_state(
                     scan_before: r.get(7)?,
                     sync_incomplete: r.get(8)?,
                     floor: floor_of(r.get(9)?),
+                    thread_floor_ms: r.get(10)?,
                 })
             },
         )
         .optional()?)
 }
 
-fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize, StorageError> {
+pub(super) fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize, StorageError> {
     Ok(tx.query_row(
         "SELECT COUNT(*) FROM discord_notices WHERE channel_id=?1 AND state='pending'",
         [channel],
@@ -119,10 +120,16 @@ pub(crate) fn commit_page(
                 "UPDATE discord_notices SET state='obsolete' WHERE channel_id=?1 AND state='pending'",
                 [channel],
             )?;
+            // What was known of the threads under the old connection is not this one's: a
+            // subscription never carries over to another connection.
+            tx.execute(
+                "DELETE FROM discord_threads WHERE channel_id=?1 AND generation<?2",
+                params![channel, commit.generation],
+            )?;
             tx.execute(
                 "UPDATE discord_scan_state SET destination_thread_id=?2,generation=?3,policy=?4,initialized=0,
                    cursor_message_id=NULL,scan_upper_message_id=NULL,scan_before_message_id=NULL,
-                   floor_message_id=NULL,sync_incomplete=?5 WHERE channel_id=?1",
+                   floor_message_id=NULL,thread_floor_ms=NULL,sync_incomplete=?5 WHERE channel_id=?1",
                 params![channel, thread, commit.generation, commit.policy, lost],
             )?;
             outcome.restarted = true;
@@ -442,7 +449,11 @@ pub(crate) fn mark_thread_sync_incomplete(
     )?)
 }
 
-fn row_notice(r: &rusqlite::Row<'_>) -> rusqlite::Result<(DiscordNotice, String)> {
+/// A notice as the columns of [`pending_notices`] give it, with the two texts that are parsed
+/// after the row is read: its standing and its kind.
+type RawNotice = (DiscordNotice, (String, String));
+
+fn row_notice(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawNotice> {
     let standing: String = r.get(6)?;
     Ok((
         DiscordNotice {
@@ -454,16 +465,22 @@ fn row_notice(r: &rusqlite::Row<'_>) -> rusqlite::Result<(DiscordNotice, String)
             standing: DiscordNoticeStanding::General,
             direct_mention: r.get(7)?,
             destination_thread_id: r.get(8)?,
+            kind: DiscordNoticeKind::Message,
+            thread_id: r.get(10)?,
+            title: r.get(11)?,
+            creator_role: r.get(12)?,
+            source_ref: r.get(13)?,
+            thread_ref: r.get(14)?,
         },
-        standing,
+        (standing, r.get(9)?),
     ))
 }
 
-fn notice_of(
-    (mut notice, standing): (DiscordNotice, String),
-) -> Result<DiscordNotice, StorageError> {
+fn notice_of((mut notice, (standing, kind)): RawNotice) -> Result<DiscordNotice, StorageError> {
     notice.standing = DiscordNoticeStanding::parse(&standing)
         .ok_or_else(|| StorageError::Serialization("discord notice standing".into()))?;
+    notice.kind = DiscordNoticeKind::parse(&kind)
+        .ok_or_else(|| StorageError::Serialization("discord notice kind".into()))?;
     Ok(notice)
 }
 
@@ -486,10 +503,12 @@ pub(crate) fn pending_notices(
     let mut unreadable = Vec::new();
     {
         let mut statement = tx.prepare(
-            "SELECT rid,notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id
+            "SELECT rid,notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,
+                    kind,thread_id,thread_title,creator_role,source_ref,thread_ref
              FROM (
                SELECT n.rowid AS rid,n.notification_id,n.channel_id,n.generation,n.policy,n.message_id,
                       n.standing,n.direct_mention,n.destination_thread_id,
+                      n.kind,n.thread_id,n.thread_title,n.creator_role,n.source_ref,n.thread_ref,
                       ROW_NUMBER() OVER (PARTITION BY n.channel_id ORDER BY LENGTH(n.message_id),n.message_id) AS turn
                FROM discord_notices n
                WHERE n.destination_thread_id=?1 AND n.state='pending'
@@ -671,6 +690,8 @@ pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageE
                   CASE WHEN typeof(policy)='integer' THEN policy END AS p FROM discord_scan_state
            UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
                   CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_notices
+           UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
+                  CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_threads
            UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
                   CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_reply_attempts)",
         [],

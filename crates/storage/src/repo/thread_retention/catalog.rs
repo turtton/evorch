@@ -255,6 +255,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "scan position of the deleted intake thread",
     ),
     (
+        "discord_threads",
+        ReclaimThread,
+        "public threads and subscriptions of the deleted intake thread",
+    ),
+    (
         "discord_intake_attention",
         ReclaimThread,
         "unattended-batch count of the deleted intake thread",

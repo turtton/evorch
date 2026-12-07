@@ -115,6 +115,9 @@ pub struct DiscordScanState {
     /// Where the connection began (the baseline), committed with the baseline. `None` for a
     /// source that has no baseline, and for a row of an earlier layout, whose position is gone.
     pub floor: Option<DiscordFloor>,
+    /// The Discord time (milliseconds) before which a thread of the parent channel cannot be a
+    /// new one, taken when thread discovery began under this connection. `None` until then.
+    pub thread_floor_ms: Option<i64>,
 }
 
 /// The newest message when a connection began: nothing at or before it is shown by
@@ -182,6 +185,13 @@ pub struct DiscordNotice {
     pub standing: DiscordNoticeStanding,
     pub direct_mention: bool,
     pub destination_thread_id: String,
+    pub kind: DiscordNoticeKind,
+    /// The thread a message notice is of, or that a discovery notice announces.
+    pub thread_id: Option<String>,
+    pub title: Option<String>,
+    pub creator_role: Option<String>,
+    pub source_ref: Option<String>,
+    pub thread_ref: Option<String>,
 }
 
 /// The notices one live intake root is about to adopt. Every notice stands under the
@@ -261,4 +271,207 @@ impl DiscordPageCommit {
         }
         Ok(())
     }
+}
+
+/// What a notice is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordNoticeKind {
+    /// A new message: of the parent channel, or of a subscribed thread.
+    Message,
+    /// A public thread of the parent channel that was created since discovery began.
+    ThreadDiscovered,
+}
+
+impl DiscordNoticeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::ThreadDiscovered => "thread_discovered",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "message" => Some(Self::Message),
+            "thread_discovered" => Some(Self::ThreadDiscovered),
+            _ => None,
+        }
+    }
+}
+
+/// What a discovery notice says of a thread: only the title, the one role name of its creator
+/// and the opaque references the host issued. No body, no count, no author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordThreadNotice {
+    pub title: String,
+    pub creator_role: Option<String>,
+    pub source_ref: String,
+    pub thread_ref: String,
+}
+
+/// The outcome of judging one new thread: announced with its notice, or recorded as judged and
+/// not announced (an ignored, blocked or bot origin), so it is not judged again under the same
+/// policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordThreadFinding {
+    pub thread_id: String,
+    pub notice: Option<DiscordThreadNotice>,
+}
+
+/// New threads of one source, committed with their notices in one transaction. A thread is
+/// recorded only here, so a crash leaves both its row and its notice or neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordThreadsCommit {
+    pub channel_id: String,
+    pub destination_thread_id: String,
+    pub generation: u64,
+    pub policy: u64,
+    pub findings: Vec<DiscordThreadFinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiscordThreadsOutcome {
+    pub announced: usize,
+    pub recorded_quiet: usize,
+    /// Left unrecorded because the source holds as many pending notices as it may; judged
+    /// again later.
+    pub deferred: usize,
+}
+
+/// A message notice of a subscribed thread: only its ID, the standing the owner configured and
+/// whether the bot was mentioned directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordThreadMessageNotice {
+    pub message_id: String,
+    pub standing: DiscordNoticeStanding,
+    pub direct_mention: bool,
+}
+
+/// One page of a subscribed thread: the notices it yields and where the thread's cursor moves,
+/// in one transaction. It is refused when the thread was unsubscribed (or subscribed again)
+/// since the page was read, so nothing is delivered after an unsubscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordThreadPage {
+    pub channel_id: String,
+    pub destination_thread_id: String,
+    pub generation: u64,
+    pub policy: u64,
+    pub thread_id: String,
+    pub subscription: u64,
+    pub thread_ref: String,
+    pub notices: Vec<DiscordThreadMessageNotice>,
+    /// The newest message of the page: the cursor moves up to it.
+    pub cursor: String,
+    /// A message of this page was left out because its author could not be judged.
+    pub undecided: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiscordThreadPageOutcome {
+    pub inserted: usize,
+    pub dropped: usize,
+}
+
+/// What the host stores of one thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordThreadRow {
+    pub thread_id: String,
+    pub policy: u64,
+    pub state: DiscordThreadState,
+    pub subscribed: bool,
+    pub subscription: u64,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordThreadState {
+    Announced,
+    Quiet,
+    Known,
+    Gone,
+}
+
+impl DiscordThreadState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Announced => "announced",
+            Self::Quiet => "quiet",
+            Self::Known => "known",
+            Self::Gone => "gone",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "announced" => Some(Self::Announced),
+            "quiet" => Some(Self::Quiet),
+            "known" => Some(Self::Known),
+            "gone" => Some(Self::Gone),
+            _ => None,
+        }
+    }
+}
+
+/// A request to subscribe to a thread or to end the subscription. It is a wish stored by
+/// evorch and never an operation on Discord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordSubscriptionChange {
+    pub channel_id: String,
+    pub destination_thread_id: String,
+    pub generation: u64,
+    pub policy: u64,
+    pub thread_id: String,
+    pub subscribed: bool,
+    /// The newest message the thread has now: a new subscription starts from it. Ignored when
+    /// the thread is already subscribed.
+    pub start: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscordSubscription {
+    pub subscribed: bool,
+    pub subscription: u64,
+    /// The wish was not what was stored.
+    pub changed: bool,
+}
+
+/// Most threads of one source that may be subscribed at a time.
+pub const DISCORD_MAX_SUBSCRIBED_THREADS: usize = 25;
+
+/// The opaque reference of a discovery notice: it names the notice, not the thread.
+pub fn discord_thread_notification_id(
+    channel_id: &str,
+    generation: u64,
+    thread_id: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for part in [
+        "evorch.discord.thread-notice.v1",
+        channel_id,
+        &generation.to_string(),
+        thread_id,
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    let bytes = digest.finalize();
+    let hex: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("discord:{hex}")
+}
+
+/// The `message_id` column of a discovery notice. It cannot equal a message ID, so a thread
+/// started from a message never collides with the notice of that message.
+pub(crate) fn thread_notice_key(thread_id: &str) -> String {
+    format!("thread:{thread_id}")
+}
+
+/// What a re-judgement of a thread found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordThreadSettlement {
+    /// Still allowed to be shown under the policy it was judged under.
+    Visible,
+    /// Hidden now: a block, a bot origin, or no way left to know where it comes from.
+    Hidden,
+    /// Discord no longer has it, or no longer lets the bot read it.
+    Gone,
 }

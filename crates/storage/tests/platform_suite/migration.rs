@@ -12,9 +12,10 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 107;
+const LATEST_SCHEMA: u32 = 108;
 
-const EXPECTED_TABLES: [&str; 148] = [
+const EXPECTED_TABLES: [&str; 149] = [
+    "discord_threads",
     "discord_scan_state",
     "discord_intake_attention",
     "discord_notices",
@@ -165,7 +166,8 @@ const EXPECTED_TABLES: [&str; 148] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 139] = [
+const EXPECTED_INDICES: [&str; 140] = [
+    "discord_threads_thread",
     "discord_reply_target_taken",
     "discord_reply_budget",
     "discord_notices_pending",
@@ -1394,6 +1396,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v108.sql"),
                 include_str!("../../undo/undo_v107.sql"),
                 include_str!("../../undo/undo_v106.sql"),
                 include_str!("../../undo/undo_v105.sql"),
@@ -1565,6 +1568,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v108.sql"),
         include_str!("../../undo/undo_v107.sql"),
         include_str!("../../undo/undo_v106.sql"),
         include_str!("../../undo/undo_v105.sql"),

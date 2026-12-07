@@ -57,6 +57,8 @@ use super::status::{
 use crate::discord_binding::{ResolvedBinding, resolve_all};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
+mod threads;
+
 /// Seconds between two looks at the channel.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// History pages read per tick; the rest of a long gap is read on the next ticks.
@@ -184,6 +186,8 @@ impl Live {
 struct TickBudget {
     pages: usize,
     lookups: usize,
+    /// REST requests the public threads of every source may still spend.
+    thread_requests: usize,
 }
 
 struct Connection {
@@ -631,6 +635,7 @@ impl DiscordHost {
         let mut budget = TickBudget {
             pages: PAGES_PER_TICK_ALL,
             lookups: MEMBER_LOOKUPS_PER_TICK_ALL,
+            thread_requests: threads::REQUESTS_PER_TICK_ALL,
         };
         let start = if live.is_empty() {
             0
@@ -1035,6 +1040,12 @@ impl DiscordHost {
             Ok(())
         }
         .await;
+        // What the source does for its public threads comes after its channel history, and only
+        // when that was read: it asks Discord for nothing unless the source discovers threads.
+        let outcome = match outcome {
+            Ok(()) => self.threads_step(&runtime, connection, live, budget).await,
+            failed => failed,
+        };
         if outcome == Err(RestError::CredentialLost) {
             self.end_connection(connection).await;
             return;
@@ -1189,6 +1200,7 @@ impl DiscordToolSink for DiscordHost {
             &live.binding,
             &epochs,
             &floor,
+            read::Scope::Parent,
             cursor.as_deref(),
             limit.map(usize::from),
         )

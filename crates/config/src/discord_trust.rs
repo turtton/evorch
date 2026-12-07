@@ -270,6 +270,80 @@ impl DiscordBinding {
     }
 }
 
+/// One person a public thread comes from: who started it, and the author of the message it
+/// was started from, when there is one in the parent. `roles` is `None` when the member could
+/// not be resolved (not a member any more, or Discord would not say).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginAuthor {
+    pub author: DiscordId,
+    pub kind: crate::discord_contract::AuthorKind,
+    pub roles: Option<Vec<DiscordId>>,
+}
+
+/// Where a public thread comes from (ADR 0049 §3). The two may be different people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadOrigin {
+    pub creator: OriginAuthor,
+    pub starter: Option<OriginAuthor>,
+}
+
+/// How far a thread may be shown, judged from everyone it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadJudgement {
+    /// The least visible of the origins: one blocked origin hides the thread, one ignored
+    /// origin keeps it from being notified or counted but leaves it readable.
+    pub visibility: Visibility,
+    /// The creator's one highest role; [`TopRole::Unknown`] unless the thread may be shown.
+    pub creator_top_role: TopRole,
+}
+
+impl DiscordBinding {
+    /// The visibility of a thread from its origins, by `blocked > ignore > normal` over every
+    /// rule of every origin. An origin that is not a human, or is the bot itself, hides the
+    /// thread: its posts are not there for the agent either.
+    pub fn judge_thread(
+        &self,
+        origin: &ThreadOrigin,
+        order: Option<&GuildRoleOrder>,
+    ) -> ThreadJudgement {
+        let hidden = ThreadJudgement {
+            visibility: Visibility::Hidden,
+            creator_top_role: TopRole::Unknown,
+        };
+        if !self.enabled {
+            return hidden;
+        }
+        let mut visibility = Visibility::Normal;
+        let mut creator_top_role = TopRole::Unknown;
+        for (index, person) in std::iter::once(&origin.creator)
+            .chain(origin.starter.iter())
+            .enumerate()
+        {
+            if person.kind != crate::discord_contract::AuthorKind::Human
+                || person.author == self.bot_user_id
+            {
+                return hidden;
+            }
+            let resolution = match &person.roles {
+                Some(roles) => RoleResolution::Resolved(roles),
+                None => RoleResolution::Unresolved,
+            };
+            let ranked = self.judge_author_ranked(&person.author, resolution, order);
+            visibility = visibility.min(ranked.decision.visibility);
+            if index == 0 {
+                creator_top_role = ranked.top_role;
+            }
+        }
+        if visibility == Visibility::Hidden {
+            return hidden;
+        }
+        ThreadJudgement {
+            visibility,
+            creator_top_role,
+        }
+    }
+}
+
 /// Structured mention data of one message, as Discord reports it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MessageMentions {
@@ -333,6 +407,7 @@ mod tests {
             },
             content_disclosure_confirmed: true,
             auto_reply: false,
+            discover_public_threads: false,
             users: map(users.into_iter().collect()),
             roles: map(roles.into_iter().collect()),
         }

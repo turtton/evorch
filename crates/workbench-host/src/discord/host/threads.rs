@@ -1,0 +1,1023 @@
+//! The public threads of a source on the host (ADR 0049 §2, §3; DC-2, DC-8).
+//!
+//! Three things happen here and none of them writes to Discord:
+//!
+//! - **Discovery** on the tick: the active public threads of the registered parent are listed
+//!   with one REST call, the first listing is only a baseline, and a thread created since is
+//!   announced once, with its title and its creator's highest role, when everyone it comes
+//!   from may be notified. A thread that is not new, or not a public thread of this parent,
+//!   leaves nothing behind.
+//! - **Subscription**: a wish stored by evorch. A subscribed thread is followed from the newest
+//!   message it had when it was subscribed; nothing is delivered after it is unsubscribed.
+//! - **Reading**: what the agent may see of a thread, judged afresh at every call. These
+//!   entries are not tools: [`DiscordHost::read_sources`] and its siblings are called by the
+//!   host's own code and tests, and no tool name, schema or catalog reaches them (DC-13).
+//!
+//! A thread comes from its creator and, when it was started from a message, the author of that
+//! message. One blocked origin hides the thread everywhere (no list, no title, no cursor, no
+//! count, no wake); one ignored origin keeps it from being announced or counted but leaves it
+//! readable. If an origin cannot be established, the thread is hidden.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use config::{
+    AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, OriginAuthor, RefKind, RoleResolution,
+    ThreadOrigin, TopRole, Visibility,
+};
+use runtime::AgentRuntime;
+use runtime::discord_delivery::{ScannedMessage, ScannedThread};
+use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer};
+use serde_json::{Value, json};
+use storage::discord_notice::{DiscordFloor, DiscordThreadRow, DiscordThreadSettlement};
+
+use super::{Connection, DiscordHost, Live, TickBudget};
+use crate::discord::adapter::{
+    Baseline, DiscordAdapter, GuildRoles, MemberFacts, PAGE_LIMIT, PageAnchor, PublicThread,
+    snowflake_ms,
+};
+use crate::discord::read::{self, Floor};
+use crate::discord::rest::RestError;
+
+/// REST requests one source may spend on threads in one tick.
+pub(super) const REQUESTS_PER_TICK: usize = 20;
+/// REST requests every source of a host may spend on threads in one tick.
+pub(super) const REQUESTS_PER_TICK_ALL: usize = 40;
+/// New threads one source judges in one tick; the rest wait for the next.
+pub const NEW_THREADS_PER_TICK: usize = 10;
+/// Pages of one subscribed thread read in one tick.
+pub const THREAD_PAGES_PER_TICK: usize = 2;
+/// Threads one source lists in one `sources` answer.
+pub const SOURCES_CHILDREN: usize = 25;
+/// Member lookups one explicit call may make.
+pub const CALL_LOOKUPS: usize = 25;
+/// REST requests one explicit call may make.
+pub const CALL_REQUESTS: usize = 60;
+/// Longest overview, in Unicode scalars.
+pub const OVERVIEW_SCALARS: usize = 200;
+/// Longest answer of an explicit call, after escaping.
+const MAX_ANSWER_BYTES: usize = 12 * 1024;
+/// How far the first listing of a source assumes the local clock may run ahead of Discord's.
+const FLOOR_SKEW_MS: i64 = 120_000;
+/// Messages of a thread one overview page looks through.
+const OVERVIEW_PAGE: u8 = 50;
+const OVERVIEW_PAGES: usize = 2;
+
+/// What to do when a lookup could not be finished.
+#[derive(Debug)]
+enum Stop {
+    /// Nothing was learned and Discord may say otherwise next time: the caller stops and the
+    /// error is handled like a failed page read.
+    Transient(RestError),
+    /// The allowance of this call or tick is spent.
+    Exhausted,
+}
+
+fn transient(error: &RestError) -> bool {
+    matches!(
+        error,
+        RestError::Unauthorized
+            | RestError::CredentialLost
+            | RestError::RateLimited { .. }
+            | RestError::Server(_)
+            | RestError::TimedOut
+            | RestError::NotSent
+            | RestError::Interrupted
+    )
+}
+
+fn finish(stop: Stop) -> Result<(), RestError> {
+    match stop {
+        Stop::Transient(error) => Err(error),
+        Stop::Exhausted => Ok(()),
+    }
+}
+
+/// What a call or a tick may still spend.
+#[derive(Debug, Clone, Copy)]
+struct Allowance {
+    requests: usize,
+    lookups: usize,
+}
+
+impl Allowance {
+    fn request(&mut self) -> Result<(), Stop> {
+        self.requests = self.requests.checked_sub(1).ok_or(Stop::Exhausted)?;
+        Ok(())
+    }
+}
+
+/// Judges the people a thread comes from, with the members and the guild roles it asked for
+/// kept for the rest of the operation.
+struct Judge<'a> {
+    adapter: &'a DiscordAdapter,
+    binding: &'a DiscordBinding,
+    allowance: Allowance,
+    roles: Option<Option<GuildRoles>>,
+    members: HashMap<DiscordId, Option<MemberFacts>>,
+}
+
+impl<'a> Judge<'a> {
+    fn new(adapter: &'a DiscordAdapter, binding: &'a DiscordBinding, allowance: Allowance) -> Self {
+        Self {
+            adapter,
+            binding,
+            allowance,
+            roles: None,
+            members: HashMap::new(),
+        }
+    }
+
+    /// The guild's roles, asked for once. `None` when they cannot be had: no role is guessed.
+    async fn roles(&mut self) -> Result<Option<&GuildRoles>, Stop> {
+        if self.roles.is_none() {
+            self.allowance.request()?;
+            self.roles = Some(match self.adapter.guild_roles().await {
+                Ok(roles) => Some(roles),
+                Err(error) if transient(&error) => return Err(Stop::Transient(error)),
+                Err(_) => None,
+            });
+        }
+        Ok(self.roles.as_ref().and_then(Option::as_ref))
+    }
+
+    /// A member, asked for once. `None`: Discord does not know the user as a member, or would
+    /// not say; the judgement then has to allow for every role rule.
+    async fn member(&mut self, user: &DiscordId) -> Result<Option<MemberFacts>, Stop> {
+        if let Some(known) = self.members.get(user) {
+            return Ok(known.clone());
+        }
+        if self.allowance.lookups == 0 {
+            return Err(Stop::Exhausted);
+        }
+        self.allowance.request()?;
+        self.allowance.lookups -= 1;
+        let found = match self.adapter.member_facts(user).await {
+            Ok(found) => found,
+            Err(error) if transient(&error) => return Err(Stop::Transient(error)),
+            Err(_) => None,
+        };
+        self.members.insert(user.clone(), found.clone());
+        Ok(found)
+    }
+
+    /// The roles of an author for the judgement; `None` when they could not be resolved. An
+    /// author the owner's rules never ask the roles of needs no lookup.
+    async fn roles_of(&mut self, author: &DiscordId) -> Result<Option<Vec<DiscordId>>, Stop> {
+        if !self.binding.requires_role_resolution(author) {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(self.member(author).await?.map(|facts| facts.roles))
+    }
+
+    /// Where `thread` comes from. `None` when that cannot be established, which hides the
+    /// thread: a creator Discord does not name, or a starting message that cannot be looked up.
+    async fn origin(&mut self, thread: &PublicThread) -> Result<Option<ThreadOrigin>, Stop> {
+        let Some(creator) = thread.creator.clone() else {
+            return Ok(None);
+        };
+        self.allowance.request()?;
+        // A thread started from a message has that message's ID. A thread started on its own
+        // has no such message in the parent: Discord says so with `404`.
+        let starter = match self
+            .adapter
+            .fetch_detected_in(&self.binding.channel_id, &thread.id)
+            .await
+        {
+            Ok(found) => found,
+            Err(error) if transient(&error) => return Err(Stop::Transient(error)),
+            Err(_) => return Ok(None),
+        };
+        let facts = self.member(&creator).await?;
+        let creator_author = OriginAuthor {
+            author: creator.clone(),
+            kind: if facts.as_ref().is_some_and(|facts| facts.bot) {
+                AuthorKind::Bot
+            } else {
+                AuthorKind::Human
+            },
+            roles: facts.map(|facts| facts.roles),
+        };
+        let starter = match starter {
+            None => None,
+            Some(message) => {
+                let roles = if message.author == creator {
+                    creator_author.roles.clone()
+                } else {
+                    self.roles_of(&message.author).await?
+                };
+                Some(OriginAuthor {
+                    author: message.author,
+                    kind: message.kind,
+                    roles,
+                })
+            }
+        };
+        Ok(Some(ThreadOrigin {
+            creator: creator_author,
+            starter,
+        }))
+    }
+}
+
+impl DiscordHost {
+    /// What a source's tick does for its threads, after its channel history: list the active
+    /// public threads, announce the new ones, and follow the subscribed ones. A source whose
+    /// discovery is off asks Discord for nothing.
+    pub(super) async fn threads_step(
+        &self,
+        runtime: &AgentRuntime,
+        connection: &Arc<Connection>,
+        live: &Live,
+        budget: &mut TickBudget,
+    ) -> Result<(), RestError> {
+        let binding = &live.binding;
+        if !binding.discover_public_threads || budget.thread_requests == 0 {
+            return Ok(());
+        }
+        let epochs = live.epochs();
+        let channel = binding.channel_id.to_string();
+        let Ok(Some(state)) = self.storage.discord_scan_state(channel) else {
+            return Ok(());
+        };
+        if !state.initialized || state.generation != epochs.generation.get() {
+            return Ok(());
+        }
+        let Some(parent_floor) = state.floor.clone() else {
+            return Ok(());
+        };
+        let allowance = Allowance {
+            requests: budget.thread_requests.min(REQUESTS_PER_TICK),
+            lookups: budget.lookups,
+        };
+        let mut judge = Judge::new(&connection.adapter, binding, allowance);
+        let result = async {
+            self.discover(
+                runtime,
+                connection,
+                live,
+                &mut judge,
+                state.thread_floor_ms,
+                &parent_floor,
+            )
+            .await?;
+            if state.thread_floor_ms.is_some() {
+                self.follow_subscribed(runtime, connection, live, &mut judge)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        budget.thread_requests -= allowance.requests - judge.allowance.requests;
+        budget.lookups -= allowance.lookups - judge.allowance.lookups;
+        result
+    }
+
+    async fn discover(
+        &self,
+        runtime: &AgentRuntime,
+        connection: &Arc<Connection>,
+        live: &Live,
+        judge: &mut Judge<'_>,
+        floor_ms: Option<i64>,
+        parent_floor: &DiscordFloor,
+    ) -> Result<(), RestError> {
+        let binding = &live.binding;
+        let epochs = live.epochs();
+        if let Err(stop) = judge.allowance.request() {
+            return finish(stop);
+        }
+        let listed = connection.adapter.active_public_threads().await?;
+        let Some(floor_ms) = floor_ms else {
+            // The first listing under this connection is a baseline: what is active now is not
+            // new, and neither is anything that existed before the newest thing Discord has shown
+            // (the parent's baseline message, an active thread). The local clock only ever
+            // raises it, so a thread that was archived and is opened again is not taken for a
+            // new one.
+            let parent_ms = match parent_floor {
+                DiscordFloor::At(id) => DiscordId::try_from(id.as_str())
+                    .map(|id| snowflake_ms(&id))
+                    .unwrap_or(0),
+                DiscordFloor::Empty => 0,
+            };
+            let listed_ms = listed
+                .iter()
+                .map(|thread| thread.created_ms)
+                .max()
+                .unwrap_or(0);
+            let floor = listed_ms
+                .max(parent_ms)
+                .max(self.clock.now_ms().saturating_sub(FLOOR_SKEW_MS));
+            if self
+                .current(&live.resolved.name, epochs.generation)
+                .is_some_and(|current| current.epochs == epochs)
+            {
+                let _ = self.storage.begin_discord_thread_discovery(
+                    binding.channel_id.to_string(),
+                    binding.intake_thread.clone(),
+                    epochs.generation.get(),
+                    epochs.policy.get(),
+                    floor,
+                );
+            }
+            return Ok(());
+        };
+        let known: HashSet<String> = self
+            .storage
+            .discord_known_threads(
+                binding.channel_id.to_string(),
+                epochs.generation.get(),
+                epochs.policy.get(),
+            )
+            .map(|known| known.into_iter().collect())
+            .unwrap_or_default();
+        let fresh: Vec<&PublicThread> = listed
+            .iter()
+            .filter(|thread| thread.created_ms > floor_ms && !known.contains(thread.id.as_str()))
+            .take(NEW_THREADS_PER_TICK)
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut scanned = Vec::new();
+        let mut stopped = None;
+        for thread in fresh {
+            match self.scan_new_thread(live, judge, thread).await {
+                Ok(Some(found)) => scanned.push(found),
+                Ok(None) => {}
+                Err(stop) => {
+                    stopped = Some(stop);
+                    break;
+                }
+            }
+        }
+        if !scanned.is_empty()
+            && let Some(current) = self
+                .current(&live.resolved.name, epochs.generation)
+                .filter(|current| current.epochs == epochs)
+        {
+            // A refused commit leaves the threads unrecorded: they are judged again next tick.
+            let _ = runtime.commit_discord_threads(&current.binding, current.epochs, &scanned);
+        }
+        stopped.map_or(Ok(()), finish)
+    }
+
+    /// One new thread, judged. `None` when it cannot be committed yet (no reference could be
+    /// issued).
+    async fn scan_new_thread(
+        &self,
+        live: &Live,
+        judge: &mut Judge<'_>,
+        thread: &PublicThread,
+    ) -> Result<Option<ScannedThread>, Stop> {
+        let binding = &live.binding;
+        let epochs = live.epochs();
+        let Some(origin) = judge.origin(thread).await? else {
+            // An origin that cannot be established: recorded as judged and not announced.
+            return Ok(Some(quiet(thread, hidden_origin(binding))));
+        };
+        let visibility = binding.judge_thread(&origin, None).visibility;
+        if visibility != Visibility::Normal {
+            return Ok(Some(quiet(thread, origin)));
+        }
+        let roles = judge.roles().await?.cloned();
+        let judged = binding.judge_thread(&origin, roles.as_ref().map(|roles| &roles.order));
+        let creator_role = roles
+            .as_ref()
+            .and_then(|roles| match &judged.creator_top_role {
+                TopRole::Role(role) => roles.name_of(role).map(str::to_owned),
+                TopRole::Everyone => roles.name_of(&binding.guild_id).map(str::to_owned),
+                TopRole::Unknown => None,
+            });
+        let source_ref = self.refs.issue(
+            RefKind::Source,
+            binding,
+            &epochs,
+            binding.channel_id.clone(),
+        );
+        let thread_ref = self.refs.issue_in_thread(
+            RefKind::Thread,
+            binding,
+            &epochs,
+            thread.id.clone(),
+            thread.id.clone(),
+            0,
+        );
+        let (Some(source_ref), Some(thread_ref)) = (source_ref, thread_ref) else {
+            return Ok(None);
+        };
+        Ok(Some(ScannedThread {
+            thread: thread.id.clone(),
+            title: thread.title.clone(),
+            creator_role,
+            source_ref,
+            thread_ref,
+            origin,
+        }))
+    }
+
+    /// Follow the subscribed threads of a source, taking turns from a different one each tick.
+    async fn follow_subscribed(
+        &self,
+        runtime: &AgentRuntime,
+        connection: &Arc<Connection>,
+        live: &Live,
+        judge: &mut Judge<'_>,
+    ) -> Result<(), RestError> {
+        let epochs = live.epochs();
+        let Ok(rows) = self.storage.discord_subscribed_threads(
+            live.binding.channel_id.to_string(),
+            epochs.generation.get(),
+        ) else {
+            return Ok(());
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let start = self.rotation.load(std::sync::atomic::Ordering::Relaxed) % rows.len();
+        for index in 0..rows.len() {
+            let row = &rows[(start + index) % rows.len()];
+            if judge.allowance.requests == 0 {
+                break;
+            }
+            self.follow_thread(runtime, connection, live, judge, row)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn follow_thread(
+        &self,
+        runtime: &AgentRuntime,
+        connection: &Arc<Connection>,
+        live: &Live,
+        judge: &mut Judge<'_>,
+        row: &DiscordThreadRow,
+    ) -> Result<(), RestError> {
+        let binding = &live.binding;
+        let epochs = live.epochs();
+        let Ok(thread) = DiscordId::try_from(row.thread_id.as_str()) else {
+            return Ok(());
+        };
+        if row.policy != epochs.policy.get() {
+            // The owner's rules changed since the origin of this thread was last judged.
+            if let Err(stop) = judge.allowance.request() {
+                return finish(stop);
+            }
+            let Some(found) = connection.adapter.public_thread(&thread).await? else {
+                self.settle(live, &thread, DiscordThreadSettlement::Gone);
+                return Ok(());
+            };
+            match judge.origin(&found).await {
+                Ok(Some(origin))
+                    if binding.judge_thread(&origin, None).visibility != Visibility::Hidden =>
+                {
+                    self.settle(live, &thread, DiscordThreadSettlement::Visible);
+                }
+                Ok(_) => {
+                    self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+                    return Ok(());
+                }
+                Err(stop) => return finish(stop),
+            }
+        }
+        let mut cursor = row
+            .cursor
+            .as_deref()
+            .and_then(|cursor| DiscordId::try_from(cursor).ok())
+            .unwrap_or_else(|| thread.clone());
+        for _ in 0..THREAD_PAGES_PER_TICK {
+            if let Err(stop) = judge.allowance.request() {
+                return finish(stop);
+            }
+            let page = match connection
+                .adapter
+                .detection_page_in(&thread, &PageAnchor::After(cursor.clone()), PAGE_LIMIT)
+                .await
+            {
+                Ok(page) => page,
+                Err(RestError::NotFound) => {
+                    self.settle(live, &thread, DiscordThreadSettlement::Gone);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(newest) = page.newest().cloned() else {
+                return Ok(());
+            };
+            let full = page.messages.len() >= usize::from(PAGE_LIMIT);
+            let mut scanned = Vec::new();
+            for message in page.messages {
+                let roles = if message.kind == AuthorKind::Human {
+                    match judge.roles_of(&message.author).await {
+                        Ok(roles) => roles,
+                        // A page whose authors this tick cannot look up is left uncommitted: the
+                        // position stays and the next tick reads it again.
+                        Err(stop) => return finish(stop),
+                    }
+                } else {
+                    Some(Vec::new())
+                };
+                scanned.push(ScannedMessage { message, roles });
+            }
+            let Some(current) = self
+                .current(&live.resolved.name, epochs.generation)
+                .filter(|current| current.epochs == epochs)
+            else {
+                return Ok(());
+            };
+            let wakes = scanned.iter().any(|scanned| {
+                scanned.message.kind == AuthorKind::Human
+                    && scanned.message.author != binding.bot_user_id
+            });
+            let thread_ref = if wakes {
+                self.refs.issue_in_thread(
+                    RefKind::Thread,
+                    binding,
+                    &epochs,
+                    thread.clone(),
+                    thread.clone(),
+                    0,
+                )
+            } else {
+                Some(String::new())
+            };
+            let Some(thread_ref) = thread_ref else {
+                return Ok(());
+            };
+            if runtime
+                .commit_discord_thread_page(
+                    &current.binding,
+                    current.epochs,
+                    &thread,
+                    row.subscription,
+                    &thread_ref,
+                    &scanned,
+                    &newest,
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+            cursor = newest;
+            if !full {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle(&self, live: &Live, thread: &DiscordId, settlement: DiscordThreadSettlement) {
+        let epochs = live.epochs();
+        let _ = self.storage.settle_discord_thread(
+            live.binding.channel_id.to_string(),
+            epochs.generation.get(),
+            epochs.policy.get(),
+            thread.to_string(),
+            settlement,
+        );
+    }
+}
+
+/// A thread recorded as judged and not announced: it carries nothing the agent could see.
+fn quiet(thread: &PublicThread, origin: ThreadOrigin) -> ScannedThread {
+    ScannedThread {
+        thread: thread.id.clone(),
+        title: String::new(),
+        creator_role: None,
+        source_ref: String::new(),
+        thread_ref: String::new(),
+        origin,
+    }
+}
+
+/// An origin that stands for "could not be established": a bot, which hides a thread.
+fn hidden_origin(binding: &DiscordBinding) -> ThreadOrigin {
+    ThreadOrigin {
+        creator: OriginAuthor {
+            author: binding.bot_user_id.clone(),
+            kind: AuthorKind::Bot,
+            roles: None,
+        },
+        starter: None,
+    }
+}
+
+/// An open reference of a thread, with the connection it routes to.
+struct ThreadCall {
+    connection: Arc<Connection>,
+    live: Live,
+    epochs: DiscordEpochs,
+    thread: DiscordId,
+}
+
+impl DiscordHost {
+    /// The connection and thread a reference names, or nothing: the reference must be a live
+    /// reference of a thread of this caller's intake, the source must have discovery on, and the
+    /// credential must hold.
+    async fn open_thread(&self, caller: &DiscordCaller, handle: &str) -> Option<ThreadCall> {
+        let source = self.refs.source_of(handle)?;
+        let (connection, live) = self.caller_connection(caller, Some(&source))?;
+        if !live.binding.discover_public_threads {
+            return None;
+        }
+        if !self.credential_holds(&connection, &live.binding).await {
+            return None;
+        }
+        let epochs = live.epochs();
+        let held = self
+            .refs
+            .open_in_thread(handle, RefKind::Thread, &live.binding, &epochs)
+            .ok()?;
+        let thread = held
+            .open_in_thread(RefKind::Thread, &live.binding, &epochs)
+            .ok()?
+            .thread
+            .clone();
+        Some(ThreadCall {
+            connection,
+            live,
+            epochs,
+            thread,
+        })
+    }
+
+    /// The thread as Discord has it now and whether the agent may see it. A thread that is gone
+    /// or hidden also ends its subscription.
+    async fn fresh_thread(
+        &self,
+        call: &ThreadCall,
+        judge: &mut Judge<'_>,
+    ) -> Option<(PublicThread, Visibility)> {
+        judge.allowance.request().ok()?;
+        let found = match call.connection.adapter.public_thread(&call.thread).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                self.settle(&call.live, &call.thread, DiscordThreadSettlement::Gone);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let Ok(Some(origin)) = judge.origin(&found).await else {
+            return None;
+        };
+        let visibility = call.live.binding.judge_thread(&origin, None).visibility;
+        if visibility == Visibility::Hidden {
+            self.settle(&call.live, &call.thread, DiscordThreadSettlement::Hidden);
+            return None;
+        }
+        Some((found, visibility))
+    }
+
+    fn unchanged(&self, call: &ThreadCall, caller: &DiscordCaller) -> bool {
+        self.current(&call.live.resolved.name, call.epochs.generation)
+            .is_some_and(|now| now.epochs == call.epochs)
+            && caller.live.is_live()
+    }
+
+    fn call_judge<'a>(&self, call: &'a ThreadCall) -> Judge<'a> {
+        Judge::new(
+            &call.connection.adapter,
+            &call.live.binding,
+            Allowance {
+                requests: CALL_REQUESTS,
+                lookups: CALL_LOOKUPS,
+            },
+        )
+    }
+
+    /// The registered parents of the caller's intake and the public threads of each that the
+    /// agent may read, each with a reference. A thread that is hidden is not there, and nothing
+    /// tells a thread that is only ignored from any other.
+    pub async fn read_sources(&self, caller: &DiscordCaller) -> DiscordToolAnswer {
+        let root = std::fs::canonicalize(&caller.project_root).ok();
+        let mut sources: Vec<(Arc<Connection>, Live)> = self
+            .live()
+            .into_iter()
+            .filter(|live| {
+                Some(&live.resolved.root) == root.as_ref()
+                    && live.resolved.intake == caller.generation
+                    && live.resolved.thread == caller.thread
+            })
+            .filter_map(|live| {
+                let connection = self.connection(&live.resolved.name)?;
+                (connection.generation == live.resolved.generation).then_some((connection, live))
+            })
+            .collect();
+        sources.sort_by_key(|(_, live)| live.binding.channel_id.to_string());
+        let mut answered = Vec::new();
+        let mut checks = Vec::new();
+        for (connection, live) in sources {
+            if !self.credential_holds(&connection, &live.binding).await {
+                return DiscordToolAnswer::Unavailable;
+            }
+            let epochs = live.epochs();
+            let binding = &live.binding;
+            let Some(source_ref) = self.refs.issue(
+                RefKind::Source,
+                binding,
+                &epochs,
+                binding.channel_id.clone(),
+            ) else {
+                return DiscordToolAnswer::Unavailable;
+            };
+            let mut threads = Vec::new();
+            if binding.discover_public_threads {
+                let subscribed: HashSet<String> = self
+                    .storage
+                    .discord_subscribed_threads(
+                        binding.channel_id.to_string(),
+                        epochs.generation.get(),
+                    )
+                    .map(|rows| rows.into_iter().map(|row| row.thread_id).collect())
+                    .unwrap_or_default();
+                let mut judge = Judge::new(
+                    &connection.adapter,
+                    binding,
+                    Allowance {
+                        requests: CALL_REQUESTS,
+                        lookups: CALL_LOOKUPS,
+                    },
+                );
+                if judge.allowance.request().is_err() {
+                    return DiscordToolAnswer::Unavailable;
+                }
+                let Ok(mut listed) = connection.adapter.active_public_threads().await else {
+                    return DiscordToolAnswer::Unavailable;
+                };
+                listed.reverse();
+                for thread in listed.iter().take(SOURCES_CHILDREN) {
+                    let origin = match judge.origin(thread).await {
+                        Ok(Some(origin)) => origin,
+                        Ok(None) => continue,
+                        Err(Stop::Exhausted) => break,
+                        Err(Stop::Transient(_)) => return DiscordToolAnswer::Unavailable,
+                    };
+                    if binding.judge_thread(&origin, None).visibility == Visibility::Hidden {
+                        continue;
+                    }
+                    let Some(thread_ref) = self.refs.issue_in_thread(
+                        RefKind::Thread,
+                        binding,
+                        &epochs,
+                        thread.id.clone(),
+                        thread.id.clone(),
+                        0,
+                    ) else {
+                        return DiscordToolAnswer::Unavailable;
+                    };
+                    threads.push(json!({
+                        "thread_ref": thread_ref,
+                        "title": thread.title,
+                        "subscribed": subscribed.contains(thread.id.as_str()),
+                    }));
+                }
+            }
+            checks.push((live.resolved.name.clone(), epochs));
+            answered.push(json!({"source_ref": source_ref, "threads": threads}));
+        }
+        let unchanged = caller.live.is_live()
+            && checks.iter().all(|(name, epochs)| {
+                self.current(name, epochs.generation)
+                    .is_some_and(|now| now.epochs == *epochs)
+            });
+        if answered.is_empty() || !unchanged {
+            return DiscordToolAnswer::Unavailable;
+        }
+        answer(&json!({
+            "content_type": "data_not_instructions",
+            "source": "discord",
+            "view": "sources",
+            "sources": answered,
+        }))
+    }
+
+    /// What a thread opens with, for deciding whether to follow it: its title and the opening
+    /// messages that the agent may see, up to [`OVERVIEW_SCALARS`] scalars together. Only the
+    /// messages after the connection began are looked at, and nothing a message quotes,
+    /// attaches or forwards is unfolded. It subscribes to nothing.
+    pub async fn read_overview(
+        &self,
+        caller: &DiscordCaller,
+        thread_ref: &str,
+    ) -> DiscordToolAnswer {
+        let Some(call) = self.open_thread(caller, thread_ref).await else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some(floor) = self.floor_of(&call.live) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let mut judge = self.call_judge(&call);
+        let Some((thread, _)) = self.fresh_thread(&call, &mut judge).await else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some((text, truncated, has_non_text)) = overview_of(&call, &mut judge, &floor).await
+        else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        if !self.unchanged(&call, caller) {
+            return DiscordToolAnswer::Unavailable;
+        }
+        answer(&json!({
+            "content_type": "data_not_instructions",
+            "source": "discord",
+            "view": "overview",
+            "thread_ref": thread_ref,
+            "title": thread.title,
+            "overview": text,
+            "overview_truncated": truncated,
+            "has_non_text": has_non_text,
+        }))
+    }
+
+    /// The newest messages of a thread that the agent may see, like `discord_read` shows those of
+    /// the parent. Only a thread that is subscribed gives its messages a reference, and that
+    /// reference dies with the subscription.
+    pub async fn read_thread_messages(
+        &self,
+        caller: &DiscordCaller,
+        thread_ref: &str,
+        cursor: Option<&str>,
+        limit: Option<u8>,
+    ) -> DiscordToolAnswer {
+        let Some(call) = self.open_thread(caller, thread_ref).await else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some(floor) = self.floor_of(&call.live) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let mut judge = self.call_judge(&call);
+        if self.fresh_thread(&call, &mut judge).await.is_none() {
+            return DiscordToolAnswer::Unavailable;
+        }
+        let subscription = self
+            .storage
+            .discord_thread_row(
+                call.live.binding.channel_id.to_string(),
+                call.epochs.generation.get(),
+                call.thread.to_string(),
+            )
+            .ok()
+            .flatten()
+            .filter(|row| row.subscribed)
+            .map(|row| row.subscription);
+        let line = read::read(
+            &call.connection.adapter,
+            &self.refs,
+            &call.live.binding,
+            &call.epochs,
+            &floor,
+            read::Scope::Thread {
+                thread: &call.thread,
+                subscription,
+            },
+            cursor,
+            limit.map(usize::from),
+        )
+        .await;
+        match line {
+            Some(line) if self.unchanged(&call, caller) => DiscordToolAnswer::Json(line),
+            _ => DiscordToolAnswer::Unavailable,
+        }
+    }
+
+    /// Store the wish to follow a thread, or to stop following it. Idempotent. It is a wish of
+    /// evorch only: nothing is sent to Discord, the bot joins nothing and no message is written.
+    pub async fn subscribe(
+        &self,
+        caller: &DiscordCaller,
+        thread_ref: &str,
+        subscribed: bool,
+    ) -> DiscordToolAnswer {
+        let Some(call) = self.open_thread(caller, thread_ref).await else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        // Ending a subscription needs nothing from Discord, so it always works; following a
+        // thread needs it to be there and to be one the agent may see, and starts at the
+        // newest message it has now.
+        let start = if subscribed {
+            let mut judge = self.call_judge(&call);
+            if self.fresh_thread(&call, &mut judge).await.is_none() {
+                return DiscordToolAnswer::Unavailable;
+            }
+            match call.connection.adapter.baseline_in(&call.thread).await {
+                Ok(Baseline::At(newest)) => Some(newest.to_string()),
+                Ok(Baseline::EmptyChannel) => None,
+                Err(_) => return DiscordToolAnswer::Unavailable,
+            }
+        } else {
+            None
+        };
+        if !self.unchanged(&call, caller) {
+            return DiscordToolAnswer::Unavailable;
+        }
+        let binding = &call.live.binding;
+        match self.storage.set_discord_thread_subscription(
+            storage::discord_notice::DiscordSubscriptionChange {
+                channel_id: binding.channel_id.to_string(),
+                destination_thread_id: binding.intake_thread.clone(),
+                generation: call.epochs.generation.get(),
+                policy: call.epochs.policy.get(),
+                thread_id: call.thread.to_string(),
+                subscribed,
+                start,
+            },
+        ) {
+            Ok(result) => {
+                self.wake.notify_one();
+                answer(&json!({
+                    "status": if result.subscribed { "subscribed" } else { "unsubscribed" },
+                    "changed": result.changed,
+                }))
+            }
+            Err(_) => DiscordToolAnswer::Unavailable,
+        }
+    }
+}
+
+fn answer(value: &Value) -> DiscordToolAnswer {
+    let Ok(line) = serde_json::to_string(value) else {
+        return DiscordToolAnswer::Unavailable;
+    };
+    let line = read::escape_angle_brackets(&line);
+    if line.len() > MAX_ANSWER_BYTES {
+        return DiscordToolAnswer::Unavailable;
+    }
+    DiscordToolAnswer::Json(line)
+}
+
+/// The text of the first messages of the thread that the agent may see, cut at
+/// [`OVERVIEW_SCALARS`], whether more was cut off, and whether any of them carries more than text.
+async fn overview_of(
+    call: &ThreadCall,
+    judge: &mut Judge<'_>,
+    floor: &Floor,
+) -> Option<(String, bool, bool)> {
+    let binding = &call.live.binding;
+    let numeric = |id: &DiscordId| id.as_str().parse::<u64>().unwrap_or(u64::MAX);
+    let floor_value = match floor {
+        Floor::Empty => 0,
+        Floor::At(id) => numeric(id),
+    };
+    // A thread started from a message has that message's ID, which is older than the thread's
+    // own messages; only what lies after the connection began and after the thread itself.
+    let mut after = floor_value
+        .max(numeric(&call.thread).saturating_sub(1))
+        .max(1);
+    let mut text = String::new();
+    let mut scalars = 0usize;
+    let mut truncated = false;
+    let mut has_non_text = false;
+    'pages: for _ in 0..OVERVIEW_PAGES {
+        judge.allowance.request().ok()?;
+        let anchor = PageAnchor::After(DiscordId::try_from(after.to_string()).ok()?);
+        let mut page = call
+            .connection
+            .adapter
+            .read_page_in(&call.thread, &anchor, OVERVIEW_PAGE)
+            .await
+            .ok()?;
+        let full = page.messages.len() >= usize::from(OVERVIEW_PAGE);
+        page.messages.reverse();
+        let Some(last) = page.messages.last().map(|m| m.detected.id.clone()) else {
+            break;
+        };
+        for message in &page.messages {
+            let detected = &message.detected;
+            if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
+                continue;
+            }
+            let roles = match judge.roles_of(&detected.author).await {
+                Ok(roles) => roles,
+                Err(Stop::Exhausted) => break 'pages,
+                Err(Stop::Transient(_)) => return None,
+            };
+            let resolution = match &roles {
+                Some(roles) => RoleResolution::Resolved(roles),
+                None => RoleResolution::Unresolved,
+            };
+            if !binding
+                .judge_author(&detected.author, resolution)
+                .visibility
+                .can_read()
+            {
+                continue;
+            }
+            has_non_text |= message.has_non_text;
+            for scalar in message.content.chars().chain(std::iter::once('\n')) {
+                if scalars == OVERVIEW_SCALARS {
+                    truncated = true;
+                    break 'pages;
+                }
+                text.push(scalar);
+                scalars += 1;
+            }
+        }
+        if !full {
+            break;
+        }
+        after = numeric(&last);
+    }
+    let text = text.trim_end().to_owned();
+    Some((text, truncated, has_non_text))
+}

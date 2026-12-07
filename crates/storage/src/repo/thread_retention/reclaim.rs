@@ -1287,6 +1287,7 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
     // Older-format offline conversion has no Discord rows. Notices go before their scan row.
     for (table, key) in [
         ("discord_notices", "destination_thread_id"),
+        ("discord_threads", "destination_thread_id"),
         ("discord_scan_state", "destination_thread_id"),
         ("discord_intake_attention", "destination_thread_id"),
     ] {
