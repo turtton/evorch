@@ -229,20 +229,27 @@ pub(super) fn add_provider(screen: &mut Harness<'static, Screen>, title: &str) {
     screen.run();
 }
 
-/// Types into the form of the selected provider, so that it has something to save.
+/// The field of the provider form that takes a model ID to exclude by hand.
+pub(super) const EXCLUDE_FIELD: &str = "Model ID to exclude";
+
+/// Excludes the model `x` by ID in the form of the selected provider, so that it has something
+/// to save.
 pub(super) fn edit_provider(screen: &mut Harness<'static, Screen>) {
-    const LABEL: &str = "Excluded models";
     screen
-        .get_by_role_and_label(Role::MultilineTextInput, LABEL)
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
         .scroll_to_me();
     screen.run();
     screen
-        .get_by_role_and_label(Role::MultilineTextInput, LABEL)
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
         .focus();
     screen.run_steps(4);
     screen
-        .get_by_role_and_label(Role::MultilineTextInput, LABEL)
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
         .type_text("x");
+    screen.run_steps(4);
+    screen.get_by_label("Exclude model").scroll_to_me();
+    screen.run();
+    screen.get_by_label("Exclude model").click();
     screen.run_steps(4);
 }
 
@@ -837,10 +844,15 @@ fn save_edited_provider(screen: &mut Harness<'static, Screen>) {
     screen.run_steps(4);
 }
 
+/// The names of the models the open form excludes, one per line.
 fn excluded_models_shown(screen: &Harness<'static, Screen>) -> Option<String> {
-    screen
-        .get_by_role_and_label(Role::MultilineTextInput, "Excluded models")
-        .value()
+    screen.get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD);
+    let names: Vec<String> = screen
+        .query_all_by_label_contains("Stop excluding ")
+        .filter_map(|node| node.accesskit_node().label())
+        .map(|label| label.trim_start_matches("Stop excluding ").to_owned())
+        .collect();
+    Some(names.join("\n"))
 }
 
 // Given: a provider edited and saved, whose end reaches the screen before the snapshot that
@@ -895,11 +907,7 @@ fn a_saved_provider_is_read_only_until_the_new_snapshot_is_in() {
             .accesskit_node()
             .is_disabled()
     };
-    assert!(disabled(
-        &screen,
-        Role::MultilineTextInput,
-        "Excluded models"
-    ));
+    assert!(disabled(&screen, Role::TextInput, EXCLUDE_FIELD));
     assert!(disabled(&screen, Role::Button, "Save"));
     assert!(disabled(&screen, Role::Button, "Discard"));
     assert!(
@@ -909,11 +917,7 @@ fn a_saved_provider_is_read_only_until_the_new_snapshot_is_in() {
 
     answer_with_written_snapshot(&mut screen);
     screen.run_steps(4);
-    assert!(!disabled(
-        &screen,
-        Role::MultilineTextInput,
-        "Excluded models"
-    ));
+    assert!(!disabled(&screen, Role::TextInput, EXCLUDE_FIELD));
 }
 
 // Given: a provider saved (written as `b`), and another client's change on top of it (`c`)
@@ -980,7 +984,7 @@ fn a_late_snapshot_read_asked_before_the_save_ended_is_not_the_one_that_holds_th
     );
     assert!(
         screen
-            .get_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
             .accesskit_node()
             .is_disabled(),
         "and still waits for the read asked after the save"
@@ -1016,7 +1020,7 @@ fn reopening_the_modal_before_the_new_snapshot_does_not_open_the_provider_from_t
     open_modal(&mut screen, "Providers");
     assert!(
         screen
-            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .query_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
             .is_none(),
         "nothing is opened from the snapshot of before the save"
     );
@@ -1052,7 +1056,7 @@ fn a_failed_read_after_the_save_does_not_let_a_reopened_modal_open_the_old_snaps
     open_modal(&mut screen, "Providers");
     assert!(
         screen
-            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .query_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
             .is_none(),
         "nothing is opened from the snapshot of before the save"
     );
@@ -1343,12 +1347,7 @@ fn edits_of_a_provider_deleted_elsewhere_are_kept_until_discarded() {
             .next()
             .is_none()
     );
-    assert!(
-        screen
-            .query_all_by_label("Excluded models")
-            .next()
-            .is_none()
-    );
+    assert!(screen.query_all_by_label(EXCLUDE_FIELD).next().is_none());
 }
 
 // Given: a provider form with unsaved edits whose provider was deleted elsewhere
@@ -1388,12 +1387,7 @@ fn an_unedited_form_of_a_provider_deleted_elsewhere_is_dropped() {
             .next()
             .is_none()
     );
-    assert!(
-        screen
-            .query_all_by_label("Excluded models")
-            .next()
-            .is_none()
-    );
+    assert!(screen.query_all_by_label(EXCLUDE_FIELD).next().is_none());
 }
 
 // Given: edits of a provider that another client deleted
@@ -1553,7 +1547,7 @@ fn an_unavailable_provider_list_does_not_look_empty_or_allow_reopening() {
     screen.run_steps(4);
     assert!(
         screen
-            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .query_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
             .is_none()
     );
 }
@@ -2110,6 +2104,269 @@ fn manually_adding_a_picked_candidate_removes_it_from_the_selected_count() {
             .accesskit_node()
             .is_disabled(),
         "the already-saved model stays out of the selected candidate count after the snapshot"
+    );
+}
+
+/// What a fetch found with the catalog's names: `(id, display name)`, a `None` name for an id
+/// the catalog does not name.
+fn named_candidates(
+    id: &OperationId,
+    models: &[(&str, Option<&str>)],
+) -> workbench_protocol::namespaces::settings::ProviderModelCandidates {
+    use workbench_protocol::namespaces::settings::provider_models::{
+        CapabilityState, ModelCapabilities,
+    };
+    let ids: Vec<&str> = models.iter().map(|(id, _)| *id).collect();
+    let mut found = candidates(id, &ids, false);
+    found.details = models
+        .iter()
+        .map(|(id, name)| ModelCapabilities {
+            id: (*id).to_owned(),
+            display_name: name.map(str::to_owned),
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            fast: CapabilityState::Unknown,
+            ultrafast: CapabilityState::Unknown,
+            daybreak_blue: CapabilityState::Unknown,
+            daybreak_red: CapabilityState::Unknown,
+        })
+        .collect();
+    found
+}
+
+/// Ends the fetch `fetch` and answers the read of its result with `found`.
+fn finish_fetch(
+    screen: &mut Harness<'static, Screen>,
+    fetch: &workbench_protocol::namespaces::settings::FetchProviderModels,
+    found: workbench_protocol::namespaces::settings::ProviderModelCandidates,
+) {
+    screen.state_mut().feature.event(&completed(view(
+        &fetch.operation_id,
+        SettingsOperationKind::FetchProviderModels,
+        OperationState::Ready,
+    )));
+    let read = settings_asked(screen);
+    let read = read
+        .iter()
+        .find(|a| {
+            matches!(
+                query_of_or_none(a),
+                Some(Query::Settings(SettingsQuery::GetProviderModels { .. }))
+            )
+        })
+        .expect("the fetched result is read");
+    answer(
+        screen,
+        read.tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProviderModels(
+            found,
+        )))),
+    );
+    screen.run_steps(4);
+}
+
+/// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` for a person to look at, when it is set,
+/// with the theme installed so that the icons are drawn.
+fn capture_themed(screen: &mut Harness<'static, Screen>, name: &str) {
+    if std::env::var_os("EVORCH_CORE_CLIENT_CAPTURE").is_none() {
+        return;
+    }
+    crate::theme::install(&screen.ctx);
+    screen.run_steps(4);
+    crate::core_client::features::execution::tests::capture(screen, name);
+}
+
+// Given: a saved provider whose models were not fetched
+// When: the excluded models offer Fetch models, it is pressed and the list arrives
+// Then: a model is picked from the list by its display name, shown by that name, can be brought
+//       back, and the save sends its ID; nothing is typed
+#[test]
+fn excluded_models_are_picked_by_name_from_the_fetched_list() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    screen.get_by_label("No model list yet.");
+    capture_themed(&mut screen, "excluded-models-not-fetched");
+    let fetch_button = screen.get_by_label("Fetch models to choose from");
+    assert!(!fetch_button.accesskit_node().is_disabled());
+    fetch_button.click();
+    let sent = settings_asked(&mut screen);
+    assert_eq!(sent.len(), 1, "one click, one command");
+    let fetch = fetch_command(&sent[0]);
+    assert_eq!(fetch.provider, "local");
+    assert_eq!(fetch.expected_revision, revision('a'));
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &fetch.operation_id,
+            SettingsOperationKind::FetchProviderModels,
+            OperationState::Pending,
+        )),
+    );
+    finish_fetch(
+        &mut screen,
+        &fetch,
+        named_candidates(
+            &fetch.operation_id,
+            &[("alpha-2", Some("Alpha Large")), ("beta", None)],
+        ),
+    );
+    assert!(screen.query_by_label("No model list yet.").is_none());
+
+    let pick = |screen: &mut Harness<'static, Screen>, name: &str| {
+        screen.get_by_label("Model to exclude").scroll_to_me();
+        screen.run();
+        screen.get_by_label("Model to exclude").click();
+        screen.run();
+        capture_themed(screen, "excluded-models-list");
+        screen.get_by_label(name).click();
+        screen.run_steps(4);
+    };
+    pick(&mut screen, "Alpha Large");
+    assert_eq!(
+        excluded_models_shown(&screen).as_deref(),
+        Some("Alpha Large")
+    );
+    screen.get_by_label("EXCLUDED MODELS (1)");
+    capture_themed(&mut screen, "excluded-models-picked");
+
+    screen.get_by_label("Stop excluding Alpha Large").click();
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some(""));
+
+    pick(&mut screen, "Alpha Large");
+    screen.get_by_label("Save").click();
+    let save = provider_save(&settings_asked(&mut screen)[0]);
+    let workbench_protocol::namespaces::settings::ProviderInput::OpenaiCompatible {
+        excluded_models,
+        ..
+    } = &save.provider
+    else {
+        panic!("an OpenAI-compatible provider was expected");
+    };
+    assert_eq!(
+        excluded_models,
+        &["alpha-2"],
+        "the ID is saved, not the name"
+    );
+}
+
+// Given: a fetch of a saved provider that found no models
+// When: the excluded models are shown
+// Then: the picker says the provider listed none, rather than that every model is excluded
+#[test]
+fn an_empty_fetched_list_is_not_called_all_excluded() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    let fetch = start_fetch(&mut screen);
+    finish_fetch(
+        &mut screen,
+        &fetch,
+        candidates(&fetch.operation_id, &[], false),
+    );
+    let picker = screen.get_by_label("Model to exclude");
+    assert!(picker.accesskit_node().is_disabled());
+    assert_eq!(
+        picker.accesskit_node().value().as_deref(),
+        Some("The provider listed no models"),
+        "not that every model is excluded"
+    );
+}
+
+// Given: a saved provider with a model ID typed into the excluded field but not added
+// When: Save is pressed
+// Then: nothing is sent, the ID stays typed and the field says how to add it; once added, the
+//       save sends it
+#[test]
+fn a_typed_excluded_id_is_not_dropped_by_a_save() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    screen
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+        .scroll_to_me();
+    screen.run();
+    screen
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+        .focus();
+    screen.run_steps(4);
+    screen
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+        .type_text("y");
+    screen.run_steps(4);
+
+    screen.get_by_label("Save").click();
+    screen.run_steps(4);
+    assert!(
+        settings_asked(&mut screen).iter().all(|a| !matches!(
+            &a.request,
+            crate::core_client::features::FeatureRequest::Command(_)
+        )),
+        "nothing is saved while the ID is only typed"
+    );
+    screen.get_by_label(super::provider_form::EXCLUDE_PENDING);
+    assert_eq!(
+        screen
+            .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+            .value()
+            .as_deref(),
+        Some("y"),
+        "the typed ID is kept"
+    );
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some(""));
+
+    screen.get_by_label("Exclude model").click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .query_by_label(super::provider_form::EXCLUDE_PENDING)
+            .is_none()
+    );
+    screen.get_by_label("Save").click();
+    let save = provider_save(&settings_asked(&mut screen)[0]);
+    let workbench_protocol::namespaces::settings::ProviderInput::OpenaiCompatible {
+        excluded_models,
+        ..
+    } = &save.provider
+    else {
+        panic!("an OpenAI-compatible provider was expected");
+    };
+    assert_eq!(excluded_models, &["y"]);
+}
+
+// Given: a new provider (not saved, so its models cannot be fetched) and a Codex provider
+// When: their forms are shown
+// Then: the new one offers Fetch models disabled and still takes an ID by hand; Codex, which has
+//       no excluded models, shows none of it
+#[test]
+fn an_unsaved_provider_cannot_fetch_for_its_excluded_models_but_takes_an_id() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(960.0, 600.0));
+    open_modal(&mut screen, "Providers");
+    add_provider(&mut screen, "Kimi");
+    assert!(
+        screen
+            .get_by_label("Fetch models to choose from")
+            .accesskit_node()
+            .is_disabled()
+    );
+    edit_provider(&mut screen);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    // The same ID is not excluded twice.
+    edit_provider(&mut screen);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    capture_themed(&mut screen, "excluded-models-new-minimum-window");
+
+    screen.get_by_label("Discard").click();
+    screen.run_steps(4);
+    add_provider(&mut screen, "Codex");
+    assert!(screen.query_by_label(EXCLUDE_FIELD).is_none());
+    assert!(
+        screen
+            .query_by_label("Fetch models to choose from")
+            .is_none()
     );
 }
 

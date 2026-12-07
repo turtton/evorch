@@ -54,10 +54,10 @@ fn provider_form_operation_table() {
     colliding.name = "existing".into();
     let mut stale_new = fresh.clone();
     stale_new.based_on = Some(revision('b'));
-    stale_new.excluded = "edit".into();
+    stale_new.excluded = vec!["edit".into()];
     let clean = opened(&list);
     let mut edited = clean.clone();
-    edited.excluded = "edit".into();
+    edited.excluded = vec!["edit".into()];
     let mut stale_clean = clean.clone();
     stale_clean.based_on = Some(revision('b'));
     let mut stale_edited = edited.clone();
@@ -386,7 +386,7 @@ fn a_fetch_from_a_read_only_provider_is_detached_on_deletion_without_rendering()
 fn forbidden_actions_cannot_send_commands_or_replace_the_draft_without_the_ui() {
     let list = listing();
     let mut edited = opened(&list);
-    edited.excluded = "edit".into();
+    edited.excluded = vec!["edit".into()];
     let mut orphan = edited.clone();
     orphan.deleted = true;
     let mut new = new_form(&list, FormKind::Codex);
