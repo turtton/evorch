@@ -96,7 +96,10 @@ pub trait EvaluatorHost: Send + Sync {
         run_id: &str,
         notice: &str,
     ) -> Result<String, String> {
-        drop(watch);
+        // A host that delivers by its own means still reports the group finished.
+        if let Some(watch) = watch {
+            watch.complete();
+        }
         self.deliver_notice(run_id, notice)
     }
 

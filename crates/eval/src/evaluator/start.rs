@@ -17,7 +17,7 @@ use crate::source::{ChatThread, OriginalThread};
 use config::{Config, EvalBudgetConfig};
 
 /// The note of a successful start: wait for the group, do not poll for it.
-const START_NOTE: &str = "Tell the user the group and the estimated cost, then call wait with no arguments: it returns when the group ends and a notice arrives; read the result once with eval_report {\"group\": ...}. Check progress only when needed, and do not call eval_report repeatedly to detect completion.";
+const START_NOTE: &str = "Tell the user the group and the estimated cost, then call wait with no arguments: it returns with the finished group's id when the group ends; read the result once with eval_report {\"group\": ...}. The finished notice text may reach an ancestor instead; if it reaches you, use the group id in it. Check progress only when needed, and do not call eval_report repeatedly to detect completion.";
 const ESTIMATE_NOTE: &str = "an estimate: each thread's original cost, repriced at current prices, times its replays (repeat × baseline and candidate); the simulated user's and the judge's requests are not included, and a replay can cost more or less than the original";
 
 #[derive(Deserialize)]

@@ -55,6 +55,9 @@ enum SchemaCase {
     ChildCompletionUnchanged,
     EvaluationWait,
     EvaluationWaitUnchanged,
+    /// The Evaluator's catalog, where `eval_start` and `eval_report` change with `wait`.
+    EvaluationWaitEvaluator,
+    EvaluationWaitEvaluatorUnchanged,
     Plan,
     PlanUnchanged,
     PlanRetry,
@@ -356,7 +359,14 @@ async fn recover_case(
     let lite = matches!(schema_case, SchemaCase::CodexNullableLite);
     let wait_union = matches!(schema_case, SchemaCase::WaitUnion);
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
-    let evaluation_wait = matches!(schema_case, SchemaCase::EvaluationWait);
+    let evaluation_wait = matches!(
+        schema_case,
+        SchemaCase::EvaluationWait | SchemaCase::EvaluationWaitEvaluator
+    );
+    let evaluator = matches!(
+        schema_case,
+        SchemaCase::EvaluationWaitEvaluator | SchemaCase::EvaluationWaitEvaluatorUnchanged
+    );
     let code_symbols = matches!(schema_case, SchemaCase::CodeSymbols);
     let code_symbols_registered = matches!(
         schema_case,
@@ -545,6 +555,12 @@ async fn recover_case(
         |_| {},
     );
     let mut current = settings(&h);
+    if evaluator {
+        let route = current.routing.routes["orchestrator"].clone();
+        current.routing.routes.insert("evaluator".into(), route);
+        current.agents.roles.evaluator.generation.temperature = Some(0.25);
+        current.agents.roles.evaluator.generation.max_tokens = Some(321);
+    }
     if apply_patch_description {
         if apply_patch_description_change {
             apply_patch_description::configure(&mut current);
@@ -585,7 +601,9 @@ async fn recover_case(
             ..Default::default()
         })
     });
-    let extra_tools = if apply_patch_description {
+    let extra_tools = if evaluator {
+        evaluation_wait::evaluator_tools(&h, &storage, &config)
+    } else if apply_patch_description {
         vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
     } else if shell_poll {
         vec![shell_poll_schema::shell()]
@@ -609,7 +627,9 @@ async fn recover_case(
     let run = old
         .delegate_chat(
             "wire-recovery-thread",
-            if orchestrator {
+            if evaluator {
+                Role::Evaluator
+            } else if orchestrator {
                 Role::Orchestrator
             } else {
                 Role::Worker
@@ -625,7 +645,9 @@ async fn recover_case(
         )
         .unwrap();
     let pin = runtime::RoutePinRecord {
-        chain: if orchestrator {
+        chain: if evaluator {
+            "evaluator"
+        } else if orchestrator {
             "orchestrator"
         } else {
             "worker"
@@ -1424,6 +1446,12 @@ async fn recover_case(
                 .successor_tools
                 .lock()
                 .unwrap(),
+        );
+        let offered = |name: &str| old_input.request.tools.iter().any(|tool| tool.name == name);
+        assert_eq!(
+            [offered("eval_start"), offered("eval_report")],
+            [evaluator; 2],
+            "only the Evaluator's catalog carries the evaluation tools"
         );
     }
     if question_listing {

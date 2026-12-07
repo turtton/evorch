@@ -84,8 +84,9 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
     old
 }
 
-/// The Orchestrator catalog: `wait` is the only tool whose words changed, and the change is
-/// exactly the fixed definition; nothing but the tool definitions differs across the boundary.
+/// `wait` (and, on the Evaluator's catalog, `eval_start` and `eval_report`) are the only tools whose
+/// words changed, and `wait` changed to exactly the fixed definition; nothing but the tool
+/// definitions differs across the boundary.
 pub(super) fn assert_transition(
     wire: Wire,
     requests: &[Value],
@@ -106,7 +107,14 @@ pub(super) fn assert_transition(
             old.description.clone_from(&new.description);
         }
     }
-    assert_eq!(changed, [WAIT]);
+    // The Evaluator's catalog also carries the two tools that talk about waiting for a group.
+    let mut expected_changed: Vec<&str> = [WAIT, START, REPORT]
+        .into_iter()
+        .filter(|name| new.iter().any(|tool| tool.name == *name))
+        .collect();
+    expected_changed.sort_unstable();
+    changed.sort_unstable();
+    assert_eq!(changed, expected_changed);
     // Only the expectation carries the mark the current build gives these tools.
     assert_eq!(super::nullable_oracle::expected_all(&expected), new);
     let wait = new.iter().find(|tool| tool.name == WAIT).unwrap();
@@ -159,6 +167,50 @@ async fn planned_wait_description_change_is_tools_only_and_unchanged_catalog_is_
 #[tokio::test]
 async fn non_handoff_wait_description_change_preserves_history_and_reuses_prefix() {
     wait_liveness::non_handoff_catalog(wait_liveness::Predecessor::EvaluationWait, false).await;
+}
+
+#[tokio::test]
+async fn planned_evaluator_descriptions_are_one_tools_only_boundary_and_unchanged_catalog_is_not_one()
+ {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        recover_case(
+            false,
+            true,
+            true,
+            false,
+            wire,
+            SchemaCase::EvaluationWaitEvaluator,
+        )
+        .await;
+        recover_case(
+            false,
+            true,
+            true,
+            false,
+            wire,
+            SchemaCase::EvaluationWaitEvaluatorUnchanged,
+        )
+        .await;
+    }
+}
+
+/// The Evaluator's tools, as the production composition builds them.
+pub(super) fn evaluator_tools(
+    h: &Harness,
+    storage: &storage::Storage,
+    config: &storage::StorageConfig,
+) -> Vec<Arc<dyn Tool>> {
+    let user = h._directory.path().join("evaluator-user");
+    std::fs::create_dir_all(&user).unwrap();
+    eval::evaluator::tools(EvaluatorContext {
+        database: config.db_path.clone(),
+        storage: storage.handle(),
+        user_config_dir: user,
+        catalog_dir: None,
+        bus: Arc::new(EventBus::new(16)),
+        host: Arc::new(NoHost),
+        cli: None,
+    })
 }
 
 struct NoHost;
@@ -441,5 +493,154 @@ pub(super) fn put_back_wire(wire: Wire, tools: &mut Value) {
         if name == Some(WAIT) {
             *tool = in_wire.as_array().unwrap()[0].clone();
         }
+    }
+}
+
+/// Stands in for `eval_start`: a tool the Evaluator calls to start a group, which registers a
+/// real group for the calling run through the runtime and returns an ordinary ToolResult. It is
+/// registered under the name `read`, the read-only tool this suite's scripts already use.
+struct StartsGroup {
+    runtime: std::sync::OnceLock<runtime::WeakAgentRuntime>,
+    watch: std::sync::Mutex<Option<runtime::EvaluationGroupWatch>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for StartsGroup {
+    fn name(&self) -> &'static str {
+        "read"
+    }
+    fn schema(&self) -> Value {
+        BulkRead.schema()
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+        unreachable!("the run id comes with the execution context")
+    }
+    async fn execute_with_context(
+        &self,
+        ctx: &tools::ToolExecutionContext,
+        _: Value,
+    ) -> Result<ToolResult, ToolError> {
+        let runtime = self.runtime.get().unwrap().upgrade().unwrap();
+        let mut watch = runtime
+            .watch_evaluation_group(ctx.run_id.parse().unwrap(), "group-1")
+            .unwrap();
+        watch.activate();
+        *self.watch.lock().unwrap() = Some(watch);
+        Ok(ToolResult::success("started group-1"))
+    }
+}
+
+/// Starting a group, waiting for it and its completion arriving as a ToolResult is an ordinary
+/// turn sequence: the tools, the sent prefix, the instructions and the cache affinity do not move,
+/// and every request reads the whole previous one from the cache.
+#[tokio::test]
+async fn starting_waiting_for_and_finishing_an_evaluation_is_no_cache_boundary() {
+    for wire in [Wire::Responses, Wire::Codex] {
+        let h = harness_with_wire(
+            wire,
+            vec![
+                read_response(0),
+                call("wait-1", WAIT, json!({})),
+                text_response("summarised"),
+            ],
+            1_000_000,
+            Arc::new(BulkRead),
+            Vec::new(),
+            None,
+            0.9,
+            |_| {},
+        );
+        let mut current = settings(&h);
+        let route = current.routing.routes["orchestrator"].clone();
+        current.routing.routes.insert("evaluator".into(), route);
+        let config = storage::StorageConfig {
+            db_path: h._directory.path().join("evaluation-flow.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let starts = Arc::new(StartsGroup {
+            runtime: Default::default(),
+            watch: Default::default(),
+        });
+        let (runtime, _, mut receiver) = process_with_prompts(
+            &h,
+            &current,
+            &storage,
+            &config,
+            starts.clone(),
+            evaluator_tools(&h, &storage, &config),
+            None,
+            successor_prompts(),
+        );
+        assert!(starts.runtime.set(runtime.downgrade()).is_ok());
+        let run = runtime
+            .delegate_chat(
+                "evaluation-flow",
+                Role::Evaluator,
+                "Evaluate the candidate".into(),
+                RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // The first Waiting is the Evaluator blocked in `wait` on its running group; finishing the
+        // group is what ends it, and the second Waiting is the idle turn after the summary.
+        let mut events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
+        let watch = starts
+            .watch
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the group was started");
+        watch.complete();
+        events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+        runtime.cancel(run).unwrap();
+        runtime.wait(run).await.unwrap();
+
+        let requests = h
+            .mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|request| request.path == wire.path())
+            .map(|request| request.body)
+            .collect::<Vec<_>>();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[2].to_string().contains("evaluation_completed")
+                && requests[2].to_string().contains("group-1"),
+            "the completion reached the model as the wait's ToolResult"
+        );
+        let stable = |request: &Value| {
+            let mut object = request.as_object().unwrap().clone();
+            object.remove("input");
+            object
+        };
+        for pair in requests.windows(2) {
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+            assert_eq!(
+                stable(&pair[0]),
+                stable(&pair[1]),
+                "tools, settings, affinity"
+            );
+        }
+        let usage = completed_requests(&events, run);
+        assert_eq!(usage.len(), requests.len());
+        for pair in usage.windows(2) {
+            assert!(pair[1].1 >= pair[0].0, "{usage:?}");
+        }
+        for diagnosis in support::agent_diagnoses(&events).iter().skip(1) {
+            assert_eq!(
+                diagnosis.as_ref().expect("diagnosed").outcome,
+                event_bus::CacheInputOutcome::Stable
+            );
+        }
+        assert_eq!(h.mock.remaining_scripts(), 0);
     }
 }

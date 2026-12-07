@@ -42,9 +42,17 @@ async fn restart_pause_refuses_evaluation_without_approval_or_queued_launch() {
 }
 
 /// A stand-in for `evorch eval run`: it records its arguments in the output
-/// directory, then fails for `fail-*` threads, keeps running for `slow-*`
-/// threads and otherwise writes a finished evaluation.
+/// directory, then fails for `fail-*` threads, holds `slow-*`
+/// threads until the test opens the `gate` FIFO for writing and otherwise writes a finished evaluation.
 pub(super) fn fake_cli(bin: &Path) -> PathBuf {
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        bin.join("gate"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
     output::write_json(&bin.join(output::MANIFEST_FILE), &manifest(true)).unwrap();
     output::write_json(&bin.join(output::REPORT_JSON_FILE), &evaluation_report()).unwrap();
     // The Nix build sandbox has neither /bin/sh nor /usr/bin/env.
@@ -66,11 +74,12 @@ mkdir -p "$out"
 printf '%s\n' "$@" > "$out/args.txt"
 case "$thread" in
   fail-*) echo "replay failed: model gpt-test is unavailable" >&2; exit 3 ;;
-  slow-*) exec sleep 600 ;;
+  slow-*) read _ < "{gate}" ;;
 esac
 cp "{bin}/{manifest}" "{bin}/{report}" "$out/"
 "#,
         sh = sh.display(),
+        gate = bin.join("gate").display(),
         bin = bin.display(),
         manifest = output::MANIFEST_FILE,
         report = output::REPORT_JSON_FILE,
@@ -116,9 +125,14 @@ fn args_of(dir: &Value) -> Vec<String> {
     args.lines().map(str::to_owned).collect()
 }
 
-fn stop(pid: &Value) {
-    let pid = rustix::process::Pid::from_raw(pid.as_i64().unwrap() as i32).unwrap();
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+/// Let the held `slow-*` replays finish: the writer closing the gate is what they wait for.
+async fn release_slow(fixture: &Fixture) {
+    let gate = fixture._bin.path().join("gate");
+    tokio::task::spawn_blocking(move || {
+        drop(std::fs::OpenOptions::new().write(true).open(gate).unwrap());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -676,7 +690,7 @@ async fn running_groups_show_progress_and_unfinished_ones_from_earlier_sessions_
     // When: the running group and the whole listing are read.
     let detail = fixture.json("eval_report", json!({"group": group})).await;
     let listed = fixture.json("eval_report", json!({})).await;
-    stop(&value["evaluations"][0]["pid"]);
+    release_slow(&fixture).await;
 
     // Then: the running group shows its progress; the earlier one is interrupted.
     assert_eq!(detail["finished_at"], Value::Null);
@@ -709,9 +723,15 @@ async fn running_groups_show_progress_and_unfinished_ones_from_earlier_sessions_
             .is_error
     );
 
-    // Then: once the process ends the group reports it.
+    // Then: once the replay is released and ends, the group reports its result.
     let (_, notice) = fixture.notice().await;
-    assert!(notice.contains("killed by signal 9"), "{notice}");
+    assert!(
+        notice.contains("1 of 1 evaluations produced a report"),
+        "{notice}"
+    );
+    let ended = fixture.json("eval_report", json!({"group": group})).await;
+    assert_eq!(ended["evaluations"][0]["state"], "finished");
+    assert_eq!(ended["note"], groups::NOTE_RESULT);
 }
 
 #[test]
