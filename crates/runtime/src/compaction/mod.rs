@@ -789,7 +789,7 @@ pub(crate) async fn compact_candidate(
                 state.compaction.checkpoint_seq
             ),
         )?,
-        None => 0,
+        None => sdk_after_batch::Reserve::default(),
     };
     // cut の protected floor が先頭 User(goal) を保護するため、goal は raw 履歴全体から取得する。
     let goal = first_user_text(&context.messages);
@@ -1791,7 +1791,13 @@ async fn resummarize_history(
     let (result, usage) = if sdk {
         operation.path(event_bus::CompactionMode::Structural);
         split_sdk(
-            sdk_parts(state, context, (start, end), None, 0),
+            sdk_parts(
+                state,
+                context,
+                (start, end),
+                None,
+                sdk_after_batch::Reserve::default(),
+            ),
             &mut sdk_built,
         )
     } else {
@@ -2029,7 +2035,7 @@ fn sdk_parts(
     context: &crate::AgentContext,
     range: (usize, usize),
     view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
-    column_reserve: usize,
+    column_reserve: sdk_after_batch::Reserve,
 ) -> Result<SdkParts, summary::SummarizeError> {
     if let Some(Err(unreadable)) = view {
         return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
@@ -2054,20 +2060,14 @@ fn sdk_parts(
             })
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
-    // The checkpoint's share of the limit leaves the column's share (`column_reserve`) out.
-    let held = counted.saturating_add(column_reserve);
-    let Some(budget) = limit.checked_sub(held) else {
-        return Err(sdk_projection::ProjectionError::Overflow {
-            required: held,
-            limit,
-        }
-        .into());
-    };
-    let inputs = sdk_projection::Inputs {
+    // The memo has been read once and the history is located and checked once; only the build is
+    // repeated. The checkpoint's share of the limit leaves the column's share out: `wanted`
+    // first, and, if the checkpoint's own required part does not fit then, `required` once more.
+    let mut inputs = sdk_projection::Inputs {
         messages: &context.messages,
         range,
         previous: context.latest_checkpoint(),
-        budget,
+        budget: 0,
         counted,
     };
     let located = sdk_projection::locate(&inputs)?;
@@ -2079,7 +2079,30 @@ fn sdk_parts(
         Boundary::Compaction,
     )
     .map_err(summary::SummarizeError::Model)?;
-    let built = sdk_projection::build(&inputs, &located)?;
+    let mut column = column_reserve.wanted;
+    let built = loop {
+        let held = counted.saturating_add(column);
+        let attempt = match limit.checked_sub(held) {
+            Some(budget) => {
+                inputs.budget = budget;
+                inputs.counted = held;
+                sdk_projection::build(&inputs, &located)
+            }
+            None => Err(sdk_projection::ProjectionError::Overflow {
+                required: held,
+                limit,
+            }),
+        };
+        match attempt {
+            Ok(built) => break built,
+            Err(sdk_projection::ProjectionError::Overflow { .. })
+                if column > column_reserve.required =>
+            {
+                column = column_reserve.required;
+            }
+            Err(failure) => return Err(failure.into()),
+        }
+    };
     Ok(SdkParts {
         body: built.body,
         data: built.data,

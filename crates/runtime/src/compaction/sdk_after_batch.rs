@@ -32,9 +32,9 @@ const UNMEASURED_RESERVE_DIVISOR: usize = 4;
 
 /// What a column of the batch at `first` is drawn as: the last raw result message it stands for
 /// and its text.
-pub(super) struct Column {
-    pub(super) last: usize,
-    pub(super) text: String,
+pub(crate) struct Column {
+    pub(crate) last: usize,
+    pub(crate) text: String,
 }
 
 fn heading(first: usize, last: usize) -> String {
@@ -47,20 +47,42 @@ fn drawing_failed(checkpoint: &str, detail: &str) -> CompactionError {
     ))
 }
 
-/// The bytes of the summary limit that the checkpoint body leaves to the column of the batch at
-/// `first`: its heading and required rows when the results are all there (a call whose rows do
-/// not fit is the checkpoint's failure, not a later one), else a quarter of the limit, and never
-/// less than that quarter. The checkpoint and the column together stay within the one limit.
+/// What a checkpoint holds back from the one summary limit for the column of the batch it is
+/// committed over (`wanted`), and the least it may be pushed down to (`required`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Reserve {
+    pub(super) wanted: usize,
+    pub(super) required: usize,
+}
+
+/// The column's reserve for the batch at `first`.
+///
+/// When every result is there, the column can be measured: `required` is its heading and required
+/// rows, `wanted` is the whole column up to a quarter of the limit and never less than `required`.
+/// The checkpoint is built with `wanted` held back and, only if its own required part then does not
+/// fit, once more with `required`; so a checkpoint and a column whose required parts fit the one
+/// limit together are never refused for a share they did not need.
+///
+/// When a result is still missing the column cannot be measured, and a quarter of the limit is held
+/// back with nothing to give up (`wanted == required`). That is a policy, not a measurement: a
+/// checkpoint that cannot be made with it is refused before anything is committed, and the run goes
+/// on from its old point; giving the share up would move the failure to the draw, where the run
+/// stops.
 pub(super) fn reserve(
     messages: &[Message],
     first: usize,
     limit: usize,
     checkpoint_id: &str,
-) -> Result<usize, CompactionError> {
+) -> Result<Reserve, CompactionError> {
     let share = limit / UNMEASURED_RESERVE_DIVISOR;
     let matched = match match_batch(messages, first) {
         Ok(matched) => matched,
-        Err(ResultSectionError::MissingResult(_)) => return Ok(share),
+        Err(ResultSectionError::MissingResult(_)) => {
+            return Ok(Reserve {
+                wanted: share,
+                required: share,
+            });
+        }
         Err(other) => return Err(drawing_failed(checkpoint_id, &other.to_string())),
     };
     let last = matched
@@ -70,20 +92,24 @@ pub(super) fn reserve(
         .unwrap_or(first);
     let values = correspondence_values(messages, first)
         .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
-    let required = match render_result_section(messages, first, &values, 0) {
-        Err(ResultSectionError::RequiredOverflow { required, .. }) => required,
-        Err(other) => return Err(drawing_failed(checkpoint_id, &other.to_string())),
-        Ok(_) => 0,
+    let heading = heading(first, last).len();
+    let measured = |budget: usize| match render_result_section(messages, first, &values, budget) {
+        Ok(section) => Ok(section.text.len()),
+        Err(ResultSectionError::RequiredOverflow { required, .. }) => Ok(required),
+        Err(other) => Err(drawing_failed(checkpoint_id, &other.to_string())),
     };
-    Ok(required
-        .saturating_add(heading(first, last).len())
-        .max(share))
+    let required = heading.saturating_add(measured(0)?);
+    let whole = heading.saturating_add(measured(usize::MAX / 4)?);
+    Ok(Reserve {
+        wanted: required.max(whole.min(share)),
+        required,
+    })
 }
 
 /// Draws the column of the batch at `first` within `room` bytes, once every call of it has its
 /// result: `Ok(None)` while a call still has none. A batch that contradicts its results, a
 /// secret in it and a column that does not fit `room` are errors.
-pub(super) fn draw_column(
+pub(crate) fn draw_column(
     messages: &[Message],
     first: usize,
     room: usize,

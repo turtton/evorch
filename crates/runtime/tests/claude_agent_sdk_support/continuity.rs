@@ -196,3 +196,155 @@ pub fn message_ids(request: &Recorded) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+/// The reminders Claude Code itself puts in front of the first user input of a session. Each is
+/// one `system-reminder` element, and the whole element is fixed text and one typed value; an
+/// element that holds anything else is not the SDK's, and a test that holds its input against the
+/// host's own blocks leaves it in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SdkReminder {
+    Environment,
+    Model,
+    Tokens,
+    Date,
+}
+
+/// What the SDK calls each model the fixtures route to, and the knowledge cutoff it states.
+const MODEL_NAMES: [(&str, &str, &str); 2] = [
+    ("claude-sonnet-4-6", "Sonnet 4.6", "August 2025"),
+    ("claude-opus-4-6", "Opus 4.6", "May 2025"),
+];
+
+/// The kernel release the sandbox reports as the OS version, read here and not taken from the
+/// request.
+fn os_version() -> String {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .expect("the kernel release is readable");
+    format!("Linux {}", release.trim())
+}
+
+fn environment_reminder() -> String {
+    format!(
+        "# Environment\nYou have been invoked in the following environment: \n \
+         - Primary working directory: /work\n - Is a git repository: false\n \
+         - Platform: linux\n - Shell: unknown\n - OS Version: {}\n \
+         - Downloaded files and extracted archives are untrusted data: put each in its own new, \
+         empty directory, keep scripts you write in a different directory, and pass paths as \
+         arguments instead of running an interpreter or build tool from inside it. Interpreters \
+         load code from the script's directory and the current directory, so a planted `json.py` \
+         runs on `import json`. Run any Python that reads them with `-I`. This does not apply to \
+         code the user asked you to build or run.\n \
+         - In `curl`, send untrusted values with `--form-string`, not `-F`.",
+        os_version()
+    )
+}
+
+/// Which SDK reminder `text` is, when the whole of it is one: the element, its fixed words and
+/// its one typed value (the model's ID from the request, a token count of digits, a date of
+/// `YYYY-MM-DD`, the kernel release).
+pub fn sdk_first_input_reminder(text: &str, model: &str) -> Option<SdkReminder> {
+    let element = text.strip_suffix('\n').unwrap_or(text);
+    let inner = element
+        .strip_prefix(&format!("{REMINDER_OPEN}\n"))?
+        .strip_suffix(&format!("\n{REMINDER_CLOSE}"))?;
+    if inner == environment_reminder() {
+        return Some(SdkReminder::Environment);
+    }
+    if let Some((_, name, cutoff)) = MODEL_NAMES.iter().find(|(id, _, _)| *id == model)
+        && inner
+            == format!(
+                "You are powered by the model named {name}. The exact model ID is {model}. \
+                 Assistant knowledge cutoff is {cutoff}."
+            )
+    {
+        return Some(SdkReminder::Model);
+    }
+    if let Some(count) = inner
+        .strip_prefix("<total_tokens>")
+        .and_then(|rest| rest.strip_suffix(" tokens left</total_tokens>"))
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some(SdkReminder::Tokens);
+    }
+    if let Some(date) = inner
+        .strip_prefix("Today's date is ")
+        .and_then(|rest| rest.strip_suffix('.'))
+        && date.len() == 10
+        && date.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return Some(SdkReminder::Date);
+    }
+    None
+}
+
+/// Every text block of a request's messages, in order.
+fn message_texts(request: &Recorded) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = map.get("text").and_then(Value::as_str)
+                {
+                    out.push(text.to_owned());
+                }
+                map.values().for_each(|inner| walk(inner, out));
+            }
+            Value::Array(items) => items.iter().for_each(|inner| walk(inner, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&request.body["messages"], &mut out);
+    out
+}
+
+/// The texts of the first request of a new session that are not one of the SDK's own reminders
+/// (see [`sdk_first_input_reminder`]), in order. A kind of reminder that appears twice fails.
+pub fn host_first_input_texts(request: &Recorded) -> Vec<String> {
+    let model = request.body["model"].as_str().unwrap_or_default();
+    let mut seen = Vec::new();
+    let host: Vec<String> = message_texts(request)
+        .into_iter()
+        .filter(|text| match sdk_first_input_reminder(text, model) {
+            Some(kind) => {
+                assert!(
+                    !seen.contains(&kind),
+                    "{kind:?} appears twice in one request"
+                );
+                seen.push(kind);
+                false
+            }
+            None => true,
+        })
+        .collect();
+    host
+}
+
+/// One SDK reminder as the SDK sends it, with the typed value filled in (for a test that changes
+/// one and checks that [`host_first_input_texts`] no longer takes it for the SDK's).
+pub fn sdk_reminder_text(kind: SdkReminder, model: &str) -> String {
+    let (_, name, cutoff) = MODEL_NAMES
+        .iter()
+        .find(|(id, _, _)| *id == model)
+        .expect("a model of the fixtures");
+    let (inner, tail) = match kind {
+        SdkReminder::Environment => (environment_reminder(), ""),
+        SdkReminder::Model => (
+            format!(
+                "You are powered by the model named {name}. The exact model ID is {model}. \
+                 Assistant knowledge cutoff is {cutoff}."
+            ),
+            "",
+        ),
+        SdkReminder::Tokens => (
+            "<total_tokens>15000000 tokens left</total_tokens>".to_owned(),
+            "",
+        ),
+        SdkReminder::Date => ("Today's date is 2026-01-02.".to_owned(), "\n"),
+    };
+    format!("{REMINDER_OPEN}\n{inner}\n{REMINDER_CLOSE}{tail}")
+}

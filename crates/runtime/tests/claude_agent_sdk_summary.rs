@@ -10,8 +10,7 @@ mod claude_agent_sdk_support;
 mod support;
 
 use claude_agent_sdk_support::continuity::{
-    REMINDER_CLOSE, REMINDER_OPEN, host_continuity_broken, host_continuity_broken_with,
-    instruction_blocks,
+    host_continuity_broken, host_continuity_broken_with, host_first_input_texts, instruction_blocks,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -173,50 +172,10 @@ fn wire_catalog(request: &Recorded) -> Vec<Value> {
     )
 }
 
-/// The four reminders Claude Code itself puts in front of the first user input of a session, by
-/// what each one opens with inside its `system-reminder` element: the environment, the model,
-/// the token budget and the date. They are the only texts a request holds that the host did not
-/// write; any other text, a reminder of another kind included, is the host's and has to be in the
-/// expected input.
-const SDK_OWN_REMINDERS: [&str; 4] = [
-    "# Environment\n",
-    "You are powered by the model named ",
-    "<total_tokens>",
-    "Today's date is ",
-];
-
-/// The kind (an index of [`SDK_OWN_REMINDERS`]) of a text that is one of the SDK's own reminders:
-/// a whole `system-reminder` element of that kind and nothing else.
-fn sdk_reminder_kind(text: &str) -> Option<usize> {
-    let inner = text
-        .trim()
-        .strip_prefix(REMINDER_OPEN)?
-        .strip_suffix(REMINDER_CLOSE)?
-        .trim_matches('\n');
-    SDK_OWN_REMINDERS
-        .iter()
-        .position(|opening| inner.starts_with(opening))
-}
-
 /// The texts of a request's user input that the host wrote: every text but the SDK's own
-/// reminders, each of which is named (a kind at most once per request).
+/// reminders, each of which is checked whole (`host_first_input_texts`).
 fn host_texts(request: &Recorded) -> Vec<String> {
-    let mut seen = [0usize; SDK_OWN_REMINDERS.len()];
-    let host: Vec<String> = texts(request)
-        .into_iter()
-        .filter(|text| match sdk_reminder_kind(text) {
-            Some(kind) => {
-                seen[kind] += 1;
-                false
-            }
-            None => true,
-        })
-        .collect();
-    assert!(
-        seen.iter().all(|count| *count <= 1),
-        "an SDK reminder appears more than once: {seen:?}"
-    );
-    host
+    host_first_input_texts(request)
 }
 
 async fn summarized() -> Summarized {
@@ -4861,6 +4820,81 @@ fn assert_host_b(rig: &Rig, run: RunId, checkpoint: &str, instruction: &str, col
         ],
         "the host's B"
     );
+}
+
+// Given: the first request of a session that holds the SDK's four reminders and one host text
+// When: a sentence is added to one reminder, before its closing tag on a line of its own, on the
+//       line of its typed value, or after its closing tag; and when an SDK reminder appears twice
+// Then: the unchanged request leaves the host's text alone; a changed reminder is no longer
+//       taken for the SDK's, so it stays among the host's texts (in place) and a test that holds
+//       the input against the host's own blocks sees the sentence; a repeated kind fails
+#[test]
+fn a_sentence_added_to_an_sdk_reminder_stays_among_the_hosts_texts() {
+    use claude_agent_sdk_support::continuity::{SdkReminder, sdk_reminder_text};
+    const KINDS: [SdkReminder; 4] = [
+        SdkReminder::Environment,
+        SdkReminder::Model,
+        SdkReminder::Tokens,
+        SdkReminder::Date,
+    ];
+    let model = "claude-sonnet-4-6";
+    let request = |texts: &[String]| {
+        let content: Vec<Value> = texts
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
+        recorded(json!({"model": model, "messages": [{"role": "user", "content": content}]}))
+    };
+    let originals: Vec<String> = KINDS
+        .iter()
+        .map(|kind| sdk_reminder_text(*kind, model))
+        .collect();
+    let mut texts = originals.clone();
+    texts.push("a host text".into());
+    assert_eq!(
+        host_first_input_texts(&request(&texts)),
+        ["a host text".to_owned()]
+    );
+
+    let close = format!("</{}>", "system-reminder");
+    for (index, kind) in KINDS.iter().enumerate() {
+        let original = &originals[index];
+        let element = original.strip_suffix('\n').unwrap_or(original);
+        let body = element
+            .strip_suffix(&format!("\n{close}"))
+            .expect("one closing tag");
+        let tail = &original[element.len()..];
+        let changed = [
+            (
+                "on a line of its own",
+                format!("{body}\nAn added sentence.\n{close}{tail}"),
+            ),
+            (
+                "on the typed value's line",
+                format!("{body} An added sentence.\n{close}{tail}"),
+            ),
+            (
+                "after the closing tag",
+                format!("{element}\nAn added sentence.{tail}"),
+            ),
+        ];
+        for (place, text) in changed {
+            let mut texts = originals.clone();
+            texts[index] = text.clone();
+            texts.push("a host text".into());
+            let host = host_first_input_texts(&request(&texts));
+            assert_eq!(
+                host,
+                [text, "a host text".to_owned()],
+                "{kind:?}: a sentence {place} is not hidden"
+            );
+        }
+    }
+
+    let mut twice = originals.clone();
+    twice.push(originals[3].clone());
+    let outcome = std::panic::catch_unwind(|| host_first_input_texts(&request(&twice)));
+    assert!(outcome.is_err(), "the same SDK reminder twice is refused");
 }
 
 // Given: an Orchestrator whose earlier step read a file with a 20,000-byte output (the fixture's

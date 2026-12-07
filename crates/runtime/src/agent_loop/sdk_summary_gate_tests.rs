@@ -834,3 +834,161 @@ async fn the_window_check_of_a_compaction_over_an_open_batch_counts_the_column_a
     assert!(state.context.checkpoints().is_empty());
     runtime.cancel(state.caller_run_id()).unwrap();
 }
+
+/// A compaction toward the SDK, with the summary limit `limit`, over the history
+/// goal, a first batch (one call whose target is 3,000 bytes long, answered) and an open batch of
+/// one answered call whose 3,000-byte result is drawn in what room the checkpoint leaves.
+/// Returns what the compaction ended with and, when the backend was reached, the bytes of the
+/// checkpoint message it was prepared with.
+async fn compaction_within(limit: u64) -> (Result<(), String>, Option<usize>) {
+    let model = Destination::new(true);
+    let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
+    state.shared.compaction.max_summary_bytes = limit;
+    long_target_then_long_result(&mut state);
+    let raw = state.context.messages.clone();
+    let outcome = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    assert_eq!(state.context.messages, raw, "the raw history is untouched");
+    assert!(state.context.checkpoints().is_empty());
+    let checkpoint = {
+        let prepared = model.prepared.lock().unwrap();
+        prepared.first().map(|seen| {
+            seen.after
+                .iter()
+                .flat_map(|message| &message.content)
+                .map(|block| match block {
+                    ContentBlock::Text { text } => text.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                - "the goal".len()
+        })
+    };
+    runtime.cancel(state.caller_run_id()).unwrap();
+    (outcome, checkpoint)
+}
+
+// Given: a complete batch whose column is far longer than a quarter of the summary limit, and a
+//        checkpoint whose own required part (a 3,000-byte target) is large
+// When: the limit is the least that holds the checkpoint's required part and the column's
+//       required part together, and one byte less
+// Then: the least limit is accepted although a quarter of it is more than the column's required
+//       part (a fixed quarter would leave the checkpoint too little), and one byte less is
+//       refused before anything is prepared, with the reason, the checkpoint unchanged
+#[tokio::test]
+async fn a_complete_batch_is_refused_only_when_the_required_parts_do_not_fit_the_one_limit() {
+    let reached = "the session cannot be stopped";
+    let (generous, _) = compaction_within(16_384).await;
+    assert!(generous.unwrap_err().contains(reached));
+
+    // What the two parts need, measured apart: the checkpoint as it stands when the limit is
+    // generous (its bodies are short, so it is its required part), and the least room the
+    // column of the open batch can be drawn in.
+    let (_, whole_checkpoint) = compaction_within(16_384).await;
+    let whole_checkpoint = whole_checkpoint.unwrap();
+    let least_column = {
+        let model = Destination::new(true);
+        let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
+        long_target_then_long_result(&mut state);
+        let first = state.context.messages.len() - 2;
+        let least = (0..4_096)
+            .find(|room| {
+                crate::compaction::sdk_after_batch::draw_column(
+                    &state.context.messages,
+                    first,
+                    *room,
+                    "ckpt-x",
+                )
+                .is_ok_and(|column| column.is_some())
+            })
+            .expect("a column that fits 4,096 bytes");
+        let column = crate::compaction::sdk_after_batch::draw_column(
+            &state.context.messages,
+            first,
+            least,
+            "ckpt-x",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            column.text,
+            format!(
+                "[RESULTS AFTER THE CHECKPOINT: message_index 8..=9]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+                 ### 1/1 呼出し=\"call-1\" 名前=\"read\" 結果=completed 対象={{\"path\":\"pppppppppp\"}} 原本=history_read(source=self, offset=8)\n\
+                 抜粋: 0/3000 bytes\n"
+            ),
+            "the column at its least room is the required rows alone"
+        );
+        assert_eq!(column.text.len(), least, "and it takes exactly that room");
+        runtime.cancel(state.caller_run_id()).unwrap();
+        least
+    };
+    // The least limit that is accepted (everything below it is refused).
+    let (mut refused, mut accepted) = (1_024_u64, 16_384_u64);
+    assert!(
+        !compaction_within(refused)
+            .await
+            .0
+            .unwrap_err()
+            .contains(reached)
+    );
+    while accepted - refused > 1 {
+        let middle = (refused + accepted) / 2;
+        if compaction_within(middle)
+            .await
+            .0
+            .unwrap_err()
+            .contains(reached)
+        {
+            accepted = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    let (least, checkpoint) = (accepted, compaction_within(accepted).await.1.unwrap());
+    assert!(
+        least as usize <= whole_checkpoint + least_column,
+        "the least limit {least} is within the checkpoint {whole_checkpoint} and the column \
+         {least_column} together"
+    );
+    // A quarter of the least limit is more than what the column needs, and the checkpoint's
+    // own required part plus that quarter does not fit: the fixed share is what the old policy
+    // refused.
+    assert!(
+        checkpoint + (least as usize) / 4 > least as usize,
+        "{checkpoint} + {least}/4 > {least}"
+    );
+    let one_less = compaction_within(least - 1).await;
+    let reason = one_less.0.unwrap_err();
+    assert!(!reason.contains(reached), "{reason}");
+    assert!(
+        reason.contains("summary") || reason.contains("limit") || reason.contains("budget"),
+        "a typed reason: {reason}"
+    );
+    assert_eq!(
+        one_less.1, None,
+        "nothing is prepared when the limit is short"
+    );
+}
+
+/// The history of [`compaction_within`] after the goal: a first batch whose one call has a
+/// 3,000-byte target and is answered, then an open batch of one answered call with a 3,000-byte
+/// result.
+fn long_target_then_long_result(state: &mut LoopState) {
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "call-0".into(),
+            name: "read".into(),
+            input: serde_json::json!({ "path": "q".repeat(3_000) }),
+        }],
+    });
+    state
+        .context
+        .push_tool_result("call-0", tools::ToolResult::success("ok"));
+    state.context.push_assistant(assistant("went on"));
+    state.context.push_user("the second instruction");
+    heavy_batch(state, 10, Some(3_000));
+}

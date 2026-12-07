@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use claude_agent_sdk_support::continuity::{
     HOST_INSTRUCTIONS, REMINDER_OPEN, catalog, host_continuity_broken, host_continuity_broken_with,
-    host_messages, instruction_blocks, message_ids,
+    host_first_input_texts, host_messages, instruction_blocks, message_ids,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -1760,27 +1760,6 @@ fn stored_messages(dir: &std::path::Path, run: RunId) -> Vec<Value> {
     serde_json::from_str(&record.messages_json).unwrap()
 }
 
-/// Every text block of a request's messages, in order.
-fn request_texts(request: &Recorded) -> Vec<String> {
-    fn walk(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::Object(map) => {
-                if map.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(text) = map.get("text").and_then(Value::as_str)
-                {
-                    out.push(text.to_owned());
-                }
-                map.values().for_each(|inner| walk(inner, out));
-            }
-            Value::Array(items) => items.iter().for_each(|inner| walk(inner, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(&request.body["messages"], &mut out);
-    out
-}
-
 /// The host tools as a request's own catalog carries them (the CLI's built-in tools left out).
 fn wire_catalog(request: &Recorded) -> Vec<Value> {
     let mut tools = wire_tools(request);
@@ -2049,13 +2028,7 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
          {quoted}\n"
     );
     let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{latest_instruction}");
-    assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
-        [expected_b]
-    );
+    assert_eq!(host_first_input_texts(&b), [expected_b]);
 
     // The host's own B (what the loop built, before the provider made a wire request of it) and
     // the wire are held against the expected blocks apart: the host's input has the checkpoint
@@ -2499,10 +2472,9 @@ async fn a_compaction_queued_during_the_wait_does_not_summarize_again_before_b()
     let b = requests.last().unwrap();
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
     let checkpoint = format!("ckpt-{parent}-0");
-    let texts = request_texts(b);
+    let texts = host_first_input_texts(b);
     let [text] = texts
         .iter()
-        .filter(|text| !text.starts_with(REMINDER_OPEN))
         .collect::<Vec<_>>()
         .try_into()
         .unwrap_or_else(|texts: Vec<&String>| panic!("B is one input: {texts:?}"));
@@ -3032,10 +3004,7 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
          > contents of a.txt\n"
     );
     assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
+        host_first_input_texts(&b),
         [format!("{goal}\n\n{checkpoint_message}\n\nafter the loss")],
     );
     // The host's input of the request after B: B's own, then the call the model made in B and its
@@ -4406,13 +4375,7 @@ async fn assert_wave_summarized(mut w: RestartedWave) {
         "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（{total} 件）\n{rows}"
     );
     let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{instruction}");
-    assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
-        [expected_b]
-    );
+    assert_eq!(host_first_input_texts(&b), [expected_b]);
     let host_b = host_input(&r.process, parent);
     let host_user: Vec<&providers::Message> = host_b
         .request
@@ -6014,13 +5977,7 @@ async fn a_wait_sealed_after_its_batchs_compaction_committed_completes_that_boun
         wait_quoted = quote(&wait_text),
     );
     let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{instruction}\n\n{column}");
-    assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
-        [expected_b]
-    );
+    assert_eq!(host_first_input_texts(&b), [expected_b]);
     let wire_types: Vec<&str> = b.body["messages"][0]["content"]
         .as_array()
         .unwrap()
