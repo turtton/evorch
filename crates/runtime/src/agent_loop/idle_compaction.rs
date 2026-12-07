@@ -298,7 +298,19 @@ impl LoopState {
         if compaction::policy::guard_decision(&self.compaction, &self.shared.compaction).is_some() {
             return false;
         }
-        if !compaction::idle::checkpoints_are_ordinary_text(&self.context)
+        // A summary the SDK backend takes (the host's own, 6b-I) reads the typed data of its own
+        // earlier checkpoints, never a text it would have to trust, and is made only once the
+        // request that follows the previous one has been answered.
+        let checkpoints_readable = if origin.resident_sdk {
+            !self.compaction.restart_b_pending
+                && compaction::idle::sdk_checkpoints_are_readable(&self.context)
+        } else {
+            compaction::idle::checkpoints_are_ordinary_text(&self.context)
+        };
+        // The reservation asks what it always asked of the history: the retention target leaves
+        // something to replace. Only what a fired deadline then replaces differs (the whole
+        // finished turn), because a new session is given user input only.
+        if !checkpoints_readable
             || !compaction::idle::has_safe_cut(
                 &self.context,
                 self.shared.compaction.keep_recent_tokens,

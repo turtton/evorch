@@ -201,6 +201,45 @@ impl ConversationProvenance {
         self.messages = mapped.messages;
     }
 
+    /// Whether the provenance of the history is proven (and not unknown).
+    pub(crate) fn is_known(&self) -> bool {
+        !matches!(self.status, ProvenanceStatus::Unknown { .. })
+    }
+
+    /// Whether the block at raw position `(raw_index, block_index)` is input the user gave: a
+    /// native block (a fork copy of one) that no generated boundary excludes. `None` when the
+    /// provenance of the history is not known, so nothing can be told. Positions are read as
+    /// [`Self::map`] reads them.
+    pub(crate) fn is_native_input(
+        &self,
+        messages: &[Message],
+        raw_index: usize,
+        block_index: usize,
+    ) -> Option<bool> {
+        if matches!(self.status, ProvenanceStatus::Unknown { .. }) {
+            return None;
+        }
+        let ordinal = messages[..raw_index]
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .count();
+        let Some(block) = self
+            .messages
+            .get(ordinal)
+            .and_then(|message| message.blocks.get(block_index))
+        else {
+            return Some(true);
+        };
+        let mut origin = &block.origin;
+        while let BlockOrigin::ForkCopy {
+            original_origin, ..
+        } = origin
+        {
+            origin = original_origin;
+        }
+        Some(matches!(origin, BlockOrigin::Native) && block.excluded_reason.is_none())
+    }
+
     fn map(&self, messages: &[Message], checkpoint_count: usize) -> ProvenanceMap {
         let mapped = messages
             .iter()

@@ -555,7 +555,7 @@ fn check_nested(name: &str, value: &FieldValue) -> Result<(), String> {
 /// Evidence record offset of every block, mirroring `continuity::evidence_records`
 /// (non-system Text/ToolUse/ToolResult blocks, in order). Other blocks get no record;
 /// their slot holds the next record's offset and is never looked up for a ToolResult.
-fn evidence_offsets(messages: &[Message]) -> Vec<Vec<usize>> {
+pub(super) fn evidence_offsets(messages: &[Message]) -> Vec<Vec<usize>> {
     let mut next = 0;
     messages
         .iter()

@@ -21,6 +21,7 @@ fn origin(profile: &str, model: &str) -> IdleOrigin {
         model_id: model.into(),
         attributes: config::ModelAttributes::default(),
         connection: None,
+        resident_sdk: false,
     }
 }
 

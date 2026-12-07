@@ -209,15 +209,27 @@ async fn compact_now_with(
 ) -> Result<CompactionOutcome, CompactionError> {
     // The host summary of a run whose next request is actually served by the resident SDK
     // backend is made for the run's own compactions: a manual one, the automatic one (the
-    // threshold and the hard-window retry) and an agent's. Idle and model-switch compactions
-    // stay as they were. A session the SDK holds open on a tool batch is stopped kill-first and
-    // the cut ends before that batch, which the host draws once it is complete.
-    let sdk_summary = idle.is_none()
+    // threshold and the hard-window retry) and an agent's, and for the idle compaction of a run
+    // whose last request went to that backend (6b-I: the host's own summary, no model request,
+    // whatever the idle summary of every other backend does). Model-switch compactions stay as
+    // they were. A session the SDK holds open on a tool batch is stopped kill-first and the cut
+    // ends before that batch, which the host draws once it is complete.
+    let idle_toward_sdk = idle
+        .as_ref()
+        .is_some_and(|idle| idle.snapshot.origin().resident_sdk);
+    let own_reason = idle.is_none()
         && matches!(
             reason,
             CompactionReason::Manual | CompactionReason::Automatic | CompactionReason::Agent
-        )
-        && sdk_summary_destination(state).await;
+        );
+    let sdk_summary = (own_reason || idle_toward_sdk) && sdk_summary_destination(state).await;
+    if idle_toward_sdk && !sdk_summary {
+        // The frozen request went to the SDK, so no summary model can take it over, and the
+        // run's next request no longer goes there: nothing is replaced.
+        return Err(CompactionError::PrepareFailed(
+            "the run's next request is no longer routed to the SDK backend".into(),
+        ));
+    }
     let before = (
         state.compaction.sdk_projection,
         state.compaction.sdk_own_summary,
@@ -225,7 +237,7 @@ async fn compact_now_with(
     );
     state.compaction.sdk_projection |= sdk_summary;
     state.compaction.sdk_own_summary = sdk_summary;
-    state.compaction.sdk_open_batch = sdk_summary
+    state.compaction.sdk_open_batch = (sdk_summary && !idle_toward_sdk)
         .then(|| open_batch_index(&state.context))
         .flatten();
     let result = compact_now_inner(state, reason, idle, sdk_summary, &[]).await;
@@ -542,8 +554,9 @@ async fn compact_now_inner(
     ) {
         // The new session is released with `staged`: the host did not commit, so the old
         // session's record (and its copy, for a completed turn) is the run's and nothing was
-        // replaced. The failure is shown, not only logged.
-        if sdk_summary {
+        // replaced. The failure is shown, not only logged; an input that won the idle fence is
+        // not a failure.
+        if sdk_summary && error != CompactionError::Interrupted {
             failure_diagnostic(state, reason, &error.to_string());
         }
         state.compaction = previous_compaction;
@@ -562,9 +575,11 @@ async fn compact_now_inner(
         failure_diagnostic(state, reason, &error.to_string());
         return Err(error);
     }
-    if sdk_summary && state.compaction.sdk_open_batch.is_some() {
-        // B carries the batch's results, which are not complete yet: no other compaction may
-        // replace the history before the request that starts from this checkpoint is answered.
+    if sdk_summary && (state.compaction.sdk_open_batch.is_some() || fence.is_some()) {
+        // B carries what is not complete yet (a batch's results) or what has not arrived yet (an
+        // idle checkpoint is committed while the run waits, so the next input starts B): no other
+        // compaction may replace the history before the request that starts from this checkpoint
+        // is answered.
         state.compaction.restart_b_pending = true;
     }
     Ok(result)
@@ -633,8 +648,11 @@ pub(crate) async fn compact_candidate(
     // must advance past the existing replacement.
     // An idle compaction instead cuts the history the model was actually sent: the
     // raw text an ordinary checkpoint hides is neither summarized nor resent.
-    let idle_compaction = matches!(reason, CompactionReason::Idle { .. });
-    let sdk = state.compaction.sdk_projection && !idle_compaction;
+    let idle_reason = matches!(reason, CompactionReason::Idle { .. });
+    let sdk = state.compaction.sdk_projection;
+    // The idle summary asked of a model: every backend but the resident SDK, whose idle
+    // compaction is the host's own projection of the whole finished turn (6b-I).
+    let idle_compaction = idle_reason && !sdk;
     let indexed = if idle_compaction {
         if !idle::checkpoints_are_ordinary_text(context) {
             return Err(CompactionError::NothingToCompact);
@@ -665,7 +683,9 @@ pub(crate) async fn compact_candidate(
     });
     // A session that starts from a checkpoint is given user input only, so nothing but the
     // latest input may stay raw after the cut.
-    let mut plan = if state.compaction.restart_summary {
+    let mut plan = if state.compaction.restart_summary || (idle_reason && sdk) {
+        // A finished turn waits for its next input: the whole history is the checkpoint's and
+        // that input is the one user message that follows it.
         cut::select_whole_cut(&compaction_messages, protected_prefix)
             .ok_or(CompactionError::NothingToCompact)?
     } else if let Some(first) = open_batch.filter(|_| sdk) {
@@ -802,7 +822,7 @@ pub(crate) async fn compact_candidate(
     // 連呼される増幅を stop するため、成功時のみの counting では不十分)。
     // An idle attempt is opportunistic: it must not use up the budget that the
     // window-limit compaction of the same run needs later.
-    if !idle_compaction && !state.compaction.restart_summary {
+    if !idle_reason && !state.compaction.restart_summary {
         state.compaction.compaction_count = state.compaction.compaction_count.saturating_add(1);
     }
     // The operation becomes observable only here: a guard, threshold or cut
@@ -945,6 +965,7 @@ pub(crate) async fn compact_candidate(
                 (plan.start, plan.end),
                 text_view.as_ref(),
                 column_reserve,
+                idle_reason,
             ),
             &mut sdk_built,
         )
@@ -1797,6 +1818,7 @@ async fn resummarize_history(
                 (start, end),
                 None,
                 sdk_after_batch::Reserve::default(),
+                false,
             ),
             &mut sdk_built,
         )
@@ -2036,6 +2058,7 @@ fn sdk_parts(
     range: (usize, usize),
     view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
     column_reserve: sdk_after_batch::Reserve,
+    idle: bool,
 ) -> Result<SdkParts, summary::SummarizeError> {
     if let Some(Err(unreadable)) = view {
         return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
@@ -2106,7 +2129,14 @@ fn sdk_parts(
     Ok(SdkParts {
         body: built.body,
         data: built.data,
-        carried: sdk_projection::carried_blocks(&context.messages, range),
+        carried: if idle {
+            // The turn an idle checkpoint covers was answered: its input is handed on as a record
+            // of answered input (with its place in the history and its state), never as the
+            // latest instruction, which the new session would read as one still to be done.
+            sdk_projection::answered_inputs(&context.messages, range, &context.provenance)?
+        } else {
+            sdk_projection::carried_blocks(&context.messages, range)
+        },
         attachment,
     })
 }

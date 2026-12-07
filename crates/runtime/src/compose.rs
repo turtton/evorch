@@ -1413,6 +1413,7 @@ impl RoutedModel {
                         model_id: route.model_id.clone(),
                         attributes: route.attributes,
                         connection: Some(crate::idle_compaction::IdleConnection::of(provider)),
+                        resident_sdk: provider.profile.backend.is_some(),
                     },
                 );
             }
