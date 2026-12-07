@@ -86,6 +86,23 @@ pub(crate) fn select_cut(
         })
 }
 
+/// The cut of an SDK run's compaction made while its session waits on a tool batch: it ends at
+/// `end` (the position of that batch's assistant message), so the batch and everything after it
+/// stay raw for the host to draw once the batch is complete. `None` when nothing after the
+/// goal comes before the batch.
+pub(crate) fn select_cut_before(
+    messages: &[Message],
+    protected_prefix: usize,
+    end: usize,
+) -> Option<CutPlan> {
+    let prefix = protected_floor(messages, protected_prefix);
+    (end > prefix && end <= messages.len()).then_some(CutPlan {
+        start: prefix,
+        end,
+        boundary: CutBoundary::ToolRound,
+    })
+}
+
 /// The cut of a restarted run's summary: everything after the goal, the last tool results
 /// included, so that nothing raw is left for a session that is given user input only. It is
 /// refused while any call has no result, whatever the rest of the history looks like.

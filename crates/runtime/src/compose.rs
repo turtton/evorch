@@ -1914,8 +1914,14 @@ impl AgentModel for RoutedModel {
         let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(None);
         };
-        host.stage_summary_boundary(&chat, request.before, request.boundary)
-            .await
+        let stage = if request.open_batch {
+            host.stage_summary_boundary_over_open_batch(&chat, request.before, request.boundary)
+                .await
+        } else {
+            host.stage_summary_boundary(&chat, request.before, request.boundary)
+                .await
+        };
+        stage
             .map(|candidate| Some(crate::PreparedSdkBoundary::new(candidate)))
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
     }

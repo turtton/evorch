@@ -47,6 +47,33 @@ pub struct SdkProjection {
     /// One raw range `[start, end)` that folds all older progress no field keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded: Option<(usize, usize)>,
+    /// The tool batch that was open when the checkpoint was committed (its assistant message is
+    /// the first raw message after the checkpoint's range) and the column the host drew for it
+    /// once it was complete. Absent unless the compaction was made over an open batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_batch: Option<AfterBatch>,
+}
+
+/// The completed batch that follows a checkpoint and precedes the first request that starts
+/// from it (B), drawn by the host with the rules of the results column and put in the visible
+/// projection in place of the raw batch (A6). The raw messages stay in the canonical history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AfterBatch {
+    /// Raw index of the batch's assistant message (the checkpoint range's end).
+    pub first: usize,
+    /// Set once the batch is complete and drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn: Option<DrawnColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrawnColumn {
+    /// Raw index of the batch's last result message.
+    pub last: usize,
+    /// The text of the user message that stands for raw messages `first..=last`.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,7 +336,7 @@ impl AgentContext {
             return Err("protected native checkpoint has no readable recovery summary");
         }
         let mut indexed = self.responses_replay.filter(
-            self.project_indexed(checkpoint),
+            self.project_indexed(checkpoint, false),
             self.responses_replay.scope(),
         );
         for (_, message) in &mut indexed {
@@ -340,7 +367,7 @@ impl AgentContext {
     /// an ordinary checkpoint is not restored, so this is what the model actually saw.
     pub(crate) fn visible_indexed(&self) -> Vec<(usize, Message)> {
         self.responses_replay.filter(
-            self.project_indexed(self.latest_checkpoint()),
+            self.project_indexed(self.latest_checkpoint(), true),
             self.responses_replay.scope(),
         )
     }
@@ -349,10 +376,18 @@ impl AgentContext {
         self.project_indexed(
             self.latest_checkpoint()
                 .filter(|checkpoint| checkpoint.protects_history),
+            false,
         )
     }
 
-    fn project_indexed(&self, checkpoint: Option<&CompactionCheckpoint>) -> Vec<(usize, Message)> {
+    /// `drawn`: the batch the checkpoint's typed data says the host drew (A6) stands in the
+    /// projection as its column instead of its raw messages. A view that is the source of a
+    /// later compaction passes `false` and reads the raw messages.
+    fn project_indexed(
+        &self,
+        checkpoint: Option<&CompactionCheckpoint>,
+        drawn: bool,
+    ) -> Vec<(usize, Message)> {
         let Some(checkpoint) = checkpoint else {
             return self.messages.iter().cloned().enumerate().collect();
         };
@@ -366,12 +401,47 @@ impl AgentContext {
                 .map(|(index, message)| (start + index, message.clone())),
         );
         view.push((end - 1, checkpoint.summary.clone()));
+        let column = checkpoint
+            .sdk_projection
+            .as_ref()
+            .and_then(|data| data.after_batch.as_ref())
+            .filter(|_| drawn)
+            .and_then(|batch| Some((batch.first, batch.drawn.as_ref()?)))
+            .filter(|(first, column)| {
+                *first >= end && *first <= column.last && column.last < self.messages.len()
+            });
+        let Some((first, column)) = column else {
+            view.extend(
+                self.messages[end..]
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, message)| (end + index, message)),
+            );
+            return view;
+        };
         view.extend(
-            self.messages[end..]
+            self.messages[end..first]
                 .iter()
                 .cloned()
                 .enumerate()
                 .map(|(index, message)| (end + index, message)),
+        );
+        view.push((
+            column.last,
+            Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: column.text.clone(),
+                }],
+            },
+        ));
+        view.extend(
+            self.messages[column.last + 1..]
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, message)| (column.last + 1 + index, message)),
         );
         view
     }
@@ -468,33 +538,42 @@ impl AgentContext {
     /// モデルに送るメッセージ窓を raw 履歴から投影する。
     #[must_use]
     pub fn visible_messages(&self) -> Vec<Message> {
-        let indexed = if let Some(checkpoint) = self.latest_checkpoint() {
-            let (start, end) = checkpoint.range;
-            let mut view: Vec<_> = self.messages[..start].iter().cloned().enumerate().collect();
-            view.extend(
-                self.messages[start..end]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.role == MessageRole::System)
-                    .map(|(i, m)| (start + i, m.clone())),
-            );
-            view.push((end - 1, checkpoint.summary.clone()));
-            view.extend(
-                self.messages[end..]
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(i, m)| (end + i, m)),
-            );
-            view
-        } else {
-            self.messages.iter().cloned().enumerate().collect()
-        };
-        self.responses_replay
-            .filter(indexed, self.responses_replay.scope())
+        self.visible_indexed()
             .into_iter()
-            .map(|(_, m)| m)
+            .map(|(_, message)| message)
             .collect()
+    }
+
+    /// A copy that holds the raw history before `end` only, for the conversation a session is
+    /// started from when the batch at `end` is left out of it.
+    pub(crate) fn truncated_before(&self, end: usize) -> Self {
+        let mut context = self.clone();
+        context.messages.truncate(end);
+        context
+    }
+
+    /// The batch the latest checkpoint was committed over (its assistant message's raw index)
+    /// when the host has not drawn it yet.
+    pub(crate) fn undrawn_after_batch(&self) -> Option<(&CompactionCheckpoint, usize)> {
+        let checkpoint = self.latest_checkpoint()?;
+        let batch = checkpoint.sdk_projection.as_ref()?.after_batch.as_ref()?;
+        batch.drawn.is_none().then_some((checkpoint, batch.first))
+    }
+
+    /// Records the column the host drew for the batch the latest checkpoint was committed
+    /// over. `false` when the latest checkpoint has no undrawn batch.
+    pub(crate) fn record_drawn_batch(&mut self, last: usize, text: String) -> bool {
+        let Some(batch) = self
+            .checkpoints
+            .last_mut()
+            .and_then(|checkpoint| checkpoint.sdk_projection.as_mut())
+            .and_then(|data| data.after_batch.as_mut())
+            .filter(|batch| batch.drawn.is_none() && batch.first <= last)
+        else {
+            return false;
+        };
+        batch.drawn = Some(DrawnColumn { last, text });
+        true
     }
 }
 
@@ -557,6 +636,13 @@ mod tests {
                 original_bytes: 13,
             }],
             folded: Some((3, 9)),
+            after_batch: Some(AfterBatch {
+                first: 3,
+                drawn: Some(DrawnColumn {
+                    last: 5,
+                    text: "column".into(),
+                }),
+            }),
         };
         checkpoint.sdk_projection = Some(data);
         let saved = serde_json::to_string(&checkpoint).unwrap();
