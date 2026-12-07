@@ -2,13 +2,12 @@
 //! user types, and the typed `ProviderInput` it becomes. The form holds no secret: a
 //! credential is the name of an environment variable or a keychain entry, never the key
 //! itself, so nothing to hide reaches the screen, the command or a log.
-use super::feature_options::info_mark;
 use crate::model::provider_defaults::{NewProvider, NewProviderDefaults};
 use crate::theme::{
     icons,
     text::muted,
     tokens::*,
-    widgets::{accessible, ghost, icon_button},
+    widgets::{accessible, ghost, icon_button, info_mark},
 };
 use egui::vec2;
 use workbench_protocol::namespaces::auth::LoginMethod;
@@ -509,9 +508,15 @@ impl ProviderForm {
     }
 
     /// The cap on inference requests the provider has in flight at once; every kind has it.
-    pub(super) fn draw_request_limit(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_request_limit(&mut self, ui: &mut egui::Ui, disabled_reason: Option<&str>) {
         let error = self.error.clone().filter(|_| self.error_is_request_limit());
-        request_limit_field(ui, &mut self.max_concurrent, true, error.as_deref());
+        request_limit_field(
+            ui,
+            &mut self.max_concurrent,
+            true,
+            error.as_deref(),
+            disabled_reason,
+        );
     }
 
     /// The footer switch of the provider: shown for a kind that has a quota, with what happens
@@ -670,7 +675,7 @@ impl ProviderForm {
                 } else {
                     let service = self.keyring_service.trim().to_owned();
                     if service.is_empty() || account.is_empty() {
-                        return Err("Enter the keyring service and account.".into());
+                        return Err("Enter the service and account.".into());
                     }
                     CredentialRef::Keyring { service, account }
                 };
@@ -737,6 +742,7 @@ pub(super) fn request_limit_field(
     text: &mut String,
     enabled: bool,
     error: Option<&str>,
+    disabled_reason: Option<&str>,
 ) {
     let width = ui.available_width();
     let label = ui
@@ -746,15 +752,20 @@ pub(super) fn request_limit_field(
             label
         })
         .inner;
-    ui.add_enabled(
-        enabled,
-        egui::TextEdit::singleline(text)
-            .hint_text("Empty for no limit")
-            .desired_width(width)
-            .background_color(palette().INPUT),
-    )
-    .labelled_by(label.id)
-    .on_hover_text(MAX_CONCURRENT_HELP);
+    let field = ui
+        .add_enabled(
+            enabled,
+            egui::TextEdit::singleline(text)
+                .hint_text("Empty for no limit")
+                .desired_width(width)
+                .background_color(palette().INPUT),
+        )
+        .labelled_by(label.id)
+        .on_hover_text(MAX_CONCURRENT_HELP);
+    // The caller knows why the field is off; it is not guessed from being disabled.
+    if let Some(reason) = disabled_reason {
+        field.on_disabled_hover_text(reason);
+    }
     if let Some(error) = error {
         crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
     }
@@ -882,7 +893,7 @@ mod tests {
         form.account = " ".into();
         assert_eq!(
             form.to_input().unwrap_err(),
-            "Enter the keyring service and account."
+            "Enter the service and account."
         );
         form.account = " p ".into();
         let ProviderInput::OpenaiCompatible { credential, .. } = form.to_input().unwrap() else {

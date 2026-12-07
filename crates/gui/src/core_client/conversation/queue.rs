@@ -25,7 +25,7 @@ use crate::core_client::{Draft, Shared, enqueue};
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
-use crate::theme::widgets::ghost;
+use crate::theme::widgets::{accessible, ghost, icon_text};
 
 /// What a restored input carried that the person has to attach again. Attachments are
 /// never given back by the core: only how many there were.
@@ -209,7 +209,7 @@ pub(super) fn reattach_hint(ui: &mut Ui, io: &ConversationIo<'_>, thread: &Threa
     .flatten()
     {
         ui.label(muted(text))
-            .on_hover_text("Pictures and files are not kept with a queued input. Attach them again with +, paste or drop.");
+            .on_hover_text("Attachments aren't queued. Add them again.");
     }
 }
 
@@ -227,20 +227,27 @@ pub(super) fn queue_rows(
     let guard = unguarded(thread);
     let mut pressed = None;
     if let Some(ReceiptRead::Failed(reason)) = io.cache.receipt_read(thread.as_str()) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Could not read the queued inputs: {reason}"))
-                    .size(FONT_SMALL)
-                    .color(palette().WARNING_FG),
+        let warning = |ui: &mut Ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Queue unavailable: {reason}"))
+                        .size(FONT_SMALL)
+                        .color(palette().WARNING_FG),
+                )
+                .wrap(),
             );
-            if ui
-                .add_enabled(io.connected, ghost("Retry"))
-                .on_hover_text("Read the queued inputs again")
+        };
+        let retry = |ui: &mut Ui| {
+            let button = action_icon(ui, icons::ARROWS_CLOCKWISE, "Retry", io.connected);
+            // Off while disconnected: it is still said what the button is.
+            button
+                .on_hover_text(READ_AGAIN)
+                .on_disabled_hover_text(READ_AGAIN)
                 .clicked()
-            {
-                pressed = Some(Effect::send(Action::Receipts(thread.clone())));
-            }
-        });
+        };
+        if actions_row(ui, 1, warning, retry) {
+            pressed = Some(Effect::send(Action::Receipts(thread.clone())));
+        }
     }
     for receipt in receipts {
         ui.vertical(|ui| {
@@ -274,18 +281,68 @@ pub(super) fn queue_rows(
         });
     }
     if let Some(failure) = view.failure.as_ref().filter(|f| &f.thread == thread) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(&failure.message)
-                    .size(FONT_SMALL)
-                    .color(palette().WARNING_FG),
+        let message = |ui: &mut Ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&failure.message)
+                        .size(FONT_SMALL)
+                        .color(palette().WARNING_FG),
+                )
+                .wrap(),
             );
-            if ui.add(ghost("Dismiss")).clicked() {
-                pressed = Some(Effect::Queue(Intent::Dismiss));
-            }
-        });
+        };
+        let dismiss = |ui: &mut Ui| {
+            action_icon(ui, icons::X, "Dismiss", true)
+                .on_hover_text("Dismiss")
+                .clicked()
+        };
+        if actions_row(ui, 1, message, dismiss) {
+            pressed = Some(Effect::Queue(Intent::Dismiss));
+        }
     }
     pressed
+}
+
+const WITHDRAW_HOVER: &str = "Withdraw \u{2014} Remove it from the queue";
+const EDIT_HOVER: &str = "Edit \u{2014} Take this follow-up back and put its text in the composer";
+const RESTORE_HOVER: &str = "Restore \u{2014} Copy the text to the composer";
+const RESTORE_UNKNOWN_HOVER: &str = "Restore \u{2014} Copy the text to the composer. It may already have reached the agent: sending it again can duplicate it.";
+const READ_AGAIN: &str = "Read the queued inputs again";
+
+/// The side of an icon button of a row.
+const ICON_SIDE: f32 = ROW_DENSE - SP_1;
+
+/// A frameless icon button named `name` for accessibility. Its hover is the caller's, so the
+/// name is not shown a second time as a tooltip of its own.
+fn action_icon(ui: &mut Ui, icon: &str, name: &str, enabled: bool) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        ghost(icon_text(icon)).min_size(egui::vec2(ICON_SIDE, ICON_SIDE)),
+    );
+    accessible(&response, name);
+    response
+}
+
+/// `left` at the start of a row and `right` at its end. The width of `count` icon buttons is
+/// kept free, so the text on the left wraps before them instead of running under them.
+/// Returns what `right` returned.
+fn actions_row<R>(
+    ui: &mut Ui,
+    count: usize,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let reserved = count as f32 * (ICON_SIDE + gap) + gap;
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - reserved).max(0.0));
+            left(ui);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right)
+            .inner
+    })
+    .inner
 }
 
 fn row(
@@ -297,12 +354,19 @@ fn row(
     free: bool,
     connected: bool,
 ) -> Option<Effect> {
-    let mut pressed = None;
     let busy = view
         .busy
         .as_ref()
         .filter(|busy| busy.submission == receipt.submission_id);
-    ui.horizontal(|ui| {
+    let accepted = receipt.state == InputReceiptState::Accepted;
+    let withdrawable = accepted.then_some(receipt.run.as_ref()).flatten();
+    let icons = match busy {
+        Some(_) => 0,
+        None if withdrawable.is_some() => 2,
+        None if !accepted => 1,
+        None => 0,
+    };
+    let state = |ui: &mut Ui| {
         let (icon, text, color) = match receipt.state {
             InputReceiptState::Accepted => (icons::QUEUE, "Queued follow-up", palette().TEXT_MUTED),
             InputReceiptState::Dropped => {
@@ -314,10 +378,13 @@ fn row(
                 palette().WARNING_FG,
             ),
         };
-        ui.label(
-            RichText::new(icons::with_icon(icon, text))
-                .size(FONT_SMALL)
-                .color(color),
+        ui.add(
+            egui::Label::new(
+                RichText::new(icons::with_icon(icon, text))
+                    .size(FONT_SMALL)
+                    .color(color),
+            )
+            .wrap(),
         )
         .on_hover_text(receipt.submission_id.as_str());
         if let Some(busy) = busy {
@@ -325,8 +392,9 @@ fn row(
                 Stage::Reading => "Reading…",
                 Stage::TakingBack => "Taking it back…",
             }));
-            return;
         }
+    };
+    let actions = |ui: &mut Ui| {
         let editable = receipt.preview.is_some() && receipt.run.is_some();
         let start = |kind| {
             receipt.run.as_ref().map(|run| {
@@ -339,10 +407,16 @@ fn row(
                 }))
             })
         };
-        if receipt.state == InputReceiptState::Accepted
-            && let Some(run) = &receipt.run
-        {
-            if ui.add_enabled(connected, ghost("Withdraw")).clicked() {
+        let mut pressed = None;
+        if busy.is_some() {
+            return pressed;
+        }
+        // The row runs right to left: what is added first sits at the end.
+        if let Some(run) = withdrawable {
+            let withdraw = action_icon(ui, icons::X, "Withdraw", connected)
+                .on_hover_text(WITHDRAW_HOVER)
+                .on_disabled_hover_text(WITHDRAW_HOVER);
+            if withdraw.clicked() {
                 pressed = Some(Effect::send(super::command(Command::Conversation(
                     ConversationCommand::WithdrawFollowUp(WithdrawFollowUp {
                         thread: thread.clone(),
@@ -351,32 +425,50 @@ fn row(
                     }),
                 ))));
             }
-            if edit_button(ui, "Edit", editable && free, editable, "Take this follow-up back and put its text in the composer") {
+            let edit = Op {
+                icon: icons::PENCIL_SIMPLE,
+                name: "Edit",
+                hover: EDIT_HOVER,
+            };
+            if edit_button(ui, edit, editable && free, editable) {
                 pressed = start(Kind::Edit);
             }
-        } else if receipt.state != InputReceiptState::Accepted {
+        } else if !accepted {
             let hover = if receipt.state == InputReceiptState::Unknown {
-                "Copy the text to the composer. It may already have reached the agent: sending it again can duplicate it."
+                RESTORE_UNKNOWN_HOVER
             } else {
-                "Copy the text to the composer"
+                RESTORE_HOVER
             };
-            if edit_button(ui, "Restore", editable && free, editable, hover) {
+            let restore = Op {
+                icon: icons::ARROW_COUNTER_CLOCKWISE,
+                name: "Restore",
+                hover,
+            };
+            if edit_button(ui, restore, editable && free, editable) {
                 pressed = start(Kind::Restore);
             }
         }
-    });
-    pressed
+        pressed
+    };
+    actions_row(ui, icons, state, actions)
+}
+
+/// What an Edit or Restore icon is called and says.
+struct Op<'a> {
+    icon: &'a str,
+    name: &'a str,
+    hover: &'a str,
 }
 
 /// A button that says why it is off: the words were not kept, or the composer is in use.
-fn edit_button(ui: &mut Ui, label: &str, enabled: bool, has_words: bool, hover: &str) -> bool {
+fn edit_button(ui: &mut Ui, op: Op<'_>, enabled: bool, has_words: bool) -> bool {
     let off = if has_words {
-        "Clear the composer first: it is replaced by the text. Wait for any other Edit or Restore to finish."
+        "Clear the composer first, or wait for the other edit"
     } else {
         "The text of this input was not kept"
     };
-    ui.add_enabled(enabled, ghost(label))
-        .on_hover_text(hover)
+    action_icon(ui, op.icon, op.name, enabled)
+        .on_hover_text(op.hover)
         .on_disabled_hover_text(off)
         .clicked()
 }

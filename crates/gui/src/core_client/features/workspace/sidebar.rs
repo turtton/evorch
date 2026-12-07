@@ -25,9 +25,12 @@ use crate::panes::sidebar_widgets::{
     family_limit_id, hidden_count_badge, limit_families, project_row, restore_button, roll_up,
     row_chip, sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead, tree_row_lead,
 };
+use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::{SP_1, SP_2, palette};
-use crate::theme::widgets::{accessible, compact_row_with, empty_state, ghost, reason_label};
+use crate::theme::widgets::{
+    accessible, compact_row_with, empty_state, ghost, labeled, reason_label,
+};
 use workbench_protocol::lane_management::LaneManagementAction;
 use workbench_protocol::namespaces::settings::DiscordBindingStatus;
 
@@ -95,8 +98,29 @@ impl WorkspaceFeature {
                 .any(|project| !view.collapsed_projects.contains(&project.id)),
             sort: view.sort,
             choices: sort_choices(),
+            hidden_count: hidden.len(),
         };
-        match sidebar_toolbar(ui, toolbar) {
+        let hidden_menu = |ui: &mut Ui| {
+            let mut names = BTreeMap::new();
+            for project in &hidden {
+                *names.entry(&project.display_name).or_insert(0) += 1;
+            }
+            for project in &hidden {
+                let name = &project.display_name;
+                let label = if names[name] > 1 {
+                    format!("{name} ({})", project.id)
+                } else {
+                    name.clone()
+                };
+                ui.push_id(project.id.as_str(), |ui| {
+                    if ui.button(label).clicked() {
+                        view.hidden_projects.remove(&project.id);
+                        ui.close();
+                    }
+                });
+            }
+        };
+        match sidebar_toolbar(ui, toolbar, hidden_menu) {
             Some(ToolbarAction::AddProject) => *dialog = Some(Dialog::AddProject),
             Some(ToolbarAction::Sort(sort)) => view.sort = sort,
             Some(ToolbarAction::SetAllCollapsed(true)) => {
@@ -110,46 +134,15 @@ impl WorkspaceFeature {
             }
             None => {}
         }
-        if !hidden.is_empty() {
-            ui.menu_button(format!("Hidden projects ({})", hidden.len()), |ui| {
-                let mut names = BTreeMap::new();
-                for project in &hidden {
-                    *names.entry(&project.display_name).or_insert(0) += 1;
-                }
-                for project in &hidden {
-                    let name = &project.display_name;
-                    let label = if names[name] > 1 {
-                        format!("{name} ({})", project.id)
-                    } else {
-                        name.clone()
-                    };
-                    ui.push_id(project.id.as_str(), |ui| {
-                        if ui.button(label).clicked() {
-                            view.hidden_projects.remove(&project.id);
-                            ui.close();
-                        }
-                    });
-                }
-            });
-        }
         egui::ScrollArea::vertical()
             .id_salt("sidebar-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if listed.is_empty() {
-                    empty_state(
-                        ui,
-                        "No projects yet",
-                        "Add a repository root to start orchestrating.",
-                        None,
-                    );
+                    empty_state(ui, "No projects yet", "Add a project to start", None);
                 } else if order.is_empty() {
-                    empty_state(
-                        ui,
-                        "All projects are hidden",
-                        "Use Hidden projects to show a project again.",
-                        None,
-                    );
+                    let show_again = format!("Show one from {} Hidden projects", icons::EYE_SLASH);
+                    empty_state(ui, "All projects are hidden", &show_again, None);
                 }
                 for project in &order {
                     let id = project.id.as_str();
@@ -632,10 +625,7 @@ fn lane_controls(
     if group.omitted_lanes > 0
         && ui
             .add(ghost(muted(format!("See more ({})", group.omitted_lanes))).truncate())
-            .on_hover_text(format!(
-                "Show up to {} more lanes, the oldest and closed ones last",
-                tree::LANE_PAGE
-            ))
+            .on_hover_text(format!("{} more \u{b7} closed last", tree::LANE_PAGE))
             .clicked()
     {
         let shown = group.total - group.omitted_lanes + tree::LANE_PAGE;
@@ -694,26 +684,34 @@ fn title(
         if let (Some(lanes), Some(lead)) = (lanes, &row.summary.lead_thread) {
             lane_items(ui, lanes, row, lead, requests);
         }
-        if ui.button("Rename…").clicked() {
+        let rename_item = ui.button(icons::with_icon(icons::PENCIL_SIMPLE, "Rename…"));
+        accessible(&rename_item, "Rename…");
+        if rename_item.clicked() {
             *rename.editing = Some((id.to_owned(), row.title.to_owned()));
             *rename.focus = true;
             ui.close();
         }
-        if ui.button("Copy thread ID").clicked() {
-            ui.ctx().copy_text(id.to_owned());
-            ui.close();
-        }
-        if ui.button("Copy thread title").clicked() {
+        let copy_title = ui.button(icons::with_icon(icons::COPY, "Copy thread title"));
+        accessible(&copy_title, "Copy thread title");
+        if copy_title.clicked() {
             ui.ctx().copy_text(row.title.to_owned());
             ui.close();
         }
-        if pull_requests.is_some_and(PullRequestMenu::link_offered)
-            && ui.button("Link PR…").clicked()
-        {
-            requests
-                .pull_requests
-                .push(PullRequestIntent::OpenLink(row.summary.id.clone()));
+        let copy_id = ui.button(icons::with_icon(icons::HASH, "Copy thread ID"));
+        accessible(&copy_id, "Copy thread ID");
+        if copy_id.clicked() {
+            ui.ctx().copy_text(id.to_owned());
             ui.close();
+        }
+        if pull_requests.is_some_and(PullRequestMenu::link_offered) {
+            let link = ui.button(icons::with_icon(icons::LINK, "Link PR…"));
+            accessible(&link, "Link PR…");
+            if link.clicked() {
+                requests
+                    .pull_requests
+                    .push(PullRequestIntent::OpenLink(row.summary.id.clone()));
+                ui.close();
+            }
         }
     });
     if response.clicked() {
@@ -743,12 +741,10 @@ fn pull_request_row(
 }
 
 /// What a lane's close badge adds on hover to the kind of the close.
-const CLOSE_BADGE_HOVER: &str =
-    "Only the lane's ledger entry ended: its run was not stopped and nothing was deleted.";
+const CLOSE_BADGE_HOVER: &str = "Recorded only \u{2014} the run was not stopped";
 
 /// What the badge adds while the lane's run works: the close stands though the lane runs.
-const CLOSE_RUNNING_HOVER: &str =
-    "The close is still recorded while the lane runs. Sending the lane a message clears it.";
+const CLOSE_RUNNING_HOVER: &str = "Still running \u{b7} a message clears it";
 
 /// The badge of a lane thread's row whose close stands, once its lane was read. A row on
 /// screen whose lane was not asked for yet asks for it; the hidden pass that only collects
@@ -817,8 +813,13 @@ fn lane_items(
         }
         Some(LaneMenuEntry::NotManaged) => {}
         Some(LaneMenuEntry::Unreadable) => {
-            ui.add_enabled(false, egui::Button::new("Could not read lane"));
-            if ui.button("Read lane again").clicked() {
+            let unavailable = ui.add_enabled(
+                false,
+                egui::Button::new(icons::with_icon(icons::WARNING, "Lane unavailable")),
+            );
+            accessible(&unavailable, "Lane unavailable");
+            let retry = ui.button(icons::with_icon(icons::ARROWS_CLOCKWISE, "Retry"));
+            if labeled(retry, "Read lane again").clicked() {
                 requests.lanes.push(LaneIntent::Retry {
                     thread: thread.clone(),
                     lead: lead.clone(),

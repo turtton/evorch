@@ -1,6 +1,6 @@
 //! Edit and Restore of queued follow-ups in the conversation (ADR 0045 E7): what the rows
 //! offer, what reaches the composer and when, and the "Re-attach" hint.
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use workbench_protocol::commands::{Command, CommandReply};
 use workbench_protocol::errors::ErrorCode;
@@ -611,4 +611,190 @@ fn a_thread_search_selection_preempts_a_due_withdrawal_or_restore_in_that_frame(
             "{button}: no composer got the words"
         );
     }
+}
+
+const WITHDRAW_HOVER: &str = "Withdraw — Remove it from the queue";
+
+impl Screen {
+    fn hover_text_of(&mut self, button: &str, nth: usize) {
+        self.harness
+            .get_all_by_role_and_label(egui::accesskit::Role::Button, button)
+            .nth(nth)
+            .unwrap()
+            .hover();
+        self.harness.run_steps(6);
+    }
+
+    fn has_label(&self, text: &str) -> bool {
+        self.harness
+            .query_all_by_role_and_label(egui::accesskit::Role::Label, text)
+            .next()
+            .is_some()
+    }
+}
+
+// Given: queued, dropped and unknown follow-ups
+// Then: the actions sit at the end of each row, Edit left of Withdraw, clear of the state
+//       on the left and of the preview below
+#[test]
+fn the_row_actions_sit_at_the_end_of_the_row() {
+    let mut screen = queue_screen();
+    let rect = |label: &str, nth: usize| {
+        screen
+            .harness
+            .get_all_by_label(label)
+            .nth(nth)
+            .unwrap()
+            .rect()
+    };
+    let (withdraw, edit) = (rect("Withdraw", 0), rect("Edit", 0));
+    let restores = [rect("Restore", 0), rect("Restore", 1)];
+    assert!(edit.max.x <= withdraw.min.x, "{edit:?} {withdraw:?}");
+    assert_eq!(withdraw.max.x, restores[0].max.x);
+    assert_eq!(withdraw.max.x, restores[1].max.x);
+    let queued = screen
+        .harness
+        .get_by_label_contains("Queued follow-up")
+        .rect();
+    assert!(queued.max.x <= edit.min.x, "{queued:?} {edit:?}");
+    let preview = screen
+        .harness
+        .get_by_label_contains("words of sub-a")
+        .rect();
+    assert!(preview.min.y >= withdraw.max.y.max(edit.max.y).max(queued.max.y));
+    assert!(withdraw.width() >= 24.0 && withdraw.height() >= 24.0);
+    screen.capture("queue-rows");
+}
+
+// Given: dropped and unknown follow-ups
+// When: each Restore is hovered
+// Then: it says it copies the text, and only the unknown one warns that sending it again can
+//       duplicate it
+#[test]
+fn restore_of_an_unknown_input_warns_about_sending_it_twice() {
+    let mut screen = queue_screen();
+    screen.hover_text_of("Restore", 0);
+    assert!(screen.has_label("Restore — Copy the text to the composer"));
+
+    let mut screen = queue_screen();
+    screen.hover_text_of("Restore", 1);
+    assert!(screen.has_label(
+        "Restore — Copy the text to the composer. It may already have reached the agent: sending it again can duplicate it."
+    ));
+}
+
+// Given: a composer with text
+// When: Edit is hovered
+// Then: it says what to do first; and an edited input's re-attach hint explains itself
+#[test]
+fn a_disabled_edit_and_the_reattach_hint_say_why() {
+    let mut screen = queue_screen();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let draft = shared.drafts.entry("thr-1".into()).or_default();
+        draft.text = "half written".into();
+        draft.revision += 1;
+    }
+    screen.harness.run_steps(2);
+    screen.hover_text_of("Edit", 0);
+    assert!(screen.has_label("Clear the composer first, or wait for the other edit"));
+
+    let mut screen = queue_screen();
+    let next = screen.press_and_read("Edit", 0, draft_of("sub-a", "accepted", 2, 3));
+    let [(tag, _)] = next.as_slice() else {
+        panic!()
+    };
+    screen.answer(*tag, FeatureReply::Command(Ok(CommandReply::accepted())));
+    screen.harness.get_by_label("Re-attach 2 images").hover();
+    screen.harness.run_steps(6);
+    assert!(screen.has_label("Attachments aren't queued. Add them again."));
+}
+
+// Given: a failed Edit, then a failed read of the receipts
+// Then: Dismiss removes only the failure; Retry reads the receipts of the thread again
+#[test]
+fn dismiss_and_retry_of_the_queue_act_on_their_own_row() {
+    let mut screen = queue_screen();
+    screen
+        .harness
+        .get_all_by_label("Restore")
+        .next()
+        .unwrap()
+        .click();
+    let sent = screen.execution_requests();
+    let [(tag, _)] = sent.as_slice() else {
+        panic!()
+    };
+    screen.answer(*tag, FeatureReply::Query(Err(FeatureError::new("boom"))));
+    screen
+        .harness
+        .get_by_label("The words could not be read: boom");
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss")
+        .click();
+    screen.harness.run_steps(2);
+    assert!(
+        screen
+            .harness
+            .query_by_label("The words could not be read: boom")
+            .is_none()
+    );
+    screen.harness.get_by_label_contains("words of sub-a");
+
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .receipts_read("thr-1", Err("connection reset".into()));
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Queue unavailable: connection reset");
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Retry")
+        .click();
+    screen.harness.run_steps(2);
+    let actions = screen.settle();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(
+                |action| matches!(action, Action::Receipts(thread) if thread.as_str() == "thr-1")
+            )
+            .count(),
+        1,
+    );
+}
+
+// Given: a queued follow-up and a failed read of the receipts while disconnected
+// Then: Withdraw and Retry are off, and each still says what it does when hovered
+#[test]
+fn disabled_withdraw_and_retry_are_named_on_hover() {
+    let mut screen = queue_screen();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .receipts_read("thr-1", Err("connection reset".into()));
+    screen.shared.lock().unwrap().connected = false;
+    screen.harness.run_steps(3);
+    let button = |screen: &Screen, name: &str| {
+        screen
+            .harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, name)
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(button(&screen, "Withdraw"));
+    assert!(button(&screen, "Retry"));
+
+    screen.hover_text_of("Withdraw", 0);
+    assert!(screen.has_label(WITHDRAW_HOVER));
+    screen.capture("queue-offline-withdraw");
+    screen.hover_text_of("Retry", 0);
+    assert!(screen.has_label("Read the queued inputs again"));
 }
