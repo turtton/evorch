@@ -643,6 +643,20 @@ impl SettingsFeature {
             self.fetch_panel(ui, Some(&mut form), &|_| false, busy);
         }
         ui.add_enabled_ui(!busy, |ui| form.draw_models(ui));
+        if form.kind.has_excluded_models() {
+            ui.add_space(SP_2);
+            ui.label(section(format!(
+                "EXCLUDED MODELS ({})",
+                form.excluded.len()
+            )));
+            let choices = self.exclude_choices(show_fetch, can_fetch);
+            if ui
+                .add_enabled_ui(!busy, |ui| form.draw_excluded(ui, &choices))
+                .inner
+            {
+                action = Some(ProviderAction::FetchModels);
+            }
+        }
         ui.add_space(SP_2);
         ui.label(section("REQUESTS"));
         // Only a save in progress is said; a form that cannot be edited because the settings

@@ -2,6 +2,7 @@
 //! state of the fetch behind it. A fetch asks the core, by provider name, for the models of the
 //! provider as it is saved; nothing is changed by it. The user picks ids and adds them to the
 //! form, and they are saved with the provider like any other edit.
+use super::provider_form::{ExcludeChoices, FETCH_UNAVAILABLE};
 use super::provider_policy::FetchTarget;
 use super::*;
 use crate::theme::text::{medium, muted};
@@ -145,9 +146,7 @@ impl SettingsFeature {
             );
             accessible(&button, "Fetch models");
             let button = if !can_fetch && !show_result {
-                button.on_disabled_hover_text(
-                    "Models are fetched only for a provider with current saved settings.",
-                )
+                button.on_disabled_hover_text(FETCH_UNAVAILABLE)
             } else {
                 button
             };
@@ -167,6 +166,22 @@ impl SettingsFeature {
             }
         });
         action
+    }
+
+    /// What the excluded models of the form can be picked from: what the fetch found, when its
+    /// panel is shown for this provider (`shown`).
+    pub(super) fn exclude_choices(&self, shown: bool, can_fetch: bool) -> ExcludeChoices<'_> {
+        match self
+            .fetch
+            .as_ref()
+            .filter(|_| shown)
+            .map(|fetch| &fetch.phase)
+        {
+            Some(FetchPhase::Found { found, .. }) => ExcludeChoices::Fetched(found),
+            Some(FetchPhase::Running) => ExcludeChoices::Fetching,
+            Some(FetchPhase::Unsupported) => ExcludeChoices::Unlisted,
+            Some(FetchPhase::Failed(_)) | None => ExcludeChoices::NotFetched { can_fetch },
+        }
     }
 
     /// The authorized fetch results, over the models table. With a form the

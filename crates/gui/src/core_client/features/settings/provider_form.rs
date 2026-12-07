@@ -13,7 +13,8 @@ use egui::vec2;
 use workbench_protocol::namespaces::auth::LoginMethod;
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_CONTEXT_OVERRIDE, ModelInput, ModelKind, ModelView, OpenaiCompatibleKind,
-    ProviderInput, ProviderKind, ProviderView, SettingsRevision, SubscriptionKind,
+    ProviderInput, ProviderKind, ProviderModelCandidates, ProviderView, SettingsRevision,
+    SubscriptionKind,
 };
 
 /// The kinds of provider the core's `save_provider` can write.
@@ -117,13 +118,44 @@ impl FormKind {
         )
     }
 
-    const fn has_excluded_models(self) -> bool {
+    pub(super) const fn has_excluded_models(self) -> bool {
         !matches!(self, Self::Codex)
     }
 
     /// Whether the kind has a quota the footer can show.
     pub(super) const fn quota_supported(self) -> bool {
         !matches!(self, Self::OpenaiCompatible | Self::ClaudeApi)
+    }
+}
+
+/// Why Fetch models cannot run now, as its disabled button says.
+pub(super) const FETCH_UNAVAILABLE: &str =
+    "Models are fetched only for a provider with current saved settings.";
+
+/// What the excluded models can be picked from: the models the last fetch of the provider found.
+pub(super) enum ExcludeChoices<'a> {
+    Fetched(&'a ProviderModelCandidates),
+    Fetching,
+    /// The provider does not list its models.
+    Unlisted,
+    /// Nothing was fetched, or the fetch failed; `can_fetch` says whether Fetch models runs now.
+    NotFetched {
+        can_fetch: bool,
+    },
+}
+
+impl ExcludeChoices<'_> {
+    /// The name the list gives `id`, else the id itself.
+    pub(super) fn name_of<'b>(&'b self, id: &'b str) -> &'b str {
+        let Self::Fetched(found) = self else {
+            return id;
+        };
+        found
+            .details
+            .iter()
+            .find(|model| model.id == id)
+            .and_then(|model| model.display_name.as_deref())
+            .unwrap_or(id)
     }
 }
 
@@ -220,8 +252,10 @@ pub(super) struct ProviderForm {
     pub account: String,
     pub models: Vec<ModelRow>,
     pub new_model: String,
-    /// Model ids to leave out, one per line (commas are read too).
-    pub excluded: String,
+    /// Model ids to leave out, in the order they were picked, each once.
+    pub excluded: Vec<String>,
+    /// The id typed to leave out by hand, before it is added to `excluded`.
+    pub new_excluded: String,
     pub default_model: String,
     /// Whether the footer shows the quota of the provider (only a kind with a quota has the switch).
     pub show_quota: bool,
@@ -274,7 +308,8 @@ impl ProviderForm {
             keyring_service: KEYRING_SERVICE.to_owned(),
             models: defaults.models.into_iter().map(ModelRow::new).collect(),
             new_model: String::new(),
-            excluded: String::new(),
+            excluded: Vec::new(),
+            new_excluded: String::new(),
             default_model: defaults.default_model,
             show_quota: true,
             max_concurrent: String::new(),
@@ -299,7 +334,7 @@ impl ProviderForm {
             &self.account,
             &self.models,
             &self.new_model,
-            &self.excluded,
+            (&self.excluded, &self.new_excluded),
             &self.default_model,
             (self.show_quota, &self.max_concurrent),
         ) != (
@@ -312,7 +347,7 @@ impl ProviderForm {
             &source.account,
             &source.models,
             &source.new_model,
-            &source.excluded,
+            (&source.excluded, &source.new_excluded),
             &source.default_model,
             (source.show_quota, &source.max_concurrent),
         )
@@ -368,18 +403,6 @@ impl ProviderForm {
             if taken {
                 keyring_taken_warning(ui);
             }
-        }
-        if self.kind.has_excluded_models() {
-            let width = ui.available_width();
-            let label = ui.label("Excluded models");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.excluded)
-                    .hint_text("one per line")
-                    .desired_rows(2)
-                    .desired_width(width)
-                    .background_color(palette().INPUT),
-            )
-            .labelled_by(label.id);
         }
     }
 
@@ -550,6 +573,141 @@ impl ProviderForm {
         true
     }
 
+    /// Leaves `id` out unless the form already does. Returns whether it was added.
+    pub(super) fn exclude(&mut self, id: &str) -> bool {
+        if id.is_empty() || self.excluded.iter().any(|excluded| excluded == id) {
+            return false;
+        }
+        self.excluded.push(id.to_owned());
+        true
+    }
+
+    /// The excluded models by name, each with a way to bring it back; then the fetched models to
+    /// pick from (or the way to fetch them), and an ID typed by hand for a model the list lacks.
+    /// Returns whether Fetch models was clicked.
+    pub(super) fn draw_excluded(
+        &mut self,
+        ui: &mut egui::Ui,
+        choices: &ExcludeChoices<'_>,
+    ) -> bool {
+        let mut fetch = false;
+        let mut restore = None;
+        ui.horizontal_wrapped(|ui| {
+            if self.excluded.is_empty() {
+                ui.label(muted("None"));
+            }
+            for (index, id) in self.excluded.iter().enumerate() {
+                let name = choices.name_of(id);
+                egui::Frame::new()
+                    .fill(palette().SURFACE)
+                    .stroke(egui::Stroke::new(1.0, palette().BORDER))
+                    .corner_radius(egui::CornerRadius::same(R_SM))
+                    .inner_margin(egui::Margin::symmetric(SP_1 as i8 + 2, 0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = SP_1;
+                        let label = ui.label(name);
+                        if name != id {
+                            label.on_hover_text(id);
+                        }
+                        if icon_button(ui, icons::X, &format!("Stop excluding {name}")).clicked() {
+                            restore = Some(index);
+                        }
+                    });
+            }
+        });
+        if let Some(index) = restore {
+            self.excluded.remove(index);
+        }
+        match choices {
+            ExcludeChoices::Fetched(found) => {
+                let mut picked = None;
+                let left: Vec<&String> = found
+                    .models
+                    .iter()
+                    .filter(|id| !self.excluded.contains(id))
+                    .collect();
+                let any = !left.is_empty();
+                let hint = if !any {
+                    "Every listed model is excluded"
+                } else {
+                    "Choose a model to exclude\u{2026}"
+                };
+                ui.add_enabled_ui(any, |ui| {
+                    let enabled = ui.is_enabled();
+                    egui::ComboBox::from_id_salt(("exclude-model", self.serial))
+                        .width(ui.available_width().min(320.0))
+                        .selected_text(muted(hint))
+                        .show_ui(ui, |ui| {
+                            for id in left {
+                                let name = choices.name_of(id);
+                                let option = ui.selectable_label(false, name);
+                                let option = if name == id.as_str() {
+                                    option
+                                } else {
+                                    option.on_hover_text(id)
+                                };
+                                if option.clicked() {
+                                    picked = Some(id.clone());
+                                }
+                            }
+                        })
+                        .response
+                        .widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::ComboBox,
+                                enabled,
+                                "Model to exclude",
+                            )
+                        });
+                });
+                if let Some(id) = picked {
+                    self.exclude(&id);
+                }
+            }
+            ExcludeChoices::Fetching => {
+                ui.horizontal(|ui| {
+                    crate::theme::widgets::spinner(ui);
+                    ui.label(muted("Fetching\u{2026}"));
+                });
+            }
+            // The fetch panel above says why there is no list; only the typed ID is left.
+            ExcludeChoices::Unlisted => {}
+            ExcludeChoices::NotFetched { can_fetch } => {
+                ui.horizontal(|ui| {
+                    ui.label(muted("No model list yet."));
+                    let button = ui.add_enabled(
+                        *can_fetch,
+                        egui::Button::new(icons::with_icon(
+                            icons::CLOUD_ARROW_DOWN,
+                            "Fetch models",
+                        )),
+                    );
+                    accessible(&button, "Fetch models to choose from");
+                    fetch = button.on_disabled_hover_text(FETCH_UNAVAILABLE).clicked();
+                });
+            }
+        }
+        let mut add = false;
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.new_excluded)
+                    .hint_text("Add model ID\u{2026}")
+                    .desired_width((ui.available_width() - 40.0).max(40.0))
+                    .background_color(palette().INPUT),
+            );
+            edit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Model ID to exclude")
+            });
+            let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            add = icon_button(ui, icons::PLUS, "Exclude model").clicked() || enter;
+        });
+        if add {
+            let id = std::mem::take(&mut self.new_excluded);
+            self.exclude(id.trim());
+        }
+        fetch
+    }
+
     /// Whether the form error is the one of the Max concurrent requests field, which is shown
     /// under that field instead of at the end of the form.
     pub(super) fn error_is_request_limit(&self) -> bool {
@@ -600,7 +758,7 @@ impl ProviderForm {
         };
         let mut form = Self {
             original: Some(view.name.clone()),
-            excluded: view.excluded_models.join("\n"),
+            excluded: view.excluded_models.clone(),
             ..Self::new(
                 kind,
                 NewProviderDefaults {
@@ -669,15 +827,6 @@ impl ProviderForm {
         parse_request_limit(&self.max_concurrent)
     }
 
-    fn excluded_models(&self) -> Vec<String> {
-        self.excluded
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .collect()
-    }
-
     /// The input the form stands for, or what is missing. The core validates the rest and
     /// says why it refuses.
     pub(super) fn to_input(&self) -> Result<ProviderInput, String> {
@@ -701,7 +850,7 @@ impl ProviderForm {
         let show_quota = self.quota_input();
         let max_concurrent_requests = self.max_concurrent_input()?;
         let excluded_models = if self.kind.has_excluded_models() {
-            self.excluded_models()
+            self.excluded.clone()
         } else {
             Vec::new()
         };
@@ -878,6 +1027,50 @@ mod tests {
         form.env_credential = true;
         form.env_var = "KEY".into();
         form
+    }
+
+    // Given: the models a fetch found, one named by the catalog and one not
+    // Then: the named one is shown by its name, the other by its ID, and with no list every model
+    //       is shown by its ID; a form sends what it excludes as IDs, in order, each once
+    #[test]
+    fn an_excluded_model_is_named_by_the_list_and_sent_by_id() {
+        use workbench_protocol::namespaces::settings::{CapabilityState, ModelCapabilities};
+        let unknown = CapabilityState::Unknown;
+        let found = ProviderModelCandidates {
+            operation_id: workbench_protocol::ids::OperationId::new("fetch").unwrap(),
+            provider: "p".into(),
+            models: vec!["named".into(), "bare".into()],
+            truncated: false,
+            details: vec![ModelCapabilities {
+                id: "named".into(),
+                display_name: Some("Named Model".into()),
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                fast: unknown,
+                ultrafast: unknown,
+                daybreak_blue: unknown,
+                daybreak_red: unknown,
+            }],
+            account: None,
+        };
+        let fetched = ExcludeChoices::Fetched(&found);
+        assert_eq!(fetched.name_of("named"), "Named Model");
+        assert_eq!(fetched.name_of("bare"), "bare");
+        let none = ExcludeChoices::NotFetched { can_fetch: true };
+        assert_eq!(none.name_of("named"), "named");
+
+        let mut form = form(FormKind::Cursor);
+        assert!(form.exclude("named"));
+        assert!(form.exclude("bare"));
+        assert!(!form.exclude("named"), "an ID is excluded once");
+        assert!(!form.exclude(""));
+        let ProviderInput::Subscription {
+            excluded_models, ..
+        } = form.to_input().unwrap()
+        else {
+            panic!("expected a subscription provider");
+        };
+        assert_eq!(excluded_models, ["named", "bare"]);
     }
 
     #[test]
