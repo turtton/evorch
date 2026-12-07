@@ -1188,17 +1188,12 @@ fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect
                     "s"
                 }
             );
-            let mut hover = String::from("Sent, but no reply. Not sent again.");
-            for request in state.outcome_unknown {
-                hover.push('\n');
-                hover.push_str(request);
-            }
             ui.label(
                 RichText::new(icons::with_icon(icons::WARNING, text))
                     .size(FONT_SMALL)
                     .color(palette().WARNING_FG),
             )
-            .on_hover_text(hover);
+            .on_hover_text("Sent, but no reply. Not sent again.");
         }
         if !state.unsupported.is_empty() {
             ui.menu_button(
