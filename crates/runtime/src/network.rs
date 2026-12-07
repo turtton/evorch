@@ -50,6 +50,9 @@ pub(crate) fn sandbox_boundary(mounts: &WorkspaceMounts) -> Result<SandboxBounda
     if let Some(allowed) = &mounts.allowed {
         boundary = boundary.with_allowed(allowed.paths.clone(), allowed.access);
     }
+    if mounts.scratch_only_writes {
+        boundary = boundary.scratch_only_writes();
+    }
     Ok(boundary)
 }
 
@@ -59,8 +62,10 @@ pub fn sandbox_boundary_for_startup(root: PathBuf) -> Result<SandboxBoundary, Sa
 }
 
 fn detect(boundary: SandboxBoundary) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    BwrapSandbox::detect(BwrapConfig::from_boundary(boundary).allow_network(false))
-        .map(|detected| Arc::new(detected) as Arc<dyn Sandbox>)
+    BwrapSandbox::detect(confine(
+        BwrapConfig::from_boundary(boundary).allow_network(false),
+    ))
+    .map(|detected| Arc::new(detected) as Arc<dyn Sandbox>)
 }
 
 pub(crate) struct BwrapFactory;
@@ -74,7 +79,7 @@ impl SandboxFactory for OwnedBwrapFactory {
         mounts: &WorkspaceMounts,
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
         BwrapSandbox::detect_owned(
-            BwrapConfig::from_boundary(sandbox_boundary(mounts)?),
+            confine(BwrapConfig::from_boundary(sandbox_boundary(mounts)?)),
             &self.0,
         )
         .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
@@ -88,6 +93,16 @@ impl SandboxFactory for BwrapFactory {
         mounts: &WorkspaceMounts,
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
         detect(sandbox_boundary(mounts)?)
+    }
+}
+
+/// A run that may write only to its scratch also hides the host's processes, so no
+/// `/proc/<pid>/root` path leads around its read-only mounts.
+fn confine(config: BwrapConfig) -> BwrapConfig {
+    if config.boundary().is_scratch_only_writes() {
+        config.isolate_processes()
+    } else {
+        config
     }
 }
 
@@ -171,6 +186,7 @@ mod tests {
                 paths: sandbox::LivePaths::new(vec![PathBuf::from("/srv/allowed")]),
                 access: sandbox::PathAccess::ReadOnly,
             }),
+            scratch_only_writes: false,
         };
         let boundary = sandbox_boundary(&mounts).unwrap();
         let regions = boundary.regions();

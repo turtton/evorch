@@ -60,7 +60,11 @@ impl SandboxBoundary {
         use PathAccess::{ReadOnly, ReadWrite};
         // Read LivePaths exactly once: originals, mirrors and cache classification
         // must all describe the same declaration, including during a concurrent set.
-        let allowed = self.allowed.as_ref().map(|a| (a.paths.get(), a.access));
+        let confined = self.scratch_only_writes;
+        let allowed = self
+            .allowed
+            .as_ref()
+            .map(|a| (a.paths.get(), if confined { ReadOnly } else { a.access }));
         let mut mirrors = Vec::new();
         if let (Some(home), Some((paths, access))) = (&self.host_home, &allowed) {
             for path in paths.iter() {
@@ -221,15 +225,18 @@ impl SandboxBoundary {
             let _ = first;
         }
         mounts.extend(late);
-        for path in &self.read_write {
-            append_region(&mut mounts, &projections, &mirrors, path, ReadWrite, false);
+        if !confined {
+            for path in &self.read_write {
+                append_region(&mut mounts, &projections, &mirrors, path, ReadWrite, false);
+            }
         }
+        // Last, so it wins over every region it overlaps.
         append_region(
             &mut mounts,
             &projections,
             &mirrors,
             &self.workspace_root,
-            ReadWrite,
+            if confined { ReadOnly } else { ReadWrite },
             false,
         );
         MountPlan { mounts }

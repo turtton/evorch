@@ -453,3 +453,123 @@ fn explicit_mirrors_win_over_custom_cache_aliases() {
         }
     }
 }
+
+// Given: a boundary shaped like a Planner's (project root with `.git`, allowed directories
+//        both under HOME, so aliased as `$HOME/...`, and outside it, a shared Cargo cache and a
+//        scratch), with its writes confined to the scratch and processes isolated
+// When: real commands create, run, modify and delete files, also after the live declaration
+//       gained a directory
+// Then: everything in the scratch (at `$TMPDIR` and `/tmp`) works, including running a program
+//       written there; every other path is readable and unchanged on the host
+#[test]
+#[ignore = "requires working bwrap namespaces"]
+fn scratch_only_writes_confines_every_write_to_the_scratch() {
+    let Some(home) = fixture_home("scratch_only_writes_confines_every_write_to_the_scratch") else {
+        return;
+    };
+    let in_home = home.join(".cache/tool/data");
+    let targets = home.join(".cargo/targets");
+    let outside_dir = tempdir().unwrap();
+    let outside = outside_dir.path().canonicalize().unwrap();
+    let later_dir = tempdir().unwrap();
+    let later = later_dir.path().canonicalize().unwrap();
+    for dir in [&in_home, &targets] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("seed"), "seed\n").unwrap();
+    }
+    fs::write(outside.join("seed"), "seed\n").unwrap();
+    fs::write(later.join("seed"), "seed\n").unwrap();
+    let workspace = workspace();
+    fs::create_dir(workspace.path().join(".git")).unwrap();
+    fs::write(workspace.path().join(".git/HEAD"), "ref: main\n").unwrap();
+    fs::write(workspace.path().join("tracked.txt"), "tracked\n").unwrap();
+    let scratch = tempdir().unwrap();
+    let paths = LivePaths::new(vec![in_home.clone(), targets.clone(), outside.clone()]);
+    let sandbox = BwrapSandbox::detect(
+        BwrapConfig::from_boundary(
+            SandboxBoundary::new(workspace.path().into())
+                .with_allowed(paths.clone(), PathAccess::ReadOnly)
+                .with_scratch(scratch.path())
+                .scratch_only_writes(),
+        )
+        .isolate_processes(),
+    )
+    .expect("bwrap 実行環境が必要です");
+    let project = workspace.path().display();
+    success(sh(
+        &sandbox,
+        &format!(
+            r#"set -eu
+            test "$(cat '{project}/tracked.txt')" = tracked
+            test "$(cat '{project}/.git/HEAD')" = "ref: main"
+            for dir in "$HOME/.cache/tool/data" '{}' '{}' "$CARGO_HOME/targets"; do
+              test "$(cat "$dir/seed")" = seed
+            done
+            echo made > "$TMPDIR/note"
+            echo viaTmp > /tmp/other
+            test "$(cat "$TMPDIR/other")" = viaTmp
+            printf '#!/bin/sh\necho ran-from-scratch\n' > "$TMPDIR/prog"
+            chmod +x "$TMPDIR/prog"
+            test "$("$TMPDIR/prog")" = ran-from-scratch
+            echo modified >> "$TMPDIR/note"
+            rm "$TMPDIR/other"
+            "#,
+            outside.display(),
+            targets.display(),
+        ),
+    ));
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("note")).unwrap(),
+        "made\nmodified\n"
+    );
+    assert!(!scratch.path().join("other").exists());
+
+    let snapshot = || {
+        [
+            workspace.path().join("tracked.txt"),
+            workspace.path().join(".git/HEAD"),
+            in_home.join("seed"),
+            targets.join("seed"),
+            outside.join("seed"),
+        ]
+        .map(|path| fs::read_to_string(path).unwrap())
+    };
+    let before = snapshot();
+    let refused = |script: String| {
+        let output = sh(&sandbox, &script);
+        assert!(!output.status.success(), "{script}: {output:?}");
+    };
+    for target in [
+        format!("'{project}/new.txt'"),
+        format!("'{project}/tracked.txt'"),
+        format!("'{project}/.git/new'"),
+        format!("'{project}/.git/HEAD'"),
+        format!("'{}/new'", outside.display()),
+        format!("'{}/seed'", outside.display()),
+        format!("'{}/new'", in_home.display()),
+        format!("'{}/new'", targets.display()),
+        "\"$HOME/.cache/tool/data/new\"".to_owned(),
+        "\"$CARGO_HOME/targets/new\"".to_owned(),
+        "\"$CARGO_HOME/registry/src/new\"".to_owned(),
+    ] {
+        refused(format!("echo forbidden > {target}"));
+    }
+    refused(format!("rm '{project}/tracked.txt'"));
+    refused(format!("mv '{project}/tracked.txt' '{project}/moved.txt'"));
+    refused(format!("mkdir '{project}/dir'"));
+    assert_eq!(snapshot(), before);
+    assert!(!workspace.path().join("new.txt").exists());
+    assert!(!workspace.path().join(".git/new").exists());
+    assert!(!workspace.path().join("moved.txt").exists());
+
+    // The next command sees a directory declared after the sandbox was built, read-only.
+    paths.set(vec![later.clone()]);
+    success(sh(
+        &sandbox,
+        &format!("test \"$(cat '{}/seed')\" = seed", later.display()),
+    ));
+    refused(format!("echo forbidden > '{}/new'", later.display()));
+    refused(format!("echo forbidden > '{}/seed'", later.display()));
+    assert_eq!(fs::read_to_string(later.join("seed")).unwrap(), "seed\n");
+    assert!(!later.join("new").exists());
+}

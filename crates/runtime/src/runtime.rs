@@ -322,6 +322,10 @@ pub(crate) struct Shared {
     graph_reservations: Mutex<recovery_control::GraphReservations>,
     #[cfg(any(test, feature = "recovery-test-support"))]
     restart_builtin_catalog_fixture: OnceLock<Vec<providers::ToolSpec>>,
+    /// A `run_js` worker launcher for the executors this runtime builds for sandboxed runs
+    /// (tests cannot start the production worker). Absent in every shipped build.
+    #[cfg(feature = "recovery-test-support")]
+    pub(crate) run_js_launcher_fixture: OnceLock<::tools::tools::run_js::WorkerLauncher>,
     recovery_message_ids_safe: AtomicBool,
     /// Identity of this runtime instance (one process). A saved cache observation written under
     /// another identity proves the run was restored by a different process.
@@ -367,6 +371,9 @@ pub struct WorkspaceMounts {
     pub scratch: Option<PathBuf>,
     /// The project's allowed directories, read again on every command, with this run's access.
     pub allowed: Option<sandbox::AllowedRegions>,
+    /// The scratch is the only writable region; everything else is read-only and
+    /// `rw_binds` are ignored (see [`sandbox::SandboxBoundary::scratch_only_writes`]).
+    pub scratch_only_writes: bool,
 }
 
 impl WorkspaceMounts {
@@ -380,6 +387,7 @@ impl WorkspaceMounts {
             rw_binds: Vec::new(),
             scratch: None,
             allowed: None,
+            scratch_only_writes: false,
         }
     }
 }
@@ -1073,6 +1081,8 @@ impl AgentRuntime {
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
+                #[cfg(feature = "recovery-test-support")]
+                run_js_launcher_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
@@ -1546,6 +1556,8 @@ impl AgentRuntime {
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
+                #[cfg(feature = "recovery-test-support")]
+                run_js_launcher_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
@@ -1940,11 +1952,16 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
         {
+            let key = if config.planner_scratch {
+                crate::scratch::ScratchKey::Run(run_id)
+            } else {
+                self.scratch_key(parent.unwrap_or(run_id))
+            };
             Some((
                 self.thread_scratch().map_err(|error| RuntimeError::Model {
                     reason: format!("scratch admission failed: {error}"),
                 })?,
-                self.scratch_key(parent.unwrap_or(run_id)),
+                key,
             ))
         } else {
             None

@@ -393,3 +393,98 @@ fn explicit_mirror_identity_survives_custom_cache_and_runtime_projections() {
         }
     }
 }
+
+// Given: a boundary that declares read-write allowed directories (one of them under HOME, so it
+//        is mirrored), a read-write bind, thread and read-only regions, and a scratch
+// When: its writes are confined to the scratch, also after the live declaration changed
+// Then: every writable mount, host path or alias, is the scratch, and the project root is the
+//       last mount and read-only
+#[test]
+fn scratch_only_writes_leaves_the_scratch_as_the_only_writable_mount() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let scratch = home.join("scratch/r.run");
+    let in_home = home.join(".cache/data");
+    let outside = temp.path().join("outside");
+    let (project, bind) = (home.join("project"), home.join("bind"));
+    for dir in [&scratch, &in_home, &outside, &project, &bind] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let allowed = LivePaths::new(vec![in_home.clone()]);
+    let mut boundary = boundary(&home)
+        .with_allowed(allowed.clone(), PathAccess::ReadWrite)
+        .read_write(&bind)
+        .with_scratch(&scratch)
+        .scratch_only_writes();
+    boundary.workspace_root = project.clone();
+    let writable = |boundary: &SandboxBoundary| -> Vec<PathBuf> {
+        boundary
+            .mount_plan(Some(&scratch), true)
+            .mounts
+            .iter()
+            .filter(|mount| mount.access == PathAccess::ReadWrite)
+            .map(|mount| mount.host.clone())
+            .collect()
+    };
+    let only_scratch =
+        |mounts: Vec<PathBuf>| !mounts.is_empty() && mounts.iter().all(|host| *host == scratch);
+    assert!(only_scratch(writable(&boundary)));
+    let plan = boundary.mount_plan(Some(&scratch), true);
+    let last = plan.mounts.last().unwrap();
+    assert_eq!((&last.host, last.access), (&project, PathAccess::ReadOnly));
+    assert!(
+        plan.mounts
+            .iter()
+            .any(|m| m.home_alias && m.host == in_home && m.access == PathAccess::ReadOnly),
+        "the HOME alias of the allowed directory stays, read-only"
+    );
+
+    allowed.set(vec![outside.clone(), home.join("scratch")]);
+    assert!(only_scratch(writable(&boundary)));
+    for region in boundary.regions() {
+        let expected = if region.path == scratch {
+            PathAccess::ReadWrite
+        } else {
+            PathAccess::ReadOnly
+        };
+        assert_eq!(region.access, expected, "{}", region.path.display());
+    }
+    assert_eq!(
+        boundary.access(&scratch.join("file")),
+        Some(PathAccess::ReadWrite)
+    );
+    assert_eq!(
+        boundary.access(&project.join("file")),
+        Some(PathAccess::ReadOnly)
+    );
+    assert_eq!(boundary.access(&bind.join("file")), None);
+}
+
+// Given: a project root that contains the scratch
+// When: writes are confined to the scratch
+// Then: the last-mounted read-only project root wins for file tools and covers the scratch at
+//       its host path; the only writable mounts name the scratch
+#[test]
+fn scratch_only_writes_makes_a_project_root_containing_the_scratch_win_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().canonicalize().unwrap();
+    let scratch = project.join("tmp/r.run");
+    fs::create_dir_all(&scratch).unwrap();
+    let boundary = SandboxBoundary::new(project.clone())
+        .with_scratch(&scratch)
+        .scratch_only_writes();
+    let plan = boundary.mount_plan(Some(&scratch), false);
+    let writable: Vec<_> = plan
+        .mounts
+        .iter()
+        .filter(|mount| mount.access == PathAccess::ReadWrite)
+        .map(|mount| mount.host.clone())
+        .collect();
+    assert!(writable.iter().all(|host| *host == scratch));
+    let last = plan.mounts.last().unwrap();
+    assert_eq!((&last.host, last.access), (&project, PathAccess::ReadOnly));
+    assert_eq!(
+        boundary.access(&scratch.join("file")),
+        Some(PathAccess::ReadOnly)
+    );
+}

@@ -45,6 +45,9 @@ pub struct ExecutionPolicy {
     pub role_name: String,
     pub escalation_approval: config::EscalationApproval,
     pub escalate_to_user_on_deny: bool,
+    /// Set by [`ExecutionPolicy::for_run_config`] for a Planner with a dedicated scratch:
+    /// the run writes nowhere else, so the allowed directories are read-only for it.
+    pub scratch_confined: bool,
 }
 
 impl ExecutionPolicy {
@@ -164,6 +167,14 @@ impl ExecutionPolicy {
                             .map(str::to_owned),
                     );
                 }
+                if config.planner_scratch && self.role_name == Role::Planner.name() {
+                    // Decided by the host when the run was created and restored from its
+                    // saved value, so a catalog never gains tools on resume.
+                    self.capabilities
+                        .allowed_tools
+                        .extend(["shell", "write", "edit"].map(str::to_owned));
+                    self.scratch_confined = true;
+                }
                 return self;
             }
             RunPurpose::ThreadGoalReview { .. } if self.role_name == Role::Reviewer.name() => &[
@@ -228,6 +239,7 @@ impl ExecutionPolicy {
             role_name: role.name().to_owned(),
             escalation_approval: config::EscalationApproval::Auto,
             escalate_to_user_on_deny: false,
+            scratch_confined: false,
         }
     }
 
@@ -273,8 +285,11 @@ impl ExecutionPolicy {
 
     /// This role's access to the project's allowed directories (ADR 0032): read-write
     /// when it may change files through `write`, `edit`, `apply_patch` or `shell`,
-    /// read-only otherwise.
+    /// read-only otherwise. A run confined to its scratch is always read-only.
     pub fn allowed_access(&self) -> sandbox::PathAccess {
+        if self.scratch_confined {
+            return sandbox::PathAccess::ReadOnly;
+        }
         if ["write", "edit", "apply_patch", "shell"]
             .iter()
             .any(|tool| self.capabilities.allowed_tools.contains(*tool))
@@ -306,6 +321,77 @@ mod tests {
             category: Some("conversation".into()),
             ..Default::default()
         }
+    }
+
+    fn scratch_config() -> crate::RunConfig {
+        crate::RunConfig {
+            planner_scratch: true,
+            ..Default::default()
+        }
+    }
+
+    // Given: a Planner, with and without the dedicated-scratch mark, and the other roles
+    // When: the run policy is derived from the config
+    // Then: the mark adds exactly shell, write and edit to the Planner, keeps the allowed
+    //       directories read-only for it, and neither adds anything to another role nor
+    //       reaches apply_patch, submit_plan or delegate
+    #[test]
+    fn scratch_mark_adds_only_shell_write_and_edit_to_a_planner() {
+        let plain =
+            ExecutionPolicy::for_role(Role::Planner).for_run_config(&Default::default(), false);
+        assert_eq!(plain.capabilities, Role::Planner.capabilities());
+        assert!(!plain.scratch_confined);
+        for tool in ["shell", "write", "edit"] {
+            assert!(plain.authorize(tool).is_err(), "{tool}");
+        }
+
+        let marked =
+            ExecutionPolicy::for_role(Role::Planner).for_run_config(&scratch_config(), false);
+        let added: std::collections::BTreeSet<_> = marked
+            .capabilities
+            .allowed_tools
+            .difference(&plain.capabilities.allowed_tools)
+            .cloned()
+            .collect();
+        assert_eq!(
+            added,
+            ["edit", "shell", "write"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            marked.capabilities.can_delegate,
+            plain.capabilities.can_delegate
+        );
+        for tool in ["apply_patch", "submit_plan", "delegate"] {
+            assert!(marked.authorize(tool).is_err(), "{tool}");
+        }
+        assert!(marked.scratch_confined);
+        assert_eq!(marked.allowed_access(), sandbox::PathAccess::ReadOnly);
+
+        for role in [Role::Worker, Role::Reviewer, Role::Advisor, Role::Explorer] {
+            let base = ExecutionPolicy::for_role(role).for_run_config(&Default::default(), false);
+            let marked = ExecutionPolicy::for_role(role).for_run_config(&scratch_config(), false);
+            assert_eq!(base, marked, "{}", role.name());
+        }
+    }
+
+    // Given: the mark on a run of another purpose / When: its policy is derived / Then: the
+    // mark grants nothing, as a category or name alone would not
+    #[test]
+    fn scratch_mark_grants_nothing_to_an_internal_purpose() {
+        let config = crate::RunConfig {
+            purpose: crate::RunPurpose::LessonExtract {
+                source_run_id: crate::RunId::new(1),
+            },
+            ..scratch_config()
+        };
+        let policy = ExecutionPolicy::for_role(Role::Planner).for_run_config(&config, false);
+        for tool in ["shell", "write", "edit"] {
+            assert!(policy.authorize(tool).is_err(), "{tool}");
+        }
+        assert!(!policy.scratch_confined);
     }
 
     #[test]

@@ -34,12 +34,38 @@ impl ToolExecutor {
         Ok(())
     }
 
+    /// Confine this executor, and every fork of it, to its sandbox: a call whose
+    /// `sandbox_access` is not `isolated` (shell, or a file tool's `unsandboxed`) is denied
+    /// before any review or approval, and no escalation gate can be set afterwards.
+    pub fn deny_host_access(&self) {
+        self.host_access_denied
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .file_escalation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     pub(super) fn validate_workspace_args(
         &self,
         name: &str,
         args: &serde_json::Value,
         permissions: Permissions,
     ) -> Result<(), ToolError> {
+        if self
+            .host_access_denied
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && args
+                .get(SANDBOX_ACCESS)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|access| access != "isolated")
+        {
+            return Err(ToolError::ExecutionDenied {
+                tool_name: name.into(),
+                reason: "this run is confined to its own scratch: only sandbox_access \"isolated\" is available, and nothing outside the sandbox boundary is read or run, with or without review".into(),
+                guidance: None,
+            });
+        }
         let boundary = self
             .workspace_boundary
             .read()
@@ -270,11 +296,16 @@ impl ToolExecutor {
             )));
         };
         if !unsandboxed {
-            return Err(deny(boundary_denial(
-                &path,
-                read_only,
-                name != apply_patch::tool_contract::NAME,
-            )));
+            return Err(deny(
+                if self
+                    .host_access_denied
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    confined_denial(&path, read_only)
+                } else {
+                    boundary_denial(&path, read_only, name != apply_patch::tool_contract::NAME)
+                },
+            ));
         }
         let justification = args
             .get(JUSTIFICATION)
@@ -659,15 +690,34 @@ fn unresolvable_denial(path: &Path) -> String {
     )
 }
 
+fn read_only_problem(path: &Path) -> String {
+    format!(
+        "{} is read-only for file tools inside the sandbox boundary",
+        path.display()
+    )
+}
+
+/// A run confined to its own scratch has no reviewed retry to suggest.
+fn confined_denial(path: &Path, read_only: bool) -> String {
+    if read_only {
+        format!(
+            "{}. Nothing was changed: this run writes only in its own scratch ($TMPDIR).",
+            read_only_problem(path)
+        )
+    } else {
+        format!(
+            "{} is outside the sandbox boundary, and this run cannot read or write outside it, with or without review.",
+            path.display()
+        )
+    }
+}
+
 /// Why a direct file tool may not touch `path`, and what to do about it.
 /// `escalation` names the reviewed `sandbox_access` retry only for tools that
 /// accept it; apply_patch does not, so its denial never suggests one.
 fn boundary_denial(path: &Path, read_only: bool, escalation: bool) -> String {
     let problem = if read_only {
-        format!(
-            "{} is read-only for file tools inside the sandbox boundary",
-            path.display()
-        )
+        read_only_problem(path)
     } else {
         format!(
             "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths)",

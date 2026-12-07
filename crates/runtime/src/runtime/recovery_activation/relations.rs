@@ -436,6 +436,7 @@ impl PreparedRelations {
                 config.category.clone_from(&descriptor.category);
             }
             config.review_basis.clone_from(&descriptor.review_basis);
+            config.planner_scratch = descriptor.planner_scratch;
         }
         let (model_preference_tx, _) = watch::channel(config.model_preference.clone());
         let messages: Vec<providers::Message> = record

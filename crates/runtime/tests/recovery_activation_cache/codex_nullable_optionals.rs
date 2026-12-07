@@ -144,6 +144,7 @@ pub(super) fn assert_transition(
     // The question-group rewrite came after this predecessor; it is proven against its own
     // predecessor by `ask_user_schema`, so here those tools are taken as the successor has them.
     super::ask_user_schema::take_rewritten(&mut expected_new);
+    super::planner_delegate_description::take_rewritten(&mut expected_new);
     assert_eq!(
         expected_new, new,
         "only the Codex mark and retired property differ"

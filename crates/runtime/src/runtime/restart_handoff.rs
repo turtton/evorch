@@ -472,6 +472,17 @@ impl AgentRuntime {
             .set(raw)
             .map_err(|_| error("fixture builtin catalog already fixed"))
     }
+    /// Test fixture: sandboxed runs of this runtime start `run_js` workers through `launcher`.
+    #[cfg(feature = "recovery-test-support")]
+    pub fn set_run_js_launcher_for_fixture(
+        &self,
+        launcher: ::tools::tools::run_js::WorkerLauncher,
+    ) -> Result<(), RuntimeError> {
+        self.shared
+            .run_js_launcher_fixture
+            .set(launcher)
+            .map_err(|_| error("fixture run_js launcher already fixed"))
+    }
     pub(super) fn validated_restart_builtin_catalog(
         &self,
         executor: &::tools::ToolExecutor,

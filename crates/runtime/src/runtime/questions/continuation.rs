@@ -224,6 +224,7 @@ impl AgentRuntime {
             load_skills: descriptor.load_skills.clone(),
             model_preference: descriptor.model_preference.clone(),
             review_basis: descriptor.review_basis.clone(),
+            planner_scratch: descriptor.planner_scratch,
             project_root: descriptor.project_root.clone(),
             interactive: descriptor.interactive,
             lane_scope: descriptor.lane_scope,

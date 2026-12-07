@@ -42,6 +42,7 @@ pub(crate) fn persist_escalation_seed(
         model_system: None,
         cache_observation: None,
         review_basis: None,
+        planner_scratch: false,
         recovery_waits: Vec::new(),
         recovery_boundary: None,
         tool_descriptions: None,

@@ -183,6 +183,8 @@ pub struct ToolExecutor {
     #[cfg(test)]
     pub(crate) upload_base: Option<std::path::PathBuf>,
     file_escalation: RwLock<Option<Arc<dyn crate::tools::shell_escalation::ShellEscalationGate>>>,
+    /// Set for a run confined to its own scratch: see [`ToolExecutor::deny_host_access`].
+    host_access_denied: std::sync::atomic::AtomicBool,
     agent_browser: Option<(
         Arc<browser::agent::AgentBrowser>,
         crate::tools::BrowserToolOptions,
@@ -231,6 +233,7 @@ impl ToolExecutor {
             #[cfg(test)]
             upload_base: None,
             file_escalation: RwLock::new(None),
+            host_access_denied: std::sync::atomic::AtomicBool::new(false),
             agent_browser: None,
             browser_execution: None,
             browser_provider: None,
@@ -349,6 +352,10 @@ impl ToolExecutor {
             agent_browser: self.agent_browser.clone(),
             browser_execution: self.browser_execution.clone(),
             browser_provider: self.browser_provider.clone(),
+            host_access_denied: std::sync::atomic::AtomicBool::new(
+                self.host_access_denied
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            ),
             host_tools: self.host_tools.clone(),
         };
         for tool in additions {
@@ -726,6 +733,12 @@ impl ToolExecutor {
         gate: Arc<dyn crate::tools::shell_escalation::ShellEscalationGate>,
         unsandboxed: Arc<dyn Sandbox>,
     ) {
+        if self
+            .host_access_denied
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         *self
             .file_escalation
             .write()

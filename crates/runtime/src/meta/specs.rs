@@ -390,7 +390,7 @@ fn delegate_target_schema() -> Value {
             "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, or routine work), as the category descriptions say; omit it to implement a settled non-routine fix or an approved plan.".to_owned(),
             "reviewer" => "Independently compare implementation results or plans against requirements and give an acceptance verdict; consultation belongs to Advisor, in a separate context. Pass the requirements, the review target with its revision, and any agreed design constraints.".to_owned(),
             "web_researcher" => "Collect external source evidence.".to_owned(),
-            "planner" => format!("Create a plan through read-only investigation and return it in the final response body. Cannot create/edit files, run shell commands or delegate. Omit category; {} belongs to reviewer.", CategoryId::PlanReview),
+            "planner" => format!("Create a plan from read-only investigation of the project and return it in the final response body. When the runtime can sandbox it, it may also try things out and measure in its own scratch directory; nothing there reaches the project or you, so measurements arrive only in the body. Cannot change project files or delegate. Omit category; {} belongs to reviewer.", CategoryId::PlanReview),
             "advisor" | "oracle" => "Read-only consultant for stepping back on a stuck decision. Pass the findings, fix history or collected evidence. It reads code and materials but runs nothing, compares design options or cause hypotheses, and returns options, trade-offs, recommendation, uncertainty, and information that would change the decision, including checks that discriminate hypotheses; when the crux is user intent, it returns a question for you to ask the user. Advice is not an acceptance verdict: use a separate context for the final independent Reviewer. oracle is a legacy alias for advisor.".to_owned(),
             "multimodal_looker" | "multimodallooker" => "Interpret image files named by absolute path in the task (open them with read).".to_owned(),
             "evaluator" => "Consult on agent behaviour or configuration (models, prompts, generation settings): inspect recorded threads, propose a cause and the roles to swap, and pin threads as evaluation samples. Pass the user's concern and any thread it refers to.".to_owned(),
@@ -650,12 +650,12 @@ mod tests {
             }
             assert!(!description.contains("returns agreed design constraints"));
         }
-        // The planner stays a body-returning role; PR2's file submission is not described.
+        // The planner returns its plan in the body and may prototype in its own scratch; the
+        // file-submission tool of #1179 is not part of it.
         let planner = branch("planner")["description"].as_str().unwrap();
         assert!(planner.contains("final response body"));
-        for later in ["submit_plan", "scratch"] {
-            assert!(!planner.contains(later), "{later}");
-        }
+        assert!(planner.contains("own scratch directory"));
+        assert!(!planner.contains("submit_plan"));
     }
 
     #[test]

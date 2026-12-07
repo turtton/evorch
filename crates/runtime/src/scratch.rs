@@ -24,6 +24,8 @@ mod conditional_reset;
 pub(crate) mod usage;
 pub(crate) use conditional_reset::GraphDisposalKey;
 #[cfg(test)]
+mod planner_tests;
+#[cfg(test)]
 #[path = "scratch/publication_tests.rs"]
 pub(crate) mod publication_tests;
 
@@ -32,6 +34,15 @@ const NOTE_PREFIX: &str = "Temporary files (evorch): ";
 pub(crate) fn scratch_note(dir: &Path) -> String {
     format!(
         "{NOTE_PREFIX}$TMPDIR is {}. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. `/tmp` and `~` point to different places in the shell and in the file tools, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. The directory is emptied when evorch restarts or another process takes over the thread.",
+        dir.display()
+    )
+}
+
+/// The note of a Planner that has its own scratch (see [`crate::RunConfig::planner_scratch`]).
+/// It states the whole boundary once; nothing else tells the run about it.
+pub(crate) fn dedicated_scratch_note(dir: &Path) -> String {
+    format!(
+        "{NOTE_PREFIX}$TMPDIR is {}, this run's own scratch. The shell and the file tools see it at the same absolute path, and `/tmp` in the shell is the same directory. It is the only place you can create files or run programs: the project root (with its `.git`), the allowed directories and the shared caches are read-only, and no other run's scratch is visible. The shell always stays sandboxed: a `sandbox_access` other than isolated, and a file tool's `unsandboxed` (reads included), are refused without review, so nothing outside the sandbox boundary can be read. Files here are not kept when evorch restarts or another process takes over, so do not rely on them across sessions.",
         dir.display()
     )
 }
@@ -415,6 +426,7 @@ impl Drop for ThreadScratch {
 #[derive(Debug)]
 pub(crate) struct RunScratch {
     pub(crate) dir: PathBuf,
+    dedicated: bool,
     guidance_pending: bool,
     emptied_pending: bool,
     archived_pending: bool,
@@ -426,6 +438,7 @@ impl RunScratch {
     pub(crate) const fn new(dir: PathBuf, emptied: bool) -> Self {
         Self {
             dir,
+            dedicated: false,
             guidance_pending: false,
             emptied_pending: emptied,
             archived_pending: false,
@@ -437,7 +450,7 @@ impl RunScratch {
     /// New runs carry the note in their first system message. Restored runs keep
     /// their system message and get the note appended when it is missing or stale.
     pub(crate) fn attach(&mut self, context: &mut AgentContext, restored: bool) {
-        let note = scratch_note(&self.dir);
+        let note = self.note();
         if restored {
             self.guidance_pending = !has_current_note(context, &note);
         } else {
@@ -445,14 +458,19 @@ impl RunScratch {
         }
     }
 
+    fn note(&self) -> String {
+        if self.dedicated {
+            dedicated_scratch_note(&self.dir)
+        } else {
+            scratch_note(&self.dir)
+        }
+    }
+
     /// The text to append before the next model request, at most once per run.
     pub(crate) fn take_pending(&mut self) -> Option<String> {
         let mut parts = Vec::new();
         if std::mem::take(&mut self.guidance_pending) {
-            parts.push(format!(
-                "[runtime temporary files] {}",
-                scratch_note(&self.dir)
-            ));
+            parts.push(format!("[runtime temporary files] {}", self.note()));
         }
         if std::mem::take(&mut self.emptied_pending) {
             parts.push(emptied_notice(&self.dir));
@@ -475,12 +493,18 @@ impl LoopState {
         };
         let scratch = runtime.thread_scratch()?;
         let run = self.task.run_id;
-        let key = runtime.scratch_key(run);
+        let dedicated = self.task.config.planner_scratch;
+        let key = if dedicated {
+            ScratchKey::Run(run)
+        } else {
+            runtime.scratch_key(run)
+        };
         let incarnation = self.task.publication.incarnation();
         scratch.register_execution(&key, run, &incarnation)?;
         let dir = scratch.prepare(&key)?;
         let emptied = scratch.take_emptied_notice(&key, run, restored);
         let mut binding = RunScratch::new(dir, emptied);
+        binding.dedicated = dedicated;
         binding.archived_pending = scratch.take_archived_notice(&key, run);
         binding.binding = Some((scratch, key, run, incarnation));
         Ok(Some(binding))
@@ -717,6 +741,17 @@ impl AgentRuntime {
         let created = Arc::new(ThreadScratch::ephemeral()?);
         *scratch = Some(Arc::clone(&created));
         Ok(created)
+    }
+
+    /// Whether a delegated Planner can be given a dedicated scratch: its own sandbox needs a
+    /// sandbox root, and a benchmark recording has no such sandbox.
+    pub(crate) fn planner_scratch_available(&self) -> bool {
+        self.shared
+            .sandbox_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            && self.shared.benchmark_recording.get().is_none()
     }
 
     /// The bound thread of `run`'s delegation tree, else its root run.

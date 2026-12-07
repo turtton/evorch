@@ -34,6 +34,8 @@ mod plan_link_tools;
 mod plan_reminder_due;
 mod plan_review_verdict_schema;
 mod plan_schema;
+mod planner_delegate_description;
+mod planner_scratch;
 mod question_listing_schema;
 mod reminder_recurrence_schema;
 mod reminder_tools_schema;
@@ -78,6 +80,9 @@ enum SchemaCase {
     LaneSendUnchanged,
     LaneRevisions,
     LaneRevisionsUnchanged,
+    /// The `delegate` description of the Planner branch changed (#1550).
+    PlannerDelegate,
+    PlannerDelegateUnchanged,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -138,6 +143,8 @@ pub(super) fn settings(h: &Harness) -> Config {
         });
     current.agents.orchestrator.generation.temperature = Some(0.25);
     current.agents.orchestrator.generation.max_tokens = Some(321);
+    current.agents.roles.planner.generation.temperature = Some(0.25);
+    current.agents.roles.planner.generation.max_tokens = Some(321);
     super::model_tool_descriptions_cache::configure(&mut current);
     current
 }
@@ -227,9 +234,51 @@ fn process_with_prompts(
     predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
     prompts: Arc<SystemPromptCatalog>,
 ) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
+    build_process(
+        h,
+        current,
+        storage,
+        config,
+        read,
+        extra_tools,
+        predecessor,
+        prompts,
+        None,
+        false,
+    )
+}
+
+/// A project root and sandbox factory, for a run that needs a sandbox (a Planner with a dedicated scratch).
+struct Sandboxed {
+    root: std::path::PathBuf,
+    factory: Arc<dyn runtime::SandboxFactory>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_process(
+    h: &Harness,
+    current: &Config,
+    storage: &storage::Storage,
+    config: &storage::StorageConfig,
+    read: Arc<dyn Tool>,
+    extra_tools: Vec<Arc<dyn Tool>>,
+    predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
+    prompts: Arc<SystemPromptCatalog>,
+    sandboxed: Option<Sandboxed>,
+    standard_base: bool,
+) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
     let bus = Arc::new(EventBus::new(1024));
     let receiver = bus.subscribe();
-    let mut executor = ToolExecutor::new(bus.clone());
+    let mut executor = if standard_base {
+        ToolExecutor::with_standard_tools(
+            bus.clone(),
+            Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        )
+        .with_web_tools()
+        .unwrap()
+    } else {
+        ToolExecutor::new(bus.clone())
+    };
     executor.register(read).unwrap();
     for tool in extra_tools {
         executor.register(tool).unwrap();
@@ -259,10 +308,19 @@ fn process_with_prompts(
         }),
         None => model.clone(),
     };
-    let runtime = AgentRuntime::new(bus, Arc::new(executor), execution)
-        .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
-        .with_system_prompts(prompts)
-        .with_compaction(current.compaction.clone());
+    let runtime = match sandboxed {
+        Some(sandboxed) => AgentRuntime::with_sandbox_factory(
+            bus,
+            Arc::new(executor),
+            execution,
+            sandboxed.factory,
+        )
+        .with_sandbox_root(sandboxed.root),
+        None => AgentRuntime::new(bus, Arc::new(executor), execution),
+    }
+    .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
+    .with_system_prompts(prompts)
+    .with_compaction(current.compaction.clone());
     runtime.reload_model_settings(current);
     runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
         h._directory.path().join("attachment-scratch"),
@@ -387,6 +445,7 @@ async fn recover_case(
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
+    let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
@@ -425,6 +484,7 @@ async fn recover_case(
         || question_listing
         || ask_user
         || lane_send
+        || planner_delegate
         || lane_revisions
         || lane_list_closed
         || categories
@@ -438,6 +498,7 @@ async fn recover_case(
             schema_case,
             SchemaCase::LaneSendUnchanged
                 | SchemaCase::LaneRevisionsUnchanged
+                | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -498,6 +559,9 @@ async fn recover_case(
     }
     if lane_revisions {
         script.insert(0, lane_revision_description::legacy_call());
+    }
+    if planner_delegate {
+        script.insert(0, planner_delegate_description::legacy_call());
     }
     if lane_list_closed {
         script.insert(0, lane_list_closed_schema::legacy_call());
@@ -583,6 +647,7 @@ async fn recover_case(
             ask_user,
             lane_send,
             lane_revisions,
+            planner_delegate,
             lane_list_closed,
             categories,
             wait_liveness,
@@ -930,6 +995,7 @@ async fn recover_case(
             || ask_user
             || lane_send
             || lane_revisions
+            || planner_delegate
             || lane_list_closed
             || categories
             || review_of
@@ -1017,6 +1083,7 @@ async fn recover_case(
                 || ask_user
                 || lane_send
                 || lane_revisions
+                || planner_delegate
                 || lane_list_closed
                 || categories
                 || shell_poll
@@ -1309,6 +1376,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::PlannerDelegateUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"delegate\""),
+                "the unchanged control must carry delegate"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneSendUnchanged) {
         for request in &requests {
             assert!(
@@ -1484,6 +1559,20 @@ async fn recover_case(
     }
     if lane_list_closed {
         lane_list_closed_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if planner_delegate {
+        planner_delegate_description::assert_transition(
             h.wire,
             &requests,
             after_index,

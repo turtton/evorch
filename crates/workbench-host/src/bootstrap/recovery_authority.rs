@@ -172,6 +172,7 @@ impl CurrentAuthorityProvider<'_> {
                     .model_preference
                     .clone_from(&descriptor.model_preference);
                 current.review_basis.clone_from(&descriptor.review_basis);
+                current.planner_scratch = descriptor.planner_scratch;
                 if execution && let Some(category) = &descriptor.category {
                     let role = runtime::Role::from_name(&record.role)
                         .map_err(|_| CurrentAuthorityProblem::CurrentSettingsRequired)?;
