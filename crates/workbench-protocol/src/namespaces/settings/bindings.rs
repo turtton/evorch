@@ -433,21 +433,31 @@ impl BindingSettingsView {
 
 // ---- commands ---------------------------------------------------------------
 
-/// Add a route, or change (and possibly rename) the saved route `original_name`. A rename
-/// moves the explicit role and category chains of the same profile that name it, in the same
-/// write; a role that only reaches the route by being named like it is not renamed.
+/// One route of a [`SaveRouting`]: a new route, or the saved route `original_name` changed
+/// (and possibly renamed). A rename moves the explicit role and category chains of the same
+/// profile that name it, in the same write; a role that only reaches the route by being named
+/// like it is not renamed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SaveRoute {
-    pub operation_id: OperationId,
-    pub expected_revision: SettingsRevision,
-    pub profile: String,
+pub struct RouteEdit {
     /// The saved route being edited; `None` adds a new one (a draft's temporary name is
     /// never sent here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
     pub name: String,
     pub candidates: Vec<RouteCandidate>,
+}
+
+/// Save every route of `edits` in one write: all of them are saved, or none (the file is
+/// left as it was). A route of the profile that is not named is not changed, and not
+/// removed; [`DeleteRoute`] removes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveRouting {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub profile: String,
+    pub edits: Vec<RouteEdit>,
 }
 
 /// Remove one saved route. The chains that name it are left as they are: the core refuses the
@@ -495,9 +505,8 @@ pub struct DeleteRoleProfile {
     pub name: String,
 }
 
-impl SaveRoute {
-    pub(super) fn validate(&self) -> Result<(), ValidationError> {
-        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+impl RouteEdit {
+    fn validate(&self) -> Result<(), ValidationError> {
         if let Some(original) = &self.original_name {
             check_line("original_name", original, MAX_NAME_BYTES, false)?;
         }
@@ -506,6 +515,17 @@ impl SaveRoute {
         self.candidates
             .iter()
             .try_for_each(RouteCandidate::validate)
+    }
+}
+
+impl SaveRouting {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+        if self.edits.is_empty() {
+            return Err(ValidationError::Empty { field: "edits" });
+        }
+        check_count("edits", self.edits.len(), MAX_ROUTES)?;
+        self.edits.iter().try_for_each(RouteEdit::validate)
     }
 }
 
@@ -603,13 +623,10 @@ mod tests {
         );
     }
 
-    fn route(candidates: usize) -> SaveRoute {
-        SaveRoute {
-            operation_id: op(),
-            expected_revision: revision(),
-            profile: "default".into(),
+    fn edit(name: &str, candidates: usize) -> RouteEdit {
+        RouteEdit {
             original_name: None,
-            name: "fast".into(),
+            name: name.into(),
             candidates: (0..candidates)
                 .map(|_| RouteCandidate {
                     provider_profile: "local".into(),
@@ -622,17 +639,30 @@ mod tests {
         }
     }
 
+    fn routing(edits: Vec<RouteEdit>) -> SaveRouting {
+        SaveRouting {
+            operation_id: op(),
+            expected_revision: revision(),
+            profile: "default".into(),
+            edits,
+        }
+    }
+
+    fn route(candidates: usize) -> SaveRouting {
+        routing(vec![edit("fast", candidates)])
+    }
+
     #[test]
     fn counts_and_texts_are_bounded_at_the_edge() {
         assert!(route(MAX_ROUTE_CANDIDATES).validate().is_ok());
         assert!(route(MAX_ROUTE_CANDIDATES + 1).validate().is_err());
         let mut long = route(1);
-        long.name = "n".repeat(MAX_NAME_BYTES);
+        long.edits[0].name = "n".repeat(MAX_NAME_BYTES);
         assert!(long.validate().is_ok());
-        long.name.push('n');
+        long.edits[0].name.push('n');
         assert!(long.validate().is_err());
         let mut control = route(1);
-        control.candidates[0].model = Some("a\nb".into());
+        control.edits[0].candidates[0].model = Some("a\nb".into());
         assert!(control.validate().is_err());
         let mut chain = BindingValue {
             models: vec![ChainEntry {
@@ -648,6 +678,27 @@ mod tests {
         assert!(chain.validate().is_err());
     }
 
+    // Given: batches of one route, of the most routes, of none and of one too many
+    // Then: an empty batch and one over the bound are refused, and a batch of many routes
+    //       round-trips with the routes in their order
+    #[test]
+    fn a_batch_is_never_empty_and_is_bounded_in_its_routes() {
+        let edits = |count: usize| (0..count).map(|n| edit(&format!("r{n}"), 1)).collect();
+        assert!(routing(edits(1)).validate().is_ok());
+        assert!(routing(edits(MAX_ROUTES)).validate().is_ok());
+        assert!(matches!(
+            routing(Vec::new()).validate(),
+            Err(ValidationError::Empty { field: "edits" })
+        ));
+        assert!(routing(edits(MAX_ROUTES + 1)).validate().is_err());
+        let mut batch = routing(vec![edit("added", 2), edit("renamed", 1)]);
+        batch.edits[1].original_name = Some("old".into());
+        let wire = serde_json::to_value(&batch).unwrap();
+        assert_eq!(wire["edits"][0].get("original_name"), None);
+        assert_eq!(wire["edits"][1]["original_name"], "old");
+        assert_eq!(serde_json::from_value::<SaveRouting>(wire).unwrap(), batch);
+    }
+
     /// A payload that smuggles a TOML fragment, a secret or a restart target is a payload with
     /// a field these commands do not have.
     #[test]
@@ -656,11 +707,12 @@ mod tests {
             "operation_id": "op",
             "expected_revision": "03".repeat(32),
             "profile": "default",
-            "name": "fast",
-            "candidates": [],
+            "edits": [],
             "toml": "[core.restart.targets.x]\npath = \"/bin/sh\"",
         });
-        assert!(serde_json::from_value::<SaveRoute>(wire).is_err());
+        assert!(serde_json::from_value::<SaveRouting>(wire).is_err());
+        let wire = serde_json::json!({ "name": "fast", "candidates": [], "toml": "x" });
+        assert!(serde_json::from_value::<RouteEdit>(wire).is_err());
         let wire = serde_json::json!({ "route": "fast", "api_key": "secret" });
         assert!(serde_json::from_value::<ChainEntry>(wire).is_err());
     }

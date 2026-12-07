@@ -120,11 +120,15 @@ impl Fixture {
 
     /// The operation's end and its message.
     async fn finish(&mut self, id: &str, command: SettingsCommand) -> (OperationState, String) {
+        let view = self.finish_view(id, command).await;
+        (view.operation.state, view.message.unwrap_or_default())
+    }
+
+    async fn finish_view(&mut self, id: &str, command: SettingsCommand) -> SettingsOperationView {
         self.host
             .handle_command(Command::Settings(command), common::web())
             .unwrap();
-        let view = self.settings.wait_operation(&op(id)).await.unwrap();
-        (view.operation.state, view.message.unwrap_or_default())
+        self.settings.wait_operation(&op(id)).await.unwrap()
     }
 
     async fn refresh(&mut self, id: &str) {
@@ -300,16 +304,24 @@ impl Fixture {
         name: &str,
         candidates: Vec<RouteCandidate>,
     ) -> (OperationState, String) {
+        self.save_routing(id, profile, vec![edit(original, name, candidates)])
+            .await
+    }
+
+    async fn save_routing(
+        &mut self,
+        id: &str,
+        profile: &str,
+        edits: Vec<RouteEdit>,
+    ) -> (OperationState, String) {
         let expected_revision = self.revision();
         self.finish(
             id,
-            SettingsCommand::SaveRoute(SaveRoute {
+            SettingsCommand::SaveRouting(SaveRouting {
                 operation_id: op(id),
                 expected_revision,
                 profile: profile.into(),
-                original_name: original.map(Into::into),
-                name: name.into(),
-                candidates,
+                edits,
             }),
         )
         .await
@@ -391,6 +403,14 @@ impl Fixture {
     /// The bytes of the file and the revision: what a refused command must leave alone.
     fn state(&self) -> (String, SettingsRevision) {
         (self.file(), self.revision())
+    }
+}
+
+fn edit(original: Option<&str>, name: &str, candidates: Vec<RouteCandidate>) -> RouteEdit {
+    RouteEdit {
+        original_name: original.map(Into::into),
+        name: name.into(),
+        candidates,
     }
 }
 
@@ -1312,4 +1332,325 @@ async fn settings_save_and_rename_worker_review_models_accepting_overlap() {
     assert_eq!(saved.binding.models[0].route, "slow");
     assert_eq!(saved.binding.review_models[0].route, "slow");
     assert_eq!(saved, &worker);
+}
+
+// Given: routes that are edited, renamed twice and added in one batch, among others the batch
+//        does not name
+// When: the batch is saved
+// Then: the file holds every change at one revision (the one the operation reports and the view
+//       quotes), the explicit references follow both renames, the candidates keep their order, and
+//       the routes the batch does not name, the comment and the cooldown are as they were
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_of_routes_is_saved_in_one_write() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let before = f.revision();
+    let expected_revision = before.clone();
+    let view = f
+        .finish_view(
+            "batch",
+            SettingsCommand::SaveRouting(SaveRouting {
+                operation_id: op("batch"),
+                expected_revision,
+                profile: "default".into(),
+                edits: vec![
+                    edit(Some("fast"), "quick", vec![candidate("local", None)]),
+                    edit(Some("slow"), "steady", vec![candidate("local", Some("m"))]),
+                    edit(Some("spare"), "spare", vec![candidate("local", Some("n"))]),
+                    edit(
+                        None,
+                        "extra",
+                        vec![candidate("local", Some("n")), candidate("local", None)],
+                    ),
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(view.operation.state, OperationState::Ready, "{view:?}");
+    let written = f.revision();
+    assert_ne!(written, before);
+    assert_eq!(view.revision, Some(written.clone()));
+    assert_eq!(f.binding_view(None).unwrap().revision, written);
+
+    let config = saved(&f);
+    let names: Vec<&str> = config.routing.routes.keys().map(String::as_str).collect();
+    assert_eq!(names, ["extra", "planner", "quick", "spare", "steady"]);
+    assert_eq!(
+        config.routing.routes["spare"][0].model.as_deref(),
+        Some("n")
+    );
+    assert_eq!(
+        config.routing.routes["steady"][0].model.as_deref(),
+        Some("m")
+    );
+    let order: Vec<Option<&str>> = config.routing.routes["extra"]
+        .iter()
+        .map(|candidate| candidate.model.as_deref())
+        .collect();
+    assert_eq!(order, [Some("n"), None]);
+    assert_eq!(config.agents.explorer.models[0].route, "quick");
+    assert_eq!(
+        config.agents.worker.categories["wide"].models[0].route,
+        "quick"
+    );
+    assert_eq!(config.agents.worker.base.models[0].route, "steady");
+    assert_eq!(
+        config.agents.worker.base.models[0]
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    assert!(config.routing.routes.contains_key("planner"));
+    assert!(config.agents.roles.planner.models.is_empty());
+    assert_eq!(config.routing.cooldown.quota_secs, 7);
+    assert!(f.file().contains("# the person's note"));
+}
+
+// Given: a valid first route and, last, one that cannot be saved: an unknown provider, no
+//        candidate, a blank name, a name another saved route has, an exchange of two names, a name
+//        used twice, a route saved twice, and a route that is gone
+// When: each batch is saved
+// Then: each is refused naming the route at fault, and the file's bytes and revision are as they
+//       were: the valid first route is not written either
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_one_route_that_cannot_be_saved_writes_nothing() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let before = f.state();
+    let first = || edit(Some("spare"), "spare", vec![candidate("local", Some("n"))]);
+    let cases: Vec<(&str, Vec<RouteEdit>, &str)> = vec![
+        (
+            "unknown-provider",
+            vec![
+                first(),
+                edit(None, "ghost-route", vec![candidate("ghost", None)]),
+            ],
+            "provider profile",
+        ),
+        (
+            "no-candidate",
+            vec![first(), edit(None, "empty-route", vec![])],
+            "empty-route",
+        ),
+        (
+            "blank-name",
+            vec![
+                first(),
+                edit(Some("planner"), "  ", vec![candidate("local", None)]),
+            ],
+            "planner",
+        ),
+        (
+            "taken-name",
+            vec![first(), edit(None, "slow", vec![candidate("local", None)])],
+            "'slow'",
+        ),
+        (
+            "exchange",
+            vec![
+                edit(Some("fast"), "slow", vec![candidate("local", None)]),
+                edit(Some("slow"), "fast", vec![candidate("local", None)]),
+            ],
+            "already used",
+        ),
+        (
+            "name-twice",
+            vec![
+                first(),
+                edit(None, "dup", vec![candidate("local", None)]),
+                edit(None, " dup ", vec![candidate("local", None)]),
+            ],
+            "'dup'",
+        ),
+        (
+            "route-twice",
+            vec![
+                first(),
+                edit(Some("planner"), "planner-a", vec![candidate("local", None)]),
+                edit(Some("planner"), "planner-b", vec![candidate("local", None)]),
+            ],
+            "'planner'",
+        ),
+        (
+            "gone",
+            vec![
+                first(),
+                edit(Some("gone"), "gone", vec![candidate("local", None)]),
+            ],
+            "'gone'",
+        ),
+    ];
+    for (id, edits, expected) in cases {
+        let (state, message) = f.save_routing(id, "default", edits).await;
+        assert_eq!(state, invalid(), "{id}: {message}");
+        assert!(message.contains(expected), "{id}: {message}");
+        assert_eq!(f.state(), before, "{id}");
+    }
+    // An empty batch is refused when the command is taken, before any operation exists.
+    let refused = f
+        .host
+        .handle_command(
+            Command::Settings(SettingsCommand::SaveRouting(SaveRouting {
+                operation_id: op("nothing"),
+                expected_revision: f.revision(),
+                profile: "default".into(),
+                edits: vec![],
+            })),
+            common::web(),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(f.state(), before);
+}
+
+// Given: a batch whose last route mixes chat and image models
+// When: it is saved
+// Then: the core refuses it as a whole, and the chat route before it is not written
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_a_mixed_route_is_refused_as_a_whole() {
+    let mut f = Fixture::new(WITH_IMAGE_MODEL);
+    let before = f.state();
+    let (state, message) = f
+        .save_routing(
+            "mixed-batch",
+            "default",
+            vec![
+                edit(None, "good", vec![candidate("local", Some("m"))]),
+                edit(
+                    None,
+                    "both",
+                    vec![
+                        candidate("local", Some("m")),
+                        candidate("local", Some("img")),
+                    ],
+                ),
+            ],
+        )
+        .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{message}");
+    assert_eq!(f.state(), before);
+}
+
+// Given: a drop-in chain that names a route of the file
+// When: a batch renames an unrelated route and, with it, that route
+// Then: the composed configuration is invalid, so the whole batch is refused with the file and the
+//       drop-in untouched: the unrelated rename is not written
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_leaves_a_drop_in_reference_dangling_writes_nothing() {
+    let mut f = Fixture::new(&format!("{INCLUDE_ALL}{TWO_ROUTES}"));
+    f.drop_in(
+        "10-reviewer.toml",
+        "[agents.reviewer]\nmodels = [{ route = \"spare\" }]\n",
+    );
+    f.refresh("refresh-drop-in").await;
+    let before = f.state();
+    let (state, message) = f
+        .save_routing(
+            "dangling-batch",
+            "default",
+            vec![
+                edit(Some("fast"), "quick", vec![candidate("local", None)]),
+                edit(Some("spare"), "renamed", vec![candidate("local", None)]),
+            ],
+        )
+        .await;
+    assert_eq!(state, invalid());
+    assert!(message.contains("unknown route"), "{message}");
+    assert_eq!(f.state(), before);
+    assert!(
+        std::fs::read_to_string(f.dir.path().join("config.d/10-reviewer.toml"))
+            .unwrap()
+            .contains("spare")
+    );
+}
+
+// Given: two batches quoting one revision
+// When: both are saved
+// Then: the first is written whole, and the second is stale and writes none of its routes
+#[tokio::test(flavor = "multi_thread")]
+async fn two_batches_of_one_revision_end_as_one_success_and_one_stale() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let revision = f.revision();
+    let batch = |id: &str, names: [&str; 2]| {
+        SettingsCommand::SaveRouting(SaveRouting {
+            operation_id: op(id),
+            expected_revision: revision.clone(),
+            profile: "default".into(),
+            edits: names
+                .iter()
+                .map(|name| edit(None, name, vec![candidate("local", None)]))
+                .collect(),
+        })
+    };
+    let first = batch("first-batch", ["a1", "a2"]);
+    let second = batch("second-batch", ["b1", "b2"]);
+    assert_eq!(
+        f.finish("first-batch", first).await.0,
+        OperationState::Ready
+    );
+    let (state, _) = f.finish("second-batch", second).await;
+    assert_eq!(
+        state,
+        OperationState::Failed {
+            code: ErrorCode::StaleRevision
+        }
+    );
+    let routes = saved(&f).routing.routes;
+    assert!(routes.contains_key("a1") && routes.contains_key("a2"));
+    assert!(!routes.contains_key("b1") && !routes.contains_key("b2"));
+}
+
+// Given: a named profile copied from the default one
+// When: a batch with a rename (with a reordered, longer candidate list) and an added route is saved
+//       for it
+// Then: only that profile changes, in one write: its routes, the candidate order and the explicit
+//       references of its chains; the default profile and the rest of the file are as they were
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_for_a_named_profile_changes_only_that_profile() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let (state, message) = f.create_profile("create-cheap", "default", "cheap").await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let default_before = f.binding_view(None).unwrap();
+    let (state, message) = f
+        .save_routing(
+            "batch-cheap",
+            "cheap",
+            vec![
+                edit(
+                    Some("fast"),
+                    "quick",
+                    vec![candidate("local", Some("n")), candidate("local", None)],
+                ),
+                edit(None, "extra", vec![candidate("local", Some("m"))]),
+            ],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+
+    let cheap = f.binding_view(Some("cheap")).unwrap();
+    let names: Vec<&str> = cheap
+        .routes
+        .iter()
+        .map(|route| route.name.as_str())
+        .collect();
+    assert_eq!(names, ["extra", "planner", "quick", "slow", "spare"]);
+    let quick = cheap
+        .routes
+        .iter()
+        .find(|route| route.name == "quick")
+        .unwrap();
+    let order: Vec<Option<&str>> = quick
+        .candidates
+        .iter()
+        .map(|candidate| candidate.model.as_deref())
+        .collect();
+    assert_eq!(order, [Some("n"), None]);
+    assert_eq!(quick.explicit_users, ["explorer", "worker.categories.wide"]);
+    assert_eq!(
+        f.binding_view(Some("cheap")).unwrap().revision,
+        f.revision()
+    );
+
+    let default_after = f.binding_view(None).unwrap();
+    assert_eq!(default_after.routes, default_before.routes);
+    assert_eq!(default_after.roles, default_before.roles);
+    assert!(f.file().contains("# the person's note"));
 }

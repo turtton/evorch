@@ -1,5 +1,6 @@
 //! The Routing, Agent roles and role profile screens of the `settings` area: the view of one
-//! role profile of the saved file, and the typed saves that change one item of it.
+//! role profile of the saved file, and the typed saves that change it: every unsaved route in
+//! one write, or one role.
 //!
 //! * The view is answered from what the last read of the file found (the revision, the file's
 //!   own text composed over the built-in layer): the query handler never reads the disk, and
@@ -18,12 +19,12 @@ use config::{
     RoleBindingConfig, RoleProfileBindings, RoleProfileConfig, RouteCandidateConfig, RoutingConfig,
     is_valid_role_profile_name,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::namespaces::settings::{
     BindingModel, BindingProvider, BindingSettingsView, BindingValue, CategoryBinding, ChainEntry,
     CreateRoleProfile, DeleteRoleProfile, DeleteRoute, GenerationOverrides, MAX_DOCUMENT_BYTES,
     MAX_MODELS, ModelKind, RoleBinding, RouteCandidate, RouteCandidateView, RouteView,
-    SaveRoleBinding, SaveRoute, SettingsProblem,
+    SaveRoleBinding, SaveRouting, SettingsProblem,
 };
 
 /// The most the serialized view may weigh, so it fits a frame with room to spare.
@@ -610,39 +611,61 @@ fn first_problem(
         .map(|problem| invalid(problem.to_string()))
 }
 
-/// The text that saves one route: the route added, changed or renamed, with the explicit
-/// bindings of the profile that name it moved along.
-pub(super) fn save_route_text(current: &str, save: &SaveRoute) -> Result<String, SaveError> {
+/// The text that saves every route of `save` in one write: the routes added, changed or
+/// renamed, with the explicit bindings of the profile that name a renamed one moved along.
+/// Every route is checked against the saved state before the text is made, so a batch with one
+/// route that cannot be saved makes no text at all: the file never holds part of it.
+pub(super) fn save_routing_text(current: &str, save: &SaveRouting) -> Result<String, SaveError> {
     let target = Target::new(current, &save.profile)?;
-    let name = save.name.trim().to_owned();
     let saved = &target.selected.routing.routes;
-    let original = save.original_name.as_deref();
-    if let Some(original) = original
-        && !saved.contains_key(original)
-    {
-        return Err(invalid(format!("Route '{original}' no longer exists")));
+    let mut originals = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut renames = BTreeMap::new();
+    let mut changed = BTreeMap::new();
+    for edit in &save.edits {
+        let name = edit.name.trim().to_owned();
+        let original = edit.original_name.as_deref();
+        if let Some(original) = original {
+            if !saved.contains_key(original) {
+                return Err(invalid(format!("Route '{original}' no longer exists")));
+            }
+            if !originals.insert(original) {
+                return Err(invalid(format!("Route '{original}' is saved twice")));
+            }
+        }
+        if name.is_empty() {
+            return Err(invalid(format!(
+                "routing.routes: enter a non-blank, unique logical model name{}",
+                original.map_or_else(String::new, |original| format!(" (route '{original}')"))
+            )));
+        }
+        if original != Some(name.as_str()) && saved.contains_key(&name) {
+            return Err(invalid(format!(
+                "routing.routes: enter a non-blank, unique logical model name: '{name}' is already used by another saved route"
+            )));
+        }
+        if !names.insert(name.clone()) {
+            return Err(invalid(format!(
+                "routing.routes: enter a non-blank, unique logical model name: '{name}' is used by more than one route in this save"
+            )));
+        }
+        let candidates = candidates_of(&target, &name, &edit.candidates)?;
+        if let Some(original) = original.filter(|original| *original != name) {
+            renames.insert(original.to_owned(), name.clone());
+        }
+        changed.insert(name, candidates);
     }
-    if name.is_empty() || (original != Some(name.as_str()) && saved.contains_key(&name)) {
-        return Err(invalid(
-            "routing.routes: enter a non-blank, unique logical model name",
-        ));
-    }
-    let candidates = candidates_of(&target, &name, &save.candidates)?;
-    let renames: BTreeMap<String, String> = original
-        .filter(|original| *original != name)
-        .map(|original| [(original.to_owned(), name.clone())].into())
-        .unwrap_or_default();
     let mut routes = saved.clone();
-    if let Some(original) = original {
-        routes.remove(original);
+    for original in &originals {
+        routes.remove(*original);
     }
-    routes.insert(name.clone(), candidates.clone());
+    routes.extend(changed.clone());
     let routing = RoutingConfig {
         routes,
         ..target.selected.routing.clone()
     };
     let alone = RoutingConfig {
-        routes: [(name, candidates)].into(),
+        routes: changed,
         ..RoutingConfig::default()
     };
     let mut agents = target.selected.agents.clone();

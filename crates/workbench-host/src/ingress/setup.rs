@@ -449,7 +449,7 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "fetch_provider_models"
             | "prepare_initial_routing"
             | "resolve_initial_routing"
-            | "save_route"
+            | "save_routing"
             | "delete_route"
             | "save_role_binding"
             | "create_role_profile"

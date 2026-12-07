@@ -17,7 +17,7 @@ enum CloseAnswer {
     KeepEditing,
 }
 
-/// What the footer's Save and Discard asked for: the selected route or role.
+/// What the footer's Save and Discard asked for: every unsaved route, or the selected role or provider.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FooterAction {
     Save,
@@ -121,8 +121,8 @@ impl SettingsFeature {
             footer_action = None;
         }
         match (footer_action, &mut self.modal) {
-            (Some(FooterAction::Save), Some(modal)) => save = modal.save_selected().or(save),
-            (Some(FooterAction::Discard), Some(modal)) => modal.discard_selected(),
+            (Some(FooterAction::Save), Some(modal)) => save = modal.save_edits().or(save),
+            (Some(FooterAction::Discard), Some(modal)) => modal.discard_edits(),
             (Some(FooterAction::Reread), Some(modal)) if modal.can_reread() => {
                 let operation_id = new_operation();
                 modal.refresh_started(operation_id.clone());
@@ -170,7 +170,7 @@ impl SettingsFeature {
     }
 
     /// The status of the last operation, or the question whether to discard what was edited;
-    /// in Routing and Agent Roles also Discard and Save for the selected route or role, and in
+    /// in Routing and Agent Roles also Discard and Save for every unsaved route or the selected role, and in
     /// Providers those of the selected provider.
     fn footer(
         &self,

@@ -431,6 +431,38 @@ fn the_routing_tab_shows_the_routes_of_the_file() {
     screen.capture("routing");
 }
 
+// Given: a file bound to routes `worker` and `fast` / When: each gets a candidate added
+// Then: the footer counts the two unsaved routes beside one Save and one Discard
+#[test]
+fn two_edited_routes_show_one_count_and_one_save() {
+    let (mut screen, before) = settings("Routing");
+    for route in ["worker", "fast"] {
+        screen
+            .harness
+            .get_by_label(&format!("Route {route}"))
+            .click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label("Add candidate").click();
+        screen.harness.run_steps(3);
+    }
+    let harness = &screen.harness;
+    harness.get_by_label("● 2 routes unsaved");
+    assert!(
+        !harness
+            .get_by_label("Save routing")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !harness
+            .get_by_label("Discard")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert_english(&screen, &before);
+    screen.capture("routing-unsaved");
+}
+
 // Given: a file binding the explorer to a route / When: ⚙ → Model Settings → Agent Roles
 // Then: the legacy role editor is shown with its Save
 #[test]

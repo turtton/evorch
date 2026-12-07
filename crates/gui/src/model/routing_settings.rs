@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::model_attributes::AttributeOptions;
 use workbench_protocol::namespaces::settings::{
-    BindingProvider, BindingSettingsView, ModelKind, RouteCandidate as WireCandidate,
+    BindingProvider, BindingSettingsView, ModelKind, ProviderKind, RouteCandidate as WireCandidate,
 };
 
 /// One candidate of a route as it is drafted.
@@ -81,6 +81,7 @@ pub struct RoutingSettingsModel {
 /// A provider profile as a candidate picks it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderInfo {
+    pub kind: ProviderKind,
     pub supports_image_generation: bool,
     pub default_model: String,
     pub default_kind: ModelKind,
@@ -93,6 +94,7 @@ pub struct ProviderInfo {
 impl From<&BindingProvider> for ProviderInfo {
     fn from(provider: &BindingProvider) -> Self {
         Self {
+            kind: provider.kind,
             supports_image_generation: provider.supports_image_generation,
             default_model: provider.default_model.clone(),
             default_kind: provider.default_model_kind,
@@ -297,6 +299,18 @@ impl RoutingSettingsModel {
         self.validation_error = None;
     }
 
+    /// Puts every route in `keys` back to what is saved, with the conflicts and unconfirmed
+    /// marks that belonged to them, and drops what was typed for a new name.
+    pub fn discard_routes(&mut self, keys: &[String]) {
+        for key in keys {
+            self.discard_route(key);
+        }
+        self.conflicted.clear();
+        self.unconfirmed.clear();
+        self.route_name_edits.clear();
+        self.pending_new_route = None;
+    }
+
     pub fn retain_unconfirmed(&mut self, key: &str) {
         if self.route_is_dirty(key) {
             self.unconfirmed.insert(key.to_owned());
@@ -486,6 +500,7 @@ impl RoutingSettingsModel {
             .unwrap_or(&provider.default_model);
         AttributeOptions::of(
             provider.attributes,
+            Some(provider.kind),
             details
                 .get(&candidate.profile)
                 .and_then(|models| models.iter().find(|entry| entry.id == model)),
@@ -566,6 +581,7 @@ impl RoutingSettingsModel {
                 .get(profile)
                 .map(|provider| provider.attributes)
                 .unwrap_or_default(),
+            self.providers.get(profile).map(|provider| provider.kind),
             None,
         );
         let candidate = &mut self.routes.get_mut(route).expect("route exists")[index];
@@ -658,7 +674,9 @@ impl RoutingSettingsModel {
                 .keys()
                 .any(|other| other != key && self.shown_name(other) == name);
         if name.is_empty() || taken {
-            return Err("routing.routes: Enter a non-blank, unique logical model name".into());
+            return Err(format!(
+                "routing.routes: Enter a non-blank, unique logical model name (route '{key}')"
+            ));
         }
         if draft.is_empty() {
             return Err(format!(

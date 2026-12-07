@@ -21,7 +21,7 @@ use egui_kittest::{
 };
 use workbench_protocol::namespaces::settings::{
     BindingSettingsView, CredentialRef, ModelKind, OpenaiCompatibleKind, ProviderInput,
-    ProviderKind, RouteCandidateView,
+    ProviderKind, RouteCandidateView, SaveRouting,
 };
 
 const DOCUMENT: &str = "version = 3\n";
@@ -170,6 +170,22 @@ fn typed_save(screen: &mut Harness<'static, Screen>) -> SettingsCommand {
     let sent = asked(screen);
     assert_eq!(sent.len(), 1, "one click, one command");
     settings_command(&sent[0]).clone()
+}
+
+/// The one routing save a click sent.
+fn typed_routing(screen: &mut Harness<'static, Screen>) -> SaveRouting {
+    let SettingsCommand::SaveRouting(save) = typed_save(screen) else {
+        panic!("a routing save was expected");
+    };
+    save
+}
+
+/// The names a routing save carries, in order, with the saved name each replaces.
+fn edited(save: &SaveRouting) -> Vec<(Option<&str>, &str)> {
+    save.edits
+        .iter()
+        .map(|edit| (edit.original_name.as_deref(), edit.name.as_str()))
+        .collect()
 }
 
 fn end(screen: &mut Harness<'static, Screen>, command: &SettingsCommand, state: OperationState) {
@@ -386,19 +402,16 @@ fn a_routing_save_quotes_its_revision_and_waits_for_the_view_that_holds_it() {
     );
     add_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen).clone() else {
-        panic!("a route save was expected");
-    };
+    let save = typed_routing(&mut screen);
     assert_eq!(save.expected_revision, revision('a'));
     assert_eq!(save.profile, "default");
-    assert_eq!(save.original_name, None);
-    assert_eq!(save.name, "slow");
-    assert_eq!(save.candidates.len(), 1);
-    assert_eq!(save.candidates[0].provider_profile, "local");
+    assert_eq!(edited(&save), [(None, "slow")]);
+    assert_eq!(save.edits[0].candidates.len(), 1);
+    assert_eq!(save.edits[0].candidates[0].provider_profile, "local");
 
     end(
         &mut screen,
-        &SettingsCommand::SaveRoute(save),
+        &SettingsCommand::SaveRouting(save),
         OperationState::Ready,
     );
     assert!(
@@ -488,17 +501,16 @@ fn a_stale_routing_save_is_rebased_onto_a_view_whose_routes_did_not_change() {
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
 
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(again) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
+    let again = typed_routing(&mut screen);
     assert_eq!(again.expected_revision, revision('c'));
-    assert_eq!(again.name, "slow");
+    assert_eq!(edited(&again), [(None, "slow")]);
 }
 
 // Given: a draft of the route `fast` (a candidate added), and a draft of a new route
 // When: the file changes elsewhere, in `fast` itself
-// Then: `fast` is flagged as changed elsewhere and Save sends nothing for it, while Discard
-//       takes the saved route; the new route stays a draft, and saves
+// Then: `fast` is flagged as changed elsewhere and Save sends nothing at all, not even the new
+//       route; Discard takes the saved routes for both, and a route added afterwards saves at
+//       the new revision
 #[test]
 fn a_route_changed_elsewhere_under_unsaved_edits_is_not_saved_over() {
     let mut screen = loaded_with(DOCUMENT, None);
@@ -515,13 +527,13 @@ fn a_route_changed_elsewhere_under_unsaved_edits_is_not_saved_over() {
 
     click(&mut screen, "Discard");
     assert!(screen.query_by_label("Changed elsewhere").is_none());
-    open_route(&mut screen, "slow");
+    assert!(screen.query_by_label("Route slow").is_none());
+    assert!(screen.query_by_label_contains("unsaved").is_none());
+    add_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
+    let save = typed_routing(&mut screen);
     assert_eq!(save.expected_revision, revision('c'));
-    assert_eq!(save.name, "slow");
+    assert_eq!(edited(&save), [(None, "slow")]);
 }
 
 /// The view in which \`fast\` was changed elsewhere: its candidate names a model.
@@ -541,42 +553,330 @@ fn save_takes_the_name_still_being_typed() {
     click(&mut screen, "Add route");
     type_into(&mut screen, "Logical model name", "typed-name");
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
-    assert_eq!(save.name, "typed-name");
+    let save = typed_routing(&mut screen);
+    assert_eq!(edited(&save), [(None, "typed-name")]);
 }
 
-// Given: edits of the saved route `fast` and of a new route, and `fast` changed elsewhere
-// When: the new route is saved and its end seen, then `fast` is opened and Save is pressed
-// Then: `fast` is still flagged as changed elsewhere and sends nothing, so the newer file is
-//       not overwritten with the old draft; only Discard resolves it
+/// The profile of `bindings_view` with the routes `slow` and `spare` besides `fast`.
+fn routes_view(letter: char) -> BindingSettingsView {
+    let mut view = bindings_view(letter);
+    view.routes.push(slow_route());
+    view.routes.push(view_route(
+        "spare",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    view
+}
+
+/// The count the footer shows of the routes with unsaved edits.
+fn unsaved_label(count: usize) -> String {
+    let routes = if count == 1 { "route" } else { "routes" };
+    format!("● {count} {routes} unsaved")
+}
+
+fn routing_model<'a>(
+    screen: &'a mut Harness<'static, Screen>,
+) -> &'a crate::model::routing_settings::RoutingSettingsModel {
+    &settings(screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("the routing draft")
+        .model
+}
+
+// Given: edits of the saved routes `fast` and `slow`, the card of a clean route open, and the
+//        filter hiding both edited routes
+// When: the footer is read and Save is pressed
+// Then: the footer counts two routes, and one command carries both edits, whichever card is open
+//       and whatever the filter shows
 #[test]
-fn saving_another_route_does_not_clear_a_conflict() {
+fn save_sends_every_unsaved_route_whatever_is_open_or_shown() {
     let mut screen = loaded_with(DOCUMENT, None);
-    open_modal(&mut screen, "Routing");
-    add_route(&mut screen, "slow");
+    open_with(&mut screen, "Routing", routes_view('a'));
     open_route(&mut screen, "fast");
+    click(&mut screen, "Add candidate");
+    open_route(&mut screen, "slow");
+    click(&mut screen, "Add candidate");
+    open_route(&mut screen, "spare");
+    type_into(&mut screen, "Filter routes", "spare");
+    assert!(screen.query_by_label("Route fast").is_none());
+    assert!(screen.query_by_label("Route slow").is_none());
+    screen.get_by_label(&unsaved_label(2));
+    assert!(!disabled(&screen, "Save routing"));
+    assert!(!disabled(&screen, "Discard"));
+
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(save.expected_revision, revision('a'));
+    assert_eq!(
+        edited(&save),
+        [(Some("fast"), "fast"), (Some("slow"), "slow")]
+    );
+    assert!(save.edits.iter().all(|edit| edit.candidates.len() == 2));
+}
+
+// Given: the saved route `fast` with a new name typed but not accepted, and with a candidate added
+// When: another route's card is opened and Save is pressed
+// Then: the route counts once, and the name still in the field is the one saved, for the route
+//       the field belongs to rather than the one that is open
+#[test]
+fn the_name_in_the_open_field_is_saved_for_its_own_route_and_counted_once() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Add candidate");
+    click(&mut screen, "Rename route fast");
+    type_into(&mut screen, "Logical model name", "quick");
+    screen.get_by_label(&unsaved_label(1));
+    open_route(&mut screen, "slow");
+    screen.get_by_label(&unsaved_label(1));
+
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(edited(&save), [(Some("fast"), "quick")]);
+    assert_eq!(save.edits[0].candidates.len(), 2);
+}
+
+// Given: a valid edit of one route, and a new route whose name clashes with a saved route
+// When: Save is pressed
+// Then: the reason names the route, nothing is sent, and both edits stay as drafts
+#[test]
+fn one_route_that_cannot_be_saved_stops_the_save_and_keeps_every_draft() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    open_route(&mut screen, "slow");
+    click(&mut screen, "Add candidate");
+    click(&mut screen, "Add route");
+    type_into(&mut screen, "Logical model name", "fast");
+    click(&mut screen, "Save routing");
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label_contains("unique logical model name");
+    screen.get_by_label_contains("route 'new-route'");
+    screen.get_by_label(&unsaved_label(2));
+    assert_eq!(routing_model(&mut screen).routes["slow"].len(), 2);
+}
+
+// Given: edits of `fast` and `slow`, and `fast` changed elsewhere while its card is hidden by
+//        the filter
+// When: a clean route is opened and Save is pressed, then Discard
+// Then: nothing is sent at all, not even for the route that was not touched elsewhere; Discard
+//       takes the saved routes for both, with the file's version of `fast`
+#[test]
+fn a_conflict_in_a_hidden_route_stops_the_whole_save_until_everything_is_discarded() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Add candidate");
+    open_route(&mut screen, "slow");
     click(&mut screen, "Add candidate");
     snapshot_changed(&mut screen, 'c');
     answer_snapshot(&mut screen, 'c', DOCUMENT);
-    answer_view(&mut screen, fast_with_a_model('c'));
-    screen.get_by_label("Changed elsewhere");
-
-    open_route(&mut screen, "slow");
-    click(&mut screen, "Save routing");
-    let slow = typed_save(&mut screen);
-    end(&mut screen, &slow, OperationState::Ready);
-    let mut written = fast_with_a_model('e');
-    written.routes.push(slow_route());
-    answer_view(&mut screen, written);
-
-    open_route(&mut screen, "fast");
-    screen.get_by_label("Changed elsewhere");
+    let mut elsewhere = routes_view('c');
+    elsewhere.routes[0].candidates[0].model = Some("m".into());
+    answer_view(&mut screen, elsewhere);
+    type_into(&mut screen, "Filter routes", "spare");
+    open_route(&mut screen, "spare");
+    assert!(screen.query_by_label("Route fast").is_none());
+    screen.get_by_label(&unsaved_label(2));
+    assert!(disabled(&screen, "Save routing"));
     click(&mut screen, "Save routing");
     assert!(asked(&mut screen).is_empty());
+
     click(&mut screen, "Discard");
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label_contains("unsaved").is_none());
+    let model = routing_model(&mut screen);
+    assert!(model.dirty_routes().is_empty() && model.conflicted.is_empty());
+    assert_eq!(model.routes["fast"].len(), 1);
+    assert_eq!(model.routes["fast"][0].model.as_deref(), Some("m"));
+    assert_eq!(model.routes["slow"].len(), 1);
+}
+
+// Given: edits of `fast` and a new route, and another route changed elsewhere
+// When: the file's routes arrive
+// Then: no draft is flagged, the untouched route follows the file, and Save sends both edits at the
+//       new revision
+#[test]
+fn a_change_to_an_unrelated_route_rebases_every_draft() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Add candidate");
+    add_route(&mut screen, "extra");
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    let mut elsewhere = routes_view('c');
+    elsewhere.routes[1].candidates[0].model = Some("m".into());
+    answer_view(&mut screen, elsewhere);
     assert!(screen.query_by_label("Changed elsewhere").is_none());
+    screen.get_by_label(&unsaved_label(2));
+    assert_eq!(
+        routing_model(&mut screen).routes["slow"][0]
+            .model
+            .as_deref(),
+        Some("m")
+    );
+
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(save.expected_revision, revision('c'));
+    assert_eq!(edited(&save), [(Some("fast"), "fast"), (None, "extra")]);
+}
+
+// Given: the saved route `fast` with a new name typed but not accepted, and nothing else edited
+// When: the file changes `fast`, or removes it, elsewhere
+// Then: the route is flagged as changed elsewhere (it is not taken as clean), and Save sends
+//       nothing
+#[test]
+fn a_route_with_only_a_typed_name_is_flagged_when_the_file_changes_it() {
+    let changed = |letter| {
+        let mut view = routes_view(letter);
+        view.routes[0].candidates[0].model = Some("m".into());
+        view
+    };
+    let removed = |letter| {
+        let mut view = routes_view(letter);
+        view.routes.remove(0);
+        view
+    };
+    for elsewhere in [changed('c'), removed('c')] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_with(&mut screen, "Routing", routes_view('a'));
+        open_route(&mut screen, "fast");
+        click(&mut screen, "Rename route fast");
+        type_into(&mut screen, "Logical model name", "quick");
+        snapshot_changed(&mut screen, 'c');
+        answer_snapshot(&mut screen, 'c', DOCUMENT);
+        answer_view(&mut screen, elsewhere);
+        screen.get_by_label("Changed elsewhere");
+        screen.get_by_label(&unsaved_label(1));
+        assert!(disabled(&screen, "Save routing"));
+        click(&mut screen, "Save routing");
+        assert!(asked(&mut screen).is_empty());
+    }
+}
+
+// Given: edits of two saved routes, a new route and a name typed for a fourth, and an edit of a
+//        role
+// When: Discard is pressed
+// Then: nothing is sent, every route is back as saved (the new one is gone, the name field is
+//       closed) and the role's edit is not touched
+#[test]
+fn discard_puts_back_every_route_and_leaves_the_roles_alone() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Add candidate");
+    open_route(&mut screen, "slow");
+    click(&mut screen, "Add candidate");
+    add_route(&mut screen, "extra");
+    open_route(&mut screen, "spare");
+    click(&mut screen, "Rename route spare");
+    type_into(&mut screen, "Logical model name", "spared");
+    {
+        let modal = settings(&mut screen).modal.as_mut().expect("the modal");
+        let roles = modal.roles.as_mut().expect("the roles draft");
+        parts_mut(&mut roles.model.agents, "orchestrator").0.models =
+            vec![DraftChain::route("slow")];
+    }
+    screen.get_by_label(&unsaved_label(4));
+
+    click(&mut screen, "Discard");
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label_contains("route unsaved").is_none());
+    assert!(screen.query_by_label_contains("routes unsaved").is_none());
+    assert!(
+        screen
+            .query_by_role_and_label(Role::TextInput, "Logical model name")
+            .is_none(),
+        "the open name field is closed"
+    );
+    assert!(screen.query_by_label("Route extra").is_none());
+    let model = routing_model(&mut screen);
+    let names: Vec<_> = model.routes.keys().map(String::as_str).collect();
+    assert_eq!(names, ["fast", "slow", "spare"]);
+    assert!(
+        model
+            .routes
+            .values()
+            .all(|candidates| candidates.len() == 1)
+    );
+    assert!(model.dirty_routes().is_empty() && model.route_name_edits.is_empty());
+    let modal = settings(&mut screen).modal.as_ref().unwrap();
+    assert!(
+        !modal.roles.as_ref().unwrap().model.dirty_roles().is_empty(),
+        "the role's edit stays"
+    );
+}
+
+// Given: two routes saved in one command
+// When: the save ends and the view that follows is of another revision than the write
+// Then: neither route is taken as saved: both stay unsaved under the unconfirmed notice, and
+//       Save is off while Discard is not
+#[test]
+fn a_view_of_another_revision_confirms_none_of_the_saved_routes() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "first");
+    add_route(&mut screen, "second");
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRouting(save),
+        OperationState::Ready,
+    );
+    let mut later = bindings_view('f');
+    for name in ["first", "second"] {
+        later.routes.push(view_route(
+            name,
+            vec![candidate("local", None, ModelKind::Chat)],
+        ));
+    }
+    answer_view(&mut screen, later);
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label(&unsaved_label(2));
+    assert!(disabled(&screen, "Save routing"));
+    assert!(!disabled(&screen, "Discard"));
+}
+
+// Given: `fast` and `slow` both renamed, and an Agent Roles draft naming each of them
+// When: the two renames are saved in one command and the view that holds the write arrives
+// Then: the role draft's references follow both renames, once
+#[test]
+fn two_renames_saved_together_move_the_role_draft_references() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    {
+        let modal = settings(&mut screen).modal.as_mut().expect("the modal");
+        let roles = modal.roles.as_mut().expect("the roles draft");
+        parts_mut(&mut roles.model.agents, "orchestrator").0.models =
+            vec![DraftChain::route("fast")];
+        parts_mut(&mut roles.model.agents, "worker").0.models = vec![DraftChain::route("slow")];
+    }
+    for (route, name) in [("fast", "faster"), ("slow", "slower")] {
+        open_route(&mut screen, route);
+        click(&mut screen, &format!("Rename route {route}"));
+        type_into(&mut screen, "Logical model name", name);
+        click(&mut screen, "Accept name");
+    }
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(
+        edited(&save),
+        [(Some("fast"), "faster"), (Some("slow"), "slower")]
+    );
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRouting(save),
+        OperationState::Ready,
+    );
+    let mut written = routes_view('e');
+    written.routes[0].name = "faster".into();
+    written.routes[1].name = "slower".into();
+    answer_view(&mut screen, written);
+    screen.get_by_label("2 routes saved. Reload models to apply them.");
+    let modal = settings(&mut screen).modal.as_mut().expect("the modal");
+    let roles = modal.roles.as_mut().expect("the roles draft");
+    let route_of = |agents: &mut _, role| parts_mut(agents, role).0.models[0].route.clone();
+    assert_eq!(route_of(&mut roles.model.agents, "orchestrator"), "faster");
+    assert_eq!(route_of(&mut roles.model.agents, "worker"), "slower");
 }
 
 // Given: edits of two roles, and the Orchestrator changed elsewhere
@@ -626,12 +926,12 @@ fn a_name_typed_for_a_saved_route_is_an_unsaved_edit() {
     assert!(!disabled(&screen, "Profile menu"));
     click(&mut screen, "Rename route fast");
     type_into(&mut screen, "Logical model name", "quick");
-    screen.get_by_label_contains("Unsaved changes: fast");
+    screen.get_by_label("● 1 route unsaved");
     assert!(disabled(&screen, "Profile menu"));
 
     click(&mut screen, "Discard");
     assert!(!disabled(&screen, "Profile menu"));
-    assert!(screen.query_by_label_contains("Unsaved changes").is_none());
+    assert!(screen.query_by_label_contains("unsaved").is_none());
     assert!(asked(&mut screen).is_empty());
 }
 
@@ -651,40 +951,47 @@ fn the_route_added_last_is_listed_first() {
     assert!(top(&screen, "first") < top(&screen, "fast"));
 }
 
-// Given: unsaved drafts of two routes
-// When: the first is saved and its end seen
-// Then: the second is still unsaved, is not in conflict, and saves at the revision the first
-//       wrote
+// Given: unsaved drafts of two routes, and the card of neither open
+// When: Save is pressed, and the save ends
+// Then: one command carries both routes; until the view that holds the write is in, nothing
+//       can be saved or discarded and both still show as unsaved; that view settles both at
+//       once, and the notice says that two routes were saved
 #[test]
-fn saving_one_route_leaves_the_other_draft_saveable() {
+fn one_save_sends_every_unsaved_route_and_settles_them_together() {
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Routing");
     add_route(&mut screen, "first");
     add_route(&mut screen, "second");
-    open_route(&mut screen, "first");
-    click(&mut screen, "Save routing");
-    let first = typed_save(&mut screen);
-    let SettingsCommand::SaveRoute(sent) = &first else {
-        panic!("a route save was expected");
-    };
-    assert_eq!(sent.name, "first");
-    end(&mut screen, &first, OperationState::Ready);
+    screen.get_by_label("● 2 routes unsaved");
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(save.expected_revision, revision('a'));
+    assert_eq!(edited(&save), [(None, "first"), (None, "second")]);
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRouting(save),
+        OperationState::Ready,
+    );
+    screen.get_by_label("● 2 routes unsaved");
+    assert!(disabled(&screen, "Save routing"));
+    assert!(disabled(&screen, "Discard"));
     let mut written = bindings_view('e');
-    written.routes.push(view_route(
-        "first",
-        vec![candidate("local", None, ModelKind::Chat)],
-    ));
+    for name in ["first", "second"] {
+        written.routes.push(view_route(
+            name,
+            vec![candidate("local", None, ModelKind::Chat)],
+        ));
+    }
     answer_view(&mut screen, written);
-    screen.get_by_label("● 1 other route unsaved");
+    screen.get_by_label("2 routes saved. Reload models to apply them.");
+    assert!(screen.query_by_label_contains("unsaved").is_none());
     assert!(screen.query_by_label("Changed elsewhere").is_none());
+    assert!(disabled(&screen, "Save routing"));
+}
 
-    open_route(&mut screen, "second");
-    click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(second) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
-    assert_eq!(second.expected_revision, revision('e'));
-    assert_eq!(second.name, "second");
+/// Presses `label` and returns the one routing save it sent.
+fn typed_routing_after_click(screen: &mut Harness<'static, Screen>, label: &str) -> SaveRouting {
+    click(screen, label);
+    typed_routing(screen)
 }
 
 // Given: the Agent roles tab
@@ -832,11 +1139,11 @@ fn create_route_opens_routing_and_returns_to_agent_roles_after_the_save() {
     );
     click(&mut screen, "Save routing");
     let save = typed_save(&mut screen);
-    let SettingsCommand::SaveRoute(sent) = &save else {
-        panic!("a route save was expected");
+    let SettingsCommand::SaveRouting(sent) = &save else {
+        panic!("a routing save was expected");
     };
     assert_eq!(sent.expected_revision, revision('a'));
-    assert_eq!(sent.name, "orchestrator");
+    assert_eq!(edited(sent), [(None, "orchestrator")]);
     end(&mut screen, &save, OperationState::Ready);
     let mut written = bindings_view('e');
     written.routes.push(view_route(
@@ -881,11 +1188,9 @@ fn a_stale_refusal_releases_the_deferred_view() {
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
 
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(again) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
+    let again = typed_routing(&mut screen);
     assert_eq!(again.expected_revision, revision('c'));
-    assert_eq!(again.name, "slow");
+    assert_eq!(edited(&again), [(None, "slow")]);
 }
 
 fn settings<'a>(screen: &'a mut Harness<'static, Screen>) -> &'a mut SettingsFeature {
@@ -922,11 +1227,10 @@ fn a_rename_seen_in_the_view_before_its_own_save_ends_leaves_agent_roles_saveabl
     let (early, _) = view_query(&asked(&mut screen)).expect("a read is already in flight");
     click(&mut screen, "Save routing");
     let save = typed_save(&mut screen);
-    let SettingsCommand::SaveRoute(sent) = &save else {
-        panic!("a route save was expected");
+    let SettingsCommand::SaveRouting(sent) = &save else {
+        panic!("a routing save was expected");
     };
-    assert_eq!(sent.original_name.as_deref(), Some("fast"));
-    assert_eq!(sent.name, "faster");
+    assert_eq!(edited(sent), [(Some("fast"), "faster")]);
 
     let renamed = || {
         let mut view = bindings_view('e');
@@ -1005,7 +1309,7 @@ fn a_refused_route_deletion_keeps_the_route_and_the_other_drafts() {
     screen.get_by_label_contains("unknown route 'fast' in agents.explorer");
     screen.get_by_label("Route fast");
     screen.get_by_label("Route slow");
-    screen.get_by_label_contains("other route");
+    screen.get_by_label("● 1 route unsaved");
     assert!(
         asked(&mut screen)
             .iter()
@@ -1013,11 +1317,8 @@ fn a_refused_route_deletion_keeps_the_route_and_the_other_drafts() {
         "only the snapshot is read again"
     );
     // The refusal changed nothing: the draft can still be saved at the same revision.
-    open_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
+    let save = typed_routing(&mut screen);
     assert_eq!(save.expected_revision, revision('a'));
 }
 
@@ -1049,9 +1350,7 @@ fn switching_the_profile_waits_for_its_view_and_names_it_in_commands() {
     assert!(!disabled(&screen, "Profile menu"));
     add_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
+    let save = typed_routing(&mut screen);
     assert_eq!(save.profile, "night");
 }
 
@@ -1216,7 +1515,7 @@ fn closing_a_dirty_modal_asks_first_and_discarding_sends_nothing() {
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Routing");
     add_route(&mut screen, "slow");
-    screen.get_by_label("● Unsaved changes: slow");
+    screen.get_by_label("● 1 route unsaved");
 
     screen.get_by_label("Close").click();
     screen.run();
@@ -1229,7 +1528,7 @@ fn closing_a_dirty_modal_asks_first_and_discarding_sends_nothing() {
             .query_by_label("Discard unsaved changes and close?")
             .is_none()
     );
-    screen.get_by_label("● Unsaved changes: slow");
+    screen.get_by_label("● 1 route unsaved");
 
     screen.key_press(egui::Key::Escape);
     screen.run();
@@ -1397,7 +1696,7 @@ fn a_route_overwritten_before_its_view_arrived_is_not_taken_as_saved() {
         vec![candidate("local", Some("m"), ModelKind::Chat)],
     ));
     answer_view(&mut screen, elsewhere);
-    screen.get_by_label("● Unsaved changes: slow");
+    screen.get_by_label("● 1 route unsaved");
     let routing = settings(&mut screen)
         .modal
         .as_ref()
@@ -1430,7 +1729,7 @@ fn identical_candidates_at_another_revision_do_not_confirm_a_save() {
     ));
     answer_view(&mut screen, later.clone());
     screen.get_by_label(UNCONFIRMED);
-    screen.get_by_label("● Unsaved changes: new-route");
+    screen.get_by_label("● 1 route unsaved");
     assert!(!disabled(&screen, "Discard"));
 
     later.revision = revision('b');
@@ -1441,7 +1740,7 @@ fn identical_candidates_at_another_revision_do_not_confirm_a_save() {
     reread_settings(&mut screen);
     answer_view(&mut screen, later);
     assert!(screen.query_by_label(UNCONFIRMED).is_none());
-    screen.get_by_label("● Unsaved changes: new-route");
+    screen.get_by_label("● 1 route unsaved");
     let model = &settings(&mut screen)
         .modal
         .as_ref()
@@ -1556,12 +1855,13 @@ fn unconfirmed_drafts_can_each_be_selected_and_discarded_if_the_profile_disappea
 
         click(&mut screen, "Discard");
         if tab == "Routing" {
-            open_route(&mut screen, "first");
+            assert!(screen.query_by_label_contains("unsaved").is_none());
+            assert!(screen.query_by_label("Route first").is_none());
         } else {
             pick_role(&mut screen, "Explorer");
+            assert!(!disabled(&screen, "Discard"));
+            click(&mut screen, "Discard");
         }
-        assert!(!disabled(&screen, "Discard"));
-        click(&mut screen, "Discard");
         assert!(screen.query_by_label_contains("Unsaved").is_none());
 
         reread_settings(&mut screen);
@@ -1594,7 +1894,7 @@ fn a_confirmation_timeout_consumes_its_tag_and_a_late_matching_view_is_ignored()
     written.routes.push(slow_route());
     answer_view_at(&mut screen, tag, written);
     screen.get_by_label(UNCONFIRMED);
-    screen.get_by_label("● Unsaved changes: slow");
+    screen.get_by_label("● 1 route unsaved");
     assert!(!disabled(&screen, "Re-read settings"));
 }
 
@@ -1642,7 +1942,7 @@ fn the_first_post_ready_reply_decides_even_if_a_snapshot_arrives_while_it_is_in_
     let mut written = bindings_view('e');
     written.routes.push(slow_route());
     answer_view_at(&mut screen, early, written.clone());
-    screen.get_by_label("● Unsaved changes: slow");
+    screen.get_by_label("● 1 route unsaved");
     let sent = asked(&mut screen);
     let (after_ready, _) = view_query(&sent).expect("asked again after Ready");
     let snapshot = sent
@@ -1693,7 +1993,7 @@ fn recreating_the_old_name_does_not_confirm_a_rename_or_move_other_drafts() {
     recreated.roles[1].binding.models[0].route = "faster".into();
     answer_view(&mut screen, recreated);
     screen.get_by_label(UNCONFIRMED);
-    screen.get_by_label("● Unsaved changes: faster");
+    screen.get_by_label("● 1 route unsaved");
     let modal = settings(&mut screen).modal.as_mut().unwrap();
     let roles = modal.roles.as_mut().unwrap();
     let models = &parts_mut(&mut roles.model.agents, "orchestrator").0.models;
@@ -1804,7 +2104,7 @@ fn a_failed_or_unreadable_post_ready_reply_ends_confirmation_without_dropping_dr
         let (tag, _) = view_query(&asked(&mut screen)).unwrap();
         answer(&mut screen, tag, reply);
         screen.get_by_label(UNCONFIRMED);
-        screen.get_by_label("● Unsaved changes: slow");
+        screen.get_by_label("● 1 route unsaved");
         assert!(!disabled(&screen, "Re-read settings"));
         assert!(
             asked(&mut screen).is_empty(),
@@ -2117,7 +2417,7 @@ fn losing_the_post_ready_read_ends_confirmation_without_retry() {
     written.routes.push(slow_route());
     answer_view_at(&mut screen, lost, written);
     screen.get_by_label(UNCONFIRMED);
-    screen.get_by_label("● Unsaved changes: slow");
+    screen.get_by_label("● 1 route unsaved");
     assert!(asked(&mut screen).is_empty());
 }
 
@@ -2210,7 +2510,7 @@ fn discard_is_off_while_the_view_of_a_save_is_awaited() {
         .modal
         .as_mut()
         .unwrap()
-        .discard_selected();
+        .discard_edits();
     screen.run();
     screen.get_by_label("● Unsaved changes: Explorer");
     let mut written = bindings_view('e');
@@ -2280,11 +2580,9 @@ fn the_same_model_in_two_rows_with_other_speeds_is_saved_and_shown_again() {
     assert_eq!(speed_of(&screen, 2, "Fast"), (true, false));
 
     click(&mut screen, "Save routing");
-    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
-        panic!("a route save was expected");
-    };
-    assert_eq!(save.name, "fast");
-    let speeds: Vec<_> = save
+    let save = typed_routing(&mut screen);
+    assert_eq!(edited(&save), [(Some("fast"), "fast")]);
+    let speeds: Vec<_> = save.edits[0]
         .candidates
         .iter()
         .map(|c| (c.provider_profile.as_str(), c.model.as_deref(), c.speed))
@@ -2296,14 +2594,19 @@ fn the_same_model_in_two_rows_with_other_speeds_is_saved_and_shown_again() {
             ("local", None, ModelSpeed::Fast)
         ]
     );
-    assert!(save.candidates.iter().all(|c| c.daybreak.is_default()));
+    assert!(
+        save.edits[0]
+            .candidates
+            .iter()
+            .all(|c| c.daybreak.is_default())
+    );
 
     end(
         &mut screen,
-        &SettingsCommand::SaveRoute(save.clone()),
+        &SettingsCommand::SaveRouting(save.clone()),
         OperationState::Ready,
     );
-    let saved: Vec<RouteCandidateView> = save
+    let saved: Vec<RouteCandidateView> = save.edits[0]
         .candidates
         .iter()
         .map(|c| RouteCandidateView {

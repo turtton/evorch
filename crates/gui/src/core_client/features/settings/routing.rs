@@ -1,6 +1,6 @@
 //! The Routing section of Model Settings: a pinned bar (filter, Add route), then one card per
 //! route. A card says on its closed row what it holds (its candidates), who uses it and what
-//! is wrong with it; the one open card is the route Save and Discard are for.
+//! is wrong with it. Save and Discard are for every route with unsaved edits, open or not.
 
 use super::rows::{
     chip, click_row, error_chip, muted_chip, named_combo, named_row, route_chip, warning_chip,
@@ -62,6 +62,12 @@ impl RoutingUi {
             .map_err(|error| error.to_string())?;
         self.renaming = None;
         Ok(())
+    }
+
+    /// The route whose name field is open (typed or not): the key a save takes the name
+    /// from, whichever route's card is open.
+    pub(super) fn renaming_key(&self) -> Option<&str> {
+        self.renaming.as_deref()
     }
 
     /// The route whose name field holds a name other than the route's own: an edit that is not
@@ -1214,7 +1220,7 @@ mod attribute_tests {
         assert!(!present(&harness, "Duplicate candidate 1"));
     }
 
-    /// The candidates the route would be saved with (what Save routing sends as `SaveRoute`).
+    /// The candidates the route would be saved with (what Save routing sends as a `RouteEdit`).
     fn saved(
         harness: &Harness<'static, Routing>,
     ) -> Vec<(Option<String>, ModelSpeed, DaybreakAccess)> {
@@ -1312,5 +1318,213 @@ mod attribute_tests {
             saved(&harness),
             vec![(None, ModelSpeed::Standard, DaybreakAccess::Blue)]
         );
+    }
+
+    /// The route `sol` over a profile named `turbo` of `kind` whose adapter sends a service tier
+    /// (fast, no catalog), with the models `plain`, `plain-speed` (its name suggests speed) and
+    /// `speedy`. The model list, when read, says `speedy` supports fast, `plain` does not, and
+    /// nothing of `plain-speed`.
+    fn tier_screen(
+        kind: ProviderKind,
+        default_model: &str,
+        candidates: Vec<RouteCandidateView>,
+        listed: bool,
+    ) -> Harness<'static, Routing> {
+        let mut turbo = provider(
+            "turbo",
+            kind,
+            default_model,
+            &[
+                ("plain", ModelKind::Chat),
+                ("plain-speed", ModelKind::Chat),
+                ("speedy", ModelKind::Chat),
+            ],
+            false,
+        );
+        turbo.attributes = AttributeReach {
+            fast: true,
+            catalog: false,
+        };
+        let mut model = RoutingSettingsModel::seed_from_view(&view(
+            vec![turbo],
+            vec![route("sol", candidates)],
+            vec![role("worker", &["sol"])],
+        ));
+        model.selected = Some("sol".into());
+        let details = if listed {
+            [(
+                "turbo".to_owned(),
+                vec![
+                    caps("speedy", [Supported, Unsupported, Unsupported, Unsupported]),
+                    caps("plain", [Unsupported; 4]),
+                    caps(
+                        "plain-speed",
+                        [
+                            CapabilityState::Unknown,
+                            Unsupported,
+                            Unsupported,
+                            Unsupported,
+                        ],
+                    ),
+                ],
+            )]
+            .into()
+        } else {
+            ModelDetails::new()
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1100.0, 700.0))
+            .build_ui_state(
+                |ui, state: &mut Routing| {
+                    let _ = routing_body(
+                        ui,
+                        &mut state.model,
+                        &mut state.ui,
+                        600.0,
+                        &state.details,
+                        true,
+                    );
+                },
+                Routing {
+                    model,
+                    ui: RoutingUi::default(),
+                    details,
+                },
+            );
+        harness.run_steps(3);
+        harness
+    }
+
+    const TIER_KINDS: [ProviderKind; 2] = [ProviderKind::Neuralwatt, ProviderKind::OpencodeGo];
+
+    // Given: a Neuralwatt or OpenCode Go profile under another name than its type, whose adapter
+    //        can send Fast, with a model list that is read, not read, silent or negative about a
+    //        model (one named like a speed variant included), by default and by override
+    // Then: a Standard row offers no Fast (the speed row is not drawn) unless the model's own
+    //       list entry supports it: the profile's name, the model's name and the adapter alone
+    //       establish nothing
+    #[test]
+    fn fast_is_offered_for_neuralwatt_and_opencode_go_only_when_the_model_supports_it() {
+        for kind in TIER_KINDS {
+            for (default_model, model, listed, offered) in [
+                ("plain", None, true, false),
+                ("plain", Some("plain"), true, false),
+                ("plain", Some("plain-speed"), true, false),
+                ("plain", Some("speedy"), false, false),
+                ("plain", Some("speedy"), true, true),
+                ("speedy", None, true, true),
+                ("speedy", None, false, false),
+                ("speedy", Some("plain"), true, false),
+            ] {
+                let mut harness = tier_screen(
+                    kind,
+                    default_model,
+                    vec![RouteCandidateView {
+                        model: model.map(Into::into),
+                        ..candidate("turbo", None, ModelKind::Chat)
+                    }],
+                    listed,
+                );
+                let case = format!("{kind:?} {default_model} {model:?} listed={listed}");
+                assert_eq!(
+                    present(&harness, "sol candidate 1 speed Fast"),
+                    offered,
+                    "{case}"
+                );
+                assert_eq!(
+                    present(&harness, "sol candidate 1 speed Standard"),
+                    offered,
+                    "{case}"
+                );
+                if offered {
+                    capture(&mut harness, &format!("routing_fast_offered_{kind:?}"));
+                    assert_eq!(
+                        segment(&harness, 1, "speed", "Fast"),
+                        (false, false),
+                        "{case}"
+                    );
+                } else {
+                    capture(&mut harness, &format!("routing_fast_hidden_{kind:?}"));
+                }
+            }
+        }
+    }
+
+    // Given: a saved Fast row on a model of these profiles that the list does not support
+    // Then: opening the route keeps Fast, shown with its reason, and does not edit the draft;
+    //       choosing Standard works, after which Fast cannot be chosen again
+    #[test]
+    fn a_saved_fast_on_these_profiles_is_kept_and_can_only_be_given_up() {
+        for kind in TIER_KINDS {
+            for model in ["plain", "plain-speed"] {
+                let mut harness = tier_screen(
+                    kind,
+                    "plain",
+                    vec![RouteCandidateView {
+                        speed: ModelSpeed::Fast,
+                        ..candidate("turbo", Some(model), ModelKind::Chat)
+                    }],
+                    true,
+                );
+                capture(&mut harness, &format!("routing_fast_saved_{kind:?}"));
+                assert_eq!(segment(&harness, 1, "speed", "Fast"), (true, false));
+                assert_eq!(segment(&harness, 1, "speed", "Standard"), (false, false));
+                assert!(!harness.state().model.route_is_dirty("sol"));
+
+                harness
+                    .get_by_label("sol candidate 1 speed Standard")
+                    .click();
+                harness.run_steps(3);
+                assert_eq!(
+                    harness.state().model.routes["sol"][0].speed,
+                    ModelSpeed::Standard
+                );
+                assert!(!present(&harness, "sol candidate 1 speed Fast"));
+                assert!(!present(&harness, "sol candidate 1 speed Standard"));
+            }
+        }
+    }
+
+    // Given: a saved Fast row on a model these profiles' list supports
+    // When: the row is copied, then given a model the list does not support (or the copy's profile
+    //       is changed), with the values kept by `keep_offered_attributes`
+    // Then: the copy of the supported model keeps Fast; a row given another model does not
+    //       carry Fast over to it
+    #[test]
+    fn fast_is_not_carried_to_a_model_that_does_not_support_it() {
+        for kind in TIER_KINDS {
+            let mut harness = tier_screen(
+                kind,
+                "plain",
+                vec![RouteCandidateView {
+                    speed: ModelSpeed::Fast,
+                    ..candidate("turbo", Some("speedy"), ModelKind::Chat)
+                }],
+                true,
+            );
+            let details = harness.state().details.clone();
+            let model = &mut harness.state_mut().model;
+            model.duplicate_candidate("sol", 0);
+            model.keep_offered_attributes("sol", 1, &details);
+            let speeds = |model: &RoutingSettingsModel| {
+                model.routes["sol"]
+                    .iter()
+                    .map(|candidate| candidate.speed)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                speeds(model),
+                [ModelSpeed::Fast, ModelSpeed::Fast],
+                "{kind:?}"
+            );
+
+            model.routes.get_mut("sol").unwrap()[1].model = Some("plain".into());
+            model.keep_offered_attributes("sol", 1, &details);
+            assert_eq!(
+                speeds(model),
+                [ModelSpeed::Fast, ModelSpeed::Standard],
+                "{kind:?}"
+            );
+        }
     }
 }

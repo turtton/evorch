@@ -1,11 +1,13 @@
 //! The Routing and Agent Roles sections of Model Settings: drafts seeded from the core's view of
-//! one role profile, saved one route or one role at a time with a typed command that quotes the
-//! revision the draft was made from.
+//! one role profile, saved with a typed command that quotes the revision the draft was made
+//! from: every unsaved route of the profile in one command (all are saved, or none), one role
+//! at a time for Agent Roles.
 //!
-//! The screen reads no file and parses no TOML. A save sends only the selected route (a rename
-//! included: the core moves the bindings that name it) or the selected role: the edits of the
-//! others stay drafts, neither saved nor discarded. While a save is pending, no view is adopted.
-//! Only the first read asked after Ready can confirm the save, and only by matching its revision.
+//! The screen reads no file and parses no TOML. A routing save sends every route with unsaved
+//! edits, whichever card is open or shown (a rename included: the core moves the bindings that
+//! name it); an Agent Roles save sends the selected role, and the edits of the other roles stay
+//! drafts, neither saved nor discarded. While a save is pending, no view is adopted. Only the
+//! first read asked after Ready can confirm the save, and only by matching its revision.
 //! Otherwise the user must read the current settings to review what was saved before saving again.
 use super::roles::{RolesAction, RolesUi, roles_body};
 use super::routing::{RouteAction, RoutingUi, routing_body};
@@ -21,7 +23,7 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::settings::{
         BindingSettingsView, BindingValue, CategoryBinding, CreateRoleProfile, DeleteRoleProfile,
-        DeleteRoute, RouteCandidate, SaveRoleBinding, SaveRoute, SettingsCommand, SettingsProblem,
+        DeleteRoute, RouteEdit, SaveRoleBinding, SaveRouting, SettingsCommand, SettingsProblem,
         SettingsRevision, SettingsSnapshot,
     },
 };
@@ -37,15 +39,20 @@ pub(super) struct Seeded<M> {
     pub bindings: Bindings,
 }
 
+/// A route of a routing save: saved under `name`, which it had as `key` in the draft.
+/// `moved_refs`: it was a saved route renamed, so the file's bindings that named it were
+/// renamed with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedRoute {
+    pub key: String,
+    pub name: String,
+    pub moved_refs: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ModalJob {
-    /// A route saved under `name`, which it had as `key` in the draft. `moved_refs`: it was a
-    /// saved route renamed, so the file's bindings that named it were renamed with it.
-    Route {
-        key: String,
-        name: String,
-        moved_refs: bool,
-    },
+    /// Every route with unsaved edits, saved in one write.
+    Routes(Vec<SavedRoute>),
     RouteDeleted(String),
     /// The role at this address in the settings file.
     Role(&'static str),
@@ -56,9 +63,13 @@ pub(super) enum ModalJob {
 impl ModalJob {
     pub(super) fn notice(&self) -> String {
         match self {
-            Self::Route { name, .. } => {
-                format!("Route '{name}' saved. Reload models to apply it.")
-            }
+            Self::Routes(routes) => match routes.as_slice() {
+                [route] => format!("Route '{}' saved. Reload models to apply it.", route.name),
+                routes => format!(
+                    "{} routes saved. Reload models to apply them.",
+                    routes.len()
+                ),
+            },
             Self::RouteDeleted(name) => {
                 format!("Route '{name}' deleted. Reload models to apply it.")
             }
@@ -82,11 +93,9 @@ impl ModalJob {
 /// What a save asks of the core, before it has an operation id.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ModalCommand {
-    SaveRoute {
+    SaveRouting {
         profile: String,
-        original_name: Option<String>,
-        name: String,
-        candidates: Vec<RouteCandidate>,
+        edits: Vec<RouteEdit>,
     },
     DeleteRoute {
         profile: String,
@@ -118,19 +127,14 @@ impl ModalSave {
     pub(super) fn command(&self, operation_id: OperationId) -> SettingsCommand {
         let expected_revision = self.expected_revision.clone();
         match self.command.clone() {
-            ModalCommand::SaveRoute {
-                profile,
-                original_name,
-                name,
-                candidates,
-            } => SettingsCommand::SaveRoute(SaveRoute {
-                operation_id,
-                expected_revision,
-                profile,
-                original_name,
-                name,
-                candidates,
-            }),
+            ModalCommand::SaveRouting { profile, edits } => {
+                SettingsCommand::SaveRouting(SaveRouting {
+                    operation_id,
+                    expected_revision,
+                    profile,
+                    edits,
+                })
+            }
             ModalCommand::DeleteRoute { profile, name } => {
                 SettingsCommand::DeleteRoute(DeleteRoute {
                     operation_id,
@@ -288,14 +292,27 @@ impl Modal {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.routing
-            .as_ref()
-            .is_some_and(|routing| !routing.model.dirty_routes().is_empty())
-            || self.routing_ui.typed_rename().is_some()
+        !self.unsaved_routes().is_empty()
             || self
                 .roles
                 .as_ref()
                 .is_some_and(|roles| !roles.model.dirty_roles().is_empty())
+    }
+
+    /// The routes with unsaved edits, wherever their cards are and whatever the filter shows: the
+    /// routes that differ from the saved ones, and the route whose name field holds a name not yet
+    /// accepted (an edit that is not in the draft until it is). Each is listed once.
+    fn unsaved_routes(&self) -> Vec<String> {
+        let Some(routing) = &self.routing else {
+            return Vec::new();
+        };
+        let mut keys = routing.model.dirty_routes();
+        if let Some(key) = self.routing_ui.typed_rename()
+            && !keys.iter().any(|name| name == key)
+        {
+            keys.push(key.to_owned());
+        }
+        keys
     }
 
     /// Whether the view that follows a save or a profile change is still awaited.
@@ -441,7 +458,14 @@ impl Modal {
 
     fn retain_unconfirmed(&mut self, job: &ModalJob) {
         match job {
-            ModalJob::Route { key, .. } | ModalJob::RouteDeleted(key) => {
+            ModalJob::Routes(saved) => {
+                if let Some(routing) = &mut self.routing {
+                    for route in saved {
+                        routing.model.retain_unconfirmed(&route.key);
+                    }
+                }
+            }
+            ModalJob::RouteDeleted(key) => {
                 if let Some(routing) = &mut self.routing {
                     routing.model.retain_unconfirmed(key);
                 }
@@ -652,7 +676,7 @@ impl Modal {
     pub(super) fn stale(&mut self, save: &ModalSave) {
         let quoted = |held: &Bindings| held.revision() == &save.expected_revision;
         match &save.job {
-            ModalJob::Route { .. } | ModalJob::RouteDeleted(_) => {
+            ModalJob::Routes(_) | ModalJob::RouteDeleted(_) => {
                 if let Some(routing) = &mut self.routing
                     && quoted(&routing.bindings)
                 {
@@ -678,7 +702,7 @@ impl Modal {
         match job {
             ModalJob::Created(name) => self.reseed_to = Some(query_profile(name)),
             ModalJob::Deleted(_) => self.reseed_to = Some(None),
-            ModalJob::Route { .. } | ModalJob::RouteDeleted(_) | ModalJob::Role(_) => {}
+            ModalJob::Routes(_) | ModalJob::RouteDeleted(_) | ModalJob::Role(_) => {}
         }
         self.awaiting = Some(Awaiting {
             job: job.clone(),
@@ -690,26 +714,24 @@ impl Modal {
     fn adopt(&mut self, job: Option<&ModalJob>, bindings: Bindings) {
         let mut renames = BTreeMap::new();
         if let Some(routing) = &mut self.routing {
-            let saved = match job {
-                Some(ModalJob::Route {
-                    key,
-                    name,
-                    moved_refs,
-                }) => {
-                    if *moved_refs {
-                        renames.insert(key.clone(), name.clone());
+            let mut saved: Vec<(&str, &str)> = Vec::new();
+            match job {
+                Some(ModalJob::Routes(routes)) => {
+                    for route in routes {
+                        if route.moved_refs {
+                            renames.insert(route.key.clone(), route.name.clone());
+                        }
+                        saved.push((route.key.as_str(), route.name.as_str()));
                     }
-                    Some((key.as_str(), name.as_str()))
                 }
                 Some(ModalJob::RouteDeleted(key)) => {
                     routing.model.discard_route(key);
                     routing.model.routes.remove(key);
                     routing.model.base_routes.remove(key);
-                    None
                 }
-                _ => None,
-            };
-            bindings.adopt_routing(&mut routing.model, saved);
+                _ => {}
+            }
+            bindings.adopt_routing(&mut routing.model, &saved, self.routing_ui.typed_rename());
             routing.bindings = bindings.clone();
         }
         if let Some(roles) = &mut self.roles {
@@ -721,12 +743,12 @@ impl Modal {
             roles.bindings = bindings;
             self.roles_stale = None;
         }
-        if let Some(ModalJob::Route { key, .. }) = job
+        if let Some(ModalJob::Routes(saved)) = job
             && self.tab == SettingsTab::Routing
             && self
                 .origin
                 .as_ref()
-                .is_some_and(|origin| origin.route == *key)
+                .is_some_and(|origin| saved.iter().any(|route| route.key == origin.route))
             && let Some(origin) = self.origin.take()
         {
             self.tab = SettingsTab::AgentRoles;
@@ -834,42 +856,26 @@ impl Modal {
             SettingsTab::Providers | SettingsTab::Compaction => None,
             SettingsTab::Routing => {
                 let model = &self.routing.as_ref()?.model;
-                let mut dirty = model.dirty_routes();
-                let selected = model.selected.as_deref();
-                // A name typed but not yet accepted is an unsaved edit of its route too.
-                let typing = self.routing_ui.typed_rename();
-                if let Some(key) = typing
-                    && !dirty.iter().any(|name| name == key)
-                {
-                    dirty.push(key.to_owned());
-                }
-                let selected_dirty =
-                    selected.is_some_and(|key| model.route_is_dirty(key) || typing == Some(key));
+                let unsaved = self.unsaved_routes();
+                let any = !unsaved.is_empty();
                 let blocked = model.conflict.is_some()
-                    || selected.is_some_and(|key| model.conflicted.contains(key));
-                let others = dirty.len() - usize::from(selected_dirty);
-                let summary = summary(
-                    selected_dirty
-                        .then(|| selected.map(|key| model.shown_name(key).to_owned()))
-                        .flatten(),
-                    others,
-                    "route",
-                );
+                    || unsaved.iter().any(|key| model.conflicted.contains(key));
                 let syncing = self.syncing();
+                let summary = match unsaved.len() {
+                    0 => None,
+                    1 => Some("1 route unsaved".to_owned()),
+                    count => Some(format!("{count} routes unsaved")),
+                };
                 Some(FooterState {
                     save_label: "Save routing",
-                    can_save: selected_dirty && !blocked && !syncing && !self.needs_review(),
-                    can_discard: selected_dirty && !syncing,
-                    why_not: (selected_dirty && self.needs_review())
+                    can_save: any && !blocked && !syncing && !self.needs_review(),
+                    can_discard: any && !syncing,
+                    why_not: (any && self.needs_review())
                         .then_some(UNCONFIRMED)
-                        .or((selected_dirty && syncing).then_some(SYNCING))
-                        .or((selected_dirty && blocked).then_some(
-                            "Changed elsewhere: discard these edits to use the saved route",
-                        ))
-                        .or_else(|| {
-                            (!selected_dirty && others > 0)
-                                .then_some("Open a route with unsaved changes to save it")
-                        }),
+                        .or((any && syncing).then_some(SYNCING))
+                        .or((any && blocked).then_some(
+                            "Changed elsewhere: discard all unsaved routes to use the saved ones",
+                        )),
                     summary,
                 })
             }
@@ -909,23 +915,23 @@ impl Modal {
         }
     }
 
-    /// Discards the edits of the selected route or role, and of nothing else.
+    /// Discards the unsaved edits of the open section: every unsaved route in Routing, wherever
+    /// its card is, or the selected role in Agent Roles.
     ///
     /// While a save waits for the view that holds it the screens are not touched: what is
     /// shown as unsaved is then still the value the save wrote, and discarding it would bring
     /// back an older one as a new edit.
-    pub(super) fn discard_selected(&mut self) {
+    pub(super) fn discard_edits(&mut self) {
         if self.syncing() {
             return;
         }
         match self.tab {
             SettingsTab::Routing => {
-                if let Some(routing) = &mut self.routing
-                    && let Some(key) = routing.model.selected.clone()
-                {
-                    routing.model.discard_route(&key);
-                    self.routing_ui.stop_editing(&key);
+                let unsaved = self.unsaved_routes();
+                if let Some(routing) = &mut self.routing {
+                    routing.model.discard_routes(&unsaved);
                 }
+                self.routing_ui.reset_edits();
             }
             SettingsTab::AgentRoles => {
                 if let Some(roles) = &mut self.roles
@@ -939,56 +945,74 @@ impl Modal {
         }
     }
 
-    /// The save of the selected route or role.
-    pub(super) fn save_selected(&mut self) -> Option<ModalSave> {
+    /// The save of the open section: every unsaved route in Routing, or the selected role in
+    /// Agent Roles.
+    pub(super) fn save_edits(&mut self) -> Option<ModalSave> {
         match self.tab {
-            SettingsTab::Routing => self.save_route(),
+            SettingsTab::Routing => self.save_routes(),
             SettingsTab::AgentRoles => self.save_role(),
             SettingsTab::Providers | SettingsTab::Compaction => None,
         }
     }
 
-    fn save_route(&mut self) -> Option<ModalSave> {
+    /// Every route with unsaved edits as one save, or nothing: a route that cannot be saved,
+    /// one changed elsewhere, or a name that is not acceptable stops the whole save and keeps
+    /// every draft.
+    fn save_routes(&mut self) -> Option<ModalSave> {
         if self.syncing() || self.needs_review() {
             return None;
         }
+        let unsaved = self.unsaved_routes();
         let routing = self.routing.as_mut()?;
-        let key = routing.model.selected.clone()?;
-        if routing.model.conflict.is_some() || routing.model.conflicted.contains(&key) {
+        if unsaved.is_empty()
+            || routing.model.conflict.is_some()
+            || unsaved
+                .iter()
+                .any(|key| routing.model.conflicted.contains(key))
+        {
             return None;
         }
-        if let Err(error) = self.routing_ui.commit_name(&mut routing.model, &key) {
-            routing.model.validation_error = Some(error);
+        if let Some(key) = self.routing_ui.renaming_key().map(str::to_owned)
+            && let Err(error) = self.routing_ui.commit_name(&mut routing.model, &key)
+        {
+            routing.model.validation_error = Some(format!("{error} (route '{key}')"));
             return None;
         }
-        if !routing.model.route_is_dirty(&key) {
-            return None;
-        }
-        match routing.model.validated_route(&key) {
-            Ok((name, candidates)) => {
-                routing.model.validation_error = None;
-                let saved = !routing.model.route_is_new(&key);
-                let moved_refs = name != key && saved;
-                Some(ModalSave {
-                    command: ModalCommand::SaveRoute {
-                        profile: routing.bindings.profile().to_owned(),
-                        original_name: saved.then(|| key.clone()),
+        let mut edits = Vec::new();
+        let mut saved = Vec::new();
+        for key in routing.model.dirty_routes() {
+            match routing.model.validated_route(&key) {
+                Ok((name, candidates)) => {
+                    let existing = !routing.model.route_is_new(&key);
+                    edits.push(RouteEdit {
+                        original_name: existing.then(|| key.clone()),
                         name: name.clone(),
                         candidates: candidates.iter().map(|c| c.to_wire()).collect(),
-                    },
-                    job: ModalJob::Route {
+                    });
+                    saved.push(SavedRoute {
+                        moved_refs: existing && name != key,
                         key,
                         name,
-                        moved_refs,
-                    },
-                    expected_revision: routing.bindings.revision().clone(),
-                })
-            }
-            Err(error) => {
-                routing.model.validation_error = Some(error);
-                None
+                    });
+                }
+                Err(error) => {
+                    routing.model.validation_error = Some(error);
+                    return None;
+                }
             }
         }
+        if edits.is_empty() {
+            return None;
+        }
+        routing.model.validation_error = None;
+        Some(ModalSave {
+            command: ModalCommand::SaveRouting {
+                profile: routing.bindings.profile().to_owned(),
+                edits,
+            },
+            job: ModalJob::Routes(saved),
+            expected_revision: routing.bindings.revision().clone(),
+        })
     }
 
     fn save_role(&mut self) -> Option<ModalSave> {

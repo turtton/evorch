@@ -523,7 +523,7 @@ impl SettingsFeature {
             && (!view.operation.state.is_final()
                 || matches!(
                     known.kind,
-                    SettingsOperationKind::SaveRoute
+                    SettingsOperationKind::SaveRouting
                         | SettingsOperationKind::DeleteRoute
                         | SettingsOperationKind::SaveRoleBinding
                         | SettingsOperationKind::CreateRoleProfile

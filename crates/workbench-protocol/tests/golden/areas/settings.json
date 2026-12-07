@@ -276,25 +276,38 @@
     },
     "type": "settings"
   },
-  "command/settings/save_route": {
+  "command/settings/save_routing": {
     "payload": {
       "payload": {
-        "candidates": [
+        "edits": [
           {
-            "provider_profile": "work"
+            "candidates": [
+              {
+                "provider_profile": "work"
+              },
+              {
+                "model": "model-a",
+                "provider_profile": "work"
+              }
+            ],
+            "name": "quick",
+            "original_name": "fast"
           },
           {
-            "model": "model-a",
-            "provider_profile": "work"
+            "candidates": [
+              {
+                "model": "model-b",
+                "provider_profile": "work"
+              }
+            ],
+            "name": "slow"
           }
         ],
         "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
-        "name": "quick",
         "operation_id": "op-route",
-        "original_name": "fast",
         "profile": "default"
       },
-      "type": "save_route"
+      "type": "save_routing"
     },
     "type": "settings"
   },

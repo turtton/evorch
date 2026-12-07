@@ -730,7 +730,8 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
 #[tokio::test(flavor = "multi_thread")]
 async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversation_alone() {
     use workbench_protocol::namespaces::settings::{
-        BindingSettingsView, BindingValue, ChainEntry, RouteCandidate, SaveRoleBinding, SaveRoute,
+        BindingSettingsView, BindingValue, ChainEntry, RouteCandidate, RouteEdit, SaveRoleBinding,
+        SaveRouting,
     };
 
     // The wire is the Responses one: Chat Completions sends no cache key, and this scenario
@@ -944,18 +945,20 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         settle(
             &core,
             &route,
-            SettingsCommand::SaveRoute(SaveRoute {
+            SettingsCommand::SaveRouting(SaveRouting {
                 operation_id: route.clone(),
                 expected_revision: before.revision.clone(),
                 profile: "default".into(),
-                original_name: Some("fast".into()),
-                name: "faster".into(),
-                candidates: vec![RouteCandidate {
-                    provider_profile: "local".into(),
-                    model: Some("m".into()),
-                    auto: false,
-                    daybreak: Default::default(),
-                    speed: Default::default(),
+                edits: vec![RouteEdit {
+                    original_name: Some("fast".into()),
+                    name: "faster".into(),
+                    candidates: vec![RouteCandidate {
+                        provider_profile: "local".into(),
+                        model: Some("m".into()),
+                        auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
+                    }],
                 }],
             }),
         )

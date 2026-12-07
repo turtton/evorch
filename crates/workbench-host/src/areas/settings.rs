@@ -717,13 +717,13 @@ impl Inner {
             SettingsCommand::SaveFeatureSettings(save) => {
                 self.save_feature_settings(save, verified).await
             }
-            SettingsCommand::SaveRoute(save) => {
+            SettingsCommand::SaveRouting(save) => {
                 let expected = save.expected_revision.clone();
                 self.save_binding_edit(
                     &expected,
                     verified,
                     vec![save.profile.clone()],
-                    move |text| bindings::save_route_text(text, &save),
+                    move |text| bindings::save_routing_text(text, &save),
                 )
                 .await
             }

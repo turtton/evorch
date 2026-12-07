@@ -281,9 +281,13 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
         .type_text("quick");
     window.run_steps(2);
     click(&mut window, "Accept name");
+    // The planner route is edited too (a candidate added): one Save writes both routes.
+    click(&mut window, "Route planner");
+    click(&mut window, "Add candidate");
     click(&mut window, "Save routing");
-    until(&mut window, |w| shows(w, "Route 'quick' saved")).await;
+    until(&mut window, |w| shows(w, "2 routes saved")).await;
     settled(&mut window).await;
+    assert_eq!(written(&root).routing.routes["planner"].len(), 2);
     let renamed = file(&root);
     assert!(renamed.contains("# keep this note"), "{renamed}");
     assert!(renamed.contains("idle_grace_secs = 7"), "{renamed}");
@@ -300,7 +304,9 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     assert!(shows(&window, "Route quick"));
 
     // A route only the Planner's role name reaches goes at once; the role then has no route.
-    click(&mut window, "Route planner");
+    if window.query_by_label("Delete route planner").is_none() {
+        click(&mut window, "Route planner");
+    }
     click(&mut window, "Delete route planner");
     click(&mut window, "Delete route");
     until(&mut window, |w| shows(w, "Route 'planner' deleted")).await;
