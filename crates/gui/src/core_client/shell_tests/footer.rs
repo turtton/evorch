@@ -1172,6 +1172,37 @@ fn outcomes_unknown_stay_at_the_left_of_the_connection_status() {
     assert!(warning.right() < status.left(), "{warning:?} {status:?}");
 }
 
+#[test]
+fn outcomes_unknown_tooltip_explains_without_showing_internal_request_ids() {
+    let internal_id = "request-internal-test-id-1586";
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .outcome_unknown
+        .insert(internal_id.into());
+    screen.settle();
+
+    screen
+        .harness
+        .get_by_label_contains("outcome unknown")
+        .hover();
+    screen.harness.run_steps(3);
+    screen.harness.run_steps(20);
+    screen
+        .harness
+        .get_by_label("Sent, but no reply. Not sent again.");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains(internal_id)
+            .is_none(),
+        "internal request IDs are not user-facing tooltip content"
+    );
+    screen.capture("outcomes-unknown-tooltip");
+}
+
 // Given: the footer handed an unsupported operation and a reading
 // When: it is drawn and the Unsupported entry is pressed
 // Then: the entry is left of the connection status, and its menu opens with what is not available
