@@ -1,22 +1,86 @@
 diff --git a/crates/runtime/tests/recovery_activation_cache/mod.rs b/crates/runtime/tests/recovery_activation_cache/mod.rs
-index 22611882..3bad98f0 100644
+index 22611882..9170223a 100644
 --- a/crates/runtime/tests/recovery_activation_cache/mod.rs
 +++ b/crates/runtime/tests/recovery_activation_cache/mod.rs
-@@ -223,7 +223,12 @@ fn process_with_prompts(
+@@ -220,10 +220,52 @@ fn process_with_prompts(
+     extra_tools: Vec<Arc<dyn Tool>>,
+     predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
+     prompts: Arc<SystemPromptCatalog>,
++) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
++    build_process(
++        h,
++        current,
++        storage,
++        config,
++        read,
++        extra_tools,
++        predecessor,
++        prompts,
++        None,
++        false,
++    )
++}
++
++/// A project root and sandbox factory, for a run that needs a sandbox (a Planner with a dedicated scratch).
++struct Sandboxed {
++    root: std::path::PathBuf,
++    factory: Arc<dyn runtime::SandboxFactory>,
++}
++
++#[allow(clippy::too_many_arguments)]
++fn build_process(
++    h: &Harness,
++    current: &Config,
++    storage: &storage::Storage,
++    config: &storage::StorageConfig,
++    read: Arc<dyn Tool>,
++    extra_tools: Vec<Arc<dyn Tool>>,
++    predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
++    prompts: Arc<SystemPromptCatalog>,
++    sandboxed: Option<Sandboxed>,
++    standard_base: bool,
  ) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
      let bus = Arc::new(EventBus::new(1024));
      let receiver = bus.subscribe();
 -    let mut executor = ToolExecutor::new(bus.clone());
-+    let mut executor = ToolExecutor::with_standard_tools(
-+        bus.clone(),
-+        Arc::new(sandbox::DirectSandbox::new_unchecked()),
-+    )
-+    .with_web_tools()
-+    .unwrap();
++    let mut executor = if standard_base {
++        ToolExecutor::with_standard_tools(
++            bus.clone(),
++            Arc::new(sandbox::DirectSandbox::new_unchecked()),
++        )
++        .with_web_tools()
++        .unwrap()
++    } else {
++        ToolExecutor::new(bus.clone())
++    };
      executor.register(read).unwrap();
      for tool in extra_tools {
          executor.register(tool).unwrap();
-@@ -1652,3 +1657,158 @@ pub(super) fn assert_system_kept(requests: &[Value]) {
+@@ -253,10 +295,19 @@ fn process_with_prompts(
+         }),
+         None => model.clone(),
+     };
+-    let runtime = AgentRuntime::new(bus, Arc::new(executor), execution)
+-        .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
+-        .with_system_prompts(prompts)
+-        .with_compaction(current.compaction.clone());
++    let runtime = match sandboxed {
++        Some(sandboxed) => AgentRuntime::with_sandbox_factory(
++            bus,
++            Arc::new(executor),
++            execution,
++            sandboxed.factory,
++        )
++        .with_sandbox_root(sandboxed.root),
++        None => AgentRuntime::new(bus, Arc::new(executor), execution),
++    }
++    .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
++    .with_system_prompts(prompts)
++    .with_compaction(current.compaction.clone());
+     runtime.reload_model_settings(current);
+     runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
+         h._directory.path().join("attachment-scratch"),
+@@ -1652,3 +1703,204 @@ pub(super) fn assert_system_kept(requests: &[Value]) {
          );
      }
  }
@@ -46,18 +110,99 @@ index 22611882..3bad98f0 100644
 +    .unwrap();
 +}
 +
++struct CaptureFactory;
++
++impl runtime::SandboxFactory for CaptureFactory {
++    fn build(
++        &self,
++        _: &runtime::ExecutionPolicy,
++        _: &runtime::WorkspaceMounts,
++    ) -> Result<Arc<dyn sandbox::Sandbox>, sandbox::SandboxError> {
++        Ok(Arc::new(sandbox::DirectSandbox::new_unchecked()))
++    }
++}
++
++/// Commits a planned restart of both runs with the production expected-member, permissions and
++/// tool snapshot paths, armed before adoption. `release` lets the held model response of the
++/// child through once the quiesce has begun.
++async fn capture_planned(
++    old: &AgentRuntime,
++    storage: &storage::Storage,
++    parent: RunId,
++    planner: RunId,
++    release: impl FnOnce(),
++) {
++    use storage::recovery::restart::RestartMutation;
++    let recipe = || RecoveryRecipe {
++        settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
++        policy: ResumePolicy::CoreOwned,
++        goal_id: None,
++        lane: None,
++        descriptor: None,
++    };
++    let recipes = BTreeMap::from([(parent, recipe()), (planner, recipe())]);
++    old.begin_planned_restart_quiesce(&recipes).unwrap();
++    release();
++    old.wait_quiesced().await.unwrap();
++    let fence = old.fence_dispatch_restart().await.unwrap();
++    let gate = runtime::quiesce::HostRestartGate::default();
++    assert!(gate.transition(1, runtime::quiesce::HostRestartPhase::Sealing));
++    let sealed = gate.sealed(old, 1, fence).await.unwrap();
++    let mut metadata = support::fixture_restart_metadata("routed-wire");
++    metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
++    metadata.planned_target_mut().unwrap().successor_build = "different-fixture-build".into();
++    let tx = storage
++        .handle()
++        .mutate_restart(
++            "routed-wire".into(),
++            None,
++            RestartMutation::Create(Box::new(metadata)),
++        )
++        .unwrap();
++    let mut session = sealed.begin_capture(old, &tx, recipes).unwrap();
++    old.persist_restart_capture_expected(&mut session).unwrap();
++    old.persist_restart_tool_snapshots(&mut session).unwrap();
++    let committed = old.commit_restart_capture(&mut session).unwrap();
++    storage
++        .handle()
++        .mutate_restart(
++            "routed-wire".into(),
++            Some(committed.revision),
++            RestartMutation::Arm {
++                nonce_hash: "fixture-nonce".into(),
++            },
++        )
++        .unwrap();
++}
++
 +#[tokio::test]
 +#[ignore]
 +async fn capture_before_planner_scratch() {
 +    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
 +        for planned in [false, true] {
++            // A fixed root: the System text names it, and a test that restores the run must be able to
++            // give the restored run the same one.
++            let root = std::path::PathBuf::from("/tmp/evorch-planner-scratch-capture");
++            let _ = std::fs::remove_dir_all(&root);
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("inside.txt"), "project file").unwrap();
++            let read = |id: &str| call(id, "read", json!({"path": root.join("inside.txt")}));
++            let (response_gate, arrived) = mock_openai::ResponseGate::new();
++            // The parent delegates a Planner by the production `delegate` tool and waits for it;
++            // the child is not interactive. A finished child reports back to its parent; a
++            // planned one is held at its second model response.
 +            let mut script = vec![
-+                text_response("parent ready"),
-+                read_response(0),
-+                text_response("plan v1"),
++                call(
++                    "delegate-planner",
++                    "delegate",
++                    json!({"target": {"role": "planner"}, "prompt": "Plan it"}),
++                ),
++                read("proto-1"),
 +            ];
-+            if !planned {
-+                script.push(text_response("parent notes"));
++            if planned {
++                script.push(read("proto-2").with_gate(response_gate.clone()));
++            } else {
++                script.extend([text_response("plan v1"), text_response("parent notes")]);
 +            }
 +            let h = harness_with_wire(
 +                wire,
@@ -77,8 +222,21 @@ index 22611882..3bad98f0 100644
 +                ..Default::default()
 +            };
 +            let storage = storage::Storage::open(config.clone()).unwrap();
-+            let (old, _, mut events) =
-+                process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
++            let (old, _, mut events) = build_process(
++                &h,
++                &current,
++                &storage,
++                &config,
++                Arc::new(tools::Read),
++                Vec::new(),
++                None,
++                contract_prompts(),
++                Some(Sandboxed {
++                    root: root.clone(),
++                    factory: Arc::new(CaptureFactory),
++                }),
++                true,
++            );
 +            let parent = old
 +                .delegate_chat(
 +                    "planner-thread",
@@ -91,86 +249,38 @@ index 22611882..3bad98f0 100644
 +                    },
 +                )
 +                .unwrap();
-+            through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-+            let planner = old
-+                .delegate_background_as_child(
-+                    parent,
-+                    Role::Planner,
-+                    "Plan it",
-+                    RunConfig {
-+                        interactive: planned,
-+                        keep_alive: planned,
-+                        ..Default::default()
-+                    },
-+                )
-+                .unwrap();
-+            through_phase(
-+                &mut events,
-+                planner,
-+                if planned {
-+                    AgentRunPhase::Waiting
-+                } else {
-+                    AgentRunPhase::Done
-+                },
-+            )
-+            .await;
-+            if !planned {
-+                // The finished Planner reports to its parent, which takes one turn.
-+                through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-+            }
-+            if planned {
-+                use storage::recovery::restart::RestartMutation;
-+                let recipe = || RecoveryRecipe {
-+                    settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-+                    policy: ResumePolicy::CoreOwned,
-+                    goal_id: None,
-+                    lane: None,
-+                    descriptor: None,
-+                };
-+                let recipes = BTreeMap::from([(parent, recipe()), (planner, recipe())]);
-+                old.begin_planned_restart_quiesce(&recipes).unwrap();
-+                old.wait_quiesced().await.unwrap();
-+                let fence = old.fence_dispatch_restart().await.unwrap();
-+                let gate = runtime::quiesce::HostRestartGate::default();
-+                assert!(gate.transition(1, runtime::quiesce::HostRestartPhase::Sealing));
-+                let sealed = gate.sealed(&old, 1, fence).await.unwrap();
-+                let mut metadata = support::fixture_restart_metadata("routed-wire");
-+                metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
-+                for intent in old.resume_intents().unwrap() {
-+                    let input = intent.provider_input.unwrap();
-+                    metadata
-+                        .old_builtin_tool_names
-+                        .extend(input.request.tools.iter().map(|t| t.name.clone()));
++            // The child is the first other run to appear.
++            let mut child = None;
++            let mut parent_waits = 0;
++            let mut child_done = false;
++            while child.is_none() || (!planned && (parent_waits < 2 || !child_done)) {
++                let event = events.recv().await.unwrap();
++                if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
++                    run_id, to, ..
++                }) = &event.kind
++                {
++                    if run_id == &parent.to_string() {
++                        parent_waits += usize::from(*to == AgentRunPhase::Waiting);
++                    } else {
++                        child = Some(run_id.parse::<RunId>().unwrap());
++                        child_done = *to == AgentRunPhase::Done;
++                    }
 +                }
-+                metadata.planned_target_mut().unwrap().successor_build =
-+                    "different-fixture-build".into();
-+                let tx = storage
-+                    .handle()
-+                    .mutate_restart(
-+                        "routed-wire".into(),
-+                        None,
-+                        RestartMutation::Create(Box::new(metadata)),
-+                    )
++            }
++            let child = child.unwrap();
++            if planned {
++                tokio::task::spawn_blocking(move || arrived.recv())
++                    .await
++                    .unwrap()
 +                    .unwrap();
-+                let mut session = sealed.begin_capture(&old, &tx, recipes).unwrap();
-+                old.persist_restart_capture_expected(&mut session).unwrap();
-+                old.persist_restart_tool_snapshots(&mut session).unwrap();
-+                let committed = old.commit_restart_capture(&mut session).unwrap();
-+                storage
-+                    .handle()
-+                    .mutate_restart(
-+                        "routed-wire".into(),
-+                        Some(committed.revision),
-+                        RestartMutation::Arm {
-+                            nonce_hash: "fixture-nonce".into(),
-+                        },
-+                    )
-+                    .unwrap();
++                let release = response_gate.clone();
++                capture_planned(&old, &storage, parent, child, move || release.release()).await;
 +            } else {
 +                old.stop(parent, runtime::StopScope::SelfOnly).unwrap();
 +                through_phase(&mut events, parent, AgentRunPhase::Stopped).await;
 +                old.wait(parent).await.unwrap();
 +            }
++            response_gate.release();
 +            planner_fixture_dump(&h, &config, if planned { "planned" } else { "snapshot" });
 +        }
 +    }

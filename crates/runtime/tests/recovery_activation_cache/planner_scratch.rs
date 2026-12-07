@@ -48,6 +48,19 @@ impl runtime::SandboxFactory for FailsForPlanners {
     }
 }
 
+/// The root the previous build's Planner was captured under: its System names the workspace, and
+/// the cache diagnosis of a restored run compares with what that run saved.
+const CAPTURE_ROOT: &str = "/tmp/evorch-planner-scratch-capture";
+
+fn captured_root() -> Sandboxed {
+    let root = PathBuf::from(CAPTURE_ROOT);
+    std::fs::create_dir_all(&root).unwrap();
+    Sandboxed {
+        root,
+        factory: Arc::new(DirectFactory),
+    }
+}
+
 fn sandboxed(h: &Harness) -> Sandboxed {
     sandboxed_with(h, Arc::new(DirectFactory))
 }
@@ -160,24 +173,6 @@ fn run_id_of(path: &Path, role: &str) -> RunId {
         .unwrap()
 }
 
-async fn until_waiting(receiver: &mut EventReceiver, runs: &[RunId]) -> Vec<Event> {
-    let mut pending: Vec<String> = runs.iter().map(ToString::to_string).collect();
-    let mut events = Vec::new();
-    while !pending.is_empty() {
-        let event = receiver.recv().await.unwrap();
-        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-            run_id,
-            to: AgentRunPhase::Waiting,
-            ..
-        }) = &event.kind
-        {
-            pending.retain(|id| id != run_id);
-        }
-        events.push(event);
-    }
-    events
-}
-
 fn planner_diagnoses(events: &[Event], run: RunId) -> Vec<Option<event_bus::CacheInputDiagnosis>> {
     events
         .iter()
@@ -238,17 +233,6 @@ fn assert_direct_calls_refused(events: &[Event], planner: RunId, dir: &Path, lab
     }
 }
 
-/// A build later than the capture may reword a tool of the saved Planner (the `ask_user` text
-/// changed on main after the capture); what this change must keep is which tools there are
-/// and in which order.
-fn assert_tool_names_kept(request: &Value, saved: &Value, label: &str) {
-    assert_eq!(
-        tool_names(request),
-        tool_names(saved),
-        "{label}: tool names"
-    );
-}
-
 /// `next` carries the whole history of `previous` first, whatever happened to the tools.
 fn assert_history_extends(wire: Wire, previous: &Value, next: &Value, label: &str) {
     let key = history_key(wire);
@@ -274,9 +258,11 @@ fn assert_one_prefix(wire: Wire, requests: &[Value], label: &str) {
     }
 }
 
-/// The saved descriptor is the source of a run's authority, as the host's recovery authority
-/// copies it: the mark is read from the run's own record, never set by the test.
-fn saved_authority(db: &storage::Database, run: RunId) -> RunConfig {
+/// What the host resolves for a member of a restored thread (`recovery_authority.rs`; its own
+/// test holds this rule against the real provider): the root runs as a conversation, and any
+/// other member runs its saved scratch mode and, not being a scoped Reviewer, neither interactive
+/// nor kept alive. The mark is read from the run's own record, never set by the test.
+fn production_authority(db: &storage::Database, run: RunId, root: RunId) -> RunConfig {
     let saved = db.run_context(&run.to_string()).unwrap().unwrap();
     let descriptor: Value = serde_json::from_str(&saved.config_json).unwrap();
     let flag = |key: &str| {
@@ -285,22 +271,182 @@ fn saved_authority(db: &storage::Database, run: RunId) -> RunConfig {
             .and_then(Value::as_bool)
             .unwrap_or(false)
     };
+    let scoped_reviewer = descriptor
+        .get("review_basis")
+        .is_some_and(|basis| !basis.is_null());
     RunConfig {
-        interactive: flag("interactive"),
-        keep_alive: flag("keep_alive"),
+        interactive: run == root || (scoped_reviewer && flag("interactive")),
+        keep_alive: run == root || (scoped_reviewer && flag("keep_alive")),
         planner_scratch: flag("planner_scratch"),
+        ..Default::default()
+    }
+}
+
+/// The three flags of a saved run, as its descriptor holds them.
+fn saved_flags(db: &storage::Database, run: RunId) -> (bool, bool, bool) {
+    let saved = db.run_context(&run.to_string()).unwrap().unwrap();
+    let descriptor: Value = serde_json::from_str(&saved.config_json).unwrap();
+    let flag = |key: &str| {
+        descriptor
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    (
+        flag("planner_scratch"),
+        flag("interactive"),
+        flag("keep_alive"),
+    )
+}
+
+/// The run's model requests in the order they started, each matched by its request id with its
+/// completion (what the input-derived mock reported): none without the other, none twice.
+fn request_trace(events: &[Event], run: RunId) -> Vec<(String, u64, u64)> {
+    let mut starts = Vec::new();
+    let mut completed = std::collections::HashMap::new();
+    for event in events {
+        match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestStarted {
+                request_id,
+                run_id: Some(id),
+                purpose,
+                ..
+            }) if id == &run.to_string() && *purpose != Some(RequestPurpose::Compaction) => {
+                starts.push(request_id.clone());
+            }
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                request_id,
+                input_tokens,
+                cache_read_tokens,
+                run_id: Some(id),
+                ..
+            }) if id == &run.to_string() => {
+                assert!(
+                    completed
+                        .insert(request_id.clone(), (*input_tokens, *cache_read_tokens))
+                        .is_none(),
+                    "{request_id} completed twice"
+                );
+            }
+            _ => {}
+        }
+    }
+    let distinct: std::collections::BTreeSet<_> = starts.iter().collect();
+    assert_eq!(distinct.len(), starts.len(), "a request started twice");
+    assert_eq!(
+        starts.len(),
+        completed.len(),
+        "a start without its completion"
+    );
+    starts
+        .into_iter()
+        .map(|id| {
+            let (input, cached) = completed[&id];
+            (id, input, cached)
+        })
+        .collect()
+}
+
+/// Every request read its input (`cache_read <= input`, `input > 0`), and each one after the first
+/// read at least the whole input of the one before it.
+fn assert_cache_chain(trace: &[(String, u64, u64)], label: &str) {
+    eprintln!(
+        "TRACE {label}: (input, cache_read) {:?}",
+        trace.iter().map(|(_, i, c)| (*i, *c)).collect::<Vec<_>>()
+    );
+    for (index, (id, input, cached)) in trace.iter().enumerate() {
+        assert!(*input > 0 && cached <= input, "{label}: {id}: {trace:?}");
+        if index > 0 {
+            assert!(
+                *cached >= trace[index - 1].1,
+                "{label}: request {index} read {cached} of the {} the previous one processed: {trace:?}",
+                trace[index - 1].1
+            );
+        }
+    }
+}
+
+fn phase_of(event: &Event, run: RunId) -> Option<AgentRunPhase> {
+    match &event.kind {
+        EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
+            if run_id == &run.to_string() =>
+        {
+            Some(*to)
+        }
+        _ => None,
+    }
+}
+
+/// Events until the child the parent delegated has finished and the parent, having taken its
+/// report, idles. The parent also idles while it waits for the child, which is not that point.
+async fn until_report_taken(receiver: &mut EventReceiver, parent: RunId) -> (RunId, Vec<Event>) {
+    let mut events = Vec::new();
+    let mut child: Option<RunId> = None;
+    let mut child_done = false;
+    loop {
+        let event = receiver.recv().await.unwrap();
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            &event.kind
+        {
+            if run_id == &parent.to_string() {
+                if child_done && *to == AgentRunPhase::Waiting {
+                    events.push(event);
+                    return (child.unwrap(), events);
+                }
+            } else {
+                child = Some(run_id.parse().unwrap());
+                child_done = *to == AgentRunPhase::Done;
+            }
+        }
+        events.push(event);
+    }
+}
+
+/// [`until_report_taken`] for a child that is already known.
+async fn until_child_done_and_parent_idle(
+    receiver: &mut EventReceiver,
+    parent: RunId,
+    child: RunId,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut child_done = false;
+    loop {
+        let event = receiver.recv().await.unwrap();
+        child_done |= phase_of(&event, child) == Some(AgentRunPhase::Done);
+        let idle = child_done && phase_of(&event, parent) == Some(AgentRunPhase::Waiting);
+        events.push(event);
+        if idle {
+            return events;
+        }
+    }
+}
+
+fn delegate_planner() -> ScriptedResponse {
+    call(
+        "delegate-planner",
+        "delegate",
+        json!({"target": {"role": "planner"}, "prompt": "Plan it"}),
+    )
+}
+
+fn parent_config() -> RunConfig {
+    RunConfig {
+        interactive: true,
+        keep_alive: true,
         ..Default::default()
     }
 }
 
 // Given: an Orchestrator that delegates a Planner (the production decision gives it a
 //        dedicated scratch), with `run_js` on for Planners
-// When: the Planner prototypes with its shell, finishes, and the core restarts
-//       onto a build with other instructions; the parent then restores it by a normal restore, twice
+// When: the Planner prototypes with its shell and finishes, the core restarts onto a build with
+//       other instructions, and the parent restores the Planner by a normal restore, twice
 // Then: the first wire carries the `run_js` definition and its hints on `shell` and `edit`, the
-//       prototype is judged by its ToolResult, every Planner request carries the same catalog,
-//       System, settings and affinity, history only grows, the dedicated note is sent once,
-//       the restore is not refused and no request is a cache boundary
+//       prototype is judged by its ToolResult, the four requests of the Planner (first, after
+//       the prototype's result, first after the restore, next) carry one catalog, System,
+//       settings and affinity, history only grows, the dedicated note is sent once, and the
+//       input-derived mock matches each request's start with its completion, every one reading
+//       the whole input of the one before
 #[tokio::test]
 async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix() {
     for wire in WIRES {
@@ -308,11 +454,7 @@ async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix()
         let h = harness_with_wire(
             wire,
             vec![
-                call(
-                    "delegate-planner",
-                    "delegate",
-                    json!({"target": {"role": "planner"}, "prompt": "Plan it"}),
-                ),
+                delegate_planner(),
                 call(
                     "prototype-shell",
                     "shell",
@@ -343,7 +485,7 @@ async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix()
             &current,
             &storage,
             &config,
-            Arc::new(BulkRead),
+            Arc::new(tools::Read),
             Vec::new(),
             None,
             contract_prompts(),
@@ -356,15 +498,10 @@ async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix()
                 "planner-thread",
                 Role::Orchestrator,
                 "Coordinate".into(),
-                RunConfig {
-                    interactive: true,
-                    keep_alive: true,
-                    ..Default::default()
-                },
+                parent_config(),
             )
             .unwrap();
-        let mut events = through_phase(&mut receiver, parent, AgentRunPhase::Waiting).await;
-        let planner = run_id_of(&config.db_path, "Planner");
+        let (planner, mut events) = until_report_taken(&mut receiver, parent).await;
         old.stop(parent, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, parent, AgentRunPhase::Stopped).await);
         old.wait(parent).await.unwrap();
@@ -375,7 +512,7 @@ async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix()
             &current,
             &storage,
             &config,
-            Arc::new(BulkRead),
+            Arc::new(tools::Read),
             Vec::new(),
             None,
             successor_prompts(),
@@ -383,15 +520,7 @@ async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix()
             true,
         );
         enable_run_js(&new);
-        new.resume_chat(
-            parent,
-            RunConfig {
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        new.resume_chat(parent, parent_config()).unwrap();
         events.extend(through_phase(&mut receiver, parent, AgentRunPhase::Waiting).await);
         for text in ["After the restart", "Once more"] {
             new.send_agent_message(
@@ -442,15 +571,12 @@ async fn a_delegated_planner_prototypes_and_a_normal_restore_reuses_one_prefix()
             matches!(wire, Wire::ChatCompletions) || !requests[0]["prompt_cache_key"].is_null(),
             "{label}: the request carries an affinity key"
         );
-        let usage = completed_requests(&events, planner);
-        assert!(usage.len() >= 2, "{label}: {usage:?}");
-        for index in 1..usage.len() {
-            assert!(
-                usage[index].1 >= usage[index - 1].0,
-                "{label}: request {index} must read the whole previous request: {usage:?}"
-            );
-        }
+        let trace = request_trace(&events, planner);
+        assert_eq!(trace.len(), requests.len(), "{label}: {trace:?}");
+        assert_cache_chain(&trace, label);
         assert_eq!(h.mock.remaining_scripts(), 0, "{label}");
+        new.cancel(parent).unwrap();
+        new.wait(parent).await.unwrap();
     }
 }
 
@@ -467,11 +593,7 @@ async fn a_saved_planner_with_a_dedicated_scratch_stops_before_model_and_tools_w
         let h = harness_with_wire(
             wire,
             vec![
-                call(
-                    "delegate-planner",
-                    "delegate",
-                    json!({"target": {"role": "planner"}, "prompt": "Plan it"}),
-                ),
+                delegate_planner(),
                 text_response("plan v1"),
                 text_response("parent done"),
                 text_response("parent notes the failure"),
@@ -495,7 +617,7 @@ async fn a_saved_planner_with_a_dedicated_scratch_stops_before_model_and_tools_w
             &current,
             &storage,
             &config,
-            Arc::new(BulkRead),
+            Arc::new(tools::Read),
             Vec::new(),
             None,
             contract_prompts(),
@@ -507,24 +629,15 @@ async fn a_saved_planner_with_a_dedicated_scratch_stops_before_model_and_tools_w
                 "planner-thread",
                 Role::Orchestrator,
                 "Coordinate".into(),
-                RunConfig {
-                    interactive: true,
-                    keep_alive: true,
-                    ..Default::default()
-                },
+                parent_config(),
             )
             .unwrap();
-        through_phase(&mut receiver, parent, AgentRunPhase::Waiting).await;
-        let planner = run_id_of(&config.db_path, "Planner");
-        let saved = storage::Database::open(&config)
-            .unwrap()
-            .run_context(&planner.to_string())
-            .unwrap()
-            .unwrap();
-        assert!(
-            saved.config_json.contains("\"planner_scratch\":true"),
-            "the delegated Planner saved its mark: {}",
-            saved.config_json
+        let (planner, _) = until_report_taken(&mut receiver, parent).await;
+        let db = storage::Database::open(&config).unwrap();
+        assert_eq!(
+            saved_flags(&db, planner),
+            (true, false, false),
+            "the delegated Planner saved its mark, and is not interactive"
         );
         old.stop(parent, runtime::StopScope::SelfOnly).unwrap();
         through_phase(&mut receiver, parent, AgentRunPhase::Stopped).await;
@@ -539,22 +652,14 @@ async fn a_saved_planner_with_a_dedicated_scratch_stops_before_model_and_tools_w
             &current,
             &storage,
             &config,
-            Arc::new(BulkRead),
+            Arc::new(tools::Read),
             Vec::new(),
             None,
             successor_prompts(),
             sandbox,
             true,
         );
-        new.resume_chat(
-            parent,
-            RunConfig {
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        new.resume_chat(parent, parent_config()).unwrap();
         let mut events = through_phase(&mut receiver, parent, AgentRunPhase::Waiting).await;
         new.send_agent_message(
             parent,
@@ -584,13 +689,52 @@ async fn a_saved_planner_with_a_dedicated_scratch_stops_before_model_and_tools_w
     }
 }
 
-// Given: the Planner the build before the mark saved (a real capture: descriptor without any
-//        mark, read-only catalog, its System), under its parent
+/// The tools of the Planner the build before the question-group and wait changes saved, as the
+/// build under test sends them: each tool those two changes rewrote is its fixed successor
+/// definition (`ask_user_schema`, `evaluation_wait`), every other tool exactly as saved.
+fn expected_old_planner_tools(wire: Wire, saved: &Value) -> Value {
+    let mut expected = saved["tools"].clone();
+    super::ask_user_schema::take_rewritten_wire(wire, &mut expected);
+    assert_ne!(
+        expected, saved["tools"],
+        "the capture predates the two rewrites"
+    );
+    let changed: Vec<_> = expected
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(saved["tools"].as_array().unwrap())
+        .filter(|(new, old)| new != old)
+        .map(|(new, _)| {
+            tool_value(new, "name")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        changed.iter().all(|name| {
+            super::ask_user_schema::CHANGED.contains(&name.as_str())
+                || name == super::evaluation_wait::WAIT
+        }),
+        "only the two rewrites differ: {changed:?}"
+    );
+    expected
+}
+
+// Given: the Planner the build before the mark saved (a real capture of a live, not interactive
+//        child delegated by the production tool: descriptor without any mark, its catalog and
+//        System), under its parent; this build runs sandboxed, as a new Planner would be given
+//        a dedicated scratch
 // When: this build restores it by a normal restore and the model asks directly for shell,
 //       write and edit
-// Then: it is not refused, its catalog, System, settings and affinity are the recorded ones with
-//       no dedicated-scratch note, history only grows, and none of the three tools starts or
-//       leaves anything behind
+// Then: its authority is the saved one: the three tools are not offered, none starts and
+//       nothing is written; its catalog is the captured one but for the tools the question-group
+//       and wait changes rewrote (compared whole, by their fixed definitions), only its first
+//       request differs from the saved catalog, and System, settings and affinity are the
+//       recorded ones, history only grows, no dedicated-scratch note is added, and every request
+//       reads the input of the one before
 #[tokio::test]
 async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_tool() {
     for wire in WIRES {
@@ -619,14 +763,19 @@ async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_too
             !tool_names(last).iter().any(|name| name == "shell"),
             "{label}: the recorded Planner is read-only"
         );
-        let saved_descriptor = storage::Database::open(&config)
-            .unwrap()
-            .run_context(&planner.to_string())
-            .unwrap()
-            .unwrap()
-            .config_json;
+        let expected_tools = expected_old_planner_tools(wire, last);
+        let db = storage::Database::open(&config).unwrap();
+        assert_eq!(
+            saved_flags(&db, planner),
+            (false, false, false),
+            "{label}: no mark, not interactive, not kept alive"
+        );
         assert!(
-            !saved_descriptor.contains("planner_scratch"),
+            !db.run_context(&planner.to_string())
+                .unwrap()
+                .unwrap()
+                .config_json
+                .contains("planner_scratch"),
             "{label}: the previous build saved no mark"
         );
 
@@ -636,22 +785,14 @@ async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_too
             &settings(&h),
             &storage,
             &config,
-            Arc::new(BulkRead),
+            Arc::new(tools::Read),
             Vec::new(),
             None,
             successor_prompts(),
-            None,
+            Some(captured_root()),
             true,
         );
-        new.resume_chat(
-            parent,
-            RunConfig {
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        new.resume_chat(parent, parent_config()).unwrap();
         let mut events = through_phase(&mut receiver, parent, AgentRunPhase::Waiting).await;
         new.send_agent_message(
             parent,
@@ -667,11 +808,7 @@ async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_too
         let requests = planner_requests(&bodies(&h));
         assert_eq!(requests.len(), 4, "{label}");
         for request in &requests {
-            assert_tool_names_kept(request, last, label);
-            assert_eq!(
-                request["tools"], requests[0]["tools"],
-                "{label}: one catalog"
-            );
+            assert_eq!(request["tools"], expected_tools, "{label}: catalog");
             assert_eq!(
                 stable(wire, request),
                 stable(wire, last),
@@ -687,29 +824,51 @@ async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_too
             assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
         }
         assert_direct_calls_refused(&events, planner, marker_dir.path(), label);
+        // The first request is the one the build change explains, then nothing changes.
+        let diagnoses = planner_diagnoses(&events, planner);
+        assert_eq!(diagnoses.len(), requests.len(), "{label}");
+        for (index, diagnosis) in diagnoses.iter().enumerate() {
+            let diagnosis = diagnosis.as_ref().expect("diagnosed");
+            eprintln!("DIAG {label} {index}: {diagnosis:?}");
+            assert!(diagnosis.unexplained.is_empty(), "{label}: {diagnosis:?}");
+            if index > 0 {
+                assert_eq!(
+                    diagnosis.outcome,
+                    event_bus::CacheInputOutcome::Stable,
+                    "{label}: {diagnosis:?}"
+                );
+            }
+        }
+        let trace = request_trace(&events, planner);
+        assert_eq!(trace.len(), requests.len(), "{label}");
+        assert_cache_chain(&trace, label);
         assert_eq!(h.mock.remaining_scripts(), 0, "{label}");
+        new.cancel(parent).unwrap();
+        new.wait(parent).await.unwrap();
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
-    /// The pair the previous build captured.
+    /// The pair the previous build captured: its Planner is mid-run, held at its second response.
     Previous,
-    /// The pair this build saves, the Planner holding a dedicated scratch.
+    /// The pair this build saves the same way, its Planner holding a dedicated scratch.
     Current,
 }
 
-// Given: a parent and an idle delegated Planner saved by the previous build (a real capture),
-//        and the same pair saved by this build, the parent delegating an interactive Planner by
-//        the production `delegate` tool, which gives it a dedicated scratch
-// When: the core restarts by a verified planned handoff to a build of another identity, each
-//       member's authority taken from its saved record, and the Planner is then asked for shell,
-//       write and edit
-// Then: both members are activated, the Planner has no tools-only boundary and keeps its saved
-//       catalog (only the Orchestrator, whose `delegate` text changed, has one, and only against
-//       the previous build); the previous build's Planner runs none of the three tools, this
-//       build's runs its shell and is refused the files outside its scratch; the next turn
-//       reuses the prefix
+// Given: a parent and the not interactive Planner it delegated by the production tool, mid-run
+//        (its response held until the quiesce began, so it parks before dispatching the tool
+//        the response returned), saved by the previous build (a real capture) or by this one
+// When: the core restarts by a verified planned handoff, each member's authority taken as the
+//       host takes it (the root a conversation, the child its saved mark and neither interactive
+//       nor kept alive), and the Planner then runs on
+// Then: of the same build (old, target and adopted build are one), the Planner has the mark and
+//       its pre-comparison finds no change, it carries its saved catalog exactly and no boundary,
+//       runs its shell, and every request reads the whole input of the one before; of the
+//       previous build, it has no mark, its three flags are false, the tools the other changes
+//       rewrote are the only difference, it has one HandoffTools boundary at its first request,
+//       the boundary request keeps history, System, settings and affinity and the next one
+//       reads the boundary request's whole input; none of shell, write and edit is offered or run
 #[tokio::test]
 async fn planned_handoff_of_a_planner_follows_its_saved_mark() {
     for wire in WIRES {
@@ -720,35 +879,41 @@ async fn planned_handoff_of_a_planner_follows_its_saved_mark() {
 }
 
 async fn planned_handoff(wire: Wire, source: Source) {
-    let label = format!("{} {}", wire.path(), source == Source::Current);
-    let marker_dir = tempfile::tempdir().unwrap();
     let current_build = source == Source::Current;
+    let label = format!(
+        "{} {}",
+        wire.path(),
+        if current_build {
+            "same build"
+        } else {
+            "previous build"
+        }
+    );
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (response_gate, arrived) = mock_openai::ResponseGate::new();
     let mut script = Vec::new();
+    // The harness holds the script, so the reads are built from a root that exists before it.
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::write(root.join("inside.txt"), "project file").unwrap();
+    let read = |id: &str| call(id, "read", json!({"path": root.join("inside.txt")}));
     if current_build {
-        // The parent delegates an interactive Planner by the production `delegate` tool, which
-        // decides the Planner's dedicated scratch.
         script.extend([
-            call(
-                "delegate-planner",
-                "delegate",
-                json!({"target": {"role": "planner"}, "prompt": "Plan it", "interactive": true}),
-            ),
-            text_response("plan v1"),
-            text_response("parent ready"),
+            delegate_planner(),
+            read("proto-1"),
+            read("proto-2").with_gate(response_gate.clone()),
         ]);
-    }
-    // After the handoff: the three tools asked for directly, the answer, one more turn.
-    script.extend(direct_calls(marker_dir.path()));
-    if current_build {
-        // The delegated Planner ends each turn as Done and reports to its parent, which takes a turn.
+        // After the handoff: the held response's tool is not dispatched, the Planner runs its
+        // shell in its scratch, answers, and the parent takes the report.
         script.extend([
+            call("proto-3", "shell", json!({"command": "echo $((6*7))"})),
             text_response("plan v2"),
-            text_response("parent notes v2"),
-            text_response("reuse"),
-            text_response("parent notes reuse"),
+            text_response("parent notes"),
         ]);
     } else {
-        script.extend([text_response("plan v2"), text_response("reuse")]);
+        // After the handoff: the three tools asked for directly, the answer, the report.
+        script.extend(direct_calls(marker_dir.path()));
+        script.extend([text_response("plan v2"), text_response("parent notes")]);
     }
     let h = harness_with_wire(
         wire,
@@ -760,15 +925,12 @@ async fn planned_handoff(wire: Wire, source: Source) {
         0.9,
         |_| {},
     );
-    // A run of this build holds the real `read` its sandboxed executor builds; the fixture's is for the saved one.
-    let read = || -> Arc<dyn Tool> {
-        if current_build {
-            Arc::new(tools::Read)
-        } else {
-            Arc::new(BulkRead)
-        }
+    let sandbox = || Sandboxed {
+        root: root.clone(),
+        factory: Arc::new(DirectFactory),
     };
     let current = settings(&h);
+    let mut old_events = Vec::new();
     let (config, storage, recorded_last) = if current_build {
         let config = storage::StorageConfig {
             db_path: h._directory.path().join("planner-handoff.db"),
@@ -780,11 +942,11 @@ async fn planned_handoff(wire: Wire, source: Source) {
             &current,
             &storage,
             &config,
-            read(),
+            Arc::new(tools::Read),
             Vec::new(),
             None,
             contract_prompts(),
-            Some(sandboxed(&h)),
+            Some(sandbox()),
             true,
         );
         let parent = old
@@ -792,15 +954,39 @@ async fn planned_handoff(wire: Wire, source: Source) {
                 "planner-thread",
                 Role::Orchestrator,
                 "Coordinate".into(),
-                RunConfig {
-                    interactive: true,
-                    keep_alive: true,
-                    ..Default::default()
-                },
+                parent_config(),
             )
             .unwrap();
-        let planner = until_team_waiting(&mut events, parent).await;
-        capture_planned(&old, &storage, parent, planner).await;
+        // The child is the first other run to appear; its second response is held.
+        let mut child = None;
+        while child.is_none() {
+            let event = events.recv().await.unwrap();
+            if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, .. }) =
+                &event.kind
+                && run_id != &parent.to_string()
+            {
+                child = Some(run_id.parse::<RunId>().unwrap());
+            }
+            old_events.push(event);
+        }
+        let child = child.unwrap();
+        tokio::task::spawn_blocking(move || arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let release = response_gate.clone();
+        capture_planned(&old, &storage, parent, child, move || release.release()).await;
+        // The held response completed before the Planner parked: its completion is queued.
+        let mut completed = 0;
+        while completed < 2 {
+            let event = events.recv().await.unwrap();
+            completed += usize::from(matches!(
+                &event.kind,
+                EventKind::Provider(ProviderEvent::RequestCompleted { run_id: Some(id), .. })
+                    if id == &child.to_string()
+            ));
+            old_events.push(event);
+        }
         let last = planner_requests(&bodies(&h)).pop().unwrap();
         (config, storage, last)
     } else {
@@ -810,21 +996,32 @@ async fn planned_handoff(wire: Wire, source: Source) {
         let last = planner_requests(&recorded(&dir)).pop().unwrap();
         (config, storage, last)
     };
+    response_gate.release();
     let parent = run_id_of(&config.db_path, "Orchestrator");
     let planner = run_id_of(&config.db_path, "Planner");
     let db = storage::Database::open(&config).unwrap();
     let tx = db.restart_transaction(RESTART).unwrap().unwrap();
     assert_eq!(tx.expected.len(), 2, "{label}");
-    let saved = db
-        .run_context(&planner.to_string())
+    // The builds: of this build the old build, the target and the adopted build are one.
+    let target_build = tx
+        .metadata
+        .planned_target()
         .unwrap()
-        .unwrap()
-        .config_json;
+        .successor_build
+        .clone();
     assert_eq!(
-        saved.contains("\"planner_scratch\":true"),
+        tx.metadata.old_build == target_build,
         current_build,
-        "{label}"
+        "{label}: {} -> {target_build}",
+        tx.metadata.old_build
     );
+    // The saved mark and flags of the child, and of its parent.
+    assert_eq!(
+        saved_flags(&db, planner),
+        (current_build, false, false),
+        "{label}: the Planner's mark, interactive and keep_alive"
+    );
+    assert_eq!(saved_flags(&db, parent), (false, true, true), "{label}");
     let before = bodies(&h).len();
 
     let (runtime, _, mut events) = build_process(
@@ -832,16 +1029,23 @@ async fn planned_handoff(wire: Wire, source: Source) {
         &current,
         &storage,
         &config,
-        read(),
+        Arc::new(tools::Read),
         Vec::new(),
         None,
         successor_prompts(),
-        current_build.then(|| sandboxed(&h)),
+        Some(sandbox()),
         true,
     );
     let proof = support::inherited_fixture_proof(&db, &storage.handle())
         .unwrap()
         .unwrap();
+    let adopted_build = proof.successor_build().to_owned();
+    assert_eq!(adopted_build, target_build, "{label}");
+    assert_eq!(
+        adopted_build == tx.metadata.old_build,
+        current_build,
+        "{label}: old build, target and adopted build"
+    );
     runtime.adopt_restart_handoff(proof).unwrap();
     let adopted = db.restart_transaction(RESTART).unwrap().unwrap();
     storage
@@ -868,18 +1072,22 @@ async fn planned_handoff(wire: Wire, source: Source) {
         .unwrap();
     let authority = CurrentRecoveryAuthority {
         members: BTreeMap::from([
-            (parent, saved_authority(&db, parent)),
-            (planner, saved_authority(&db, planner)),
+            (parent, production_authority(&db, parent, parent)),
+            (planner, production_authority(&db, planner, parent)),
         ]),
     };
+    let held = &authority.members[&planner];
     assert_eq!(
-        authority.members[&planner].planner_scratch, current_build,
-        "{label}: the authority carries the saved mark"
+        (held.planner_scratch, held.interactive, held.keep_alive),
+        (current_build, false, false),
+        "{label}: the Planner's authority is its saved mark, neither interactive nor kept alive"
     );
     let models = runtime.pin_recovery_models(&authority);
     runtime
         .prepare_planned_component_tool_evidence(&paused, &authority, &models)
         .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    // The pre-comparison ran for the child itself: its evidence exists (a missing input or
+    // adoption would skip it without a sound).
     let evidence = |run: RunId| {
         let member = tx
             .expected
@@ -888,33 +1096,28 @@ async fn planned_handoff(wire: Wire, source: Source) {
             .unwrap();
         db.restart_tools_evidence(RESTART, &member.run_id, &member.incarnation)
             .unwrap()
-            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: no pre-comparison for {run}"))
             .0
     };
-    {
-        let planner_evidence = evidence(planner);
-        let names = |tools: &[Value]| -> Vec<String> {
-            tools
-                .iter()
-                .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        assert_eq!(
-            names(&planner_evidence.old_wire.effective),
-            names(&planner_evidence.new.effective),
-            "{label}: the Planner's tools are the saved ones"
-        );
-        // A run of this build holds exactly its saved catalog; only text drift since the capture
-        // of the previous build's Planner may show as a change.
-        assert!(
-            !current_build || !planner_evidence.boundary,
-            "{label}: the Planner's catalog is the saved one"
-        );
-    }
+    let child_evidence = evidence(planner);
+    assert_eq!(
+        child_evidence.boundary, !current_build,
+        "{label}: the Planner's pre-comparison"
+    );
+    assert_eq!(
+        child_evidence.old_build == child_evidence.new_build,
+        current_build,
+        "{label}"
+    );
+    assert_eq!(
+        child_evidence.old_effective_fingerprint == child_evidence.new_effective_fingerprint,
+        current_build,
+        "{label}: effective fingerprints"
+    );
     assert_eq!(
         evidence(parent).boundary,
         !current_build,
-        "{label}: only the Orchestrator's changed `delegate` text, and only against the previous build"
+        "{label}: the Orchestrator's pre-comparison"
     );
     let reservation = runtime
         .reserve_automatic_activation(&paused.claim().manifest_id)
@@ -922,100 +1125,167 @@ async fn planned_handoff(wire: Wire, source: Source) {
     let (activated, publication) = runtime
         .activate_component(paused, authority, reservation)
         .unwrap();
-    assert_eq!(activated.len(), 2, "{label}");
+    assert_eq!(
+        activated
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [parent, planner].into_iter().collect(),
+        "{label}: the parent and the Planner are both activated"
+    );
     publication.release();
-    let mut all_events = until_waiting(&mut events, &[parent, planner]).await;
-    for text in ["Try the tools", "Reuse the prefix"] {
-        if current_build {
-            runtime
-                .send_agent_message(
-                    parent,
-                    planner,
-                    event_bus::AgentMessageKind::Send,
-                    text,
-                    None,
-                )
-                .unwrap();
-        } else {
-            runtime.send_message(planner, text.into()).unwrap();
-        }
-        all_events.extend(through_idle(&mut events, planner).await);
-        if current_build {
-            all_events.extend(through_phase(&mut events, parent, AgentRunPhase::Waiting).await);
-        }
-    }
+    let new_events = until_child_done_and_parent_idle(&mut events, parent, planner).await;
 
     let after: Vec<Value> = bodies(&h).split_off(before);
     let requests = planner_requests(&after);
-    assert_eq!(requests.len(), 5, "{label}");
-    for request in &requests {
-        assert_tool_names_kept(request, &recorded_last, &label);
-        assert_eq!(
-            request["tools"], requests[0]["tools"],
-            "{label}: one catalog"
-        );
-        if current_build {
-            assert_eq!(request["tools"], recorded_last["tools"], "{label}: catalog");
-        }
-        assert_eq!(
-            stable(wire, request),
-            stable(wire, &recorded_last),
-            "{label}: System, settings and affinity"
-        );
-    }
-    assert_history_extends(wire, &recorded_last, &requests[0], &label);
-    for pair in requests.windows(2) {
-        assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
-    }
-    let names = tool_names(&requests[0]);
-    for tool in ["shell", "write", "edit"] {
-        assert_eq!(
-            names.iter().any(|name| name == tool),
-            current_build,
-            "{label}: {tool}"
-        );
-    }
-    if current_build {
-        // Its shell runs; the file tools stay inside its scratch (covered with the runtime).
-        assert!(started_tools(&all_events, planner).contains(&"shell".to_owned()));
-    } else {
-        assert_direct_calls_refused(&all_events, planner, marker_dir.path(), &label);
+    let all_events: Vec<Event> = old_events.iter().cloned().chain(new_events).collect();
+    let trace = request_trace(&all_events, planner);
+    let diagnoses = planner_diagnoses(&all_events, planner);
+    for (index, diagnosis) in diagnoses.iter().enumerate() {
+        eprintln!("DIAG {label} {index}: {diagnosis:?}");
     }
     support::assert_no_unexpected_input(&all_events);
-    let diagnoses = planner_diagnoses(&all_events, planner);
-    assert_eq!(diagnoses.len(), requests.len(), "{label}");
-    for (index, diagnosis) in diagnoses.iter().enumerate() {
-        let diagnosis = diagnosis.as_ref().expect("diagnosed");
-        assert!(diagnosis.unexplained.is_empty(), "{label}: {diagnosis:?}");
-        if index == 0 {
-            // The request after the handoff: nothing but the wording of a tool of the previous build's
-            // Planner changed (a Planner of this build keeps its catalog exactly). A
-            // captured Responses scope names the old mock's endpoint, which cannot be reproduced.
-            let allowed: &[event_bus::CacheInputComponent] = if current_build {
-                &[]
-            } else {
-                &[event_bus::CacheInputComponent::Tools]
-            };
-            assert!(
-                diagnosis
-                    .changed
-                    .iter()
-                    .all(|component| allowed.contains(component)),
+    let consumed = |run: RunId| {
+        let member = tx
+            .expected
+            .iter()
+            .find(|member| member.run_id == run.to_string())
+            .unwrap();
+        db.restart_tools_evidence(RESTART, &member.run_id, &member.incarnation)
+            .unwrap()
+            .unwrap()
+    };
+    if current_build {
+        // A (the held request of this build) -> B (first after the handoff) -> C (next).
+        assert_eq!(requests.len(), 2, "{label}");
+        let chain = [vec![recorded_last.clone()], requests.clone()].concat();
+        assert_eq!(chain.len(), 3, "{label}");
+        for request in &chain {
+            assert_eq!(request["tools"], recorded_last["tools"], "{label}: catalog");
+            assert_eq!(
+                stable(wire, request),
+                stable(wire, &recorded_last),
+                "{label}: System, settings and affinity"
+            );
+        }
+        for pair in chain.windows(2) {
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+        }
+        let names = tool_names(&requests[0]);
+        for tool in ["shell", "write", "edit"] {
+            assert!(names.iter().any(|name| name == tool), "{label}: {tool}");
+        }
+        // The held response's call ran once and its result is in the history the Planner resumes
+        // with; the next call ran in its scratch.
+        assert_eq!(
+            result_text(&requests[0], "proto-2"),
+            "project file",
+            "{label}"
+        );
+        assert!(
+            result_text(&requests[1], "proto-3").contains("42"),
+            "{label}"
+        );
+        assert!(
+            started_tools(&all_events, planner).contains(&"shell".to_owned()),
+            "{label}"
+        );
+        // The Planner's first request, A, B and C.
+        assert_eq!(trace.len(), 4, "{label}: {trace:?}");
+        assert_cache_chain(&trace, &label);
+        // No boundary: not at the handoff, not later.
+        assert_eq!(diagnoses.len(), 4, "{label}");
+        for diagnosis in &diagnoses[1..] {
+            let diagnosis = diagnosis.as_ref().expect("diagnosed");
+            assert_eq!(
+                diagnosis.outcome,
+                event_bus::CacheInputOutcome::Stable,
                 "{label}: {diagnosis:?}"
             );
-            let scope = [event_bus::CacheIncomparableReason::ResponsesScopeChanged];
-            assert!(
-                diagnosis.incomparable.is_empty()
-                    || (!current_build && diagnosis.incomparable == scope),
-                "{label}: {diagnosis:?}"
+            assert!(diagnosis.boundaries.is_empty(), "{label}: {diagnosis:?}");
+        }
+        assert!(!consumed(planner).0.boundary, "{label}");
+    } else {
+        // The boundary request (B1) and the ones after it.
+        assert_eq!(requests.len(), 4, "{label}");
+        let expected_tools = expected_old_planner_tools(wire, &recorded_last);
+        for request in &requests {
+            assert_eq!(request["tools"], expected_tools, "{label}: catalog");
+            assert_eq!(
+                stable(wire, request),
+                stable(wire, &recorded_last),
+                "{label}: System, settings and affinity"
             );
+            let names = tool_names(request);
+            for tool in ["shell", "write", "edit"] {
+                assert!(!names.iter().any(|name| name == tool), "{label}: {tool}");
+            }
+        }
+        // The boundary keeps the whole history the previous build sent, and the held response's
+        // call has its one result.
+        assert_history_extends(wire, &recorded_last, &requests[0], &label);
+        assert_eq!(
+            result_text(&requests[0], "proto-2"),
+            "project file",
+            "{label}"
+        );
+        for pair in requests.windows(2) {
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+        }
+        assert_direct_calls_refused(&all_events, planner, marker_dir.path(), &label);
+        // One HandoffTools boundary, at the first request; the next request reads its input.
+        assert_eq!(trace.len(), 4, "{label}: {trace:?}");
+        assert_cache_chain(&trace, &label);
+        assert_eq!(diagnoses.len(), 4, "{label}");
+        let boundaries: Vec<_> = diagnoses
+            .iter()
+            .map(|diagnosis| diagnosis.as_ref().expect("diagnosed").boundaries.clone())
+            .collect();
+        assert_eq!(
+            boundaries,
+            vec![
+                vec![event_bus::CacheBoundary::HandoffTools],
+                vec![],
+                vec![],
+                vec![]
+            ],
+            "{label}: boundary position and count"
+        );
+        let first = diagnoses[0].as_ref().unwrap();
+        assert!(first.unexplained.is_empty(), "{label}: {first:?}");
+        // The saved Responses scope names the endpoint of the mock the fixture was captured
+        // against (a dynamic port), which this process cannot reproduce.
+        let scope: &[event_bus::CacheIncomparableReason] = if matches!(wire, Wire::ChatCompletions)
+        {
+            &[]
         } else {
+            &[event_bus::CacheIncomparableReason::ResponsesScopeChanged]
+        };
+        assert_eq!(first.incomparable.as_slice(), scope, "{label}: {first:?}");
+        for diagnosis in &diagnoses[1..] {
+            let diagnosis = diagnosis.as_ref().unwrap();
             assert_eq!(
                 diagnosis.outcome,
                 event_bus::CacheInputOutcome::Stable,
                 "{label}: {diagnosis:?}"
             );
         }
+        let (planner_evidence, planner_consumed) = consumed(planner);
+        assert!(planner_evidence.boundary && planner_consumed, "{label}");
+        let (parent_evidence, parent_consumed) = consumed(parent);
+        assert!(parent_evidence.boundary && parent_consumed, "{label}");
+        assert_ne!(
+            planner_evidence.old_catalog_fingerprint, planner_evidence.new_catalog_fingerprint,
+            "{label}"
+        );
+        assert_ne!(
+            planner_evidence.old_effective_fingerprint, planner_evidence.new_effective_fingerprint,
+            "{label}"
+        );
+        assert_ne!(
+            planner_evidence.old_build, planner_evidence.new_build,
+            "{label}"
+        );
     }
     assert_eq!(h.mock.remaining_scripts(), 0, "{label}");
     for run in [planner, parent] {
@@ -1025,12 +1295,14 @@ async fn planned_handoff(wire: Wire, source: Source) {
 }
 
 /// Commits a planned restart of both runs with the production expected-member, permissions and
-/// tool snapshot paths, armed before adoption (`predecessor-planner-scratch/capture.patch`).
+/// tool snapshot paths, armed before adoption. `release` lets the held response of the child
+/// through once the quiesce has begun.
 async fn capture_planned(
     old: &AgentRuntime,
     storage: &storage::Storage,
     parent: RunId,
     planner: RunId,
+    release: impl FnOnce(),
 ) {
     use storage::recovery::restart::RestartMutation;
     let recipe = || RecoveryRecipe {
@@ -1042,14 +1314,19 @@ async fn capture_planned(
     };
     let recipes = BTreeMap::from([(parent, recipe()), (planner, recipe())]);
     old.begin_planned_restart_quiesce(&recipes).unwrap();
+    release();
     old.wait_quiesced().await.unwrap();
     let fence = old.fence_dispatch_restart().await.unwrap();
     let gate = runtime::quiesce::HostRestartGate::default();
     assert!(gate.transition(1, runtime::quiesce::HostRestartPhase::Sealing));
     let sealed = gate.sealed(old, 1, fence).await.unwrap();
+    // The restart is of the build that runs it: the fixture's old and successor build are one.
     let mut metadata = support::fixture_restart_metadata(RESTART);
     metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
-    metadata.planned_target_mut().unwrap().successor_build = "different-fixture-build".into();
+    assert_eq!(
+        metadata.old_build,
+        metadata.planned_target().unwrap().successor_build
+    );
     let tx = storage
         .handle()
         .mutate_restart(
@@ -1093,49 +1370,4 @@ fn copy_db(h: &Harness, dir: &Path) -> storage::StorageConfig {
     };
     std::fs::copy(dir.join("run.sqlite"), &config.db_path).unwrap();
     config
-}
-
-/// The parent delegates an interactive child and, once the child idles, takes its report and idles
-/// too: waits for the second idle of the parent and returns the child, which is Waiting by then.
-async fn until_team_waiting(receiver: &mut EventReceiver, parent: RunId) -> RunId {
-    let mut child = None;
-    let mut child_waiting = false;
-    let mut parent_waits = 0;
-    while parent_waits < 2 || !child_waiting {
-        let event = receiver.recv().await.unwrap();
-        let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
-            &event.kind
-        else {
-            continue;
-        };
-        let waiting = *to == AgentRunPhase::Waiting;
-        if run_id == &parent.to_string() {
-            parent_waits += usize::from(waiting);
-        } else {
-            child = Some(run_id.parse::<RunId>().unwrap());
-            child_waiting = waiting;
-        }
-    }
-    child.unwrap()
-}
-
-/// Until `run` ends its turn: a delegated Planner idles as Waiting while it is alive and as Done once
-/// restored without a keep-alive, and either is the end of the turn.
-async fn through_idle(receiver: &mut EventReceiver, run: RunId) -> Vec<Event> {
-    let mut events = Vec::new();
-    loop {
-        let event = receiver.recv().await.unwrap();
-        let idle = matches!(
-            &event.kind,
-            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-                run_id,
-                to: AgentRunPhase::Waiting | AgentRunPhase::Done,
-                ..
-            }) if run_id == &run.to_string()
-        );
-        events.push(event);
-        if idle {
-            return events;
-        }
-    }
 }

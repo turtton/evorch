@@ -3,7 +3,7 @@
     "max_tokens": 321,
     "messages": [
       {
-        "content": "Stable cache contract instructions\n\nA lane keeps running when this lead stops or finishes.\n\nUse tools and preserve context\n\n## Intent Gate\n\nエントリー事前ルーティングにより タスク種別 と 実行形態 は既に選択されている。応答の前に、ユーザーの**現在のメッセージ**に対して次の 8 項目でその選択を検証すること。選択が現在のメッセージと整合しない場合は、検証結果に基づいて分類を訂正すること。\n\n| 分類軸 | 判定内容 |\n|---|---|\n| タスク種別 | 次の表から該当する種別を判定する |\n| 必要ケイパビリティ | 判定結果に必要なツールと権限を列挙する |\n| 変異可否 | ワークスペースへの書き込みが今回許されるかを判定する |\n| スコープ | 対象とするファイル・モジュール・調整範囲を特定する |\n| 不確実性 | 情報が不足している点とその確認方法を特定する |\n| 期待する出力 | ユーザーが受け取るべき成果物の形を特定する |\n| 完了条件 | 何をもって完了とみなすかを判定する |\n| 委譲要否 | 他ロールへの委譲が必要かを判定する |\n\nタスク種別の判定表:\n\n| 種別 | 判定基準 |\n|---|---|\n| 説明 (explain) | コードや仕組みの説明を求められている |\n| 実装 (implement) | 新しいコードや機能の作成を求められている |\n| 調査 (look into) | 読み取りと分析による状況把握を求められている |\n| 修正 (broken) | 壊れているものの修復を求められている |\n| リファクタ (refactor) | 振る舞いを変えない構造改善を求められている |\n\n実行形態 (ExecutionShape) の判定:\n\n- Direct: 単一ロールで完結でき、委譲が不要な場合に選択すること。\n- Coordinated: 調査の並列化、複数ロールの調整、委譲のいずれかが必要な場合に選択すること。\n\n重要: 直前のターンで得た変異 (mutation) の許可は一切持ち越されない。ユーザーの現在のメッセージごとに、変異可否を含む全項目を独立して判定すること。\n\n<!-- keyTriggers BEGIN -->\n### keyTriggers\n\n(該当なし)\n\n該当するトリガーが存在する場合のみ、対応するセクションを参照すること。\n<!-- keyTriggers END -->\n\nCompaction becomes eligible when context usage reaches 90% of the context window.\nPreserve provider cache reuse; do not break the stable prompt prefix unnecessarily.\ncall the `compact` tool at meaningful task boundaries when compaction is eligible.\navoid consecutive compaction; cooldown 1 turn(s) applies.",
+        "content": "Stable cache contract instructions\n\nA lane keeps running when this lead stops or finishes.\n\nUse tools and preserve context\n\n## Intent Gate\n\nエントリー事前ルーティングにより タスク種別 と 実行形態 は既に選択されている。応答の前に、ユーザーの**現在のメッセージ**に対して次の 8 項目でその選択を検証すること。選択が現在のメッセージと整合しない場合は、検証結果に基づいて分類を訂正すること。\n\n| 分類軸 | 判定内容 |\n|---|---|\n| タスク種別 | 次の表から該当する種別を判定する |\n| 必要ケイパビリティ | 判定結果に必要なツールと権限を列挙する |\n| 変異可否 | ワークスペースへの書き込みが今回許されるかを判定する |\n| スコープ | 対象とするファイル・モジュール・調整範囲を特定する |\n| 不確実性 | 情報が不足している点とその確認方法を特定する |\n| 期待する出力 | ユーザーが受け取るべき成果物の形を特定する |\n| 完了条件 | 何をもって完了とみなすかを判定する |\n| 委譲要否 | 他ロールへの委譲が必要かを判定する |\n\nタスク種別の判定表:\n\n| 種別 | 判定基準 |\n|---|---|\n| 説明 (explain) | コードや仕組みの説明を求められている |\n| 実装 (implement) | 新しいコードや機能の作成を求められている |\n| 調査 (look into) | 読み取りと分析による状況把握を求められている |\n| 修正 (broken) | 壊れているものの修復を求められている |\n| リファクタ (refactor) | 振る舞いを変えない構造改善を求められている |\n\n実行形態 (ExecutionShape) の判定:\n\n- Direct: 単一ロールで完結でき、委譲が不要な場合に選択すること。\n- Coordinated: 調査の並列化、複数ロールの調整、委譲のいずれかが必要な場合に選択すること。\n\n重要: 直前のターンで得た変異 (mutation) の許可は一切持ち越されない。ユーザーの現在のメッセージごとに、変異可否を含む全項目を独立して判定すること。\n\n<!-- keyTriggers BEGIN -->\n### keyTriggers\n\n(該当なし)\n\n該当するトリガーが存在する場合のみ、対応するセクションを参照すること。\n<!-- keyTriggers END -->\n\nCompaction becomes eligible when context usage reaches 90% of the context window.\nPreserve provider cache reuse; do not break the stable prompt prefix unnecessarily.\ncall the `compact` tool at meaningful task boundaries when compaction is eligible.\navoid consecutive compaction; cooldown 1 turn(s) applies.Current workspace (evorch): /tmp/evorch-planner-scratch-capture.Temporary files (evorch): $TMPDIR is /var/tmp/evo-1000-1b531f2b/lane-thread-run-01m95ma1xrhfrgra2ycz5s8a6e/.tmp4caLq3/attachment-scratch/planner-thread. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. `/tmp` and `~` point to different places in the shell and in the file tools, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. The directory is emptied when evorch restarts or another process takes over the thread.",
         "role": "system"
       },
       {
@@ -1278,17 +1278,43 @@
       },
       {
         "function": {
-          "description": "read",
+          "description": "Read a bounded range of a UTF-8 file. Prefer this over shell cat. offset is a 1-based line number; limit defaults to 300 lines (maximum 300). Returns at most 16 KiB of file text and continuation arguments when truncated. byte_offset continues within an oversized line. Use the returned offset and byte_offset together to read the next range. A .png, .jpg/.jpeg, .gif or .webp file (up to 3.75 MiB, longest side 8000 px) is returned as an image instead; range arguments are ignored.",
           "name": "read",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "index": {
+              "byte_offset": {
+                "description": "Bytes to skip within the selected line (default 0). Use the continuation value returned for a long line; must be a UTF-8 boundary.",
+                "minimum": 0,
                 "type": "integer"
+              },
+              "justification": {
+                "description": "Why this call needs a path outside the sandbox boundary. Required and nonempty for unsandboxed.",
+                "type": "string"
+              },
+              "limit": {
+                "description": "Maximum lines to return (default 300; larger values are capped at 300).",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "First line to read (1-based; default 1).",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sandbox_access": {
+                "default": "isolated",
+                "description": "isolated (default): only paths the sandboxed shell also sees, meaning the project root and this thread's $TMPDIR (read-write), the allowed directories listed in the system prompt (with their stated access), plus system, Nix store, tool output and Cargo/rustup cache paths (read-only). isolated names this sandbox boundary, not an isolated workspace. unsandboxed: one reviewed access outside that boundary; requires a nonempty justification and may be denied. Paths inside the boundary never need it.",
+                "enum": [
+                  "isolated",
+                  "unsandboxed"
+                ],
+                "type": "string"
               }
             },
-            "required": [
-              "index"
-            ],
             "type": "object"
           }
         },
@@ -1841,7 +1867,7 @@
     "max_tokens": 321,
     "messages": [
       {
-        "content": "Stable cache contract instructions\n\nUse tools and preserve context\n\nCompaction becomes eligible when context usage reaches 90% of the context window.\nPreserve provider cache reuse; do not break the stable prompt prefix unnecessarily.\ncall the `compact` tool at meaningful task boundaries when compaction is eligible.\navoid consecutive compaction; cooldown 1 turn(s) applies.",
+        "content": "Stable cache contract instructions\n\nUse tools and preserve context\n\nCompaction becomes eligible when context usage reaches 90% of the context window.\nPreserve provider cache reuse; do not break the stable prompt prefix unnecessarily.\ncall the `compact` tool at meaningful task boundaries when compaction is eligible.\navoid consecutive compaction; cooldown 1 turn(s) applies.Current workspace (evorch): /tmp/evorch-planner-scratch-capture.Temporary files (evorch): $TMPDIR is /var/tmp/evo-1000-1b531f2b/lane-thread-run-01m95ma1xrhfrgra2ycz5s8a6e/.tmp4caLq3/attachment-scratch/planner-thread. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. `/tmp` and `~` point to different places in the shell and in the file tools, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. The directory is emptied when evorch restarts or another process takes over the thread.",
         "role": "system"
       },
       {
@@ -2048,17 +2074,43 @@
       },
       {
         "function": {
-          "description": "read",
+          "description": "Read a bounded range of a UTF-8 file. Prefer this over shell cat. offset is a 1-based line number; limit defaults to 300 lines (maximum 300). Returns at most 16 KiB of file text and continuation arguments when truncated. byte_offset continues within an oversized line. Use the returned offset and byte_offset together to read the next range. A .png, .jpg/.jpeg, .gif or .webp file (up to 3.75 MiB, longest side 8000 px) is returned as an image instead; range arguments are ignored.",
           "name": "read",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "index": {
+              "byte_offset": {
+                "description": "Bytes to skip within the selected line (default 0). Use the continuation value returned for a long line; must be a UTF-8 boundary.",
+                "minimum": 0,
                 "type": "integer"
+              },
+              "justification": {
+                "description": "Why this call needs a path outside the sandbox boundary. Required and nonempty for unsandboxed.",
+                "type": "string"
+              },
+              "limit": {
+                "description": "Maximum lines to return (default 300; larger values are capped at 300).",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "First line to read (1-based; default 1).",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sandbox_access": {
+                "default": "isolated",
+                "description": "isolated (default): only paths the sandboxed shell also sees, meaning the project root and this thread's $TMPDIR (read-write), the allowed directories listed in the system prompt (with their stated access), plus system, Nix store, tool output and Cargo/rustup cache paths (read-only). isolated names this sandbox boundary, not an isolated workspace. unsandboxed: one reviewed access outside that boundary; requires a nonempty justification and may be denied. Paths inside the boundary never need it.",
+                "enum": [
+                  "isolated",
+                  "unsandboxed"
+                ],
+                "type": "string"
               }
             },
-            "required": [
-              "index"
-            ],
             "type": "object"
           }
         },
@@ -2391,7 +2443,7 @@
     "max_tokens": 321,
     "messages": [
       {
-        "content": "Stable cache contract instructions\n\nUse tools and preserve context\n\nCompaction becomes eligible when context usage reaches 90% of the context window.\nPreserve provider cache reuse; do not break the stable prompt prefix unnecessarily.\ncall the `compact` tool at meaningful task boundaries when compaction is eligible.\navoid consecutive compaction; cooldown 1 turn(s) applies.",
+        "content": "Stable cache contract instructions\n\nUse tools and preserve context\n\nCompaction becomes eligible when context usage reaches 90% of the context window.\nPreserve provider cache reuse; do not break the stable prompt prefix unnecessarily.\ncall the `compact` tool at meaningful task boundaries when compaction is eligible.\navoid consecutive compaction; cooldown 1 turn(s) applies.Current workspace (evorch): /tmp/evorch-planner-scratch-capture.Temporary files (evorch): $TMPDIR is /var/tmp/evo-1000-1b531f2b/lane-thread-run-01m95ma1xrhfrgra2ycz5s8a6e/.tmp4caLq3/attachment-scratch/planner-thread. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. `/tmp` and `~` point to different places in the shell and in the file tools, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. The directory is emptied when evorch restarts or another process takes over the thread.",
         "role": "system"
       },
       {
@@ -2403,18 +2455,18 @@
         "tool_calls": [
           {
             "function": {
-              "arguments": "{\"index\":0}",
+              "arguments": "{\"path\":\"/tmp/evorch-planner-scratch-capture/inside.txt\"}",
               "name": "read"
             },
-            "id": "call-0",
+            "id": "proto-1",
             "type": "function"
           }
         ]
       },
       {
-        "content": "result-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\nresult-0: 日本語とASCII\n",
+        "content": "project file",
         "role": "tool",
-        "tool_call_id": "call-0"
+        "tool_call_id": "proto-1"
       }
     ],
     "model": "mock-model",
@@ -2616,17 +2668,43 @@
       },
       {
         "function": {
-          "description": "read",
+          "description": "Read a bounded range of a UTF-8 file. Prefer this over shell cat. offset is a 1-based line number; limit defaults to 300 lines (maximum 300). Returns at most 16 KiB of file text and continuation arguments when truncated. byte_offset continues within an oversized line. Use the returned offset and byte_offset together to read the next range. A .png, .jpg/.jpeg, .gif or .webp file (up to 3.75 MiB, longest side 8000 px) is returned as an image instead; range arguments are ignored.",
           "name": "read",
           "parameters": {
+            "additionalProperties": false,
             "properties": {
-              "index": {
+              "byte_offset": {
+                "description": "Bytes to skip within the selected line (default 0). Use the continuation value returned for a long line; must be a UTF-8 boundary.",
+                "minimum": 0,
                 "type": "integer"
+              },
+              "justification": {
+                "description": "Why this call needs a path outside the sandbox boundary. Required and nonempty for unsandboxed.",
+                "type": "string"
+              },
+              "limit": {
+                "description": "Maximum lines to return (default 300; larger values are capped at 300).",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "First line to read (1-based; default 1).",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sandbox_access": {
+                "default": "isolated",
+                "description": "isolated (default): only paths the sandboxed shell also sees, meaning the project root and this thread's $TMPDIR (read-write), the allowed directories listed in the system prompt (with their stated access), plus system, Nix store, tool output and Cargo/rustup cache paths (read-only). isolated names this sandbox boundary, not an isolated workspace. unsandboxed: one reviewed access outside that boundary; requires a nonempty justification and may be denied. Paths inside the boundary never need it.",
+                "enum": [
+                  "isolated",
+                  "unsandboxed"
+                ],
+                "type": "string"
               }
             },
-            "required": [
-              "index"
-            ],
             "type": "object"
           }
         },
