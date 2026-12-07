@@ -505,7 +505,7 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
 
     // The agent decides from the overview and subscribes. Both are the host's, between turns.
     let caller = world.rig.caller();
-    let sources = match world.rig.host.read_sources(&caller).await {
+    let sources = match world.rig.host.read_sources(&caller, None).await {
         runtime::discord_tools::DiscordToolAnswer::Json(line) => {
             serde_json::from_str::<Value>(&line).unwrap()
         }

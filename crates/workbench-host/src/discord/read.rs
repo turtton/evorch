@@ -158,7 +158,8 @@ pub async fn read(
             if floor.excludes(&message.detected.id) {
                 break 'pages;
             }
-            let Ok(value) = visible(adapter, binding, message, &mut lookups, &mut order).await
+            let Ok(value) =
+                visible(adapter, binding, message, &mut lookups, &mut order, scope).await
             else {
                 return None;
             };
@@ -189,6 +190,7 @@ async fn visible(
     message: &ReadMessage,
     lookups: &mut HashMap<DiscordId, Option<Vec<DiscordId>>>,
     order: &mut RoleOrder,
+    scope: Scope<'_>,
 ) -> Result<Option<Value>, CredentialLost> {
     let detected = &message.detected;
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
@@ -215,18 +217,25 @@ async fn visible(
         Some(roles) => RoleResolution::Resolved(roles),
         None => RoleResolution::Unresolved,
     };
-    // Visibility takes every role the author holds; the one highest role only picks whose rule
-    // describes them. The role itself is judged here and not shown.
-    let ranked_order = match (&roles, binding.roles.is_empty()) {
-        (Some(_), false) => order.get(adapter).await?,
-        _ => None,
-    };
-    let decision = if binding.enabled {
-        binding
-            .judge_author_ranked(&detected.author, resolution, ranked_order)
-            .decision
-    } else {
-        return Ok(None);
+    let decision = match scope {
+        // The parent channel keeps the judgement it has always had until the owner-visible
+        // switch (ADR 0049, DC-13): the rule-by-rule description, with no ranking of roles.
+        Scope::Parent => config::current_visibility(binding, &detected.author, resolution),
+        // A thread is new in this build and not reachable from the catalog: its authors are
+        // described by their highest role, which Discord's own order decides. Visibility still
+        // takes every role the author holds; the role itself is judged here and not shown.
+        Scope::Thread { .. } => {
+            let ranked_order = match (&roles, binding.roles.is_empty()) {
+                (Some(_), false) => order.get(adapter).await?,
+                _ => None,
+            };
+            if !binding.enabled {
+                return Ok(None);
+            }
+            binding
+                .judge_author_ranked(&detected.author, resolution, ranked_order)
+                .decision
+        }
     };
     if !decision.visibility.can_read() {
         return Ok(None);

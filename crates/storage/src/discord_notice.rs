@@ -472,6 +472,9 @@ pub enum DiscordThreadSettlement {
     Visible,
     /// Hidden now: a block, a bot origin, or no way left to know where it comes from.
     Hidden,
+    /// Only ignored now: readable, but nothing of it is announced or counted. What was pending
+    /// for it goes; its subscription, if any, stays.
+    Quiet,
     /// Discord no longer has it, or no longer lets the bot read it.
     Gone,
 }

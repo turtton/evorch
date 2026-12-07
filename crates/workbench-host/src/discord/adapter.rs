@@ -35,7 +35,9 @@ use super::rest::{Call, DiscordRest, RestError};
 /// Discord's page size limit for channel history.
 pub const PAGE_LIMIT: u8 = 100;
 mod threads;
-pub use threads::{GuildRoles, LABEL_SCALARS, MemberFacts, PublicThread, snowflake_ms};
+pub use threads::{
+    GuildRoles, LABEL_SCALARS, MemberFacts, PublicThread, StarterMark, snowflake_ms,
+};
 
 /// A page of 100 messages with embeds can be large; more than this is not read.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;

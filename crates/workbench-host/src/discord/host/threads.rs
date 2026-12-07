@@ -18,7 +18,7 @@
 //! count, no wake); one ignored origin keeps it from being announced or counted but leaves it
 //! readable. If an origin cannot be established, the thread is hidden.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use config::{
@@ -29,20 +29,22 @@ use runtime::AgentRuntime;
 use runtime::discord_delivery::{ScannedMessage, ScannedThread};
 use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer};
 use serde_json::{Value, json};
-use storage::discord_notice::{DiscordFloor, DiscordThreadRow, DiscordThreadSettlement};
+use storage::discord_notice::{
+    DiscordFloor, DiscordNotice, DiscordThreadRow, DiscordThreadSettlement,
+};
 
 use super::{Connection, DiscordHost, Live, TickBudget};
 use crate::discord::adapter::{
     Baseline, DiscordAdapter, GuildRoles, MemberFacts, PAGE_LIMIT, PageAnchor, PublicThread,
-    snowflake_ms,
+    StarterMark, snowflake_ms,
 };
 use crate::discord::read::{self, Floor};
 use crate::discord::rest::RestError;
 
 /// REST requests one source may spend on threads in one tick.
-pub(super) const REQUESTS_PER_TICK: usize = 20;
+pub(super) const REQUESTS_PER_TICK: usize = 40;
 /// REST requests every source of a host may spend on threads in one tick.
-pub(super) const REQUESTS_PER_TICK_ALL: usize = 40;
+pub(super) const REQUESTS_PER_TICK_ALL: usize = 80;
 /// New threads one source judges in one tick; the rest wait for the next.
 pub const NEW_THREADS_PER_TICK: usize = 10;
 /// Pages of one subscribed thread read in one tick.
@@ -50,15 +52,13 @@ pub const THREAD_PAGES_PER_TICK: usize = 2;
 /// Threads one source lists in one `sources` answer.
 pub const SOURCES_CHILDREN: usize = 25;
 /// Member lookups one explicit call may make.
-pub const CALL_LOOKUPS: usize = 25;
+pub const CALL_LOOKUPS: usize = 50;
 /// REST requests one explicit call may make.
-pub const CALL_REQUESTS: usize = 60;
+pub const CALL_REQUESTS: usize = 150;
 /// Longest overview, in Unicode scalars.
 pub const OVERVIEW_SCALARS: usize = 200;
 /// Longest answer of an explicit call, after escaping.
 const MAX_ANSWER_BYTES: usize = 12 * 1024;
-/// How far the first listing of a source assumes the local clock may run ahead of Discord's.
-const FLOOR_SKEW_MS: i64 = 120_000;
 /// Messages of a thread one overview page looks through.
 const OVERVIEW_PAGE: u8 = 50;
 const OVERVIEW_PAGES: usize = 2;
@@ -188,6 +188,18 @@ impl<'a> Judge<'a> {
             Err(error) if transient(&error) => return Err(Stop::Transient(error)),
             Err(_) => return Ok(None),
         };
+        if starter.is_none() {
+            // No such message in the parent is two things: a thread made on its own, and a thread
+            // started from a message that has been deleted since. Only the first has no author to
+            // judge; the second might come from a blocked person, so it stays hidden.
+            self.allowance.request()?;
+            match self.adapter.starter_mark(&thread.id).await {
+                Ok(StarterMark::Standalone) => {}
+                Ok(StarterMark::FromMessage | StarterMark::Unknown) => return Ok(None),
+                Err(error) if transient(&error) => return Err(Stop::Transient(error)),
+                Err(_) => return Ok(None),
+            }
+        }
         let facts = self.member(&creator).await?;
         let creator_author = OriginAuthor {
             author: creator.clone(),
@@ -290,10 +302,10 @@ impl DiscordHost {
         let listed = connection.adapter.active_public_threads().await?;
         let Some(floor_ms) = floor_ms else {
             // The first listing under this connection is a baseline: what is active now is not
-            // new, and neither is anything that existed before the newest thing Discord has shown
-            // (the parent's baseline message, an active thread). The local clock only ever
-            // raises it, so a thread that was archived and is opened again is not taken for a
-            // new one.
+            // new, and neither is anything that existed before the newest time Discord has shown
+            // (the parent's baseline message, an active thread) or this clock says it is now. A
+            // thread made before this moment and archived at it is therefore never taken for a new
+            // one when it opens again; a thread made in a gap this cannot see is not announced.
             let parent_ms = match parent_floor {
                 DiscordFloor::At(id) => DiscordId::try_from(id.as_str())
                     .map(|id| snowflake_ms(&id))
@@ -305,9 +317,7 @@ impl DiscordHost {
                 .map(|thread| thread.created_ms)
                 .max()
                 .unwrap_or(0);
-            let floor = listed_ms
-                .max(parent_ms)
-                .max(self.clock.now_ms().saturating_sub(FLOOR_SKEW_MS));
+            let floor = listed_ms.max(parent_ms).max(self.clock.now_ms());
             if self
                 .current(&live.resolved.name, epochs.generation)
                 .is_some_and(|current| current.epochs == epochs)
@@ -459,27 +469,32 @@ impl DiscordHost {
         let Ok(thread) = DiscordId::try_from(row.thread_id.as_str()) else {
             return Ok(());
         };
+        // Who the thread comes from is judged again before every page: a role that changed on
+        // Discord's side moves no policy number of the owner's, and a thread that was subscribed
+        // to while only ignored must stay silent.
+        if let Err(stop) = judge.allowance.request() {
+            return finish(stop);
+        }
+        let Some(found) = connection.adapter.public_thread(&thread).await? else {
+            self.settle(live, &thread, DiscordThreadSettlement::Gone);
+            return Ok(());
+        };
+        let visibility = match judge.origin(&found).await {
+            Ok(Some(origin)) => binding.judge_thread(&origin, None).visibility,
+            Ok(None) => Visibility::Hidden,
+            Err(stop) => return finish(stop),
+        };
+        if visibility == Visibility::Hidden {
+            self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+            return Ok(());
+        }
         if row.policy != epochs.policy.get() {
-            // The owner's rules changed since the origin of this thread was last judged.
-            if let Err(stop) = judge.allowance.request() {
-                return finish(stop);
-            }
-            let Some(found) = connection.adapter.public_thread(&thread).await? else {
-                self.settle(live, &thread, DiscordThreadSettlement::Gone);
-                return Ok(());
-            };
-            match judge.origin(&found).await {
-                Ok(Some(origin))
-                    if binding.judge_thread(&origin, None).visibility != Visibility::Hidden =>
-                {
-                    self.settle(live, &thread, DiscordThreadSettlement::Visible);
-                }
-                Ok(_) => {
-                    self.settle(live, &thread, DiscordThreadSettlement::Hidden);
-                    return Ok(());
-                }
-                Err(stop) => return finish(stop),
-            }
+            self.settle(live, &thread, DiscordThreadSettlement::Visible);
+        }
+        // An ignored origin moves the position along and announces nothing.
+        let quiet = visibility != Visibility::Normal;
+        if quiet {
+            self.settle(live, &thread, DiscordThreadSettlement::Quiet);
         }
         let mut cursor = row
             .cursor
@@ -506,20 +521,37 @@ impl DiscordHost {
                 return Ok(());
             };
             let full = page.messages.len() >= usize::from(PAGE_LIMIT);
+            // Oldest first: when this tick cannot look up every author of the page, what was
+            // judged is a run of messages from the position, which commits, and the rest is read
+            // again from where it ends.
+            let mut ascending = page.messages;
+            ascending.reverse();
             let mut scanned = Vec::new();
-            for message in page.messages {
-                let roles = if message.kind == AuthorKind::Human {
-                    match judge.roles_of(&message.author).await {
-                        Ok(roles) => roles,
-                        // A page whose authors this tick cannot look up is left uncommitted: the
-                        // position stays and the next tick reads it again.
-                        Err(stop) => return finish(stop),
-                    }
-                } else {
-                    Some(Vec::new())
-                };
-                scanned.push(ScannedMessage { message, roles });
+            let mut stopped = None;
+            if !quiet {
+                for message in ascending {
+                    let roles = if message.kind == AuthorKind::Human {
+                        match judge.roles_of(&message.author).await {
+                            Ok(roles) => roles,
+                            Err(stop) => {
+                                stopped = Some(stop);
+                                break;
+                            }
+                        }
+                    } else {
+                        Some(Vec::new())
+                    };
+                    scanned.push(ScannedMessage { message, roles });
+                }
             }
+            let reached = if quiet {
+                newest
+            } else {
+                match scanned.last() {
+                    Some(last) => last.message.id.clone(),
+                    None => return stopped.map_or(Ok(()), finish),
+                }
+            };
             let Some(current) = self
                 .current(&live.resolved.name, epochs.generation)
                 .filter(|current| current.epochs == epochs)
@@ -553,18 +585,146 @@ impl DiscordHost {
                     row.subscription,
                     &thread_ref,
                     &scanned,
-                    &newest,
+                    &reached,
                 )
                 .is_err()
             {
                 return Ok(());
             }
-            cursor = newest;
+            if let Some(stop) = stopped {
+                return finish(stop);
+            }
+            cursor = reached;
             if !full {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// The notices of threads among `notices` that may still be delivered, judged against Discord
+    /// as it is now. A thread that is hidden, only ignored or gone is retired with its pending
+    /// notices; one that cannot be judged this time (the connection is not there, a request
+    /// failed, the allowance is spent) is left pending and not delivered. Notices without a
+    /// thread are not this function's concern and are dropped from the answer.
+    pub(super) async fn verify_thread_notices(
+        &self,
+        notices: Vec<DiscordNotice>,
+    ) -> Vec<DiscordNotice> {
+        let mut by_source: BTreeMap<(String, u64), Vec<&DiscordNotice>> = BTreeMap::new();
+        for notice in &notices {
+            if notice.thread_id.is_some() {
+                by_source
+                    .entry((notice.channel_id.clone(), notice.generation))
+                    .or_default()
+                    .push(notice);
+            }
+        }
+        let mut allowed: HashSet<String> = HashSet::new();
+        for ((channel, generation), group) in by_source {
+            let Some(live) = self.live().into_iter().find(|live| {
+                live.binding.channel_id.as_str() == channel
+                    && live.resolved.generation.get() == generation
+            }) else {
+                continue;
+            };
+            let Some(connection) = self
+                .connection(&live.resolved.name)
+                .filter(|connection| connection.generation == live.resolved.generation)
+            else {
+                continue;
+            };
+            if !self.credential_holds(&connection, &live.binding).await {
+                continue;
+            }
+            let epochs = live.epochs();
+            let mut judge = Judge::new(
+                &connection.adapter,
+                &live.binding,
+                Allowance {
+                    requests: CALL_REQUESTS,
+                    lookups: CALL_LOOKUPS,
+                },
+            );
+            let mut verdicts: HashMap<&str, Option<bool>> = HashMap::new();
+            for notice in group {
+                let Some(thread) = notice.thread_id.as_deref() else {
+                    continue;
+                };
+                if notice.policy != epochs.policy.get() {
+                    continue;
+                }
+                let verdict = match verdicts.get(thread) {
+                    Some(known) => *known,
+                    None => {
+                        let found = self
+                            .judge_pending_thread(&connection, &live, &mut judge, thread)
+                            .await;
+                        verdicts.insert(thread, found);
+                        found
+                    }
+                };
+                if verdict == Some(true) {
+                    allowed.insert(notice.notification_id.clone());
+                }
+            }
+            // The look at Discord took time: what it found counts only while the source is the
+            // one it was made for.
+            if !self
+                .current(&live.resolved.name, epochs.generation)
+                .is_some_and(|now| now.epochs == epochs)
+            {
+                for notice in &notices {
+                    if notice.channel_id == channel && notice.generation == generation {
+                        allowed.remove(&notice.notification_id);
+                    }
+                }
+            }
+        }
+        notices
+            .into_iter()
+            .filter(|notice| allowed.contains(&notice.notification_id))
+            .collect()
+    }
+
+    /// `Some(true)`: deliver. `Some(false)`: the thread was retired. `None`: not decided now.
+    async fn judge_pending_thread(
+        &self,
+        connection: &Arc<Connection>,
+        live: &Live,
+        judge: &mut Judge<'_>,
+        thread: &str,
+    ) -> Option<bool> {
+        let thread = DiscordId::try_from(thread).ok()?;
+        judge.allowance.request().ok()?;
+        let found = match connection.adapter.public_thread(&thread).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                self.settle(live, &thread, DiscordThreadSettlement::Gone);
+                return Some(false);
+            }
+            Err(error) if transient(&error) => return None,
+            Err(_) => {
+                self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+                return Some(false);
+            }
+        };
+        let visibility = match judge.origin(&found).await {
+            Ok(Some(origin)) => live.binding.judge_thread(&origin, None).visibility,
+            Ok(None) => Visibility::Hidden,
+            Err(_) => return None,
+        };
+        match visibility {
+            Visibility::Normal => Some(true),
+            Visibility::Hidden => {
+                self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+                Some(false)
+            }
+            _ => {
+                self.settle(live, &thread, DiscordThreadSettlement::Quiet);
+                Some(false)
+            }
+        }
     }
 
     fn settle(&self, live: &Live, thread: &DiscordId, settlement: DiscordThreadSettlement) {
@@ -689,7 +849,19 @@ impl DiscordHost {
     /// The registered parents of the caller's intake and the public threads of each that the
     /// agent may read, each with a reference. A thread that is hidden is not there, and nothing
     /// tells a thread that is only ignored from any other.
-    pub async fn read_sources(&self, caller: &DiscordCaller) -> DiscordToolAnswer {
+    ///
+    /// At most [`SOURCES_CHILDREN`] threads of a source are shown and a source is judged within
+    /// the allowance of one call ([`CALL_REQUESTS`], [`CALL_LOOKUPS`]); what is shown counts
+    /// only threads that may be seen, so hidden ones never take a place. When more threads may
+    /// follow, or the allowance ended before the list did, the entry of the source carries a
+    /// `next_cursor`, an opaque handle of this host that stands for no thread the agent could
+    /// name; passed as `after`, it continues that one source behind the threads already
+    /// judged.
+    pub async fn read_sources(
+        &self,
+        caller: &DiscordCaller,
+        after: Option<&str>,
+    ) -> DiscordToolAnswer {
         let root = std::fs::canonicalize(&caller.project_root).ok();
         let mut sources: Vec<(Arc<Connection>, Live)> = self
             .live()
@@ -705,6 +877,12 @@ impl DiscordHost {
             })
             .collect();
         sources.sort_by_key(|(_, live)| live.binding.channel_id.to_string());
+        if let Some(handle) = after {
+            let Some(channel) = self.refs.source_of(handle) else {
+                return DiscordToolAnswer::Unavailable;
+            };
+            sources.retain(|(_, live)| live.binding.channel_id == channel);
+        }
         let mut answered = Vec::new();
         let mut checks = Vec::new();
         for (connection, live) in sources {
@@ -713,6 +891,19 @@ impl DiscordHost {
             }
             let epochs = live.epochs();
             let binding = &live.binding;
+            let resume_after = match after {
+                None => None,
+                Some(handle) => {
+                    let held = self.refs.open(handle, RefKind::Cursor, binding, &epochs);
+                    match held
+                        .ok()
+                        .and_then(|held| held.open(RefKind::Cursor, binding, &epochs).ok().cloned())
+                    {
+                        Some(row) => Some(row),
+                        None => return DiscordToolAnswer::Unavailable,
+                    }
+                }
+            };
             let Some(source_ref) = self.refs.issue(
                 RefKind::Source,
                 binding,
@@ -722,6 +913,7 @@ impl DiscordHost {
                 return DiscordToolAnswer::Unavailable;
             };
             let mut threads = Vec::new();
+            let mut next_cursor = None;
             if binding.discover_public_threads {
                 let subscribed: HashSet<String> = self
                     .storage
@@ -746,35 +938,76 @@ impl DiscordHost {
                     return DiscordToolAnswer::Unavailable;
                 };
                 listed.reverse();
-                for thread in listed.iter().take(SOURCES_CHILDREN) {
+                let mut index = resume_after
+                    .as_ref()
+                    .and_then(|row| listed.iter().position(|thread| thread.id == *row))
+                    .map_or(0, |at| at + 1);
+                // The row the cursor of this answer stands at: the last one shown when the limit
+                // ended the list (the next visible thread is then judged again, and no thread
+                // that was only hidden is told by the cursor), the last one judged when the
+                // allowance did.
+                let mut last_shown = None;
+                let mut last_judged = None;
+                let mut more_after = None;
+                while index < listed.len() {
+                    let thread = &listed[index];
                     let origin = match judge.origin(thread).await {
-                        Ok(Some(origin)) => origin,
-                        Ok(None) => continue,
-                        Err(Stop::Exhausted) => break,
+                        Ok(origin) => origin,
+                        Err(Stop::Exhausted) => {
+                            more_after = last_judged.or_else(|| index.checked_sub(1));
+                            break;
+                        }
                         Err(Stop::Transient(_)) => return DiscordToolAnswer::Unavailable,
                     };
-                    if binding.judge_thread(&origin, None).visibility == Visibility::Hidden {
-                        continue;
+                    let shown = origin.is_some_and(|origin| {
+                        binding.judge_thread(&origin, None).visibility != Visibility::Hidden
+                    });
+                    if shown {
+                        if threads.len() >= SOURCES_CHILDREN {
+                            more_after = last_shown;
+                            break;
+                        }
+                        let Some(thread_ref) = self.refs.issue_in_thread(
+                            RefKind::Thread,
+                            binding,
+                            &epochs,
+                            thread.id.clone(),
+                            thread.id.clone(),
+                            0,
+                        ) else {
+                            return DiscordToolAnswer::Unavailable;
+                        };
+                        threads.push(json!({
+                            "thread_ref": thread_ref,
+                            "title": thread.title,
+                            "subscribed": subscribed.contains(thread.id.as_str()),
+                        }));
+                        last_shown = Some(index);
                     }
-                    let Some(thread_ref) = self.refs.issue_in_thread(
-                        RefKind::Thread,
-                        binding,
-                        &epochs,
-                        thread.id.clone(),
-                        thread.id.clone(),
-                        0,
-                    ) else {
+                    last_judged = Some(index);
+                    index += 1;
+                }
+                let behind = more_after
+                    .map(|at| &listed[at].id)
+                    .or(resume_after.as_ref());
+                if index < listed.len()
+                    && let Some(row) = behind
+                {
+                    let Some(handle) =
+                        self.refs
+                            .issue(RefKind::Cursor, binding, &epochs, row.clone())
+                    else {
                         return DiscordToolAnswer::Unavailable;
                     };
-                    threads.push(json!({
-                        "thread_ref": thread_ref,
-                        "title": thread.title,
-                        "subscribed": subscribed.contains(thread.id.as_str()),
-                    }));
+                    next_cursor = Some(handle);
                 }
             }
             checks.push((live.resolved.name.clone(), epochs));
-            answered.push(json!({"source_ref": source_ref, "threads": threads}));
+            let mut entry = json!({"source_ref": source_ref, "threads": threads});
+            if let (Some(cursor), Some(map)) = (next_cursor, entry.as_object_mut()) {
+                map.insert("next_cursor".into(), Value::String(cursor));
+            }
+            answered.push(entry);
         }
         let unchanged = caller.live.is_live()
             && checks.iter().all(|(name, epochs)| {

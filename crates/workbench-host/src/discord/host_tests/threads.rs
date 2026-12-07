@@ -44,6 +44,9 @@ pub(in crate::discord) struct State {
     pub(in crate::discord) messages: HashMap<String, Vec<(u64, String, String, Value)>>,
     /// Who wrote the message a thread was started from, by thread ID.
     pub(in crate::discord) starters: HashMap<String, String>,
+    /// Threads that hold a thread-starter message with their own ID (type 21): the ones started
+    /// from a message of the parent, whether or not that message is still there.
+    pub(in crate::discord) from_message: std::collections::HashSet<String>,
     /// Members of a guild: roles and whether the account is a bot.
     pub(in crate::discord) members: HashMap<(String, String), (Vec<String>, bool)>,
     /// Roles of a guild: ID, position, name.
@@ -155,6 +158,15 @@ impl Respond for Discord {
                     .collect();
                 ResponseTemplate::new(200).set_body_json(page)
             }
+            ["channels", thread, "messages", mark] if thread == mark => {
+                if state.from_message.contains(*thread) {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": mark, "channel_id": thread, "type": 21,
+                    }))
+                } else {
+                    missing()
+                }
+            }
             ["channels", parent, "messages", started] => match state.starters.get(*started) {
                 Some(author) => ResponseTemplate::new(200).set_body_json(message_object(
                     parent,
@@ -176,7 +188,7 @@ impl Respond for Discord {
 }
 
 /// Thread-sized IDs only: the ones of the rig's own channels are short.
-const ROUTES: &str = r"^/api/v10/(guilds/[0-9]+/(threads/active|roles|members/[0-9]+)|channels/[0-9]{6,}(/messages)?|channels/(200|210)/messages/[0-9]{6,})$";
+const ROUTES: &str = r"^/api/v10/(guilds/[0-9]+/(threads/active|roles|members/[0-9]+)|channels/[0-9]{6,}(/messages)?|channels/(200|210)/messages/[0-9]{6,}|channels/[0-9]{6,}/messages/[0-9]{6,})$";
 
 /// The routes of threads, guild roles and members on `server`, answered from the returned state.
 pub(in crate::discord) async fn mount_thread_routes(server: &wiremock::MockServer) -> Shared {
@@ -347,6 +359,28 @@ impl World {
             .insert(thread.into(), author.into());
     }
 
+    /// The thread was started from a message of its parent, so Discord keeps a thread-starter
+    /// message in it; give the parent's message a `start_from` entry for as long as it exists.
+    fn mark_from_message(&self, thread: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .from_message
+            .insert(thread.into());
+    }
+
+    /// The message a thread was started from is deleted; the thread-starter message stays.
+    fn delete_starter(&self, thread: &str) {
+        self.state.lock().unwrap().starters.remove(thread);
+    }
+
+    fn set_member_roles(&self, guild: &str, user: &str, roles: &[&str]) {
+        self.state.lock().unwrap().members.insert(
+            (guild.into(), user.into()),
+            (roles.iter().map(|r| (*r).to_owned()).collect(), false),
+        );
+    }
+
     fn say(&self, thread: &str, id: u64, author: &str, content: &str, extra: Value) {
         self.state
             .lock()
@@ -429,12 +463,12 @@ impl World {
             .await
             .unwrap()
             .iter()
-            .filter(|r| r.method.as_str() == "GET" && r.url.path().contains(needle))
+            .filter(|r| r.method.as_str() == "GET" && r.url.path().ends_with(needle))
             .count()
     }
 
     async fn sources(&self) -> Value {
-        json_of(self.rig.host.read_sources(&self.rig.caller()).await)
+        json_of(self.rig.host.read_sources(&self.rig.caller(), None).await)
     }
 
     async fn thread_ref(&self, title: &str) -> String {
@@ -658,7 +692,7 @@ async fn a_source_without_discovery_never_asks_for_threads() {
     assert_eq!(w.thread_rows(), 0);
     assert!(w.notices().is_empty());
     assert!(
-        is_unavailable(&w.rig.host.read_sources(&w.rig.caller()).await)
+        is_unavailable(&w.rig.host.read_sources(&w.rig.caller(), None).await)
             || w.sources().await["sources"][0]["threads"]
                 .as_array()
                 .unwrap()
@@ -1219,11 +1253,13 @@ async fn a_deleted_thread_loses_its_subscription_and_a_reopened_one_is_not_annou
 
     w.archive("700502", false);
     w.tick().await;
-    assert_eq!(
-        w.discoveries().len(),
-        2,
-        "no second announcement of Sleeper"
-    );
+    // What was pending for the deleted thread went with it; the reopened one is announced once.
+    let found: Vec<String> = w
+        .discoveries()
+        .into_iter()
+        .filter_map(|n| n.thread_id)
+        .collect();
+    assert_eq!(found, ["700502"], "no second announcement of Sleeper");
     assert_eq!(w.writes().await, 0);
 }
 
@@ -1359,14 +1395,17 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
     assert_eq!(by_title["Thread in A"].as_deref(), Some("Mod-A"));
     assert_eq!(by_title["Thread in B"].as_deref(), Some("Staff-B"));
 
-    // The same author's note follows the guild's own order when `discord_read` picks the
-    // description, and no role ID or name reaches the answer. One source at a time, because a
-    // read of several sources needs a cursor to name one.
-    for (channel, guild, rules, note, other_roles) in [
+    // The parent channel keeps the description it has always had: an author whose roles carry
+    // different notes gets none, and no role ID or name reaches the answer (ADR 0049, DC-13). Only
+    // a thread, which no tool of the catalog reaches yet, describes them by the highest role,
+    // which each guild's own order decides.
+    for (channel, guild, rules, thread, thread_title, note, other_roles) in [
         (
             "200",
             "100",
             notes.clone(),
+            "700701",
+            "Thread in A",
             "lead of A",
             ["Staff-B", "Member-B"],
         ),
@@ -1374,6 +1413,8 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
             "210",
             "101",
             notes_b.clone(),
+            "700702",
+            "Thread in B",
             "staff of B",
             ["Mod-A", "Member-A"],
         ),
@@ -1386,35 +1427,52 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
         } else {
             w.parent_210.lock().unwrap().push(1500);
         }
+        w.say(thread, 800_000, "5", "THREAD-TEXT", json!({}));
         w.tick().await;
         w.tick().await;
         let read = json_of(w.rig.host.read(&w.rig.caller(), None, None).await);
         let shown = read["messages"].as_array().unwrap();
         assert_eq!(shown.len(), 1, "{channel}: {read}");
-        assert_eq!(shown[0]["note"], note, "{channel}");
-        let wire = read.to_string();
-        for name in ["Mod-A", "Member-A", "Staff-B", "Member-B"] {
+        assert!(shown[0]["note"].is_null(), "{channel}: {read}");
+        let in_thread = json_of(
+            w.rig
+                .host
+                .read_thread_messages(
+                    &w.rig.caller(),
+                    &w.thread_ref(thread_title).await,
+                    None,
+                    None,
+                )
+                .await,
+        );
+        let in_thread_shown = in_thread["messages"].as_array().unwrap();
+        assert_eq!(in_thread_shown.len(), 1, "{channel}: {in_thread}");
+        assert_eq!(in_thread_shown[0]["note"], note, "{channel}");
+        for read in [&read, &in_thread] {
+            let wire = read.to_string();
+            for name in ["Mod-A", "Member-A", "Staff-B", "Member-B"] {
+                assert!(
+                    !wire.contains(name),
+                    "a role name reached discord_read: {wire}"
+                );
+            }
+            assert!(!wire.contains("role"), "{wire}");
+            assert!(other_roles.iter().all(|r| !wire.contains(r)));
             assert!(
-                !wire.contains(name),
-                "a role name reached discord_read: {wire}"
+                read["messages"][0].as_object().unwrap().keys().all(|key| [
+                    "message_ref",
+                    "standing",
+                    "note",
+                    "direct_mention",
+                    "timestamp",
+                    "has_non_text",
+                    "text_truncated",
+                    "text"
+                ]
+                .contains(&key.as_str())),
+                "the disclosed fields are unchanged: {read}"
             );
         }
-        assert!(!wire.contains("role"), "{wire}");
-        assert!(other_roles.iter().all(|r| !wire.contains(r)));
-        assert!(
-            shown[0].as_object().unwrap().keys().all(|key| [
-                "message_ref",
-                "standing",
-                "note",
-                "direct_mention",
-                "timestamp",
-                "has_non_text",
-                "text_truncated",
-                "text"
-            ]
-            .contains(&key.as_str())),
-            "the disclosed fields are unchanged: {shown:?}"
-        );
     }
 
     // A rule for a role the author holds in that guild makes the thread of that guild quiet only.
@@ -1625,5 +1683,564 @@ async fn a_threads_messages_follow_the_visibility_of_their_authors_and_their_ref
         i64::try_from(first_count).unwrap() < current,
         "the reference names {first_count}, the subscription is {current}"
     );
+    assert_eq!(w.writes().await, 0);
+}
+
+/// The creation time of the `k`-th thread of a fixture, a minute apart from its neighbours.
+fn stamp(k: usize) -> String {
+    format!("2026-01-02T{:02}:{:02}:00.000000+00:00", k / 60, k % 60)
+}
+
+fn unref(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let masked =
+                        if matches!(key.as_str(), "thread_ref" | "source_ref" | "next_cursor") {
+                            Value::String("<handle>".into())
+                        } else {
+                            unref(value)
+                        };
+                    (key.clone(), masked)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(unref).collect()),
+        other => other.clone(),
+    }
+}
+
+fn titles_of(sources: &Value) -> Vec<String> {
+    sources["sources"][0]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// Given: a thread whose creator is ordinary and whose starting post cannot be fetched from the
+//        parent: the post was deleted, or the thread was made on its own
+// When: the threads are discovered, listed and followed, and a post that was still there is then
+//       deleted
+// Then: only a thread that Discord says was made on its own is shown; one started from a post that
+//       is gone might come from a blocked person and is hidden, announced nowhere, recorded as
+//       judged, and a subscribed one loses its subscription and its pending notices
+#[tokio::test]
+async fn a_thread_whose_starting_post_is_gone_is_shown_only_when_it_was_made_on_its_own() {
+    let rules = Rules {
+        users: vec![("9", DiscordVisibility::Blocked, None)],
+        roles: vec![],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    for user in ["5", "6", "9"] {
+        w.member("100", user, &[], false);
+    }
+    w.baseline().await;
+    for (thread, title) in [
+        ("710101", "FROM-A-DELETED-POST"),
+        ("710102", "FROM-A-POST"),
+        ("710103", "ON-ITS-OWN"),
+    ] {
+        w.add_thread(thread_object(
+            thread, "100", "200", 11, "6", title, NEW, false,
+        ));
+    }
+    // Both started from a post; the first author's post was deleted afterwards.
+    w.mark_from_message("710101");
+    w.mark_from_message("710102");
+    w.start_from("710102", "5");
+    w.tick().await;
+    w.tick().await;
+    let announced: Vec<String> = w
+        .discoveries()
+        .into_iter()
+        .map(|n| n.thread_id.unwrap())
+        .collect();
+    assert_eq!(announced, ["710102", "710103"]);
+    assert_eq!(w.thread_rows(), 3, "each was judged and recorded once");
+    let dump = format!("{:?}", w.notices());
+    assert!(!dump.contains("FROM-A-DELETED-POST"));
+    let sources = w.sources().await;
+    assert_eq!(titles_of(&sources), ["ON-ITS-OWN", "FROM-A-POST"]);
+    assert!(!sources.to_string().contains("FROM-A-DELETED-POST"));
+
+    // A post that was there when the thread was followed is deleted later: the thread cannot be
+    // traced to its author any more, so it leaves with its subscription and what was pending.
+    let caller = w.rig.caller();
+    let followed = w.thread_ref("FROM-A-POST").await;
+    json_of(w.rig.host.subscribe(&caller, &followed, true).await);
+    w.say("710102", 710_110, "5", "BODY", json!({}));
+    w.tick().await;
+    assert_eq!(
+        w.notices()
+            .iter()
+            .filter(|n| n.kind == DiscordNoticeKind::Message)
+            .count(),
+        1
+    );
+    w.delete_starter("710102");
+    w.say("710102", 710_111, "5", "BODY-2", json!({}));
+    w.tick().await;
+    assert_eq!(
+        w.rig
+            .count("SELECT COUNT(*) FROM discord_threads WHERE subscribed=1"),
+        0
+    );
+    assert!(
+        w.notices()
+            .iter()
+            .all(|n| n.thread_id.as_deref() != Some("710102"))
+    );
+    assert!(is_unavailable(
+        &w.rig.host.read_overview(&caller, &followed).await
+    ));
+    assert_eq!(titles_of(&w.sources().await), ["ON-ITS-OWN"]);
+    assert_eq!(w.writes().await, 0);
+}
+
+// Given: subscribed threads whose creators the owner's rules do not mention, and a thread whose
+//        creator the owner ignores from the start
+// When: a role of a creator changes on Discord's side only (no rule of the owner moves), the
+//       creator becomes ignored, then blocked
+// Then: an ignored origin is followed silently (position moves, nothing announced or counted, still
+//       readable); a blocked one stops delivery at once, ends the subscription and retires what
+//       was pending; a thread that was ignored when it was subscribed to announces nothing either
+#[tokio::test]
+async fn a_role_that_changes_on_discord_is_judged_again_before_a_subscribed_thread_delivers() {
+    let rules = Rules {
+        users: vec![("8", DiscordVisibility::Ignore, None)],
+        roles: vec![
+            ("12", DiscordVisibility::Blocked, None),
+            ("13", DiscordVisibility::Ignore, None),
+        ],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    w.role("100", "12", 3, "Muted");
+    w.role("100", "13", 2, "Quiet");
+    for user in ["5", "6", "7", "8"] {
+        w.member("100", user, &[], false);
+    }
+    w.baseline().await;
+    for (thread, creator, title) in [
+        ("710201", "5", "Alice talk"),
+        ("710202", "6", "Bob talk"),
+        ("710203", "8", "Ignored from the start"),
+    ] {
+        w.add_thread(thread_object(
+            thread, "100", "200", 11, creator, title, NEW, false,
+        ));
+    }
+    w.tick().await;
+    w.tick().await;
+    let titles = |w: &World| -> Vec<String> {
+        w.discoveries()
+            .into_iter()
+            .filter_map(|n| n.title)
+            .collect()
+    };
+    assert_eq!(titles(&w), ["Alice talk", "Bob talk"]);
+    let caller = w.rig.caller();
+    for title in ["Alice talk", "Bob talk", "Ignored from the start"] {
+        let thread_ref = w.thread_ref(title).await;
+        let answer = json_of(w.rig.host.subscribe(&caller, &thread_ref, true).await);
+        assert_eq!(answer["status"], "subscribed", "{title}");
+    }
+    let messages = |w: &World| -> Vec<String> {
+        w.notices()
+            .into_iter()
+            .filter(|n| n.kind == DiscordNoticeKind::Message)
+            .map(|n| n.thread_id.unwrap())
+            .collect()
+    };
+
+    // Alice becomes ignored on Discord's side: her thread moves along and announces nothing.
+    w.set_member_roles("100", "5", &["13"]);
+    for (thread, id) in [
+        ("710201", 710_211),
+        ("710202", 710_212),
+        ("710203", 710_213),
+    ] {
+        w.say(thread, id, "7", "TEXT", json!({}));
+    }
+    w.tick().await;
+    assert_eq!(
+        messages(&w),
+        ["710202"],
+        "only the thread of an ordinary origin"
+    );
+    assert_eq!(
+        titles(&w),
+        ["Bob talk"],
+        "an announcement of an ignored origin is retired"
+    );
+    for (thread, id) in [("710201", "710211"), ("710203", "710213")] {
+        assert_eq!(
+            w.rig.count(&format!(
+                "SELECT COUNT(*) FROM discord_threads WHERE thread_id='{thread}' AND subscribed=1 AND cursor_message_id='{id}'"
+            )),
+            1,
+            "{thread}: the position moved and the wish stays"
+        );
+    }
+    let read = json_of(
+        w.rig
+            .host
+            .read_thread_messages(&caller, &w.thread_ref("Alice talk").await, None, None)
+            .await,
+    );
+    assert!(
+        read.to_string().contains("TEXT"),
+        "an ignored thread stays readable"
+    );
+
+    // Alice becomes blocked: the thread is gone for the agent and for delivery.
+    w.set_member_roles("100", "5", &["12"]);
+    w.say("710201", 710_214, "7", "LATER", json!({}));
+    w.tick().await;
+    assert_eq!(
+        w.rig.count(
+            "SELECT COUNT(*) FROM discord_threads WHERE thread_id='710201' AND subscribed=1"
+        ),
+        0
+    );
+    assert!(!titles_of(&w.sources().await).contains(&"Alice talk".to_owned()));
+
+    // Bob's pending notices are retired when he becomes blocked, before any delivery.
+    w.set_member_roles("100", "6", &["12"]);
+    w.tick().await;
+    assert!(messages(&w).is_empty());
+    assert!(titles(&w).is_empty());
+    assert_eq!(w.writes().await, 0);
+}
+
+// Given: notices of threads that stayed pending while the intake was away
+// When: before the intake takes them, the creator of one thread and the author of the post another
+//       was started from get a blocked role on Discord's side, and the notices are judged again
+//       for adoption
+// Then: the notices of both threads are retired; the one of a thread nothing happened to is kept
+#[tokio::test]
+async fn a_pending_thread_notice_is_judged_again_before_it_is_adopted() {
+    let rules = Rules {
+        users: vec![],
+        roles: vec![("12", DiscordVisibility::Blocked, None)],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    w.role("100", "12", 3, "Muted");
+    for user in ["5", "6", "7"] {
+        w.member("100", user, &[], false);
+    }
+    w.baseline().await;
+    for (thread, creator, title) in [
+        ("710301", "5", "Creator turns bad"),
+        ("710302", "6", "Stays"),
+        ("710303", "6", "Starter turns bad"),
+    ] {
+        w.add_thread(thread_object(
+            thread, "100", "200", 11, creator, title, NEW, false,
+        ));
+    }
+    w.start_from("710303", "7");
+    w.tick().await;
+    w.tick().await;
+    assert_eq!(w.pending(), 3);
+    assert_eq!(
+        w.rig.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+    );
+
+    w.set_member_roles("100", "5", &["12"]);
+    w.set_member_roles("100", "7", &["12"]);
+    let kept = w.rig.host.deliverable_thread_notices(w.notices()).await;
+    let kept: Vec<_> = kept.into_iter().filter_map(|n| n.title).collect();
+    assert_eq!(kept, ["Stays"]);
+    assert_eq!(w.pending(), 1, "the others were retired, not held");
+    assert_eq!(w.discoveries().len(), 1);
+    assert_eq!(titles_of(&w.sources().await), ["Stays"]);
+    assert_eq!(w.writes().await, 0);
+}
+
+// Given: a thread made just before the first look at the parent and archived when it was looked at
+// When: it is opened again, and later another thread is made
+// Then: the first is never announced: that it is older than the first look is all that can be told,
+//       and a thread made after the look is announced
+#[tokio::test]
+async fn a_thread_made_before_the_first_look_is_not_announced_when_it_opens_later() {
+    const JAN_2: i64 = 1_767_312_000_000;
+    let w = World::new().await;
+    w.member("100", "5", &[], false);
+    // The first look is 30 seconds after the thread was made, which is within any margin that a
+    // skew of the clocks could be given.
+    w.rig
+        .time
+        .0
+        .store(JAN_2 + 30_000, std::sync::atomic::Ordering::SeqCst);
+    w.add_thread(thread_object(
+        "710401",
+        "100",
+        "200",
+        11,
+        "5",
+        "MADE-BEFORE-THE-LOOK",
+        "2026-01-02T00:00:00.000000+00:00",
+        true,
+    ));
+    w.baseline().await;
+    w.archive("710401", false);
+    w.tick().await;
+    w.tick().await;
+    assert!(w.discoveries().is_empty(), "{:?}", w.discoveries());
+    assert_eq!(w.thread_rows(), 0);
+
+    w.add_thread(thread_object(
+        "710402",
+        "100",
+        "200",
+        11,
+        "5",
+        "MADE-AFTER-THE-LOOK",
+        "2026-01-02T00:01:00.000000+00:00",
+        false,
+    ));
+    w.tick().await;
+    let announced: Vec<String> = w
+        .discoveries()
+        .into_iter()
+        .map(|n| n.thread_id.unwrap())
+        .collect();
+    assert_eq!(announced, ["710402"]);
+    assert_eq!(w.writes().await, 0);
+}
+
+// Given: a source with threads of ordinary creators, and a second world with the same threads and
+//        threads of a blocked creator in front of, between and behind them
+// When: the threads are listed, at one thread below, at and above the limit of an answer
+// Then: the two worlds answer alike, and what is behind the limit is reached by the cursor
+#[tokio::test]
+async fn the_limit_of_a_sources_answer_counts_only_the_threads_that_are_shown() {
+    async fn run(visible: usize, with_hidden: bool) -> (Value, Value) {
+        let rules = Rules {
+            users: vec![("9", DiscordVisibility::Blocked, None)],
+            roles: vec![],
+        };
+        let w = World::new().await;
+        w.configure(&[("200", "100", rules)]);
+        for user in ["5", "9"] {
+            w.member("100", user, &[], false);
+        }
+        w.baseline().await;
+        for index in 0..=visible {
+            if with_hidden {
+                // One in front of every visible thread and one behind the last.
+                w.add_thread(thread_object(
+                    &format!("{}", 720_000 + 2 * index),
+                    "100",
+                    "200",
+                    11,
+                    "9",
+                    "HIDDEN",
+                    &stamp(2 * index),
+                    false,
+                ));
+            }
+            if index < visible {
+                w.add_thread(thread_object(
+                    &format!("{}", 720_001 + 2 * index),
+                    "100",
+                    "200",
+                    11,
+                    "5",
+                    &format!("V{index:02}"),
+                    &stamp(2 * index + 1),
+                    false,
+                ));
+            }
+        }
+        w.tick().await;
+        let first = w.sources().await;
+        let next = first["sources"][0]["next_cursor"]
+            .as_str()
+            .map(str::to_owned);
+        let second = match next {
+            Some(cursor) => json_of(
+                w.rig
+                    .host
+                    .read_sources(&w.rig.caller(), Some(&cursor))
+                    .await,
+            ),
+            None => Value::Null,
+        };
+        (first, second)
+    }
+    for visible in [24, 25, 26, 30] {
+        let (plain, plain_more) = run(visible, false).await;
+        let (mixed, mixed_more) = run(visible, true).await;
+        // Handles come from a counter that the announcements advance, and the hidden world
+        // announces fewer threads in a tick; what a handle names is not compared.
+        assert_eq!(unref(&plain), unref(&mixed), "{visible}: the first answer");
+        assert_eq!(
+            unref(&plain_more),
+            unref(&mixed_more),
+            "{visible}: the one behind the cursor"
+        );
+        let first = titles_of(&plain);
+        assert_eq!(first.len(), visible.min(SOURCES_CHILDREN_FOR_TESTS));
+        assert_eq!(
+            plain["sources"][0]["next_cursor"].is_string(),
+            visible > SOURCES_CHILDREN_FOR_TESTS
+        );
+        if visible > SOURCES_CHILDREN_FOR_TESTS {
+            let rest = titles_of(&plain_more);
+            assert_eq!(first.len() + rest.len(), visible);
+            assert!(rest.iter().all(|title| !first.contains(title)));
+            assert!(plain_more["sources"][0]["next_cursor"].is_null());
+        }
+        assert!(!mixed.to_string().contains("HIDDEN"));
+    }
+}
+
+const SOURCES_CHILDREN_FOR_TESTS: usize = crate::discord::host::threads::SOURCES_CHILDREN;
+
+// Given: a list in which more threads of a blocked creator come first than one call can judge, and
+//        a few threads that may be seen behind them
+// When: the agent lists the threads and follows the cursor
+// Then: the first answer shows none and has a cursor, the next one gets past the rest and shows
+//       the threads behind, and no hidden thread is named by any cursor
+#[tokio::test]
+async fn a_list_that_one_call_cannot_judge_is_continued_by_its_cursor() {
+    let rules = Rules {
+        users: vec![("9", DiscordVisibility::Blocked, None)],
+        roles: vec![],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    for user in ["5", "9"] {
+        w.member("100", user, &[], false);
+    }
+    w.baseline().await;
+    for index in 0..3 {
+        w.add_thread(thread_object(
+            &format!("{}", 721_000 + index),
+            "100",
+            "200",
+            11,
+            "5",
+            &format!("VISIBLE-{index}"),
+            &stamp(index),
+            false,
+        ));
+    }
+    // Each of these costs two requests of the allowance of a call.
+    for index in 0..90 {
+        w.add_thread(thread_object(
+            &format!("{}", 722_000 + index),
+            "100",
+            "200",
+            11,
+            "9",
+            "HIDDEN",
+            &stamp(100 + index),
+            false,
+        ));
+    }
+    w.tick().await;
+    let first = w.sources().await;
+    assert!(titles_of(&first).is_empty(), "{first}");
+    let cursor = first["sources"][0]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = json_of(
+        w.rig
+            .host
+            .read_sources(&w.rig.caller(), Some(&cursor))
+            .await,
+    );
+    assert_eq!(
+        titles_of(&second),
+        ["VISIBLE-2", "VISIBLE-1", "VISIBLE-0"],
+        "{second}"
+    );
+    assert!(second["sources"][0]["next_cursor"].is_null());
+    for answer in [&first, &second] {
+        let wire = answer.to_string();
+        assert!(!wire.contains("HIDDEN") && !wire.contains("722"), "{wire}");
+    }
+    // A cursor is of this call's source and kind only.
+    assert!(is_unavailable(
+        &w.rig
+            .host
+            .read_sources(&w.rig.caller(), Some("dref2.not-a-handle"))
+            .await
+    ));
+    assert_eq!(w.writes().await, 0);
+}
+
+// Given: a subscribed thread with more distinct authors in a page than one tick can look up
+// When: the host ticks until the thread is caught up
+// Then: every tick commits the run of messages it could judge from its position, so the position
+//       keeps moving; each message is announced exactly once, oldest first
+#[tokio::test]
+async fn a_page_of_many_distinct_authors_is_read_in_runs_that_always_move_the_position() {
+    const AUTHORS: usize = 60;
+    let rules = Rules {
+        users: vec![],
+        roles: vec![("12", DiscordVisibility::Blocked, None)],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    w.member("100", "5", &[], false);
+    for author in 0..AUTHORS {
+        w.member("100", &format!("{}", 5000 + author), &[], false);
+    }
+    w.baseline().await;
+    w.add_thread(thread_object(
+        "723001", "100", "200", 11, "5", "Busy", NEW, false,
+    ));
+    w.tick().await;
+    let caller = w.rig.caller();
+    let thread_ref = w.discoveries()[0].thread_ref.clone().unwrap();
+    json_of(w.rig.host.subscribe(&caller, &thread_ref, true).await);
+    for author in 0..AUTHORS {
+        w.say(
+            "723001",
+            723_100 + author as u64,
+            &format!("{}", 5000 + author),
+            "TEXT",
+            json!({}),
+        );
+    }
+    let delivered = |w: &World| -> Vec<String> {
+        w.notices()
+            .into_iter()
+            .filter(|n| n.kind == DiscordNoticeKind::Message)
+            .map(|n| n.message_id)
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for tick in 0..AUTHORS {
+        w.tick().await;
+        let now = delivered(&w);
+        assert!(now.len() >= seen.len(), "a notice went away");
+        if tick == 0 {
+            assert!(
+                !now.is_empty() && now.len() < AUTHORS,
+                "one tick judges a run, not the page: {}",
+                now.len()
+            );
+        } else if now.len() < AUTHORS {
+            assert!(now.len() > seen.len(), "tick {tick} made no progress");
+        }
+        seen = now;
+        if seen.len() == AUTHORS {
+            break;
+        }
+    }
+    let expected: Vec<String> = (0..AUTHORS).map(|n| format!("{}", 723_100 + n)).collect();
+    assert_eq!(seen, expected, "each once, oldest first");
     assert_eq!(w.writes().await, 0);
 }

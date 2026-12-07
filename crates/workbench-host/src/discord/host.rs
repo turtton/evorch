@@ -57,7 +57,7 @@ use super::status::{
 use crate::discord_binding::{ResolvedBinding, resolve_all};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
-mod threads;
+pub(in crate::discord) mod threads;
 
 /// Seconds between two looks at the channel.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -1245,6 +1245,13 @@ impl DiscordToolSink for DiscordHost {
             })
             .await;
         DiscordToolAnswer::Json(json!({"status": status.as_str()}).to_string())
+    }
+
+    async fn deliverable_thread_notices(
+        &self,
+        notices: Vec<storage::discord_notice::DiscordNotice>,
+    ) -> Vec<storage::discord_notice::DiscordNotice> {
+        self.verify_thread_notices(notices).await
     }
 
     fn attention_changed(&self) {

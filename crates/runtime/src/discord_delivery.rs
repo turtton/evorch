@@ -378,7 +378,33 @@ impl AgentRuntime {
         if batch.quarantined > 0 {
             self.report_discord_sync_incomplete(thread);
         }
-        let notices = batch.notices;
+        // The notices of public threads are judged again against Discord as it is now, outside
+        // every lock of the adoption; the order of the batch is kept and the notices of the
+        // parents are not this step's concern.
+        let threaded: Vec<_> = batch
+            .notices
+            .iter()
+            .filter(|notice| notice.thread_id.is_some())
+            .cloned()
+            .collect();
+        let deliverable: HashSet<String> = if threaded.is_empty() {
+            HashSet::new()
+        } else if let Some(sink) = self.shared.discord_tools.get() {
+            sink.deliverable_thread_notices(threaded)
+                .await
+                .into_iter()
+                .map(|notice| notice.notification_id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let notices: Vec<_> = batch
+            .notices
+            .into_iter()
+            .filter(|notice| {
+                notice.thread_id.is_none() || deliverable.contains(&notice.notification_id)
+            })
+            .collect();
         if notices.is_empty() {
             return Ok(DiscordDeliveryOutcome::Empty);
         }

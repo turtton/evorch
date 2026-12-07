@@ -94,6 +94,24 @@ struct RawThreads {
     threads: Vec<Value>,
 }
 
+/// What a thread says about how it began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterMark {
+    /// Discord keeps no thread-starter message in it: it was made on its own.
+    Standalone,
+    /// It holds the thread-starter message, so it was started from a message of the parent (which
+    /// may be gone by now).
+    FromMessage,
+    /// Discord answered with something that says neither.
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct RawMessageType {
+    #[serde(rename = "type")]
+    kind: u64,
+}
+
 #[derive(Deserialize)]
 struct RawGuildRole {
     id: String,
@@ -260,6 +278,26 @@ impl DiscordAdapter {
         }
         let raw: RawThread = serde_json::from_value(value).map_err(|_| RestError::Malformed)?;
         self.public_thread_of(raw).map(Some)
+    }
+
+    /// Whether `thread` was started from a message. Discord gives such a thread, and only such a
+    /// thread, a thread-starter message (type 21) with the thread's own ID, also when the message it
+    /// stands for was deleted; a thread made on its own has none. A thread whose starter cannot be
+    /// found in the parent is public only if this says it was made on its own.
+    ///
+    /// # Errors
+    /// [`RestError`] other than `404`, or [`RestError::Malformed`].
+    pub async fn starter_mark(&self, thread: &DiscordId) -> Result<StarterMark, RestError> {
+        const THREAD_STARTER_MESSAGE: u64 = 21;
+        let Some(bytes) = self.message_bytes(thread, thread).await? else {
+            return Ok(StarterMark::Standalone);
+        };
+        let found: RawMessageType = parse(&bytes)?;
+        Ok(if found.kind == THREAD_STARTER_MESSAGE {
+            StarterMark::FromMessage
+        } else {
+            StarterMark::Unknown
+        })
     }
 
     /// A member's roles and whether the account is a bot. `None` when Discord does not know the

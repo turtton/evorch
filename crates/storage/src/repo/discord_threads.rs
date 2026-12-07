@@ -289,15 +289,19 @@ pub(crate) fn commit_findings(
 }
 
 /// Stop delivering a thread: what is pending for it is retired with the subscription.
+/// Retire the pending notices of a thread: its messages, and with `discovery` also the one that
+/// announced it. Ending a subscription keeps the announcement; a thread that may no longer be shown
+/// keeps nothing.
 fn retire_thread_notices(
     tx: &Transaction<'_>,
     channel: &str,
     thread: &str,
+    discovery: bool,
 ) -> Result<(), StorageError> {
     tx.execute(
         "UPDATE discord_notices SET state='obsolete'
-          WHERE channel_id=?1 AND thread_id=?2 AND state='pending' AND kind='message'",
-        params![channel, thread],
+          WHERE channel_id=?1 AND thread_id=?2 AND state='pending' AND (kind='message' OR ?3)",
+        params![channel, thread, discovery],
     )?;
     Ok(())
 }
@@ -406,7 +410,7 @@ pub(crate) fn set_subscription(
                     row.subscription + 1
                 ],
             )?;
-            retire_thread_notices(&tx, &change.channel_id, &change.thread_id)?;
+            retire_thread_notices(&tx, &change.channel_id, &change.thread_id, false)?;
             DiscordSubscription {
                 subscribed: false,
                 subscription: row.subscription + 1,
@@ -523,6 +527,9 @@ pub(crate) fn settle_thread(
                 )?;
             }
         }
+        DiscordThreadSettlement::Quiet => {
+            retire_thread_notices(&tx, channel, thread, true)?;
+        }
         DiscordThreadSettlement::Hidden | DiscordThreadSettlement::Gone => {
             let state = if settlement == DiscordThreadSettlement::Gone {
                 "gone"
@@ -541,7 +548,7 @@ pub(crate) fn settle_thread(
                     i64::from(row.subscribed)
                 ],
             )?;
-            retire_thread_notices(&tx, channel, thread)?;
+            retire_thread_notices(&tx, channel, thread, true)?;
         }
     }
     tx.commit()?;
