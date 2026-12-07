@@ -14,8 +14,11 @@ struct Held {
     run: RunId,
     original: Recorded,
     registry: Arc<sandbox::approval::ApprovalRegistry>,
+    /// The approval requests of the run, followed from before the first one.
+    asked: event_bus::EventReceiver,
     sent_before: usize,
-    /// The call the old session made and never got a result for.
+    /// The calls the old session made and never got a result for, in its order, and the first.
+    calls: Vec<String>,
     call: String,
     old_session: String,
     old_copy: std::path::PathBuf,
@@ -23,6 +26,11 @@ struct Held {
 }
 
 async fn held() -> Held {
+    held_with(1).await
+}
+
+/// A run whose last step made `count` calls (one or two), held for approval in turn.
+async fn held_with(count: usize) -> Held {
     let mut registry = None;
     let configure = gate_on_read(&mut registry);
     let rig = Rig::start_observing_mcp_with(configure)
@@ -30,16 +38,21 @@ async fn held() -> Held {
         .with_storage();
     let registry = registry.unwrap();
     let mut events = rig.bus.subscribe();
+    let mut asked = rig.bus.subscribe();
     let run = rig
         .runtime
         .delegate_chat(
             THREAD,
             runtime::Role::Worker,
-            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            format!(
+                r#"go [{}:{READ}:{{"path":"a.txt"}}]"#,
+                if count == 1 { "call-tool" } else { "call-two" }
+            ),
             run_config(),
         )
         .unwrap();
     until_approval(&mut events).await;
+    until_approval(&mut asked).await;
     let original = rig.mock.requests().last().unwrap().clone();
     let sent_before = rig.mock.requests().len();
     assert_eq!(sent_before, 1);
@@ -47,14 +60,14 @@ async fn held() -> Held {
     let old_copy = rig.copy_of(run).expect("the run has a copy");
     let record = binding_of(&old_copy);
     assert_eq!(record["sdk"], Value::Null, "the SDK confirmed no position");
-    let [call]: [String; 1] = record["pending"]
+    let calls: Vec<String> = record["pending"]
         .as_array()
         .unwrap()
         .iter()
         .map(|id| id.as_str().unwrap().to_owned())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("one call is open in the old session");
+        .collect();
+    assert_eq!(calls.len(), count, "the calls open in the old session");
+    let call = calls[0].clone();
     Held {
         old_session: record["session_id"].as_str().unwrap().to_owned(),
         old_lists: mcp_lists(&old_copy),
@@ -63,12 +76,14 @@ async fn held() -> Held {
         run,
         original,
         registry,
+        asked,
         sent_before,
+        calls,
         call,
     }
 }
 
-fn approve(registry: &Arc<sandbox::approval::ApprovalRegistry>) {
+fn approve_one(registry: &sandbox::approval::ApprovalRegistry) {
     let pending = registry.list_pending(None, 1).pop().unwrap();
     registry
         .resolve(
@@ -78,6 +93,25 @@ fn approve(registry: &Arc<sandbox::approval::ApprovalRegistry>) {
             sandbox::approval::ApprovalProvenance::DESKTOP,
         )
         .unwrap();
+}
+
+/// Answers the approvals of a batch of `count` calls: the held one now, and each later one as the
+/// stopping run asks for it (the requests come in turn).
+fn approve(
+    registry: &Arc<sandbox::approval::ApprovalRegistry>,
+    count: usize,
+    mut asked: event_bus::EventReceiver,
+) {
+    approve_one(registry);
+    if count > 1 {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            for _ in 1..count {
+                until_approval(&mut asked).await;
+                approve_one(&registry);
+            }
+        });
+    }
 }
 
 /// The stored intent of the run names the safe point it stopped at: a real stop, taken by the
@@ -101,6 +135,9 @@ fn stopped_at_tools_applied(run: RunId) -> impl Fn(&Rig) {
 /// core is down (a cold one), and the compaction settings of the new process (a cold one).
 #[derive(Default)]
 struct Changes<'a> {
+    /// A change of the host's saved record after the stop was sealed, made before the new
+    /// process reads it.
+    forge: Option<&'a dyn Fn(&Rig)>,
     edit_copy: Option<&'a dyn Fn(&std::path::Path)>,
     compaction: Option<config::CompactionConfig>,
 }
@@ -111,11 +148,20 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
         run,
         original,
         registry,
+        asked,
         ..
     } = held;
     let changed = catalog == Catalog::Changed;
+    let count = held.calls.len();
     let stopped = stopped_at_tools_applied(run);
-    let forged: Option<&dyn Fn(&Rig)> = Some(&stopped);
+    let forge = changes.forge;
+    let stopped_then_forged = |rig: &Rig| {
+        stopped(rig);
+        if let Some(forge) = forge {
+            forge(rig);
+        }
+    };
+    let forged: Option<&dyn Fn(&Rig)> = Some(&stopped_then_forged);
     match how {
         How::Cold => {
             let cold = Cold {
@@ -126,7 +172,10 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
                 compaction: changes.compaction,
                 ..Cold::default()
             };
-            cold_boot_of(rig, run, original, Value::Null, cold, || approve(&registry)).await
+            cold_boot_of(rig, run, original, Value::Null, cold, || {
+                approve(&registry, count, asked)
+            })
+            .await
         }
         How::Planned => {
             planned_of_with(
@@ -140,7 +189,7 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
                     changed_read: changed,
                     consume_evidence: true,
                 },
-                || approve(&registry),
+                || approve(&registry, count, asked),
             )
             .await
         }
@@ -178,6 +227,9 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     let old_lists = held.old_lists.clone();
     let sent_before = held.sent_before;
     let changed = catalog == Catalog::Changed;
+    // The run is kept inside the call B makes (the second the host runs), so that what the host
+    // held for B can be read before the request that follows B replaces it.
+    let hold = held.rig.executed.hold_at(2);
     let mut restarted = restart(
         held,
         how,
@@ -203,11 +255,23 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     // The host holds the call's result, which the old session never got (the stored record).
     assert_eq!(restarted.binding_before["pending"], json!([call]));
     assert_eq!(restarted.binding_before["sdk"], Value::Null);
+    // B is sent and its call is the second the host runs, which is held: what the host holds for
+    // B itself is read now, before the request after it takes its place.
+    tokio::time::timeout(std::time::Duration::from_secs(60), hold.reached())
+        .await
+        .expect("B's call reached the host");
     assert_eq!(
         restarted.rig.executed.count(),
-        1,
-        "the call ran once, before the stop"
+        2,
+        "the stored call ran once, before the stop, and B's own call is the second"
     );
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before + 1,
+        "only B was sent"
+    );
+    let host_b = host_input(&restarted.process, run);
+    hold.release();
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     let copy = restarted.rig.copy_of(run).expect("the run has a copy");
     let requests = restarted.rig.mock.requests();
@@ -319,6 +383,96 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
                 }],
             },
         ]
+    );
+    // B's own host input, read while B's call was held (the request after B replaced it since),
+    // against the stopped process's last input and the host's fixtures, apart from the wire: the
+    // same instructions, logical affinity, profile, model and settings, the current tools in the
+    // old order, and the goal and the checkpoint as the only conversation.
+    let host_old = restarted
+        .old_input
+        .clone()
+        .expect("the stopped process's last input was captured");
+    let settings = |input: &runtime::quiesce::ProviderInput| {
+        let mut kept = input.clone();
+        kept.request.messages.clear();
+        kept.request.tools.clear();
+        kept
+    };
+    let split = |input: &runtime::quiesce::ProviderInput| {
+        input
+            .request
+            .messages
+            .iter()
+            .cloned()
+            .partition::<Vec<providers::Message>, _>(|message| {
+                message.role == providers::Role::System
+            })
+    };
+    let (old_system, _) = split(&host_old);
+    let (b_system, b_conversation) = split(&host_b);
+    assert_eq!(
+        b_system, old_system,
+        "the instructions are the stopped run's"
+    );
+    assert_eq!(
+        b_conversation,
+        [
+            providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: goal.into() }],
+            },
+            providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text {
+                    text: checkpoint_message.clone()
+                }],
+            },
+        ],
+        "B's conversation is the goal and the checkpoint, nothing else"
+    );
+    assert_eq!(host_old.affinity_key, run.to_string());
+    assert_eq!(
+        host_b.affinity_key, host_old.affinity_key,
+        "the logical affinity is the run's, across the boundary"
+    );
+    assert_eq!(
+        settings(&host_b),
+        settings(&host_old),
+        "profile, protocol, model and every request setting are the stopped run's"
+    );
+    assert_eq!(
+        host_b.request.tools, restarted.new_tools,
+        "the current catalog"
+    );
+    assert_eq!(
+        host_b
+            .request
+            .tools
+            .iter()
+            .map(|tool| &tool.name)
+            .collect::<Vec<_>>(),
+        host_old
+            .request
+            .tools
+            .iter()
+            .map(|tool| &tool.name)
+            .collect::<Vec<_>>(),
+        "the same tools in the same order"
+    );
+    // The request after B keeps all of B's host input as its prefix, with the call B made and its
+    // result appended, under the same logical identity.
+    assert_eq!(host_n.affinity_key, host_b.affinity_key);
+    assert_eq!(settings(&host_n), settings(&host_b));
+    assert_eq!(host_n.request.tools, host_b.request.tools);
+    assert_eq!(
+        host_n.request.messages[..host_b.request.messages.len()],
+        host_b.request.messages[..],
+        "the request after B keeps B's input"
+    );
+    assert_eq!(
+        host_n.request.messages.len(),
+        host_b.request.messages.len() + 2,
+        "and adds B's call and its result, nothing else"
     );
     let wire_types: Vec<&str> = b.body["messages"][0]["content"]
         .as_array()
@@ -464,6 +618,49 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
             transition["new_catalog"].as_str().expect("new fingerprint"),
         );
         assert_ne!(old_fingerprint, new_fingerprint);
+        // The two fingerprints are the ones the same restart consumed as its comparison evidence,
+        // each on its own side: the stopped build's tools and the current build's, which are the
+        // ones the old and the new session's MCP server listed (checked above) and the wire carries.
+        let evidence = restarted
+            .catalog_evidence
+            .as_ref()
+            .expect("the restart consumed the comparison evidence");
+        assert!(evidence.boundary, "the evidence names a catalog change");
+        assert_eq!(old_fingerprint, evidence.old_catalog_fingerprint);
+        assert_eq!(new_fingerprint, evidence.new_catalog_fingerprint);
+        assert_ne!(
+            evidence.old_catalog_fingerprint,
+            evidence.new_catalog_fingerprint
+        );
+        assert_ne!(
+            evidence.old_effective_fingerprint,
+            evidence.new_effective_fingerprint
+        );
+        assert_eq!(
+            evidence.old.effective,
+            serde_json::to_value(&restarted.old_tools)
+                .unwrap()
+                .as_array()
+                .cloned()
+                .unwrap(),
+            "the old side is the tools the old session was given"
+        );
+        // The current build compares its tools without the Codex wire projection mark that the
+        // stopped build's capture kept on them: the one key apart, every tool is the same.
+        let mut expected_new = serde_json::to_value(&restarted.new_tools)
+            .unwrap()
+            .as_array()
+            .cloned()
+            .unwrap();
+        for tool in &mut expected_new {
+            tool.as_object_mut()
+                .unwrap()
+                .remove("codex_nullable_closed_v1");
+        }
+        assert_eq!(
+            evidence.new.effective, expected_new,
+            "the new side is the tools the new session lists and the wire carries"
+        );
         for fingerprint in [old_fingerprint, new_fingerprint] {
             assert!(
                 notice.contains(fingerprint),
@@ -473,6 +670,13 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
         }
     } else {
         assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+        if let Some(evidence) = &restarted.catalog_evidence {
+            assert!(!evidence.boundary, "nothing changed, so no boundary");
+            assert_eq!(
+                evidence.old_catalog_fingerprint,
+                evidence.new_catalog_fingerprint
+            );
+        }
         assert_eq!(
             transition["old_catalog_digest"],
             transition["new_catalog_digest"]
@@ -525,6 +729,35 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
         "the next normal turn reused {} of {} bytes",
         next.cached_bytes,
         continued.prompt_bytes
+    );
+    // The host's own input of that turn continues the request after B: its prefix kept, the
+    // reply and the new message appended, the same logical identity, settings and tools.
+    let host_next = host_input(&restarted.process, run);
+    assert_eq!(host_next.affinity_key, host_b.affinity_key);
+    assert_eq!(settings(&host_next), settings(&host_b));
+    assert_eq!(host_next.request.tools, host_b.request.tools);
+    assert_eq!(
+        host_next.request.messages[..host_n.request.messages.len()],
+        host_n.request.messages[..],
+        "the next turn keeps the request after B's input"
+    );
+    assert_eq!(
+        host_next.request.messages[host_n.request.messages.len()..],
+        [
+            providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![providers::ContentBlock::Text {
+                    text: "Mock done after tool results".into()
+                }],
+            },
+            providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text {
+                    text: "the next normal turn".into()
+                }],
+            },
+        ],
+        "and adds the reply and the new message, nothing else"
     );
     for request in &requests {
         let wire = serde_json::to_string(&request.body).unwrap();
@@ -798,4 +1031,140 @@ async fn a_finished_batch_beside_an_unproven_catalog_change_is_refused() {
         ],
     )
     .await;
+}
+
+/// A restart over a saved history that `forgery` changed after the stop was sealed (the stop is
+/// the real one at the safe point; the change is the only difference from it). The successor
+/// refuses it where it reads the seal's receipt of the history: nothing is restored, summarized or
+/// sent, no stored call is dispatched again (the bus followed from before it adopted anything,
+/// without losing an event), and the calls the SDK record holds open are as they were.
+async fn assert_forged_history_refused(how: How, calls: usize, forgery: fn(&[String]) -> Edit) {
+    let held = held_with(calls).await;
+    let (run, sent_before, stored) = (held.run, held.sent_before, held.calls.clone());
+    let open_before = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let forge = forge_saved_record(
+        run,
+        vec![run],
+        open_before.clone(),
+        Forged::Batch(forgery(&stored)),
+    );
+    let restarted = restart(
+        held,
+        how,
+        Catalog::Same,
+        Changes {
+            forge: Some(&forge),
+            ..Changes::default()
+        },
+    )
+    .await;
+    assert_forged_refused(
+        restarted,
+        how,
+        &[run],
+        &open_before,
+        (sent_before, calls),
+        RECEIPT,
+        false,
+        calls,
+    )
+    .await;
+    assert_eq!(
+        *open_before.lock().unwrap(),
+        [stored],
+        "the record held exactly the batch's calls open"
+    );
+}
+
+/// The same call ID, with an argument other than the one the call was made with, and nothing else.
+fn another_argument_of(stored: &[String]) -> Edit {
+    let call = stored[0].clone();
+    Box::new(move |messages| {
+        let before = messages.clone();
+        let mut changed = 0;
+        for block in messages
+            .iter_mut()
+            .flat_map(|message| message["content"].as_array_mut().into_iter().flatten())
+        {
+            if block["type"] == "tool_use" && block["id"] == call.as_str() {
+                assert_eq!(block["input"]["path"], "a.txt");
+                block["input"]["path"] = json!("b.txt");
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 1, "one call has that ID");
+        let mut paths = Vec::new();
+        differing_paths(
+            &Value::Array(before),
+            &Value::Array(messages.clone()),
+            "",
+            &mut paths,
+        );
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].ends_with("/input/path"), "{paths:?}");
+    })
+}
+
+/// The result of the batch's second call, stored as a message of its own, is not in the history,
+/// and nothing else differs.
+fn without_the_second_result(stored: &[String]) -> Edit {
+    let call = stored[1].clone();
+    Box::new(move |messages| {
+        let before = messages.clone();
+        let holds = |message: &Value| {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|block| {
+                    block["type"] == "tool_result" && block["tool_call_id"] == call.as_str()
+                })
+        };
+        let at = messages
+            .iter()
+            .position(holds)
+            .expect("the history holds the second call's result");
+        assert_eq!(
+            messages[at]["content"].as_array().unwrap().len(),
+            1,
+            "the result is a message of its own"
+        );
+        messages.remove(at);
+        assert_eq!(messages.len(), before.len() - 1);
+        assert_eq!(messages[..at], before[..at]);
+        assert_eq!(messages[at..], before[at + 1..]);
+        assert!(
+            messages.iter().all(|message| !holds(message)),
+            "the result is gone from the history"
+        );
+    })
+}
+
+// Given: the real stop at the safe point after a finished read, and the host's saved history in
+//        which that call (same ID) has another argument than the one it was made with
+// When: the restart reads it, cold or planned
+// Then: it is refused where the seal's receipt of the history is read, with nothing restored,
+//       summarized, sent or dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_over_a_call_with_another_argument_is_refused_and_not_summarized() {
+    assert_forged_history_refused(How::Cold, 1, another_argument_of).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_restart_over_a_call_with_another_argument_is_refused_and_not_summarized() {
+    assert_forged_history_refused(How::Planned, 1, another_argument_of).await;
+}
+
+// Given: the real stop after a batch of two finished reads, and the host's saved history without
+//        the second call's result (the first stays)
+// When: the restart reads it, cold or planned
+// Then: as above: the batch is not whole, so nothing is summarized, sent or dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_over_a_batch_with_a_result_missing_is_refused_and_not_summarized() {
+    assert_forged_history_refused(How::Cold, 2, without_the_second_result).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_restart_over_a_batch_with_a_result_missing_is_refused_and_not_summarized() {
+    assert_forged_history_refused(How::Planned, 2, without_the_second_result).await;
 }

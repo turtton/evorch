@@ -122,6 +122,9 @@ struct Restarted {
         storage::recovery::restart::tools::RestartToolsEvidence,
         runtime::quiesce::ProviderInput,
     )>,
+    /// The comparison evidence of the run's catalog that the successor consumed (when it did):
+    /// the stopped build's tools and the current build's, with the fingerprints of each.
+    catalog_evidence: Option<storage::recovery::restart::tools::RestartToolsEvidence>,
     /// Why the successor refused to adopt the stopped process's record (a forged one): the run
     /// was not restored, so none of the activation happened.
     refusal: Option<Refusal>,
@@ -397,6 +400,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         reason: "planned",
         old_build,
         new_build: NEW_BUILD.into(),
+        catalog_evidence: Some(evidence.clone()),
         consumed: Some((evidence, candidate)),
         refusal: None,
         old_input: Some(old_input),
@@ -1339,6 +1343,7 @@ async fn cold_boot_of(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Adoption(format!("{error:?}"))),
             reason: "cold",
             old_build: record.old_build.into(),
@@ -1375,6 +1380,7 @@ async fn cold_boot_of(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Plan(plan.report.clone())),
             reason: "cold",
             old_build: record.old_build.into(),
@@ -1461,6 +1467,7 @@ async fn cold_boot_of(
         boundary_applied: evidence
             .as_ref()
             .is_some_and(|(evidence, consumed)| evidence.boundary && *consumed),
+        catalog_evidence: evidence.as_ref().map(|(evidence, _)| evidence.clone()),
         consumed: None,
         refusal: None,
         reason: "cold",
@@ -3921,6 +3928,7 @@ async fn planned_of_with(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Adoption(format!("{error:?}"))),
             reason: "planned",
             old_build,
@@ -4026,6 +4034,7 @@ async fn planned_of_with(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Plan(plan.report.clone())),
             reason: "planned",
             old_build,
@@ -4088,6 +4097,10 @@ async fn planned_of_with(
         session_before,
         binding_before,
         boundary_applied,
+        catalog_evidence: opts
+            .consume_evidence
+            .then(|| evidences.first().map(|(evidence, _)| evidence.clone()))
+            .flatten(),
         consumed: None,
         refusal: None,
         reason: "planned",

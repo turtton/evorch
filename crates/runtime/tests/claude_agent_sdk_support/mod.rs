@@ -153,15 +153,47 @@ pub fn bundle_dir() -> PathBuf {
 /// What the host tools were asked to do, in order: the one record that shows a tool
 /// ran (or did not).
 #[derive(Default)]
-pub struct Executed(Mutex<Vec<(String, Value)>>);
+pub struct Executed {
+    calls: Mutex<Vec<(String, Value)>>,
+    hold: Mutex<Option<Arc<Hold>>>,
+}
+
+/// A pause of the host tool that makes the `at`-th call (counting from 1), once it is recorded:
+/// the run stays inside that call until it is released, so a test can read what the host held
+/// for the request that made it before a later request replaces it.
+pub struct Hold {
+    at: usize,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Hold {
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
 
 impl Executed {
     pub fn calls(&self) -> Vec<(String, Value)> {
-        self.0.lock().unwrap().clone()
+        self.calls.lock().unwrap().clone()
     }
 
     pub fn count(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.calls.lock().unwrap().len()
+    }
+
+    pub fn hold_at(&self, at: usize) -> Arc<Hold> {
+        let hold = Arc::new(Hold {
+            at,
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *self.hold.lock().unwrap() = Some(hold.clone());
+        hold
     }
 }
 
@@ -203,11 +235,16 @@ impl Tool for HostTool {
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
-        self.executed
-            .0
-            .lock()
-            .unwrap()
-            .push((self.name.to_owned(), input.clone()));
+        let made = {
+            let mut calls = self.executed.calls.lock().unwrap();
+            calls.push((self.name.to_owned(), input.clone()));
+            calls.len()
+        };
+        let hold = self.executed.hold.lock().unwrap().clone();
+        if let Some(hold) = hold.filter(|hold| hold.at == made) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
         let path = input["path"].as_str().unwrap_or_default();
         Ok(match self.kind {
             Kind::Read => ToolResult::success(format!("contents of {path}")),
