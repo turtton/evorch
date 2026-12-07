@@ -324,14 +324,11 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
          > contents of a.txt\n"
     );
     assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
+        host_first_input_texts(&b),
         [format!("{goal}\n\n{checkpoint_message}")],
     );
     assert_eq!(
-        request_texts(&b)
+        host_first_input_texts(&b)
             .iter()
             .map(|text| text.matches(&format!("呼出し=\"{call}\"")).count())
             .sum::<usize>(),

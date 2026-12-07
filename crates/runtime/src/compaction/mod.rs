@@ -4,6 +4,7 @@ pub(crate) mod estimator;
 pub(crate) mod idle;
 pub(crate) mod policy;
 pub(crate) mod progress;
+pub(crate) mod sdk_after_batch;
 pub(crate) mod sdk_projection;
 pub(crate) mod sdk_result_correspondence;
 pub(crate) mod sdk_result_section;
@@ -81,48 +82,27 @@ pub(crate) enum CompactionError {
     UnsentBoundary(#[from] providers::provider::claude_agent_sdk::UnsentError),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
-    #[error("{0}")]
-    SdkOpenTurn(SdkOpenTurn),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
 }
 
-/// Why a run served by the resident SDK backend cannot be summarized now: its SDK session holds
-/// the turn open, waiting for the results of a tool batch, and this build replaces such a
-/// session's history only at a turn boundary. The refusal is made before anything is prepared,
-/// so the run's history, checkpoints and session are as they were, and the next turn boundary
-/// is compacted as any other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum SdkOpenTurn {
-    /// The history ends in a tool round: the model's last step called tools whose results the
-    /// SDK session has not been given yet.
-    #[error(
-        "compaction is deferred: the SDK session is waiting for the results of a tool batch, and its history is replaced at a turn boundary only (the conversation is unchanged)"
-    )]
-    ToolBatch,
-    /// The compaction is the `compact` tool's own call, which is the batch the session waits on.
-    #[error(
-        "compaction is deferred: the `compact` call is the tool batch the SDK session is waiting on, and its history is replaced at a turn boundary only (the conversation is unchanged)"
-    )]
-    AgentCall,
-}
-
-/// Whether the SDK session of a run is held open by a tool batch: the compaction is an agent's
-/// (its own call is the batch), or the last assistant step of the visible history called tools.
-fn sdk_open_turn(visible: &[Message], reason: CompactionReason) -> Option<SdkOpenTurn> {
-    if reason == CompactionReason::Agent {
-        return Some(SdkOpenTurn::AgentCall);
-    }
-    visible
-        .iter()
-        .rfind(|message| message.role == Role::Assistant)
-        .filter(|message| {
+/// The raw index of the assistant message of the tool batch the SDK session of a run waits on:
+/// the last assistant step of what the model was shown called tools. The batch's results may
+/// all be in the history, some of them, or none (an agent's `compact` call is one of the calls
+/// of the batch and returns after its own compaction), and the session has been given none of
+/// them.
+fn open_batch_index(context: &crate::AgentContext) -> Option<usize> {
+    context
+        .visible_indexed()
+        .into_iter()
+        .rfind(|(_, message)| message.role == Role::Assistant)
+        .filter(|(_, message)| {
             message
                 .content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
         })
-        .map(|_| SdkOpenTurn::ToolBatch)
+        .map(|(index, _)| index)
 }
 
 impl CompactionError {
@@ -230,9 +210,8 @@ async fn compact_now_with(
     // The host summary of a run whose next request is actually served by the resident SDK
     // backend is made for the run's own compactions: a manual one, the automatic one (the
     // threshold and the hard-window retry) and an agent's. Idle and model-switch compactions
-    // stay as they were. A turn the SDK session holds open (a tool batch waits for its results)
-    // is refused with a typed reason before anything is prepared, never summarized the ordinary
-    // way: the run's session would no longer match its history.
+    // stay as they were. A session the SDK holds open on a tool batch is stopped kill-first and
+    // the cut ends before that batch, which the host draws once it is complete.
     let sdk_summary = idle.is_none()
         && matches!(
             reason,
@@ -241,14 +220,19 @@ async fn compact_now_with(
         && sdk_summary_destination(state).await;
     let before = (
         state.compaction.sdk_projection,
-        state.compaction.sdk_turn_boundary_only,
+        state.compaction.sdk_own_summary,
+        state.compaction.sdk_open_batch,
     );
     state.compaction.sdk_projection |= sdk_summary;
-    state.compaction.sdk_turn_boundary_only = sdk_summary;
+    state.compaction.sdk_own_summary = sdk_summary;
+    state.compaction.sdk_open_batch = sdk_summary
+        .then(|| open_batch_index(&state.context))
+        .flatten();
     let result = compact_now_inner(state, reason, idle, sdk_summary, &[]).await;
     (
         state.compaction.sdk_projection,
-        state.compaction.sdk_turn_boundary_only,
+        state.compaction.sdk_own_summary,
+        state.compaction.sdk_open_batch,
     ) = before;
     result
 }
@@ -306,6 +290,7 @@ pub(crate) async fn compact_restart_found(
             before: &before,
             after: &before,
             tools: &state.tool_specs,
+            open_batch: false,
         })
         .await
         .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?;
@@ -404,7 +389,14 @@ async fn prepare_sdk_session(
     member: Option<&str>,
     restart: &[providers::sdk_boundary::BoundaryFact],
 ) -> Result<(crate::PreparedSdkBoundary, String), CompactionError> {
-    only_user_input_after(candidate)?;
+    // Over an open tool batch the new session starts from the conversation without it: the
+    // batch's results reach the session in B, drawn by the host once the batch is complete.
+    let open = state.compaction.sdk_open_batch;
+    let starts_from = open.map_or_else(
+        || candidate.clone(),
+        |first| candidate.truncated_before(first),
+    );
+    only_user_input_after(&starts_from)?;
     if state.interrupted().is_some() {
         return Err(CompactionError::PrepareFailed(
             "context preparation interrupted".into(),
@@ -424,7 +416,7 @@ async fn prepare_sdk_session(
         .collect();
     let boundary = providers::sdk_boundary::SdkBoundary::new(id.clone(), run, facts)?;
     let before = state.context.visible_messages();
-    let after = candidate.visible_messages();
+    let after = starts_from.visible_messages();
     let prepared = state
         .shared
         .model
@@ -435,6 +427,7 @@ async fn prepare_sdk_session(
             before: &before,
             after: &after,
             tools: &state.tool_specs,
+            open_batch: open.is_some(),
         })
         .await
         .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?
@@ -513,16 +506,6 @@ async fn compact_now_inner(
                     diagnostics::emit_nothing_to_compact(state, reason);
                 }
             }
-            if let CompactionError::SdkOpenTurn(_) = error {
-                // Nothing was read, prepared or committed. An automatic compaction is asked
-                // again at every request boundary while the context stays above the threshold,
-                // so it is shown once until a compaction commits.
-                if reason != CompactionReason::Automatic
-                    || !std::mem::replace(&mut state.compaction.sdk_open_turn_reported, true)
-                {
-                    failure_diagnostic(state, reason, &error.to_string());
-                }
-            }
             return Err(error);
         }
     };
@@ -578,6 +561,11 @@ async fn compact_now_inner(
         ));
         failure_diagnostic(state, reason, &error.to_string());
         return Err(error);
+    }
+    if sdk_summary && state.compaction.sdk_open_batch.is_some() {
+        // B carries the batch's results, which are not complete yet: no other compaction may
+        // replace the history before the request that starts from this checkpoint is answered.
+        state.compaction.restart_b_pending = true;
     }
     Ok(result)
 }
@@ -636,13 +624,9 @@ pub(crate) async fn compact_candidate(
             ThresholdDecision::BelowThreshold => return Err(CompactionError::TooSmall),
         }
     }
-    // Asked after the setting, the cooldown, the limits and the threshold have had their say,
-    // and before anything is read for a cut: a refusal here changes nothing.
-    if state.compaction.sdk_turn_boundary_only
-        && let Some(open) = sdk_open_turn(&visible, reason)
-    {
-        return Err(CompactionError::SdkOpenTurn(open));
-    }
+    // The setting, the cooldown, the limits and the threshold have had their say. An SDK run
+    // whose session waits on a tool batch is cut before that batch (see below).
+    let open_batch = state.compaction.sdk_open_batch;
 
     // Only model-switch checkpoints replace raw history for future compaction.
     // Ordinary checkpoints are re-summarized from raw history, but the new cut
@@ -683,6 +667,17 @@ pub(crate) async fn compact_candidate(
     // latest input may stay raw after the cut.
     let mut plan = if state.compaction.restart_summary {
         cut::select_whole_cut(&compaction_messages, protected_prefix)
+            .ok_or(CompactionError::NothingToCompact)?
+    } else if let Some(first) = open_batch.filter(|_| sdk) {
+        let end = indexed
+            .iter()
+            .position(|(index, _)| *index == first)
+            .ok_or_else(|| {
+                CompactionError::PrepareFailed(
+                    "the tool batch the SDK session waits on is not in the history".into(),
+                )
+            })?;
+        cut::select_cut_before(&compaction_messages, protected_prefix, end)
             .ok_or(CompactionError::NothingToCompact)?
     } else {
         select_cut(
@@ -781,6 +776,21 @@ pub(crate) async fn compact_candidate(
             return Err(CompactionError::NothingToCompact);
         }
     }
+    // The column of the batch the session waits on is drawn from what the checkpoint leaves of
+    // the one summary limit: its share is held back from the body.
+    let column_reserve = match open_batch.filter(|_| sdk) {
+        Some(first) => sdk_after_batch::reserve(
+            &context.messages,
+            first,
+            usize::try_from(settings.max_summary_bytes).unwrap_or(usize::MAX),
+            &format!(
+                "ckpt-{}-{}",
+                state.caller_run_id(),
+                state.compaction.checkpoint_seq
+            ),
+        )?,
+        None => sdk_after_batch::Reserve::default(),
+    };
     // cut の protected floor が先頭 User(goal) を保護するため、goal は raw 履歴全体から取得する。
     let goal = first_user_text(&context.messages);
     let text_view = (!idle_compaction).then(|| context.text_compaction_view());
@@ -929,7 +939,13 @@ pub(crate) async fn compact_candidate(
     } else if sdk {
         operation.path(event_bus::CompactionMode::Structural);
         split_sdk(
-            sdk_parts(state, context, (plan.start, plan.end), text_view.as_ref()),
+            sdk_parts(
+                state,
+                context,
+                (plan.start, plan.end),
+                text_view.as_ref(),
+                column_reserve,
+            ),
             &mut sdk_built,
         )
     } else {
@@ -1029,11 +1045,63 @@ pub(crate) async fn compact_candidate(
         protects_history,
         sdk_projection: None,
     };
+    // What the checkpoint leaves of the one summary limit is the room of the column.
+    let column_room = {
+        let limit = usize::try_from(settings.max_summary_bytes).unwrap_or(usize::MAX);
+        let attachment: usize = sdk_built.as_ref().map_or(0, |parts| {
+            parts
+                .attachment
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Text { text } => text.len(),
+                    _ => 0,
+                })
+                .sum()
+        });
+        limit.saturating_sub(
+            format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n").len() + summary.len() + attachment,
+        )
+    };
     attach_projection_or_memory(state, &mut checkpoint, sdk_built)?;
+    if let Some(first) = open_batch.filter(|_| sdk) {
+        // The cut ends exactly before the batch the session waits on. A batch that is complete
+        // is drawn now, so that the window check below counts its column and not its raw
+        // messages; one that is not is drawn by the host when it completes.
+        let data = checkpoint
+            .sdk_projection
+            .as_mut()
+            .filter(|_| plan.end == first);
+        let Some(data) = data else {
+            return Err(CompactionError::PrepareFailed(
+                "the cut does not end before the tool batch the SDK session waits on".into(),
+            ));
+        };
+        let drawn =
+            sdk_after_batch::draw_column(&context.messages, first, column_room, &checkpoint_id)?
+                .map(|column| crate::context::DrawnColumn {
+                    last: column.last,
+                    text: column.text,
+                });
+        data.after_batch = Some(crate::context::AfterBatch {
+            first,
+            room: column_room,
+            drawn,
+        });
+    }
     let mut prepared = context.clone();
     prepared.apply_checkpoint(checkpoint);
-    let estimated_after =
-        estimate_tokens(&prepared.visible_messages()).saturating_add(state.estimated_tool_tokens());
+    let fitted = match open_batch.filter(|_| sdk) {
+        // A batch that is not drawn yet is not part of what B carries: its raw messages are not
+        // counted, and the projection with its column is checked when it is drawn.
+        Some(first) if prepared.undrawn_after_batch().is_some() => prepared
+            .visible_indexed()
+            .into_iter()
+            .filter(|(index, _)| *index < first)
+            .map(|(_, message)| message)
+            .collect(),
+        _ => prepared.visible_messages(),
+    };
+    let estimated_after = estimate_tokens(&fitted).saturating_add(state.estimated_tool_tokens());
     if protects_history && estimated_after >= window {
         return Err(CompactionError::PrepareFailed(
             "protected history does not fit the target context window".into(),
@@ -1055,7 +1123,6 @@ pub(crate) async fn compact_candidate(
     // Provider usage describes the pre-compaction input and cannot be reused.
     state.compaction.last_usage_estimated_tokens = None;
     state.compaction.nothing_to_compact_reported = false;
-    state.compaction.sdk_open_turn_reported = false;
     state.compaction.consecutive_failures = 0;
     state.compaction.retry_after_turn = 0;
     state.compaction.checkpoint_seq = state.compaction.checkpoint_seq.saturating_add(1);
@@ -1336,6 +1403,7 @@ async fn member_summary_grounded(
             before: &before,
             after: &after,
             tools: &state.tool_specs,
+            open_batch: false,
         })
         .await
     {
@@ -1723,7 +1791,13 @@ async fn resummarize_history(
     let (result, usage) = if sdk {
         operation.path(event_bus::CompactionMode::Structural);
         split_sdk(
-            sdk_parts(state, context, (start, end), None),
+            sdk_parts(
+                state,
+                context,
+                (start, end),
+                None,
+                sdk_after_batch::Reserve::default(),
+            ),
             &mut sdk_built,
         )
     } else {
@@ -1787,7 +1861,6 @@ async fn resummarize_history(
     // Provider usage describes the replaced history and cannot be reused.
     state.compaction.last_usage_estimated_tokens = None;
     state.compaction.nothing_to_compact_reported = false;
-    state.compaction.sdk_open_turn_reported = false;
     state.compaction.checkpoint_seq = state.compaction.checkpoint_seq.saturating_add(1);
     state.compaction.last_estimated_tokens = estimated_after;
     events.push(Event::new(CompactionEvent::Compacted {
@@ -1962,6 +2035,7 @@ fn sdk_parts(
     context: &crate::AgentContext,
     range: (usize, usize),
     view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
+    column_reserve: sdk_after_batch::Reserve,
 ) -> Result<SdkParts, summary::SummarizeError> {
     if let Some(Err(unreadable)) = view {
         return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
@@ -1986,18 +2060,14 @@ fn sdk_parts(
             })
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
-    let Some(budget) = limit.checked_sub(counted) else {
-        return Err(sdk_projection::ProjectionError::Overflow {
-            required: counted,
-            limit,
-        }
-        .into());
-    };
-    let inputs = sdk_projection::Inputs {
+    // The memo has been read once and the history is located and checked once; only the build is
+    // repeated. The checkpoint's share of the limit leaves the column's share out: `wanted`
+    // first, and, if the checkpoint's own required part does not fit then, `required` once more.
+    let mut inputs = sdk_projection::Inputs {
         messages: &context.messages,
         range,
         previous: context.latest_checkpoint(),
-        budget,
+        budget: 0,
         counted,
     };
     let located = sdk_projection::locate(&inputs)?;
@@ -2009,7 +2079,30 @@ fn sdk_parts(
         Boundary::Compaction,
     )
     .map_err(summary::SummarizeError::Model)?;
-    let built = sdk_projection::build(&inputs, &located)?;
+    let mut column = column_reserve.wanted;
+    let built = loop {
+        let held = counted.saturating_add(column);
+        let attempt = match limit.checked_sub(held) {
+            Some(budget) => {
+                inputs.budget = budget;
+                inputs.counted = held;
+                sdk_projection::build(&inputs, &located)
+            }
+            None => Err(sdk_projection::ProjectionError::Overflow {
+                required: held,
+                limit,
+            }),
+        };
+        match attempt {
+            Ok(built) => break built,
+            Err(sdk_projection::ProjectionError::Overflow { .. })
+                if column > column_reserve.required =>
+            {
+                column = column_reserve.required;
+            }
+            Err(failure) => return Err(failure.into()),
+        }
+    };
     Ok(SdkParts {
         body: built.body,
         data: built.data,

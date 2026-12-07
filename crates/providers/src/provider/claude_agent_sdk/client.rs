@@ -164,30 +164,6 @@ impl ClaudeAgentSdkClient {
         stage(&step, launchable, reservation, taken, None, &LinuxProc).await
     }
 
-    /// A boundary staged over a session that waits on the results of its last tool batch: the
-    /// session is stopped kill-first (the calls are neither answered nor failed), and its record
-    /// says the old copy cannot resume, so the run goes on only by completing this boundary (a
-    /// restage of the same checkpoint, cut and projection).
-    ///
-    /// No reason of the runtime reaches this in this build: a mid-turn summary is connected
-    /// with the sealed-wait and completed-batch restarts (5a, 5c). It is here so that what
-    /// happens to a run whose pending session was stopped is built and tested once, with the
-    /// same record and the same checks as the completed-turn boundary of
-    /// [`SummaryBoundaryHost::stage_summary_boundary`], which refuses such a session.
-    ///
-    /// # Errors
-    /// As [`SummaryBoundaryHost::stage_summary_boundary`], and the boundary record of the run
-    /// refuses it (see [`intent::IntentRefusal`]).
-    pub async fn stage_summary_boundary_over_open_batch(
-        &self,
-        request: &ChatRequest,
-        before: &[crate::Message],
-        boundary: &SdkBoundary,
-    ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, true, &LinuxProc)
-            .await
-    }
-
     /// [`SummaryBoundaryHost::stage_summary_boundary`] with the process table the old session's
     /// tree is observed through given: a fixture entry, so that a table that cannot be read
     /// (before the kill, or after a restart) is tested on a real session.
@@ -257,6 +233,19 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
         self.stage_summary(request, before, boundary, false, &LinuxProc)
+            .await
+    }
+
+    /// The record of the run refuses it as it refuses any boundary staged over a session that
+    /// waits on a tool batch (see [`intent::IntentRefusal`]); the same checks as the
+    /// completed-turn boundary otherwise.
+    async fn stage_summary_boundary_over_open_batch(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+    ) -> Result<StagedCandidate, ProviderError> {
+        self.stage_summary(request, before, boundary, true, &LinuxProc)
             .await
     }
 

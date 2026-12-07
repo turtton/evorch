@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use claude_agent_sdk_support::continuity::{
     HOST_INSTRUCTIONS, REMINDER_OPEN, catalog, host_continuity_broken, host_continuity_broken_with,
-    host_messages, instruction_blocks, message_ids,
+    host_first_input_texts, host_messages, instruction_blocks, message_ids,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -1760,27 +1760,6 @@ fn stored_messages(dir: &std::path::Path, run: RunId) -> Vec<Value> {
     serde_json::from_str(&record.messages_json).unwrap()
 }
 
-/// Every text block of a request's messages, in order.
-fn request_texts(request: &Recorded) -> Vec<String> {
-    fn walk(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::Object(map) => {
-                if map.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(text) = map.get("text").and_then(Value::as_str)
-                {
-                    out.push(text.to_owned());
-                }
-                map.values().for_each(|inner| walk(inner, out));
-            }
-            Value::Array(items) => items.iter().for_each(|inner| walk(inner, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(&request.body["messages"], &mut out);
-    out
-}
-
 /// The host tools as a request's own catalog carries them (the CLI's built-in tools left out).
 fn wire_catalog(request: &Recorded) -> Vec<Value> {
     let mut tools = wire_tools(request);
@@ -2049,13 +2028,7 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
          {quoted}\n"
     );
     let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{latest_instruction}");
-    assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
-        [expected_b]
-    );
+    assert_eq!(host_first_input_texts(&b), [expected_b]);
 
     // The host's own B (what the loop built, before the provider made a wire request of it) and
     // the wire are held against the expected blocks apart: the host's input has the checkpoint
@@ -2499,10 +2472,9 @@ async fn a_compaction_queued_during_the_wait_does_not_summarize_again_before_b()
     let b = requests.last().unwrap();
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
     let checkpoint = format!("ckpt-{parent}-0");
-    let texts = request_texts(b);
+    let texts = host_first_input_texts(b);
     let [text] = texts
         .iter()
-        .filter(|text| !text.starts_with(REMINDER_OPEN))
         .collect::<Vec<_>>()
         .try_into()
         .unwrap_or_else(|texts: Vec<&String>| panic!("B is one input: {texts:?}"));
@@ -3032,10 +3004,7 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
          > contents of a.txt\n"
     );
     assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
+        host_first_input_texts(&b),
         [format!("{goal}\n\n{checkpoint_message}\n\nafter the loss")],
     );
     // The host's input of the request after B: B's own, then the call the model made in B and its
@@ -4406,13 +4375,7 @@ async fn assert_wave_summarized(mut w: RestartedWave) {
         "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（{total} 件）\n{rows}"
     );
     let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{instruction}");
-    assert_eq!(
-        request_texts(&b)
-            .into_iter()
-            .filter(|text| !text.starts_with(REMINDER_OPEN))
-            .collect::<Vec<_>>(),
-        [expected_b]
-    );
+    assert_eq!(host_first_input_texts(&b), [expected_b]);
     let host_b = host_input(&r.process, parent);
     let host_user: Vec<&providers::Message> = host_b
         .request
@@ -5821,4 +5784,330 @@ async fn a_wave_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary
         restart_wave(held_wave(Batch::Wave).await, How::Planned, Catalog::Changed).await,
     )
     .await;
+}
+
+/// The position among the records the history reads give (every text, tool call and tool result
+/// block of a non-system message, in order) of the result of `call_id`.
+fn record_offset_of_result(raw: &[Value], call_id: &str) -> usize {
+    let mut position = 0;
+    for message in raw.iter().filter(|message| message["role"] != "system") {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_result") if block["tool_call_id"] == call_id => return position,
+                Some("text" | "tool_use" | "tool_result") => position += 1,
+                _ => {}
+            }
+        }
+    }
+    panic!("no result of {call_id}");
+}
+
+fn stored_result_text(raw: &[Value], call_id: &str) -> String {
+    raw.iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result" && block["tool_call_id"] == call_id)
+        .map(|block| {
+            block["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| part["text"].as_str().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|| panic!("no result of {call_id}"))
+}
+
+/// The recorded values of a `wait` row, read from the stored result's own events and run
+/// snapshots (never from B).
+fn wait_values(result_text: &str) -> String {
+    let recorded: Value = serde_json::from_str(result_text).unwrap();
+    let completions: Vec<String> = recorded["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "turn_completed")
+        .map(|event| {
+            let run = recorded["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|run| run["run_id"] == event["run_id"])
+                .expect("the completed run has a snapshot");
+            format!(
+                "{{\"run_id\":{},\"event\":\"turn_completed\",\"generation\":{},\"turn_generation\":{},\"output_ref\":{},\"output_bytes\":{}}}",
+                event["run_id"], event["generation"], run["turn_generation"], run["output_ref"], run["output_bytes"]
+            )
+        })
+        .collect();
+    format!(" 記録値={{\"completions\":[{}]}}", completions.join(","))
+}
+
+fn stored_checkpoints(dir: &std::path::Path, run: RunId) -> Vec<Value> {
+    let record = storage::Database::open(&storage::StorageConfig {
+        db_path: dir.join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap()
+    .run_context(&run.to_string())
+    .unwrap()
+    .unwrap();
+    serde_json::from_str(&record.checkpoints_json).unwrap()
+}
+
+// Given: an Orchestrator whose one step called `compact` and `wait` together; the agent's
+//        compaction committed over that batch (cut before it, the new session adopted and
+//        waiting for B) while the wait was still open, and the core was stopped cold then
+// When: a new process restores the run, the child's new turn ends the sealed wait, and the run
+//       takes a normal turn
+// Then: the restart makes no second summary (the committed boundary is completed first, no
+//       `CompactionFailed`, one checkpoint, one `Compacted`): B is the one request of that
+//       checkpoint, written out from the fixture's records (goal, the checkpoint, the latest
+//       instruction, and the column of the batch's two results, the wait's result in it); the
+//       compact call and the earlier calls are not dispatched again and the wait completes once;
+//       the host's tools, the new session's real `tools/list` and the wire carry the same
+//       catalog; the new prefix is reused by the normal turn; the wire carries no boundary
+//       marker and no tool call or result
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_after_its_batchs_compaction_committed_completes_that_boundary_and_not_another()
+ {
+    let (rig, parent, child, mut events) = parent_with_observed_child_turn().await;
+    let calls = json!([
+        {"name": "compact", "input": {}},
+        {"name": "wait", "input": {}}
+    ]);
+    let instruction = format!("go [call-many:{calls}]");
+    let old_session = binding_of(&rig.copy_of(parent).unwrap())["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rig.runtime
+        .send_message(parent, instruction.clone())
+        .unwrap();
+    until_waiting_with(&mut events, parent, "WaitTool").await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    let sent_before = rig.mock.requests().len();
+    let old_copy = rig.copy_of(parent).unwrap();
+    let held = binding_of(&old_copy);
+    let checkpoint = format!("ckpt-{parent}-0");
+    assert_eq!(held["awaiting"]["key"]["checkpoint"], checkpoint);
+    assert_eq!(held["awaiting"]["sent"], false, "B was not sent yet");
+    let saved = stored_checkpoints(rig.dir.path(), parent);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0]["sdk_projection"]["after_batch"]["drawn"],
+        Value::Null,
+        "the batch was open when the checkpoint was committed"
+    );
+    let first = saved[0]["sdk_projection"]["after_batch"]["first"]
+        .as_u64()
+        .unwrap() as usize;
+    let executed_before = rig.executed.count();
+
+    let cold = Cold {
+        children: &[child],
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    restarted
+        .process
+        .runtime
+        .send_message(child, "after the restart".into())
+        .unwrap();
+    until_waiting_with(&mut restarted.events, parent, "TurnCompleted").await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 2,
+        "only the resumed child's request and the parent's B"
+    );
+    let b = requests.last().unwrap().clone();
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+
+    // The records of the fixture: the stored history, written by the host.
+    let raw = stored_messages(restarted.rig.dir.path(), parent);
+    let batch = &raw[first];
+    assert_eq!(batch["role"], "assistant");
+    let ids: Vec<String> = batch["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .collect();
+    let [compact_call, wait_call]: [String; 2] = ids.clone().try_into().expect("two calls");
+    assert_eq!(batch["content"][0]["name"], "compact");
+    assert_eq!(batch["content"][1]["name"], "wait");
+    let earlier_wait = raw
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_use" && block["name"] == "wait")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .unwrap();
+    let quote = |text: &str| -> String {
+        text.split_inclusive('\n')
+            .map(|line| format!("> {line}"))
+            .collect()
+    };
+    let earlier_text = stored_result_text(&raw, &earlier_wait);
+    let compact_text = stored_result_text(&raw, &compact_call);
+    let wait_text = stored_result_text(&raw, &wait_call);
+    let compact_result: Value = serde_json::from_str(&compact_text).unwrap();
+    assert_eq!(compact_result["checkpoint_id"], checkpoint);
+    let last = first + 2;
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{earlier_wait}\" 名前=\"wait\" 結果=completed{values} 原本=history_read(source=self, offset={offset})\n\
+         {quoted}\n",
+        values = wait_values(&earlier_text),
+        offset = record_offset_of_result(&raw, &earlier_wait),
+        quoted = quote(&earlier_text),
+    );
+    let column = format!(
+        "[RESULTS AFTER THE CHECKPOINT: message_index {first}..={last}]\n{NOTICE}\n\
+         ## 完了済み結果（2 件）\n\
+         ### 1/2 呼出し=\"{compact_call}\" 名前=\"compact\" 結果=completed 原本=history_read(source=self, offset={compact_offset})\n\
+         {compact_quoted}\n\
+         ### 2/2 呼出し=\"{wait_call}\" 名前=\"wait\" 結果=completed{wait_values} 原本=history_read(source=self, offset={wait_offset})\n\
+         {wait_quoted}\n",
+        compact_offset = record_offset_of_result(&raw, &compact_call),
+        compact_quoted = quote(&compact_text),
+        wait_values = wait_values(&wait_text),
+        wait_offset = record_offset_of_result(&raw, &wait_call),
+        wait_quoted = quote(&wait_text),
+    );
+    let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{instruction}\n\n{column}");
+    assert_eq!(host_first_input_texts(&b), [expected_b]);
+    let wire_types: Vec<&str> = b.body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert!(
+        wire_types.iter().all(|kind| *kind == "text"),
+        "B holds text blocks only: {wire_types:?}"
+    );
+
+    // The one checkpoint is the one that was committed before the stop, now with its column.
+    let after = stored_checkpoints(restarted.rig.dir.path(), parent);
+    assert_eq!(after.len(), 1, "no second checkpoint");
+    assert_eq!(after[0]["id"], checkpoint);
+    assert_eq!(
+        after[0]["sdk_projection"]["after_batch"]["drawn"]["last"], last,
+        "the wait's result is in the column of the original checkpoint"
+    );
+
+    // The bus: no second summary and no failure, the wait completed once, nothing dispatched
+    // again.
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        )),
+        "no summary was made after the restart"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::COMPACTION_FAILED
+        )),
+        "no summary was refused after the restart"
+    );
+    let completed = completed_calls(&seen);
+    assert_eq!(
+        completed.iter().filter(|id| **id == wait_call).count(),
+        1,
+        "{completed:?}"
+    );
+    assert!(!completed.contains(&compact_call), "{completed:?}");
+    let started = started_calls(&seen);
+    for call in [&earlier_wait, &compact_call, &wait_call] {
+        assert!(
+            !started.contains(call),
+            "{call} was dispatched again: {started:?}"
+        );
+    }
+    assert_eq!(restarted.rig.executed.count(), executed_before);
+
+    // The record: the session the compaction adopted is the run's, with B sent from the
+    // compaction's checkpoint.
+    let copy = restarted.rig.copy_of(parent).unwrap();
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session);
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(binding["transition"]["replaced"], old_session);
+    assert_eq!(binding["transition"]["checkpoint"], checkpoint);
+    let boundary_id = binding["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The catalogs: the host's tools, the new session's real `tools/list` and the wire.
+    let host_tools = host_input(&restarted.process, parent).request.tools;
+    let listed = mcp_tools(&host_tools);
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &listed, "the same tools in the same order");
+    }
+    assert_eq!(
+        wire_tools(&b),
+        wire_tools(&original),
+        "the host's tools, in order"
+    );
+
+    // B -> N: the normal turn reuses the whole input of B.
+    restarted
+        .process
+        .runtime
+        .send_message(parent, "the next normal turn".into())
+        .unwrap();
+    until_waiting_with(&mut restarted.events, parent, "TurnCompleted").await;
+    let requests = restarted.rig.mock.requests();
+    let (b, n) = (&requests[requests.len() - 2], &requests[requests.len() - 1]);
+    assert_eq!(
+        host_continuity_broken_with(b, n, &instruction_blocks(&original)),
+        None
+    );
+    assert!(
+        reuses_previous_input(b, n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert_eq!(
+        stored_checkpoints(restarted.rig.dir.path(), parent).len(),
+        1,
+        "no summary for the normal turn"
+    );
+
+    // Nothing of the boundary and no call or result is on any wire body.
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for needle in [boundary_id.as_str(), "host_summary", "+seal"] {
+            assert!(!wire.contains(needle), "{needle} reached the model");
+        }
+    }
+    for request in &requests[sent_before..] {
+        let wire = serde_json::to_string(&request.body["messages"]).unwrap();
+        for needle in ["\"tool_use\"", "\"tool_result\""] {
+            assert!(
+                !wire.contains(needle),
+                "{needle} on the wire of a new session"
+            );
+        }
+    }
+    restarted.process.runtime.cancel(child).unwrap();
+    restarted.process.runtime.wait(child).await.unwrap();
+    restarted.process.runtime.cancel(parent).unwrap();
+    restarted.process.runtime.wait(parent).await.unwrap();
+    restarted.rig.settle().await;
 }

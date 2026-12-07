@@ -111,6 +111,10 @@ pub struct SdkBoundaryRequest<'a> {
     pub before: &'a [Message],
     pub after: &'a [Message],
     pub tools: &'a [ToolSpec],
+    /// The session the run holds waits on the results of the last tool batch `before` ends in
+    /// (some or all of its results may follow it), and `after` is the conversation without that
+    /// batch. The session is stopped kill-first and its calls are never answered.
+    pub open_batch: bool,
 }
 
 /// Why the host-summary boundary was not prepared or not adopted. The run's earlier state is

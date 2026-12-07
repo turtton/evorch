@@ -192,12 +192,13 @@ pub(crate) struct CompactionLoopState {
     /// A restart summary has been committed and the request that starts from its checkpoint (B)
     /// has not been answered yet: no other compaction may replace the history before it.
     pub restart_b_pending: bool,
-    /// The compaction in flight is made for a run served by the resident SDK backend: it may only
-    /// replace the history at a turn boundary (the SDK session holds no tool batch open).
-    pub sdk_turn_boundary_only: bool,
-    /// A compaction deferred because the SDK session held the turn open has been reported. Cleared
-    /// when a compaction commits, so the run is told once, not at every request boundary.
-    pub sdk_open_turn_reported: bool,
+    /// The compaction in flight is one of the run's own (manual, automatic, an agent's) made for
+    /// a run served by the resident SDK backend.
+    pub sdk_own_summary: bool,
+    /// The raw index of the assistant message of the tool batch the SDK session of that
+    /// compaction waits on, when the history ends in one. The cut then ends before that batch,
+    /// which the host draws once it is complete (see [`crate::context::AfterBatch`]).
+    pub sdk_open_batch: Option<usize>,
 }
 
 impl CompactionLoopState {
@@ -329,8 +330,8 @@ mod tests {
             sdk_projection: false,
             restart_summary: false,
             restart_b_pending: false,
-            sdk_turn_boundary_only: false,
-            sdk_open_turn_reported: false,
+            sdk_own_summary: false,
+            sdk_open_batch: None,
         }
     }
 

@@ -34,6 +34,24 @@ pub trait SummaryBoundaryHost: Send + Sync {
         boundary: &crate::sdk_boundary::SdkBoundary,
     ) -> Result<crate::provider::claude_agent_sdk::StagedCandidate, ProviderError>;
 
+    /// [`Self::stage_summary_boundary`] for a session that waits on the results of its last tool
+    /// batch: the batch is the last message of the conversation the session holds, and `before`
+    /// may carry some or all of its results after it. The session is stopped kill-first (the
+    /// calls are neither answered nor failed), and its record says the old copy cannot resume,
+    /// so the run goes on only by completing this boundary (a restage of the same checkpoint,
+    /// cut and projection). `request` carries the conversation the new session starts from,
+    /// without that batch: its results reach the new session in the request that follows (B),
+    /// drawn by the host, never by the provider.
+    ///
+    /// # Errors
+    /// As [`Self::stage_summary_boundary`], and the boundary record of the run refuses it.
+    async fn stage_summary_boundary_over_open_batch(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &crate::sdk_boundary::SdkBoundary,
+    ) -> Result<crate::provider::claude_agent_sdk::StagedCandidate, ProviderError>;
+
     /// What the saved record of a restarted run is, before anything is staged: `Some` only for
     /// a transcript copy that is truly missing or was written by another SDK, Claude Code or
     /// Node and nothing else differing, the two findings a restart's host summary replaces.

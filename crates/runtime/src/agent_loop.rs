@@ -1710,6 +1710,9 @@ impl LoopState {
             }
             let (window, _) = self.resolved_context_window();
             self.append_boundary_context();
+            if !self.draw_after_batch() {
+                return;
+            }
             let mut visible_messages = self.context.visible_messages();
             let (mut estimated, mut estimate_basis) = self.estimated_context(&visible_messages);
             // A cooldown or the post-compaction latch must not terminate a run
@@ -1735,6 +1738,9 @@ impl LoopState {
                 match result {
                     Ok(_) => {
                         self.append_boundary_context();
+                        if !self.draw_after_batch() {
+                            return;
+                        }
                         visible_messages = self.context.visible_messages();
                         let after;
                         (after, estimate_basis) = self.estimated_context(&visible_messages);
@@ -2870,6 +2876,22 @@ impl LoopState {
 
     pub(crate) fn finish_error(&mut self, reason: String) {
         let _ = self.transition(AgentRunPhase::Error, Some(reason));
+    }
+
+    /// Draws the batch that completed after an SDK checkpoint (A6) before the request that
+    /// starts from it is built; the run ends with the reason when it cannot be drawn. A drawing
+    /// is saved with the request's own checkpoint.
+    fn draw_after_batch(&mut self) -> bool {
+        match compaction::sdk_after_batch::draw_after_batch(self) {
+            Ok(drawn) => {
+                self.boundary_pending |= drawn;
+                true
+            }
+            Err(error) => {
+                self.finish_error(error.to_string());
+                false
+            }
+        }
     }
 
     /// Do not commit a normal checkpoint after an accepted Stop/Cancel.
