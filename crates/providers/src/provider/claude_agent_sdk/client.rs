@@ -2105,7 +2105,7 @@ async fn stage(
                         old_system_digest: binding.system_digest,
                     });
                 } else {
-                    let (id, digest, finding) = verify_record(
+                    let (id, digest, finding, sealed_catalog) = verify_record(
                         step,
                         before,
                         &system_digest,
@@ -2115,8 +2115,10 @@ async fn stage(
                     )?;
                     replaced.session_id = id;
                     replaced.catalog_digest = digest;
-                    if let Some(finding) = finding {
-                        provenance.finding = Some(describe_finding(&finding));
+                    if let Some(finding) = &finding {
+                        provenance.finding = Some(describe_finding(finding));
+                    }
+                    if finding.is_some() || sealed_catalog {
                         let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
                         if saved != catalog_digest
                             && let Some(proven) = proven_catalogs(restart, saved, &catalog_digest)
@@ -2255,11 +2257,13 @@ fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
     }
 }
 
-/// The session id, the catalog digest and the finding a restart summary replaces, as verified.
+/// The session id, the catalog digest and the finding a restart summary replaces, as verified,
+/// and whether a differing catalog came with a sealed wait that the same restart proves.
 type Verified = (
     Option<String>,
     Option<String>,
     Option<crate::sdk_boundary::Finding>,
+    bool,
 );
 
 /// With no live session, the run's record has to be one that could be resumed against `before`:
@@ -2293,7 +2297,7 @@ fn verify_record(
         if has_history {
             return Err(refused(step, store::missing_record(&step.run_id)));
         }
-        return Ok((None, None, None));
+        return Ok((None, None, None, false));
     };
     let seal = match replaces {
         Replaces::SealedWait(calls) => Some(calls),
@@ -2309,6 +2313,7 @@ fn verify_record(
         seal,
     )?;
     let mut finding = None;
+    let mut sealed_catalog = false;
     let pending: &[String] = match (replaces, judged) {
         (Replaces::Resumable, judged) => {
             judged.map_err(|refusal| refused(step, refusal))?;
@@ -2330,17 +2335,15 @@ fn verify_record(
                 step.run_id
             )));
         }
-        (
-            Replaces::SealedWait(_),
-            Err(store::Refusal {
-                cause:
-                    store::Cause::SealedWait {
-                        results_confirmed: true,
-                    },
-                ..
-            }),
-        ) => &binding.pending,
-        (Replaces::SealedWait(_), Err(refusal)) => return Err(refused(step, refusal)),
+        (Replaces::SealedWait(_), Err(refusal)) => {
+            let proven =
+                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+            if !refusal.is_confirmed_sealed_wait(proven) {
+                return Err(refused(step, refusal));
+            }
+            sealed_catalog = binding.catalog_digest != catalog_digest;
+            &binding.pending
+        }
         (Replaces::SealedWait(_), Ok(_)) => {
             return Err(unavailable(format!(
                 "{} holds no sealed tool wait in its session record, so a restart's summary has nothing to replace",
@@ -2359,6 +2362,7 @@ fn verify_record(
         Some(binding.session_id),
         Some(binding.catalog_digest),
         finding,
+        sealed_catalog,
     ))
 }
 

@@ -183,6 +183,14 @@ fn tools_waiting_proof_rejects_mismatched_contract_dimensions() {
         |w| w[0].continuation.payload = None,
         |w| w[0].completions[0].id = "run-9".into(),
         |w| {
+            let duplicate = w[0].completions[0].clone();
+            w[0].completions.push(duplicate);
+        },
+        |w| {
+            let duplicate = w[0].answers[0].clone();
+            w[0].answers.push(duplicate);
+        },
+        |w| {
             let duplicate = w[0].questions[0].clone();
             w[0].questions.push(duplicate);
         },
@@ -257,6 +265,64 @@ fn reply_deadline_and_answer_set_round_trip_without_rebasing() {
         *message_id = "wrong".into();
     }
     assert!(validate_wait_messages(crate::RunId::new(1), &messages, &waits).is_err());
+}
+
+// Given: a reply wait of a record an older build wrote (the tool is retired, and this build does
+//        not seal one)
+// When: one dimension of its contract is changed at a time
+// Then: each is refused, so a reply wait is never read as a wait whose end is summarized
+#[test]
+fn a_reply_wait_with_a_broken_contract_is_refused() {
+    let (_, mut waits, mut messages) = fixture();
+    waits.truncate(1);
+    messages[2].content.truncate(2);
+    let input = json!({"message_id":"msg-4","timeout_ms":1000});
+    messages[2].content[1] = ContentBlock::ToolUse {
+        id: "wait-1".into(),
+        name: "wait_reply".into(),
+        input: input.clone(),
+    };
+    let wait = &mut waits[0];
+    wait.targets = vec![crate::RunId::new(2)];
+    wait.mode = DurableWaitMode::Any;
+    wait.continuation.tool_name = "wait_reply".into();
+    wait.continuation.payload = Some(WaitPayload {
+        position: 1,
+        input,
+        kind: WaitKind::Reply {
+            message_id: "msg-4".into(),
+            deadline_unix_ms: 12345,
+            delivered_answer_ids: vec!["a".into()],
+        },
+    });
+    validate_wait_messages(crate::RunId::new(1), &messages, &waits).unwrap();
+    type Mutation = fn(&mut DurableWait);
+    let mutations: &[Mutation] = &[
+        |w| w.targets.push(crate::RunId::new(3)),
+        |w| w.mode = DurableWaitMode::All,
+        |w| w.continuation.legacy_result = true,
+        |w| w.continuation.consume_mailbox = false,
+        |w| w.continuation.tool_name = "wait".into(),
+        |w| w.answers.clear(),
+        |w| {
+            let answer = w.answers[0].clone();
+            w.answers.push(answer);
+        },
+        |w| {
+            if let WaitKind::Reply {
+                deadline_unix_ms, ..
+            } = &mut w.continuation.payload.as_mut().unwrap().kind
+            {
+                *deadline_unix_ms = 0;
+            }
+        },
+        |w| w.continuation.payload.as_mut().unwrap().input = json!({"message_id":"msg-4"}),
+    ];
+    for mutate in mutations {
+        let mut changed = waits.clone();
+        mutate(&mut changed[0]);
+        assert!(validate_wait_messages(crate::RunId::new(1), &messages, &changed).is_err());
+    }
 }
 
 // Given: a saved wait whose raw call input carries the nulls Codex answers with

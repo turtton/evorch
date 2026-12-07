@@ -306,16 +306,21 @@ pub fn config_with(profile: ProviderProfileConfig) -> Config {
             ..Default::default()
         },
     );
-    config.routing.routes.insert(
-        "worker".into(),
-        vec![RouteCandidateConfig {
-            profile: PROFILE.into(),
-            model: None,
-            auto: false,
-            daybreak: Default::default(),
-            speed: Default::default(),
-        }],
-    );
+    // The orchestrator routes to the same profile as the worker: a run restored by a restart
+    // resolves its current tool selection from its role's route, and a restored orchestrator has
+    // no other.
+    for role in ["worker", "orchestrator"] {
+        config.routing.routes.insert(
+            role.into(),
+            vec![RouteCandidateConfig {
+                profile: PROFILE.into(),
+                model: None,
+                auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }],
+        );
+    }
     config
 }
 

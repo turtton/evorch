@@ -415,6 +415,32 @@ impl Refusal {
     }
 }
 
+impl Refusal {
+    /// Whether the record is the stopped session of a sealed tool wait whose results the host
+    /// holds, which a restart's summary replaces: the seal alone, or the seal beside a differing
+    /// tool catalog that the same restart proves (`catalog_proven`). The new session starts with
+    /// the current catalog either way. Any other difference beside the seal stays a refusal.
+    pub(super) fn is_confirmed_sealed_wait(&self, catalog_proven: bool) -> bool {
+        const CONFIRMED: Cause = Cause::SealedWait {
+            results_confirmed: true,
+        };
+        match &self.cause {
+            Cause::SealedWait {
+                results_confirmed: true,
+            } => true,
+            Cause::Composite(causes) => {
+                catalog_proven
+                    && matches!(
+                        causes.as_slice(),
+                        [Cause::CatalogChanged, sealed] | [sealed, Cause::CatalogChanged]
+                            if *sealed == CONFIRMED
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} Recovery: {}", self.reason, self.recovery)
@@ -3108,6 +3134,69 @@ mod tests {
                 catalog_changed: true,
             })
         );
+    }
+
+    // Given: the stopped session of a sealed wait whose results the host holds, beside a tool
+    //        catalog that differs, a seal whose results the host still holds open, and another
+    //        difference as well
+    // When: each is asked whether a restart's summary replaces it
+    // Then: the seal alone is, the seal beside a differing catalog is only when the same restart
+    //       proves the catalog, and a seal not yet confirmed, or any other difference beside it,
+    //       never is
+    #[test]
+    fn a_sealed_wait_beside_a_catalog_change_is_replaced_only_when_the_restart_proves_it() {
+        let seal = vec!["call-2".to_owned()];
+        let v = versions();
+        let alive = |_: u32| false;
+        let refusal = |binding: &Binding, conversation: &[Message]| {
+            judged(
+                binding,
+                &now(&v, &alive),
+                conversation,
+                Some(&seal),
+                Transcript::Missing,
+            )
+            .expect_err("refused")
+        };
+        let plain = refusal(&open(), &history());
+        assert_eq!(
+            plain.cause,
+            Cause::SealedWait {
+                results_confirmed: true
+            }
+        );
+        assert!(plain.is_confirmed_sealed_wait(false) && plain.is_confirmed_sealed_wait(true));
+
+        let mut changed = open();
+        changed.catalog_digest = "other".into();
+        let beside = refusal(&changed, &history());
+        assert_eq!(
+            beside.cause,
+            Cause::Composite(vec![
+                Cause::CatalogChanged,
+                Cause::SealedWait {
+                    results_confirmed: true
+                }
+            ])
+        );
+        assert!(beside.is_confirmed_sealed_wait(true));
+        assert!(!beside.is_confirmed_sealed_wait(false));
+
+        let unconfirmed = refusal(&changed, &history()[..4]);
+        assert!(
+            !unconfirmed.is_confirmed_sealed_wait(true),
+            "{unconfirmed:?}"
+        );
+
+        let mut settings = changed.clone();
+        settings.model = "another-model".into();
+        let more = refusal(&settings, &history());
+        assert!(!more.is_confirmed_sealed_wait(true), "{more:?}");
+
+        let mut account = changed;
+        account.account = "another-account".into();
+        let more = refusal(&account, &history());
+        assert!(!more.is_confirmed_sealed_wait(true), "{more:?}");
     }
 
     // Given: the states that look like a completed batch but are not one
