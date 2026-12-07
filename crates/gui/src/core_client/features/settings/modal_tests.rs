@@ -803,6 +803,184 @@ fn a_new_route_whose_temporary_key_another_client_saved_is_never_sent_as_a_renam
     assert!(!routing_model(&mut screen).route_is_new("new-route"));
 }
 
+// Given: a new route that was only added (its name is still the temporary one), and another client
+//        that saves a route under that name with the same candidates
+// When: the file's routes arrive twice in a row, and the route is then renamed and Save is pressed
+// Then: after each view the route is flagged as changed elsewhere and counted as the one unsaved
+//       route (Save off, Discard on), and nothing is ever sent
+#[test]
+fn an_unnamed_new_route_stays_unsaved_and_in_conflict_across_views() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    click(&mut screen, "Add route");
+    let theirs = |letter| {
+        let mut view = routes_view(letter);
+        view.routes.push(view_route(
+            "new-route",
+            vec![candidate("local", None, ModelKind::Chat)],
+        ));
+        view
+    };
+    for letter in ['c', 'd'] {
+        snapshot_changed(&mut screen, letter);
+        answer_snapshot(&mut screen, letter, DOCUMENT);
+        answer_view(&mut screen, theirs(letter));
+        screen.get_by_label("Changed elsewhere");
+        screen.get_by_label(&unsaved_label(1));
+        assert!(disabled(&screen, "Save routing"), "view {letter}");
+        assert!(!disabled(&screen, "Discard"), "view {letter}");
+        assert!(routing_model(&mut screen).route_is_dirty("new-route"));
+        assert!(routing_model(&mut screen).route_is_new("new-route"));
+    }
+    type_into(&mut screen, "Logical model name", "quick");
+    click(&mut screen, "Accept name");
+    screen.get_by_label("Changed elsewhere");
+    screen.get_by_label(&unsaved_label(1));
+    assert!(disabled(&screen, "Save routing"));
+    click(&mut screen, "Save routing");
+    assert!(asked(&mut screen).is_empty());
+}
+
+/// Opens the card of `name` unless it is open already (opening an open card closes it).
+fn ensure_open(screen: &mut Harness<'static, Screen>, name: &str) {
+    if screen.query_by_label("Add candidate").is_none() {
+        open_route(screen, name);
+    }
+}
+
+/// `routes_view` with another client's route `new-route` (the candidate a new route starts with).
+fn with_their_new_route(letter: char) -> BindingSettingsView {
+    let mut view = routes_view(letter);
+    view.routes.push(view_route(
+        "new-route",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    view
+}
+
+// Given: a new route that another client saved under its temporary name, with the same candidates
+// When: Discard is pressed, and the route that is now the saved one is renamed and saved
+// Then: the rename is sent as a change of that saved route (`new-route` is a saved name again)
+#[test]
+fn after_a_discard_the_other_clients_route_is_a_saved_route_that_can_be_renamed() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    click(&mut screen, "Add route");
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    answer_view(&mut screen, with_their_new_route('c'));
+    screen.get_by_label("Changed elsewhere");
+
+    click(&mut screen, "Discard");
+    assert!(screen.query_by_label_contains("unsaved").is_none());
+    assert!(!routing_model(&mut screen).route_is_new("new-route"));
+    ensure_open(&mut screen, "new-route");
+    click(&mut screen, "Rename route new-route");
+    type_into(&mut screen, "Logical model name", "renamed");
+    click(&mut screen, "Accept name");
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(save.expected_revision, revision('c'));
+    assert_eq!(edited(&save), [(Some("new-route"), "renamed")]);
+}
+
+// Given: a new route that another client saved under its temporary name, with the same candidates
+// When: the new route's Delete is pressed
+// Then: only the draft is dropped (no delete is sent), and the other client's route is shown as
+//       saved
+#[test]
+fn deleting_a_new_route_whose_name_another_client_saved_sends_nothing() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    click(&mut screen, "Add route");
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    answer_view(&mut screen, with_their_new_route('c'));
+    screen.get_by_label("Changed elsewhere");
+
+    click(&mut screen, "Delete route new-route");
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label_contains("unsaved").is_none());
+    assert!(screen.query_by_label("Changed elsewhere").is_none());
+    screen.get_by_label("Route new-route");
+    assert!(!routing_model(&mut screen).route_is_new("new-route"));
+}
+
+// Given: a new route saved as it is (temporary name) and one saved after being named
+// When: the file with the write arrives, and the route is edited and saved again
+// Then: it is a saved route: nothing is unsaved after the confirmation, and the next save sends
+//       it as a change of the name it was saved under
+#[test]
+fn a_confirmed_save_makes_a_new_route_a_saved_one() {
+    for (typed, saved_as) in [(None, "new-route"), (Some("quick"), "quick")] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_with(&mut screen, "Routing", routes_view('a'));
+        match typed {
+            Some(name) => add_route(&mut screen, name),
+            None => click(&mut screen, "Add route"),
+        }
+        let save = typed_routing_after_click(&mut screen, "Save routing");
+        assert_eq!(edited(&save), [(None, saved_as)]);
+        end(
+            &mut screen,
+            &SettingsCommand::SaveRouting(save),
+            OperationState::Ready,
+        );
+        let mut written = routes_view('e');
+        written.routes.push(view_route(
+            saved_as,
+            vec![candidate("local", None, ModelKind::Chat)],
+        ));
+        answer_view(&mut screen, written);
+        assert!(screen.query_by_label_contains("unsaved").is_none());
+        assert!(!routing_model(&mut screen).route_is_new(saved_as));
+
+        ensure_open(&mut screen, saved_as);
+        click(&mut screen, "Add candidate");
+        screen.get_by_label(&unsaved_label(1));
+        let again = typed_routing_after_click(&mut screen, "Save routing");
+        assert_eq!(again.expected_revision, revision('e'));
+        assert_eq!(edited(&again), [(Some(saved_as), saved_as)]);
+    }
+}
+
+// Given: a route created for a role from Agent Roles
+// When: its save is confirmed, and Routing is opened and the route edited and saved
+// Then: it is a saved route, sent as a change of the name it was saved under
+#[test]
+fn a_route_created_from_a_role_is_a_saved_route_after_its_save_is_confirmed() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    click(&mut screen, "Create route");
+    let save = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(edited(&save), [(None, "orchestrator")]);
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRouting(save),
+        OperationState::Ready,
+    );
+    let mut written = bindings_view('e');
+    written.routes.push(view_route(
+        "orchestrator",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    answer_view(&mut screen, written);
+    screen.get_by_label("Which route each agent role uses, and how it is tuned");
+    settings(&mut screen)
+        .modal
+        .as_mut()
+        .expect("the modal")
+        .select(SettingsTab::Routing);
+    screen.run();
+    assert!(!routing_model(&mut screen).route_is_new("orchestrator"));
+    assert!(screen.query_by_label_contains("unsaved").is_none());
+
+    ensure_open(&mut screen, "orchestrator");
+    click(&mut screen, "Add candidate");
+    let again = typed_routing_after_click(&mut screen, "Save routing");
+    assert_eq!(again.expected_revision, revision('e'));
+    assert_eq!(edited(&again), [(Some("orchestrator"), "orchestrator")]);
+}
+
 // Given: edits of two saved routes, a new route and a name typed for a fourth, and an edit of a
 //        role
 // When: Discard is pressed

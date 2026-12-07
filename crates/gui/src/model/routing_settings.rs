@@ -62,9 +62,11 @@ pub struct RoutingSettingsModel {
     /// Routes whose saved candidates were changed elsewhere while they had unsaved edits:
     /// they are not saved over the newer file, only discarded.
     pub conflicted: BTreeSet<String>,
-    /// Unsaved new routes whose temporary key a saved route has taken since (another client wrote
-    /// it): they stay new routes, so they are never sent as a change of the route that has the key.
-    pub(super) claimed: BTreeSet<String>,
+    /// The routes added in this session and not saved yet, by their temporary key. Set when the
+    /// route is added; cleared only when its own save is confirmed or the draft is discarded. A
+    /// saved route taking the key meanwhile does not change that: the draft stays a new route
+    /// (and an unsaved one), so it is never sent as a change of the route that has the key.
+    pub(super) new_routes: BTreeSet<String>,
     /// Submitted edits whose write was not confirmed, kept until explicitly discarded.
     pub(super) unconfirmed: BTreeSet<String>,
     pub profile_names: Vec<String>,
@@ -244,9 +246,13 @@ impl RoutingSettingsModel {
         }
     }
 
-    /// Whether the route drafted under `key` is new, changed or renamed.
+    /// Whether the route drafted under `key` is new, changed or renamed. A new route is always
+    /// unsaved, whatever the saved routes hold under its key.
     pub fn route_is_dirty(&self, key: &str) -> bool {
         if self.unconfirmed.contains(key) {
+            return true;
+        }
+        if self.routes.contains_key(key) && self.route_is_new(key) {
             return true;
         }
         let renamed = self
@@ -269,9 +275,10 @@ impl RoutingSettingsModel {
             .collect()
     }
 
-    /// Whether the route has never been saved (it is not in the saved routes).
+    /// Whether the route has never been saved: it was added here and not saved since, or the
+    /// saved routes do not have it.
     pub fn route_is_new(&self, key: &str) -> bool {
-        !self.base_routes.contains_key(key) || self.claimed.contains(key)
+        !self.base_routes.contains_key(key) || self.new_routes.contains(key)
     }
 
     /// The name `key` has now: the rename typed for it, else itself.
@@ -285,7 +292,7 @@ impl RoutingSettingsModel {
         self.route_name_edits.remove(key);
         self.conflicted.remove(key);
         self.unconfirmed.remove(key);
-        self.claimed.remove(key);
+        self.new_routes.remove(key);
         if self.pending_new_route.as_deref() == Some(key) {
             self.pending_new_route = None;
         }
@@ -311,7 +318,7 @@ impl RoutingSettingsModel {
         }
         self.conflicted.clear();
         self.unconfirmed.clear();
-        self.claimed.clear();
+        self.new_routes.clear();
         self.route_name_edits.clear();
         self.pending_new_route = None;
     }
@@ -407,6 +414,7 @@ impl RoutingSettingsModel {
 
     pub fn add_route(&mut self, name: &str) -> Result<(), String> {
         self.validate_name(name)?;
+        self.new_routes.insert(name.into());
         self.routes.insert(
             name.into(),
             vec![RouteCandidate {
@@ -783,5 +791,50 @@ mod tests {
         assert!(model.route_name_edits.is_empty());
         assert!(!model.route_is_dirty("worker"));
         assert!(model.dirty_routes().is_empty());
+    }
+
+    // Given: a new route added here, whose temporary key another client then saves, and views that
+    //        hold the key with the same candidates, with other ones, and not at all
+    // When: the views are adopted one after the other, with the route still unnamed, renamed, and
+    //       renamed and then renamed back
+    // Then: after every view the route is a new route and an unsaved one, and once the key has been
+    //       in the file it stays in conflict, whatever the next view holds
+    #[test]
+    fn a_new_route_the_file_took_the_key_of_stays_new_unsaved_and_in_conflict() {
+        use crate::model::bindings::Bindings;
+        let file = |theirs: Option<Vec<WireView>>| {
+            let mut view = two_routes();
+            if let Some(candidates) = theirs {
+                view.routes.push(route("new-route", candidates));
+            }
+            Bindings::new(view)
+        };
+        type WireView = workbench_protocol::namespaces::settings::RouteCandidateView;
+        let same = || Some(vec![candidate("local", None, ModelKind::Chat)]);
+        let other = || Some(vec![candidate("local", Some("custom"), ModelKind::Chat)]);
+        for rename in [None, Some("quick"), Some("back")] {
+            let mut model = RoutingSettingsModel::seed_from_view(&two_routes());
+            let key = model.add_draft_route();
+            assert_eq!(key, "new-route");
+            if let Some(name) = rename {
+                model.set_route_name(&key, "quick").expect("a free name");
+                if name == "back" {
+                    model.set_route_name(&key, &key).expect("the key again");
+                }
+            }
+            let mut in_file = false;
+            for (step, theirs) in [None, same(), same(), other(), None, same()]
+                .into_iter()
+                .enumerate()
+            {
+                in_file |= theirs.is_some();
+                file(theirs).adopt_routing(&mut model, &[], None);
+                let case = format!("{rename:?} step {step}");
+                assert!(model.route_is_new(&key), "{case}");
+                assert!(model.route_is_dirty(&key), "{case}");
+                assert!(model.dirty_routes().contains(&key), "{case}");
+                assert_eq!(model.conflicted.contains(&key), in_file, "{case}");
+            }
+        }
     }
 }
