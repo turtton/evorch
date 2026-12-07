@@ -118,10 +118,11 @@ fn history_key(wire: Wire) -> &'static str {
     }
 }
 
-/// What a request carries besides its history: System, settings and affinity.
+/// What a request carries besides its history and tools: System, settings and affinity.
 fn stable(wire: Wire, request: &Value) -> serde_json::Map<String, Value> {
     let mut object = request.as_object().unwrap().clone();
     object.remove(history_key(wire));
+    object.remove("tools");
     object
 }
 
@@ -235,6 +236,28 @@ fn assert_direct_calls_refused(events: &[Event], planner: RunId, dir: &Path, lab
     for marker in ["shell-marker", "write-marker", "edit-marker"] {
         assert!(!dir.join(marker).exists(), "{label}: {marker}");
     }
+}
+
+/// A build later than the capture may reword a tool of the saved Planner (the `ask_user` text
+/// changed on main after the capture); what this change must keep is which tools there are
+/// and in which order.
+fn assert_tool_names_kept(request: &Value, saved: &Value, label: &str) {
+    assert_eq!(
+        tool_names(request),
+        tool_names(saved),
+        "{label}: tool names"
+    );
+}
+
+/// `next` carries the whole history of `previous` first, whatever happened to the tools.
+fn assert_history_extends(wire: Wire, previous: &Value, next: &Value, label: &str) {
+    let key = history_key(wire);
+    let (old, new) = (
+        previous[key].as_array().unwrap(),
+        next[key].as_array().unwrap(),
+    );
+    assert!(new.len() > old.len(), "{label}: history grew");
+    assert_eq!(&new[..old.len()], old.as_slice(), "{label}: history kept");
 }
 
 fn assert_one_prefix(wire: Wire, requests: &[Value], label: &str) {
@@ -644,7 +667,11 @@ async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_too
         let requests = planner_requests(&bodies(&h));
         assert_eq!(requests.len(), 4, "{label}");
         for request in &requests {
-            assert_eq!(request["tools"], last["tools"], "{label}: recorded catalog");
+            assert_tool_names_kept(request, last, label);
+            assert_eq!(
+                request["tools"], requests[0]["tools"],
+                "{label}: one catalog"
+            );
             assert_eq!(
                 stable(wire, request),
                 stable(wire, last),
@@ -655,7 +682,7 @@ async fn a_planner_saved_before_the_mark_keeps_its_catalog_and_runs_no_added_too
             assert!(!text.contains(SUCCESSOR_BASELINE), "{label}");
             assert!(!text.contains("this run's own scratch"), "{label}");
         }
-        assert_append_only(wire.protocol(), last, &requests[0]).unwrap();
+        assert_history_extends(wire, last, &requests[0], label);
         for pair in requests.windows(2) {
             assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
         }
@@ -864,10 +891,26 @@ async fn planned_handoff(wire: Wire, source: Source) {
             .unwrap()
             .0
     };
-    assert!(
-        !evidence(planner).boundary,
-        "{label}: the Planner's catalog is the saved one"
-    );
+    {
+        let planner_evidence = evidence(planner);
+        let names = |tools: &[Value]| -> Vec<String> {
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(&planner_evidence.old_wire.effective),
+            names(&planner_evidence.new.effective),
+            "{label}: the Planner's tools are the saved ones"
+        );
+        // A run of this build holds exactly its saved catalog; only text drift since the capture
+        // of the previous build's Planner may show as a change.
+        assert!(
+            !current_build || !planner_evidence.boundary,
+            "{label}: the Planner's catalog is the saved one"
+        );
+    }
     assert_eq!(
         evidence(parent).boundary,
         !current_build,
@@ -906,14 +949,21 @@ async fn planned_handoff(wire: Wire, source: Source) {
     let requests = planner_requests(&after);
     assert_eq!(requests.len(), 5, "{label}");
     for request in &requests {
-        assert_eq!(request["tools"], recorded_last["tools"], "{label}: catalog");
+        assert_tool_names_kept(request, &recorded_last, &label);
+        assert_eq!(
+            request["tools"], requests[0]["tools"],
+            "{label}: one catalog"
+        );
+        if current_build {
+            assert_eq!(request["tools"], recorded_last["tools"], "{label}: catalog");
+        }
         assert_eq!(
             stable(wire, request),
             stable(wire, &recorded_last),
             "{label}: System, settings and affinity"
         );
     }
-    assert_append_only(wire.protocol(), &recorded_last, &requests[0]).unwrap();
+    assert_history_extends(wire, &recorded_last, &requests[0], &label);
     for pair in requests.windows(2) {
         assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
     }
@@ -938,9 +988,21 @@ async fn planned_handoff(wire: Wire, source: Source) {
         let diagnosis = diagnosis.as_ref().expect("diagnosed");
         assert!(diagnosis.unexplained.is_empty(), "{label}: {diagnosis:?}");
         if index == 0 {
-            // The request after the handoff: no tool or other component of the input changed. A
+            // The request after the handoff: nothing but the wording of a tool of the previous build's
+            // Planner changed (a Planner of this build keeps its catalog exactly). A
             // captured Responses scope names the old mock's endpoint, which cannot be reproduced.
-            assert!(diagnosis.changed.is_empty(), "{label}: {diagnosis:?}");
+            let allowed: &[event_bus::CacheInputComponent] = if current_build {
+                &[]
+            } else {
+                &[event_bus::CacheInputComponent::Tools]
+            };
+            assert!(
+                diagnosis
+                    .changed
+                    .iter()
+                    .all(|component| allowed.contains(component)),
+                "{label}: {diagnosis:?}"
+            );
             let scope = [event_bus::CacheIncomparableReason::ResponsesScopeChanged];
             assert!(
                 diagnosis.incomparable.is_empty()
