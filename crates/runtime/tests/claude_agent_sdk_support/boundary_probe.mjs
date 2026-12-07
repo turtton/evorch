@@ -19,6 +19,7 @@ const { startEgressForwarder } = await import(join(dir, "egress-forwarder.mjs"))
 const proxy = await startEgressForwarder(spec.relay);
 const url = `http://127.0.0.1:${proxy.port}`;
 const trace = [];
+const rawPressure = ["pressure-enabled", "pressure-disabled"].includes(spec.mode);
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const blocks = (content) => Array.isArray(content) ? content : [{ type: "text", text: content }];
 const shape = (content) => blocks(content).map((b) => b.type === "image"
@@ -184,7 +185,7 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
     ...(auto ? {} : { DISABLE_AUTO_COMPACT: "1" }),
     ...(spec.mode.startsWith("switch") ? { ANTHROPIC_DEFAULT_OPUS_MODEL: spec.opus } : {}),
     ...(interrupted ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1", CLAUDE_CODE_RESUME_REASON: "checkpoint_restore" } : {}),
-    ...(spec.mode.startsWith("pressure-") ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } : {}),
+    ...(rawPressure ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } : {}),
   };
   q = query({ prompt: input(), options: {
     cwd: spec.work, pathToClaudeCodeExecutable: spec.cli, env, model,
@@ -193,7 +194,7 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
     tools: [], strictMcpConfig: true, settingSources: [], persistSession: true,
     mcpServers: { evorch: { type: "sdk", name: "evorch", instance: server } },
     allowedTools: ["mcp__evorch__read"],
-    ...(spec.mode.startsWith("pressure-") ? { settings: { autoCompactEnabled: true, precomputeCompactionEnabled: false, idleCompaction: false } } : {}),
+    ...(rawPressure ? { settings: { autoCompactEnabled: true, precomputeCompactionEnabled: false, idleCompaction: false } } : {}),
     hooks: { PreCompact: [{ hooks: [async (event) => {
       trace.push({ type: "PreCompact", trigger: event.trigger });
       return {};
@@ -314,7 +315,7 @@ try {
   let queuedSample;
   const slashQueued = spec.mode === "slash" && spec.delivery === "queue";
   s = ["interrupted-callback-mutation", "kill-new"].includes(spec.mode) ? null : session({
-    label: "original", auto: spec.mode === "pressure-enabled", noSlash: spec.mode === "compact-literal",
+    label: "original", auto: spec.mode === "pressure-enabled" || spec.mode === "pressure-product-enabled", noSlash: spec.mode === "compact-literal",
     unsnapshotted: spec.mode === "switch-snapshot-start",
     onTool: ["interrupted", "kill-old"].includes(spec.mode) ? (call) => {
       held.resolve(call);
@@ -364,6 +365,16 @@ try {
         trace.push({ type: "context-usage", totalTokens, maxTokens, rawMaxTokens, percentage });
       }
       await s.turn("after-pressure", "PRESSURE-follow-up");
+      break;
+    case "pressure-product-disabled":
+    case "pressure-product-enabled":
+      // The product bridge's own environment and options, with the automatic compaction as the
+      // product sets it (disabled) or as the CLI defaults (enabled): the same inputs the product
+      // test sends, then two small ones.
+      for (const [n, repeats] of spec.repeats.entries())
+        await s.turn(`pressure-${n}`, `PRESSURE-input-${n} ` + "synthetic context usage. ".repeat(repeats + (n === 0 ? spec.padding : 0)));
+      await s.turn("after-pressure-1", "PRESSURE-follow-up-1");
+      await s.turn("after-pressure-2", "PRESSURE-follow-up-2");
       break;
     case "switch": {
       await s.turn("O", "SWITCH-opening-" + "old member session-specific context. ".repeat(100) + toolCall);

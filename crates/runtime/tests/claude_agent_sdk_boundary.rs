@@ -49,8 +49,21 @@ async fn host_manual_compaction_replaces_the_session_and_opens_the_new_one_with_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn host_plain_slash_compact_reaches_the_model_as_data_without_a_host_boundary() {
+async fn host_slash_runtime_inputs_and_notice_open_no_host_boundary() {
     boundary_host::product_slash_as_user_data().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_slash_command_sent_during_a_tool_opens_no_host_boundary() {
+    boundary_host::product_slash_sent_during_a_tool().await;
+}
+
+/// I-2: the product bridge disables the CLI's automatic compaction; the positive control below
+/// (`auto_compact_context_pressure_triggers_only_the_positive_controls_hook`) stays as the raw
+/// observation that the same pressure makes an enabled CLI ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_cli_automatic_compaction_stays_off_under_context_pressure() {
+    boundary_host::product_cli_auto_compaction_stays_off_under_pressure().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -656,7 +669,7 @@ async fn disabling_slash_commands_does_not_deliver_exact_compact_as_a_normal_tur
     assert_normal_prefix(&o.wire[3], &o.wire[4]);
 }
 
-// TODO(b2-replan): Assign the compaction PR that retains the pressure negative control.
+// The positive control of the product test `host_cli_automatic_compaction_stays_off_under_context_pressure` (6b-I I-2) is `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`; this one is the raw control at the probe's 100,000-token window.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook() {
     let disabled = observe("pressure-disabled", 2).await;
@@ -673,6 +686,38 @@ async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook(
     assert_normal_prefix(&disabled.wire[0], &disabled.wire[1]);
     // Positive control attempts auto compaction; it need not commit a checkpoint
     // (the first large user turn has no safely replaceable history).
+    let attempts = events(&enabled, "PreCompact");
+    assert!(!attempts.is_empty());
+    assert!(attempts.iter().all(|e| e["trigger"] == "auto"));
+}
+
+// I-2: the product's own pressure (`boundary_host::PRESSURE_REPEATS`, then two small inputs) on the
+// raw probe. The CLI the product runs (automatic compaction disabled, as its bridge sets it)
+// never attempts one; the same CLI with the setting removed does, and only automatically. This is
+// the positive control the product test `host_cli_automatic_compaction_stays_off_under_context_pressure`
+// stands on: removing the bridge's `DISABLE_AUTO_COMPACT` is this probe's enabled mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli() {
+    let extra = json!({"repeats": boundary_host::PRESSURE_REPEATS, "padding": boundary_host::PROBE_PADDING_REPEATS});
+    let inputs = boundary_host::PRESSURE_REPEATS.len() + 2;
+    let disabled = boundary::observe_with("pressure-product-disabled", inputs, extra.clone()).await;
+    let enabled = boundary::observe_with("pressure-product-enabled", inputs + 4, extra).await;
+    assert!(events(&disabled, "PreCompact").is_empty());
+    assert!(events(&disabled, "compact_boundary").is_empty());
+    assert_eq!(
+        disabled.wire.len(),
+        inputs,
+        "one request for each input, no summary"
+    );
+    for pair in disabled.wire.windows(2) {
+        assert_normal_prefix(&pair[0], &pair[1]);
+    }
+    let pressure =
+        boundary_host::pressure_tokens(&disabled.wire[boundary_host::PRESSURE_REPEATS.len() - 1]);
+    assert!(
+        pressure > boundary_host::PRESSURE_FLOOR_TOKENS,
+        "the probe reaches {pressure} tokens"
+    );
     let attempts = events(&enabled, "PreCompact");
     assert!(!attempts.is_empty());
     assert!(attempts.iter().all(|e| e["trigger"] == "auto"));
