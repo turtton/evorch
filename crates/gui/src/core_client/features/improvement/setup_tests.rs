@@ -29,6 +29,7 @@ fn hidden_screen() -> Harness<'static, Screen> {
         frame: FeatureFrame::default(),
         visible: false,
         in_pane: false,
+        reads_held: false,
     };
     Harness::new_ui_state(
         |ui, screen: &mut Screen| {

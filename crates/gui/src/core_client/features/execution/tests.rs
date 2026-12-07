@@ -20,6 +20,8 @@ pub(crate) struct Screen {
     pub visible: bool,
     /// Draws the feature as the dock does, in a pane that fills its tab.
     pub in_pane: bool,
+    /// The cut on screen is being replaced: the feature is not to read by itself.
+    pub reads_held: bool,
 }
 
 pub(crate) fn screen(feature: Box<dyn Feature>, thread: Option<&str>) -> Harness<'static, Screen> {
@@ -45,11 +47,12 @@ pub(crate) fn screen_with_capabilities(
         frame: FeatureFrame::default(),
         visible: true,
         in_pane: false,
+        reads_held: false,
     };
     Harness::new_ui_state(
         move |ui, screen: &mut Screen| {
             let view = FeatureView {
-                reads_held: false,
+                reads_held: screen.reads_held,
                 connected: true,
                 capabilities,
                 cache: &screen.cache,

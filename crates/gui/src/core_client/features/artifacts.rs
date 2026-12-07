@@ -583,7 +583,8 @@ impl ArtifactsFeature {
         } else {
             match action {
                 TailAction::Reveal => self.window.reveal(pitch),
-                TailAction::Next => self.request_list(ctx, true),
+                TailAction::Next if !ctx.reads_held() => self.request_list(ctx, true),
+                TailAction::Next => {}
                 TailAction::Retry => self.request_list(ctx, self.next.is_some()),
                 TailAction::None => {}
             }

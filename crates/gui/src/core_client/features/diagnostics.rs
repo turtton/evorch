@@ -1158,7 +1158,8 @@ impl DiagnosticsFeature {
         self.keep_bodies(ctx);
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the context again from its first page.
-        if std::mem::take(&mut self.more_requested)
+        if !held
+            && std::mem::take(&mut self.more_requested)
             && !first_page
             && !self.paging()
             && let Some(cursor) = self.next_cursor.clone()

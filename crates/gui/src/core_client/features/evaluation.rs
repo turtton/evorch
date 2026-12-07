@@ -388,7 +388,8 @@ impl Feature for EvaluationFeature {
         }
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the list again from its first page.
-        if std::mem::take(&mut self.more_requested)
+        if !held
+            && std::mem::take(&mut self.more_requested)
             && !first_page
             && let Some(request) = self.list_request.clone()
             && let Some(cursor) = self.next_cursor.clone()

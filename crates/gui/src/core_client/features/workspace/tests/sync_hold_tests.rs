@@ -223,3 +223,116 @@ fn an_old_cursors_page_is_dropped_and_the_new_list_is_built_from_its_first_page(
     }
     assert!(feature.settled(), "{:?}", feature.inflight);
 }
+
+fn display_pass(
+    feature: &mut WorkspaceFeature,
+    project: &str,
+    reads_held: bool,
+) -> Vec<FeatureAction> {
+    let cache = Cache::default();
+    let selection = Selection {
+        project: Some(ProjectId::new(project).unwrap()),
+        thread: None,
+    };
+    let mut frame = FeatureFrame::default();
+    let mut data = DataInbox::default();
+    let mut ctx = FeatureContext {
+        feature: FeatureId::Workspace,
+        view: FeatureView {
+            reads_held,
+            connected: true,
+            capabilities: &[],
+            cache: &cache,
+            selection: &selection,
+        },
+        frame: &mut frame,
+        data: &mut data,
+    };
+    if !ctx.reads_held() {
+        feature.read_for_display(&ctx);
+    }
+    feature.flush(&mut ctx);
+    frame.actions
+}
+
+fn names(actions: &[FeatureAction]) -> Vec<String> {
+    actions
+        .iter()
+        .map(|action| format!("{:?}", action.request))
+        .collect()
+}
+
+// Given: a cut being replaced, and a selection that changes twice during it (A, then B)
+// When: the sidebar passes during the replacement, the new cut is installed with B selected and
+//       the core answers
+// Then: nothing is numbered, queued or sent during the replacement; after the install only B's
+//       reads leave, each once, none names A, and nothing is left waiting
+#[test]
+fn a_selection_changed_during_the_replacement_is_read_once_for_the_one_selected_after_it() {
+    let mut feature = WorkspaceFeature::default();
+    for project in ["pa", "pb"] {
+        assert!(display_pass(&mut feature, project, true).is_empty());
+    }
+    assert!(feature.outbox.is_empty(), "a read was queued while held");
+    assert!(feature.inflight.is_empty(), "a tag was numbered while held");
+
+    feature.reset();
+    let after = display_pass(&mut feature, "pb", false);
+    let asked = names(&after);
+    assert!(
+        asked.iter().any(|a| a.contains("ModelChoices")),
+        "{asked:?}"
+    );
+    assert!(asked.iter().any(|a| a.contains("ListSkills")), "{asked:?}");
+    assert!(
+        asked.iter().all(|a| !a.contains("pa\"")),
+        "a read of the first selection was sent: {asked:?}"
+    );
+    for kind in ["ModelChoices", "ListSkills", "GetProjectAccess"] {
+        assert!(
+            asked.iter().filter(|a| a.contains(kind)).count() <= 1,
+            "{kind} was asked twice: {asked:?}"
+        );
+    }
+    for action in &after {
+        feature.reply(
+            action.tag,
+            FeatureReply::Query(Err(FeatureError::new("not needed"))),
+        );
+    }
+    // What an answer asks for again is for the selected project, and every tag still waiting
+    // stands for a request that was sent.
+    let again = display_pass(&mut feature, "pb", false);
+    assert!(names(&again).iter().all(|a| !a.contains("pa\"")));
+    let sent: Vec<u64> = again.iter().map(|action| action.tag).collect();
+    assert!(
+        feature.inflight.keys().all(|tag| sent.contains(tag)),
+        "a tag waits for a request that was not sent: {:?}",
+        feature.inflight
+    );
+}
+
+// Given: reads of selection A that were queued and not sent when the replacement started
+// When: the cut is installed with B selected
+// Then: A's reads are gone with their tags (nothing in the outbox or in flight names A), and B's
+//       reads are the only ones that leave
+#[test]
+fn reads_queued_for_the_old_selection_are_dropped_with_their_tags_at_the_install() {
+    let mut feature = WorkspaceFeature::default();
+    display_pass(&mut feature, "pa", true);
+    let selection = Selection {
+        project: Some(ProjectId::new("pa").unwrap()),
+        thread: None,
+    };
+    feature.want_selection(&selection, &Cache::default());
+    assert!(!feature.outbox.is_empty());
+
+    feature.reset();
+    assert!(feature.outbox.is_empty(), "{:?}", feature.outbox.len());
+    assert!(feature.inflight.is_empty(), "{:?}", feature.inflight);
+
+    let after = display_pass(&mut feature, "pb", false);
+    let asked = names(&after);
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|a| !a.contains("pa\"")), "{asked:?}");
+}

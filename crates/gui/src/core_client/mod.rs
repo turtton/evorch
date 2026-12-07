@@ -1112,8 +1112,21 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 features::FeatureRequest::Command(_) => Some((feature.feature, "command")),
                 features::FeatureRequest::Query(_) => Some((feature.feature, "query")),
             },
-            Action::Data(data) => Some((data.feature, "data")),
-            Action::Html(_) => Some((features::FeatureId::Browser, "html")),
+            Action::Data(data) => Some((
+                data.feature,
+                match data.request {
+                    features::data::DataRequest::Start(_) => "data-start",
+                    features::data::DataRequest::Cancel => "data-cancel",
+                },
+            )),
+            Action::Html(html) => Some((
+                features::FeatureId::Browser,
+                match html {
+                    connection::html_artifact::HtmlAction::Read(..) => "html-read",
+                    connection::html_artifact::HtmlAction::Snapshot(..) => "html-snapshot",
+                    connection::html_artifact::HtmlAction::Cancel(_) => "html-cancel",
+                },
+            )),
             _ => None,
         };
         shared.offered_while_syncing.extend(offered);

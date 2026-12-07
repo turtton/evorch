@@ -685,6 +685,11 @@ impl ExecutionFeature {
     }
 
     fn request_runs(&mut self, ctx: &mut FeatureContext<'_>) {
+        // The runs of the Agents tab, and their next page, are asked for once the cut is replaced;
+        // the install clears them and the next draw asks from the first page.
+        if ctx.reads_held() {
+            return;
+        }
         let (Some(thread), Some(root), Some(parent)) = (
             self.thread.clone(),
             self.root.clone(),

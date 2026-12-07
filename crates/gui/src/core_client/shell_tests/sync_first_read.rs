@@ -665,3 +665,93 @@ fn the_sidebar_rebuilds_its_lists_from_the_new_cut_without_the_old_pages() {
         "the project shows the name the new cut gave it"
     );
 }
+
+fn run_scope(
+    thread: &str,
+) -> workbench_protocol::namespaces::browser::observation::ObservationScope {
+    workbench_protocol::namespaces::browser::observation::ObservationScope {
+        project: ProjectId::new("proj-1").unwrap(),
+        thread: ThreadId::new(thread).unwrap(),
+        run: workbench_protocol::ids::RunId::new("run-1").unwrap(),
+        incarnation: workbench_protocol::ids::RunId::new("inc-1").unwrap(),
+        core_epoch: 1,
+        browser_generation: 1,
+        page_generation: 1,
+    }
+}
+
+fn answer_browser(action: &FeatureAction) -> Option<FeatureReply> {
+    use workbench_protocol::namespaces::browser::{
+        BrowserCommand, BrowserQuery, BrowserReply, BrowserResult,
+        observation::{ObservationId, ObservationReply, ObservationResult, ObservationState},
+    };
+    let subscription = || ObservationId::new(format!("{:032x}", 7)).unwrap();
+    match &action.request {
+        FeatureRequest::Query(Query::Browser(BrowserQuery::ListAgentRuns { thread, .. })) => {
+            Some(FeatureReply::Query(Ok(QueryReply::Browser(
+                BrowserReply::AgentObservation(ObservationReply::Runs {
+                    scopes: vec![run_scope(thread.as_str())],
+                }),
+            ))))
+        }
+        FeatureRequest::Command(Command::Browser(BrowserCommand::SubscribeAgentFrames {
+            ..
+        })) => Some(FeatureReply::Command(Ok(CommandReply::with_result(
+            CommandResult::Browser(BrowserResult::AgentObservation(
+                ObservationResult::Subscribed {
+                    subscription: subscription(),
+                    state: ObservationState::Starting,
+                },
+            )),
+        )))),
+        _ => None,
+    }
+}
+
+// Given: a run the person chose to observe, a Browser tab in front, and a replacement of the cut
+//        that began first, with another thread selected during it
+// When: the frames run during the replacement (before the band shows and after), the new cut is
+//       installed and the core answers the list of runs and the subscription
+// Then: nothing, of any kind, is offered during the replacement; after the install the runs are
+//       listed and the run is subscribed to exactly once
+#[test]
+fn a_subscription_to_the_chosen_run_waits_for_the_install_and_is_made_once() {
+    use workbench_protocol::namespaces::browser::{BrowserCommand, observation::ObservationTarget};
+    for elapsed in [BEFORE_BAND, SYNC_VISIBLE_AFTER] {
+        let mut screen = open_during_sync(CoreTab::Feature(FeatureId::Browser), elapsed);
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .features
+            .observe_run(ObservationTarget {
+                project: ProjectId::new("proj-1").unwrap(),
+                thread: ThreadId::new(SELECTED_THREAD).unwrap(),
+                run: workbench_protocol::ids::RunId::new("run-1").unwrap(),
+            });
+        screen.harness.run_steps(4);
+        assert_eq!(
+            offered(&screen),
+            [],
+            "at {elapsed:?}: asked during the replacement"
+        );
+
+        super::history_refresh::replace_with_snapshot(&screen, |_| {});
+        let asked = serve(&mut screen, &nothing, &answer_browser);
+        let subscribes = asked
+            .iter()
+            .filter(|action| {
+                matches!(
+                    &action.request,
+                    FeatureRequest::Command(Command::Browser(
+                        BrowserCommand::SubscribeAgentFrames { .. }
+                    ))
+                )
+            })
+            .count();
+        assert_eq!(
+            subscribes, 1,
+            "at {elapsed:?}: the run is subscribed once, after the install"
+        );
+    }
+}

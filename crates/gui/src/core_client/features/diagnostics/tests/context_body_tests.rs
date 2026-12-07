@@ -514,3 +514,45 @@ fn a_late_answer_of_an_earlier_opening_is_not_applied_to_the_row_opened_again() 
     assert!(screen.query_by_label("text of the first opening").is_none());
     screen.get_by_label("Reading the message…");
 }
+
+// Given: the first page of a context list that has more pages, and a replacement of the cut
+//        that starts before the end of the list is in view
+// When: the frames run during the replacement, then after the install
+// Then: nothing is asked and no failure is shown meanwhile; the next page is asked once, from the
+//       cursor of the first page, after the install
+#[test]
+fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
+    let mut screen = answered(Some("t1"));
+    add_run(&mut screen, "run-1", None, "orchestrator");
+    screen
+        .get_by_role_and_label(Role::Button, "Context")
+        .click();
+    let first = asked_context(&mut screen);
+    let get = context_of(&first[0]).clone();
+    screen.state_mut().reads_held = true;
+    answer(
+        &mut screen,
+        first[0].tag,
+        context_reply(&get, two_messages(), Some("next")),
+    );
+    for _ in 0..3 {
+        assert!(
+            asked(&mut screen).is_empty(),
+            "asked during the replacement"
+        );
+    }
+    assert!(screen.query_by_label_contains("Retry").is_none());
+
+    screen.state_mut().reads_held = false;
+    let after = asked_list(&mut screen);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(
+        context_of(&after[0])
+            .page
+            .cursor
+            .as_ref()
+            .map(PageCursor::as_str),
+        Some("next")
+    );
+    assert!(asked_list(&mut screen).is_empty(), "asked twice");
+}

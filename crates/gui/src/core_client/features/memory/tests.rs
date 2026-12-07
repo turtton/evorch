@@ -827,3 +827,43 @@ fn selecting_the_same_lesson_again_scrolls_to_its_detail() {
         screen.run_steps(4);
     }
 }
+
+// Given: the first page of the lessons, which has more pages, and a replacement of the cut under
+//        way when the end of the list comes into view
+// When: the frames run during the replacement, then after the install
+// Then: nothing is asked and no failure is shown meanwhile; the next page is asked once, from the
+//       cursor of the first page, after the install
+#[test]
+fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    screen.state_mut().reads_held = true;
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_page_reply(&list.operation_id, vec![summary("lesson-a", false)], true),
+    );
+    for _ in 0..3 {
+        assert!(
+            asked(&mut screen).is_empty(),
+            "asked during the replacement"
+        );
+    }
+    assert!(screen.query_by_label_contains("Retry").is_none());
+
+    screen.state_mut().reads_held = false;
+    let after = asked(&mut screen);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(matches!(
+        query_of(&after[0]),
+        Query::Memory(MemoryQuery::ListMemory(ListMemory {
+            page: PageRequest {
+                cursor: Some(_),
+                ..
+            },
+            ..
+        }))
+    ));
+    assert!(asked(&mut screen).is_empty(), "asked twice");
+}

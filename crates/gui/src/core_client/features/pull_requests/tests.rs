@@ -757,6 +757,7 @@ fn maintained_only(thread: &str) -> Harness<'static, Screen> {
         frame: FeatureFrame::default(),
         visible: false,
         in_pane: false,
+        reads_held: false,
     };
     Harness::new_ui_state(
         |_ui, screen: &mut Screen| {
