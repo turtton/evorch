@@ -976,3 +976,55 @@ fn the_issue_confirmation_stays_inside_a_narrow_window() {
     assert!(screen.query_by_label("Send this content").is_none());
     assert!(asked(&mut screen).is_empty(), "Esc must not send");
 }
+
+// Given: the first page of the candidates, which has more pages, and a replacement of the cut
+//        under way when the end of the list comes into view
+// When: the frames run during the replacement, then after the install
+// Then: nothing is asked and no failure is shown meanwhile; the next page is asked once, from the
+//       cursor of the first page, after the install
+#[test]
+fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    screen.state_mut().reads_held = true;
+    answer(
+        &mut screen,
+        first[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::List(
+            Box::new(ReadOutcome {
+                operation: view(&list.operation_id, OperationState::Ready),
+                data: Some(ImprovementList {
+                    enabled: true,
+                    candidates: Page {
+                        items: vec![summary("cand-a", ImprovementStatus::New)],
+                        next_cursor: Some(PageCursor::new("page-2").unwrap()),
+                        snapshot_revision: Revision(1),
+                    },
+                }),
+            }),
+        )))),
+    );
+    for _ in 0..3 {
+        assert!(
+            asked(&mut screen).is_empty(),
+            "asked during the replacement"
+        );
+    }
+    assert!(screen.query_by_label_contains("Retry").is_none());
+
+    screen.state_mut().reads_held = false;
+    let after = asked(&mut screen);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(matches!(
+        query_of(&after[0]),
+        Query::Improvement(ImprovementQuery::ListImprovement(ListImprovement {
+            page: PageRequest {
+                cursor: Some(_),
+                ..
+            },
+            ..
+        }))
+    ));
+    assert!(asked(&mut screen).is_empty(), "asked twice");
+}

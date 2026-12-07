@@ -66,6 +66,9 @@ impl SettingsFeature {
         revision: &SettingsRevision,
         view: &ProviderView,
     ) {
+        if ctx.reads_held() {
+            return;
+        }
         let CredentialNow::Settled(credential) =
             self.auth.credential_of(&view.name, &view.credential)
         else {

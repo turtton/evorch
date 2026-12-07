@@ -2925,3 +2925,54 @@ fn a_distinct_review_route_shows_no_warning() {
         0
     );
 }
+
+// Given: a provider delete that the core refused as stale, and a replacement of the cut under way
+//        when the refusal arrives
+// When: the passes run during the replacement, then after the install
+// Then: no re-read of the file is asked meanwhile (it would be refused as a lost connection);
+//       exactly one is asked after the install
+#[test]
+fn the_re_read_after_a_stale_refusal_waits_for_the_install_and_is_asked_once() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    super::tests::open_modal(&mut screen, "Providers");
+    screen.get_by_label("Delete provider").click();
+    screen.run();
+    click(&mut screen, "Delete");
+    let sent = asked(&mut screen);
+    let SettingsCommand::DeleteProvider(delete) = settings_command(&sent[0]).clone() else {
+        panic!("a provider delete was expected");
+    };
+    let refreshes = |asked: &[crate::core_client::features::FeatureAction]| {
+        asked
+            .iter()
+            .filter(|action| {
+                matches!(
+                    &action.request,
+                    FeatureRequest::Command(Command::Settings(SettingsCommand::RefreshSettings(_)))
+                )
+            })
+            .count()
+    };
+    screen.state_mut().reads_held = true;
+    screen.state_mut().feature.event(&UiEvent::Settings(
+        SettingsEvent::SettingsOperationCompleted {
+            operation: view(
+                &delete.operation_id,
+                SettingsOperationKind::DeleteProvider,
+                OperationState::Failed {
+                    code: ErrorCode::StaleRevision,
+                },
+            ),
+        },
+    ));
+    screen.run();
+    for _ in 0..3 {
+        let during = asked(&mut screen);
+        assert_eq!(refreshes(&during), 0, "asked during the replacement");
+    }
+
+    screen.state_mut().reads_held = false;
+    let after = asked(&mut screen);
+    assert_eq!(refreshes(&after), 1);
+    assert_eq!(refreshes(&asked(&mut screen)), 0, "asked twice");
+}

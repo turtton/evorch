@@ -85,6 +85,7 @@ fn draw(ui: &mut egui::Ui, screen: &mut Screen) {
         let mut pass = features.begin_dock_pass(
             false,
             FeatureView {
+                reads_held: false,
                 connected: *connected,
                 capabilities,
                 cache,

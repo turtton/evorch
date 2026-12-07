@@ -757,11 +757,13 @@ fn maintained_only(thread: &str) -> Harness<'static, Screen> {
         frame: FeatureFrame::default(),
         visible: false,
         in_pane: false,
+        reads_held: false,
     };
     Harness::new_ui_state(
         |_ui, screen: &mut Screen| {
             let capabilities = [Capability::Queries, Capability::Commands];
             let view = FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &capabilities,
                 cache: &screen.cache,

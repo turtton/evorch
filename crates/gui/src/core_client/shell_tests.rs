@@ -3734,6 +3734,7 @@ mod attention;
 mod footer;
 mod history_refresh;
 mod sync_display;
+mod sync_first_read;
 
 #[cfg(target_os = "linux")]
 mod resync_visible;

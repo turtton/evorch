@@ -523,3 +523,51 @@ fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
     assert!(screen.query_by_label("Threads").is_none());
     assert_eq!(screen.query_all_by_label("thread-1").count(), 2);
 }
+
+// Given: the first page of the groups, which has more pages, and a replacement of the cut under
+//        way when the end of the list comes into view
+// When: the frames run during the replacement, then after the install
+// Then: nothing is asked and no failure is shown meanwhile; the next page is asked once, from the
+//       cursor of the first page, after the install
+#[test]
+fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
+    let mut screen = screen(Box::<EvaluationFeature>::default(), None);
+    let first = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&first[0]) else {
+        panic!("a list was expected");
+    };
+    screen.state_mut().reads_held = true;
+    let mut reply = list_answer(
+        &list.operation_id,
+        vec![row("g-ok", ArtifactPresence::Present)],
+    );
+    if let FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::List(outcome)))) =
+        &mut reply
+    {
+        outcome.data.as_mut().unwrap().groups.next_cursor =
+            Some(workbench_protocol::ids::PageCursor::new("page-2").unwrap());
+    }
+    answer(&mut screen, first[0].tag, reply);
+    for _ in 0..3 {
+        assert!(
+            asked(&mut screen).is_empty(),
+            "asked during the replacement"
+        );
+    }
+    assert!(screen.query_by_label_contains("Retry").is_none());
+
+    screen.state_mut().reads_held = false;
+    let after = asked(&mut screen);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(matches!(
+        query_of(&after[0]),
+        Query::Evaluation(EvaluationQuery::ListEvaluations(ListEvaluations {
+            page: PageRequest {
+                cursor: Some(_),
+                ..
+            },
+            ..
+        }))
+    ));
+    assert!(asked(&mut screen).is_empty(), "asked twice");
+}

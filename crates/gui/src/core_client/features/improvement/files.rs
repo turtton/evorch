@@ -138,7 +138,7 @@ impl ImprovementFeature {
             self.files.detail_due = self.files.selected.is_some();
         }
         self.files.was_open = open;
-        if open {
+        if open && !ctx.reads_held() {
             self.ask_files(ctx, project);
         }
     }

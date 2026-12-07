@@ -135,6 +135,7 @@ fn view<'a>(
     selection: &'a Selection,
 ) -> FeatureView<'a> {
     FeatureView {
+        reads_held: false,
         connected,
         capabilities,
         cache,

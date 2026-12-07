@@ -373,11 +373,14 @@ impl Feature for EvaluationFeature {
             self.go(go);
         }
 
+        // What is due is read once the cut is replaced; the install makes it due again.
+        let held = ctx.reads_held();
         let mut first_page = false;
-        if std::mem::take(&mut self.list_due) {
+        if !held && std::mem::take(&mut self.list_due) {
             first_page = true;
             self.begin_list(ctx);
-        } else if self.list_read.take_ask_again()
+        } else if !held
+            && self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()
         {
             first_page = true;
@@ -385,27 +388,32 @@ impl Feature for EvaluationFeature {
         }
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the list again from its first page.
-        if std::mem::take(&mut self.more_requested)
+        if !held
+            && std::mem::take(&mut self.more_requested)
             && !first_page
             && let Some(request) = self.list_request.clone()
             && let Some(cursor) = self.next_cursor.clone()
         {
             self.ask_list(ctx, request, Some(cursor));
         }
-        if std::mem::take(&mut self.group_due)
+        if !held
+            && std::mem::take(&mut self.group_due)
             && let Some(group) = self.selected.clone()
         {
             self.begin_group(ctx, group);
-        } else if self.group_read.take_ask_again()
+        } else if !held
+            && self.group_read.take_ask_again()
             && let Some(request) = self.group_request.clone()
         {
             self.ask_group(ctx, request);
         }
-        if std::mem::take(&mut self.report_due)
+        if !held
+            && std::mem::take(&mut self.report_due)
             && let (Some(group), Some(member)) = (self.selected.clone(), self.member.clone())
         {
             self.begin_report(ctx, group, member);
-        } else if self.report_read.take_ask_again()
+        } else if !held
+            && self.report_read.take_ask_again()
             && let Some(request) = self.report_request.clone()
         {
             self.ask_report(ctx, request);

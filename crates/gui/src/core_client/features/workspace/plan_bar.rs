@@ -159,6 +159,7 @@ mod row_tests {
         let mut ctx = FeatureContext {
             feature: FeatureId::Workspace,
             view: FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache,

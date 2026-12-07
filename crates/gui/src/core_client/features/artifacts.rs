@@ -434,8 +434,11 @@ impl ArtifactsFeature {
             }) if self.job.is_none() => Some((Step::Take(*tag), None)),
             _ => None,
         };
+        // The next chunk and the binding of the bytes are reads the artifact asks for by itself;
+        // the install closes it, so they are not made from the cut that is going away.
+        let held = ctx.reads_held();
         match step {
-            Some((Step::Read(offset), Some(artifact))) => {
+            Some((Step::Read(offset), Some(artifact))) if !held => {
                 let tag = self.query(
                     ctx,
                     ArtifactsQuery::ReadContent {
@@ -452,7 +455,7 @@ impl ArtifactsFeature {
                     view.read_tag = Some(tag);
                 }
             }
-            Some((Step::Start, _)) => {
+            Some((Step::Start, _)) if !held => {
                 let tag = self.next_tag();
                 if let Some(open) = self.open.as_mut() {
                     ctx.start_data(tag, DataSource::Artifact(open.reference.clone()));
@@ -580,7 +583,8 @@ impl ArtifactsFeature {
         } else {
             match action {
                 TailAction::Reveal => self.window.reveal(pitch),
-                TailAction::Next => self.request_list(ctx, true),
+                TailAction::Next if !ctx.reads_held() => self.request_list(ctx, true),
+                TailAction::Next => {}
                 TailAction::Retry => self.request_list(ctx, self.next.is_some()),
                 TailAction::None => {}
             }
@@ -895,7 +899,7 @@ impl Feature for ArtifactsFeature {
             ));
             return;
         }
-        if self.list.is_none() {
+        if self.list.is_none() && !ctx.reads_held() {
             self.request_list(ctx, false);
         }
         self.pump(&ui.ctx().clone(), ctx);

@@ -69,6 +69,7 @@ fn maintain_all(
         data: &mut super::super::data::DataInbox::default(),
         feature: FeatureId::Diagnostics,
         view: FeatureView {
+            reads_held: false,
             connected: visibility.available,
             capabilities: &capabilities,
             cache,
@@ -461,6 +462,7 @@ fn keep_live_at(feature: &mut DiagnosticsFeature, now: Instant) -> Vec<FeatureAc
         data: &mut super::super::data::DataInbox::default(),
         feature: FeatureId::Diagnostics,
         view: FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &capabilities,
             cache: &cache,

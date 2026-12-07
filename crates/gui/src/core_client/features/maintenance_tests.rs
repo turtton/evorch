@@ -268,6 +268,7 @@ fn unavailable_and_placeholder_features_still_maintain_on_each_render_all_pass()
                 frame = Some(features.render(
                     ui,
                     FeatureView {
+                        reads_held: false,
                         connected: true,
                         capabilities: &[],
                         cache: &cache,

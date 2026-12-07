@@ -461,6 +461,7 @@ fn dispatch(feature: &mut SettingsFeature, frame: &mut FeatureFrame, action: Pro
     let mut ctx = FeatureContext {
         feature: FeatureId::Settings,
         view: FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &[Capability::Commands, Capability::Queries],
             cache: &Cache::default(),

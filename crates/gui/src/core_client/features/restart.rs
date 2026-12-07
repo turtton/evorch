@@ -175,6 +175,11 @@ impl Feature for RestartFeature {
         if !ctx.connected() || !ctx.has(Capability::SafeRestart) {
             return;
         }
+        // The status, the look-ups of what is uncertain and the undisposed query stay due and are
+        // asked once the cut is replaced.
+        if ctx.reads_held() {
+            return;
+        }
         let polling = (self.panel.restart_in_flight()
             || (visibility.is_visible() && self.showing_progress()))
             && self.last_poll.is_none_or(|at| at.elapsed() >= POLL);

@@ -39,6 +39,7 @@ fn window(feature: RestartFeature) -> Harness<'static, Window> {
                     data: &mut crate::core_client::features::data::DataInbox::default(),
                     feature: FeatureId::Restart,
                     view: crate::core_client::features::FeatureView {
+                        reads_held: false,
                         connected: true,
                         capabilities: &[],
                         cache,
@@ -346,4 +347,45 @@ fn a_resolver_refusal_in_the_status_is_shown_with_its_operation_and_advice() {
         )),
         "showing the refusal sends no command"
     );
+}
+
+// Given: a restart panel whose status is due, and a replacement of the cut under way
+// When: the feature is maintained during the replacement, then after the install
+// Then: nothing is asked meanwhile (the connection would refuse it as a lost connection); the
+//       status is asked after the install
+#[test]
+fn the_status_is_asked_after_the_install_and_not_while_the_cut_is_replaced() {
+    let mut feature = RestartFeature::default();
+    feature.reset();
+    let cache = crate::core_client::cache::Cache::default();
+    let selection = crate::core_client::features::Selection::default();
+    let mut pass = |reads_held: bool| {
+        let mut frame = crate::core_client::features::FeatureFrame::default();
+        let mut context = FeatureContext {
+            data: &mut crate::core_client::features::data::DataInbox::default(),
+            feature: FeatureId::Restart,
+            view: crate::core_client::features::FeatureView {
+                reads_held,
+                connected: true,
+                capabilities: &[Capability::Queries, Capability::SafeRestart],
+                cache: &cache,
+                selection: &selection,
+            },
+            frame: &mut frame,
+        };
+        let visibility = Visibility {
+            available: true,
+            expanded: false,
+            minimized: false,
+        };
+        feature.maintain(&mut context, visibility);
+        frame.actions
+    };
+    assert!(pass(true).is_empty(), "asked during the replacement");
+    assert!(pass(true).is_empty(), "asked during the replacement");
+    assert!(
+        !pass(false).is_empty(),
+        "the status is asked after the install"
+    );
+    assert!(pass(false).is_empty(), "asked twice");
 }

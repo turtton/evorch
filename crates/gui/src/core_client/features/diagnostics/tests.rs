@@ -500,6 +500,7 @@ fn drive(
         data: &mut super::super::data::DataInbox::default(),
         feature: FeatureId::Diagnostics,
         view: FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &capabilities,
             cache: &cache,
@@ -863,6 +864,7 @@ fn maintain_at(
         data: &mut super::super::data::DataInbox::default(),
         feature: FeatureId::Diagnostics,
         view: FeatureView {
+            reads_held: false,
             connected: available,
             capabilities: &capabilities,
             cache: &cache,

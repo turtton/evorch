@@ -90,7 +90,7 @@ impl ImprovementFeature {
             return;
         }
         let reference = report.reference.clone();
-        if std::mem::take(&mut report.check) {
+        if !ctx.reads_held() && std::mem::take(&mut report.check) {
             let tag = self.tag(Pending::Submission(Request {
                 target: Target::Setup,
                 reference: reference.clone(),

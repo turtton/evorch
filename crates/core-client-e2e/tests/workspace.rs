@@ -72,6 +72,7 @@ fn draw(ui: &mut egui::Ui, screen: &mut Screen) {
         features.render_selector(
             ui,
             FeatureView {
+                reads_held: false,
                 connected: *connected,
                 capabilities,
                 cache,

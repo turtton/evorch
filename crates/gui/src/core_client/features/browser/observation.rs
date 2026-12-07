@@ -833,7 +833,9 @@ impl ObservationFeature {
         for tag in std::mem::take(&mut self.cancels) {
             ctx.cancel_data(tag);
         }
-        self.dispatch_verify(ctx);
+        if !ctx.reads_held() {
+            self.dispatch_verify(ctx);
+        }
         while let Some(subscription) = self.outbox.pop_front() {
             let tag = self.tag();
             self.requests.insert(tag, Request::Unsubscribe);
@@ -1267,7 +1269,11 @@ impl Feature for ObservationFeature {
                 return;
             }
         }
-        self.drive(ctx, watching);
+        // The runs, the subscription and the picture are asked for once the cut is replaced; the
+        // install forgets the session, and the pass after it starts from the list.
+        if !ctx.reads_held() {
+            self.drive(ctx, watching);
+        }
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {

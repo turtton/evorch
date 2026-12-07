@@ -1604,12 +1604,65 @@ impl Feature for WorkspaceFeature {
         self.discord_noticed.clear();
         self.discord_generation += 1;
         self.discord_form.reset();
-        // Replies can queue reads between frames. Keep those not-yet-sent
-        // requests with their tags, otherwise want_detail/want_access would
-        // wait forever for a request discarded here. A command in this outbox
-        // has never left the feature; sent commands are never queued again.
+        // Replies can queue reads between frames. A command in this outbox has never left the
+        // feature and stays; sent commands are never queued again. The queued reads of what the
+        // sidebar shows are dropped below together with their tags, never one without the other,
+        // or want_detail/want_access would wait forever for a request discarded here.
         self.refreshing = false;
         self.listing_projects = false;
+        // A read of what the sidebar shows that was queued and not sent belongs to the cut that is
+        // replaced: a page of the family or project list has a cursor that means nothing to the
+        // new cut, and what carries a generation (details, catalogs, skills, the Discord status,
+        // the role profile) was asked in one that this reset has just ended. Each goes with the
+        // tag that stood for it, the pages read so far go too, and the passes after the install
+        // ask again from the state (`stale` is set below). A read that is sent keeps its tag.
+        self.family_pages.clear();
+        self.project_pages.clear();
+        let (inflight, generations, defaults) = (
+            &mut self.inflight,
+            &mut self.detail_generations,
+            &mut self.new_defaults,
+        );
+        self.outbox.retain(|outgoing| {
+            let Outgoing::Query(tag, _) = outgoing else {
+                return true;
+            };
+            let display = inflight.get(tag).is_some_and(|what| {
+                matches!(
+                    what,
+                    Inflight::Families(_)
+                        | Inflight::Projects(_)
+                        | Inflight::Detail(..)
+                        | Inflight::Access(..)
+                        | Inflight::NewDefaults(..)
+                        | Inflight::Models(..)
+                        | Inflight::Skills(..)
+                        | Inflight::RoleProfile(..)
+                        | Inflight::Discord(..)
+                )
+            });
+            if display {
+                // The cached default of that project was to be refreshed by the dropped read.
+                if let Some(Inflight::NewDefaults(project, _)) = inflight.remove(tag) {
+                    defaults.remove(&project);
+                }
+                generations.remove(tag);
+            }
+            !display
+        });
+        // What a change waits for is read once more, as `ask` and `ask_trust` do.
+        for thread in self.intents.keys().cloned().collect::<Vec<_>>() {
+            self.want_detail(&thread);
+        }
+        let projects: BTreeSet<String> = self
+            .trust_intents
+            .keys()
+            .chain(self.project_intents.keys())
+            .cloned()
+            .collect();
+        for project in projects {
+            self.want_access(&project);
+        }
         // A new snapshot is not a run ending: what is unread stays, and states are
         // learned again from the snapshot.
         self.last_state.clear();
@@ -1698,34 +1751,18 @@ impl Feature for WorkspaceFeature {
     }
 
     fn render(&mut self, _ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        self.refresh_if_stale();
+        if !ctx.reads_held() {
+            self.refresh_if_stale();
+        }
         self.flush(ctx);
     }
 
     fn render_selector(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) -> bool {
-        self.refresh_if_stale();
-        self.want_selection(ctx.selection(), ctx.cache());
-        let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
-        let start = self
-            .detail_cursor
-            .as_ref()
-            .map_or(0, |last| threads.partition_point(|thread| thread <= last));
-        for thread in threads[start..].iter().chain(&threads[..start]) {
-            if self.ask_detail(thread, DETAILS_IN_FLIGHT) {
-                self.detail_cursor = Some(thread.clone());
-            }
-        }
-        let projects: Vec<String> = self
-            .model
-            .project_list(ctx.cache())
-            .iter()
-            .map(|project| project.id.as_str().to_owned())
-            .collect();
-        for project in &projects {
-            if !self.absent_access.contains(project) {
-                self.want_access(project);
-            }
-            self.want_discord(project);
+        // What the sidebar reads by itself for what it shows (the lists, the selection's
+        // catalogs and skills, the details and accesses of the rows) is worked out again from the
+        // state once the cut is replaced; while it is, nothing is numbered or queued for it.
+        if !ctx.reads_held() {
+            self.read_for_display(ctx);
         }
         let mut requests = Requests::default();
         self.ensure_role_profile();
@@ -1799,13 +1836,48 @@ impl Feature for WorkspaceFeature {
 }
 
 impl WorkspaceFeature {
+    /// The reads the sidebar makes by itself for what it shows, from the state it is in.
+    fn read_for_display(&mut self, ctx: &FeatureContext<'_>) {
+        self.refresh_if_stale();
+        self.want_selection(ctx.selection(), ctx.cache());
+        let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
+        let start = self
+            .detail_cursor
+            .as_ref()
+            .map_or(0, |last| threads.partition_point(|thread| thread <= last));
+        for thread in threads[start..].iter().chain(&threads[..start]) {
+            if self.ask_detail(thread, DETAILS_IN_FLIGHT) {
+                self.detail_cursor = Some(thread.clone());
+            }
+        }
+        let projects: Vec<String> = self
+            .model
+            .project_list(ctx.cache())
+            .iter()
+            .map(|project| project.id.as_str().to_owned())
+            .collect();
+        for project in &projects {
+            if !self.absent_access.contains(project) {
+                self.want_access(project);
+            }
+            self.want_discord(project);
+        }
+    }
+
     fn flush(&mut self, ctx: &mut FeatureContext<'_>) {
+        // While the cut is replaced a read is kept here, with its tag: the connection would
+        // refuse it as a disconnection. The pass after the install sends it, or the reset drops
+        // it when the lists are read again. A command is sent as before: it is refused and said so.
+        let held = ctx.reads_held();
+        let mut kept = Vec::new();
         for outgoing in self.take_outbox() {
             match outgoing {
                 Outgoing::Command(tag, command) => ctx.command(tag, command),
+                query @ Outgoing::Query(..) if held => kept.push(query),
                 Outgoing::Query(tag, query) => ctx.query(tag, query),
             }
         }
+        self.outbox.extend(kept);
     }
 }
 
@@ -1822,6 +1894,7 @@ mod tests {
 
     pub(super) mod discord_form_tests;
     pub(super) mod discord_tests;
+    pub(super) mod sync_hold_tests;
 
     fn thread(id: &str) -> ThreadId {
         ThreadId::new(id).unwrap()
@@ -3034,6 +3107,7 @@ mod tests {
         let mut ctx = FeatureContext {
             feature: FeatureId::Workspace,
             view: super::super::FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache,
@@ -3194,6 +3268,7 @@ mod tests {
         let mut ctx = FeatureContext {
             feature: FeatureId::Workspace,
             view: super::super::FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache,

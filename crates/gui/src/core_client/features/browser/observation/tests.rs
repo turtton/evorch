@@ -272,6 +272,8 @@ struct State {
     /// The Subagents tab's panes are drawn: the runs whose page they show.
     band: Option<Vec<RunId>>,
     minimized: bool,
+    /// The cut on screen is being replaced: nothing is read by itself.
+    reads_held: bool,
 }
 
 fn with_ctx<R>(
@@ -285,9 +287,11 @@ fn with_ctx<R>(
         frame,
         inbox,
         connected,
+        reads_held,
         ..
     } = state;
     let view = FeatureView {
+        reads_held: *reads_held,
         connected: *connected,
         capabilities: &CAPS,
         cache,
@@ -337,6 +341,7 @@ impl Rig {
             connected: true,
             band: None,
             minimized: false,
+            reads_held: false,
         };
         let harness = Harness::builder()
             .with_size(egui::vec2(640.0, 480.0))
@@ -557,6 +562,24 @@ impl Rig {
     fn click(&mut self, label: &str) {
         self.harness.get_by_label(label).click();
         self.pump();
+    }
+
+    /// One pass of the renderer's and core's turn: what the feature asked is answered.
+    fn step(&mut self) {
+        self.harness.run_steps(2);
+        let (actions, data) = {
+            let frame = &mut self.harness.state_mut().frame;
+            (
+                std::mem::take(&mut frame.actions),
+                std::mem::take(&mut frame.data),
+            )
+        };
+        for action in data {
+            self.data_action(action);
+        }
+        for action in actions {
+            self.answer(action);
+        }
     }
 }
 
@@ -1775,3 +1798,130 @@ fn observation_capture() {
 
 mod band;
 mod cross;
+
+// Given: a run chosen and subscribed, whose token and picture are still to be asked for, and a
+//        replacement of the cut that starts at that point
+// When: the passes run during the replacement, then after the install
+// Then: neither the subscription's read nor the stream is asked for meanwhile; the stream starts
+//       after the install
+#[test]
+fn the_token_and_the_stream_of_a_subscription_wait_for_the_install() {
+    let mut rig = Rig::new(&["run-1"]);
+    rig.harness.get_by_label("run-1").click();
+    for _ in 0..20 {
+        if !rig.core.commands.is_empty() {
+            break;
+        }
+        rig.step();
+    }
+    assert_eq!(rig.core.commands.len(), 1, "the run was subscribed");
+    rig.harness.state_mut().reads_held = true;
+    let before = (
+        rig.core.queries.len(),
+        rig.core.commands.len(),
+        rig.core.starts.len(),
+    );
+    rig.pump();
+    assert_eq!(
+        (
+            rig.core.queries.len(),
+            rig.core.commands.len(),
+            rig.core.starts.len()
+        ),
+        before,
+        "asked during the replacement"
+    );
+
+    rig.harness.state_mut().reads_held = false;
+    rig.pump();
+    assert_eq!(
+        rig.core.starts.len(),
+        1,
+        "the stream starts after the install"
+    );
+}
+
+fn token_reads(rig: &Rig) -> usize {
+    rig.core
+        .queries
+        .iter()
+        .filter(|q| matches!(q, Query::Browser(BrowserQuery::GetAgentSubscription { .. })))
+        .count()
+}
+
+// Given: the runs listed and one chosen to observe, so that it can be subscribed to on the next
+//        pass, and a replacement of the cut that starts before that pass
+// When: the passes run during the replacement, then after the install, then once more
+// Then: no subscription is made meanwhile (the run is left unsubscribed); one is made after the
+//       install, and the next pass makes no other
+#[test]
+fn a_subscription_that_can_be_made_waits_for_the_install_and_is_made_once() {
+    let mut rig = Rig::new(&["run-1"]);
+    rig.feature().observe_run(target("run-1"));
+    assert!(rig.state().feature.candidate(false).is_some());
+    assert!(rig.state().feature.live.is_none());
+    assert_eq!(rig.core.subscribes(), 0);
+
+    rig.harness.state_mut().reads_held = true;
+    rig.pump();
+    rig.pump();
+    assert_eq!(
+        rig.core.subscribes(),
+        0,
+        "subscribed during the replacement"
+    );
+    assert!(rig.state().feature.live.is_none());
+
+    rig.harness.state_mut().reads_held = false;
+    rig.pump();
+    assert_eq!(rig.core.subscribes(), 1, "subscribed after the install");
+    rig.pump();
+    assert_eq!(rig.core.subscribes(), 1, "subscribed twice");
+}
+
+// Given: a run subscribed to whose token has been read, so that the stream can be bound on the
+//        next pass, and a replacement of the cut that starts before that pass
+// When: the passes run during the replacement, then after the install
+// Then: no stream is started meanwhile; exactly one is started after the install
+#[test]
+fn a_stream_that_can_be_bound_waits_for_the_install_and_is_started_once() {
+    let mut rig = Rig::new(&["run-1"]);
+    rig.feature().observe_run(target("run-1"));
+    for _ in 0..20 {
+        if token_reads(&rig) > 0 {
+            break;
+        }
+        rig.step();
+    }
+    assert_eq!(token_reads(&rig), 1, "the token was read");
+    assert!(
+        matches!(
+            rig.state().feature.live.as_ref().map(|live| &live.stage),
+            Some(Stage::NeedBind { .. })
+        ),
+        "the stream is ready to be bound"
+    );
+    assert!(rig.core.starts.is_empty());
+
+    rig.harness.state_mut().reads_held = true;
+    rig.pump();
+    rig.pump();
+    assert!(
+        rig.core.starts.is_empty(),
+        "a stream started during the replacement"
+    );
+    assert!(matches!(
+        rig.state().feature.live.as_ref().map(|live| &live.stage),
+        Some(Stage::NeedBind { .. })
+    ));
+
+    rig.harness.state_mut().reads_held = false;
+    rig.pump();
+    assert_eq!(
+        rig.core.starts.len(),
+        1,
+        "the stream starts after the install"
+    );
+    rig.pump();
+    assert_eq!(rig.core.starts.len(), 1, "started twice");
+}

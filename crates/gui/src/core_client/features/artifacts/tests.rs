@@ -103,6 +103,8 @@ struct Rig {
     keys: HashMap<u64, DataKey>,
     /// Drawn as the dock does, in a pane that fills its tab.
     in_pane: bool,
+    /// The cut on screen is being replaced.
+    reads_held: bool,
 }
 
 impl Rig {
@@ -118,6 +120,7 @@ impl Rig {
             frame: FeatureFrame::default(),
             keys: HashMap::new(),
             in_pane: false,
+            reads_held: false,
         }
     }
 
@@ -125,6 +128,7 @@ impl Rig {
         let mut ctx = FeatureContext {
             feature: FeatureId::Artifacts,
             view: FeatureView {
+                reads_held: self.reads_held,
                 connected: true,
                 capabilities: &[],
                 cache: &self.cache,
@@ -149,6 +153,7 @@ impl Rig {
         let mut ctx = FeatureContext {
             feature: FeatureId::Artifacts,
             view: FeatureView {
+                reads_held: self.reads_held,
                 connected: true,
                 capabilities: &[],
                 cache: &self.cache,
@@ -2039,5 +2044,38 @@ fn an_opened_artifact_is_in_view_in_a_pane_without_scrolling() {
         harness
             .query_by_label("Select an artifact to show its content.")
             .is_none()
+    );
+}
+
+// Given: the first page of the artifacts, which has more pages, and a replacement of the cut
+//        under way when the end of the list comes into view
+// When: the frames run during the replacement, then after the install
+// Then: nothing is asked and no failure is shown meanwhile; the next page is asked once, from the
+//       cursor of the first page, after the install
+#[test]
+fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
+    let thread_name = "t1";
+    let mut harness = harness(Rig::new(thread_name));
+    let tag = frames(&mut harness).queries[0].0;
+    harness.state_mut().reads_held = true;
+    let first = vec![meta(&reference(thread_name, 1), "one-1", "text/plain", 1)];
+    harness
+        .state_mut()
+        .feature
+        .reply(tag, list(first, Some("cursor-1")));
+    for _ in 0..3 {
+        harness.run_steps(2);
+        let sent = frames(&mut harness);
+        assert!(sent.queries.is_empty(), "asked during the replacement");
+    }
+    assert!(harness.query_by_label("Retry loading artifacts").is_none());
+
+    harness.state_mut().reads_held = false;
+    harness.run_steps(2);
+    let sent = frames(&mut harness);
+    let (_, query) = only_query(&sent);
+    assert!(
+        matches!(query, ArtifactsQuery::List { after: Some(after), .. } if after == "cursor-1"),
+        "{query:?}"
     );
 }
