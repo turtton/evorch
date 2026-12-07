@@ -86,7 +86,7 @@ pub(in crate::core_client) fn group_card(
                     sent_answer(ui, current);
                 } else {
                     answer_input(ui, state, group, active, size);
-                    send_row(ui, state, group, view, effects);
+                    send_row(ui, state, group, view, active, effects);
                 }
                 context_lines(ui, context, state.context_requested(group.id), true);
             },
@@ -234,16 +234,50 @@ fn enter_moves_on(
     ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter))
 }
 
+/// The first question without a valid answer, looking from the one after `active` to the end
+/// and then from the start. `None` when the open question itself has no answer (it is what is
+/// missing) or when every question has one (the answers can be sent).
+fn next_unanswered(
+    state: &QuestionsState,
+    group: &QuestionGroup<'_>,
+    active: usize,
+) -> Option<usize> {
+    let gid = group.id.as_str();
+    let answered = |slot: usize| valid_answer(state.draft(gid, group.members[slot].id.as_str()));
+    let size = group.members.len();
+    if !answered(active) {
+        return None;
+    }
+    (1..size)
+        .map(|step| (active + step) % size)
+        .find(|slot| !answered(*slot))
+}
+
 fn send_row(
     ui: &mut Ui,
     state: &mut QuestionsState,
     group: &QuestionGroup<'_>,
     view: &CardView<'_>,
+    active: usize,
     effects: &mut Vec<Effect>,
 ) {
     let size = group.members.len();
     let filled = state.filled(group);
     let sent = state.sent.contains_key(group.id.as_str());
+    // The open question is answered but others are not: the way on is the next unanswered
+    // question, not a Send that is refused.
+    if !sent && let Some(next) = next_unanswered(state, group, active) {
+        ui.horizontal(|ui| {
+            if ui.button("Next question").clicked() {
+                let gid = group.id.as_str();
+                state.active.insert(gid.to_owned(), next);
+                state.focus = Some((gid.to_owned(), next));
+                ui.ctx().request_repaint();
+            }
+            ui.label(muted(format!("{filled}/{size} answers ready")));
+        });
+        return;
+    }
     let open = group.state() == GroupState::Open;
     let reason = if !view.connected {
         Some("The core is not connected")

@@ -388,3 +388,15 @@ fn reply_requires_correlation() {
     assert!(send.is_valid(&json!({"run_id":"run-2", "message":"hello"})));
     assert!(!send.is_valid(&json!({"run_id":"run-2", "message":"answer", "kind":"reply"})));
 }
+
+#[test]
+fn ask_user_tells_the_model_to_write_unicode_not_json_escapes() {
+    // The model once sent `\\uff08` as the characters of a title; the description is the only
+    // place that can steer it, so the instruction must stay in what the model reads.
+    let description = tool_spec("ask_user").description;
+    assert!(
+        description.contains("Unicode characters themselves")
+            && description.contains("JSON escapes such as \\uXXXX"),
+        "{description}"
+    );
+}

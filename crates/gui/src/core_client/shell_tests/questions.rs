@@ -613,6 +613,13 @@ impl Screen {
         self.harness.run_steps(3);
     }
 
+    /// Send is not offered as an enabled button: shown disabled, or replaced by Next question.
+    fn send_refused(&self) -> bool {
+        self.harness
+            .query_by_label("Send answers")
+            .is_none_or(|send| send.accesskit_node().is_disabled())
+    }
+
     fn send_disabled(&self) -> bool {
         self.harness
             .get_by_label("Send answers")
@@ -630,10 +637,10 @@ fn a_group_is_sent_once_with_every_answer_and_only_when_complete() {
     let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
     screen.harness.get_by_label_contains("0/3 typed");
     screen.answer_slot(0, "Production");
-    assert!(screen.send_disabled(), "one of three answers is not enough");
+    assert!(screen.send_refused(), "one of three answers is not enough");
     screen.harness.get_by_label_contains("1/3 answers ready");
     screen.answer_slot(1, "Canary first");
-    assert!(screen.send_disabled());
+    assert!(screen.send_refused());
     assert!(
         screen.answers_sent().is_empty(),
         "nothing leaves before Send"
@@ -677,7 +684,7 @@ fn a_group_is_sent_once_with_every_answer_and_only_when_complete() {
         ]
     );
     // Sent once: the button stays refused while the core has not answered.
-    assert!(screen.send_disabled());
+    assert!(screen.send_refused());
 }
 
 // Given: a group with the second answer typed
@@ -746,15 +753,74 @@ fn enter_goes_to_the_next_question_and_never_sends() {
     assert!(screen.answers_sent().is_empty());
 }
 
+// Given: a group of three with the open question answered and others still empty
+// When: the card is looked at, Next question is pressed, and the rest are answered
+// Then: Next question stands where Send answers would be refused and moves to the first
+//       unanswered question after the open one (from the start once past the end), never
+//       sending; Send answers is offered, enabled, only when every question has an answer
+#[test]
+fn next_question_replaces_a_refused_send_and_goes_to_the_next_unanswered_one() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.answer_slot(0, "Production");
+    screen.harness.get_by_label("Next question");
+    assert!(screen.harness.query_by_label("Send answers").is_none());
+    screen.harness.get_by_label("Next question").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(TRIO[1].1);
+    assert!(
+        screen.harness.query_by_label(TRIO[0].1).is_none(),
+        "the first question is still in front"
+    );
+
+    // From the last question the first unanswered one is looked for from the start: the
+    // first is answered, so it is the second.
+    screen.answer_slot(2, "#release");
+    screen.harness.get_by_label("Next question").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(TRIO[1].1);
+    assert!(screen.harness.query_by_label(TRIO[2].1).is_none());
+
+    screen.answer_slot(1, "Canary first");
+    assert!(screen.harness.query_by_label("Next question").is_none());
+    assert!(!screen.send_disabled(), "every question has an answer");
+    assert!(screen.answers_sent().is_empty());
+}
+
+// Given: a group of three whose second and first questions are answered, the first in front
+// When: Next question is pressed
+// Then: the answered second question is skipped and the third comes forward
+#[test]
+fn next_question_skips_answered_questions() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.answer_slot(1, "Canary first");
+    screen.answer_slot(0, "Production");
+    screen.harness.get_by_label("Next question").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(TRIO[2].1);
+}
+
+// Given: a group of three whose first question is answered
+// When: the unanswered second question is put in front
+// Then: there is no Next question, and Send answers is shown refused
+#[test]
+fn an_unanswered_open_question_keeps_the_refused_send() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen.answer_slot(0, "Production");
+    screen.open_slot(1);
+    assert!(screen.harness.query_by_label("Next question").is_none());
+    assert!(screen.send_disabled());
+}
+
 // Given: a group of three with its lane's reports, the lead's note and a typed first answer
 // When: the conversation's card is drawn, then the detail button opens the Questions tab
 //       after the other answers were typed
-// Then: both are captured (1/3 typed with Send refused; 3/3 typed with Send allowed)
+// Then: both are captured (1/3 typed with Next question; 3/3 typed with Send allowed)
 #[test]
 fn capture_question_group_workflow() {
     let mut screen = screen_with_trio(egui::vec2(1440.0, 1200.0));
     screen.answer_slot(0, "Production");
-    assert!(screen.send_disabled());
+    screen.harness.get_by_label("Next question");
+    assert!(screen.send_refused());
     screen.harness.get_by_label_contains("1/3 answers ready");
     screen.capture("group-conversation");
 

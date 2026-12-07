@@ -239,7 +239,7 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask every related scope question you have in ONE call: send related questions together, never one call per question. title states the purpose and background of the whole group. Write each question so it can be understood by reading that question alone: heading is its short label, body the complete question. The answers to a group arrive together, once every question has one. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically.",
+    "description": "Ask every related scope question you have in ONE call: send related questions together, never one call per question. title states the purpose and background of the whole group. Write each question so it can be understood by reading that question alone: heading is its short label, body the complete question. The answers to a group arrive together, once every question has one. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically. Write natural language as the Unicode characters themselves; do not put JSON escapes such as \\uXXXX inside string values.",
     "codex_nullable_closed_v1": true,
     "input_schema": {
       "additionalProperties": false,
