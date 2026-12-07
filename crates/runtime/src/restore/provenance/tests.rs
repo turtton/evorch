@@ -244,3 +244,78 @@ fn a_rejected_snapshot_is_reported_by_its_cause_not_by_a_debug_dump() {
         storage::StorageError::WriterClosed.to_string()
     );
 }
+
+// Given: a history with a message the harness generated, a notice, a copy and a fork of each
+// When: it is asked whether a block is the user's own
+// Then: only a native block that no boundary excludes is (a fork copy of one too); an unknown
+//       provenance answers nothing
+#[test]
+fn a_block_is_the_users_own_only_when_it_is_native_and_not_excluded() {
+    let messages = vec![
+        message(Role::System, "system"),
+        message(Role::User, "native"),
+        message(Role::User, "generated"),
+        message(Role::User, "notice"),
+        message(Role::User, "forked native"),
+        message(Role::User, "forked notice"),
+    ];
+    let block = |origin: BlockOrigin, excluded_reason| BlockProvenance {
+        block_index: 0,
+        origin,
+        excluded_reason,
+    };
+    let fork = |original: BlockOrigin| BlockOrigin::ForkCopy {
+        source: CopySource::Message {
+            run_id: "parent".into(),
+            snapshot_revision: 1,
+            ordinal: 0,
+            block_index: 0,
+        },
+        original_origin: Box::new(original),
+        boundary: ForkBoundary {
+            run_id: "parent".into(),
+            snapshot_revision: 1,
+            context_len: 1,
+        },
+    };
+    let provenance = ConversationProvenance {
+        messages: [
+            block(BlockOrigin::Native, None),
+            block(BlockOrigin::Native, Some(ExcludedReason::GeneratedBoundary)),
+            block(
+                BlockOrigin::HarnessNotice {
+                    notification_id: "n".into(),
+                },
+                None,
+            ),
+            block(fork(BlockOrigin::Native), None),
+            block(
+                fork(BlockOrigin::HarnessNotice {
+                    notification_id: "n".into(),
+                }),
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, block)| MessageProvenance {
+            raw_index: ordinal + 1,
+            ordinal,
+            blocks: vec![block],
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let answers: Vec<_> = (1..6)
+        .map(|index| provenance.is_native_input(&messages, index, 0))
+        .collect();
+    assert_eq!(
+        answers,
+        [true, false, false, true, false].map(Some),
+        "positions skip the system message"
+    );
+    assert_eq!(
+        ConversationProvenance::unknown().is_native_input(&messages, 1, 0),
+        None
+    );
+}

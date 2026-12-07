@@ -965,6 +965,7 @@ pub(crate) async fn compact_candidate(
                 (plan.start, plan.end),
                 text_view.as_ref(),
                 column_reserve,
+                idle_reason,
             ),
             &mut sdk_built,
         )
@@ -1082,12 +1083,6 @@ pub(crate) async fn compact_candidate(
             format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n").len() + summary.len() + attachment,
         )
     };
-    // The turn an idle checkpoint covers was answered: its input is handed on as a record of
-    // answered input (with its place in the history and its state), never as the latest
-    // instruction, which the new session would read as one still to be done.
-    if idle_reason && let Some(parts) = sdk_built.as_mut() {
-        parts.carried = sdk_projection::answered_inputs(&context.messages, (plan.start, plan.end));
-    }
     attach_projection_or_memory(state, &mut checkpoint, sdk_built)?;
     if let Some(first) = open_batch.filter(|_| sdk) {
         // The cut ends exactly before the batch the session waits on. A batch that is complete
@@ -1823,6 +1818,7 @@ async fn resummarize_history(
                 (start, end),
                 None,
                 sdk_after_batch::Reserve::default(),
+                false,
             ),
             &mut sdk_built,
         )
@@ -2062,6 +2058,7 @@ fn sdk_parts(
     range: (usize, usize),
     view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
     column_reserve: sdk_after_batch::Reserve,
+    idle: bool,
 ) -> Result<SdkParts, summary::SummarizeError> {
     if let Some(Err(unreadable)) = view {
         return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
@@ -2132,7 +2129,14 @@ fn sdk_parts(
     Ok(SdkParts {
         body: built.body,
         data: built.data,
-        carried: sdk_projection::carried_blocks(&context.messages, range),
+        carried: if idle {
+            // The turn an idle checkpoint covers was answered: its input is handed on as a record
+            // of answered input (with its place in the history and its state), never as the
+            // latest instruction, which the new session would read as one still to be done.
+            sdk_projection::answered_inputs(&context.messages, range, &context.provenance)?
+        } else {
+            sdk_projection::carried_blocks(&context.messages, range)
+        },
         attachment,
     })
 }
