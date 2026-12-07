@@ -1802,7 +1802,19 @@ async fn held_wait() -> HeldWait {
 }
 
 async fn held_wait_on(waiting: Waiting) -> HeldWait {
+    held_wait_with(waiting, false).await
+}
+
+/// [`held_wait_on`], with two `read` calls finished in one step before the wait (`reads`): the
+/// history then holds two results side by side.
+async fn held_wait_with(waiting: Waiting, reads: bool) -> HeldWait {
     let (rig, parent, child, mut events) = parent_with_observed_child_turn().await;
+    if reads {
+        rig.runtime
+            .send_message(parent, format!("go [call-many:[{READ_CALL},{READ_CALL}]]"))
+            .unwrap();
+        until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    }
     // The second wait has nothing to take and stays open.
     let instruction = waiting.instruction(child);
     rig.runtime
@@ -2524,6 +2536,22 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         next.cached_bytes,
         n.prompt_bytes
     );
+    // The boundary's marker and its catalog fingerprints stay out of the whole of every request
+    // of the run, N and the turn after it included.
+    let mut markers = vec![
+        boundary_id.clone(),
+        "host_summary".to_owned(),
+        "+seal".to_owned(),
+    ];
+    for fingerprint in ["old_catalog", "new_catalog"] {
+        markers.extend(transition[fingerprint].as_str().map(str::to_owned));
+    }
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for marker in &markers {
+            assert!(!wire.contains(marker), "{marker} reached the model");
+        }
+    }
 
     let (later, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "no event was missed afterwards");
@@ -5461,6 +5489,7 @@ async fn a_sealed_wait_onto_another_catalog_without_its_evidence_is_refused_afte
 /// sealed on a wait (see [`assert_wave_refused`]).
 async fn assert_wait_refused(
     waiting: Waiting,
+    reads: bool,
     how: How,
     forged: fn(RunId, RunId) -> Forged,
     stage: Stage,
@@ -5474,7 +5503,7 @@ async fn assert_wait_refused(
         sent_before,
         executed_before,
         ..
-    } = held_wait_on(waiting).await;
+    } = held_wait_with(waiting, reads).await;
     let members = vec![parent, child];
     let open_before = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let forge = forge_saved_record(
@@ -5524,6 +5553,8 @@ async fn assert_wait_refused(
 /// One forgery of a saved wait, and where each kind of restart stops on it.
 struct WaitForgery {
     waiting: Waiting,
+    /// Two `read` results sit in the history before the wait.
+    reads: bool,
     forged: fn(parent: RunId, child: RunId) -> Forged,
     cold: Stage,
     planned: Stage,
@@ -5584,6 +5615,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The wait on the child names another run as its target.
         WaitForgery {
             waiting: Waiting::Runs,
+            reads: false,
             forged: |_, _| {
                 Forged::Waits(
                     Box::new(|waits| {
@@ -5598,6 +5630,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The wait on the run's own events names the run itself among its targets.
         WaitForgery {
             waiting: Waiting::Events,
+            reads: false,
             forged: |parent, _| {
                 Forged::Waits(
                     Box::new(move |waits| {
@@ -5612,6 +5645,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // A completion observed on a run the wait does not wait on.
         WaitForgery {
             waiting: Waiting::Runs,
+            reads: false,
             forged: |_, _| {
                 Forged::Waits(
                     Box::new(|waits| {
@@ -5627,6 +5661,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The same completion observed twice (one generation).
         WaitForgery {
             waiting: Waiting::Events,
+            reads: false,
             forged: |_, child| {
                 Forged::Waits(
                     Box::new(move |waits| {
@@ -5642,6 +5677,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The same answer delivered twice.
         WaitForgery {
             waiting: Waiting::Runs,
+            reads: false,
             forged: |_, _| {
                 Forged::Waits(
                     Box::new(|waits| {
@@ -5657,6 +5693,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The result of the finished wait is delivered twice.
         WaitForgery {
             waiting: Waiting::Events,
+            reads: false,
             forged: |_, _| {
                 Forged::Batch(Box::new(|messages| {
                     let (message, at) = result_of_first_wait(messages);
@@ -5673,6 +5710,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The result of the finished wait is missing.
         WaitForgery {
             waiting: Waiting::Runs,
+            reads: false,
             forged: |_, _| {
                 Forged::Batch(Box::new(|messages| {
                     let (message, at) = result_of_first_wait(messages);
@@ -5688,6 +5726,7 @@ fn wait_forgeries() -> Vec<WaitForgery> {
         // The calls of the two waits swap their IDs: the open one is no longer the last.
         WaitForgery {
             waiting: Waiting::Events,
+            reads: false,
             forged: |_, _| {
                 Forged::Batch(Box::new(|messages| {
                     let uses: Vec<(usize, usize)> = messages
@@ -5719,6 +5758,83 @@ fn wait_forgeries() -> Vec<WaitForgery> {
             cold: RECEIPT,
             planned: RECEIPT,
         },
+        // The two results of one step swap places (each is its own message): the calls, the
+        // results' IDs, contents and count are as they were, only the results are no longer in the
+        // order of their calls.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: true,
+            forged: |_, _| {
+                Forged::Batch(Box::new(|messages| {
+                    let results: Vec<usize> = messages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, message)| {
+                            message["content"].as_array().is_some_and(|content| {
+                                content.len() == 1 && content[0]["type"] == "tool_result"
+                            })
+                        })
+                        .map(|(at, _)| at)
+                        .collect();
+                    let [.., first, second] = results.as_slice() else {
+                        panic!("the history holds the two results of the step: {results:?}");
+                    };
+                    let (first, second) = (*first, *second);
+                    assert_eq!(first + 1, second, "the two results follow one another");
+                    let before = messages.to_vec();
+                    messages.swap(first, second);
+                    assert_ne!(*messages, before, "the two results differ in place");
+                    let key = |message: &Value| message.to_string();
+                    let (mut a, mut b) = (before, messages.to_vec());
+                    a.sort_by_key(key);
+                    b.sort_by_key(key);
+                    assert_eq!(a, b, "the same messages, only their order changed");
+                }))
+            },
+            cold: RECEIPT,
+            planned: RECEIPT,
+        },
+        // The generation one completion was observed at is another one: the targets, the
+        // observed runs and their number are as they were.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        let observed = waits[0]["completions"]
+                            .as_array_mut()
+                            .expect("the wait holds its completions");
+                        assert!(!observed.is_empty(), "the child's completion was observed");
+                        let generation = observed[0]["generation"].as_u64().unwrap();
+                        observed[0]["generation"] = json!(generation + 1);
+                    }),
+                    "completions/0/generation",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // The same on the run's own events.
+        WaitForgery {
+            waiting: Waiting::Events,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        let observed = waits[0]["completions"]
+                            .as_array_mut()
+                            .expect("the wait holds its completions");
+                        assert!(!observed.is_empty(), "the child's completion was observed");
+                        let generation = observed[0]["generation"].as_u64().unwrap();
+                        observed[0]["generation"] = json!(generation + 1);
+                    }),
+                    "completions/0/generation",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
     ]
 }
 
@@ -5738,6 +5854,7 @@ async fn a_forged_wait_sealed_by_a_cold_stop_is_refused_and_nothing_is_dispatche
     for (at, forgery) in wait_forgeries().into_iter().enumerate() {
         assert_wait_refused(
             forgery.waiting,
+            forgery.reads,
             How::Cold,
             forgery.forged,
             forgery.cold,
@@ -5757,6 +5874,7 @@ async fn a_forged_wait_sealed_by_a_planned_restart_is_refused_and_nothing_is_dis
     for (at, forgery) in wait_forgeries().into_iter().enumerate() {
         assert_wait_refused(
             forgery.waiting,
+            forgery.reads,
             How::Planned,
             forgery.forged,
             forgery.planned,
