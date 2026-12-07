@@ -7,10 +7,10 @@ use tools::tools::shell_escalation::{DENIAL_GUIDANCE, SUSPENSION_GUIDANCE};
 fn assert_no_agent_instructions(reason: &str) {
     for instruction in [
         DENIAL_GUIDANCE,
-        "do not reword",
+        "Respect the stated refusal",
+        "submit a fresh call for review",
         "Work inside the sandbox",
         "ask_user",
-        "consult instead",
     ] {
         assert!(!reason.contains(instruction), "{reason}");
     }
@@ -123,6 +123,16 @@ async fn shell_and_file_denials_keep_event_reasons_bare_and_guidance_once() {
                 1,
                 "{tool}/{outcome}: {text}"
             );
+            // Literal phrases, deliberately not taken from the product constant: the
+            // result must forbid circumvention yet allow a fresh, reviewed call once
+            // the stated reason is gone, without promising approval.
+            for phrase in [
+                "any workaround or indirect execution",
+                "you may submit a fresh call for review",
+                "does not override a user's refusal",
+            ] {
+                assert!(text.contains(phrase), "{tool}/{outcome}: {phrase}: {text}");
+            }
             if outcome == "suspended" {
                 assert!(text.contains("refused without review"));
                 assert_eq!(text.matches(SUSPENSION_GUIDANCE).count(), 1);
@@ -135,6 +145,7 @@ async fn shell_and_file_denials_keep_event_reasons_bare_and_guidance_once() {
                 assert!(text.contains(&expected), "{text}");
             }
             let mut denied_events = 0;
+            let mut manifests = 0;
             for event in events.drain_pending_snapshot() {
                 match event.kind {
                     EventKind::Tool(ToolEvent::ExecutionDenied { reason, .. }) => {
@@ -145,7 +156,22 @@ async fn shell_and_file_denials_keep_event_reasons_bare_and_guidance_once() {
                         }
                     }
                     EventKind::Diagnostic(diagnostic) => {
-                        assert_no_agent_instructions(&diagnostic.detail)
+                        assert_no_agent_instructions(&diagnostic.detail);
+                        if diagnostic.code
+                            == event_bus::event::diagnostic_codes::ESCALATION_REVIEW_MANIFEST
+                        {
+                            // The audited verdict is the reviewer's bare answer;
+                            // only the rendered result carries guidance.
+                            let manifest: crate::escalation_review::ReviewManifest =
+                                serde_json::from_str(&diagnostic.detail).unwrap();
+                            let verdict = manifest.outcome.verdict.unwrap();
+                            assert_eq!(verdict.decision, crate::escalation_review::Decision::Deny);
+                            assert_eq!(
+                                verdict.reason.sha256,
+                                crate::escalation_review::sha256_hex(b"policy denial")
+                            );
+                            manifests += 1;
+                        }
                     }
                     EventKind::Tool(ToolEvent::ToolCompleted { output, .. }) if tool != "shell" => {
                         assert!(!output.unwrap().contains(DENIAL_GUIDANCE));
@@ -154,6 +180,7 @@ async fn shell_and_file_denials_keep_event_reasons_bare_and_guidance_once() {
                 }
             }
             assert_eq!(denied_events, usize::from(tool != "shell"));
+            assert_eq!(manifests, usize::from(outcome == "policy"));
             assert_eq!(
                 std::fs::read_to_string(outside).unwrap(),
                 "must not be read or changed"

@@ -33,14 +33,15 @@ pub struct ShellExecutionContext<'a> {
 
 macro_rules! denial_guidance {
     () => {
-        "Do not pursue the same goal through a workaround, a reworded request, or indirect execution. If no safer alternative exists, consult instead: ask_user (a root run asks the user; a subagent asks its parent), handoff_to_lane when available, or report the blocker in your result."
+        "Respect the stated refusal. Do not obtain a denied effect through any workaround or indirect execution, including by rewording the request, switching tools, or delegating it. Use a safer in-scope alternative that avoids that effect. Once the stated reason no longer applies, you may submit a fresh call for review. If the only stated reason is that automatic review failed or timed out, or that context or settings changed during review or before dispatch, resubmit the same call at most once; if it is refused again for the same reason, do not repeat it: consult or report the blocker. The gate checks user evidence; a new call does not override a user's refusal, disabled access, or a safety restriction. If blocked, consult via ask_user (a root run asks the user; a subagent asks its parent), handoff_to_lane when available, or report the blocker in your result."
     };
 }
 
 /// Appended only to agent-facing results, never audit or diagnostic reasons.
+/// A resubmission is a new review, not an approval or an automatic retry.
 pub const DENIAL_GUIDANCE: &str = denial_guidance!();
 
-/// Suspension adds no alternative retry route; ordinary sandbox work remains available.
+/// Suspension reviews nothing until new user input arrives; sandbox work continues.
 pub const SUSPENSION_GUIDANCE: &str =
     concat!(denial_guidance!(), " Work inside the sandbox can continue.");
 

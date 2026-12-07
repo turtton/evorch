@@ -303,7 +303,9 @@ before the third denial may publish its dialog afterward. A check ordered after
 the threshold is reached refuses without calling the user. The mutex is
 released before waiting for approval.
 Audit and diagnostic reasons contain only the refusal facts, limit, and reset
-condition; workaround/consultation guidance and the reminder that sandbox work
+condition; the anti-workaround and consultation guidance (which also says a fresh
+call may be submitted for review once the stated reason no longer applies, and
+that a new call is never an approval) and the reminder that sandbox work
 can continue appear only in agent-facing tool results.
 The per-call reviews of Web fetches, navigation and uploads are outside this count.
 The reviewer and user
