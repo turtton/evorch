@@ -531,3 +531,7 @@ mod v104_tests;
 #[cfg(test)]
 #[path = "migrations/v107_tests.rs"]
 mod v107_tests;
+
+#[cfg(test)]
+#[path = "migrations/v108_tests.rs"]
+mod v108_tests;

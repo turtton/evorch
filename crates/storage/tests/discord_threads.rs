@@ -582,7 +582,7 @@ fn threads_follow_the_connection_and_the_policy_of_their_source() {
         conflict("stale_policy")
     );
     assert_eq!(
-        found(&h, 0 + 3, 2, vec![quiet("2002")]).map(|_| ()),
+        found(&h, 3, 2, vec![quiet("2002")]).map(|_| ()),
         conflict("stale_generation")
     );
     // A newer policy: the pending notice of the older one is retired, and the stored policy moves.
@@ -636,4 +636,80 @@ fn the_high_water_counts_thread_rows() {
         .unwrap();
     let water = h.discord_high_water().unwrap();
     assert_eq!((water.generation, water.policy), (40, 50));
+}
+
+// Given: subscriptions, one of whose rows can no longer be read
+// When: the subscribed threads are listed and followed
+// Then: the readable ones are still there and still take pages; the unreadable one is left out
+#[test]
+fn a_row_that_cannot_be_read_does_not_stop_the_other_subscriptions() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source(&h, 1, 1);
+    begin(&h, 1, 1, 7_000);
+    let good = subscribe(&h, 1, 1, "4001", true, Some("4100"))
+        .unwrap()
+        .subscription;
+    subscribe(&h, 1, 1, "4002", true, Some("4100")).unwrap();
+    rusqlite::Connection::open(&db.config.db_path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE discord_threads SET subscription='not a number' WHERE thread_id='4002'",
+        )
+        .unwrap();
+    let listed = h.discord_subscribed_threads(CHANNEL.into(), 1).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].thread_id, "4001");
+    assert!(
+        h.commit_discord_thread_page(page(1, 1, "4001", good, &["4101"], "4101"))
+            .is_ok()
+    );
+}
+
+// Given: announced threads and subscriptions
+// When: the storage is closed and opened again
+// Then: nothing is announced again and the wishes and positions are as they were
+#[test]
+fn announcements_and_subscriptions_survive_a_restart() {
+    let db = Db::new();
+    {
+        let storage = db.open();
+        let h = storage.handle();
+        source(&h, 1, 1);
+        begin(&h, 1, 1, 7_000);
+        found(&h, 1, 1, vec![announced("2001", "Release plans")]).unwrap();
+        subscribe(&h, 1, 1, "2001", true, Some("2100")).unwrap();
+    }
+    let storage = db.open();
+    let h = storage.handle();
+    let again = found(&h, 1, 1, vec![announced("2001", "Release plans")]).unwrap();
+    assert_eq!(
+        again,
+        DiscordThreadsOutcome::default(),
+        "no second announcement"
+    );
+    assert_eq!(
+        h.discord_scan_state(CHANNEL.into())
+            .unwrap()
+            .unwrap()
+            .thread_floor_ms,
+        Some(7_000)
+    );
+    let rows = h.discord_subscribed_threads(CHANNEL.into(), 1).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cursor.as_deref(), Some("2100"));
+    assert_eq!(
+        subscribe(&h, 1, 1, "2001", true, Some("9999")).unwrap(),
+        DiscordSubscription {
+            subscribed: true,
+            subscription: 1,
+            changed: false
+        }
+    );
+    assert_eq!(
+        pending(&h, 1, 1).len(),
+        1,
+        "the one notice of before the restart"
+    );
 }

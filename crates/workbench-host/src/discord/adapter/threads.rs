@@ -115,6 +115,18 @@ struct RawMemberUser {
     bot: bool,
 }
 
+/// Characters that draw nothing but reorder or hide the text around them.
+fn invisible(scalar: char) -> bool {
+    matches!(
+        scalar,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 impl DiscordAdapter {
     /// `text` as a label that may be shown to the agent: credentials masked, control characters
     /// and line breaks gone, runs of blanks folded, cut to [`LABEL_SCALARS`] scalars. `<` and
@@ -124,6 +136,9 @@ impl DiscordAdapter {
         let mut label = String::new();
         let mut blank = true;
         for scalar in masked.chars() {
+            if invisible(scalar) {
+                continue;
+            }
             if scalar.is_control() || scalar.is_whitespace() {
                 if !blank {
                     label.push(' ');

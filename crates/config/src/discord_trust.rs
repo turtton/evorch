@@ -855,6 +855,132 @@ mod tests {
         assert_eq!(described.decision.description.as_deref(), Some("everyone"));
     }
 
+    fn human(author: &str, roles: Option<&[&str]>) -> OriginAuthor {
+        OriginAuthor {
+            author: id(author),
+            kind: crate::discord_contract::AuthorKind::Human,
+            roles: roles.map(ids),
+        }
+    }
+
+    #[test]
+    fn a_thread_is_as_visible_as_the_least_visible_person_it_comes_from() {
+        let rules = binding(
+            [
+                ("6", rule(Ignore, None, None)),
+                ("7", rule(Blocked, None, None)),
+            ],
+            [
+                ("10", rule(Ignore, None, None)),
+                ("11", rule(Blocked, None, None)),
+            ],
+        );
+        let judged = |creator: OriginAuthor, starter: Option<OriginAuthor>| {
+            rules
+                .judge_thread(&ThreadOrigin { creator, starter }, None)
+                .visibility
+        };
+        let normal = || human("5", Some(&[]));
+        assert_eq!(judged(normal(), None), Visibility::Normal);
+        assert_eq!(judged(normal(), Some(normal())), Visibility::Normal);
+        // The creator and the author of the message the thread was started from differ: either one
+        // alone lowers the thread, whichever it is, and blocked beats ignore across the two.
+        assert_eq!(
+            judged(normal(), Some(human("6", Some(&[])))),
+            Visibility::Quiet
+        );
+        assert_eq!(
+            judged(human("6", Some(&[])), Some(normal())),
+            Visibility::Quiet
+        );
+        assert_eq!(
+            judged(normal(), Some(human("7", Some(&[])))),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            judged(human("7", Some(&[])), Some(normal())),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            judged(human("6", Some(&[])), Some(human("7", Some(&[])))),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            judged(normal(), Some(human("5", Some(&["10"])))),
+            Visibility::Quiet,
+            "a role of the starter counts"
+        );
+        assert_eq!(
+            judged(human("5", Some(&["10", "11"])), None),
+            Visibility::Hidden
+        );
+        // A role that cannot be resolved may carry a block: neither person may be unresolved.
+        assert_eq!(judged(normal(), Some(human("5", None))), Visibility::Hidden);
+        assert_eq!(judged(human("5", None), None), Visibility::Hidden);
+    }
+
+    #[test]
+    fn a_thread_of_a_bot_the_bot_itself_or_a_disabled_binding_is_hidden() {
+        let rules = binding([], []);
+        let origin = |creator: OriginAuthor| ThreadOrigin {
+            creator,
+            starter: None,
+        };
+        let mut bot = human("5", Some(&[]));
+        bot.kind = crate::discord_contract::AuthorKind::Bot;
+        assert_eq!(
+            rules.judge_thread(&origin(bot), None).visibility,
+            Visibility::Hidden
+        );
+        assert_eq!(
+            rules
+                .judge_thread(&origin(human("300", Some(&[]))), None)
+                .visibility,
+            Visibility::Hidden
+        );
+        let mut webhook_starter = origin(human("5", Some(&[])));
+        let mut starter = human("6", Some(&[]));
+        starter.kind = crate::discord_contract::AuthorKind::Webhook;
+        webhook_starter.starter = Some(starter);
+        assert_eq!(
+            rules.judge_thread(&webhook_starter, None).visibility,
+            Visibility::Hidden
+        );
+        let mut off = binding([], []);
+        off.enabled = false;
+        assert_eq!(
+            off.judge_thread(&origin(human("5", Some(&[]))), None)
+                .visibility,
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn the_creators_top_role_is_the_creators_and_differs_per_guild() {
+        // One person holds two roles in each of two guilds, with different role IDs in each.
+        let creator = |held: &[&str]| ThreadOrigin {
+            creator: human("5", Some(held)),
+            starter: Some(human("6", Some(&["20"]))),
+        };
+        let guild_a = binding([], []);
+        let order_a = order("100", &[("10", 3), ("11", 9)]);
+        let found = guild_a.judge_thread(&creator(&["10", "11"]), Some(&order_a));
+        assert_eq!(found.creator_top_role, TopRole::Role(id("11")));
+        let mut guild_b = binding([], []);
+        guild_b.guild_id = id("101");
+        let order_b = order("101", &[("20", 9), ("21", 1)]);
+        let found = guild_b.judge_thread(&creator(&["21"]), Some(&order_b));
+        assert_eq!(
+            found.creator_top_role,
+            TopRole::Role(id("21")),
+            "not the starter's"
+        );
+        let none = guild_b.judge_thread(&creator(&[]), Some(&order_b));
+        assert_eq!(none.creator_top_role, TopRole::Everyone);
+        let unranked = guild_b.judge_thread(&creator(&["21"]), None);
+        assert_eq!(unranked.creator_top_role, TopRole::Unknown);
+    }
+
     #[test]
     fn only_a_structured_user_mention_of_the_bot_is_direct() {
         let bot = id("300");

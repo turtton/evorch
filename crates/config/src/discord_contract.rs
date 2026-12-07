@@ -693,6 +693,71 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_handle_opens_only_as_a_thread_handle_and_carries_its_subscription() {
+        let base = binding();
+        let issued = epochs(&base);
+        let mut table = RefTable::default();
+        let scope = ScopedRef::issue_in_thread(
+            RefKind::ThreadMessage,
+            &base,
+            &issued,
+            id("7001"),
+            id("7002"),
+            3,
+        );
+        let handle = table
+            .issue(scope, 0, fixed_entropy(0xcd))
+            .expect("a handle");
+        let opened = table
+            .open_in_thread(&handle, RefKind::ThreadMessage, &base, &issued, 1)
+            .expect("opens as a thread reference");
+        let target = opened
+            .open_in_thread(RefKind::ThreadMessage, &base, &issued)
+            .unwrap();
+        assert_eq!(
+            (target.thread, target.message, target.subscription),
+            (&id("7001"), &id("7002"), 3)
+        );
+        // A reference of a thread is no reference of a parent message, and the other way round.
+        assert!(
+            table
+                .open(&handle, RefKind::ThreadMessage, &base, &issued, 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open(&handle, RefKind::Message, &base, &issued, 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open_in_thread(&handle, RefKind::Thread, &base, &issued, 1)
+                .is_err(),
+            "another kind"
+        );
+        let parent = issue_message(&mut table, &base, 0);
+        assert!(
+            table
+                .open_in_thread(&parent, RefKind::Message, &base, &issued, 1)
+                .is_err(),
+            "a parent message has no thread"
+        );
+        // Another policy or intake, and the end of its time, close it as for any handle.
+        let mut other = base.clone();
+        other.intake_thread = "thread-2".into();
+        assert!(
+            table
+                .open_in_thread(&handle, RefKind::ThreadMessage, &other, &epochs(&other), 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open_in_thread(&handle, RefKind::ThreadMessage, &base, &issued, REF_TTL_MS)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_handle_opens_only_for_its_kind_intake_connection_and_policy() {
         let base = binding();
         let issued = epochs(&base);

@@ -159,10 +159,15 @@ pub(crate) fn subscribed_threads(
         "SELECT {ROW_COLUMNS} FROM discord_threads WHERE channel_id=?1 AND generation=?2 AND subscribed=1
          ORDER BY LENGTH(thread_id),thread_id"
     ))?;
-    let rows = statement
+    // A row that cannot be read is left out, not a reason to follow none of the others (DC-4).
+    let rows: Vec<_> = statement
         .query_map(params![channel, generation], row_of)?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(thread_of).collect()
+        .filter_map(Result::ok)
+        .collect();
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| thread_of(row).ok())
+        .collect())
 }
 
 fn insert_notice(
