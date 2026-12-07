@@ -49,8 +49,21 @@ async fn host_manual_compaction_replaces_the_session_and_opens_the_new_one_with_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn host_plain_slash_compact_reaches_the_model_as_data_without_a_host_boundary() {
+async fn host_slash_runtime_inputs_and_notice_open_no_host_boundary() {
     boundary_host::product_slash_as_user_data().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_slash_command_sent_during_a_tool_opens_no_host_boundary() {
+    boundary_host::product_slash_sent_during_a_tool().await;
+}
+
+/// I-2: the product bridge disables the CLI's automatic compaction; the positive control below
+/// (`auto_compact_context_pressure_triggers_only_the_positive_controls_hook`) stays as the raw
+/// observation that the same pressure makes an enabled CLI ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_cli_automatic_compaction_stays_off_under_context_pressure() {
+    boundary_host::product_cli_auto_compaction_stays_off_under_pressure().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -84,6 +97,80 @@ async fn host_role_chain_transition_after_a_429_on_the_results_step_continues_on
 #[tokio::test(flavor = "multi_thread")]
 async fn host_ingress_moves_a_run_to_the_next_member_between_completed_turns() {
     boundary_member::product_member_switch().await;
+}
+
+// I-2: the checks the boundary-0 tests stand on refuse what they claim to refuse.
+// Given: a run's record without an intent or an awaited request, and the same with either
+// When: the record is checked as that of a run outside a boundary
+// Then: the first passes and each of the others is refused
+#[test]
+fn a_record_with_an_intent_or_an_awaited_request_is_not_a_run_outside_a_boundary() {
+    let check = |setup: &dyn Fn(&std::path::Path)| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("binding.json"), r#"{"session_id":"s"}"#).unwrap();
+        setup(dir.path());
+        std::panic::catch_unwind(|| {
+            no_boundary::assert_no_open_boundary(dir.path(), "record");
+        })
+        .is_ok()
+    };
+    assert!(check(&|_| {}), "the clean record passes");
+    assert!(
+        !check(&|dir| std::fs::write(dir.join("intent.json"), "{}").unwrap()),
+        "an intent alone is refused"
+    );
+    assert!(
+        !check(&|dir| std::fs::write(
+            dir.join("binding.json"),
+            r#"{"session_id":"s","awaiting":{"sent":false}}"#
+        )
+        .unwrap()),
+        "an awaited first request alone is refused"
+    );
+}
+
+// Given: a request body whose markers of a CLI command are in one place of it
+// When: the body is checked as a whole
+// Then: the clean body passes and a marker in the instructions, the tool catalog, the nested
+//       tool result or the messages is refused wherever it is
+#[test]
+fn the_cli_command_check_looks_at_the_whole_body() {
+    let clean = || {
+        json!({
+            "system": [{"type": "text", "text": "the host's instructions"}],
+            "tools": [{"name": "read", "description": "reads", "input_schema": {}}],
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "t",
+                "content": [{"type": "text", "text": "ok"}],
+            }]}],
+        })
+    };
+    let check = |body: Value| {
+        std::panic::catch_unwind(|| {
+            boundary_host::assert_no_cli_command(&[no_boundary::recorded_body(body)]);
+        })
+        .is_ok()
+    };
+    assert!(check(clean()), "the clean body passes");
+    for marker in [
+        "CRITICAL: Respond with TEXT ONLY",
+        "<command-name>",
+        "<local-command-stdout>",
+        "This session is being continued",
+    ] {
+        for (place, pointer) in [
+            ("the instructions", "/system/0/text"),
+            ("the tool catalog", "/tools/0/description"),
+            (
+                "the nested tool result",
+                "/messages/0/content/0/content/0/text",
+            ),
+        ] {
+            let mut body = clean();
+            *body.pointer_mut(pointer).unwrap() = json!(format!("before {marker} after"));
+            assert!(!check(body), "{marker} in {place}");
+        }
+    }
 }
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -656,7 +743,7 @@ async fn disabling_slash_commands_does_not_deliver_exact_compact_as_a_normal_tur
     assert_normal_prefix(&o.wire[3], &o.wire[4]);
 }
 
-// TODO(b2-replan): Assign the compaction PR that retains the pressure negative control.
+// The positive control of the product test `host_cli_automatic_compaction_stays_off_under_context_pressure` (6b-I I-2) is `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`; this one is the raw control at the probe's 100,000-token window.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook() {
     let disabled = observe("pressure-disabled", 2).await;
@@ -673,6 +760,38 @@ async fn auto_compact_context_pressure_triggers_only_the_positive_controls_hook(
     assert_normal_prefix(&disabled.wire[0], &disabled.wire[1]);
     // Positive control attempts auto compaction; it need not commit a checkpoint
     // (the first large user turn has no safely replaceable history).
+    let attempts = events(&enabled, "PreCompact");
+    assert!(!attempts.is_empty());
+    assert!(attempts.iter().all(|e| e["trigger"] == "auto"));
+}
+
+// I-2: the product's own pressure (`boundary_host::PRESSURE_REPEATS`, then two small inputs) on the
+// raw probe. The CLI the product runs (automatic compaction disabled, as its bridge sets it)
+// never attempts one; the same CLI with the setting removed does, and only automatically. This is
+// the positive control the product test `host_cli_automatic_compaction_stays_off_under_context_pressure`
+// stands on: removing the bridge's `DISABLE_AUTO_COMPACT` is this probe's enabled mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli() {
+    let extra = json!({"repeats": boundary_host::PRESSURE_REPEATS, "padding": boundary_host::PROBE_PADDING_REPEATS});
+    let inputs = boundary_host::PRESSURE_REPEATS.len() + 2;
+    let disabled = boundary::observe_with("pressure-product-disabled", inputs, extra.clone()).await;
+    let enabled = boundary::observe_with("pressure-product-enabled", inputs + 4, extra).await;
+    assert!(events(&disabled, "PreCompact").is_empty());
+    assert!(events(&disabled, "compact_boundary").is_empty());
+    assert_eq!(
+        disabled.wire.len(),
+        inputs,
+        "one request for each input, no summary"
+    );
+    for pair in disabled.wire.windows(2) {
+        assert_normal_prefix(&pair[0], &pair[1]);
+    }
+    let pressure =
+        boundary_host::pressure_tokens(&disabled.wire[boundary_host::PRESSURE_REPEATS.len() - 1]);
+    assert!(
+        pressure > boundary_host::PRESSURE_FLOOR_TOKENS,
+        "the probe reaches {pressure} tokens"
+    );
     let attempts = events(&enabled, "PreCompact");
     assert!(!attempts.is_empty());
     assert!(attempts.iter().all(|e| e["trigger"] == "auto"));

@@ -7,12 +7,17 @@
 //!
 //! No test here waits on a clock: each one waits for an event.
 mod claude_agent_sdk_support;
+#[path = "claude_agent_sdk_summary/false_checkpoint.rs"]
+mod false_checkpoint;
 mod support;
 
 use claude_agent_sdk_support::continuity::{
     host_continuity_broken, host_continuity_broken_with, host_first_input_texts, instruction_blocks,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
+use claude_agent_sdk_support::no_boundary::{
+    binding_of, stored, stored_checkpoints, stored_messages, tool_started,
+};
 use claude_agent_sdk_support::*;
 use event_bus::{AgentRunPhase, CompactionEvent, EventKind};
 use providers::provider::claude_agent_sdk as sdk;
@@ -44,10 +49,6 @@ fn run_config() -> runtime::RunConfig {
     }
 }
 
-fn binding_of(dir: &std::path::Path) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join("binding.json")).unwrap()).unwrap()
-}
-
 fn texts(request: &Recorded) -> Vec<String> {
     fn walk(value: &Value, out: &mut Vec<String>) {
         match value {
@@ -73,25 +74,6 @@ async fn turn(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId, text
     until_phase(events, run, AgentRunPhase::Waiting).await;
 }
 
-fn stored(rig: &Rig, run: RunId) -> storage::RunContextRecord {
-    storage::Database::open(&storage::StorageConfig {
-        db_path: rig.dir.path().join("sdk-e2e.db"),
-        ..Default::default()
-    })
-    .unwrap()
-    .run_context(&run.to_string())
-    .unwrap()
-    .unwrap()
-}
-
-fn stored_messages(rig: &Rig, run: RunId) -> Vec<Value> {
-    serde_json::from_str(&stored(rig, run).messages_json).unwrap()
-}
-
-fn stored_checkpoints(rig: &Rig, run: RunId) -> Vec<Value> {
-    serde_json::from_str(&stored(rig, run).checkpoints_json).unwrap()
-}
-
 /// Everything the run's three first turns leave, then one manual compaction and the turn that
 /// carries it.
 struct Summarized {
@@ -107,18 +89,6 @@ struct Summarized {
     old_list: Vec<Value>,
     /// The host's own tool specs before the boundary.
     host_tools: Vec<providers::ToolSpec>,
-}
-
-fn tool_started(events: &[event_bus::Event]) -> Vec<String> {
-    events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) => {
-                Some(call_id.clone())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 fn sorted(mut list: Vec<Value>) -> Vec<Value> {

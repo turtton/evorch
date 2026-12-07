@@ -1,4 +1,7 @@
 //! Observe where the current host refuses boundaries, independently of the raw SDK probes.
+use super::claude_agent_sdk_support::no_boundary::{
+    Anchor, assert_no_open_boundary, assert_one_session, binding_of, owner_of, strings_of,
+};
 use super::{
     HOST_TOOL_DESCRIPTION, MODEL, PNG, PROFILE, Rig, bundle_dir, host_tool_schema, huge_png, mock,
     observed_bundle_dir, until_phase,
@@ -149,20 +152,7 @@ impl Ingress {
 
     /// The image-delivery records among them: severity and detail.
     fn image_records(&mut self, run: &str) -> Vec<(event_bus::DiagnosticSeverity, String)> {
-        self.drain()
-            .into_iter()
-            .filter_map(|event| match event.kind {
-                EventKind::Diagnostic(diagnostic)
-                    if diagnostic.code
-                        == event_bus::event::diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY =>
-                {
-                    assert_eq!(diagnostic.source, "providers.claude_agent_sdk");
-                    assert_eq!(diagnostic.run_id.as_deref(), Some(run));
-                    Some((diagnostic.severity, diagnostic.detail))
-                }
-                _ => None,
-            })
-            .collect()
+        image_records_in(self.drain(), run)
     }
 
     async fn finish(self, runs: &[&str]) {
@@ -175,6 +165,27 @@ impl Ingress {
         assert_eq!(stats.unconfirmed, 0);
         assert_eq!(stats.reaped, stats.registered);
     }
+}
+
+/// The image-delivery records among `events`: severity and detail.
+fn image_records_in(
+    events: Vec<event_bus::Event>,
+    run: &str,
+) -> Vec<(event_bus::DiagnosticSeverity, String)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY =>
+            {
+                assert_eq!(diagnostic.source, "providers.claude_agent_sdk");
+                assert_eq!(diagnostic.run_id.as_deref(), Some(run));
+                Some((diagnostic.severity, diagnostic.detail))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn user(content: Vec<ContentBlock>) -> Message {
@@ -1174,16 +1185,22 @@ fn last_user_texts(request: &mock::Recorded) -> Vec<String> {
 
 /// No request of the wire is the CLI's own work: no summary request, no command record or
 /// output of a command, no continuation of a summarized session.
-fn assert_no_cli_command(wire: &[mock::Recorded]) {
+pub fn assert_no_cli_command(wire: &[mock::Recorded]) {
     for request in wire {
-        let text = super::wire_text(request);
+        // Every string of the whole body (instructions, tools and nested results included).
+        let mut leaves = Vec::new();
+        strings_of(&request.body, &mut leaves);
         for marker in [
             "CRITICAL: Respond with TEXT ONLY",
             "<command-name>",
             "<local-command-",
             "This session is being continued",
         ] {
-            assert!(!text.contains(marker), "{marker} in a request: {text}");
+            assert!(
+                !leaves.iter().any(|leaf| leaf.contains(marker)),
+                "{marker} in a request: {}",
+                request.body
+            );
         }
     }
 }
@@ -1200,6 +1217,23 @@ fn queued_texts(request: &mock::Recorded) -> Vec<String> {
 }
 
 const GO: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
+
+/// The inputs that bring a run to the pressure at which an enabled CLI compacts on its own (the
+/// raw probe sends the same ones: `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`),
+/// in repeats of a 25-byte sentence, and the tokens the first request after them is measured at.
+pub const PRESSURE_REPEATS: [usize; 4] = [8_000, 8_000, 8_000, 3_000];
+/// What the product's instructions and tool catalog add to its first request over the probe's.
+pub const PROBE_PADDING_REPEATS: usize = 990;
+
+/// The enabled CLI attempted a compaction at 173,000 tokens of this probe and not at 165,600 (measured
+/// with 3,600 and 2,400 repeats in the last input), so a run past this is where only it would act.
+pub const PRESSURE_FLOOR_TOKENS: usize = 170_000;
+
+/// The tokens the mock counted in `request`'s prompt (what it reports as usage).
+pub fn pressure_tokens(request: &mock::Recorded) -> usize {
+    request.prompt_bytes.div_ceil(mock::BYTES_PER_TOKEN)
+}
+const PRESSURE_INPUTS: usize = PRESSURE_REPEATS.len();
 
 /// One input in each of the ways it reaches the model, in a conversation of its own: the first
 /// turn of a new session, a follow-up of the resident one and, when `queued`, beside a tool
@@ -1273,7 +1307,34 @@ async fn slash_conversation(
     }
     assert_no_cli_command(mine);
     // The bus holds 64 events: read them (none lost) before the next conversation adds more.
-    t.drain();
+    assert_no_boundary(&t.drain(), run, mine);
+}
+
+/// A conversation of `run` that took the whole of `mine` opened no host boundary: its requests
+/// are one session's, that session is the one the run's record names, the record holds no
+/// transition and nothing pending, and the events hold no compaction and no boundary notice.
+fn assert_no_boundary(events: &[event_bus::Event], run: &str, mine: &[mock::Recorded]) {
+    let session = owner_of(&mine[0]);
+    assert_one_session(mine, &session);
+    let binding = binding_of(&run_copy_dir(run).expect("the run's directory"));
+    assert_eq!(binding["session_id"], session.as_str(), "{run}");
+    assert!(binding["transition"].is_null(), "{run}: {binding}");
+    assert_eq!(binding["pending"], serde_json::json!([]), "{run}");
+    assert_no_open_boundary(&run_copy_dir(run).expect("the run's directory"), run);
+    for event in events {
+        match &event.kind {
+            EventKind::Compaction(CompactionEvent::Compacted { checkpoint_id, .. }) => {
+                panic!("{run}: a checkpoint {checkpoint_id} was made")
+            }
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY =>
+            {
+                panic!("{run}: a boundary was announced: {}", diagnostic.detail)
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Every form the CLI runs as a command reaches the model as ordinary data: the text the user
@@ -1366,7 +1427,11 @@ pub async fn product_slash_look_alikes_are_not_rewritten() {
                 .count()
         );
         assert_no_cli_command(&wire[before..]);
-        let records = t.image_records(&run);
+        // The one drain serves both: no host boundary opened (the session, the record, the events)
+        // and the delivery records of the images.
+        let events = t.drain();
+        assert_no_boundary(&events, &run, &wire[before..]);
+        let records = image_records_in(events, &run);
         if images > 0 {
             assert_eq!(records.len(), 1, "{label}: {records:?}");
             assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Info, "{label}");
@@ -1387,72 +1452,180 @@ pub async fn product_slash_look_alikes_are_not_rewritten() {
 }
 
 /// The runtime's own input path (not `AgentRuntime::compact`), and a host notice delivered to the
-/// run: `/compact` runs no CLI command and starts no host boundary. The model is asked once for
-/// each, the run waits again, and the user's text is in the host's record as sent.
+/// run: no form the CLI runs as a command (`SLASH_COMMANDS`, one input each) and no notice that
+/// names one starts a host boundary. The model is asked once for each, the run waits again, and
+/// after every one (observed before anything is released) the run is as it was: the session and
+/// its record, the staged sessions and the stored checkpoints are the anchor's, the host emitted
+/// no compaction and no boundary notice, no call started, and every request of the wire is the
+/// one session's.
 pub async fn product_slash_as_user_data() {
-    use event_bus::LifecycleEvent;
     let rig = Rig::start().await.with_storage();
     let mut phases = rig.bus.subscribe();
     let mut evidence = rig.bus.subscribe();
     let run = rig.chat("slash-as-data", "HOST opening before ordinary input");
     until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
+    let anchor = Anchor::take(&rig, run);
+    assert!(anchor.checkpoints().is_empty());
 
-    rig.runtime.send_message(run, "/compact".into()).unwrap();
-    let mut settled = 0;
-    while settled < 1 {
-        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-            run_id, to, reason, ..
-        }) = phases.recv().await.unwrap().kind
-            && run_id == run.to_string()
-        {
-            assert!(
-                !matches!(to, AgentRunPhase::Error | AgentRunPhase::Stopped),
-                "{to:?}: {reason:?}"
-            );
-            settled += usize::from(to == AgentRunPhase::Waiting);
-        }
+    for (n, sample) in SLASH_COMMANDS.into_iter().enumerate() {
+        rig.runtime.send_message(run, sample.into()).unwrap();
+        until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
+        let wire = rig.mock.requests();
+        assert_eq!(wire.len(), n + 2, "{sample:?}: the input, nothing else");
+        assert_eq!(
+            last_user_texts(&wire[n + 1]),
+            [super::boundary_slash::quoted(sample)],
+            "{sample:?}"
+        );
+        super::assert_normal_prefix(&wire[n], &wire[n + 1]);
+        anchor.assert_unchanged(
+            &rig,
+            &evidence.drain_pending_snapshot_counting_lag(),
+            &[],
+            sample,
+        );
     }
-    let wire = rig.mock.requests();
-    assert_eq!(wire.len(), 2, "the opening and the input, nothing else");
-    assert_eq!(
-        last_user_texts(&wire[1]),
-        [super::boundary_slash::quoted("/compact")]
-    );
-    super::assert_normal_prefix(&wire[0], &wire[1]);
 
+    let before = rig.mock.requests().len();
+    assert_eq!(before, SLASH_COMMANDS.len() + 1);
     rig.runtime.deliver_notice(run, "/clear").unwrap();
-    let mut settled = 0;
-    while settled < 1 {
-        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-            run_id, to, reason, ..
-        }) = phases.recv().await.unwrap().kind
-            && run_id == run.to_string()
-        {
-            assert!(
-                !matches!(to, AgentRunPhase::Error | AgentRunPhase::Stopped),
-                "{to:?}: {reason:?}"
-            );
-            settled += usize::from(to == AgentRunPhase::Waiting);
-        }
-    }
+    until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
     let wire = rig.mock.requests();
-    assert_eq!(wire.len(), 3, "the notice is one more inference");
+    assert_eq!(wire.len(), before + 1, "the notice is one more inference");
     assert!(
-        last_user_texts(&wire[2])
+        last_user_texts(&wire[before])
             .iter()
             .any(|t| t.contains("/clear")),
         "the notice reaches the model: {:?}",
-        last_user_texts(&wire[2])
+        last_user_texts(&wire[before])
     );
-    super::assert_normal_prefix(&wire[1], &wire[2]);
+    super::assert_normal_prefix(&wire[before - 1], &wire[before]);
     assert_no_cli_command(&wire);
+    anchor.assert_unchanged(
+        &rig,
+        &evidence.drain_pending_snapshot_counting_lag(),
+        &[],
+        "the notice",
+    );
+    assert_one_session(&wire, anchor.session());
 
-    let (events, lag) = evidence.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0);
-    assert!(!events.iter().any(|e| matches!(
-        e.kind,
-        EventKind::Compaction(CompactionEvent::Compacted { .. })
-    )));
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut phases, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+/// A command sent while a tool of the run is held waits for the result's request and reaches the
+/// model as its own input, quoted (the CLI would otherwise run a command-shaped text), and starts
+/// no host boundary: the call started once, the run is as it was.
+pub async fn product_slash_sent_during_a_tool() {
+    let rig = Rig::start().await.with_storage();
+    let mut phases = rig.bus.subscribe();
+    let mut evidence = rig.bus.subscribe();
+    let run = rig.chat("slash-queued", "HOST opening before the call");
+    until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
+    let anchor = Anchor::take(&rig, run);
+    let hold = rig.executed.hold_at(1);
+    rig.runtime.send_message(run, GO.into()).unwrap();
+    hold.reached().await;
+    rig.runtime.send_message(run, "/compact".into()).unwrap();
+    hold.release();
+    until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
+
+    let wire = rig.mock.requests();
+    assert_eq!(
+        wire.len(),
+        4,
+        "the opening, the call, the result, then the input"
+    );
+    assert_eq!(
+        last_user_texts(&wire[3]),
+        [super::boundary_slash::quoted("/compact")]
+    );
+    let result = &super::last_user(&wire[2])[0];
+    assert_eq!(result["type"], "tool_result");
+    assert!(
+        queued_texts(&wire[2]).is_empty(),
+        "the runtime holds the input back"
+    );
+    let call_id = result["tool_use_id"].as_str().unwrap().to_owned();
+    super::assert_normal_prefix(&wire[1], &wire[2]);
+    super::assert_normal_prefix(&wire[2], &wire[3]);
+    assert_no_cli_command(&wire);
+    anchor.assert_unchanged(
+        &rig,
+        &evidence.drain_pending_snapshot_counting_lag(),
+        std::slice::from_ref(&call_id),
+        "/compact sent during a tool",
+    );
+    assert_one_session(&wire, anchor.session());
+
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut phases, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+/// The CLI's own automatic compaction does not happen in the product. The run takes inputs until
+/// its context is over the window the CLI compacts at (the mock's usage is derived from what a
+/// request carries, and the host's own compaction is off), and then two more. Every input is the
+/// one request of the run's one session and carries everything before it, with no summary
+/// request, no command output, no continued session and no new session, and after each the run is
+/// as it was. The positive control (the CLI under the same kind of pressure with its automatic
+/// compaction enabled does ask) is `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`.
+/// Checked against a trusted Nix bundle of the product bridge with only `DISABLE_AUTO_COMPACT`
+/// removed from `sidecars/claude-agent-sdk/bridge.mjs` (`nix build .#claude-agent-sdk-bridge`): the
+/// last pressure input (input 3) then reaches the mock with two more requests than its own.
+pub async fn product_cli_auto_compaction_stays_off_under_pressure() {
+    let rig = Rig::start_configured(|config| {
+        // Neither the host compacts nor its window refuses the context: only the CLI could act on it.
+        config.compaction.enabled = false;
+        config.compaction.context_window_tokens = 100_000_000;
+    })
+    .await
+    .with_storage();
+    let mut phases = rig.bus.subscribe();
+    let mut evidence = rig.bus.subscribe();
+    let run = rig.chat("cli-auto-compact", "PRESSURE-opening");
+    until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
+    let anchor = Anchor::take(&rig, run);
+
+    let mut inputs: Vec<String> = PRESSURE_REPEATS
+        .iter()
+        .enumerate()
+        .map(|(n, repeats)| {
+            format!(
+                "PRESSURE-input-{n} {}",
+                "synthetic context usage. ".repeat(*repeats)
+            )
+        })
+        .collect();
+    inputs.extend(["PRESSURE-follow-up-1".into(), "PRESSURE-follow-up-2".into()]);
+    for (n, input) in inputs.iter().enumerate() {
+        rig.runtime.send_message(run, input.clone()).unwrap();
+        until_phase(&mut phases, run, AgentRunPhase::Waiting).await;
+        let wire = rig.mock.requests();
+        assert_eq!(wire.len(), n + 2, "input {n}: the input, nothing else");
+        assert_eq!(last_user_texts(&wire[n + 1]), std::slice::from_ref(input));
+        super::assert_normal_prefix(&wire[n], &wire[n + 1]);
+        assert!(
+            wire[n + 1].cached_bytes >= wire[n].prompt_bytes,
+            "input {n}: the input carries everything before it"
+        );
+        assert_no_cli_command(&wire);
+        anchor.assert_unchanged(
+            &rig,
+            &evidence.drain_pending_snapshot_counting_lag(),
+            &[],
+            &format!("input {n}"),
+        );
+    }
+    let wire = rig.mock.requests();
+    let tokens = pressure_tokens(&wire[PRESSURE_INPUTS]);
+    assert!(
+        tokens > PRESSURE_FLOOR_TOKENS,
+        "the last pressure request is {tokens} tokens: not past the {PRESSURE_FLOOR_TOKENS} that the enabled CLI compacts at"
+    );
+    assert_one_session(&wire, anchor.session());
+
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut phases, run, AgentRunPhase::Stopped).await;
     rig.settle().await;

@@ -347,8 +347,13 @@ pub fn processes_naming(session: &str) -> usize {
 }
 
 pub async fn observe(mode: &str, budget: usize) -> Observation {
+    observe_with(mode, budget, json!({})).await
+}
+
+/// [`observe`] with `extra` merged into the probe's spec.
+pub async fn observe_with(mode: &str, budget: usize, extra: Value) -> Observation {
     let harness = Harness::start().await;
-    let ran = harness.run(mode, budget, json!({}), None).await;
+    let ran = harness.run(mode, budget, extra, None).await;
     let wire = harness.mock.requests();
     assert!(wire.len() <= budget);
     assert!(
