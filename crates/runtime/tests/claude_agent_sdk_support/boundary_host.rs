@@ -1,6 +1,6 @@
 //! Observe where the current host refuses boundaries, independently of the raw SDK probes.
 use super::claude_agent_sdk_support::no_boundary::{
-    Anchor, assert_one_session, binding_of, owner_of,
+    Anchor, assert_no_open_boundary, assert_one_session, binding_of, owner_of, strings_of,
 };
 use super::{
     HOST_TOOL_DESCRIPTION, MODEL, PNG, PROFILE, Rig, bundle_dir, host_tool_schema, huge_png, mock,
@@ -152,20 +152,7 @@ impl Ingress {
 
     /// The image-delivery records among them: severity and detail.
     fn image_records(&mut self, run: &str) -> Vec<(event_bus::DiagnosticSeverity, String)> {
-        self.drain()
-            .into_iter()
-            .filter_map(|event| match event.kind {
-                EventKind::Diagnostic(diagnostic)
-                    if diagnostic.code
-                        == event_bus::event::diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY =>
-                {
-                    assert_eq!(diagnostic.source, "providers.claude_agent_sdk");
-                    assert_eq!(diagnostic.run_id.as_deref(), Some(run));
-                    Some((diagnostic.severity, diagnostic.detail))
-                }
-                _ => None,
-            })
-            .collect()
+        image_records_in(self.drain(), run)
     }
 
     async fn finish(self, runs: &[&str]) {
@@ -178,6 +165,27 @@ impl Ingress {
         assert_eq!(stats.unconfirmed, 0);
         assert_eq!(stats.reaped, stats.registered);
     }
+}
+
+/// The image-delivery records among `events`: severity and detail.
+fn image_records_in(
+    events: Vec<event_bus::Event>,
+    run: &str,
+) -> Vec<(event_bus::DiagnosticSeverity, String)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_USER_IMAGE_DELIVERY =>
+            {
+                assert_eq!(diagnostic.source, "providers.claude_agent_sdk");
+                assert_eq!(diagnostic.run_id.as_deref(), Some(run));
+                Some((diagnostic.severity, diagnostic.detail))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn user(content: Vec<ContentBlock>) -> Message {
@@ -1177,16 +1185,22 @@ fn last_user_texts(request: &mock::Recorded) -> Vec<String> {
 
 /// No request of the wire is the CLI's own work: no summary request, no command record or
 /// output of a command, no continuation of a summarized session.
-fn assert_no_cli_command(wire: &[mock::Recorded]) {
+pub fn assert_no_cli_command(wire: &[mock::Recorded]) {
     for request in wire {
-        let text = super::wire_text(request);
+        // Every string of the whole body (instructions, tools and nested results included).
+        let mut leaves = Vec::new();
+        strings_of(&request.body, &mut leaves);
         for marker in [
             "CRITICAL: Respond with TEXT ONLY",
             "<command-name>",
             "<local-command-",
             "This session is being continued",
         ] {
-            assert!(!text.contains(marker), "{marker} in a request: {text}");
+            assert!(
+                !leaves.iter().any(|leaf| leaf.contains(marker)),
+                "{marker} in a request: {}",
+                request.body
+            );
         }
     }
 }
@@ -1306,6 +1320,7 @@ fn assert_no_boundary(events: &[event_bus::Event], run: &str, mine: &[mock::Reco
     assert_eq!(binding["session_id"], session.as_str(), "{run}");
     assert!(binding["transition"].is_null(), "{run}: {binding}");
     assert_eq!(binding["pending"], serde_json::json!([]), "{run}");
+    assert_no_open_boundary(&run_copy_dir(run).expect("the run's directory"), run);
     for event in events {
         match &event.kind {
             EventKind::Compaction(CompactionEvent::Compacted { checkpoint_id, .. }) => {
@@ -1412,7 +1427,11 @@ pub async fn product_slash_look_alikes_are_not_rewritten() {
                 .count()
         );
         assert_no_cli_command(&wire[before..]);
-        let records = t.image_records(&run);
+        // The one drain serves both: no host boundary opened (the session, the record, the events)
+        // and the delivery records of the images.
+        let events = t.drain();
+        assert_no_boundary(&events, &run, &wire[before..]);
+        let records = image_records_in(events, &run);
         if images > 0 {
             assert_eq!(records.len(), 1, "{label}: {records:?}");
             assert_eq!(records[0].0, event_bus::DiagnosticSeverity::Info, "{label}");
@@ -1551,7 +1570,10 @@ pub async fn product_slash_sent_during_a_tool() {
 /// one request of the run's one session and carries everything before it, with no summary
 /// request, no command output, no continued session and no new session, and after each the run is
 /// as it was. The positive control (the CLI under the same kind of pressure with its automatic
-/// compaction enabled does ask) is `auto_compact_context_pressure_triggers_only_the_positive_controls_hook`.
+/// compaction enabled does ask) is `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`.
+/// Checked against a trusted Nix bundle of the product bridge with only `DISABLE_AUTO_COMPACT`
+/// removed from `sidecars/claude-agent-sdk/bridge.mjs` (`nix build .#claude-agent-sdk-bridge`): the
+/// last pressure input (input 3) then reaches the mock with two more requests than its own.
 pub async fn product_cli_auto_compaction_stays_off_under_pressure() {
     let rig = Rig::start_configured(|config| {
         // Neither the host compacts nor its window refuses the context: only the CLI could act on it.

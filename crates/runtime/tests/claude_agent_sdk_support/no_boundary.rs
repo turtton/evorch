@@ -78,6 +78,39 @@ pub fn assert_one_session(requests: &[Recorded], session: &str) {
     }
 }
 
+/// The record of an unfinished boundary: `intent.json` (written before any candidate starts or
+/// checkpoint is made) and the binding's `awaiting` (a first request owed to a new session).
+/// A run that is not in a boundary has neither.
+pub fn assert_no_open_boundary(copy: &Path, label: &str) {
+    let intent = copy.join("intent.json");
+    assert!(
+        !intent.exists(),
+        "{label}: an intent is on record: {}",
+        std::fs::read_to_string(&intent).unwrap_or_default()
+    );
+    let binding = binding_of(copy);
+    assert!(
+        binding["awaiting"].is_null(),
+        "{label}: the run awaits a first request: {}",
+        binding["awaiting"]
+    );
+}
+
+/// Every string of a JSON value, keys included, unescaped.
+pub fn strings_of<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => out.push(text),
+        Value::Array(items) => items.iter().for_each(|item| strings_of(item, out)),
+        Value::Object(map) => {
+            for (key, item) in map {
+                out.push(key);
+                strings_of(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The run as it stood before the input under test.
 pub struct Anchor {
     run: RunId,
@@ -95,6 +128,7 @@ impl Anchor {
         assert!(binding["session_id"].is_string(), "{binding}");
         assert!(binding["transition"].is_null(), "{binding}");
         assert_eq!(binding["pending"], serde_json::json!([]), "{binding}");
+        assert_no_open_boundary(&copy, "before the input");
         Self {
             run,
             staged: staged(&copy),
@@ -146,6 +180,7 @@ impl Anchor {
         }
         assert!(binding["transition"].is_null(), "{label}: {binding}");
         assert_eq!(binding["pending"], serde_json::json!([]), "{label}");
+        assert_no_open_boundary(&self.copy, label);
         assert_eq!(staged(&self.copy), self.staged, "{label}: staged sessions");
         assert_eq!(
             stored_checkpoints(rig, self.run),
@@ -153,5 +188,20 @@ impl Anchor {
             "{label}: the stored checkpoints"
         );
         assert_eq!(sdk::live_sessions(), 1, "{label}: one live session");
+    }
+}
+
+/// A recorded request with `body` as its whole body, for the checks' own tests.
+pub fn recorded_body(body: Value) -> Recorded {
+    Recorded {
+        tools: Vec::new(),
+        model: "m".into(),
+        message_count: 1,
+        tool_results: Vec::new(),
+        last_is_tool_result: false,
+        last_user_text: String::new(),
+        body,
+        prompt_bytes: 0,
+        cached_bytes: 0,
     }
 }

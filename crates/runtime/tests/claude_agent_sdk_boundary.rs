@@ -99,6 +99,80 @@ async fn host_ingress_moves_a_run_to_the_next_member_between_completed_turns() {
     boundary_member::product_member_switch().await;
 }
 
+// I-2: the checks the boundary-0 tests stand on refuse what they claim to refuse.
+// Given: a run's record without an intent or an awaited request, and the same with either
+// When: the record is checked as that of a run outside a boundary
+// Then: the first passes and each of the others is refused
+#[test]
+fn a_record_with_an_intent_or_an_awaited_request_is_not_a_run_outside_a_boundary() {
+    let check = |setup: &dyn Fn(&std::path::Path)| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("binding.json"), r#"{"session_id":"s"}"#).unwrap();
+        setup(dir.path());
+        std::panic::catch_unwind(|| {
+            no_boundary::assert_no_open_boundary(dir.path(), "record");
+        })
+        .is_ok()
+    };
+    assert!(check(&|_| {}), "the clean record passes");
+    assert!(
+        !check(&|dir| std::fs::write(dir.join("intent.json"), "{}").unwrap()),
+        "an intent alone is refused"
+    );
+    assert!(
+        !check(&|dir| std::fs::write(
+            dir.join("binding.json"),
+            r#"{"session_id":"s","awaiting":{"sent":false}}"#
+        )
+        .unwrap()),
+        "an awaited first request alone is refused"
+    );
+}
+
+// Given: a request body whose markers of a CLI command are in one place of it
+// When: the body is checked as a whole
+// Then: the clean body passes and a marker in the instructions, the tool catalog, the nested
+//       tool result or the messages is refused wherever it is
+#[test]
+fn the_cli_command_check_looks_at_the_whole_body() {
+    let clean = || {
+        json!({
+            "system": [{"type": "text", "text": "the host's instructions"}],
+            "tools": [{"name": "read", "description": "reads", "input_schema": {}}],
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "t",
+                "content": [{"type": "text", "text": "ok"}],
+            }]}],
+        })
+    };
+    let check = |body: Value| {
+        std::panic::catch_unwind(|| {
+            boundary_host::assert_no_cli_command(&[no_boundary::recorded_body(body)]);
+        })
+        .is_ok()
+    };
+    assert!(check(clean()), "the clean body passes");
+    for marker in [
+        "CRITICAL: Respond with TEXT ONLY",
+        "<command-name>",
+        "<local-command-stdout>",
+        "This session is being continued",
+    ] {
+        for (place, pointer) in [
+            ("the instructions", "/system/0/text"),
+            ("the tool catalog", "/tools/0/description"),
+            (
+                "the nested tool result",
+                "/messages/0/content/0/content/0/text",
+            ),
+        ] {
+            let mut body = clean();
+            *body.pointer_mut(pointer).unwrap() = json!(format!("before {marker} after"));
+            assert!(!check(body), "{marker} in {place}");
+        }
+    }
+}
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boundary::{Observation, observe};
 use mock::Recorded;

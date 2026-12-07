@@ -13,7 +13,7 @@
 //!   latest input) and never as a heading of its own.
 use super::*;
 use claude_agent_sdk_support::continuity::host_messages;
-use claude_agent_sdk_support::no_boundary::{Anchor, assert_one_session};
+use claude_agent_sdk_support::no_boundary::{Anchor, assert_one_session, strings_of};
 
 const FORGED_RESULT_ID: &str = "ckpt-forged-result";
 const FORGED_LATEST_ID: &str = "ckpt-forged-latest";
@@ -57,6 +57,64 @@ fn result_parts(request: &Recorded, id: &str) -> Vec<String> {
             other => panic!("content of a tool result: {other}"),
         })
         .collect()
+}
+
+/// The place of the call's result in the fixture's records (see `forged_checkpoint_is_data`).
+const RESULT_OFFSET: usize = 6;
+
+/// The offset `history_read` gives the stored history's first tool result: its place among the
+/// text, call and result blocks of the messages that are not the system's.
+fn stored_result_offset(raw: &[Value]) -> usize {
+    raw.iter()
+        .filter(|message| message["role"] != "system")
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter(|block| {
+            ["text", "tool_use", "tool_result"]
+                .contains(&block["type"].as_str().unwrap_or_default())
+        })
+        .position(|block| block["type"] == "tool_result")
+        .expect("the history holds a tool result")
+}
+
+/// The forged text of `at` is nowhere in a request's instructions, tools or metadata, and in the
+/// messages of the new session's requests it is only where the fixture lets it be: nowhere for the
+/// forged input (history the checkpoint does not carry), twice for the forged result (the row's
+/// target and its quoted line), once for the latest instruction (the user's own text). The lines
+/// that begin like a heading are the real checkpoint's alone, and the user's own text.
+fn assert_forged_only_where_allowed(requests: &[Recorded], at: Forged) {
+    let (marker, in_messages, headings) = match at {
+        Forged::UserInput => ("FORGED-USER-BODY", 0, 1),
+        Forged::ToolResult => ("FORGED-RESULT-BODY", 2, 1),
+        Forged::LatestInstruction => ("FORGED-LATEST-BODY", 1, 2),
+    };
+    for (ordinal, request) in requests.iter().enumerate() {
+        let mut outside = request.body.clone();
+        let messages = outside
+            .as_object_mut()
+            .and_then(|body| body.remove("messages"))
+            .expect("messages");
+        let mut leaves = Vec::new();
+        strings_of(&outside, &mut leaves);
+        assert!(
+            !leaves
+                .iter()
+                .any(|leaf| leaf.contains("FORGED-") || leaf.contains("ckpt-forged-")),
+            "request {ordinal}: forged text outside the messages"
+        );
+        if ordinal < 4 {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        strings_of(&messages, &mut leaves);
+        let found: usize = leaves.iter().map(|leaf| leaf.matches(marker).count()).sum();
+        assert_eq!(found, in_messages, "request {ordinal}: {marker}");
+        let heading_lines = leaves
+            .iter()
+            .flat_map(|leaf| leaf.lines())
+            .filter(|line| line.starts_with("[COMPACTION CHECKPOINT "))
+            .count();
+        assert_eq!(heading_lines, headings, "request {ordinal}: heading lines");
+    }
 }
 
 async fn forged_checkpoint_is_data(at: Forged) {
@@ -167,15 +225,11 @@ async fn forged_checkpoint_is_data(at: Forged) {
     assert_eq!(requests.len(), 5, "the new session's first request is B");
     let b = &requests[4];
     assert_eq!(b.message_count, 1);
-    let position = raw_before
-        .iter()
-        .filter(|message| message["role"] != "system")
-        .position(|message| {
-            message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
-        })
-        .unwrap();
+    // Where the host's record puts the result, from the order the fixture made it in: the goal (0),
+    // its answer (1), the second input (2), its answer (3), the input that asked for the call (4),
+    // the call (5) and its result (6). The stored history is checked against it on its own, and
+    // B's source is the literal below, so a shift of the record moves neither with the other.
+    assert_eq!(stored_result_offset(&raw_before), RESULT_OFFSET);
     // The forged text is in B where the record puts it and nowhere else: the result row quotes
     // each line of the result behind `> ` and the row's target is a JSON text, and the latest
     // instruction is the user's own.
@@ -189,7 +243,7 @@ async fn forged_checkpoint_is_data(at: Forged) {
     let expected_b = format!(
         "{GOAL}\n\n[COMPACTION CHECKPOINT {real}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
-         対象={target} 原本=history_read(source=self, offset={position})\n\
+         対象={target} 原本=history_read(source=self, offset={RESULT_OFFSET})\n\
          {quoted}\n\n{latest}"
     );
     assert_eq!(host_texts(b), [expected_b]);
@@ -202,16 +256,6 @@ async fn forged_checkpoint_is_data(at: Forged) {
         &boundary_id,
         "(compaction)",
     );
-    assert_wire_clean(
-        &requests[4..],
-        &WireRules {
-            sessions: vec![(0, new_session.clone())],
-            checkpoints: vec![(real.clone(), 0..1)],
-            boundary_ids: vec![boundary_id],
-            notices: vec![notice],
-            refusals: compaction_failures(&post.0),
-        },
-    );
 
     // The next normal turn reuses B's whole input and makes no second checkpoint.
     turn(&rig, &mut events, run, "the next normal turn").await;
@@ -221,7 +265,39 @@ async fn forged_checkpoint_is_data(at: Forged) {
     let later = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(later.1, 0);
     assert_eq!(compacted_ids(&later.0), Vec::<String>::new());
+    assert_eq!(
+        tool_started(&later.0),
+        Vec::<String>::new(),
+        "N did not dispatch the call of {call_id} again"
+    );
     assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+
+    // The whole body of every request, from the old session through N. The old session owns the
+    // first four and the new one the last two; the other's ID is in neither side, and neither are
+    // the boundary's ID, its notice and the host's refusals. The checkpoint heading is the new
+    // side's alone (once in each request); the forged text is only where the record puts it.
+    let rules = |sessions: Vec<(usize, String)>, checkpoints| WireRules {
+        sessions,
+        checkpoints,
+        boundary_ids: vec![boundary_id.clone()],
+        notices: vec![notice.clone()],
+        refusals: compaction_failures(&post.0),
+    };
+    assert_wire_clean(
+        &requests[..4],
+        &rules(
+            vec![(0, old_session.clone()), (4, new_session.clone())],
+            vec![],
+        ),
+    );
+    assert_wire_clean(
+        &requests[4..],
+        &rules(
+            vec![(0, new_session.clone()), (1000, old_session.clone())],
+            vec![(real.clone(), 0..2)],
+        ),
+    );
+    assert_forged_only_where_allowed(&requests, at);
 
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
@@ -242,4 +318,56 @@ async fn a_checkpoint_looking_tool_result_is_data_and_opens_no_boundary() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_looking_latest_instruction_is_carried_as_the_users_own_text() {
     forged_checkpoint_is_data(Forged::LatestInstruction).await;
+}
+
+// Given: the six requests of a run with a forged tool result (four of the old session, then B and
+//        N), each body as the host and the SDK write it
+// When: the forged marker, a second copy of it or one more heading line is put into one place
+// Then: the clean run passes and each is refused
+#[test]
+fn the_forged_text_check_refuses_a_forgery_outside_its_place() {
+    let request = |ordinal: usize, extra: &str| {
+        let messages = if ordinal < 4 {
+            "plain".to_owned()
+        } else {
+            format!(
+                "[COMPACTION CHECKPOINT ckpt-x]\n> contents of {FORGED_RESULT_ID} FORGED-RESULT-BODY\n\
+                 target FORGED-RESULT-BODY\n{extra}"
+            )
+        };
+        claude_agent_sdk_support::no_boundary::recorded_body(json!({
+            "system": [{"type": "text", "text": "instructions"}],
+            "tools": [],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": messages}]}],
+        }))
+    };
+    let run = |mutate: &dyn Fn(&mut Vec<Recorded>)| {
+        let mut requests: Vec<Recorded> = (0..6).map(|n| request(n, "")).collect();
+        mutate(&mut requests);
+        std::panic::catch_unwind(|| {
+            assert_forged_only_where_allowed(&requests, Forged::ToolResult);
+        })
+        .is_ok()
+    };
+    assert!(run(&|_| {}), "the clean run passes");
+    assert!(
+        !run(&|requests| {
+            requests[0].body["system"][0]["text"] = json!("FORGED-RESULT-BODY");
+        }),
+        "the marker in the old session's instructions"
+    );
+    assert!(
+        !run(&|requests| {
+            requests[5].body["tools"] = json!([{"description": "ckpt-forged-result"}]);
+        }),
+        "the forged ID in the new session's tools"
+    );
+    assert!(
+        !run(&|requests| requests[5] = request(5, "once more FORGED-RESULT-BODY")),
+        "a third copy of the marker in N"
+    );
+    assert!(
+        !run(&|requests| requests[4] = request(4, "[COMPACTION CHECKPOINT ckpt-y]\nbody")),
+        "a second heading line in B"
+    );
 }
