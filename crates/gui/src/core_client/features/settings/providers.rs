@@ -674,7 +674,7 @@ impl SettingsFeature {
         if let Some(error) = form
             .error
             .as_ref()
-            .filter(|_| !form.error_is_request_limit())
+            .filter(|_| !form.error_is_request_limit() && !form.error_is_exclude_pending())
         {
             crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
         }

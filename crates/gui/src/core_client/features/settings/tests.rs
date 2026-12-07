@@ -2252,6 +2252,90 @@ fn excluded_models_are_picked_by_name_from_the_fetched_list() {
     );
 }
 
+// Given: a fetch of a saved provider that found no models
+// When: the excluded models are shown
+// Then: the picker says the provider listed none, rather than that every model is excluded
+#[test]
+fn an_empty_fetched_list_is_not_called_all_excluded() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    let fetch = start_fetch(&mut screen);
+    finish_fetch(
+        &mut screen,
+        &fetch,
+        candidates(&fetch.operation_id, &[], false),
+    );
+    let picker = screen.get_by_label("Model to exclude");
+    assert!(picker.accesskit_node().is_disabled());
+    assert_eq!(
+        picker.accesskit_node().value().as_deref(),
+        Some("The provider listed no models"),
+        "not that every model is excluded"
+    );
+}
+
+// Given: a saved provider with a model ID typed into the excluded field but not added
+// When: Save is pressed
+// Then: nothing is sent, the ID stays typed and the field says how to add it; once added, the
+//       save sends it
+#[test]
+fn a_typed_excluded_id_is_not_dropped_by_a_save() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    screen
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+        .scroll_to_me();
+    screen.run();
+    screen
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+        .focus();
+    screen.run_steps(4);
+    screen
+        .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+        .type_text("y");
+    screen.run_steps(4);
+
+    screen.get_by_label("Save").click();
+    screen.run_steps(4);
+    assert!(
+        settings_asked(&mut screen).iter().all(|a| !matches!(
+            &a.request,
+            crate::core_client::features::FeatureRequest::Command(_)
+        )),
+        "nothing is saved while the ID is only typed"
+    );
+    screen.get_by_label(super::provider_form::EXCLUDE_PENDING);
+    assert_eq!(
+        screen
+            .get_by_role_and_label(Role::TextInput, EXCLUDE_FIELD)
+            .value()
+            .as_deref(),
+        Some("y"),
+        "the typed ID is kept"
+    );
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some(""));
+
+    screen.get_by_label("Exclude model").click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .query_by_label(super::provider_form::EXCLUDE_PENDING)
+            .is_none()
+    );
+    screen.get_by_label("Save").click();
+    let save = provider_save(&settings_asked(&mut screen)[0]);
+    let workbench_protocol::namespaces::settings::ProviderInput::OpenaiCompatible {
+        excluded_models,
+        ..
+    } = &save.provider
+    else {
+        panic!("an OpenAI-compatible provider was expected");
+    };
+    assert_eq!(excluded_models, &["y"]);
+}
+
 // Given: a new provider (not saved, so its models cannot be fetched) and a Codex provider
 // When: their forms are shown
 // Then: the new one offers Fetch models disabled and still takes an ID by hand; Codex, which has

@@ -132,6 +132,10 @@ impl FormKind {
 pub(super) const FETCH_UNAVAILABLE: &str =
     "Models are fetched only for a provider with current saved settings.";
 
+/// Why a save is refused while an excluded model ID is typed but not added.
+pub(super) const EXCLUDE_PENDING: &str =
+    "Add the typed excluded model ID with + or Enter, or clear it.";
+
 /// What the excluded models can be picked from: the models the last fetch of the provider found.
 pub(super) enum ExcludeChoices<'a> {
     Fetched(&'a ProviderModelCandidates),
@@ -627,7 +631,9 @@ impl ProviderForm {
                     .filter(|id| !self.excluded.contains(id))
                     .collect();
                 let any = !left.is_empty();
-                let hint = if !any {
+                let hint = if found.models.is_empty() {
+                    "The provider listed no models"
+                } else if !any {
                     "Every listed model is excluded"
                 } else {
                     "Choose a model to exclude\u{2026}"
@@ -705,7 +711,20 @@ impl ProviderForm {
             let id = std::mem::take(&mut self.new_excluded);
             self.exclude(id.trim());
         }
+        if self.error_is_exclude_pending() {
+            if self.new_excluded.trim().is_empty() {
+                self.error = None;
+            } else {
+                crate::theme::widgets::reason_label(ui, palette().ERROR_FG, EXCLUDE_PENDING);
+            }
+        }
         fetch
+    }
+
+    /// Whether the form error is that an excluded model ID is typed but not added; it is shown
+    /// under that field, and goes once the field is empty.
+    pub(super) fn error_is_exclude_pending(&self) -> bool {
+        self.error.as_deref() == Some(EXCLUDE_PENDING)
     }
 
     /// Whether the form error is the one of the Max concurrent requests field, which is shown
@@ -850,6 +869,10 @@ impl ProviderForm {
         let show_quota = self.quota_input();
         let max_concurrent_requests = self.max_concurrent_input()?;
         let excluded_models = if self.kind.has_excluded_models() {
+            // A typed ID is kept until it is added: a save would otherwise drop it unseen.
+            if !self.new_excluded.trim().is_empty() {
+                return Err(EXCLUDE_PENDING.into());
+            }
             self.excluded.clone()
         } else {
             Vec::new()
@@ -1071,6 +1094,11 @@ mod tests {
             panic!("expected a subscription provider");
         };
         assert_eq!(excluded_models, ["named", "bare"]);
+
+        form.new_excluded = " typed ".into();
+        assert_eq!(form.to_input().unwrap_err(), EXCLUDE_PENDING);
+        form.new_excluded = "  ".into();
+        assert!(form.to_input().is_ok(), "a blank field holds nothing");
     }
 
     #[test]
