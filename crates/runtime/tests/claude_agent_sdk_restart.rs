@@ -1736,6 +1736,8 @@ struct HeldWait {
     rig: Rig,
     parent: RunId,
     child: RunId,
+    /// The instruction that made the model call the `wait` that stays open.
+    instruction: String,
     /// The call the parent's SDK session made and never got a result for.
     open_wait: String,
     /// Every call the parent made before the stop, as its SDK session's wire named it.
@@ -1745,6 +1747,24 @@ struct HeldWait {
     old_copy: std::path::PathBuf,
     sent_before: usize,
     executed_before: usize,
+}
+
+/// The `wait` the parent stays in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Waiting {
+    /// No target: the run's own events.
+    Events,
+    /// The one child, named by its run ID.
+    Runs,
+}
+
+impl Waiting {
+    fn instruction(self, child: RunId) -> String {
+        match self {
+            Waiting::Events => "go [call-tool:wait:{}]".into(),
+            Waiting::Runs => format!(r#"go [call-tool:wait:{{"run_id":"{child}"}}]"#),
+        }
+    }
 }
 
 async fn parent_with_observed_child_turn() -> (Rig, RunId, RunId, event_bus::EventReceiver) {
@@ -1778,10 +1798,27 @@ fn wait_result(result: &mock::ToolResultSeen) -> Value {
 }
 
 async fn held_wait() -> HeldWait {
+    held_wait_on(Waiting::Events).await
+}
+
+async fn held_wait_on(waiting: Waiting) -> HeldWait {
+    held_wait_with(waiting, false).await
+}
+
+/// [`held_wait_on`], with two `read` calls finished in one step before the wait (`reads`): the
+/// history then holds two results side by side.
+async fn held_wait_with(waiting: Waiting, reads: bool) -> HeldWait {
     let (rig, parent, child, mut events) = parent_with_observed_child_turn().await;
+    if reads {
+        rig.runtime
+            .send_message(parent, format!("go [call-many:[{READ_CALL},{READ_CALL}]]"))
+            .unwrap();
+        until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    }
     // The second wait has nothing to take and stays open.
+    let instruction = waiting.instruction(child);
     rig.runtime
-        .send_message(parent, "go [call-tool:wait:{}]".into())
+        .send_message(parent, instruction.clone())
         .unwrap();
     until_waiting_with(&mut events, parent, "WaitTool").await;
     let old_copy = rig.copy_of(parent).expect("the parent has a copy");
@@ -1811,6 +1848,7 @@ async fn held_wait() -> HeldWait {
         rig,
         parent,
         child,
+        instruction,
         open_wait,
         stored_calls,
         original,
@@ -1961,10 +1999,22 @@ async fn a_new_wait_does_not_return_an_observed_child_turn_after_restart() {
 // The child, whose record is complete, is not touched: it resumes and answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
+    assert_wait_summarized(Waiting::Events, How::Cold, Catalog::Same).await;
+}
+
+/// Whether the build that restores the run ships another schema of a tool.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Catalog {
+    Same,
+    Changed,
+}
+
+async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
     let HeldWait {
         rig,
         parent,
         child,
+        instruction,
         open_wait,
         stored_calls,
         original,
@@ -1972,15 +2022,37 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         old_copy,
         sent_before,
         executed_before,
-    } = held_wait().await;
+    } = held_wait_on(waiting).await;
+    let changed = catalog == Catalog::Changed;
     let old_list = mcp_lists(&old_copy);
     let old_calls = observed(&old_copy, "mcp-calls.jsonl");
     let old_responses = observed(&old_copy, "mcp-responses.jsonl");
-    let cold = Cold {
-        children: &[child],
-        ..Cold::default()
+    let mut restarted = match how {
+        How::Cold => {
+            let cold = Cold {
+                children: &[child],
+                changed_read: changed,
+                consume_evidence: changed,
+                ..Cold::default()
+            };
+            cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await
+        }
+        How::Planned => {
+            planned_of(
+                rig,
+                parent,
+                &[child],
+                original.clone(),
+                None,
+                Planned {
+                    delegated: false,
+                    changed_read: changed,
+                    consume_evidence: true,
+                },
+            )
+            .await
+        }
     };
-    let mut restarted = cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await;
     // The restored turn was already observed. Give the child new work to
     // complete the sealed wait; the checkpoint then makes the mock wait again.
     until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
@@ -2036,7 +2108,7 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         .split_inclusive('\n')
         .map(|line| format!("> {line}"))
         .collect();
-    let latest_instruction = "go [call-tool:wait:{}]";
+    let latest_instruction = instruction.as_str();
     // The recorded values of the wait row, read from the stored result's own events and run
     // snapshots (never from B): the child's completion that ended the wait.
     let recorded: Value = serde_json::from_str(&result_text).unwrap();
@@ -2074,9 +2146,13 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     assert_eq!(lag, 0, "no event of the new process was missed");
     // The host's two user messages (the goal, then the checkpoint and the latest instruction as
     // two blocks), which the provider delivers as one input.
+    let target = match waiting {
+        Waiting::Events => String::new(),
+        Waiting::Runs => format!(" 対象={{\"run_id\":\"{child}\"}}"),
+    };
     let checkpoint_message = format!(
         "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
-         ### 1/1 呼出し=\"{open_wait}\" 名前=\"wait\" 結果=completed{values} 原本=history_read(source=self, offset={position})\n\
+         ### 1/1 呼出し=\"{open_wait}\" 名前=\"wait\" 結果=completed{target}{values} 原本=history_read(source=self, offset={position})\n\
          {quoted}\n"
     );
     let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{latest_instruction}");
@@ -2172,17 +2248,20 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     assert_eq!(binding["transition"]["checkpoint"], checkpoint);
     assert_eq!(
         binding["transition"]["reasons"],
-        json!(["cold", "seal", "compaction"])
+        json!([how.reason(), "seal", "compaction"])
     );
-    // The builds of the adopted restart: the one the stop record names and the running one that
-    // adopted it (tool evidence names neither here: the catalog did not change).
-    let new_build = core_instance::handoff::running_elf_identity().unwrap();
-    assert_eq!(binding["transition"]["old_build"], "predecessor-build");
+    // The builds of the adopted restart: the one the stop record names and the one that adopted
+    // it.
+    let (old_build, new_build) = match how {
+        How::Cold => (
+            "predecessor-build".to_owned(),
+            core_instance::handoff::running_elf_identity().unwrap(),
+        ),
+        How::Planned => (restarted.old_build.clone(), NEW_BUILD.to_owned()),
+    };
+    assert_eq!(binding["transition"]["old_build"], old_build);
     assert_eq!(binding["transition"]["new_build"], new_build);
-    assert_ne!(
-        binding["transition"]["old_build"],
-        binding["transition"]["new_build"]
-    );
+    assert_ne!(old_build, new_build);
     let boundary_id = binding["transition"]["boundary_id"]
         .as_str()
         .unwrap()
@@ -2250,7 +2329,8 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         .filter_map(|event| match &event.kind {
             event_bus::EventKind::Diagnostic(diagnostic)
                 if diagnostic.code
-                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY =>
+                    == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+                    && diagnostic.detail.contains(&checkpoint) =>
             {
                 Some(diagnostic.detail.as_str())
             }
@@ -2265,13 +2345,13 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         old_session.as_str(),
         new_session.as_str(),
         checkpoint.as_str(),
-        "cold+seal+compaction",
+        &format!("{}+seal+compaction", how.reason()),
     ] {
         assert!(notice.contains(needle), "{needle} not in {notice}");
     }
     for request in &requests {
         let wire = serde_json::to_string(&request.body).unwrap();
-        for needle in [boundary_id.as_str(), "host_summary", "cold+seal"] {
+        for needle in [boundary_id.as_str(), "host_summary", "+seal"] {
             assert!(!wire.contains(needle), "{needle} reached the model");
         }
     }
@@ -2279,8 +2359,14 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     // The tool catalog: the MCP server listed the host's tools to the old session's CLI and to
     // the new one's, and each wire carried them, against the host's own tool specs.
     let host_tools = host_input(&restarted.process, parent).request.tools;
-    let listed = mcp_tools(&host_tools);
-    assert_eq!(old_list.last(), Some(&listed));
+    assert_eq!(
+        restarted.old_tools != restarted.new_tools,
+        changed,
+        "the fixture's two catalogs differ exactly when the build ships another schema"
+    );
+    assert_eq!(host_tools, restarted.new_tools);
+    assert_eq!(old_list.last(), Some(&mcp_tools(&restarted.old_tools)));
+    let listed = mcp_tools(&restarted.new_tools);
     let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
     assert!(
         !new_lists.is_empty(),
@@ -2289,7 +2375,16 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     for list in &new_lists {
         assert_eq!(list, &listed, "the same tools in the same order");
     }
-    assert_eq!(wire_catalog(&original), wire_catalog(&b));
+    let mut expected_wire = wire_tools(&original);
+    if changed {
+        let read = expected_wire
+            .iter_mut()
+            .find(|tool| tool["name"] == READ)
+            .expect("read is on the wire");
+        assert_eq!(read["inputSchema"], host_tool_schema());
+        read["inputSchema"] = changed_read_schema();
+    }
+    assert_eq!(wire_tools(&b), expected_wire, "the host's tools, in order");
     let names = |list: &[Value]| -> Vec<String> {
         list.iter()
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -2298,6 +2393,49 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     let mut expected_names = names(listed.as_array().unwrap());
     expected_names.sort();
     assert_eq!(names(&wire_catalog(&b)), expected_names);
+    // One boundary: the record names the old and the current catalog, and the notice says so.
+    let transition = &binding["transition"];
+    let digest = sdk::effective_catalog_digest;
+    assert_eq!(
+        transition["old_catalog_digest"],
+        digest(&restarted.old_tools)
+    );
+    assert_eq!(
+        transition["new_catalog_digest"],
+        digest(&restarted.new_tools)
+    );
+    assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
+    assert_eq!(
+        notice.contains("the tool catalog is the current one"),
+        changed,
+        "{notice}"
+    );
+    if changed {
+        let (old_fingerprint, new_fingerprint) = (
+            transition["old_catalog"].as_str().expect("old fingerprint"),
+            transition["new_catalog"].as_str().expect("new fingerprint"),
+        );
+        assert_ne!(old_fingerprint, new_fingerprint);
+        for fingerprint in [old_fingerprint, new_fingerprint] {
+            assert!(
+                notice.contains(fingerprint),
+                "{fingerprint} not in {notice}"
+            );
+            for request in &requests {
+                let wire = serde_json::to_string(&request.body).unwrap();
+                assert!(
+                    !wire.contains(fingerprint),
+                    "{fingerprint} reached the model"
+                );
+            }
+        }
+    } else {
+        assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+        assert_eq!(
+            transition["old_catalog_digest"],
+            transition["new_catalog_digest"]
+        );
+    }
 
     // The parent's second wait ends: N answers on the new session and reuses all of B.
     restarted
@@ -2398,6 +2536,22 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
         next.cached_bytes,
         n.prompt_bytes
     );
+    // The boundary's marker and its catalog fingerprints stay out of the whole of every request
+    // of the run, N and the turn after it included.
+    let mut markers = vec![
+        boundary_id.clone(),
+        "host_summary".to_owned(),
+        "+seal".to_owned(),
+    ];
+    for fingerprint in ["old_catalog", "new_catalog"] {
+        markers.extend(transition[fingerprint].as_str().map(str::to_owned));
+    }
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for marker in &markers {
+            assert!(!wire.contains(marker), "{marker} reached the model");
+        }
+    }
 
     let (later, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "no event was missed afterwards");
@@ -3727,15 +3881,28 @@ impl How {
     }
 }
 
-/// [`planned_handoff_with`] for a run and the children it holds a wave on: the repository's
-/// planned-handoff capture of every member, adoption, and the recovery activation of the
-/// component. The catalog does not change.
+/// What a run and its members are restarted by [`planned_of`].
+#[derive(Clone, Copy)]
+struct Planned {
+    /// The members were started by a `delegate` call: their run configuration is the default one.
+    delegated: bool,
+    /// The new build's `read` has the schema a later build ships.
+    changed_read: bool,
+    /// The successor consumes the tools-only evidence of each member, as the core does before it
+    /// activates them.
+    consume_evidence: bool,
+}
+
+/// [`planned_handoff_with`] for a run and the members it holds a wait or a wave on: the
+/// repository's planned-handoff capture of every member, adoption, the one consumption of the
+/// tools-only evidence of each, and the recovery activation of the component.
 async fn planned_of(
     rig: Rig,
     run: RunId,
     children: &[RunId],
     original: Recorded,
     forged: Option<&dyn Fn(&Rig)>,
+    opts: Planned,
 ) -> Restarted {
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
@@ -3826,7 +3993,7 @@ async fn planned_of(
         forged(&rig);
     }
 
-    let process = rig.next_process(false);
+    let process = rig.next_process(opts.changed_read);
     let restarted = &process.runtime;
     let events = process.bus.subscribe();
     let audit = process.bus.subscribe();
@@ -3875,7 +4042,16 @@ async fn planned_of(
             .unwrap()
             .incarnation
             .clone();
-        let candidate = old_inputs[member].clone();
+        let mut candidate = old_inputs[member].clone();
+        if opts.changed_read {
+            candidate
+                .request
+                .tools
+                .iter_mut()
+                .find(|tool| tool.name == READ)
+                .expect("every member's catalog has read")
+                .input_schema = changed_read_schema();
+        }
         let catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
         let evidence = restarted
             .prepare_restart_tool_evidence(
@@ -3886,7 +4062,10 @@ async fn planned_of(
                 "fixture-permissions",
             )
             .unwrap();
-        assert!(!evidence.boundary, "the catalog did not change");
+        assert_eq!(
+            evidence.boundary, opts.changed_read,
+            "the evidence names a boundary exactly when the catalog changed"
+        );
         evidences.push((evidence, candidate));
     }
     let tx = fixture_db
@@ -3901,13 +4080,27 @@ async fn planned_of(
             RestartMutation::Ready { at_ms: 123 },
         )
         .unwrap();
-    for (evidence, candidate) in &evidences {
-        assert!(
-            restarted
-                .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
-                .unwrap()
-                .is_none()
-        );
+    let mut boundary_applied = false;
+    for (member, (evidence, candidate)) in members
+        .iter()
+        .zip(&evidences)
+        .filter(|_| opts.consume_evidence)
+    {
+        let boundary = restarted
+            .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
+            .unwrap();
+        assert_eq!(boundary.is_some(), opts.changed_read, "{member}");
+        if let Some(boundary) = boundary {
+            assert_eq!(boundary.apply(&old_inputs[member]).unwrap(), *candidate);
+            boundary_applied = true;
+            assert!(
+                restarted
+                    .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
+                    .unwrap()
+                    .is_none(),
+                "the evidence is consumed once"
+            );
+        }
     }
     let ownership = rig.dir.path().join("ownership");
     let leases =
@@ -3952,7 +4145,7 @@ async fn planned_of(
         members: members
             .iter()
             .map(|member| {
-                let config = if *member == run {
+                let config = if *member == run || !opts.delegated {
                     run_config()
                 } else {
                     RunConfig::default()
@@ -3972,9 +4165,17 @@ async fn planned_of(
     expected.sort();
     assert_eq!(activated, expected);
     publication.release();
-    let new_tools = old_input.request.tools.clone();
+    let old_tools = old_input.request.tools.clone();
+    let mut new_tools = old_tools.clone();
+    if opts.changed_read {
+        new_tools
+            .iter_mut()
+            .find(|tool| tool.name == READ)
+            .expect("the run's catalog has read")
+            .input_schema = changed_read_schema();
+    }
     Restarted {
-        old_tools: new_tools.clone(),
+        old_tools,
         new_tools,
         old_lists: Vec::new(),
         rig,
@@ -3985,7 +4186,7 @@ async fn planned_of(
         original,
         session_before,
         binding_before,
-        boundary_applied: false,
+        boundary_applied,
         consumed: None,
         refusal: None,
         reason: "planned",
@@ -4017,9 +4218,11 @@ struct RestartedWave {
     old_responses: Vec<Value>,
     /// The `tools/call`s it had received.
     old_calls: Vec<Value>,
+    catalog: Catalog,
 }
 
-async fn restart_wave(held: HeldWave, how: How) -> RestartedWave {
+async fn restart_wave(held: HeldWave, how: How, catalog: Catalog) -> RestartedWave {
+    let changed_read = catalog == Catalog::Changed;
     let HeldWave {
         rig,
         parent,
@@ -4037,11 +4240,27 @@ async fn restart_wave(held: HeldWave, how: How) -> RestartedWave {
             let cold = Cold {
                 children: &children,
                 delegated: true,
+                changed_read,
+                consume_evidence: changed_read,
                 ..Cold::default()
             };
             cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
         }
-        How::Planned => planned_of(rig, parent, &children, original, None).await,
+        How::Planned => {
+            planned_of(
+                rig,
+                parent,
+                &children,
+                original,
+                None,
+                Planned {
+                    delegated: true,
+                    changed_read,
+                    consume_evidence: true,
+                },
+            )
+            .await
+        }
     };
     let batch_calls = open_calls(&restarted.rig, parent);
     let mut stored_calls = batch_calls.clone();
@@ -4067,6 +4286,7 @@ async fn restart_wave(held: HeldWave, how: How) -> RestartedWave {
         stored_calls,
         old_responses,
         old_calls,
+        catalog,
     }
 }
 
@@ -4445,10 +4665,14 @@ async fn assert_wave_summarized(mut w: RestartedWave) {
         }
     }
 
-    // The catalog, against the host's own tool specs: listed to the new session's CLI and carried
-    // by B's wire as the old wire carried it.
+    // The catalog, against the host's own tool specs: listed to the old session's CLI and to the
+    // new one's (the current catalog when the same restart proves another), each in the host's
+    // order, and carried by B's wire as the old wire carried it apart from the changed schema.
+    let changed = w.catalog == Catalog::Changed;
+    assert_eq!(r.old_tools != r.new_tools, changed);
     let host_tools = host_input(&r.process, parent).request.tools;
-    let listed = mcp_tools(&host_tools);
+    assert_eq!(host_tools, r.new_tools);
+    let listed = mcp_tools(&r.new_tools);
     let new_lists = mcp_lists(&new_dir);
     assert!(
         !new_lists.is_empty(),
@@ -4457,8 +4681,54 @@ async fn assert_wave_summarized(mut w: RestartedWave) {
     for list in &new_lists {
         assert_eq!(list, &listed, "the same tools in the same order");
     }
+    assert_eq!(
+        mcp_lists(old_copy).last(),
+        Some(&mcp_tools(&r.old_tools)),
+        "the old session was given the old catalog"
+    );
     let original = &r.original;
-    assert_eq!(wire_catalog(original), wire_catalog(&b));
+    let mut expected_wire = wire_tools(original);
+    if changed {
+        let read = expected_wire
+            .iter_mut()
+            .find(|tool| tool["name"] == READ)
+            .expect("read is on the wire");
+        assert_eq!(read["inputSchema"], host_tool_schema());
+        read["inputSchema"] = changed_read_schema();
+    }
+    assert_eq!(wire_tools(&b), expected_wire, "the host's tools, in order");
+    let digest = sdk::effective_catalog_digest;
+    let transition = &binding["transition"];
+    assert_eq!(transition["old_catalog_digest"], digest(&r.old_tools));
+    assert_eq!(transition["new_catalog_digest"], digest(&r.new_tools));
+    assert_eq!(binding["catalog_digest"], digest(&r.new_tools));
+    assert_eq!(
+        notice.contains("the tool catalog is the current one"),
+        changed,
+        "{notice}"
+    );
+    if changed {
+        let (old_fingerprint, new_fingerprint) = (
+            transition["old_catalog"].as_str().expect("old fingerprint"),
+            transition["new_catalog"].as_str().expect("new fingerprint"),
+        );
+        assert_ne!(old_fingerprint, new_fingerprint);
+        for fingerprint in [old_fingerprint, new_fingerprint] {
+            assert!(
+                notice.contains(fingerprint),
+                "{fingerprint} not in {notice}"
+            );
+            for request in &requests {
+                let wire = serde_json::to_string(&request.body).unwrap();
+                assert!(
+                    !wire.contains(fingerprint),
+                    "{fingerprint} reached the model"
+                );
+            }
+        }
+    } else {
+        assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+    }
 
     // N, the parent's next normal turn, reuses all of B.
     let instructions = vec![
@@ -4506,27 +4776,47 @@ async fn assert_wave_summarized(mut w: RestartedWave) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_of_two_delegates_sealed_by_a_cold_stop_ends_with_its_own_children_and_is_summarized_once()
  {
-    assert_wave_summarized(restart_wave(held_wave(Batch::Wave).await, How::Cold).await).await;
+    assert_wave_summarized(
+        restart_wave(held_wave(Batch::Wave).await, How::Cold, Catalog::Same).await,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_behind_a_finished_sibling_sealed_by_a_cold_stop_is_summarized_with_the_whole_step()
 {
-    assert_wave_summarized(restart_wave(held_wave(Batch::ReadThenWave).await, How::Cold).await)
-        .await;
+    assert_wave_summarized(
+        restart_wave(
+            held_wave(Batch::ReadThenWave).await,
+            How::Cold,
+            Catalog::Same,
+        )
+        .await,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_of_two_delegates_sealed_by_a_planned_restart_ends_with_its_own_children_and_is_summarized_once()
  {
-    assert_wave_summarized(restart_wave(held_wave(Batch::Wave).await, How::Planned).await).await;
+    assert_wave_summarized(
+        restart_wave(held_wave(Batch::Wave).await, How::Planned, Catalog::Same).await,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_behind_a_finished_sibling_sealed_by_a_planned_restart_is_summarized_with_the_whole_step()
  {
-    assert_wave_summarized(restart_wave(held_wave(Batch::ReadThenWave).await, How::Planned).await)
-        .await;
+    assert_wave_summarized(
+        restart_wave(
+            held_wave(Batch::ReadThenWave).await,
+            How::Planned,
+            Catalog::Same,
+        )
+        .await,
+    )
+    .await;
 }
 // ---- 5b: a forged wave is refused at the restore entrance --------------------------------------
 
@@ -4562,6 +4852,9 @@ enum Forged {
     /// The child of each call of the wave in the saved descriptor, and nothing else: the call, its
     /// input, the wave's targets, the history and the record's time stay as they were.
     Child(Edit),
+    /// One field of the run's own saved waits (the wait of the `wait` tool), and nothing else: the
+    /// history, the record's time and every other field stay as they were.
+    Waits(Edit, &'static str),
 }
 
 /// The parent's saved record, forged in the store after the old process sealed it and before the
@@ -4597,6 +4890,14 @@ fn forge_saved_record(
                     .as_array_mut()
                     .expect("the run holds its waits");
                 assert_eq!(waits.len(), 2, "one wait per delegate call");
+                edit(waits);
+                record.config_json = serde_json::to_string(&config).unwrap();
+            }
+            Forged::Waits(edit, _) => {
+                let mut config: Value = serde_json::from_str(&record.config_json).unwrap();
+                let waits = config["recovery_waits"]
+                    .as_array_mut()
+                    .expect("the run holds its waits");
                 edit(waits);
                 record.config_json = serde_json::to_string(&config).unwrap();
             }
@@ -4643,6 +4944,29 @@ fn forge_saved_record(
                 assert!(
                     paths.iter().all(|path| path.ends_with("/child")),
                     "only children changed: {paths:?}"
+                );
+            }
+            Forged::Waits(_, field) => {
+                assert_eq!(saved.updated_at_ns, before.updated_at_ns);
+                assert_eq!(
+                    parsed(&saved.messages_json),
+                    parsed(&before.messages_json),
+                    "the history is as it was"
+                );
+                let mut paths = Vec::new();
+                differing_paths(
+                    &parsed(&before.config_json),
+                    &parsed(&saved.config_json),
+                    "",
+                    &mut paths,
+                );
+                assert!(!paths.is_empty(), "the forgery changes the descriptor");
+                assert!(
+                    paths
+                        .iter()
+                        .all(|path| path.starts_with("/recovery_waits/0/")
+                            && path.contains(&format!("/{field}"))),
+                    "only {field} of the wait changed: {paths:?}"
                 );
             }
         }
@@ -4714,7 +5038,7 @@ async fn assert_wave_refused(
         .collect();
     let open_before = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let forge = forge_saved_record(parent, members.clone(), open_before.clone(), forged);
-    let mut restarted = match how {
+    let restarted = match how {
         How::Cold => {
             let cold = Cold {
                 children: &children,
@@ -4724,12 +5048,52 @@ async fn assert_wave_refused(
             };
             cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
         }
-        How::Planned => planned_of(rig, parent, &children, original, Some(&forge)).await,
+        How::Planned => {
+            planned_of(
+                rig,
+                parent,
+                &children,
+                original,
+                Some(&forge),
+                Planned {
+                    delegated: true,
+                    changed_read: false,
+                    consume_evidence: true,
+                },
+            )
+            .await
+        }
     };
+    assert_forged_refused(
+        restarted,
+        how,
+        &members,
+        &open_before,
+        (sent_before, executed_before),
+        stage,
+        neighbour,
+        4,
+    )
+    .await;
+}
+
+/// The restart of a forged record was refused at `stage`, as the successor's own answer: see
+/// [`assert_wave_refused`]. `min_open` is the number of calls the records hold open.
+#[allow(clippy::too_many_arguments)]
+async fn assert_forged_refused(
+    mut restarted: Restarted,
+    how: How,
+    members: &[RunId],
+    open_before: &std::sync::Mutex<Vec<Vec<String>>>,
+    (sent_before, executed_before): (usize, usize),
+    stage: Stage,
+    neighbour: bool,
+    min_open: usize,
+) {
     let refusal = restarted
         .refusal
         .clone()
-        .expect("the host refused the forged wave");
+        .expect("the host refused the forged record");
     match (how, stage, refusal) {
         (How::Cold, Stage::Adoption(reason), Refusal::Adoption(error)) => {
             assert!(error.contains("ColdRestartAdoptionError"), "{error}");
@@ -4755,7 +5119,7 @@ async fn assert_wave_refused(
             );
             let mut named = blocked.runs.clone();
             named.sort();
-            let mut expected = members.clone();
+            let mut expected = members.to_vec();
             expected.sort();
             assert_eq!(named, expected, "the run and its wave are named");
         }
@@ -4782,7 +5146,7 @@ async fn assert_wave_refused(
     );
     let stored: Vec<String> = open_after.into_iter().flatten().collect();
     assert!(
-        stored.len() >= 4,
+        stored.len() >= min_open,
         "the batch's calls and the two children's waits are held open: {stored:?}"
     );
     let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
@@ -4793,7 +5157,7 @@ async fn assert_wave_refused(
         "no call was dispatched (the stored calls are {stored:?})"
     );
     assert_eq!(
-        new_children_of(&seen, &members),
+        new_children_of(&seen, members),
         Vec::<String>::new(),
         "no child was started"
     );
@@ -4949,4 +5313,598 @@ async fn a_forged_wave_sealed_by_a_planned_restart_is_refused_and_nothing_is_dis
         let (batch, forged, stage) = (forgery.batch, (forgery.forged)(), forgery.planned);
         assert_wave_refused(batch, How::Planned, forged, stage, at == 0).await;
     }
+}
+
+// Given: an Orchestrator on the SDK backend held in a `wait` (on its own events, or on its one
+//        child by run ID) that a planned restart or a cold stop sealed, adopted by a new process
+//        whose build ships the same tools or another schema of one of them
+// When: the wait ends by the completion of the child once it is restored
+// Then: the wake records the wait's original result once and the history is replaced once by a
+//       host checkpoint that carries it; the new session is the one boundary of the restart, the
+//       seal and the checkpoint (with the current catalog when another is proven); B is the goal
+//       and that checkpoint as one user input; nothing was dispatched again; N reuses all of B.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_by_a_planned_restart_is_summarized_once_when_it_ends() {
+    assert_wait_summarized(Waiting::Events, How::Planned, Catalog::Same).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_on_a_run_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
+    assert_wait_summarized(Waiting::Runs, How::Cold, Catalog::Same).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_on_a_run_sealed_by_a_planned_restart_is_summarized_once_when_it_ends() {
+    assert_wait_summarized(Waiting::Runs, How::Planned, Catalog::Same).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_by_a_cold_stop_onto_another_catalog_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Events, How::Cold, Catalog::Changed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Events, How::Planned, Catalog::Changed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_on_a_run_sealed_by_a_cold_stop_onto_another_catalog_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Runs, How::Cold, Catalog::Changed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_on_a_run_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Runs, How::Planned, Catalog::Changed).await;
+}
+
+// Given: a run sealed on a wait, restarted by a build that ships another schema of a tool and
+//        whose evidence of that change was not consumed by the restart (or was never granted)
+// When: the wait ends, once the child is restored
+// Then: the sealed wait is not summarized with an unproven catalog: the run ends in the error
+//       phase (seen before anything is collected) with the catalog as its reason, nothing reached
+//       the model, no stored call was dispatched again (the bus followed from before the
+//       adoption, lag 0), no child was started, and no boundary was made
+async fn assert_unproven_catalog_refused(waiting: Waiting, how: How) {
+    let HeldWait {
+        rig,
+        parent,
+        child,
+        original,
+        stored_calls,
+        sent_before,
+        executed_before,
+        ..
+    } = held_wait_on(waiting).await;
+    let mut restarted = match how {
+        How::Cold => {
+            let cold = Cold {
+                children: &[child],
+                changed_read: true,
+                consume_evidence: false,
+                ..Cold::default()
+            };
+            cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
+        }
+        How::Planned => {
+            planned_of(
+                rig,
+                parent,
+                &[child],
+                original,
+                None,
+                Planned {
+                    delegated: false,
+                    changed_read: true,
+                    consume_evidence: false,
+                },
+            )
+            .await
+        }
+    };
+    // The restored turn of the child was already observed: new work for the child ends the wait.
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    restarted
+        .process
+        .runtime
+        .send_message(child, "after the restart".into())
+        .unwrap();
+    // The refusal is the parent's terminal phase: read it before the run is collected. A run
+    // that was summarized instead fails here, not by a hang.
+    loop {
+        let event = restarted.events.recv().await.expect("the bus stays open");
+        match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                ..
+            }) if *run_id == parent.to_string() => break,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. }) => {
+                panic!("the sealed wait was summarized onto an unproven catalog")
+            }
+            _ => {}
+        }
+    }
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+        )),
+        "no boundary was made"
+    );
+    let reason = seen
+        .iter()
+        .find_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) if *run_id == parent.to_string() => reason.clone(),
+            _ => None,
+        })
+        .expect("the parent ended in the error phase");
+    for needle in ["sealed tool wait was refused", "tool catalog", "differs"] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert!(!seen.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+    )));
+    let started = started_calls(&seen);
+    for call in &stored_calls {
+        assert!(!started.contains(call), "{call} was dispatched again");
+    }
+    assert_eq!(
+        new_children_of(&seen, &[parent, child]),
+        Vec::<String>::new(),
+        "no child was started"
+    );
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(restarted.rig.executed.count(), executed_before);
+    restarted.rig.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_wait_onto_another_catalog_without_its_evidence_is_refused_after_a_cold_stop() {
+    assert_unproven_catalog_refused(Waiting::Events, How::Cold).await;
+    assert_unproven_catalog_refused(Waiting::Runs, How::Cold).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_wait_onto_another_catalog_without_its_evidence_is_refused_after_a_planned_restart()
+ {
+    assert_unproven_catalog_refused(Waiting::Events, How::Planned).await;
+    assert_unproven_catalog_refused(Waiting::Runs, How::Planned).await;
+}
+
+/// A restart over a record `forged` changed that the successor refuses at `stage`, for a run
+/// sealed on a wait (see [`assert_wave_refused`]).
+async fn assert_wait_refused(
+    waiting: Waiting,
+    reads: bool,
+    how: How,
+    forged: fn(RunId, RunId) -> Forged,
+    stage: Stage,
+    neighbour: bool,
+) {
+    let HeldWait {
+        rig,
+        parent,
+        child,
+        original,
+        sent_before,
+        executed_before,
+        ..
+    } = held_wait_with(waiting, reads).await;
+    let members = vec![parent, child];
+    let open_before = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let forge = forge_saved_record(
+        parent,
+        members.clone(),
+        open_before.clone(),
+        forged(parent, child),
+    );
+    let restarted = match how {
+        How::Cold => {
+            let cold = Cold {
+                children: &[child],
+                forged: Some(&forge),
+                ..Cold::default()
+            };
+            cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
+        }
+        How::Planned => {
+            planned_of(
+                rig,
+                parent,
+                &[child],
+                original,
+                Some(&forge),
+                Planned {
+                    delegated: false,
+                    changed_read: false,
+                    consume_evidence: true,
+                },
+            )
+            .await
+        }
+    };
+    assert_forged_refused(
+        restarted,
+        how,
+        &members,
+        &open_before,
+        (sent_before, executed_before),
+        stage,
+        neighbour,
+        1,
+    )
+    .await;
+}
+
+/// One forgery of a saved wait, and where each kind of restart stops on it.
+struct WaitForgery {
+    waiting: Waiting,
+    /// Two `read` results sit in the history before the wait.
+    reads: bool,
+    forged: fn(parent: RunId, child: RunId) -> Forged,
+    cold: Stage,
+    planned: Stage,
+}
+
+/// The first `wait` of the history is the one that finished: its call and its result.
+fn first_wait_blocks(messages: &mut [Value]) -> (usize, usize) {
+    let call = messages
+        .iter()
+        .position(|message| {
+            message["content"].as_array().is_some_and(|content| {
+                content
+                    .iter()
+                    .any(|block| block["type"] == "tool_use" && block["name"] == "wait")
+            })
+        })
+        .expect("the history holds a finished wait");
+    let id = messages[call]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "tool_use" && block["name"] == "wait")
+        .unwrap()["id"]
+        .clone();
+    let result = messages
+        .iter()
+        .position(|message| {
+            message["content"].as_array().is_some_and(|content| {
+                content
+                    .iter()
+                    .any(|block| block["type"] == "tool_result" && block["tool_call_id"] == id)
+            })
+        })
+        .expect("the finished wait has its result");
+    (call, result)
+}
+
+fn result_of_first_wait(messages: &mut [Value]) -> (usize, usize) {
+    let (call, result) = first_wait_blocks(messages);
+    let id = messages[call]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "tool_use" && block["name"] == "wait")
+        .unwrap()["id"]
+        .clone();
+    let at = messages[result]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|block| block["type"] == "tool_result" && block["tool_call_id"] == id)
+        .unwrap();
+    (result, at)
+}
+
+fn wait_forgeries() -> Vec<WaitForgery> {
+    vec![
+        // The wait on the child names another run as its target.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        waits[0]["targets"] = json!([RunId::new(9).to_string()]);
+                    }),
+                    "targets",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // The wait on the run's own events names the run itself among its targets.
+        WaitForgery {
+            waiting: Waiting::Events,
+            reads: false,
+            forged: |parent, _| {
+                Forged::Waits(
+                    Box::new(move |waits| {
+                        waits[0]["targets"] = json!([parent.to_string()]);
+                    }),
+                    "targets",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // A completion observed on a run the wait does not wait on.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        waits[0]["completions"] =
+                            json!([{"id": RunId::new(9).to_string(), "generation": 1}]);
+                    }),
+                    "completions",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // The same completion observed twice (one generation).
+        WaitForgery {
+            waiting: Waiting::Events,
+            reads: false,
+            forged: |_, child| {
+                Forged::Waits(
+                    Box::new(move |waits| {
+                        let seen = json!({"id": child.to_string(), "generation": 1});
+                        waits[0]["completions"] = json!([seen.clone(), seen]);
+                    }),
+                    "completions",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // The same answer delivered twice.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        let seen = json!({"id": "question-forged", "generation": 1});
+                        waits[0]["answers"] = json!([seen.clone(), seen]);
+                    }),
+                    "answers",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // The result of the finished wait is delivered twice.
+        WaitForgery {
+            waiting: Waiting::Events,
+            reads: false,
+            forged: |_, _| {
+                Forged::Batch(Box::new(|messages| {
+                    let (message, at) = result_of_first_wait(messages);
+                    let result = messages[message]["content"][at].clone();
+                    messages[message]["content"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(at, result);
+                }))
+            },
+            cold: RECEIPT,
+            planned: RECEIPT,
+        },
+        // The result of the finished wait is missing.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: false,
+            forged: |_, _| {
+                Forged::Batch(Box::new(|messages| {
+                    let (message, at) = result_of_first_wait(messages);
+                    messages[message]["content"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(at);
+                }))
+            },
+            cold: RECEIPT,
+            planned: RECEIPT,
+        },
+        // The calls of the two waits swap their IDs: the open one is no longer the last.
+        WaitForgery {
+            waiting: Waiting::Events,
+            reads: false,
+            forged: |_, _| {
+                Forged::Batch(Box::new(|messages| {
+                    let uses: Vec<(usize, usize)> = messages
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(message, value)| {
+                            value["content"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .enumerate()
+                                .filter(|(_, block)| {
+                                    block["type"] == "tool_use" && block["name"] == "wait"
+                                })
+                                .map(move |(at, _)| (message, at))
+                        })
+                        .collect();
+                    let [(first, a), (second, b)] = uses.as_slice() else {
+                        panic!("the history holds two waits: {uses:?}");
+                    };
+                    let (x, y) = (
+                        messages[*first]["content"][*a]["id"].clone(),
+                        messages[*second]["content"][*b]["id"].clone(),
+                    );
+                    messages[*first]["content"][*a]["id"] = y;
+                    messages[*second]["content"][*b]["id"] = x;
+                }))
+            },
+            cold: RECEIPT,
+            planned: RECEIPT,
+        },
+        // The two results of one step swap places (each is its own message): the calls, the
+        // results' IDs, contents and count are as they were, only the results are no longer in the
+        // order of their calls.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: true,
+            forged: |_, _| {
+                Forged::Batch(Box::new(|messages| {
+                    let results: Vec<usize> = messages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, message)| {
+                            message["content"].as_array().is_some_and(|content| {
+                                content.len() == 1 && content[0]["type"] == "tool_result"
+                            })
+                        })
+                        .map(|(at, _)| at)
+                        .collect();
+                    let [.., first, second] = results.as_slice() else {
+                        panic!("the history holds the two results of the step: {results:?}");
+                    };
+                    let (first, second) = (*first, *second);
+                    assert_eq!(first + 1, second, "the two results follow one another");
+                    let before = messages.to_vec();
+                    messages.swap(first, second);
+                    assert_ne!(*messages, before, "the two results differ in place");
+                    let key = |message: &Value| message.to_string();
+                    let (mut a, mut b) = (before, messages.to_vec());
+                    a.sort_by_key(key);
+                    b.sort_by_key(key);
+                    assert_eq!(a, b, "the same messages, only their order changed");
+                }))
+            },
+            cold: RECEIPT,
+            planned: RECEIPT,
+        },
+        // The generation one completion was observed at is another one: the targets, the
+        // observed runs and their number are as they were.
+        WaitForgery {
+            waiting: Waiting::Runs,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        let observed = waits[0]["completions"]
+                            .as_array_mut()
+                            .expect("the wait holds its completions");
+                        assert!(!observed.is_empty(), "the child's completion was observed");
+                        let generation = observed[0]["generation"].as_u64().unwrap();
+                        observed[0]["generation"] = json!(generation + 1);
+                    }),
+                    "completions/0/generation",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+        // The same on the run's own events.
+        WaitForgery {
+            waiting: Waiting::Events,
+            reads: false,
+            forged: |_, _| {
+                Forged::Waits(
+                    Box::new(|waits| {
+                        let observed = waits[0]["completions"]
+                            .as_array_mut()
+                            .expect("the wait holds its completions");
+                        assert!(!observed.is_empty(), "the child's completion was observed");
+                        let generation = observed[0]["generation"].as_u64().unwrap();
+                        observed[0]["generation"] = json!(generation + 1);
+                    }),
+                    "completions/0/generation",
+                )
+            },
+            cold: HEADER,
+            planned: Stage::Plan,
+        },
+    ]
+}
+
+/// The saved record of the run header was changed after the seal.
+const HEADER: Stage = Stage::Adoption("clean recovery snapshot header changed");
+
+// Given: a run sealed on a wait (on its own events, or on its child) by a cold stop, whose saved
+//        record is forged afterwards: the wait's target, the completion generations or the
+//        answers it observed, or the history (a result twice, a result missing, the calls'
+//        order)
+// When: a new process adopts the seal
+// Then: each is refused at its own stage before anything is restored (the history by the
+//       seal's receipt, the descriptor by the header of the saved record): no run, no session, no
+//       request, no dispatch, no child, and the calls the records hold open are as they were
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_wait_sealed_by_a_cold_stop_is_refused_and_nothing_is_dispatched() {
+    for (at, forgery) in wait_forgeries().into_iter().enumerate() {
+        assert_wait_refused(
+            forgery.waiting,
+            forgery.reads,
+            How::Cold,
+            forgery.forged,
+            forgery.cold,
+            at == 0,
+        )
+        .await;
+    }
+}
+
+// Given: the same forgeries over a run stopped by a planned restart
+// When: the successor adopts and restores
+// Then: a forged history is refused at the adoption by the capture's receipt; a forged descriptor
+//       passes the adoption (the receipt does not cover it) and the recovery plan blocks the
+//       component; in both, nothing is restored, sent, dispatched or started
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_wait_sealed_by_a_planned_restart_is_refused_and_nothing_is_dispatched() {
+    for (at, forgery) in wait_forgeries().into_iter().enumerate() {
+        assert_wait_refused(
+            forgery.waiting,
+            forgery.reads,
+            How::Planned,
+            forgery.forged,
+            forgery.planned,
+            at == 0,
+        )
+        .await;
+    }
+}
+
+// Given: a foreground delegate wave (and each child's own wait) sealed by a cold stop or a
+//        planned restart, adopted by a build that ships another schema of a tool
+// When: the children's waits end and the wave ends with their results
+// Then: each run's one boundary carries the current catalog beside the restart and the seal (the
+//       old and the current fingerprint in the record and the notice, never on the wire), and the
+//       wave ends as it does without a change: its own children, calls and results, nothing
+//       dispatched again, B and N as before
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_sealed_by_a_cold_stop_onto_another_catalog_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wave_summarized(
+        restart_wave(held_wave(Batch::Wave).await, How::Cold, Catalog::Changed).await,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wave_summarized(
+        restart_wave(held_wave(Batch::Wave).await, How::Planned, Catalog::Changed).await,
+    )
+    .await;
 }
