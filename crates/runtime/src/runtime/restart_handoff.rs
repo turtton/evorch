@@ -53,15 +53,23 @@ impl AgentRuntime {
             origin,
             old_build,
             new_build,
+            stopped_at: None,
         };
         self.shared
             .sdk_restarts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note(
-                intents
-                    .into_iter()
-                    .map(|intent| (intent.run_id, intent.incarnation.clone())),
+                intents.into_iter().map(|intent| {
+                    (
+                        intent.run_id,
+                        intent.incarnation.clone(),
+                        intent
+                            .checkpoint
+                            .as_ref()
+                            .map(|checkpoint| checkpoint.boundary),
+                    )
+                }),
                 &activation,
             );
     }

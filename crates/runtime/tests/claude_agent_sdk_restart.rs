@@ -10,6 +10,8 @@
 //! from the run's own copy. Assertions on the wire are made on the bytes the mock received, not
 //! on usage numbers.
 mod claude_agent_sdk_support;
+#[path = "claude_agent_sdk_restart/completed_batch.rs"]
+mod completed_batch;
 mod support;
 
 use std::collections::BTreeMap;
@@ -120,6 +122,9 @@ struct Restarted {
         storage::recovery::restart::tools::RestartToolsEvidence,
         runtime::quiesce::ProviderInput,
     )>,
+    /// The comparison evidence of the run's catalog that the successor consumed (when it did):
+    /// the stopped build's tools and the current build's, with the fingerprints of each.
+    catalog_evidence: Option<storage::recovery::restart::tools::RestartToolsEvidence>,
     /// Why the successor refused to adopt the stopped process's record (a forged one): the run
     /// was not restored, so none of the activation happened.
     refusal: Option<Refusal>,
@@ -395,6 +400,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         reason: "planned",
         old_build,
         new_build: NEW_BUILD.into(),
+        catalog_evidence: Some(evidence.clone()),
         consumed: Some((evidence, candidate)),
         refusal: None,
         old_input: Some(old_input),
@@ -1337,6 +1343,7 @@ async fn cold_boot_of(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Adoption(format!("{error:?}"))),
             reason: "cold",
             old_build: record.old_build.into(),
@@ -1373,6 +1380,7 @@ async fn cold_boot_of(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Plan(plan.report.clone())),
             reason: "cold",
             old_build: record.old_build.into(),
@@ -1459,6 +1467,7 @@ async fn cold_boot_of(
         boundary_applied: evidence
             .as_ref()
             .is_some_and(|(evidence, consumed)| evidence.boundary && *consumed),
+        catalog_evidence: evidence.as_ref().map(|(evidence, _)| evidence.clone()),
         consumed: None,
         refusal: None,
         reason: "cold",
@@ -1549,122 +1558,6 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         "nothing more reached the model"
     );
     assert!(rig.children().is_empty(), "{:?}", rig.children());
-}
-
-// Given: a chat whose last step called a host tool that was held for approval when a clean stop
-// began, and whose approval was answered during the stop, so that the call completed on the host
-// and the run parked at the safe point with every result recorded while its SDK session never
-// received them; the stop is sealed and a new process cold-boots from it
-// When: the run is activated and goes on to its next request
-// Then: it is the completed-batch case of that cold restart: the run ends before anything is sent
-// or launched, its reason (which a parent's model reads) carries what to do and no boundary
-// text, the user is told by one diagnostic which cold restart (its boundary and run) the case was
-// found for, and no stored call was dispatched again (the bus was followed from before activation
-// without losing an event).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cold_boot_of_a_completed_batch_is_reported_by_diagnostic_and_dispatches_nothing() {
-    let mut registry = None;
-    let rig = Rig::start_with(gate_on_read(&mut registry))
-        .await
-        .with_storage();
-    let registry = registry.unwrap();
-    let mut events = rig.bus.subscribe();
-    let run = rig
-        .runtime
-        .delegate_chat(
-            THREAD,
-            runtime::Role::Worker,
-            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
-            run_config(),
-        )
-        .unwrap();
-    until_approval(&mut events).await;
-    let original = rig.mock.requests().last().unwrap().clone();
-    let sent_before = rig.mock.requests().len();
-    assert_eq!(rig.executed.count(), 0);
-    let answer = || {
-        let pending = registry.list_pending(None, 1).pop().unwrap();
-        registry
-            .resolve(
-                &pending.id,
-                pending.revision,
-                sandbox::approval::ApprovalDecision::Approve,
-                sandbox::approval::ApprovalProvenance::DESKTOP,
-            )
-            .unwrap();
-    };
-    let mut restarted =
-        cold_boot_of(rig, run, original, Value::Null, Cold::default(), answer).await;
-    let rig = &restarted.rig;
-    let copy = rig.copy_of(run).expect("the run has a copy");
-    let stored: Vec<String> = binding_of(&copy)["pending"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|id| id.as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(stored.len(), 1, "the batch was open when the SDK stopped");
-    assert_eq!(binding_of(&copy)["sdk"], Value::Null);
-    assert_eq!(
-        rig.executed.count(),
-        1,
-        "the call completed before the stop"
-    );
-    until_phase(&mut restarted.events, run, AgentRunPhase::Error).await;
-
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event was lost");
-    let reason = error_reason(&seen);
-    for needle in [
-        "Start a new run or thread to continue",
-        "finished on the host",
-        "Recovery:",
-        "cannot be resumed",
-    ] {
-        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
-    }
-    assert!(!reason.contains("boundary"), "{reason:?}");
-    let diagnostics: Vec<_> = seen
-        .iter()
-        .filter_map(|event| match &event.kind {
-            event_bus::EventKind::Diagnostic(d) if d.source == "providers.claude_agent_sdk" => {
-                Some(d)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].run_id, Some(run.to_string()));
-    assert!(
-        diagnostics[0].detail.contains(&format!(
-            " of {run} (cold): the completed tool batch was not returned to the session"
-        )),
-        "{:?}",
-        diagnostics[0].detail
-    );
-    assert!(
-        !reason.contains(&diagnostics[0].detail),
-        "the diagnostic is not in the reason"
-    );
-    for event in &seen {
-        if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) =
-            &event.kind
-        {
-            assert!(!stored.contains(call_id), "{call_id} was dispatched again");
-        }
-    }
-    restarted.rig.settle().await;
-    assert_eq!(
-        restarted.rig.mock.requests().len(),
-        sent_before,
-        "nothing reached the model"
-    );
-    assert_eq!(
-        restarted.rig.executed.count(),
-        1,
-        "the call was not run again"
-    );
-    assert!(restarted.rig.children().is_empty());
 }
 
 async fn until_waiting_with(events: &mut event_bus::EventReceiver, run: RunId, needle: &str) {
@@ -3904,6 +3797,20 @@ async fn planned_of(
     forged: Option<&dyn Fn(&Rig)>,
     opts: Planned,
 ) -> Restarted {
+    planned_of_with(rig, run, children, original, forged, opts, || {}).await
+}
+
+/// [`planned_of`] with `during_quiesce` run between the request to quiesce and the wait for it:
+/// an approval a call is held on can be answered there, so the call finishes before the stop.
+async fn planned_of_with(
+    rig: Rig,
+    run: RunId,
+    children: &[RunId],
+    original: Recorded,
+    forged: Option<&dyn Fn(&Rig)>,
+    opts: Planned,
+    during_quiesce: impl FnOnce(),
+) -> Restarted {
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -3930,6 +3837,7 @@ async fn planned_of(
         })
         .collect();
     rig.runtime.begin_planned_restart_quiesce(&recipes).unwrap();
+    during_quiesce();
     rig.runtime.wait_quiesced().await.unwrap();
     let fence = rig.runtime.fence_dispatch_restart().await.unwrap();
     let gate = HostRestartGate::default();
@@ -4020,6 +3928,7 @@ async fn planned_of(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Adoption(format!("{error:?}"))),
             reason: "planned",
             old_build,
@@ -4125,6 +4034,7 @@ async fn planned_of(
             binding_before,
             boundary_applied: false,
             consumed: None,
+            catalog_evidence: None,
             refusal: Some(Refusal::Plan(plan.report.clone())),
             reason: "planned",
             old_build,
@@ -4187,6 +4097,10 @@ async fn planned_of(
         session_before,
         binding_before,
         boundary_applied,
+        catalog_evidence: opts
+            .consume_evidence
+            .then(|| evidences.first().map(|(evidence, _)| evidence.clone()))
+            .flatten(),
         consumed: None,
         refusal: None,
         reason: "planned",

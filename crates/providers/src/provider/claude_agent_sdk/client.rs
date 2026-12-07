@@ -239,6 +239,7 @@ impl ClaudeAgentSdkClient {
             after: &after,
             open_batch,
             seal: facts.seal,
+            completed: facts.completed.map(|(calls, _)| calls),
             restart_copy: facts.restart_copy,
             restart: facts.restart,
             provenance: facts.provenance,
@@ -273,6 +274,10 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => Some(fact),
             _ => None,
         });
+        let completed = boundary.facts().iter().find_map(|fact| match fact {
+            BoundaryFact::CompletedBatch { calls, .. } => Some(calls.as_slice()),
+            _ => None,
+        });
         let step = self.step_of(request, run_id, generation, None);
         if step.system.trim().is_empty() {
             return Ok(None);
@@ -294,6 +299,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             &convert::digest(&[&step.system]),
             &convert::catalog_digest(&step.tools),
             restart,
+            completed,
         )
     }
 
@@ -475,8 +481,12 @@ struct SummaryFacts<'a> {
     member: Option<&'a str>,
     /// The calls of the wait the run was sealed on, for a restart's summary.
     seal: Option<&'a [String]>,
-    /// A restart with no seal: the run's record is judged for a missing copy or another writer's
-    /// version (the only things beside a sealed wait a restart's summary replaces).
+    /// The calls of the tool batch a restarted run stopped after, finished on the host and never
+    /// returned to the SDK session (U3), and the safe point it stopped at.
+    completed: Option<(&'a [String], crate::sdk_boundary::StopPoint)>,
+    /// A restart with no seal and no batch: the run's record is judged for a missing copy or
+    /// another writer's version (the only things beside a sealed wait or a completed batch a
+    /// restart's summary replaces).
     restart_copy: bool,
     restart: Option<&'a crate::sdk_boundary::RestartFact>,
     provenance: hub::Provenance,
@@ -484,11 +494,15 @@ struct SummaryFacts<'a> {
 
 impl<'a> SummaryFacts<'a> {
     fn of(boundary: &'a SdkBoundary) -> Result<Self, ProviderError> {
-        let (mut checkpoint, mut seal, mut restart, mut member) = (None, None, None, None);
+        let (mut checkpoint, mut seal, mut restart, mut member, mut completed) =
+            (None, None, None, None, None);
         for fact in boundary.facts() {
             match fact {
                 BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
                 BoundaryFact::Seal { calls } if !calls.is_empty() => seal = Some(calls.as_slice()),
+                BoundaryFact::CompletedBatch { calls, stopped_at } => {
+                    completed = Some((calls.as_slice(), *stopped_at));
+                }
                 BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => restart = Some(fact),
                 BoundaryFact::Member { to } => member = Some(to.as_str()),
                 BoundaryFact::Seal { .. } => {
@@ -506,7 +520,12 @@ impl<'a> SummaryFacts<'a> {
                 "a sealed tool wait is summarized only at the restart that found it",
             ));
         }
-        if member.is_some() && (restart.is_some() || seal.is_some()) {
+        if completed.is_some() && restart.is_none() {
+            return Err(unavailable(
+                "a completed tool batch is summarized only at the restart that found it",
+            ));
+        }
+        if member.is_some() && (restart.is_some() || seal.is_some() || completed.is_some()) {
             return Err(unavailable(
                 "a role-chain member switch is summarized only with its compaction, not with a restart in this build",
             ));
@@ -515,7 +534,8 @@ impl<'a> SummaryFacts<'a> {
             checkpoint,
             member,
             seal,
-            restart_copy: restart.is_some() && seal.is_none(),
+            completed,
+            restart_copy: restart.is_some() && seal.is_none() && completed.is_none(),
             restart,
             provenance: hub::Provenance {
                 reasons: boundary
@@ -525,7 +545,7 @@ impl<'a> SummaryFacts<'a> {
                     .collect(),
                 old_build: restart.and_then(|fact| fact.old_build.clone()),
                 new_build: restart.and_then(|fact| fact.new_build.clone()),
-                finding: None,
+                finding: completed.map(|(_, stop)| format!("completed_batch:{}", stop.as_str())),
                 old_catalog: None,
                 new_catalog: None,
             },
@@ -1863,6 +1883,9 @@ struct Summary<'a> {
     /// The calls of the tool wait a restarted run was sealed on: the record is then the stopped
     /// session's, with those calls unanswered and every result held by the host.
     seal: Option<&'a [String]>,
+    /// The calls of the completed tool batch a restarted run stopped after: the record is then the
+    /// stopped session's, with exactly those calls unanswered and every result held by the host.
+    completed: Option<&'a [String]>,
     /// The record is a restart's: judged for a missing copy or another writer's version, which
     /// is what this boundary replaces.
     restart_copy: bool,
@@ -1909,6 +1932,7 @@ async fn stage(
     let before = summary.as_ref().map(|summary| summary.before);
     let seal = summary.as_ref().and_then(|summary| summary.seal);
     let restart_copy = summary.as_ref().is_some_and(|summary| summary.restart_copy);
+    let completed = summary.as_ref().and_then(|summary| summary.completed);
     let restart = summary.as_ref().and_then(|summary| summary.restart);
     let mut provenance = summary
         .as_ref()
@@ -1947,7 +1971,7 @@ async fn stage(
                 )));
             }
             if let Some(summary) = &summary
-                && (summary.seal.is_some() || summary.restart_copy)
+                && (summary.seal.is_some() || summary.completed.is_some() || summary.restart_copy)
             {
                 // A restart's summary replaces the record of a session that is gone. A live
                 // session of the run is not that record, and nothing is stopped for it.
@@ -2049,7 +2073,7 @@ async fn stage(
                 match intent::settle(run_dir, binding, proc, &purpose) {
                     Err(refusal) => return Err(intent_error(step, &refusal)),
                     Ok(intent::Settled::Held(mut intent)) => {
-                        if seal.is_some() || restart_copy {
+                        if seal.is_some() || completed.is_some() || restart_copy {
                             // The record of an unfinished boundary of this run is not the
                             // evidence of a restart's summary, and is left as it is.
                             return Err(intent_error(
@@ -2110,13 +2134,16 @@ async fn stage(
                         before,
                         &system_digest,
                         &catalog_digest,
-                        Replaces::of(seal, restart_copy),
+                        Replaces::of(seal, completed, restart_copy),
                         restart,
                     )?;
                     replaced.session_id = id;
                     replaced.catalog_digest = digest;
                     if let Some(finding) = &finding {
-                        provenance.finding = Some(describe_finding(finding));
+                        // The stop point a completed batch was found at is already recorded.
+                        if provenance.finding.is_none() {
+                            provenance.finding = Some(describe_finding(finding));
+                        }
                     }
                     if finding.is_some() || sealed_catalog {
                         let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
@@ -2227,16 +2254,19 @@ enum Replaces<'a> {
     Resumable,
     /// The stopped session of a sealed tool wait, with these calls.
     SealedWait(&'a [String]),
+    /// The stopped session of a tool batch that finished on the host, with these calls.
+    CompletedBatch(&'a [String]),
     /// A restart's record whose transcript copy is missing or was written by another version.
     UnreadableCopy,
 }
 
 impl<'a> Replaces<'a> {
-    fn of(seal: Option<&'a [String]>, restart_copy: bool) -> Self {
-        match (seal, restart_copy) {
-            (Some(calls), _) => Self::SealedWait(calls),
-            (None, true) => Self::UnreadableCopy,
-            (None, false) => Self::Resumable,
+    fn of(seal: Option<&'a [String]>, completed: Option<&'a [String]>, restart_copy: bool) -> Self {
+        match (seal, completed, restart_copy) {
+            (Some(calls), _, _) => Self::SealedWait(calls),
+            (None, Some(calls), _) => Self::CompletedBatch(calls),
+            (None, None, true) => Self::UnreadableCopy,
+            (None, None, false) => Self::Resumable,
         }
     }
 }
@@ -2301,7 +2331,7 @@ fn verify_record(
     };
     let seal = match replaces {
         Replaces::SealedWait(calls) => Some(calls),
-        Replaces::Resumable | Replaces::UnreadableCopy => None,
+        Replaces::Resumable | Replaces::UnreadableCopy | Replaces::CompletedBatch(_) => None,
     };
     let judged = judge_with_seal(
         step,
@@ -2332,6 +2362,23 @@ fn verify_record(
         (Replaces::UnreadableCopy, Ok(_)) => {
             return Err(unavailable(format!(
                 "{} holds a record that resumes as it stands, so a restart's summary has nothing to replace",
+                step.run_id
+            )));
+        }
+        (Replaces::CompletedBatch(calls), Err(refusal)) => {
+            let proven =
+                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+            finding = Some(
+                refusal
+                    .completed_batch_finding(&binding.pending, calls, proven)
+                    .ok_or_else(|| refused(step, refusal))?,
+            );
+            sealed_catalog = binding.catalog_digest != catalog_digest;
+            &binding.pending
+        }
+        (Replaces::CompletedBatch(_), Ok(_)) => {
+            return Err(unavailable(format!(
+                "{} holds a record that resumes as it stands, so a restart's summary of a completed tool batch has nothing to replace",
                 step.run_id
             )));
         }
@@ -2367,15 +2414,17 @@ fn verify_record(
 }
 
 /// What a restarted run's saved record is, for the host to decide before anything is staged:
-/// `Some` only for the two findings a restart's summary replaces (the copy is truly missing, or
-/// another SDK, Claude Code or Node wrote it). Every other judgement, resumable or refused, is
-/// `None` and is delivered by the request itself as before.
+/// `Some` only for the findings a restart's summary replaces (the copy is truly missing, another
+/// SDK, Claude Code or Node wrote it, or, when the host names the calls of the tool batch it
+/// stopped after (`completed`), that batch never reached the session). Every other judgement,
+/// resumable or refused, is `None` and is delivered by the request itself as before.
 fn restart_finding(
     step: &Step,
     before: &[&crate::Message],
     system_digest: &str,
     catalog_digest: &str,
     restart: Option<&crate::sdk_boundary::RestartFact>,
+    completed: Option<&[String]>,
 ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -2395,9 +2444,10 @@ fn restart_finding(
         None,
     )?;
     let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-    Ok(judged
-        .err()
-        .and_then(|refusal| refusal.restart_finding(proven)))
+    Ok(judged.err().and_then(|refusal| match completed {
+        Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, proven),
+        None => refusal.restart_finding(proven),
+    }))
 }
 
 /// The restart's consumed evidence, when it proves why the tool catalog differs: the record's
@@ -3471,6 +3521,10 @@ mod tests {
                 calls: vec!["toolu_1".into()],
             },
             BoundaryFact::Seal { calls: Vec::new() },
+            BoundaryFact::CompletedBatch {
+                calls: vec!["toolu_2".into()],
+                stopped_at: crate::sdk_boundary::StopPoint::BeforeModelRequest,
+            },
             BoundaryFact::Compaction {
                 checkpoint: "ckpt-1".into(),
             },
@@ -3497,19 +3551,33 @@ mod tests {
                 let member = has(&|f| matches!(f, BoundaryFact::Member { .. }));
                 let empty_seal =
                     has(&|f| matches!(f, BoundaryFact::Seal { calls } if calls.is_empty()));
+                let batch = has(&|f| matches!(f, BoundaryFact::CompletedBatch { .. }));
                 let expected = compaction
                     && !empty_seal
-                    && (restart || !sealed)
-                    && !(member && (restart || sealed));
+                    && (restart || (!sealed && !batch))
+                    && !(member && (restart || sealed || batch));
                 let read = SummaryFacts::of(&boundary);
                 assert_eq!(read.is_ok(), expected, "{facts:?}");
                 if let Ok(read) = read {
                     accepted += 1;
                     assert_eq!(read.checkpoint, "ckpt-1");
                     assert_eq!(read.seal.is_some(), sealed);
+                    assert_eq!(read.completed.is_some(), batch);
+                    assert_eq!(
+                        read.provenance.finding.as_deref(),
+                        batch.then_some("completed_batch:before_model_request")
+                    );
+                    assert!(!(sealed && batch), "an open wait and a finished batch");
+                    assert_eq!(read.restart_copy, restart && !sealed && !batch);
                     assert_eq!(read.member, member.then_some("m"));
                     if sealed {
                         assert_eq!(read.seal, Some(&["toolu_1".to_owned()][..]));
+                    }
+                    if batch {
+                        assert_eq!(
+                            read.completed.map(|(calls, _)| calls),
+                            Some(&["toolu_2".to_owned()][..])
+                        );
                     }
                     let kinds: Vec<String> = facts
                         .iter()
@@ -3520,7 +3588,8 @@ mod tests {
             }
         }
         // The compaction alone, the compaction with a member switch (7b), each restart with the
-        // checkpoint, and each with its sealed wait too, each read in both orders.
-        assert_eq!(accepted, 12);
+        // checkpoint, and each with its sealed wait or its finished batch too, each read in both
+        // orders.
+        assert_eq!(accepted, 16);
     }
 }

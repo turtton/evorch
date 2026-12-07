@@ -416,6 +416,30 @@ impl Refusal {
 }
 
 impl Refusal {
+    /// The finding a restart's summary replaces a record for when the host names a completed
+    /// tool batch the session never received (b2 plan, U3): exactly that candidate, whose open
+    /// calls are the host's batch in the host's order, and beside a differing tool catalog only
+    /// when the same restart proves it (`catalog_proven`).
+    pub(super) fn completed_batch_finding(
+        &self,
+        pending: &[String],
+        calls: &[String],
+        catalog_proven: bool,
+    ) -> Option<crate::sdk_boundary::Finding> {
+        let Cause::Candidate(candidate) = &self.cause else {
+            return None;
+        };
+        if pending != calls
+            || candidate.reason != Reason::CompletedBatch
+            || (candidate.catalog_changed && !catalog_proven)
+        {
+            return None;
+        }
+        Some(crate::sdk_boundary::Finding::CompletedBatch)
+    }
+}
+
+impl Refusal {
     /// Whether the record is the stopped session of a sealed tool wait whose results the host
     /// holds, which a restart's summary replaces: the seal alone, or the seal beside a differing
     /// tool catalog that the same restart proves (`catalog_proven`). The new session starts with
@@ -452,7 +476,7 @@ const RECOVER_VERSION: &str = "run it under the build and bundle that started it
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
 const RECOVER_FIRST_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. The checkpoint stays committed and no tool was run again.";
-const RECOVER_COMPLETED: &str = "no summary continuation is connected in this build.";
+const RECOVER_COMPLETED: &str = "a host summary continues it only at the restart that found it.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
     Refusal {
@@ -2342,6 +2366,64 @@ mod tests {
         }
     }
 
+    // Given: the completed-batch candidate, with and without a differing catalog, and the calls
+    // the record holds open against the calls the host names
+    // When: the finding a restart that names its batch replaces the record for is read
+    // Then: only the candidate whose open calls are exactly the host's, in its order, is one, and a
+    // catalog difference only when the restart proves it; no other cause is
+    #[test]
+    fn a_finished_batch_is_a_finding_only_for_the_calls_the_host_names_in_order() {
+        use crate::sdk_boundary::Finding;
+        let refusal = |cause| refuse(cause, "reason", RECOVER_COMPLETED);
+        let with = |reason: Reason, catalog_changed| {
+            refusal(Cause::Candidate(Candidate {
+                reason,
+                catalog_changed,
+            }))
+        };
+        let calls = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let batch = calls(&["a", "b"]);
+        let batch_finding = |refusal: &Refusal, pending: &[&str], proven| {
+            refusal.completed_batch_finding(&calls(pending), &batch, proven)
+        };
+        let done = with(Reason::CompletedBatch, false);
+        assert_eq!(
+            batch_finding(&done, &["a", "b"], false),
+            Some(Finding::CompletedBatch)
+        );
+        for other in [
+            &["b", "a"][..],
+            &["a"],
+            &["a", "b", "c"],
+            &["a", "a"],
+            &["x", "y"],
+            &[],
+        ] {
+            assert_eq!(batch_finding(&done, other, true), None, "{other:?}");
+        }
+        let beside_catalog = with(Reason::CompletedBatch, true);
+        assert_eq!(batch_finding(&beside_catalog, &["a", "b"], false), None);
+        assert_eq!(
+            batch_finding(&beside_catalog, &["a", "b"], true),
+            Some(Finding::CompletedBatch)
+        );
+        for cause in [
+            Cause::OutcomeUnknown,
+            Cause::HostHistoryChanged,
+            Cause::BatchMismatch(BatchFault::ResultsReordered),
+            Cause::UnexplainedNoSdk,
+            Cause::Composite(vec![
+                Cause::AccountChanged,
+                candidate_of(Reason::CompletedBatch),
+            ]),
+        ] {
+            assert_eq!(batch_finding(&refusal(cause), &["a", "b"], true), None);
+        }
+        for reason in [Reason::CopyMissing, Reason::VersionDifference(Vec::new())] {
+            assert_eq!(batch_finding(&with(reason, false), &["a", "b"], true), None);
+        }
+    }
+
     // Given: a record whose transcript copy is truly absent, and others where the copy cannot
     // be read or listed
     // When: each is judged
@@ -3100,7 +3182,7 @@ mod tests {
         assert!(
             refusal.reason.starts_with("Start a new run or thread")
                 && refusal.reason.contains("finished on the host")
-                && refusal.recovery.contains("summary continuation"),
+                && refusal.recovery.contains("host summary"),
             "{refusal}"
         );
         // The runtime cuts a terminal reason at 500 characters, behind a wrapper of about 150: the
