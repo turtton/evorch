@@ -32,7 +32,7 @@ fn upgrading_a_v106_database_discards_positions_that_have_no_floor_and_undo_rest
     assert_eq!(count("PRAGMA user_version"), 107);
     let row = |channel: &str| {
         db.query_row(
-            "SELECT initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,unattended_batches,floor_message_id,generation,policy FROM discord_scan_state WHERE channel_id=?1",
+            "SELECT initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,floor_message_id,generation,policy FROM discord_scan_state WHERE channel_id=?1",
             [channel],
             |r| {
                 Ok((
@@ -41,24 +41,45 @@ fn upgrading_a_v106_database_discards_positions_that_have_no_floor_and_undo_rest
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
                     r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
                 ))
             },
         )
         .unwrap()
     };
-    assert_eq!(row("200"), (0, None, None, None, 1, 3, None, 4, 5));
-    assert_eq!(row("201"), (0, None, None, None, 0, 0, None, 6, 7));
+    assert_eq!(row("200"), (0, None, None, None, 1, None, 4, 5));
+    assert_eq!(row("201"), (0, None, None, None, 0, None, 6, 7));
     assert_eq!(
         count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
         1
+    );
+    // The count the rows of the earlier layout held is now the intake's own.
+    assert_eq!(
+        count(
+            "SELECT unattended_batches FROM discord_intake_attention WHERE destination_thread_id='thread-a'"
+        ),
+        3
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM discord_intake_attention"), 1);
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM pragma_table_info('discord_scan_state') WHERE name='unattended_batches'"
+        ),
+        0
     );
 
     db.execute_batch(include_str!("../../undo/undo_v107.sql"))
         .unwrap();
     assert_eq!(has_floor(), 0);
     assert_eq!(count("SELECT COUNT(*) FROM discord_scan_state"), 2);
+    assert_eq!(
+        count("SELECT MAX(unattended_batches) FROM discord_scan_state"),
+        3
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name='discord_intake_attention'"),
+        0
+    );
 }

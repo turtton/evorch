@@ -17,7 +17,7 @@ use runtime::discord_delivery::{DiscordDeliveryOutcome, DiscordHold};
 use runtime::discord_tools::DiscordToolSink;
 use serde_json::{Value, json};
 use storage::discord_notice::DISCORD_MAX_PENDING;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 use super::{HISTORY, Rig, THREAD, VIEW};
@@ -40,6 +40,9 @@ struct Feed {
     channel: &'static str,
     messages: Arc<Mutex<Vec<u64>>>,
     answer: Arc<Mutex<Answer>>,
+    /// Whether each message is written by an author of its own (the author is its ID) instead
+    /// of the one author "5".
+    authors: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Respond for Feed {
@@ -67,6 +70,14 @@ impl Respond for Feed {
         let limit = number("limit").unwrap_or(50) as usize;
         let mut all = self.messages.lock().unwrap().clone();
         all.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
+        let distinct = self.authors.load(Ordering::SeqCst);
+        let author = |id: u64| {
+            if distinct {
+                id.to_string()
+            } else {
+                "5".to_owned()
+            }
+        };
         let page: Vec<Value> = all
             .into_iter()
             .filter(|id| number("before").is_none_or(|before| *id < before))
@@ -76,7 +87,7 @@ impl Respond for Feed {
                 json!({
                     "id": id.to_string(),
                     "channel_id": self.channel,
-                    "author": {"id": "5"},
+                    "author": {"id": author(id)},
                     "type": 0,
                     "content": format!("{} #{id}", super::BODY),
                     "timestamp": "2026-01-02T03:04:05.000000+00:00",
@@ -106,6 +117,8 @@ struct Sources {
     a: Feed,
     b: Feed,
     c: Feed,
+    /// Whether the bindings hold a role rule, so that an author's roles are looked up.
+    roles: std::sync::atomic::AtomicBool,
 }
 
 fn id(text: &str) -> DiscordId {
@@ -126,6 +139,7 @@ impl Sources {
                 },
                 messages: Arc::default(),
                 answer: Arc::new(Mutex::new(Answer::Messages)),
+                authors: Arc::default(),
             };
             Mock::given(method("GET"))
                 .and(path(format!("/api/v10/channels/{channel}/messages")))
@@ -150,7 +164,13 @@ impl Sources {
         let c = feeds.pop().unwrap();
         let b = feeds.pop().unwrap();
         let a = feeds.pop().unwrap();
-        let sources = Self { rig, a, b, c };
+        let sources = Self {
+            rig,
+            a,
+            b,
+            c,
+            roles: std::sync::atomic::AtomicBool::new(false),
+        };
         sources.configure(&["a", "b", "c"]);
         sources
     }
@@ -171,7 +191,17 @@ impl Sources {
             content_disclosure_confirmed: true,
             auto_reply: false,
             users: BTreeMap::new(),
-            roles: BTreeMap::new(),
+            roles: if self.roles.load(Ordering::SeqCst) {
+                BTreeMap::from([(
+                    id("500"),
+                    config::DiscordRule {
+                        visibility: config::DiscordVisibility::Blocked,
+                        ..Default::default()
+                    },
+                )])
+            } else {
+                BTreeMap::new()
+            },
         }
     }
 
@@ -371,6 +401,13 @@ async fn a_source_that_comes_and_goes_leaves_the_others_position_notices_and_gen
                     policy: l.resolved.policy.get(),
                 })
                 .collect(),
+            s.rig
+                .host
+                .live()
+                .iter()
+                .map(|l| l.resolved.issued_through)
+                .max()
+                .unwrap_or(0),
         )
         .unwrap();
     assert_eq!(
@@ -704,4 +741,135 @@ async fn files_of_the_earlier_layout_close_discord_with_a_way_out_and_recovery_n
         OLD_FLOORS,
         "the old floors file is not read and not rewritten"
     );
+}
+
+impl Sources {
+    /// Every member of the two guilds is found, holding no role, except those named in
+    /// `denied`, which the mock answers `403`.
+    async fn members(&self, denied: &[&str]) {
+        for author in denied {
+            Mock::given(method("GET"))
+                .and(path_regex(format!(
+                    "^/api/v10/guilds/10[01]/members/{author}$"
+                )))
+                .respond_with(
+                    ResponseTemplate::new(403)
+                        .set_body_json(json!({"code": 50013, "message": "Missing Permissions"})),
+                )
+                .with_priority(1)
+                .mount(&self.rig.server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/v10/guilds/10[01]/members/[0-9]+$"))
+            .respond_with(|request: &Request| {
+                let user = request.url.path().rsplit('/').next().unwrap().to_owned();
+                ResponseTemplate::new(200).set_body_json(json!({"roles": [], "user": {"id": user}}))
+            })
+            .with_priority(5)
+            .mount(&self.rig.server)
+            .await;
+    }
+
+    async fn member_requests(&self) -> usize {
+        self.rig
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.method.as_str() == "GET"
+                    && r.url.path().contains("/members/")
+                    && !r.url.path().ends_with("/members/300")
+            })
+            .count()
+    }
+}
+
+// Given: two sources whose authors all need a role check, the first with a page of 80 authors
+//        and the second with 60: the tick's lookups cover the first and not the second
+// When: the tick runs with the first source first, and then with the second one first
+// Then: the second source's page is not committed and judged as unresolved: no notice is lost
+//       and nothing is said to be incomplete, its position is where it was, and the next tick
+//       reads the same page again and delivers every notice
+#[tokio::test]
+async fn a_page_the_ticks_member_lookups_cannot_cover_waits_for_the_next_tick_and_loses_nothing() {
+    let s = Sources::new().await;
+    s.roles.store(true, Ordering::SeqCst);
+    s.members(&[]).await;
+    s.configure(&["a", "c"]);
+    s.a.authors.store(true, Ordering::SeqCst);
+    s.c.authors.store(true, Ordering::SeqCst);
+    s.baselines(&["a", "c"]).await;
+    s.a.push(2000..2080);
+    s.c.push(3000..3060);
+    let c_before = s.scan("210").unwrap();
+
+    s.rig.host.rotate_to(0);
+    s.rig.host.tick().await;
+    assert_eq!(
+        s.member_requests().await,
+        100,
+        "the first source took 80 of the 100 and the second found its page did not fit"
+    );
+    assert_eq!(s.state().pending, 80);
+    assert_eq!(
+        s.scan("210").unwrap(),
+        c_before,
+        "the second source's position did not move past a page nobody judged"
+    );
+    assert!(!s.scan("210").unwrap().sync_incomplete);
+
+    // The sources swap places: now the second one has the whole tick's lookups.
+    s.rig.host.rotate_to(1);
+    s.rig.host.tick().await;
+    assert_eq!(
+        s.state().pending,
+        140,
+        "every author of both pages was judged"
+    );
+    assert!(!s.state().sync_incomplete, "nothing was left out");
+}
+
+// Given: a source whose author the mock refuses to look up (403) and one that is rate limited
+// When: the pages are scanned
+// Then: the refused author's message is left out and the source says its sync is incomplete in
+//       the same commit that moves the position, while a limit leaves the position and notices
+//       alone for the next tick and holds the route
+#[tokio::test]
+async fn an_author_who_cannot_be_checked_marks_the_sync_incomplete_and_a_limit_waits() {
+    let s = Sources::new().await;
+    s.roles.store(true, Ordering::SeqCst);
+    s.members(&["2001"]).await;
+    s.configure(&["a"]);
+    s.a.authors.store(true, Ordering::SeqCst);
+    s.baselines(&["a"]).await;
+    s.a.push([2000, 2001, 2002]);
+    s.rig.host.tick().await;
+    assert_eq!(
+        s.state().pending,
+        2,
+        "the refused author's message is not delivered"
+    );
+    assert!(s.scan("200").unwrap().sync_incomplete);
+
+    // A route limit on the member lookup keeps the page, not the notices of earlier ones.
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/api/v10/guilds/100/members/2013$"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "30")
+                .set_body_json(
+                    json!({"message": "slow down", "retry_after": 30.0, "global": false}),
+                ),
+        )
+        .with_priority(1)
+        .mount(&s.rig.server)
+        .await;
+    let cursor = s.scan("200").unwrap().cursor;
+    s.a.push([2010, 2013]);
+    s.rig.host.tick().await;
+    assert_eq!(s.scan("200").unwrap().cursor, cursor, "the page waits");
+    assert_eq!(s.state().pending, 2);
 }

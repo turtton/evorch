@@ -14,8 +14,9 @@ use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
 const LATEST_SCHEMA: u32 = 107;
 
-const EXPECTED_TABLES: [&str; 147] = [
+const EXPECTED_TABLES: [&str; 148] = [
     "discord_scan_state",
+    "discord_intake_attention",
     "discord_notices",
     "discord_reply_attempts",
     "discord_reply_pause",

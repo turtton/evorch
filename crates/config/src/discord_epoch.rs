@@ -277,6 +277,12 @@ impl DiscordEpochLedger {
         self.last_generation < generation || self.last_policy_version < policy
     }
 
+    /// The highest connection generation this ledger has issued. A source registered after
+    /// this was read is issued a generation above it.
+    pub const fn issued_through(&self) -> u64 {
+        self.last_generation
+    }
+
     pub const fn recovered_floor(&self) -> u64 {
         self.recovered_floor
     }

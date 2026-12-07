@@ -4,6 +4,8 @@ use storage::{Storage, StorageConfig, StorageError, StorageHandle};
 
 const CHANNEL: &str = "200";
 const THREAD: &str = "thread-intake";
+/// A ledger that has issued every generation the tests use.
+const TOP: u64 = 100;
 
 struct Db {
     _dir: tempfile::TempDir,
@@ -51,6 +53,7 @@ fn commit(
         policy,
         notices: ids.iter().map(|id| input(id)).collect(),
         progress,
+        undecided: false,
     }
 }
 
@@ -181,9 +184,12 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "scan_upper_message_id",
             "scan_before_message_id",
             "sync_incomplete",
-            "unattended_batches",
             "floor_message_id"
         ]
+    );
+    assert_eq!(
+        columns("discord_intake_attention"),
+        ["destination_thread_id", "unattended_batches"]
     );
 }
 
@@ -358,7 +364,6 @@ fn a_new_connection_retires_what_was_pending_and_the_old_one_can_never_come_back
     let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
     assert_eq!(state.generation, 2);
     assert_eq!(state.cursor.as_deref(), Some("300"));
-    assert_eq!(state.unattended_batches, 0);
     // A scanner that still holds generation 1 (A -> B -> A: the ledger issues 3 for the
     // second A, never 1 again) is refused and writes nothing.
     assert_eq!(
@@ -422,7 +427,7 @@ fn stale_notices_are_retired_by_connection_and_policy_and_never_claimed() {
     // Another policy version (a block rule may have hidden the author since).
     assert!(pending(&h, 3, 6).is_empty());
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6))
+        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6), TOP)
             .unwrap(),
         1
     );
@@ -430,13 +435,13 @@ fn stale_notices_are_retired_by_connection_and_policy_and_never_claimed() {
     h.commit_discord_page(commit(3, 6, &["11"], complete("11")))
         .unwrap();
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6))
+        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6), TOP)
             .unwrap(),
         0
     );
     // An older connection is retired for a newer current one.
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), current(4, 9))
+        h.obsolete_stale_discord_notices(THREAD.into(), current(4, 9), TOP)
             .unwrap(),
         1
     );
@@ -553,7 +558,7 @@ fn adoption_refuses_another_connection_policy_destination_or_obsolete_notice() {
     let mut elsewhere = notices.clone();
     elsewhere[0].channel_id = "999".into();
     refused(claim(elsewhere));
-    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 5))
+    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 5), TOP)
         .unwrap();
     refused(claim(notices));
     assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
@@ -624,7 +629,7 @@ fn pending_destinations_list_only_threads_with_pending_notices() {
             .unwrap()
             .is_empty()
     );
-    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 1))
+    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 1), TOP)
         .unwrap();
     assert!(
         h.pending_discord_destinations(String::new())
@@ -765,7 +770,7 @@ fn a_notice_only_stays_with_the_sources_the_host_still_names() {
         .unwrap();
     // The host no longer names the second source: its notice is retired, the first's is kept.
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), vec![epoch(CHANNEL, 1, 1)])
+        h.obsolete_stale_discord_notices(THREAD.into(), vec![epoch(CHANNEL, 1, 1)], TOP)
             .unwrap(),
         1
     );
@@ -776,7 +781,8 @@ fn a_notice_only_stays_with_the_sources_the_host_still_names() {
     assert_eq!(
         h.obsolete_stale_discord_notices(
             THREAD.into(),
-            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3)]
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3)],
+            TOP,
         )
         .unwrap(),
         1
@@ -787,7 +793,7 @@ fn a_notice_only_stays_with_the_sources_the_host_still_names() {
     );
     // Nothing named, nothing stays.
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), vec![])
+        h.obsolete_stale_discord_notices(THREAD.into(), vec![], TOP)
             .unwrap(),
         1
     );
@@ -1239,7 +1245,7 @@ fn a_failure_before_or_after_either_commit_loses_and_doubles_nothing_across_a_re
         // budget change stays.
         db.sql()
             .execute_batch(
-                "CREATE TRIGGER fail_adopt BEFORE UPDATE OF unattended_batches ON discord_scan_state
+                "CREATE TRIGGER fail_adopt BEFORE INSERT ON discord_intake_attention
                  BEGIN SELECT RAISE(ABORT,'injected'); END;",
             )
             .unwrap();
@@ -1285,4 +1291,171 @@ fn a_failure_before_or_after_either_commit_loses_and_doubles_nothing_across_a_re
             .unattended_batches,
         1
     );
+}
+
+// Given: a list of the host's sources drawn before a newer connection of a source, a source
+//        registered since, and a notice of a source the host dropped all reached storage
+// When: the stale list retires what it does not name
+// Then: only the dropped source's notice and what is older than the list's own entry go; the
+//       newer connection and the newcomer keep their pending notices
+#[test]
+fn a_list_drawn_before_a_newer_commit_never_retires_what_the_commit_wrote() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    // The list: CHANNEL at connection 1 and policy 1, and the host had issued up to 1.
+    source_baseline(&h, CHANNEL, 1, "100");
+    h.commit_discord_page(commit(1, 1, &["110"], complete("110")))
+        .unwrap();
+    let list = vec![epoch(CHANNEL, 1, 1)];
+    // A source the host dropped before the list was drawn: below what it had issued.
+    source_baseline(&h, "190", 1, "1");
+    h.commit_discord_page(commit_to("190", 1, 1, &["12"], complete("12")))
+        .unwrap();
+
+    // After the list was drawn: CHANNEL is connected again (2) and then its policy moves, and a
+    // new source is registered (2 is above what the list's host had issued).
+    source_baseline(&h, CHANNEL, 2, "200");
+    h.commit_discord_page(commit(2, 2, &["210"], complete("210")))
+        .unwrap();
+    h.commit_discord_page(commit(2, 3, &["211"], complete("211")))
+        .unwrap();
+    source_baseline(&h, OTHER, 3, "300");
+    h.commit_discord_page(commit_to(OTHER, 3, 3, &["310"], complete("310")))
+        .unwrap();
+
+    // The stale list retires only the dropped source's notice (generation 1 of "190"): its
+    // own entry for CHANNEL is older than what was committed, and 3 is above its horizon of 1.
+    assert_eq!(
+        h.obsolete_stale_discord_notices(THREAD.into(), list.clone(), 1)
+            .unwrap(),
+        1
+    );
+    let fresh = vec![epoch(CHANNEL, 2, 3), epoch(OTHER, 3, 3)];
+    let kept: Vec<_> = notices_of(&h, fresh, 10)
+        .into_iter()
+        .map(|n| (n.channel_id, n.message_id))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (CHANNEL.to_owned(), "211".to_owned()),
+            (OTHER.to_owned(), "310".to_owned())
+        ]
+    );
+    assert_eq!(
+        h.obsolete_stale_discord_notices(THREAD.into(), list, 1)
+            .unwrap(),
+        0,
+        "nothing the list names or that is newer than it is touched again"
+    );
+}
+
+// Given: two intakes, the first paused by the unattended limit, and a source of the first
+//        given to the second (the row moves with its channel)
+// When: the second adopts and the first's other sources come and go
+// Then: the count stays with the intake that adopted: the second does not inherit the first's
+//       pause, the first does not lose it, and only the owner's act resets either
+#[test]
+fn the_unattended_count_belongs_to_its_intake_and_no_reassigned_source_carries_it() {
+    const SECOND_THREAD: &str = "thread-second";
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "1");
+    source_baseline(&h, OTHER, 2, "1");
+    for (next, _) in (10_u64..).zip(0..DISCORD_MAX_UNATTENDED_BATCHES) {
+        let id = next.to_string();
+        h.commit_discord_page(commit(1, 1, &[&id], complete(&id)))
+            .unwrap();
+        let batch = claim(notices_of(
+            &h,
+            vec![epoch(CHANNEL, 1, 1)],
+            DISCORD_CLAIM_MAX,
+        ));
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 6)
+            .unwrap();
+    }
+    assert!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .paused()
+    );
+
+    // OTHER is given to another intake: a new connection of the same channel there.
+    h.commit_discord_page(DiscordPageCommit {
+        destination_thread_id: SECOND_THREAD.into(),
+        ..commit_to(
+            OTHER,
+            5,
+            5,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("50".into()),
+                recovered_floor: 0,
+            },
+        )
+    })
+    .unwrap();
+    let second = h
+        .discord_delivery_state(SECOND_THREAD.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.unattended_batches, 0, "the new intake starts clean");
+    assert!(!second.paused());
+    let first = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert!(first.paused(), "the first keeps what it adopted");
+    assert_eq!(first.unattended_batches, DISCORD_MAX_UNATTENDED_BATCHES);
+
+    // The first loses its only remaining source and gets a new one: still paused, since the
+    // count was never on a source.
+    h.commit_discord_page(commit_to(
+        "202",
+        6,
+        6,
+        &[],
+        DiscordPageProgress::Baseline {
+            latest: Some("1".into()),
+            recovered_floor: 0,
+        },
+    ))
+    .unwrap();
+    h.commit_discord_page(DiscordPageCommit {
+        destination_thread_id: SECOND_THREAD.into(),
+        ..commit_to(
+            CHANNEL,
+            7,
+            7,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("1".into()),
+                recovered_floor: 0,
+            },
+        )
+    })
+    .unwrap();
+    assert!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .paused()
+    );
+    assert!(
+        !h.discord_delivery_state(SECOND_THREAD.into())
+            .unwrap()
+            .unwrap()
+            .paused()
+    );
+
+    // Only the owner's act on the intake lifts it, and only that intake's.
+    assert!(h.reset_discord_attention(THREAD.into()).unwrap());
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .unattended_batches,
+        0
+    );
+    assert!(!h.reset_discord_attention(THREAD.into()).unwrap());
 }

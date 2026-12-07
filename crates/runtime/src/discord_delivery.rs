@@ -136,6 +136,20 @@ impl AgentRuntime {
         progress: DiscordPageProgress,
     ) -> Result<DiscordPageOutcome, LaneError> {
         let store = self.delivery_store()?;
+        // An author that needed a role check and did not get one is left out, not judged: the
+        // position moves past the message, so the source is marked incomplete with it.
+        let undecided = messages.iter().any(|scanned| {
+            scanned.roles.is_none()
+                && scanned.message.kind == config::AuthorKind::Human
+                && binding.requires_role_resolution(&scanned.message.author)
+                && NoticeCandidate::from_detected(
+                    binding,
+                    &epochs,
+                    &scanned.message,
+                    RoleResolution::Unresolved,
+                )
+                .is_none()
+        });
         let notices = messages
             .iter()
             .filter_map(|scanned| {
@@ -158,8 +172,9 @@ impl AgentRuntime {
             policy: epochs.policy.get(),
             notices,
             progress,
+            undecided,
         })?;
-        if outcome.dropped > 0 {
+        if outcome.dropped > 0 || undecided {
             self.lane_delivery_diagnostic(None, "discord_sync_incomplete", &binding.intake_thread);
         }
         if outcome.inserted > 0 {
@@ -232,9 +247,16 @@ impl AgentRuntime {
             return Ok(DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake));
         };
         let current = source_epochs(&sources);
-        store
-            .handle
-            .obsolete_stale_discord_notices(thread.to_owned(), current.clone())?;
+        let issued_through = sources
+            .iter()
+            .map(|source| source.issued_through)
+            .max()
+            .unwrap_or(0);
+        store.handle.obsolete_stale_discord_notices(
+            thread.to_owned(),
+            current.clone(),
+            issued_through,
+        )?;
         let Some(state) = store.handle.discord_delivery_state(thread.to_owned())? else {
             return Ok(DiscordDeliveryOutcome::Empty);
         };

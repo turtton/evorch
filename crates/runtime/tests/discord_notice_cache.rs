@@ -85,6 +85,9 @@ struct Authority {
     epochs: Mutex<(u64, u64, u64)>,
     /// A second source of the same intake (the connection generation and the policy), or none.
     second: Mutex<Option<(u64, u64)>>,
+    /// The highest connection generation this authority has named so far, as a ledger would
+    /// report what it has issued.
+    issued: std::sync::atomic::AtomicU64,
     asked: watch::Sender<usize>,
 }
 
@@ -99,16 +102,24 @@ impl DiscordIntakeAuthority for Authority {
             return Vec::new();
         }
         let (_, generation, policy) = *self.epochs.lock().unwrap();
+        let second = *self.second.lock().unwrap();
+        let named = generation.max(second.map_or(0, |(g, _)| g));
+        let top = self
+            .issued
+            .fetch_max(named, std::sync::atomic::Ordering::SeqCst)
+            .max(named);
         let mut sources = vec![IntakeSource {
             channel: id(CHANNEL),
             generation: ConnectionGeneration::from_u64(generation),
             policy: PolicyVersion::from_u64(policy),
+            issued_through: top,
         }];
-        if let Some((generation, policy)) = *self.second.lock().unwrap() {
+        if let Some((generation, policy)) = second {
             sources.push(IntakeSource {
                 channel: id(SECOND),
                 generation: ConnectionGeneration::from_u64(generation),
                 policy: PolicyVersion::from_u64(policy),
+                issued_through: top,
             });
         }
         sources
@@ -220,6 +231,7 @@ threshold=0.95
         let authority = Arc::new(Authority {
             epochs: Mutex::new((1, 1, 1)),
             second: Mutex::new(None),
+            issued: std::sync::atomic::AtomicU64::new(0),
             asked: asked_tx,
         });
         runtime.declare_discord_intake(authority.clone());
@@ -1241,6 +1253,180 @@ async fn a_source_that_leaves_before_adoption_takes_its_notices_and_leaves_the_o
     );
     assert_eq!(
         w.count("SELECT COUNT(*) FROM discord_notices WHERE state='adopted' AND channel_id='200'"),
+        1
+    );
+    w.finish().await;
+}
+
+impl World {
+    /// Both sources of the intake have their baseline.
+    fn two_sources(&self) {
+        *self.authority.second.lock().unwrap() = Some((5, 5));
+        self.baseline();
+        self.second_source(
+            DiscordPageProgress::Baseline {
+                latest: Some("1000".into()),
+                recovered_floor: 0,
+            },
+            &[],
+        );
+    }
+
+    /// What a delivery of `notices` notices left in the wire: from the first request that
+    /// carries it, every request holds exactly one append of the notice sentence, as the last
+    /// message of that first request, naming `notices` notices and no message ID, channel
+    /// ID or text of the outside.
+    fn assert_one_append_of(&self, requests: &[Value], notices: usize, message_ids: &[&str]) {
+        let first = requests
+            .iter()
+            .position(Self::mentions_notice)
+            .expect("the notice must reach the provider");
+        let appended = requests[first]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        assert!(appended.contains(DISCORD_NOTICE_SENTENCE), "{appended}");
+        assert_eq!(occurrences(&requests[first], "discord:"), notices);
+        for request in requests.iter().skip(first) {
+            let messages = request["messages"].as_array().unwrap();
+            let appends = messages
+                .iter()
+                .filter(|m| m.to_string().contains(DISCORD_NOTICE_SENTENCE))
+                .count();
+            assert_eq!(appends, 1, "one append, repeated in every later prefix");
+            assert_eq!(occurrences(request, "discord:"), notices);
+        }
+        for request in requests {
+            let wire = request.to_string();
+            for message in message_ids {
+                assert!(!wire.contains(message), "a message ID reached the provider");
+            }
+            for channel in [CHANNEL, SECOND] {
+                assert!(
+                    !wire.contains(&format!("\"channel_id\":\"{channel}\"")),
+                    "a channel reached the provider"
+                );
+            }
+        }
+        // The catalog and the settings are the same on every request.
+        for request in requests {
+            assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+        }
+        assert_eq!(self.cached.len(), requests.len());
+        assert_eq!(self.cached[0], 0);
+        assert!(
+            self.cached.iter().skip(1).all(|n| *n > 0),
+            "input-derived cache must reuse every old prefix: {:?}",
+            self.cached
+        );
+    }
+}
+
+// Given: an intake of two sources, each with a new message while a tool call is running
+// When: one delivery adopts both at the tool boundary and the next ordinary turn follows
+// Then: the wire grows by one append that names two notices and nothing else changes: every
+//       request keeps the one before as an exact prefix, with the same tools, model and cache
+//       key, and the turn after the append reuses the whole prefix
+#[tokio::test]
+async fn notices_of_two_sources_are_one_tail_append_and_the_next_turn_reuses_the_prefix() {
+    let mut w = World::new().await;
+    w.two_sources();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-gate", "discord_read", ["{}"]),
+        text("handled notices"),
+    ]);
+    w.runtime
+        .send_message(w.run, "look at the channels when you can".into())
+        .unwrap();
+    w.gate.started.notified().await;
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    assert_eq!(
+        w.second_source(
+            DiscordPageProgress::Complete {
+                upper: "3001".into()
+            },
+            &["3001"]
+        ),
+        1
+    );
+    let delivery = w.drive();
+    w.wait_for_claim().await;
+    w.gate.release.notify_one();
+    assert_eq!(
+        delivery.await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 2 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice' AND text='' AND evidence_id IS NULL"),
+        2
+    );
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "new human followup".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    let requests = w.assert_wire_is_append_only();
+    assert!(requests.len() >= 3, "{}", requests.len());
+    w.assert_one_append_of(&requests, 2, &["2001", "3001"]);
+    w.finish().await;
+}
+
+// Given: the same intake, and the second source leaves while the claim of both is waiting at
+//        the boundary
+// When: the stale claim adopts nothing, the next delivery carries the first source's notice and
+//       an ordinary turn follows
+// Then: the wire holds one append naming one notice, the departed source's notice never reaches
+//       the provider, and the prefix of every earlier request is reused
+#[tokio::test]
+async fn a_delivery_after_a_source_left_appends_only_what_remains_and_the_next_turn_reuses_the_prefix()
+ {
+    let mut w = World::new().await;
+    w.two_sources();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-gate", "discord_read", ["{}"]),
+        text("handled"),
+    ]);
+    w.runtime
+        .send_message(w.run, "look at the channels".into())
+        .unwrap();
+    w.gate.started.notified().await;
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    assert_eq!(
+        w.second_source(
+            DiscordPageProgress::Complete {
+                upper: "3001".into()
+            },
+            &["3001"]
+        ),
+        1
+    );
+    let delivery = w.drive();
+    w.wait_for_claim().await;
+    *w.authority.second.lock().unwrap() = None;
+    w.gate.release.notify_one();
+    assert_eq!(
+        delivery.await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Nacked(DiscordNack::Stale)
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "new human followup".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    let requests = w.assert_wire_is_append_only();
+    w.assert_one_append_of(&requests, 1, &["2001", "3001"]);
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='obsolete' AND channel_id='201'"),
         1
     );
     w.finish().await;

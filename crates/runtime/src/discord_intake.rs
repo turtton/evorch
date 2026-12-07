@@ -32,6 +32,11 @@ pub struct IntakeSource {
     pub channel: DiscordId,
     pub generation: ConnectionGeneration,
     pub policy: PolicyVersion,
+    /// The highest connection generation the host had issued when it drew the list this
+    /// source is in; the same for every source of one list. A pending notice of a source the
+    /// list does not name is left by a dropped source only if its generation is not above
+    /// this: a source registered after the list was drawn is above it.
+    pub issued_through: u64,
 }
 
 /// Implemented by the host over the user's configuration. A run's own saved purpose is

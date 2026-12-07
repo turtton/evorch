@@ -120,6 +120,7 @@ impl Editing {
 }
 
 const CONFIG_WHERE: &str = "in the Config file";
+const DISCORD_CLOSED_RESTART: &str = "Quit evorch, delete discord-epochs.json from its Config folder and start it again. Discord then connects as new connections; what was not collected is shown as Sync incomplete.";
 const RE_ENABLE_FILE: &str = "Then turn the binding off and on again: save enabled = false, then enabled = true, in the Config file. That is your re-enable; nothing else lifts a stop. See docs/discord.md.";
 const RE_ENABLE_FORM: &str =
     "Then press Resume replies; that is your re-enable, and nothing else lifts a stop.";
@@ -452,21 +453,21 @@ pub(super) fn card(
             } else {
                 format!("Add a [discord.bindings.<name>] block {CONFIG_WHERE} (docs/discord.md §4). A binding whose project_root does not resolve to a registered project’s root is not shown here.")
             })),
-        DiscordBindingStatus::Unobserved { reason } => one(Block::new(
-            Tone::Warn,
-            "The Discord status is not available",
-        )
-        .line(match reason {
-            DiscordObservationFailure::DiscordUnavailable => {
-                "This core runs without its Discord connection (its epoch ledger cannot be read)."
-            }
-            DiscordObservationFailure::SettingsUnreadable => {
-                "The user configuration cannot be read, so no binding is judged."
-            }
-            DiscordObservationFailure::StateUnreadable => {
-                "The workspace or the database cannot be read."
-            }
-        })),
+        DiscordBindingStatus::Unobserved { reason } => {
+            let block = Block::new(Tone::Warn, "The Discord status is not available");
+            one(match reason {
+                DiscordObservationFailure::DiscordUnavailable => block
+                    .line("Discord is closed on this core: its saved connection state cannot be used.")
+                    .step(DISCORD_CLOSED_RESTART)
+                    .step(format!("The earlier intake thread cannot be continued. {}", thread_advice(edit))),
+                DiscordObservationFailure::SettingsUnreadable => {
+                    block.line("The user configuration cannot be read, so no binding is judged.")
+                }
+                DiscordObservationFailure::StateUnreadable => {
+                    block.line("The workspace or the database cannot be read.")
+                }
+            })
+        }
         DiscordBindingStatus::Binding(view) => {
             let mut blocks = vec![connection(view, edit)];
             blocks.extend(replies(view, edit));
@@ -667,6 +668,33 @@ mod tests {
         let (tone, text) = mark(Some(&state)).unwrap();
         assert_eq!(tone, Tone::Err);
         assert!(text.contains("Replies stopped"), "{text}");
+    }
+
+    // Given: a core whose Discord connection is closed because its saved state cannot be used
+    // When: the card is built, in the form and in the file view
+    // Then: it names the file to remove and the new intake thread the owner has to choose,
+    //       and the form view points at the form's own field
+    #[test]
+    fn a_closed_discord_connection_states_the_way_out() {
+        let state = DiscordState::Ready {
+            revision: 1,
+            status: DiscordBindingStatus::Unobserved {
+                reason: DiscordObservationFailure::DiscordUnavailable,
+            },
+        };
+        for (edit, field) in [
+            (Editing::Form, "Intake thread below"),
+            (Editing::File, "intake_thread"),
+        ] {
+            let card = card(Some(&state), edit, None);
+            let steps = &card.blocks[0].steps;
+            assert_eq!(steps.len(), 2, "{steps:?}");
+            assert!(steps[0].contains("discord-epochs.json"), "{steps:?}");
+            assert!(
+                steps[1].contains("cannot be continued") && steps[1].contains(field),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]

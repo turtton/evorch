@@ -46,6 +46,10 @@ pub struct ResolvedBinding {
     /// This source's own connection generation and policy version.
     pub generation: ConnectionGeneration,
     pub policy: PolicyVersion,
+    /// The highest connection generation the ledger had issued when this was resolved: every
+    /// source the host named or dropped before then is at or below it, and one that comes
+    /// later is above it.
+    pub issued_through: u64,
 }
 
 pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
@@ -131,6 +135,7 @@ pub fn resolve_binding(
         intake,
         generation: epochs.generation,
         policy: epochs.policy,
+        issued_through: epochs.generation.get(),
     })
 }
 
@@ -170,6 +175,11 @@ pub fn resolve_all(
             )
         })
         .collect();
+    for (_, result) in &mut resolved {
+        if let Ok(binding) = result {
+            binding.issued_through = ledger.issued_through();
+        }
+    }
     // One project has one intake: its bindings are the sources of that intake only while they
     // agree on its thread, bot and credential (the intake fingerprint names exactly that). Two
     // that reach the same canonical root with a different intake, or one parent channel named
@@ -238,6 +248,7 @@ where
                 channel: binding.channel,
                 generation: binding.generation,
                 policy: binding.policy,
+                issued_through: binding.issued_through,
             })
             .collect()
     }

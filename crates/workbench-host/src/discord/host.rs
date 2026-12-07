@@ -44,7 +44,7 @@ use workbench_protocol::namespaces::settings::{
 };
 use workspace_state::SidebarStore;
 
-use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, VerifyError};
+use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT, VerifyError};
 use super::credential::{CredentialFailure, open_keyring, resolve_token};
 use super::read::{self, Floor};
 use super::refs::IssuedRefs;
@@ -61,13 +61,15 @@ use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// History pages read per tick; the rest of a long gap is read on the next ticks.
 const PAGES_PER_TICK: usize = 5;
-/// Members looked up per source per tick while judging a page.
-const MEMBER_LOOKUPS_PER_TICK: usize = 50;
+/// Members looked up per source per tick while judging a page. A page holds at most this many
+/// authors, so a source that has the whole tick to itself can always judge a whole page.
+const MEMBER_LOOKUPS_PER_TICK: usize = PAGE_LIMIT as usize;
 /// History pages read per tick over every source of the host; sources take turns, so one
 /// source with a long gap cannot keep another from being read.
 const PAGES_PER_TICK_ALL: usize = 12;
 /// Members looked up per tick over every source of the host.
 const MEMBER_LOOKUPS_PER_TICK_ALL: usize = 100;
+const _: () = assert!(MEMBER_LOOKUPS_PER_TICK_ALL >= MEMBER_LOOKUPS_PER_TICK);
 /// Minimum gap between two tries to bring a binding's connection up.
 const CONNECT_RETRY_MS: i64 = 60_000;
 
@@ -882,28 +884,36 @@ impl DiscordHost {
                 budget.pages -= 1;
                 let step = connection.adapter.scan_page(scan).await?;
                 let mut scanned = Vec::new();
+                // A message whose author needs a role check that this tick has no room for is
+                // not judged as unresolved and passed: the page is left uncommitted and the
+                // position stays, so the next tick reads it again.
+                let mut deferred = false;
                 for message in step.page.messages {
                     let roles = if message.kind == config::AuthorKind::Human
                         && live.binding.requires_role_resolution(&message.author)
                     {
                         if !lookups.contains_key(&message.author) {
-                            let found =
-                                if lookups.len() < MEMBER_LOOKUPS_PER_TICK && budget.lookups > 0 {
-                                    budget.lookups -= 1;
-                                    match connection.adapter.member_roles(&message.author).await {
-                                        Ok(MemberRoles::Resolved(roles)) => Some(roles),
-                                        Ok(MemberRoles::NotAMember) => None,
-                                        Err(
-                                            error @ (RestError::Unauthorized
-                                            | RestError::CredentialLost),
-                                        ) => {
-                                            return Err(error);
-                                        }
-                                        Err(_) => None,
-                                    }
-                                } else {
-                                    None
-                                };
+                            if lookups.len() >= MEMBER_LOOKUPS_PER_TICK || budget.lookups == 0 {
+                                deferred = true;
+                                break;
+                            }
+                            budget.lookups -= 1;
+                            let found = match connection.adapter.member_roles(&message.author).await
+                            {
+                                Ok(MemberRoles::Resolved(roles)) => Some(roles),
+                                Ok(MemberRoles::NotAMember) => None,
+                                // These say nothing about the author: the position stays and
+                                // the error is handled like a failed page read.
+                                Err(
+                                    error @ (RestError::Unauthorized
+                                    | RestError::CredentialLost
+                                    | RestError::RateLimited { .. }
+                                    | RestError::Server(_)),
+                                ) => {
+                                    return Err(error);
+                                }
+                                Err(_) => None,
+                            };
                             lookups.insert(message.author.clone(), found);
                         }
                         lookups.get(&message.author).cloned().flatten()
@@ -911,6 +921,9 @@ impl DiscordHost {
                         Some(Vec::new())
                     };
                     scanned.push(ScannedMessage { message, roles });
+                }
+                if deferred {
+                    return Ok(());
                 }
                 let progress = if step.complete {
                     DiscordPageProgress::Complete {

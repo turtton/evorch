@@ -42,14 +42,19 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now))
     }
 
-    /// Retire the pending notices of `thread` that are not under the connection and policy
-    /// `current` names for their source.
+    /// Retire the pending notices of `thread` that are older than the connection and policy
+    /// `current` names for their source, and those of a source the host dropped (see
+    /// `repo::obsolete_stale`; `issued_through` is the host's highest issued generation when
+    /// it drew `current`).
     pub fn obsolete_stale_discord_notices(
         &self,
         thread: String,
         current: Vec<DiscordSourceEpoch>,
+        issued_through: u64,
     ) -> Result<usize, StorageError> {
-        self.lane_job(true, move |c| repo::obsolete_stale(c, &thread, &current))
+        self.lane_job(true, move |c| {
+            repo::obsolete_stale(c, &thread, &current, issued_through)
+        })
     }
 
     /// The owner acted: unattended adoption may run again. `true` when something changed.

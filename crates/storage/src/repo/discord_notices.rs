@@ -15,7 +15,7 @@ fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     )?)
 }
 
-const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,unattended_batches,floor_message_id";
+const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,floor_message_id";
 const EMPTY_FLOOR: &str = "empty";
 
 fn floor_of(text: Option<String>) -> Option<DiscordFloor> {
@@ -45,8 +45,7 @@ pub(crate) fn scan_state(
                     scan_upper: r.get(6)?,
                     scan_before: r.get(7)?,
                     sync_incomplete: r.get(8)?,
-                    unattended_batches: r.get(9)?,
-                    floor: floor_of(r.get(10)?),
+                    floor: floor_of(r.get(9)?),
                 })
             },
         )
@@ -229,7 +228,7 @@ pub(crate) fn commit_page(
             pending += 1;
         }
     }
-    if outcome.dropped > 0 {
+    if outcome.dropped > 0 || commit.undecided {
         state.sync_incomplete = true;
     }
     match &commit.progress {
@@ -275,22 +274,30 @@ pub(crate) fn mark_sync_incomplete(
 }
 
 /// Every source of `thread` taken together: what is pending under the connection and policy
-/// each is at now, the unattended count of the intake (the largest any of its rows holds,
-/// since a batch is counted on all of them) and whether any source is known to be incomplete.
+/// each is at now, the unattended count of the intake (its own row, whatever sources it has
+/// had) and whether any source is known to be incomplete.
 pub(crate) fn delivery_state(
     conn: &Connection,
     thread: &str,
 ) -> Result<Option<DiscordDeliveryState>, StorageError> {
-    let (sources, unattended, incomplete, pending): (u32, u32, bool, u64) = conn.query_row(
-        "SELECT COUNT(*),COALESCE(MAX(s.unattended_batches),0),COALESCE(MAX(s.sync_incomplete),0),
+    let (sources, incomplete, pending): (u32, bool, u64) = conn.query_row(
+        "SELECT COUNT(*),COALESCE(MAX(s.sync_incomplete),0),
                 COALESCE(SUM((SELECT COUNT(*) FROM discord_notices n WHERE n.channel_id=s.channel_id
                        AND n.generation=s.generation AND n.policy=s.policy
                        AND n.destination_thread_id=?1 AND n.state='pending')),0)
          FROM discord_scan_state s WHERE s.destination_thread_id=?1
            AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)",
         [thread],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let unattended: u32 = conn
+        .query_row(
+            "SELECT unattended_batches FROM discord_intake_attention WHERE destination_thread_id=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
     Ok((sources > 0).then_some(DiscordDeliveryState {
         pending,
         unattended_batches: unattended,
@@ -333,23 +340,32 @@ fn sources_json(sources: &[DiscordSourceEpoch]) -> String {
 }
 
 /// Retire what the connection or the policy has left behind: a notice of an older connection
-/// or policy of a source, or one of a source the host no longer names for the intake. Only the
-/// sources in `current` keep their pending notices; one source's change never retires
-/// another's. Visibility is judged at detection, so a policy that moved on may have hidden an
-/// author.
+/// or policy of a source, or one of a source the host dropped. Only what is older than what the
+/// host named is retired. `current` was drawn from the host before this runs, and a source can be
+/// registered, or scanned under a newer connection or policy, in between: its notices are not in
+/// `current` or are newer than it, and are kept. A source is taken to have been dropped, rather
+/// than registered since, only when its generation is not above `issued_through`, the highest
+/// connection generation the host had issued when it drew `current`. One source's change never
+/// retires another's. Visibility is judged at detection, so a policy that moved on may have
+/// hidden an author.
 pub(crate) fn obsolete_stale(
     conn: &Connection,
     thread: &str,
     current: &[DiscordSourceEpoch],
+    issued_through: u64,
 ) -> Result<usize, StorageError> {
     Ok(conn.execute(
         "UPDATE discord_notices SET state='obsolete'
-         WHERE destination_thread_id=?1 AND state='pending' AND NOT EXISTS (
-           SELECT 1 FROM json_each(?2) j
-           WHERE json_extract(j.value,'$.c')=discord_notices.channel_id
-             AND json_extract(j.value,'$.g')=discord_notices.generation
-             AND json_extract(j.value,'$.p')=discord_notices.policy)",
-        params![thread, sources_json(current)],
+         WHERE destination_thread_id=?1 AND state='pending' AND (
+           EXISTS (SELECT 1 FROM json_each(?2) j
+             WHERE json_extract(j.value,'$.c')=discord_notices.channel_id
+               AND (discord_notices.generation<json_extract(j.value,'$.g')
+                    OR (discord_notices.generation=json_extract(j.value,'$.g')
+                        AND discord_notices.policy<json_extract(j.value,'$.p'))))
+           OR (NOT EXISTS (SELECT 1 FROM json_each(?2) j
+                 WHERE json_extract(j.value,'$.c')=discord_notices.channel_id)
+               AND discord_notices.generation<=?3))",
+        params![thread, sources_json(current), issued_through],
     )?)
 }
 
@@ -546,8 +562,8 @@ pub(crate) fn accept(
         )?;
     }
     tx.execute(
-        "UPDATE discord_scan_state SET unattended_batches=unattended_batches+1
-         WHERE destination_thread_id=?1",
+        "INSERT INTO discord_intake_attention(destination_thread_id,unattended_batches) VALUES (?1,1)
+         ON CONFLICT(destination_thread_id) DO UPDATE SET unattended_batches=unattended_batches+1",
         params![claim.destination_thread_id],
     )?;
     tx.commit()?;
@@ -557,11 +573,17 @@ pub(crate) fn accept(
 /// The owner acted (real input, explicit resume): adoption may run again and the
 /// incomplete-sync flag of every source is acknowledged.
 pub(crate) fn reset_attention(conn: &Connection, thread: &str) -> Result<bool, StorageError> {
-    Ok(conn.execute(
-        "UPDATE discord_scan_state SET unattended_batches=0,sync_incomplete=0
-         WHERE destination_thread_id=?1 AND (unattended_batches<>0 OR sync_incomplete<>0)",
+    let tx = immediate(conn)?;
+    let counted = tx.execute(
+        "DELETE FROM discord_intake_attention WHERE destination_thread_id=?1",
         [thread],
-    )? > 0)
+    )?;
+    let flagged = tx.execute(
+        "UPDATE discord_scan_state SET sync_incomplete=0 WHERE destination_thread_id=?1 AND sync_incomplete<>0",
+        [thread],
+    )?;
+    tx.commit()?;
+    Ok(counted + flagged > 0)
 }
 
 /// Which of `ids` are adopted. After a commit whose acknowledgement was lost this tells

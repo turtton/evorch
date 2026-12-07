@@ -84,6 +84,9 @@ pub struct DiscordPageCommit {
     pub policy: u64,
     pub notices: Vec<DiscordNoticeInput>,
     pub progress: DiscordPageProgress,
+    /// A message of this page was left out because its author could not be judged: the source
+    /// is marked incomplete in the same transaction as the position moves past it.
+    pub undecided: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,7 +112,6 @@ pub struct DiscordScanState {
     pub scan_upper: Option<String>,
     pub scan_before: Option<String>,
     pub sync_incomplete: bool,
-    pub unattended_batches: u32,
     /// Where the connection began (the baseline), committed with the baseline. `None` for a
     /// source that has no baseline, and for a row of an earlier layout, whose position is gone.
     pub floor: Option<DiscordFloor>,

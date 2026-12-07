@@ -11,3 +11,15 @@ UPDATE discord_scan_state
    SET initialized=0, cursor_message_id=NULL, scan_upper_message_id=NULL, scan_before_message_id=NULL,
        sync_incomplete=1
  WHERE initialized=1 AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones);
+-- The unattended-batch count belongs to the intake, not to any source: a source that is added,
+-- removed or given to another intake must neither lift the count of one nor bring a count to
+-- another. Counts the rows of the earlier layout held (the largest any row of a thread held) move
+-- to the intake's own row.
+CREATE TABLE discord_intake_attention (
+ destination_thread_id TEXT PRIMARY KEY,
+ unattended_batches INTEGER NOT NULL CHECK(unattended_batches >= 1)
+);
+INSERT INTO discord_intake_attention(destination_thread_id, unattended_batches)
+  SELECT destination_thread_id, MAX(unattended_batches) FROM discord_scan_state
+   WHERE unattended_batches >= 1 GROUP BY destination_thread_id;
+ALTER TABLE discord_scan_state DROP COLUMN unattended_batches;
