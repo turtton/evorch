@@ -28,6 +28,9 @@ pub(crate) struct Activation {
     pub origin: RestartOrigin,
     pub old_build: Option<String>,
     pub new_build: Option<String>,
+    /// The safe point the run's saved checkpoint names, for the run this entry belongs to (the
+    /// adopted capture's own record, not the run's history).
+    pub stopped_at: Option<crate::checkpoint::CheckpointBoundary>,
 }
 
 /// The restarts this process activated runs by, until each run's first loop takes its own.
@@ -40,11 +43,20 @@ pub(crate) struct ActivatedRestarts {
 impl ActivatedRestarts {
     pub(crate) fn note(
         &mut self,
-        runs: impl IntoIterator<Item = (RunId, String)>,
+        runs: impl IntoIterator<Item = (RunId, String, Option<crate::checkpoint::CheckpointBoundary>)>,
         activation: &Activation,
     ) {
-        for (run, incarnation) in runs {
-            self.runs.insert(run, (incarnation, activation.clone()));
+        for (run, incarnation, stopped_at) in runs {
+            self.runs.insert(
+                run,
+                (
+                    incarnation,
+                    Activation {
+                        stopped_at,
+                        ..activation.clone()
+                    },
+                ),
+            );
         }
     }
 
@@ -77,6 +89,54 @@ pub(crate) fn restart_fact(
     })
 }
 
+/// The tool batch a run restarted from a safe point stopped after, when the host holds a result
+/// for every call of it and the SDK session can therefore not have received them (b2 plan, U3).
+///
+/// The safe point is the saved checkpoint's own name and only these two leave a finished batch
+/// as the last thing of the history. The name is not the evidence: the batch is the last
+/// assistant message that calls tools, and each of its calls must have a result after it. What
+/// else must hold (the record's calls are these, in this order, and the history is the one the
+/// record confirmed) is the SDK client's judgement, which refuses anything else before anything is
+/// sent. A run with no such batch (a wait that is still open, an outcome the host does not know,
+/// a turn that ended) is not this case and is left to the judgement it had.
+fn completed_batch(
+    stopped_at: crate::checkpoint::CheckpointBoundary,
+    messages: &[providers::Message],
+    no_open_wait: bool,
+) -> Option<BoundaryFact> {
+    use crate::checkpoint::CheckpointBoundary;
+    use providers::sdk_boundary::StopPoint;
+    let stopped_at = match stopped_at {
+        CheckpointBoundary::ToolsApplied => StopPoint::ToolsApplied,
+        CheckpointBoundary::BeforeModelRequest => StopPoint::BeforeModelRequest,
+        _ => return None,
+    };
+    if !no_open_wait {
+        return None;
+    }
+    let at = messages
+        .iter()
+        .rposition(|message| message.role == providers::Role::Assistant)?;
+    let calls: Vec<String> = messages[at]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            providers::ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let answered: std::collections::HashSet<&str> = messages[at + 1..]
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            providers::ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!calls.is_empty() && calls.iter().all(|call| answered.contains(call.as_str())))
+        .then_some(BoundaryFact::CompletedBatch { calls, stopped_at })
+}
+
 impl crate::agent_loop::LoopState {
     /// Declares what a restored run carries into its first request: the restart that activated
     /// it (once: a later loop of the run declares none), a seal on a tool wait, and the facts
@@ -107,9 +167,17 @@ impl crate::agent_loop::LoopState {
             .iter()
             .map(|wait| wait.tool_call_id.clone())
             .collect();
+        let completed = activation.as_ref().and_then(|activation| {
+            completed_batch(
+                activation.stopped_at?,
+                &self.context.messages,
+                self.recovery_waits.is_empty(),
+            )
+        });
         self.sdk_boundary.declare_restored(
             restart_fact(activation.as_ref(), consumed.as_ref()),
             sealed,
+            completed,
             &marks,
             checkpoint,
         );
@@ -123,6 +191,7 @@ pub(crate) struct PendingBoundary {
     id: Option<String>,
     restart: Option<BoundaryFact>,
     seal: Option<BoundaryFact>,
+    batch: Option<BoundaryFact>,
     compaction: Option<BoundaryFact>,
     member: Option<BoundaryFact>,
     live: Option<SdkBoundary>,
@@ -144,6 +213,7 @@ impl PendingBoundary {
         let slot = match &fact {
             BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => &mut self.restart,
             BoundaryFact::Seal { .. } => &mut self.seal,
+            BoundaryFact::CompletedBatch { .. } => &mut self.batch,
             BoundaryFact::Compaction { .. } => &mut self.compaction,
             BoundaryFact::Member { to } if to.is_empty() => return,
             BoundaryFact::Member { .. } => &mut self.member,
@@ -174,6 +244,7 @@ impl PendingBoundary {
         &mut self,
         restart: Option<BoundaryFact>,
         sealed_calls: Vec<String>,
+        completed: Option<BoundaryFact>,
         marks: &CacheMarks,
         checkpoint: Option<String>,
     ) {
@@ -184,6 +255,9 @@ impl PendingBoundary {
             self.declare(BoundaryFact::Seal {
                 calls: sealed_calls,
             });
+        }
+        if let Some(completed) = completed {
+            self.declare(completed);
         }
         self.declare_committed(marks, checkpoint);
     }
@@ -205,12 +279,32 @@ impl PendingBoundary {
         }
     }
 
+    /// The restart that activated the run and the tool batch it stopped after, when it carries
+    /// both and nothing else: a run restarted from a safe point whose finished batch the SDK
+    /// session never received (ADR 0048 b2 5c-U). A compaction or a member beside them is another
+    /// case with its own rules.
+    pub(crate) fn completed_restart(&self) -> Option<Vec<BoundaryFact>> {
+        match self.facts().as_slice() {
+            [
+                restart @ (BoundaryFact::Planned(_) | BoundaryFact::Cold(_)),
+                batch @ BoundaryFact::CompletedBatch { .. },
+            ] => Some(vec![restart.clone(), batch.clone()]),
+            _ => None,
+        }
+    }
+
     fn facts(&self) -> Vec<BoundaryFact> {
-        [&self.restart, &self.seal, &self.compaction, &self.member]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect()
+        [
+            &self.restart,
+            &self.seal,
+            &self.batch,
+            &self.compaction,
+            &self.member,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
     }
 
     /// The kinds currently declared, in the order a boundary lists them.
@@ -357,6 +451,7 @@ mod tests {
             origin,
             old_build: Some("old-build".into()),
             new_build: Some("new-build".into()),
+            stopped_at: None,
         };
         let planned = activation(RestartOrigin::Planned);
         let cold = activation(RestartOrigin::Cold);
@@ -394,6 +489,7 @@ mod tests {
             origin: RestartOrigin::Cold,
             old_build: None,
             new_build: None,
+            stopped_at: None,
         };
         assert_eq!(
             restart_fact(Some(&unnamed), None),
@@ -403,11 +499,11 @@ mod tests {
 
         let (a, b) = (RunId::new(1), RunId::new(2));
         let mut activated = ActivatedRestarts::default();
-        activated.note([(a, "inc-1".into())], &planned);
+        activated.note([(a, "inc-1".into(), None)], &planned);
         assert_eq!(activated.take(b, "inc-1"), None, "b was not activated");
         assert_eq!(activated.take(a, "inc-1"), Some(planned));
         assert_eq!(activated.take(a, "inc-1"), None, "handed over once");
-        activated.note([(a, "inc-1".into())], &cold);
+        activated.note([(a, "inc-1".into(), None)], &cold);
         assert_eq!(activated.take(a, "inc-2"), None, "another incarnation");
         assert_eq!(activated.take(a, "inc-1"), None, "and the entry is gone");
     }
@@ -418,7 +514,148 @@ mod tests {
     #[test]
     fn a_seal_is_declared_without_a_restart() {
         let mut pending = PendingBoundary::default();
-        pending.declare_restored(None, vec!["call-1".into()], &CacheMarks::default(), None);
+        pending.declare_restored(
+            None,
+            vec!["call-1".into()],
+            None,
+            &CacheMarks::default(),
+            None,
+        );
         assert_eq!(pending.kinds(), [BoundaryFactKind::Seal]);
+    }
+
+    fn batch_messages(calls: &[&str], results: &[&str]) -> Vec<providers::Message> {
+        use providers::{ContentBlock, Message, Role, ToolResultContent};
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "goal".into(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: calls
+                    .iter()
+                    .map(|id| ContentBlock::ToolUse {
+                        id: (*id).into(),
+                        name: "read".into(),
+                        input: serde_json::json!({"path": id}),
+                    })
+                    .collect(),
+            },
+            Message {
+                role: Role::User,
+                content: results
+                    .iter()
+                    .map(|id| ContentBlock::ToolResult {
+                        tool_call_id: (*id).into(),
+                        content: vec![ToolResultContent::Text { text: "ok".into() }],
+                        is_error: false,
+                    })
+                    .collect(),
+            },
+        ]
+    }
+
+    // Given: a history whose last assistant step called tools and has a result for every call
+    // When: the batch of a run restarted from each safe point name is read
+    // Then: only the two names that leave a finished batch name it, with the calls in the
+    // step's own order; no other name does, and nothing is read from the name alone
+    #[test]
+    fn a_completed_batch_is_named_only_for_the_two_safe_points_that_leave_one() {
+        use crate::checkpoint::CheckpointBoundary as Stop;
+        use providers::sdk_boundary::StopPoint;
+        let messages = batch_messages(&["b", "a"], &["a", "b"]);
+        for (name, stop) in [
+            (Stop::ToolsApplied, StopPoint::ToolsApplied),
+            (Stop::BeforeModelRequest, StopPoint::BeforeModelRequest),
+        ] {
+            assert_eq!(
+                completed_batch(name, &messages, true),
+                Some(BoundaryFact::CompletedBatch {
+                    calls: vec!["b".into(), "a".into()],
+                    stopped_at: stop,
+                }),
+                "{name:?}"
+            );
+        }
+        for name in [
+            Stop::ToolsWaiting,
+            Stop::TurnEnd,
+            Stop::Terminal,
+            Stop::Idle,
+        ] {
+            assert_eq!(completed_batch(name, &messages, true), None, "{name:?}");
+        }
+        assert_eq!(
+            completed_batch(Stop::ToolsApplied, &messages, false),
+            None,
+            "a wait that is still open is not a finished batch"
+        );
+    }
+
+    // Given: a safe point name that fits, and a history that is not a finished batch
+    // When: the batch is read
+    // Then: none is named: a missing result, a result for another call, a last step that called
+    // nothing, and no step at all
+    #[test]
+    fn the_safe_point_name_alone_names_no_batch() {
+        use crate::checkpoint::CheckpointBoundary::ToolsApplied;
+        let named = |messages: &[providers::Message]| completed_batch(ToolsApplied, messages, true);
+        assert!(named(&batch_messages(&["a", "b"], &["a", "b"])).is_some());
+        assert_eq!(
+            named(&batch_messages(&["a", "b"], &["a"])),
+            None,
+            "a result is missing"
+        );
+        assert_eq!(
+            named(&batch_messages(&["a", "b"], &["a", "c"])),
+            None,
+            "b has no result"
+        );
+        assert_eq!(named(&batch_messages(&["a", "b"], &[])), None, "no result");
+        assert_eq!(
+            named(&batch_messages(&[], &[])),
+            None,
+            "the step called nothing"
+        );
+        assert_eq!(named(&batch_messages(&["a"], &["a"])[..1]), None, "no step");
+    }
+
+    // Given: a restart, a finished batch and a compaction or a seal beside them
+    // When: the restart of a finished batch is asked for
+    // Then: it is exactly the restart and the batch; the facts of another case are not it
+    #[test]
+    fn only_a_restart_and_its_batch_alone_are_the_restart_of_a_finished_batch() {
+        use providers::sdk_boundary::StopPoint;
+        let batch = BoundaryFact::CompletedBatch {
+            calls: vec!["a".into()],
+            stopped_at: StopPoint::ToolsApplied,
+        };
+        let mut pending = PendingBoundary::default();
+        pending.declare(batch.clone());
+        assert_eq!(pending.completed_restart(), None, "no restart");
+        pending.declare(cold());
+        assert_eq!(
+            pending.completed_restart(),
+            Some(vec![cold(), batch.clone()])
+        );
+        assert_eq!(pending.lone_restart(), None, "the restart is not alone");
+        pending.declare(BoundaryFact::Seal {
+            calls: vec!["w".into()],
+        });
+        assert_eq!(pending.completed_restart(), None, "a seal beside it");
+        assert!(matches!(
+            providers::sdk_boundary::SdkBoundary::new("b", "r", pending.facts()),
+            Err(providers::sdk_boundary::BoundaryError::Conflict(..))
+        ));
+        let mut pending = PendingBoundary::default();
+        pending.declare(cold());
+        pending.declare(batch);
+        pending.declare(BoundaryFact::Compaction {
+            checkpoint: "cp".into(),
+        });
+        assert_eq!(pending.completed_restart(), None, "a compaction beside it");
     }
 }

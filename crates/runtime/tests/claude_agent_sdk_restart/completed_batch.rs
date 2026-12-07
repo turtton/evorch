@@ -1,0 +1,801 @@
+//! ADR 0048 b2 5c-U: a run that stopped at a safe point (`ToolsApplied`) after a tool batch that
+//! finished on the host, while the SDK session never received the results. The restart replaces
+//! the history once by a host checkpoint and a new session takes the run over, with no wake,
+//! under the restart's own boundary. `BeforeModelRequest` is the same state under another name:
+//! its saved name cannot be set from a test without the seal of the stop refusing it (and a real
+//! stop there is a window of milliseconds), so it is covered by unit tests of the runtime and of
+//! the SDK client.
+use super::*;
+
+/// A run on the SDK backend whose last step called `read`, held for approval when the core is
+/// asked to stop.
+struct Held {
+    rig: Rig,
+    run: RunId,
+    original: Recorded,
+    registry: Arc<sandbox::approval::ApprovalRegistry>,
+    sent_before: usize,
+    /// The call the old session made and never got a result for.
+    call: String,
+    old_session: String,
+    old_copy: std::path::PathBuf,
+    old_lists: Vec<Value>,
+}
+
+async fn held() -> Held {
+    let mut registry = None;
+    let configure = gate_on_read(&mut registry);
+    let rig = Rig::start_observing_mcp_with(configure)
+        .await
+        .with_storage();
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            run_config(),
+        )
+        .unwrap();
+    until_approval(&mut events).await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    let sent_before = rig.mock.requests().len();
+    assert_eq!(sent_before, 1);
+    assert_eq!(rig.executed.count(), 0, "the call is held");
+    let old_copy = rig.copy_of(run).expect("the run has a copy");
+    let record = binding_of(&old_copy);
+    assert_eq!(record["sdk"], Value::Null, "the SDK confirmed no position");
+    let [call]: [String; 1] = record["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one call is open in the old session");
+    Held {
+        old_session: record["session_id"].as_str().unwrap().to_owned(),
+        old_lists: mcp_lists(&old_copy),
+        old_copy,
+        rig,
+        run,
+        original,
+        registry,
+        sent_before,
+        call,
+    }
+}
+
+fn approve(registry: &Arc<sandbox::approval::ApprovalRegistry>) {
+    let pending = registry.list_pending(None, 1).pop().unwrap();
+    registry
+        .resolve(
+            &pending.id,
+            pending.revision,
+            sandbox::approval::ApprovalDecision::Approve,
+            sandbox::approval::ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+}
+
+/// The stored intent of the run names the safe point it stopped at: a real stop, taken by the
+/// quiesce while the call was held (it is read, never changed: the seal of the stop covers it).
+fn stopped_at_tools_applied(run: RunId) -> impl Fn(&Rig) {
+    move |rig| {
+        let conn = rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db")).unwrap();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload FROM resume_intents WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(intent["checkpoint"]["boundary"], "tools_applied");
+    }
+}
+
+/// What the restart of a held run is changed by: a change of the old session's record while the
+/// core is down (a cold one), and the compaction settings of the new process (a cold one).
+#[derive(Default)]
+struct Changes<'a> {
+    edit_copy: Option<&'a dyn Fn(&std::path::Path)>,
+    compaction: Option<config::CompactionConfig>,
+}
+
+async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -> Restarted {
+    let Held {
+        rig,
+        run,
+        original,
+        registry,
+        ..
+    } = held;
+    let changed = catalog == Catalog::Changed;
+    let stopped = stopped_at_tools_applied(run);
+    let forged: Option<&dyn Fn(&Rig)> = Some(&stopped);
+    match how {
+        How::Cold => {
+            let cold = Cold {
+                changed_read: changed,
+                consume_evidence: changed,
+                forged,
+                edit_copy: changes.edit_copy,
+                compaction: changes.compaction,
+                ..Cold::default()
+            };
+            cold_boot_of(rig, run, original, Value::Null, cold, || approve(&registry)).await
+        }
+        How::Planned => {
+            planned_of_with(
+                rig,
+                run,
+                &[],
+                original,
+                forged,
+                Planned {
+                    delegated: false,
+                    changed_read: changed,
+                    consume_evidence: true,
+                },
+                || approve(&registry),
+            )
+            .await
+        }
+    }
+}
+
+/// The fixture's own record of what the run stored before the stop: the position of the read's
+/// result in the non-system history (what `history_read` points at).
+fn stored_result_position(restarted: &Restarted, call: &str) -> usize {
+    let raw = stored_messages(restarted.rig.dir.path(), restarted.run);
+    raw.iter()
+        .filter(|message| message["role"] != "system")
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|block| block["type"] == "tool_result" && block["tool_call_id"] == call)
+        })
+        .expect("the history holds the read's result")
+}
+
+/// What a restart of a run stopped after a finished batch must do: the history is replaced once
+/// by a checkpoint with the whole batch, a new session (a new ID) takes the run over before
+/// anything is sent and with no wake, the first request (B) is the goal and the checkpoint as
+/// one user input, the request after it reuses all of B, nothing stored is dispatched or completed
+/// again, and the boundary's marks stay out of every request of the run.
+async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool) {
+    let held = held().await;
+    let (call, old_session, old_copy) = (
+        held.call.clone(),
+        held.old_session.clone(),
+        held.old_copy.clone(),
+    );
+    let old_lists = held.old_lists.clone();
+    let sent_before = held.sent_before;
+    let changed = catalog == Catalog::Changed;
+    let mut restarted = restart(
+        held,
+        how,
+        catalog,
+        Changes {
+            compaction: compaction_disabled.then(|| config::CompactionConfig {
+                enabled: false,
+                max_compactions_per_run: 0,
+                ..config::CompactionConfig::default()
+            }),
+            ..Changes::default()
+        },
+    )
+    .await;
+    let old_calls = observed(&old_copy, "mcp-calls.jsonl");
+    let old_responses = observed(&old_copy, "mcp-responses.jsonl");
+    let run = restarted.run;
+    assert!(
+        restarted.refusal.is_none(),
+        "refused: {:?}",
+        restarted.refusal
+    );
+    // The host holds the call's result, which the old session never got (the stored record).
+    assert_eq!(restarted.binding_before["pending"], json!([call]));
+    assert_eq!(restarted.binding_before["sdk"], Value::Null);
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call ran once, before the stop"
+    );
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 2,
+        "B, then the request after the call B made: nothing was sent for the restart or a wake"
+    );
+    let (b, continued) = (
+        requests[sent_before].clone(),
+        requests[sent_before + 1].clone(),
+    );
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert_eq!(b.body["messages"][0]["role"], "user");
+
+    // The record names the restart, the batch, the checkpoint and both sessions.
+    let checkpoint = format!("ckpt-{run}-0");
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session, "a new ID");
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["replaced"], old_session);
+    assert_eq!(transition["checkpoint"], checkpoint);
+    assert_eq!(
+        transition["reasons"],
+        json!([how.reason(), "completed_batch", "compaction"])
+    );
+    let finding = "completed_batch:tools_applied".to_owned();
+    assert_eq!(transition["finding"], finding);
+    let (old_build, new_build) = match how {
+        How::Cold => (
+            "predecessor-build".to_owned(),
+            core_instance::handoff::running_elf_identity().unwrap(),
+        ),
+        How::Planned => (restarted.old_build.clone(), NEW_BUILD.to_owned()),
+    };
+    assert_ne!(old_build, new_build);
+    assert_eq!(transition["old_build"], old_build);
+    assert_eq!(transition["new_build"], new_build);
+    let boundary_id = transition["boundary_id"].as_str().unwrap().to_owned();
+
+    // B, written out from the fixture's own records: the goal, then the checkpoint whose one
+    // result row is the stored call, in its place in the stored history.
+    let position = stored_result_position(&restarted, &call);
+    let goal = r#"go [call-tool:read:{"path":"a.txt"}]"#;
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n"
+    );
+    assert_eq!(
+        request_texts(&b)
+            .into_iter()
+            .filter(|text| !text.starts_with(REMINDER_OPEN))
+            .collect::<Vec<_>>(),
+        [format!("{goal}\n\n{checkpoint_message}")],
+    );
+    assert_eq!(
+        request_texts(&b)
+            .iter()
+            .map(|text| text.matches(&format!("呼出し=\"{call}\"")).count())
+            .sum::<usize>(),
+        1,
+        "the call's result is described once"
+    );
+    // The call B made is the new session's own (the mock answers B with a read call), and the
+    // host's input of the request after B is B's own with that call and its result.
+    let [made]: [String; 1] = original_calls(&continued)
+        .try_into()
+        .expect("B made one call");
+    assert_ne!(made, call, "a call of the new session");
+    let host_n = host_input(&restarted.process, run);
+    let host_user: Vec<&providers::Message> = host_n
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        host_user,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: goal.into() }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text {
+                    text: checkpoint_message.clone()
+                }],
+            },
+            &providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![providers::ContentBlock::ToolUse {
+                    id: made.clone(),
+                    name: "read".into(),
+                    input: json!({"path": "a.txt"}),
+                }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::ToolResult {
+                    tool_call_id: made.clone(),
+                    content: vec![providers::ToolResultContent::Text {
+                        text: "contents of a.txt".into()
+                    }],
+                    is_error: false,
+                }],
+            },
+        ]
+    );
+    let wire_types: Vec<&str> = b.body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert!(
+        wire_types.iter().all(|kind| *kind == "text"),
+        "B holds text blocks only: {wire_types:?}"
+    );
+
+    // The bus, followed from before the new process adopted anything: nothing lost, the stored
+    // call neither started nor completed again (no wake), B's own call once, one summary.
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    assert!(!started_calls(&seen).contains(&call), "dispatched again");
+    assert!(!completed_calls(&seen).contains(&call), "completed again");
+    assert_eq!(
+        started_calls(&seen)
+            .iter()
+            .filter(|id| **id == made)
+            .count(),
+        1
+    );
+    assert_eq!(
+        restarted.rig.executed.count(),
+        2,
+        "the old call and B's own"
+    );
+    let compacted: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                checkpoint_id,
+                ..
+            }) => Some(checkpoint_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted, std::slice::from_ref(&checkpoint));
+
+    // The old session received the call and was never answered for it, then or later; the new
+    // session's one call is B's.
+    let call_ids = |calls: &[Value]| -> Vec<String> {
+        calls
+            .iter()
+            .map(|call| call["tool_use_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(call_ids(&old_calls), std::slice::from_ref(&call));
+    assert!(answered_calls(&old_calls, &old_responses).is_empty());
+    assert_eq!(observed(&old_copy, "mcp-calls.jsonl"), old_calls);
+    assert_eq!(observed(&old_copy, "mcp-responses.jsonl"), old_responses);
+    let new_dir = copy.join("stage").join(&new_session);
+    let new_calls = observed(&new_dir, "mcp-calls.jsonl");
+    assert_eq!(call_ids(&new_calls), std::slice::from_ref(&made));
+    assert_eq!(
+        answered_calls(&new_calls, &observed(&new_dir, "mcp-responses.jsonl")).len(),
+        1
+    );
+
+    // The user is told once, by the boundary's diagnostic, which is on no wire.
+    let notice = assert_notice_not_wire(
+        &seen,
+        &requests,
+        &[
+            boundary_id.as_str(),
+            old_session.as_str(),
+            new_session.as_str(),
+            checkpoint.as_str(),
+            &format!("{}+completed_batch+compaction", how.reason()),
+            finding.as_str(),
+        ],
+        &[
+            boundary_id.as_str(),
+            "host_summary",
+            "completed_batch",
+            finding.as_str(),
+        ],
+    );
+
+    // The tool catalog: the old session's MCP server listed the old tools, the new session's the
+    // current ones; the wire carries the host's tools in the old order, apart from the one schema
+    // that changed.
+    assert_eq!(restarted.old_tools != restarted.new_tools, changed);
+    assert_eq!(host_n.request.tools, restarted.new_tools);
+    assert_eq!(old_lists.last(), Some(&mcp_tools(&restarted.old_tools)));
+    let new_lists = mcp_lists(&new_dir);
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&restarted.new_tools));
+    }
+    let mut expected_wire = wire_tools(&restarted.original);
+    if changed {
+        let read = expected_wire
+            .iter_mut()
+            .find(|tool| tool["name"] == READ)
+            .expect("read is on the wire");
+        assert_eq!(read["inputSchema"], host_tool_schema());
+        read["inputSchema"] = changed_read_schema();
+    }
+    assert_eq!(wire_tools(&b), expected_wire, "the host's tools, in order");
+    assert_eq!(wire_tools(&continued), expected_wire);
+    let mut wire_names: Vec<&str> = expected_wire
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let mut host_names: Vec<&str> = restarted
+        .new_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    wire_names.sort_unstable();
+    host_names.sort_unstable();
+    assert_eq!(wire_names, host_names);
+    let digest = sdk::effective_catalog_digest;
+    assert_eq!(
+        transition["old_catalog_digest"],
+        digest(&restarted.old_tools)
+    );
+    assert_eq!(
+        transition["new_catalog_digest"],
+        digest(&restarted.new_tools)
+    );
+    assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
+    assert_eq!(
+        notice.contains("the tool catalog is the current one"),
+        changed,
+        "{notice}"
+    );
+    let mut markers = vec![
+        boundary_id.clone(),
+        "host_summary".to_owned(),
+        "completed_batch".to_owned(),
+    ];
+    if changed {
+        let (old_fingerprint, new_fingerprint) = (
+            transition["old_catalog"].as_str().expect("old fingerprint"),
+            transition["new_catalog"].as_str().expect("new fingerprint"),
+        );
+        assert_ne!(old_fingerprint, new_fingerprint);
+        for fingerprint in [old_fingerprint, new_fingerprint] {
+            assert!(
+                notice.contains(fingerprint),
+                "{fingerprint} not in {notice}"
+            );
+            markers.push(fingerprint.to_owned());
+        }
+    } else {
+        assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+        assert_eq!(
+            transition["old_catalog_digest"],
+            transition["new_catalog_digest"]
+        );
+    }
+
+    // B→N: the request after B reuses all of B, held against B by its content as well.
+    let instructions = vec![
+        host_n
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                providers::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("a system message holds only text: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    ];
+    assert_eq!(
+        host_continuity_broken_with(&b, &continued, &instructions),
+        None
+    );
+    assert!(
+        reuses_previous_input(&b, &continued),
+        "N reused {} of {} bytes",
+        continued.cached_bytes,
+        b.prompt_bytes
+    );
+    // The next normal turn reuses all of N, and the whole of every request of the run (the turn
+    // after N included) carries none of the boundary's marks.
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "the next normal turn",
+    )
+    .await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 3);
+    let next = requests.last().unwrap();
+    assert_eq!(
+        host_continuity_broken_with(&continued, next, &instructions),
+        None
+    );
+    assert!(
+        reuses_previous_input(&continued, next),
+        "the next normal turn reused {} of {} bytes",
+        next.cached_bytes,
+        continued.prompt_bytes
+    );
+    for request in &requests {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for marker in &markers {
+            assert!(!wire.contains(marker), "{marker} reached the model");
+        }
+    }
+    assert_eq!(binding_of(&copy)["session_id"], new_session);
+    assert_eq!(binding_of(&copy)["pending"], json!([]));
+    let (later, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(!started_calls(&later).contains(&call));
+    assert!(!completed_calls(&later).contains(&call));
+    assert!(!later.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+    )));
+    let Restarted {
+        rig, process, run, ..
+    } = restarted;
+    process.runtime.cancel(run).unwrap();
+    process.runtime.wait(run).await.unwrap();
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+macro_rules! summarized {
+    ($name:ident, $how:expr, $catalog:expr) => {
+        // Given: a run stopped at the safe point after its read finished on the host (the SDK
+        //        session never received the result), restarted as the case says
+        // When: the run is activated and goes on to its next request
+        // Then: see `assert_summarized`
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            assert_summarized($how, $catalog, false).await;
+        }
+    };
+}
+
+summarized!(
+    a_batch_finished_at_tools_applied_is_summarized_after_a_cold_boot,
+    How::Cold,
+    Catalog::Same
+);
+summarized!(
+    a_batch_finished_at_tools_applied_is_summarized_after_a_planned_restart,
+    How::Planned,
+    Catalog::Same
+);
+summarized!(
+    a_batch_finished_at_tools_applied_is_one_boundary_with_the_current_catalog_after_a_cold_boot,
+    How::Cold,
+    Catalog::Changed
+);
+summarized!(
+    a_batch_finished_at_tools_applied_is_one_boundary_with_the_current_catalog_after_a_planned_restart,
+    How::Planned,
+    Catalog::Changed
+);
+
+// Given: the same stop, and a core whose compaction is disabled in its settings
+// When: the run is activated
+// Then: the restart is verified all the same and summarized once: a restart is not the run's
+//       own compaction, so its setting does not stop it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarts_summary_of_a_finished_batch_does_not_depend_on_the_compaction_setting() {
+    assert_summarized(How::Cold, Catalog::Same, true).await;
+}
+
+/// What `edit_record` left in the old session's record.
+type Left = Arc<std::sync::Mutex<Option<Value>>>;
+
+/// Changes the old session's record while the core is down, one field of it and nothing else.
+fn edit_record(
+    edit: impl Fn(&mut Value) + 'static,
+    field: &'static str,
+    left: Left,
+) -> impl Fn(&std::path::Path) {
+    move |copy| {
+        let before = binding_of(copy);
+        let mut after = before.clone();
+        edit(&mut after);
+        let mut paths = Vec::new();
+        differing_paths(&before, &after, "", &mut paths);
+        assert_eq!(paths, [field], "only {field} changed");
+        std::fs::write(
+            copy.join("binding.json"),
+            serde_json::to_vec(&after).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(binding_of(copy), after);
+        *left.lock().unwrap() = Some(after);
+    }
+}
+
+/// A restart over a run whose record `edit` changed, which the host refuses before anything is
+/// summarized or sent: the run ends with a reason that names the cause (and carries what to do),
+/// no checkpoint is made, no new session is started, the record is the edited one and nothing
+/// else, the model got nothing more, and no stored call was started or completed again (the
+/// bus followed from before the new process adopted anything, without losing an event).
+async fn assert_refused(
+    edit: impl FnOnce(Left) -> Box<dyn Fn(&std::path::Path)>,
+    reasons: &[&str],
+) {
+    let left = Left::default();
+    let edit = edit(left.clone());
+    let held = held().await;
+    let call = held.call.clone();
+    let sent_before = held.sent_before;
+    let mut restarted = restart(
+        held,
+        How::Cold,
+        Catalog::Same,
+        Changes {
+            edit_copy: Some(&*edit),
+            ..Changes::default()
+        },
+    )
+    .await;
+    let run = restarted.run;
+    assert!(restarted.refusal.is_none(), "{:?}", restarted.refusal);
+    let edited = left.lock().unwrap().clone().expect("the record was edited");
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    let held_record = binding_of(&copy);
+    until_phase(&mut restarted.events, run, AgentRunPhase::Error).await;
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was lost");
+    let reason = error_reason(&seen);
+    for needle in reasons.iter().chain(&["Recovery:"]) {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert!(!reason.contains("boundary"), "{reason:?}");
+    assert!(!started_calls(&seen).contains(&call), "dispatched again");
+    assert!(!completed_calls(&seen).contains(&call), "completed again");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        )),
+        "no checkpoint was made"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+        )),
+        "no boundary was taken"
+    );
+    restarted.rig.settle().await;
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before,
+        "nothing reached the model"
+    );
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the call was not run again"
+    );
+    assert_eq!(held_record, edited, "the record is as it was left");
+    assert!(restarted.rig.children().is_empty());
+}
+
+fn refused_for(
+    field: &'static str,
+    edit: impl Fn(&mut Value) + Clone + 'static,
+) -> impl FnOnce(Left) -> Box<dyn Fn(&std::path::Path)> {
+    move |left| Box::new(edit_record(edit, field, left))
+}
+
+// Given: the saved stop of a finished batch (the safe point's name is the real one), whose record
+//        vouches for another history than the host holds: one argument of the batch, as the
+//        record's fingerprint saw it, is not the stored one
+// When: the run is activated and goes on to its next request
+// Then: it is refused with the history's own reason, not summarized
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_another_history_than_the_hosts_is_refused_and_not_summarized() {
+    assert_refused(
+        refused_for("/host/fingerprint", |binding| {
+            binding["host"]["fingerprint"] = Value::String("0".repeat(64));
+        }),
+        &[
+            "stopped while 1 tool call(s)",
+            "were unanswered (",
+            "cannot be returned",
+        ],
+    )
+    .await;
+}
+
+// Given: the same stop, whose record names other calls than the batch the host holds results for:
+//        a call the host never saw, one more call than it holds a result for, the same call twice
+// When: the run is activated and goes on to its next request
+// Then: each is refused, not summarized: the safe point's name is not what makes a batch
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_names_a_call_the_host_never_saw_is_refused_and_not_summarized() {
+    assert_refused(
+        refused_for("/pending/0", |binding| {
+            binding["pending"] = json!(["toolu_unknown"]);
+        }),
+        &[
+            "The record's 1 unanswered call(s) (toolu_unknown)",
+            "not the calls of the step the record ends at",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_with_a_call_the_host_holds_no_result_for_is_refused_and_not_summarized() {
+    assert_refused(
+        refused_for("/pending", |binding| {
+            binding["pending"]
+                .as_array_mut()
+                .unwrap()
+                .push(Value::String("toolu_extra".into()));
+        }),
+        &[
+            "The record's 2 unanswered call(s) (",
+            "and 1 more)",
+            "not the calls of the step the record ends at",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_names_the_call_twice_is_refused_and_not_summarized() {
+    assert_refused(
+        refused_for("/pending", |binding| {
+            let call = binding["pending"][0].clone();
+            binding["pending"].as_array_mut().unwrap().push(call);
+        }),
+        &[
+            "The record's 2 unanswered call(s) (",
+            "and 1 more)",
+            "not the calls of the step the record ends at",
+        ],
+    )
+    .await;
+}
+
+// Given: the same stop, whose record names no open call and no confirmed SDK position
+// When: the run is activated and goes on to its next request
+// Then: nothing explains it, so it is refused, not summarized
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_explains_nothing_is_refused_and_not_summarized() {
+    assert_refused(
+        refused_for("/pending", |binding| binding["pending"] = json!([])),
+        &["holds no confirmed SDK position"],
+    )
+    .await;
+}
+
+// Given: the same stop, whose record holds another tool catalog than the build serves, with no
+//        restart evidence that proves why
+// When: the run is activated and goes on to its next request
+// Then: the unproven change keeps it a refusal: the finished batch is not summarized beside it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_batch_beside_an_unproven_catalog_change_is_refused() {
+    assert_refused(
+        refused_for("/catalog_digest", |binding| {
+            binding["catalog_digest"] = Value::String("f".repeat(64));
+        }),
+        &[
+            "finished on the host, but their results never reached its SDK session",
+            "only at the restart that found it",
+        ],
+    )
+    .await;
+}

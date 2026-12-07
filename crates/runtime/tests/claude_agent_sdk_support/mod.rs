@@ -399,6 +399,14 @@ impl Rig {
         Self::start_inner(false, observed_bundle_dir(), |_, _| {}, |_| {}).await
     }
 
+    /// [`Self::start_observing_mcp`] with `configure` adding an approval gate or a policy to the
+    /// executor.
+    pub async fn start_observing_mcp_with(
+        configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
+    ) -> Self {
+        Self::start_inner(false, observed_bundle_dir(), configure, |_| {}).await
+    }
+
     /// The product's own instructions (the real prompt catalog) and tools (the standard
     /// tool set plus the runtime's meta operations) instead of the test tools.
     pub async fn start_product() -> Self {

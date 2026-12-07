@@ -75,10 +75,37 @@ pub enum BoundaryFact {
     Cold(RestartFact),
     /// The run stopped sealed on a tool wait; these are the calls of that wait.
     Seal { calls: Vec<String> },
+    /// The run stopped at a safe point (`stopped_at`) after a tool batch finished on the host:
+    /// these are the calls of that batch, in order, and the host holds every result. The SDK
+    /// session never received them (b2 plan, U3).
+    CompletedBatch {
+        calls: Vec<String>,
+        stopped_at: StopPoint,
+    },
     /// A host compaction committed this checkpoint.
     Compaction { checkpoint: String },
     /// The run moved to this role-chain member (an opaque routing identity).
     Member { to: String },
+}
+
+/// The safe point a run stopped at with a completed tool batch the SDK never received. The set is
+/// closed: no other stop leaves a batch in that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopPoint {
+    /// Right after the batch's results were applied.
+    ToolsApplied,
+    /// Right before the next model request.
+    BeforeModelRequest,
+}
+
+impl StopPoint {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolsApplied => "tools_applied",
+            Self::BeforeModelRequest => "before_model_request",
+        }
+    }
 }
 
 /// The kind of a [`BoundaryFact`], for reports and for "at most one of each".
@@ -87,6 +114,7 @@ pub enum BoundaryFactKind {
     Planned,
     Cold,
     Seal,
+    CompletedBatch,
     Compaction,
     Member,
 }
@@ -98,6 +126,7 @@ impl BoundaryFactKind {
             Self::Planned => "planned",
             Self::Cold => "cold",
             Self::Seal => "seal",
+            Self::CompletedBatch => "completed_batch",
             Self::Compaction => "compaction",
             Self::Member => "member",
         }
@@ -111,6 +140,7 @@ impl BoundaryFact {
             Self::Planned(_) => BoundaryFactKind::Planned,
             Self::Cold(_) => BoundaryFactKind::Cold,
             Self::Seal { .. } => BoundaryFactKind::Seal,
+            Self::CompletedBatch { .. } => BoundaryFactKind::CompletedBatch,
             Self::Compaction { .. } => BoundaryFactKind::Compaction,
             Self::Member { .. } => BoundaryFactKind::Member,
         }
@@ -199,6 +229,8 @@ pub enum BoundaryError {
     Conflict(BoundaryFactKind, BoundaryFactKind),
     /// A member fact with no identity names no member.
     EmptyMember,
+    /// A completed batch with no call, or with a call that has no identity, names no batch.
+    EmptyBatch,
 }
 
 impl fmt::Display for BoundaryError {
@@ -216,6 +248,7 @@ impl fmt::Display for BoundaryError {
                 )
             }
             Self::EmptyMember => f.write_str("a member fact needs a member identity"),
+            Self::EmptyBatch => f.write_str("a completed batch needs the calls it was made of"),
         }
     }
 }
@@ -316,10 +349,20 @@ impl SdkBoundary {
             if matches!(fact, BoundaryFact::Member { to } if to.is_empty()) {
                 return Err(BoundaryError::EmptyMember);
             }
+            if matches!(fact, BoundaryFact::CompletedBatch { calls, .. }
+                if calls.is_empty() || calls.iter().any(|call| call.trim().is_empty()))
+            {
+                return Err(BoundaryError::EmptyBatch);
+            }
             for earlier in &facts[..index] {
                 let (a, b) = (earlier.kind(), fact.kind());
                 let restarts = [BoundaryFactKind::Planned, BoundaryFactKind::Cold];
-                if a == b || (restarts.contains(&a) && restarts.contains(&b)) {
+                // A wait that is still open and a batch that finished are two states of a stop.
+                let open_and_done = [BoundaryFactKind::Seal, BoundaryFactKind::CompletedBatch];
+                if a == b
+                    || (restarts.contains(&a) && restarts.contains(&b))
+                    || (open_and_done.contains(&a) && open_and_done.contains(&b))
+                {
                     return Err(BoundaryError::Conflict(a, b));
                 }
             }

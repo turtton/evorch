@@ -272,18 +272,19 @@ pub(crate) async fn compact_sealed_restart(
     compact_restart(state, restart).await.map(Some)
 }
 
-/// The summary of a restarted run whose saved SDK record cannot be resumed in place for the two
-/// reasons a restart's host summary replaces (ADR 0048 b2 3b): its transcript copy is truly
-/// missing, or another SDK, Claude Code or Node wrote it. The provider names the finding before
-/// anything is prepared; every other judgement (a record that resumes, a refusal, a record it
-/// cannot read) is left to the run's own request. The same one-shot summary as a sealed wait
-/// follows, with the restart alone as its evidence: the compaction setting, cooldown and per-run
-/// limits do not apply.
+/// The summary of a restarted run whose saved SDK record cannot be resumed in place for the
+/// reasons a restart's host summary replaces (ADR 0048 b2 3b, 5c-U): its transcript copy is truly
+/// missing, another SDK, Claude Code or Node wrote it, or (when `restart` also names the tool
+/// batch the run stopped after) that finished batch never reached the session. The provider names
+/// the finding before anything is prepared; every other judgement (a record that resumes, a
+/// refusal, a record it cannot read) is left to the run's own request. The same one-shot summary as
+/// a sealed wait follows, with the restart as its evidence: the compaction setting, cooldown and
+/// per-run limits do not apply.
 ///
 /// `None` when nothing is to be replaced.
-pub(crate) async fn compact_restart_copy(
+pub(crate) async fn compact_restart_found(
     state: &mut LoopState,
-    restart: providers::sdk_boundary::BoundaryFact,
+    restart: Vec<providers::sdk_boundary::BoundaryFact>,
 ) -> Result<Option<CompactionOutcome>, CompactionError> {
     if !sdk_summary_destination(state).await {
         return Ok(None);
@@ -293,7 +294,7 @@ pub(crate) async fn compact_restart_copy(
     let boundary = providers::sdk_boundary::SdkBoundary::new(
         state.sdk_boundary.reserve_id(),
         state.task.run_id.to_string(),
-        vec![restart.clone()],
+        restart.clone(),
     )?;
     let finding = state
         .shared
@@ -311,7 +312,7 @@ pub(crate) async fn compact_restart_copy(
     if finding.is_none() {
         return Ok(None);
     }
-    compact_restart(state, vec![restart]).await.map(Some)
+    compact_restart(state, restart).await.map(Some)
 }
 
 async fn compact_restart(
