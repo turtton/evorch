@@ -62,6 +62,9 @@ pub struct RoutingSettingsModel {
     /// Routes whose saved candidates were changed elsewhere while they had unsaved edits:
     /// they are not saved over the newer file, only discarded.
     pub conflicted: BTreeSet<String>,
+    /// Unsaved new routes whose temporary key a saved route has taken since (another client wrote
+    /// it): they stay new routes, so they are never sent as a change of the route that has the key.
+    pub(super) claimed: BTreeSet<String>,
     /// Submitted edits whose write was not confirmed, kept until explicitly discarded.
     pub(super) unconfirmed: BTreeSet<String>,
     pub profile_names: Vec<String>,
@@ -268,7 +271,7 @@ impl RoutingSettingsModel {
 
     /// Whether the route has never been saved (it is not in the saved routes).
     pub fn route_is_new(&self, key: &str) -> bool {
-        !self.base_routes.contains_key(key)
+        !self.base_routes.contains_key(key) || self.claimed.contains(key)
     }
 
     /// The name `key` has now: the rename typed for it, else itself.
@@ -282,6 +285,7 @@ impl RoutingSettingsModel {
         self.route_name_edits.remove(key);
         self.conflicted.remove(key);
         self.unconfirmed.remove(key);
+        self.claimed.remove(key);
         if self.pending_new_route.as_deref() == Some(key) {
             self.pending_new_route = None;
         }
@@ -307,6 +311,7 @@ impl RoutingSettingsModel {
         }
         self.conflicted.clear();
         self.unconfirmed.clear();
+        self.claimed.clear();
         self.route_name_edits.clear();
         self.pending_new_route = None;
     }

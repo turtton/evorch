@@ -1586,6 +1586,7 @@ async fn two_batches_of_one_revision_end_as_one_success_and_one_stale() {
         f.finish("first-batch", first).await.0,
         OperationState::Ready
     );
+    let written = f.state();
     let (state, _) = f.finish("second-batch", second).await;
     assert_eq!(
         state,
@@ -1593,6 +1594,7 @@ async fn two_batches_of_one_revision_end_as_one_success_and_one_stale() {
             code: ErrorCode::StaleRevision
         }
     );
+    assert_eq!(f.state(), written, "the stale batch changed nothing");
     let routes = saved(&f).routing.routes;
     assert!(routes.contains_key("a1") && routes.contains_key("a2"));
     assert!(!routes.contains_key("b1") && !routes.contains_key("b2"));

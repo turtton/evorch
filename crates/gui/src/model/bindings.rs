@@ -65,6 +65,7 @@ impl Bindings {
             model.route_name_edits.remove(*old);
             model.routes.remove(*old);
             model.base_routes.remove(*old);
+            model.claimed.remove(*old);
             if let Some(candidates) = fresh.get(*new) {
                 model.routes.insert((*new).into(), candidates.clone());
                 model.base_routes.insert((*new).into(), candidates.clone());
@@ -98,10 +99,17 @@ impl Bindings {
                 model.routes.insert(name.clone(), candidates.clone());
             }
         }
+        let mut claimed = std::collections::BTreeSet::new();
         for name in &drafted {
-            // A route not saved yet whose name the file now has (another client wrote it, or
-            // this client's own save was overwritten): it cannot be saved as a new route.
-            if !model.base_routes.contains_key(name) && fresh.contains_key(model.shown_name(name)) {
+            // A route not saved yet whose temporary key or name the file now has (another client
+            // wrote it, or this client's own save was overwritten): it cannot be saved as a new
+            // route, and keeps its key as a new route's, so no later view makes it look like an
+            // edit of the route that has the key.
+            if model.route_is_new(name) && fresh.contains_key(name) {
+                claimed.insert(name.clone());
+                conflicted.insert(name.clone());
+            }
+            if model.route_is_new(name) && fresh.contains_key(model.shown_name(name)) {
                 conflicted.insert(name.clone());
             }
             if !fresh.contains_key(name)
@@ -114,6 +122,7 @@ impl Bindings {
             .routes
             .retain(|name, _| fresh.contains_key(name) || drafted.contains(name));
         model.base_routes = fresh;
+        model.claimed = claimed;
         model.conflicted = conflicted;
         model.conflict = None;
         if model

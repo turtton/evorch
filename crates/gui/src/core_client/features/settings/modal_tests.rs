@@ -754,6 +754,55 @@ fn a_route_with_only_a_typed_name_is_flagged_when_the_file_changes_it() {
     }
 }
 
+// Given: an unsaved new route named `quick` (its temporary key is `new-route`), another unsaved
+//        edit, and another client that saves a route under `new-route` with the same candidates
+// When: the file's routes arrive, Save is pressed, and the same file arrives again
+// Then: the new route is flagged as changed elsewhere (not taken as an edit of the other client's
+//       route) and stays flagged after the second view; nothing is ever sent and both drafts are
+//       kept until Discard, which shows the other client's route and drops `quick`
+#[test]
+fn a_new_route_whose_temporary_key_another_client_saved_is_never_sent_as_a_rename() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", routes_view('a'));
+    add_route(&mut screen, "quick");
+    let theirs = |letter| {
+        let mut view = routes_view(letter);
+        view.routes.push(view_route(
+            "new-route",
+            vec![candidate("local", None, ModelKind::Chat)],
+        ));
+        view
+    };
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    answer_view(&mut screen, theirs('c'));
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Add candidate");
+    screen.get_by_label("Changed elsewhere");
+    screen.get_by_label(&unsaved_label(2));
+    assert!(disabled(&screen, "Save routing"));
+    click(&mut screen, "Save routing");
+    assert!(asked(&mut screen).is_empty());
+
+    snapshot_changed(&mut screen, 'd');
+    answer_snapshot(&mut screen, 'd', DOCUMENT);
+    answer_view(&mut screen, theirs('d'));
+    screen.get_by_label("Changed elsewhere");
+    screen.get_by_label(&unsaved_label(2));
+    assert!(routing_model(&mut screen).route_is_new("new-route"));
+    assert!(disabled(&screen, "Save routing"));
+    click(&mut screen, "Save routing");
+    assert!(asked(&mut screen).is_empty());
+
+    click(&mut screen, "Discard");
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label_contains("unsaved").is_none());
+    assert!(screen.query_by_label("Changed elsewhere").is_none());
+    screen.get_by_label("Route new-route");
+    assert!(screen.query_by_label("Route quick").is_none());
+    assert!(!routing_model(&mut screen).route_is_new("new-route"));
+}
+
 // Given: edits of two saved routes, a new route and a name typed for a fourth, and an edit of a
 //        role
 // When: Discard is pressed
@@ -833,6 +882,8 @@ fn a_view_of_another_revision_confirms_none_of_the_saved_routes() {
     answer_view(&mut screen, later);
     screen.get_by_label(UNCONFIRMED);
     screen.get_by_label(&unsaved_label(2));
+    let model = routing_model(&mut screen);
+    assert!(model.route_is_unconfirmed("new-route") && model.route_is_unconfirmed("new-route-2"));
     assert!(disabled(&screen, "Save routing"));
     assert!(!disabled(&screen, "Discard"));
 }

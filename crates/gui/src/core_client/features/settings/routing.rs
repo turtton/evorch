@@ -487,7 +487,7 @@ fn card_body(
         reason_label(
             ui,
             palette().ERROR_FG,
-            "This route was changed elsewhere while it had unsaved edits, so it is not saved over the newer one. Discard these edits to use the saved route.",
+            "This route was changed elsewhere while it had unsaved edits, so it is not saved over the newer one. Discard (which discards every unsaved route) to use the saved one.",
         );
     }
     if info.mixed {
@@ -1525,6 +1525,51 @@ mod attribute_tests {
                 [ModelSpeed::Fast, ModelSpeed::Standard],
                 "{kind:?}"
             );
+        }
+    }
+
+    // Given: a saved Fast on a model these profiles' list does not support, in a route that is not
+    //        edited, and another route saved in one batch
+    // When: the file is read again, and then the batch's view is adopted
+    // Then: the saved Fast is still the route's value and the route is not an edit
+    #[test]
+    fn a_saved_fast_survives_a_reread_and_the_save_of_another_route() {
+        use crate::model::bindings::Bindings;
+        for kind in TIER_KINDS {
+            let mut turbo = provider("turbo", kind, "plain", &[("plain", ModelKind::Chat)], false);
+            turbo.attributes = AttributeReach {
+                fast: true,
+                catalog: false,
+            };
+            let fast_row = RouteCandidateView {
+                speed: ModelSpeed::Fast,
+                ..candidate("turbo", Some("plain"), ModelKind::Chat)
+            };
+            let file = |other: usize| {
+                view(
+                    vec![turbo.clone()],
+                    vec![
+                        route("sol", vec![fast_row.clone()]),
+                        route(
+                            "other",
+                            vec![candidate("turbo", Some("plain"), ModelKind::Chat); other],
+                        ),
+                    ],
+                    vec![],
+                )
+            };
+            let mut model = RoutingSettingsModel::seed_from_view(&file(1));
+            Bindings::new(file(1)).adopt_routing(&mut model, &[], None);
+            assert_eq!(model.routes["sol"][0].speed, ModelSpeed::Fast, "{kind:?}");
+            assert!(model.dirty_routes().is_empty());
+
+            model.duplicate_candidate("other", 0);
+            assert_eq!(model.dirty_routes(), ["other"]);
+            Bindings::new(file(2)).adopt_routing(&mut model, &[("other", "other")], None);
+            assert_eq!(model.routes["sol"][0].speed, ModelSpeed::Fast, "{kind:?}");
+            assert_eq!(model.base_routes["sol"][0].speed, ModelSpeed::Fast);
+            assert!(model.dirty_routes().is_empty(), "{kind:?}");
+            assert!(model.conflicted.is_empty());
         }
     }
 }
