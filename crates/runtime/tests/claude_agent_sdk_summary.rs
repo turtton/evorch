@@ -10,7 +10,8 @@ mod claude_agent_sdk_support;
 mod support;
 
 use claude_agent_sdk_support::continuity::{
-    host_continuity_broken, host_continuity_broken_with, instruction_blocks,
+    REMINDER_CLOSE, REMINDER_OPEN, host_continuity_broken, host_continuity_broken_with,
+    instruction_blocks,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -172,12 +173,50 @@ fn wire_catalog(request: &Recorded) -> Vec<Value> {
     )
 }
 
-/// The texts of a request's user input that the host wrote (the CLI's own reminders left out).
+/// The four reminders Claude Code itself puts in front of the first user input of a session, by
+/// what each one opens with inside its `system-reminder` element: the environment, the model,
+/// the token budget and the date. They are the only texts a request holds that the host did not
+/// write; any other text, a reminder of another kind included, is the host's and has to be in the
+/// expected input.
+const SDK_OWN_REMINDERS: [&str; 4] = [
+    "# Environment\n",
+    "You are powered by the model named ",
+    "<total_tokens>",
+    "Today's date is ",
+];
+
+/// The kind (an index of [`SDK_OWN_REMINDERS`]) of a text that is one of the SDK's own reminders:
+/// a whole `system-reminder` element of that kind and nothing else.
+fn sdk_reminder_kind(text: &str) -> Option<usize> {
+    let inner = text
+        .trim()
+        .strip_prefix(REMINDER_OPEN)?
+        .strip_suffix(REMINDER_CLOSE)?
+        .trim_matches('\n');
+    SDK_OWN_REMINDERS
+        .iter()
+        .position(|opening| inner.starts_with(opening))
+}
+
+/// The texts of a request's user input that the host wrote: every text but the SDK's own
+/// reminders, each of which is named (a kind at most once per request).
 fn host_texts(request: &Recorded) -> Vec<String> {
-    texts(request)
+    let mut seen = [0usize; SDK_OWN_REMINDERS.len()];
+    let host: Vec<String> = texts(request)
         .into_iter()
-        .filter(|text| !text.starts_with("<system-reminder>"))
-        .collect()
+        .filter(|text| match sdk_reminder_kind(text) {
+            Some(kind) => {
+                seen[kind] += 1;
+                false
+            }
+            None => true,
+        })
+        .collect();
+    assert!(
+        seen.iter().all(|count| *count <= 1),
+        "an SDK reminder appears more than once: {seen:?}"
+    );
+    host
 }
 
 async fn summarized() -> Summarized {
@@ -3955,7 +3994,7 @@ async fn an_automatic_compaction_in_the_middle_of_a_turn_cuts_before_the_batch_a
     assert_eq!(checkpoints[0]["range"][1], first);
     assert_eq!(
         checkpoints[0]["sdk_projection"]["after_batch"],
-        json!({"first": first, "drawn": {"last": last, "text": column}})
+        json!({"first": first, "room": column_room(&checkpoint_id), "drawn": {"last": last, "text": column}})
     );
     assert_eq!(raw[first]["content"][0]["input"], json!({ "path": path }));
 
@@ -4165,7 +4204,7 @@ async fn an_agents_compact_call_cuts_before_its_own_batch_and_the_host_draws_the
     assert_eq!(checkpoints[0]["range"][1], first);
     assert_eq!(
         checkpoints[0]["sdk_projection"]["after_batch"],
-        json!({"first": first, "drawn": {"last": last, "text": column_text}})
+        json!({"first": first, "room": column_room(&checkpoint_id), "drawn": {"last": last, "text": column_text}})
     );
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
@@ -4377,7 +4416,7 @@ async fn an_agents_compact_call_cuts_before_its_own_batch_and_the_host_draws_the
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn_once() {
     let mut registry = None;
-    let rig = Rig::start_with(gate_on_read(&mut registry))
+    let rig = Rig::start_observing_mcp_with(gate_on_read(&mut registry))
         .await
         .with_storage();
     let registry = registry.unwrap();
@@ -4434,7 +4473,7 @@ async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn
     assert_eq!(saved[0]["range"][1], first);
     assert_eq!(
         saved[0]["sdk_projection"]["after_batch"],
-        json!({"first": first, "drawn": {"last": last, "text": column}}),
+        json!({"first": first, "room": column_room(&checkpoint_id), "drawn": {"last": last, "text": column}}),
         "drawn before the restart"
     );
     let mut names: Vec<String> = std::fs::read_dir(&copy)
@@ -4467,6 +4506,34 @@ async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn
     let new_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     assert_ne!(new_session, first_session);
 
+    // The host's B after the restore is, block for block, what the saved checkpoint and its
+    // column made before it (written out from the stored record, not from B), and it is the
+    // host's own input in full; the new session's real `tools/list` and its wire are the host's.
+    let checkpoint_text = format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n");
+    let saved_blocks: Vec<&str> = saved[0]["summary"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        saved_blocks,
+        [checkpoint_text.as_str(), input.as_str()],
+        "the saved checkpoint message"
+    );
+    assert_eq!(
+        saved[0]["sdk_projection"]["after_batch"]["drawn"]["text"], column,
+        "the saved column"
+    );
+    assert_host_b(&rig, run, &checkpoint_text, &input, &column);
+    let listed = mcp_tools(&host_tools_of_run(&rig, run));
+    assert_session_catalog(&copy, &new_session, &listed, b);
+    assert_eq!(wire_catalog(&requests[1]), wire_catalog(b));
+    let boundary = binding_of(&copy)["transition"].clone();
+    assert_eq!(boundary["replaced"], first_session);
+    assert_eq!(boundary["checkpoint"], checkpoint_id);
+    let boundary_id = boundary["boundary_id"].as_str().unwrap().to_owned();
+
     // B -> N.
     turn(&rig, &mut events, run, "the next normal turn").await;
     let requests = rig.mock.requests();
@@ -4480,6 +4547,24 @@ async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn
     );
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
+    let notice = the_boundary_notice(
+        &seen,
+        &first_session,
+        &new_session,
+        &checkpoint_id,
+        &boundary_id,
+        "compaction",
+    );
+    assert_wire_clean(
+        &requests,
+        &WireRules {
+            sessions: vec![(0, first_session), (2, new_session)],
+            checkpoints: vec![(checkpoint_id.clone(), 2..usize::MAX)],
+            boundary_ids: vec![boundary_id],
+            notices: vec![notice],
+            refusals: Vec::new(),
+        },
+    );
     assert_eq!(compacted_ids(&seen), [checkpoint_id]);
     assert_eq!(
         tool_started(&seen),
@@ -4493,89 +4578,208 @@ async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
-/// The window at which the hard-window retry is tested in the middle of a turn, after an earlier
-/// turn of 12,000 bytes of text that a checkpoint takes out of the history: the request that
-/// starts the turn with the long read call estimates below it, the request that follows the
-/// tool result above it. With the threshold at 1.0 the proactive trigger and the retry both ask
-/// at that request: the window is what forces the compaction.
-const MID_TURN_WINDOW: u64 = 11_300;
+/// The window at which the hard-window retry is tested in the middle of a turn (threshold 0.75:
+/// 9,000). After the first checkpoint (a manual one, which carries the long read's row) the
+/// context stays above the threshold and below the window at every request until the read that
+/// takes the turn over the window: the request that starts that turn estimates below the window,
+/// the request that follows its tool result above it.
+const MID_TURN_WINDOW: u64 = 12_000;
 
-/// The earlier turn whose text the retry's checkpoint leaves behind, so that the history after it
-/// has room for the next turn.
-const EARLIER_TURN_BYTES: usize = 12_000;
+/// The older long input (kept above the threshold and below the window) that the retry's
+/// checkpoint leaves out.
+const MID_TURN_OLDER_BYTES: usize = 9_000;
 
-// Given: a chat served by the SDK backend whose read call (a long path, echoed by the tool)
-//        takes the context over the whole window in the middle of the turn, with the proactive
-//        threshold out of reach
-// When: the loop finds the next request over the window and retries the compaction, then a
-//       normal turn follows
-// Then: the run does not stop with the window-exhausted reason: the retry cut before the call
-//       and made one checkpoint (one `Compacted` for the automatic reason, no refusal shown), B
-//       is the goal, the checkpoint with its instruction (the earlier long turn is history and not
-//       in it) and the column of the call's result
-//       written out from the fixture, no tool call or result is on any wire body, the call ran
-//       once, and N reuses B
+/// The path of the read that takes the turn over the window (echoed by the tool, so it is in the
+/// call's input and in its result).
+const MID_TURN_PATH_BYTES: usize = 3_000;
+
+// Given: a chat served by the SDK backend whose first checkpoint was made by a manual compaction
+//        (which suspends the proactive trigger), and whose context stays above the threshold and
+//        below the window until a read call (a long path, echoed by the tool) takes it over the
+//        window in the middle of a turn
+// When: the loop finds the request that follows the tool result over the window, and a normal
+//       turn follows, and the SDK sessions are released and the run takes another
+// Then: the proactive trigger made nothing (no compaction at the turn's first request, above the
+//       threshold): the retry of the hard window alone cut before the call and made the second
+//       checkpoint (one `Compacted` of the automatic reason, no refusal, no window-exhausted
+//       stop); B is written out from the fixture (the goal, the checkpoint with the first batch's
+//       row, the instruction and the column of the call's result), the host's own B and the real
+//       `tools/list` and the wire catalog of the new session are the host's; no tool call or result
+//       is on any wire body, the call ran once; N reuses B and so does the resumed session
 #[tokio::test(flavor = "multi_thread")]
-async fn a_context_window_reached_in_the_middle_of_a_turn_is_compacted_and_b_carries_the_results() {
-    let rig = start_auto(MID_TURN_WINDOW, 1.0).await;
+async fn a_context_window_reached_in_the_middle_of_a_turn_is_compacted_by_the_retry_alone_and_b_carries_the_results()
+ {
+    let rig = start_auto(MID_TURN_WINDOW, 0.75).await;
     let mut events = rig.bus.subscribe();
     let mut audit = rig.bus.subscribe();
     let run = rig.chat("sdk-hard-window-open", GOAL);
     let run_text = run.to_string();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let copy = rig.copy_of(run).unwrap();
+    let first_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
     let path = long_path();
-    let input = format!(
-        "read it {}",
-        calls_marker(&[(READ, json!({ "path": path }))])
-    );
-    turn(&rig, &mut events, run, &"q".repeat(EARLIER_TURN_BYTES)).await;
-    turn(&rig, &mut events, run, &input).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"{path}"}}]"#),
+    )
+    .await;
+    let instructions = instruction_blocks(&rig.mock.requests()[0]);
+    let [first_call] = tool_use_ids(&rig.mock.requests()[2])
+        .try_into()
+        .expect("one call");
 
+    // The first checkpoint is a manual one; the turns after it stay above the threshold.
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+    let older_input = format!("fourth question {}", "m".repeat(MID_TURN_OLDER_BYTES));
+    turn(&rig, &mut events, run, &older_input).await;
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let first_checkpoint = format!("ckpt-{run_text}-0");
+    assert_eq!(
+        compacted_ids(&seen),
+        std::slice::from_ref(&first_checkpoint),
+        "only the manual compaction so far"
+    );
+    let mut started = tool_started(&seen);
+    let mut refusals = compaction_failures(&seen);
+    let second_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(second_session, first_session);
+    let boundary_1 = binding_of(&copy)["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_notice = the_boundary_notice(
+        &seen,
+        &first_session,
+        &second_session,
+        &first_checkpoint,
+        &boundary_1,
+        "(compaction)",
+    );
+    let before = rig.mock.requests().len();
+
+    // The read that takes the context over the window in the middle of the turn.
+    let second_path = "r".repeat(MID_TURN_PATH_BYTES);
+    let input = format!(
+        "read again {}",
+        calls_marker(&[(READ, json!({ "path": second_path }))])
+    );
+    turn(&rig, &mut events, run, &input).await;
     let requests = rig.mock.requests();
     assert_eq!(
         requests.len(),
-        4,
-        "the goal, the long turn, the input that made the call, and B"
+        before + 2,
+        "the input that made the call, and B"
     );
     let raw = stored_messages(&rig, run);
     let (first, last) = stored_batch(&raw);
     let [call_id] = stored_call_ids(&raw, first)
         .try_into()
         .expect("one call in the batch");
-    let checkpoint_id = format!("ckpt-{run_text}-0");
+    let second_checkpoint = format!("ckpt-{run_text}-1");
     let column = format!(
         "[RESULTS AFTER THE CHECKPOINT: message_index {first}..={last}]\n{NOTICE}\n\
          ## 完了済み結果（1 件）\n{}",
-        column_row(1, 1, &call_id, READ, Some(&path), &raw)
+        column_row(1, 1, &call_id, READ, Some(&second_path), &raw)
     );
+    let b = &requests[before + 1];
     assert_b_is(
-        &requests[3],
+        b,
         &format!(
-            "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n\n\n{input}\n\n{column}"
+            "{}\n\n{column}",
+            expected_long_b(
+                &second_checkpoint,
+                &first_call,
+                READ_RESULT_POSITION,
+                &path,
+                &input
+            )
         ),
     );
-    assert_no_call_or_result_on_the_wire(&requests);
+    assert!(
+        !host_texts(b)[0].contains(&older_input),
+        "the older long input is left out of the checkpoint"
+    );
+    assert_no_call_or_result_on_the_wire(&requests[3..]);
     let checkpoints = stored_checkpoints(&rig, run);
-    assert_eq!(checkpoints.len(), 1);
-    assert_eq!(checkpoints[0]["range"][1], first);
+    assert_eq!(checkpoints.len(), 2);
+    assert_eq!(checkpoints[1]["range"][1], first);
+
+    // The retry alone made the checkpoint, not the proactive trigger: the turn's first request
+    // was above the threshold with the trigger suspended, below the window.
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
-    let reasons: Vec<_> = seen
+    let compacted: Vec<_> = seen
         .iter()
         .filter_map(|event| match &event.kind {
-            EventKind::Compaction(CompactionEvent::Compacted { reason, .. }) => Some(*reason),
+            EventKind::Compaction(CompactionEvent::Compacted {
+                checkpoint_id,
+                reason,
+                estimated_tokens_before,
+                ..
+            }) => Some((checkpoint_id.clone(), *reason, *estimated_tokens_before)),
             _ => None,
         })
         .collect();
-    assert_eq!(reasons, [event_bus::CompactionReason::Automatic]);
-    assert!(compaction_failures(&seen).is_empty());
-    assert_eq!(tool_started(&seen), [call_id]);
-    assert_eq!(rig.executed.count(), 1);
+    let [(id, reason, estimated_before)] = compacted.as_slice() else {
+        panic!("one compaction: {compacted:?}");
+    };
+    assert_eq!(id, &second_checkpoint);
+    assert_eq!(*reason, event_bus::CompactionReason::Automatic);
+    assert!(
+        *estimated_before >= MID_TURN_WINDOW,
+        "the compaction was asked at the window ({estimated_before} of {MID_TURN_WINDOW}), not at the threshold"
+    );
+    assert!(
+        requests[before].prompt_bytes < MID_TURN_WINDOW as usize * BYTES_PER_TOKEN,
+        "the input's own request was below the window"
+    );
+    refusals.extend(compaction_failures(&seen));
+    assert!(refusals.is_empty(), "{refusals:?}");
+    started.extend(tool_started(&seen));
+    assert_eq!(
+        started.len(),
+        2,
+        "the call was dispatched once: {started:?}"
+    );
+    assert_eq!(rig.executed.count(), 2);
 
+    // The new session, the host's own B, the real `tools/list` and the wire.
+    let third_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    assert!(third_session != second_session && third_session != first_session);
+    let binding = binding_of(&copy);
+    assert_eq!(binding["transition"]["replaced"], second_session);
+    assert_eq!(binding["transition"]["checkpoint"], second_checkpoint);
+    let boundary_2 = binding["transition"]["boundary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listed = mcp_tools(&host_tools_of_run(&rig, run));
+    assert_session_catalog(&copy, &third_session, &listed, b);
+    assert_eq!(wire_catalog(&requests[before - 1]), wire_catalog(b));
+    let checkpoint_text = format!(
+        "[COMPACTION CHECKPOINT {second_checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n{}\n",
+        column_row(1, 1, &first_call, READ, Some(&path), &raw)
+            .trim_end_matches('\n')
+            .to_owned()
+    );
+    assert_host_b(&rig, run, &checkpoint_text, &input, &column);
+    let second_notice = the_boundary_notice(
+        &seen,
+        &second_session,
+        &third_session,
+        &second_checkpoint,
+        &boundary_2,
+        "(compaction)",
+    );
+
+    // B -> N.
     turn(&rig, &mut events, run, "the next normal turn").await;
     let requests = rig.mock.requests();
-    let (b, n) = (&requests[3], &requests[4]);
-    let instructions = instruction_blocks(&requests[0]);
+    let (b, n) = (&requests[before + 1], &requests[before + 2]);
     assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
     assert!(
         reuses_previous_input(b, n),
@@ -4583,13 +4787,178 @@ async fn a_context_window_reached_in_the_middle_of_a_turn_is_compacted_and_b_car
         n.cached_bytes,
         b.prompt_bytes
     );
+    sdk::suspend_all().await;
+    rig.settle().await;
+    turn(&rig, &mut events, run, "after the release").await;
+    let requests = rig.mock.requests();
+    let (n, resumed) = (&requests[before + 2], &requests[before + 3]);
+    assert_eq!(host_continuity_broken_with(n, resumed, &instructions), None);
+    assert!(reuses_previous_input(n, resumed));
+    assert_eq!(binding_of(&copy)["session_id"], third_session);
+    let (later, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(compacted_ids(&later).is_empty());
+    assert!(tool_started(&later).is_empty());
+    assert_wire_clean(
+        &requests,
+        &WireRules {
+            sessions: vec![
+                (0, first_session),
+                (3, second_session),
+                (before + 1, third_session),
+            ],
+            checkpoints: vec![
+                (first_checkpoint, 3..before + 1),
+                (second_checkpoint, before + 1..usize::MAX),
+            ],
+            boundary_ids: vec![boundary_1, boundary_2],
+            notices: vec![first_notice, second_notice],
+            refusals,
+        },
+    );
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
+/// The host's own B, as its runtime holds the last provider input of the run, in full: the system
+/// messages, the goal, the checkpoint with the latest instruction, and the column, each a
+/// message of its own, against blocks written out here, and its tools against the catalog the
+/// session was listed. (The wire carries them as one input.)
+fn assert_host_b(rig: &Rig, run: RunId, checkpoint: &str, instruction: &str, column: &str) {
+    let input = rig
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .and_then(|intent| intent.provider_input)
+        .expect("the run's last provider input is held");
+    let text = |text: &str| providers::ContentBlock::Text { text: text.into() };
+    let user: Vec<&providers::Message> = input
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        user,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![text(GOAL)],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![text(checkpoint), text(instruction)],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![text(column)],
+            },
+        ],
+        "the host's B"
+    );
+}
+
+// Given: an Orchestrator whose earlier step read a file with a 20,000-byte output (the fixture's
+//        `fill`, the target unchanged) and whose next step calls a read of the same size, `compact`
+//        and a third call together: the checkpoint's own body (the earlier batch's row, with as
+//        much of its output as fits) and the column of the new batch each want more than a quarter
+//        of the one summary limit
+// When: the agent's compaction cuts before the batch and the host draws the batch's results
+// Then: the checkpoint's body and the column together are within the limit (16,384 bytes, written
+//       out here): the room the checkpoint recorded for the column is the limit less what the
+//       checkpoint took, the checkpoint held back at least a quarter of the limit for the column,
+//       the column keeps the required row of each of the three calls and cuts the output with the
+//       actual `抜粋` count of the whole stored result
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checkpoint_and_the_column_of_the_batch_after_it_share_the_one_summary_limit() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat_as(runtime::Role::Orchestrator, "sdk-shared-limit", GOAL);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt","fill":20000}}]"#),
+    )
+    .await;
+    let input = format!(
+        "go {}",
+        calls_marker(&[
+            (READ, json!({"path": "b.txt", "fill": 10_000})),
+            ("compact", json!({})),
+            (READ, json!({"path": "c.txt", "fill": 10_000})),
+        ])
+    );
+    turn(&rig, &mut events, run, &input).await;
+
+    let raw = stored_messages(&rig, run);
+    let (first, _) = stored_batch(&raw);
+    let [read_before, compact, read_after] = stored_call_ids(&raw, first)
+        .try_into()
+        .expect("three calls in the batch");
+    let checkpoints = stored_checkpoints(&rig, run);
+    assert_eq!(checkpoints.len(), 1);
+    let body = checkpoints[0]["summary"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let batch = &checkpoints[0]["sdk_projection"]["after_batch"];
+    let column = batch["drawn"]["text"].as_str().unwrap();
+    assert!(
+        body.len() > SUMMARY_LIMIT / 2 && column.len() >= SUMMARY_LIMIT / 4,
+        "both want room: {} and {} bytes",
+        body.len(),
+        column.len()
+    );
+    assert!(
+        body.len() <= SUMMARY_LIMIT - SUMMARY_LIMIT / 4,
+        "the checkpoint held back the column's quarter: {} bytes",
+        body.len()
+    );
+    assert_eq!(
+        batch["room"],
+        SUMMARY_LIMIT - body.len(),
+        "the column's room is what the checkpoint left"
+    );
+    assert!(
+        body.len() + column.len() <= SUMMARY_LIMIT,
+        "{} + {} bytes are over the limit of {SUMMARY_LIMIT}",
+        body.len(),
+        column.len()
+    );
+    for (nth, call) in [(1, &read_before), (2, &compact), (3, &read_after)] {
+        assert!(
+            column.contains(&format!("### {nth}/3 呼出し=\"{call}\"")),
+            "the required row of call {nth}: {column}"
+        );
+    }
+    let cut = column
+        .split("抜粋: ")
+        .nth(1)
+        .expect("the output is cut")
+        .split(" bytes")
+        .next()
+        .unwrap();
+    let (shown, whole) = cut.split_once('/').unwrap();
+    assert_eq!(
+        whole.parse::<usize>().unwrap(),
+        stored_result_text(&raw, &read_after).len(),
+        "the count names the whole stored result"
+    );
+    assert!(shown.parse::<usize>().unwrap() < whole.parse::<usize>().unwrap());
+
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
 /// The reason a run ends with, waiting for its `Error` phase.
+#[cfg(feature = "recovery-test-support")]
 async fn until_error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
     loop {
         let event = events.recv().await.expect("the bus stays open");
@@ -4614,6 +4983,7 @@ async fn until_error_reason(events: &mut event_bus::EventReceiver, run: RunId) -
 
 /// What a run's copy directory held at one moment: the raw bytes of its binding, whether a
 /// boundary record is there, and the names under `stage/` and directly in the copy.
+#[cfg(feature = "recovery-test-support")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CopyState {
     binding: Option<Vec<u8>>,
@@ -4622,6 +4992,7 @@ struct CopyState {
     top: Vec<String>,
 }
 
+#[cfg(feature = "recovery-test-support")]
 impl CopyState {
     /// Reads the copy with plain `std::fs` calls: no runtime lock is taken and nothing of the
     /// runtime is entered, which is what the terminal probe (it runs with the run's dispatch
@@ -4663,6 +5034,7 @@ impl CopyState {
 //       step, before the session and copy are collected, the copy keeps the boundary's record
 //       and the old binding with its pending call (the record is not dropped by the failure, and
 //       no tool result was returned), no candidate is left, and the failure was shown once
+#[cfg(feature = "recovery-test-support")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_candidate_that_cannot_start_over_an_open_batch_refuses_the_next_request_and_sends_nothing()
  {
@@ -4764,4 +5136,14 @@ async fn a_candidate_that_cannot_start_over_an_open_batch_refuses_the_next_reque
             refusals: failures,
         },
     );
+}
+
+/// The summary limit (the default), written out: the checkpoint and the column of the batch drawn
+/// after it share it.
+const SUMMARY_LIMIT: usize = 16_384;
+
+/// The room the checkpoint leaves its column: the limit less the checkpoint line and the body
+/// (the notice and its line break alone, for a checkpoint with nothing older to carry).
+fn column_room(checkpoint_id: &str) -> usize {
+    SUMMARY_LIMIT - format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n").len() - (NOTICE.len() + 1)
 }

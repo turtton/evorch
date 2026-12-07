@@ -62,6 +62,9 @@ pub struct SdkProjection {
 pub struct AfterBatch {
     /// Raw index of the batch's assistant message (the checkpoint range's end).
     pub first: usize,
+    /// Bytes of the summary limit the checkpoint left for the column: the column is drawn within
+    /// them, so that the two together stay within the one limit.
+    pub room: usize,
     /// Set once the batch is complete and drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawn: Option<DrawnColumn>,
@@ -552,12 +555,34 @@ impl AgentContext {
         context
     }
 
+    /// Whether the latest checkpoint was committed over the tool batch that holds one of the calls
+    /// `waited` (A6): the compaction's own boundary is still to be completed with that batch's
+    /// results, and B is not sent yet.
+    pub(crate) fn holds_boundary_over_batch_of(&self, waited: &[String]) -> bool {
+        let Some(first) = self
+            .latest_checkpoint()
+            .and_then(|checkpoint| checkpoint.sdk_projection.as_ref())
+            .and_then(|data| data.after_batch.as_ref())
+            .map(|batch| batch.first)
+        else {
+            return false;
+        };
+        self.messages.get(first).is_some_and(|message| {
+            message.content.iter().any(
+                |block| matches!(block, ContentBlock::ToolUse { id, .. } if waited.contains(id)),
+            )
+        })
+    }
+
     /// The batch the latest checkpoint was committed over (its assistant message's raw index)
-    /// when the host has not drawn it yet.
-    pub(crate) fn undrawn_after_batch(&self) -> Option<(&CompactionCheckpoint, usize)> {
+    /// when the host has not drawn it yet, with the room its column has.
+    pub(crate) fn undrawn_after_batch(&self) -> Option<(&CompactionCheckpoint, usize, usize)> {
         let checkpoint = self.latest_checkpoint()?;
         let batch = checkpoint.sdk_projection.as_ref()?.after_batch.as_ref()?;
-        batch.drawn.is_none().then_some((checkpoint, batch.first))
+        batch
+            .drawn
+            .is_none()
+            .then_some((checkpoint, batch.first, batch.room))
     }
 
     /// Records the column the host drew for the batch the latest checkpoint was committed
@@ -638,6 +663,7 @@ mod tests {
             folded: Some((3, 9)),
             after_batch: Some(AfterBatch {
                 first: 3,
+                room: 40,
                 drawn: Some(DrawnColumn {
                     last: 5,
                     text: "column".into(),

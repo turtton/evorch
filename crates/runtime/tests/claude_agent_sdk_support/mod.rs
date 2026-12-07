@@ -246,8 +246,11 @@ impl Tool for HostTool {
             hold.release.notified().await;
         }
         let path = input["path"].as_str().unwrap_or_default();
+        // `fill` (not part of the schema) makes the output that many bytes longer, with the target
+        // unchanged.
+        let fill = input["fill"].as_u64().unwrap_or(0) as usize;
         Ok(match self.kind {
-            Kind::Read => ToolResult::success(format!("contents of {path}")),
+            Kind::Read => ToolResult::success(format!("contents of {path}{}", "f".repeat(fill))),
             // The path `huge.png` asks for an image near the host's own limit.
             Kind::Shot => ToolResult::success("a screenshot").with_image(ToolImage {
                 media_type: "image/png".into(),

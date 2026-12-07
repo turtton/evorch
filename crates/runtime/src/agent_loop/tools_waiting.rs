@@ -203,6 +203,11 @@ impl LoopState {
         // Only the `wait` tool's waits and a foreground `delegate` wave are summarized (5a, 5b).
         // A reply wait is left to the refusal that holds without a summary.
         let summarizable = summarizes_restart(&self.recovery_waits);
+        let waited: Vec<String> = self
+            .recovery_waits
+            .iter()
+            .map(|wait| wait.tool_call_id.clone())
+            .collect();
         while let Some(wait) = self.recovery_waits.first().cloned() {
             let Some(runtime) = self.runtime() else {
                 self.finish_error("runtime disappeared".into());
@@ -232,6 +237,12 @@ impl LoopState {
         }
         if !summarizable {
             return self.summarize_unreadable_restore().await;
+        }
+        // A compaction that committed over the batch this wait belongs to has its own boundary
+        // open: B is sent from that checkpoint once the wait's result is in (the host draws the
+        // column then). A second summary would be refused by the session that waits for B.
+        if self.context.holds_boundary_over_batch_of(&waited) {
+            return true;
         }
         self.summarize_sealed_restart().await
     }

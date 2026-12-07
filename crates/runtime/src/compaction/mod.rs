@@ -776,6 +776,21 @@ pub(crate) async fn compact_candidate(
             return Err(CompactionError::NothingToCompact);
         }
     }
+    // The column of the batch the session waits on is drawn from what the checkpoint leaves of
+    // the one summary limit: its share is held back from the body.
+    let column_reserve = match open_batch.filter(|_| sdk) {
+        Some(first) => sdk_after_batch::reserve(
+            &context.messages,
+            first,
+            usize::try_from(settings.max_summary_bytes).unwrap_or(usize::MAX),
+            &format!(
+                "ckpt-{}-{}",
+                state.caller_run_id(),
+                state.compaction.checkpoint_seq
+            ),
+        )?,
+        None => 0,
+    };
     // cut の protected floor が先頭 User(goal) を保護するため、goal は raw 履歴全体から取得する。
     let goal = first_user_text(&context.messages);
     let text_view = (!idle_compaction).then(|| context.text_compaction_view());
@@ -924,7 +939,13 @@ pub(crate) async fn compact_candidate(
     } else if sdk {
         operation.path(event_bus::CompactionMode::Structural);
         split_sdk(
-            sdk_parts(state, context, (plan.start, plan.end), text_view.as_ref()),
+            sdk_parts(
+                state,
+                context,
+                (plan.start, plan.end),
+                text_view.as_ref(),
+                column_reserve,
+            ),
             &mut sdk_built,
         )
     } else {
@@ -1024,10 +1045,28 @@ pub(crate) async fn compact_candidate(
         protects_history,
         sdk_projection: None,
     };
+    // What the checkpoint leaves of the one summary limit is the room of the column.
+    let column_room = {
+        let limit = usize::try_from(settings.max_summary_bytes).unwrap_or(usize::MAX);
+        let attachment: usize = sdk_built.as_ref().map_or(0, |parts| {
+            parts
+                .attachment
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Text { text } => text.len(),
+                    _ => 0,
+                })
+                .sum()
+        });
+        limit.saturating_sub(
+            format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n").len() + summary.len() + attachment,
+        )
+    };
     attach_projection_or_memory(state, &mut checkpoint, sdk_built)?;
     if let Some(first) = open_batch.filter(|_| sdk) {
-        // The cut ends exactly before the batch the session waits on; the host draws the batch
-        // when it is complete.
+        // The cut ends exactly before the batch the session waits on. A batch that is complete
+        // is drawn now, so that the window check below counts its column and not its raw
+        // messages; one that is not is drawn by the host when it completes.
         let data = checkpoint
             .sdk_projection
             .as_mut()
@@ -1037,12 +1076,32 @@ pub(crate) async fn compact_candidate(
                 "the cut does not end before the tool batch the SDK session waits on".into(),
             ));
         };
-        data.after_batch = Some(crate::context::AfterBatch { first, drawn: None });
+        let drawn =
+            sdk_after_batch::draw_column(&context.messages, first, column_room, &checkpoint_id)?
+                .map(|column| crate::context::DrawnColumn {
+                    last: column.last,
+                    text: column.text,
+                });
+        data.after_batch = Some(crate::context::AfterBatch {
+            first,
+            room: column_room,
+            drawn,
+        });
     }
     let mut prepared = context.clone();
     prepared.apply_checkpoint(checkpoint);
-    let estimated_after =
-        estimate_tokens(&prepared.visible_messages()).saturating_add(state.estimated_tool_tokens());
+    let fitted = match open_batch.filter(|_| sdk) {
+        // A batch that is not drawn yet is not part of what B carries: its raw messages are not
+        // counted, and the projection with its column is checked when it is drawn.
+        Some(first) if prepared.undrawn_after_batch().is_some() => prepared
+            .visible_indexed()
+            .into_iter()
+            .filter(|(index, _)| *index < first)
+            .map(|(_, message)| message)
+            .collect(),
+        _ => prepared.visible_messages(),
+    };
+    let estimated_after = estimate_tokens(&fitted).saturating_add(state.estimated_tool_tokens());
     if protects_history && estimated_after >= window {
         return Err(CompactionError::PrepareFailed(
             "protected history does not fit the target context window".into(),
@@ -1732,7 +1791,7 @@ async fn resummarize_history(
     let (result, usage) = if sdk {
         operation.path(event_bus::CompactionMode::Structural);
         split_sdk(
-            sdk_parts(state, context, (start, end), None),
+            sdk_parts(state, context, (start, end), None, 0),
             &mut sdk_built,
         )
     } else {
@@ -1970,6 +2029,7 @@ fn sdk_parts(
     context: &crate::AgentContext,
     range: (usize, usize),
     view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
+    column_reserve: usize,
 ) -> Result<SdkParts, summary::SummarizeError> {
     if let Some(Err(unreadable)) = view {
         return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
@@ -1994,9 +2054,11 @@ fn sdk_parts(
             })
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
-    let Some(budget) = limit.checked_sub(counted) else {
+    // The checkpoint's share of the limit leaves the column's share (`column_reserve`) out.
+    let held = counted.saturating_add(column_reserve);
+    let Some(budget) = limit.checked_sub(held) else {
         return Err(sdk_projection::ProjectionError::Overflow {
-            required: counted,
+            required: held,
             limit,
         }
         .into());

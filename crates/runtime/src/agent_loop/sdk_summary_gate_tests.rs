@@ -561,6 +561,7 @@ fn committed_over_batch(state: &mut LoopState) {
             sdk_projection: Some(crate::context::SdkProjection {
                 after_batch: Some(crate::context::AfterBatch {
                     first: 4,
+                    room: 4_096,
                     drawn: None,
                 }),
                 ..Default::default()
@@ -675,6 +676,31 @@ async fn a_batch_that_cannot_be_drawn_or_does_not_fit_the_window_is_refused_and_
     let draw = crate::compaction::sdk_after_batch::draw_after_batch;
     let model = Destination::new(true);
 
+    // A window between what the history the checkpoint leaves comes to without the column and
+    // with it: the batch fits without its column and not with it. (Both sizes are measured on
+    // a state that draws within a large window.)
+    let (without, with) = {
+        let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
+        committed_over_batch(&mut state);
+        for id in ["call-1", "call-2"] {
+            state
+                .context
+                .push_tool_result(id, tools::ToolResult::success("contents of a.txt"));
+        }
+        let without: Vec<_> = state
+            .context
+            .visible_indexed()
+            .into_iter()
+            .filter(|(index, _)| *index < 4)
+            .map(|(_, message)| message)
+            .collect();
+        let without = state.estimated_context_tokens(&without);
+        assert!(draw(&mut state).unwrap(), "drawn within the default window");
+        let with = state.estimated_context_tokens(&state.context.visible_messages());
+        runtime.cancel(state.caller_run_id()).unwrap();
+        (without, with)
+    };
+    assert!(without < with, "{without} < {with}");
     let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
     committed_over_batch(&mut state);
     for id in ["call-1", "call-2"] {
@@ -683,7 +709,7 @@ async fn a_batch_that_cannot_be_drawn_or_does_not_fit_the_window_is_refused_and_
             .push_tool_result(id, tools::ToolResult::success("contents of a.txt"));
     }
     let before = state.context.visible_messages();
-    state.shared.compaction.context_window_tokens = 20;
+    state.shared.compaction.context_window_tokens = (without + with) / 2;
     let error = draw(&mut state).unwrap_err().to_string();
     assert!(
         error.contains("ckpt-x") && error.contains("do not fit the context window"),
@@ -732,5 +758,79 @@ async fn a_batch_that_cannot_be_drawn_or_does_not_fit_the_window_is_refused_and_
     let error = draw(&mut state).unwrap_err();
     assert!(error.is_tool_input_secret(), "{error}");
     assert_eq!(state.context.visible_messages(), before);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+fn heavy_batch(state: &mut LoopState, input_bytes: usize, result_bytes: Option<usize>) {
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "call-1".into(),
+            name: "read".into(),
+            input: serde_json::json!({ "path": "p".repeat(input_bytes) }),
+        }],
+    });
+    if let Some(bytes) = result_bytes {
+        state
+            .context
+            .push_tool_result("call-1", tools::ToolResult::success("t".repeat(bytes)));
+    }
+}
+
+// Given: a run toward the SDK backend whose last step called a tool; the window is far below the
+//        size of the raw batch (a 200,000-byte text result, of which the results column keeps an
+//        excerpt, or a 200,000-byte call input with no result yet) and well above what
+//        the history the session is given and the column come to
+// When: a manual compaction is asked and the backend refuses to prepare the session
+// Then: the batch's raw messages are not what is counted: the window check passes and the
+//       boundary is prepared (once, as an open batch); a complete batch's column is what
+//       the check counts, so a column that does not fit the window is refused before anything is
+//       prepared
+#[tokio::test]
+async fn the_window_check_of_a_compaction_over_an_open_batch_counts_the_column_and_not_the_raw_batch()
+ {
+    for (what, input, image) in [
+        ("a long text result", 10, Some(200_000)),
+        ("no result yet", 200_000, None),
+    ] {
+        let model = Destination::new(true);
+        let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
+        heavy_batch(&mut state, input, image);
+        let raw_tokens = state.estimated_context_tokens(&state.context.visible_messages());
+        state.shared.compaction.context_window_tokens = 20_000;
+        assert!(raw_tokens > 40_000, "{what}: the raw batch is {raw_tokens}");
+
+        let error = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("the session cannot be stopped"),
+            "{what}: {error}"
+        );
+        let prepared = model.prepared.lock().unwrap();
+        assert!(
+            matches!(prepared.as_slice(), [seen] if seen.open_batch),
+            "{what}: prepared once over the open batch"
+        );
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+
+    // A complete batch whose column does not fit: refused at the commit, before the session is
+    // prepared. A 12,000-byte text result is drawn in full.
+    let model = Destination::new(true);
+    let (_dir, _storage, runtime, mut state) = fixture(&model, &[]).await;
+    heavy_batch(&mut state, 10, Some(12_000));
+    state.shared.compaction.context_window_tokens = 1_000;
+    let error = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not fit the target context window"),
+        "{error}"
+    );
+    assert!(model.prepared.lock().unwrap().is_empty());
+    assert!(state.context.checkpoints().is_empty());
     runtime.cancel(state.caller_run_id()).unwrap();
 }

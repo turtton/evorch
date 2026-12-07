@@ -12,28 +12,87 @@
 //!
 //! The projection as a whole (system, tools, the checkpoint and the column) is checked against
 //! the window before anything is recorded.
+//!
+//! The checkpoint and the column together are within the one summary limit: the checkpoint body
+//! is built with the column's share held back ([`reserve`]), and the column is drawn in what the
+//! checkpoint left of the limit (`AfterBatch::room`). A batch that is complete when the
+//! checkpoint is committed is drawn then, so the window check at the commit counts the column
+//! and not the raw batch; one that is not is drawn when it completes, and checked again.
 
 use super::CompactionError;
 use super::sdk_result_correspondence::correspondence_values;
 use super::sdk_result_section::{ResultSectionError, match_batch, render_result_section};
 use crate::agent_loop::LoopState;
 use crate::tool_input_secret::{Boundary, check_messages};
+use providers::Message;
 
-/// Draws the batch the latest checkpoint was committed over, once it is complete. `Ok(true)`
-/// when the column was drawn and recorded now; `Ok(false)` when there is nothing to draw (no
-/// undrawn batch, or a call of the batch still has no result). A batch that contradicts its
-/// results, a secret in it, a column that cannot be drawn within the summary limit and a
-/// projection that does not fit the window are errors, and nothing is recorded for them.
-pub(crate) fn draw_after_batch(state: &mut LoopState) -> Result<bool, CompactionError> {
-    let Some((checkpoint, first)) = state.context.undrawn_after_batch() else {
-        return Ok(false);
-    };
-    let checkpoint_id = checkpoint.id.clone();
-    let messages = &state.context.messages;
+/// The share of the summary limit that is kept for the column when the batch's results are not
+/// all there yet (so their rows cannot be measured): a quarter of the limit.
+const UNMEASURED_RESERVE_DIVISOR: usize = 4;
+
+/// What a column of the batch at `first` is drawn as: the last raw result message it stands for
+/// and its text.
+pub(super) struct Column {
+    pub(super) last: usize,
+    pub(super) text: String,
+}
+
+fn heading(first: usize, last: usize) -> String {
+    format!("[RESULTS AFTER THE CHECKPOINT: message_index {first}..={last}]\n")
+}
+
+fn drawing_failed(checkpoint: &str, detail: &str) -> CompactionError {
+    CompactionError::PrepareFailed(format!(
+        "the results of the tool batch that completed after checkpoint {checkpoint} cannot be drawn: {detail}"
+    ))
+}
+
+/// The bytes of the summary limit that the checkpoint body leaves to the column of the batch at
+/// `first`: its heading and required rows when the results are all there (a call whose rows do
+/// not fit is the checkpoint's failure, not a later one), else a quarter of the limit, and never
+/// less than that quarter. The checkpoint and the column together stay within the one limit.
+pub(super) fn reserve(
+    messages: &[Message],
+    first: usize,
+    limit: usize,
+    checkpoint_id: &str,
+) -> Result<usize, CompactionError> {
+    let share = limit / UNMEASURED_RESERVE_DIVISOR;
     let matched = match match_batch(messages, first) {
         Ok(matched) => matched,
-        Err(ResultSectionError::MissingResult(_)) => return Ok(false),
-        Err(other) => return Err(drawing_failed(&checkpoint_id, &other.to_string())),
+        Err(ResultSectionError::MissingResult(_)) => return Ok(share),
+        Err(other) => return Err(drawing_failed(checkpoint_id, &other.to_string())),
+    };
+    let last = matched
+        .iter()
+        .map(|found| found.message)
+        .max()
+        .unwrap_or(first);
+    let values = correspondence_values(messages, first)
+        .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
+    let required = match render_result_section(messages, first, &values, 0) {
+        Err(ResultSectionError::RequiredOverflow { required, .. }) => required,
+        Err(other) => return Err(drawing_failed(checkpoint_id, &other.to_string())),
+        Ok(_) => 0,
+    };
+    Ok(required
+        .saturating_add(heading(first, last).len())
+        .max(share))
+}
+
+/// Draws the column of the batch at `first` within `room` bytes, once every call of it has its
+/// result: `Ok(None)` while a call still has none. A batch that contradicts its results, a
+/// secret in it and a column that does not fit `room` are errors.
+pub(super) fn draw_column(
+    messages: &[Message],
+    first: usize,
+    room: usize,
+    checkpoint_id: &str,
+) -> Result<Option<Column>, CompactionError> {
+    let matched = match match_batch(messages, first) {
+        Ok(matched) => matched,
+        Err(ResultSectionError::MissingResult(_)) => return Ok(None),
+        Err(other) => return Err(drawing_failed(checkpoint_id, &other.to_string())),
     };
     let last = matched
         .iter()
@@ -44,26 +103,45 @@ pub(crate) fn draw_after_batch(state: &mut LoopState) -> Result<bool, Compaction
         (first..=last).map(|index| (index, &messages[index])),
         Boundary::Compaction,
     )?;
-    let heading = format!("[RESULTS AFTER THE CHECKPOINT: message_index {first}..={last}]\n");
-    let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
-    let room = limit.checked_sub(heading.len()).ok_or_else(|| {
+    let heading = heading(first, last);
+    let section_room = room.checked_sub(heading.len()).ok_or_else(|| {
         drawing_failed(
-            &checkpoint_id,
+            checkpoint_id,
             &format!(
-                "the heading needs {} bytes but the limit is {limit}",
+                "the heading needs {} bytes but the column has {room}",
                 heading.len()
             ),
         )
     })?;
     let values = correspondence_values(messages, first)
-        .map_err(|error| drawing_failed(&checkpoint_id, &error.to_string()))?;
-    let section = render_result_section(messages, first, &values, room)
-        .map_err(|error| drawing_failed(&checkpoint_id, &error.to_string()))?;
-    let text = format!("{heading}{}", section.text);
+        .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
+    let section = render_result_section(messages, first, &values, section_room)
+        .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
+    Ok(Some(Column {
+        last,
+        text: format!("{heading}{}", section.text),
+    }))
+}
+
+/// Draws the batch the latest checkpoint was committed over, once it is complete. `Ok(true)`
+/// when the column was drawn and recorded now; `Ok(false)` when there is nothing to draw (no
+/// undrawn batch, or a call of the batch still has no result). The column takes the room the
+/// checkpoint left it (typed data), so the two together are within the summary limit. A batch
+/// that contradicts its results, a secret in it, a column that cannot be drawn in that room and
+/// a projection that does not fit the window are errors, and nothing is recorded for them.
+pub(crate) fn draw_after_batch(state: &mut LoopState) -> Result<bool, CompactionError> {
+    let Some((checkpoint, first, room)) = state.context.undrawn_after_batch() else {
+        return Ok(false);
+    };
+    let checkpoint_id = checkpoint.id.clone();
+    let Some(column) = draw_column(&state.context.messages, first, room, &checkpoint_id)? else {
+        return Ok(false);
+    };
+    let (last, text) = (column.last, column.text);
 
     // The whole projection, not the column alone, has to fit the window B is sent in.
     let mut drawn = state.context.clone();
-    if !drawn.record_drawn_batch(last, text.clone()) {
+    if !drawn.record_drawn_batch(last, text) {
         return Err(drawing_failed(
             &checkpoint_id,
             "the checkpoint holds no undrawn batch",
@@ -79,10 +157,4 @@ pub(crate) fn draw_after_batch(state: &mut LoopState) -> Result<bool, Compaction
     }
     state.context = drawn;
     Ok(true)
-}
-
-fn drawing_failed(checkpoint: &str, detail: &str) -> CompactionError {
-    CompactionError::PrepareFailed(format!(
-        "the results of the tool batch that completed after checkpoint {checkpoint} cannot be drawn: {detail}"
-    ))
 }
