@@ -539,7 +539,15 @@ impl Feature for MemoryFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        for id in std::mem::take(&mut self.to_check) {
+        // What is due (the list, the opened lesson, an update to look up) is read once the cut is
+        // replaced; the install makes it due again.
+        let held = ctx.reads_held();
+        let to_check = if held {
+            BTreeSet::new()
+        } else {
+            std::mem::take(&mut self.to_check)
+        };
+        for id in to_check {
             let tag = self.tag(Pending::Update(id.clone()));
             ctx.query(
                 tag,
@@ -560,10 +568,11 @@ impl Feature for MemoryFeature {
         self.toolbar(ui);
 
         let mut first_page = false;
-        if std::mem::take(&mut self.list_due) {
+        if !held && std::mem::take(&mut self.list_due) {
             first_page = true;
             self.begin_list(ctx, project.clone());
-        } else if self.list_read.take_ask_again()
+        } else if !held
+            && self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()
         {
             first_page = true;
@@ -578,11 +587,13 @@ impl Feature for MemoryFeature {
         {
             self.ask_list(ctx, request, Some(cursor));
         }
-        if std::mem::take(&mut self.detail_due)
+        if !held
+            && std::mem::take(&mut self.detail_due)
             && let Some(id) = self.selected.clone()
         {
             self.begin_detail(ctx, project.clone(), id);
-        } else if self.detail_read.take_ask_again()
+        } else if !held
+            && self.detail_read.take_ask_again()
             && let Some(request) = self.detail_request.clone()
         {
             self.ask_detail(ctx, request);

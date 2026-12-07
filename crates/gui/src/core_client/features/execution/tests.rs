@@ -49,6 +49,7 @@ pub(crate) fn screen_with_capabilities(
     Harness::new_ui_state(
         move |ui, screen: &mut Screen| {
             let view = FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities,
                 cache: &screen.cache,
@@ -1625,6 +1626,7 @@ impl Hidden {
             data: &mut super::super::data::DataInbox::default(),
             feature: FeatureId::Execution,
             view: FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &capabilities,
                 cache: &self.cache,

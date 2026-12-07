@@ -496,7 +496,7 @@ impl ExecutionFeature {
     /// ask nothing. What the window of reads in flight leaves unasked is dropped: the next
     /// pass that draws the tab works it out again from what is still missing.
     pub(super) fn send_agent_reads(&mut self, ctx: &mut FeatureContext<'_>) {
-        if self.thread.is_some() && self.names_askable {
+        if self.thread.is_some() && self.names_askable && !ctx.reads_held() {
             self.send_reads(ctx, true);
         }
         self.agent_names.clear();
@@ -1234,7 +1234,9 @@ impl Feature for ExecutionFeature {
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
+        let held = ctx.reads_held();
         if visibility.available
+            && !held
             && let Some((generation, request)) = self
                 .shell_jobs
                 .request(ctx.selection().thread.as_ref(), &ctx.cache().shell_jobs)
@@ -1279,7 +1281,7 @@ impl Feature for ExecutionFeature {
             self.goal_actions.clear();
             return;
         };
-        if self.execution_stale {
+        if self.execution_stale && !held {
             self.execution_stale = false;
             let tag = self.tag(Pending::Execution {
                 thread: thread.clone(),
@@ -1294,16 +1296,20 @@ impl Feature for ExecutionFeature {
                 })),
             );
         }
-        for request in self.plan.requests(self.plan_shown) {
-            let tag = self.tag(Pending::Plan {
-                kind: request.kind,
-                generation: request.generation,
-            });
-            ctx.query(tag, Query::Execution(request.query));
+        if !held {
+            for request in self.plan.requests(self.plan_shown) {
+                let tag = self.tag(Pending::Plan {
+                    kind: request.kind,
+                    generation: request.generation,
+                });
+                ctx.query(tag, Query::Execution(request.query));
+            }
         }
         self.send_goal_actions(ctx, &thread);
         // After the feature's own reads, so those come first in the client's queue.
-        self.send_name_reads(ctx);
+        if !held {
+            self.send_name_reads(ctx);
+        }
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {

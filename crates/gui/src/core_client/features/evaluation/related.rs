@@ -281,7 +281,7 @@ impl EvaluationFeature {
             self.related.clear_report();
             self.related.list_read.forget();
         }
-        if !self.related.started {
+        if !self.related.started && !ctx.reads_held() {
             self.begin_related(ctx);
         }
     }
@@ -374,7 +374,7 @@ impl EvaluationFeature {
     /// Once a pass: a read the core settled is asked again, and the next group is asked for
     /// after the one before it was answered.
     pub(super) fn maintain_related(&mut self, ctx: &mut FeatureContext<'_>) {
-        if !ctx.connected() || !self.related.started {
+        if !ctx.connected() || !self.related.started || ctx.reads_held() {
             return;
         }
         if self.related.list_read.take_ask_again()

@@ -797,19 +797,27 @@ impl McpFeature {
     }
 
     fn flush(&mut self, ctx: &mut FeatureContext<'_>) {
+        // While the cut is replaced a read waits here: it has no tag and is not recorded as
+        // asked until it leaves, and the pass after the install sends it. A command is sent as
+        // before: it is refused and said so.
+        let held = ctx.reads_held();
+        let mut kept = Vec::new();
         for outgoing in std::mem::take(&mut self.outbox) {
-            let tag = self.tag();
             match outgoing {
                 Outgoing::Command(command, pending) => {
+                    let tag = self.tag();
                     self.pending.insert(tag, pending);
                     ctx.command(tag, command);
                 }
+                query @ Outgoing::Query(..) if held => kept.push(query),
                 Outgoing::Query(query, pending) => {
+                    let tag = self.tag();
                     self.pending.insert(tag, pending);
                     ctx.query(tag, query);
                 }
             }
         }
+        self.outbox.extend(kept);
     }
 
     /// What a command outcome of unknown result is looked up with.
@@ -859,6 +867,9 @@ impl Feature for McpFeature {
             state.settings = None;
             state.loading = false;
         }
+        // A look-up that waited in the outbox is asked again below with the rest: once each.
+        self.outbox
+            .retain(|out| !matches!(out, Outgoing::Query(_, Pending::Lookup { .. })));
         self.reconcile();
     }
 
@@ -992,7 +1003,7 @@ impl Feature for McpFeature {
             return;
         };
         let known = self.projects.get(project.as_str());
-        if known.is_none_or(|p| p.settings.is_none() && !p.loading) {
+        if known.is_none_or(|p| p.settings.is_none() && !p.loading) && !ctx.reads_held() {
             self.refresh(&project);
         }
         self.draw(ui, &project);
@@ -2271,6 +2282,7 @@ mod tests {
                         data: &mut crate::core_client::features::data::DataInbox::default(),
                         feature: FeatureId::Mcp,
                         view: crate::core_client::features::FeatureView {
+                            reads_held: false,
                             connected: true,
                             capabilities: &[],
                             cache,
@@ -2848,5 +2860,182 @@ mod tests {
                 .query_by_label_contains("connects only to the addresses listed above")
                 .is_some()
         );
+    }
+
+    mod sync_hold {
+        use super::*;
+        use crate::core_client::features::{
+            DataInbox, FeatureAction, FeatureFrame, FeatureRequest, FeatureView, Selection,
+        };
+        use egui_kittest::kittest::Queryable;
+
+        const LOADING: &str = "Loading MCP servers…";
+
+        fn flush_with(feature: &mut McpFeature, reads_held: bool) -> Vec<FeatureAction> {
+            let cache = crate::core_client::cache::Cache::default();
+            let selection = Selection::default();
+            let mut frame = FeatureFrame::default();
+            let mut data = DataInbox::default();
+            let mut ctx = FeatureContext {
+                feature: FeatureId::Mcp,
+                view: FeatureView {
+                    reads_held,
+                    connected: true,
+                    capabilities: &[],
+                    cache: &cache,
+                    selection: &selection,
+                },
+                frame: &mut frame,
+                data: &mut data,
+            };
+            feature.flush(&mut ctx);
+            frame.actions
+        }
+
+        /// One drawn pass of the tab on project `p`; whether it showed the loading line.
+        fn render_with(feature: &mut McpFeature, reads_held: bool) -> (Vec<FeatureAction>, bool) {
+            let cache = crate::core_client::cache::Cache::default();
+            let selection = Selection {
+                project: Some(project()),
+                thread: None,
+            };
+            let mut frame = FeatureFrame::default();
+            let mut data = DataInbox::default();
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(800.0, 600.0))
+                .build_ui(|ui| {
+                    let mut ctx = FeatureContext {
+                        feature: FeatureId::Mcp,
+                        view: FeatureView {
+                            reads_held,
+                            connected: true,
+                            capabilities: &[],
+                            cache: &cache,
+                            selection: &selection,
+                        },
+                        frame: &mut frame,
+                        data: &mut data,
+                    };
+                    feature.render(ui, &mut ctx);
+                });
+            harness.run_steps(2);
+            let loading = harness.query_by_label(LOADING).is_some();
+            drop(harness);
+            (frame.actions, loading)
+        }
+
+        fn lookups(actions: &[FeatureAction]) -> usize {
+            actions
+                .iter()
+                .filter(|action| {
+                    matches!(
+                        action.request,
+                        FeatureRequest::Query(Query::Mcp(McpQuery::GetOperation { .. }))
+                    )
+                })
+                .count()
+        }
+
+        // Given: a project whose servers are not read, and a cut that is being replaced
+        // When: the tab is drawn
+        // Then: no refresh is made and none is recorded as under way, the loading line shows; drawn
+        //       after the install it refreshes once
+        #[test]
+        fn a_tab_drawn_during_the_replacement_refreshes_after_it() {
+            let mut feature = McpFeature::default();
+            let (held, loading) = render_with(&mut feature, true);
+            assert!(held.is_empty(), "{held:?}");
+            assert!(loading, "the tab says the servers are loading");
+            assert!(feature.pending.is_empty() && feature.outbox.is_empty());
+            assert!(!feature.projects.get("p").is_some_and(|state| state.loading));
+
+            let (after, _) = render_with(&mut feature, false);
+            assert!(matches!(
+                after.as_slice(),
+                [FeatureAction {
+                    request: FeatureRequest::Command(Command::Mcp(McpCommand::Refresh(_))),
+                    ..
+                }]
+            ));
+        }
+
+        // Given: a settings read and the look-up of an operation of unknown result, both in the
+        //       outbox, and a cut that is being replaced
+        // When: the tab flushes during the replacement, the install resets the feature, and the
+        //       tab flushes again
+        // Then: nothing is sent or recorded during; after the install the look-up is asked once and
+        //       the settings read once; every reply leaves no request waiting
+        #[test]
+        fn a_read_and_a_lookup_wait_for_the_install_and_are_asked_once() {
+            let mut feature = McpFeature::default();
+            let id = started(&mut feature, McpOperationKind::Refresh);
+            feature.mine.insert(id.clone());
+            feature.unknown.insert(id.clone());
+            feature.queue_settings(&project());
+            feature.reconcile();
+
+            assert!(flush_with(&mut feature, true).is_empty());
+            assert!(feature.pending.is_empty(), "nothing is recorded as asked");
+            assert!(feature.notice.is_none());
+
+            feature.reset();
+            let sent = flush_with(&mut feature, false);
+            assert_eq!(lookups(&sent), 1, "the look-up is asked once: {sent:?}");
+            assert_eq!(sent.len(), 2, "and the settings read once: {sent:?}");
+            for action in sent {
+                let reply = match action.request {
+                    FeatureRequest::Query(Query::Mcp(McpQuery::GetOperation { .. })) => {
+                        McpReply::Operation(view(
+                            &id,
+                            McpOperationKind::Refresh,
+                            McpOperationState::Succeeded {
+                                outcome: McpOutcome::Settings {
+                                    revision: revision('a'),
+                                },
+                            },
+                        ))
+                    }
+                    _ => McpReply::Settings(Box::new(settings_of("p", revision('a')))),
+                };
+                feature.reply(action.tag, FeatureReply::Query(Ok(QueryReply::Mcp(reply))));
+            }
+            // The finished refresh asks the settings once more; that read is answered too.
+            let again = flush_with(&mut feature, false);
+            for action in again {
+                feature.reply(
+                    action.tag,
+                    FeatureReply::Query(Ok(QueryReply::Mcp(McpReply::Settings(Box::new(
+                        settings_of("p", revision('a')),
+                    ))))),
+                );
+            }
+            assert!(feature.pending.is_empty() && feature.outbox.is_empty());
+            assert!(feature.settings_of(&project()).is_some());
+        }
+
+        // Given: a command made on the cut that is being replaced
+        // When: the tab flushes during the replacement
+        // Then: it is passed on at once (the queue refuses it), with its tag recorded
+        #[test]
+        fn a_command_is_passed_on_to_be_refused() {
+            let mut feature = McpFeature::default();
+            let operation = feature.fresh_operation();
+            feature.queue_command(
+                McpCommand::Refresh(Refresh {
+                    operation_id: operation.clone(),
+                    project: project(),
+                }),
+                operation,
+            );
+            let sent = flush_with(&mut feature, true);
+            assert!(matches!(
+                sent.as_slice(),
+                [FeatureAction {
+                    request: FeatureRequest::Command(_),
+                    ..
+                }]
+            ));
+            assert_eq!(feature.pending.len(), 1);
+        }
     }
 }

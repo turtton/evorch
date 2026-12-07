@@ -300,6 +300,7 @@ fn a_body_of_a_thread_that_is_no_longer_selected_is_not_shown() {
         let state = screen.state_mut();
         state.selection.thread = Some(ThreadId::new("t2").unwrap());
         let view = FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &[Capability::Queries],
             cache: &state.cache,

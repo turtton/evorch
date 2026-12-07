@@ -471,6 +471,9 @@ impl DiagnosticsFeature {
         now: Instant,
     ) -> Option<Duration> {
         self.run_usage.follow(ctx.selection().thread.as_ref());
+        if ctx.reads_held() {
+            return None;
+        }
         let mut requests = self.run_usage.recover();
         requests.extend(self.run_usage.start_visible(visible, now));
         for request in requests {
@@ -910,8 +913,14 @@ impl DiagnosticsFeature {
     /// the next one when the end of the rows comes into view, and a row's thread opened on
     /// a click. Nothing is asked while another view is drawn.
     fn requests_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        self.keep_choices(ctx);
-        if let Some(ask) = self.requests.next_ask(self.range, &self.filter) {
+        let held = ctx.reads_held();
+        if !held {
+            self.keep_choices(ctx);
+        }
+        if let Some(ask) = (!held)
+            .then(|| self.requests.next_ask(self.range, &self.filter))
+            .flatten()
+        {
             let tag = self.tag(Pending::Requests {
                 generation: ask.generation,
             });
@@ -1029,9 +1038,11 @@ impl DiagnosticsFeature {
             project: selection.project.clone(),
             thread: selection.thread.clone(),
         };
-        for ask in self.preview.keep(self.context_mode, &scope) {
-            let tag = self.tag(Pending::Preview(ask.kind));
-            ctx.query(tag, ask.query);
+        if !ctx.reads_held() {
+            for ask in self.preview.keep(self.context_mode, &scope) {
+                let tag = self.tag(Pending::Preview(ask.kind));
+                ctx.query(tag, ask.query);
+            }
         }
         self.preview.render(ui, self.context_mode, &scope);
     }
@@ -1108,36 +1119,42 @@ impl DiagnosticsFeature {
             )));
         }
         ui.separator();
+        // What this view reads by itself (the run just picked or opened, an operation that
+        // settled, the chart) waits for the replacement; a Refresh that was clicked is a read the
+        // person asked for and is made as before.
+        let held = ctx.reads_held();
         let mut first_page = false;
-        if std::mem::take(&mut self.context_due) || refresh {
+        if (!held && std::mem::take(&mut self.context_due)) || refresh {
             first_page = true;
             self.begin_context(ctx);
-        } else if self.context_read.take_ask_again() {
+        } else if !held && self.context_read.take_ask_again() {
             first_page = true;
             self.ask_context(ctx, None);
         }
-        if let Some(request) = self.trend.ask_again() {
+        if !held && let Some(request) = self.trend.ask_again() {
             self.send_trend(ctx, request, false);
         }
         if let Some((run, range, filter)) = self.trend.take_retry() {
             let request = self.trend.begin(run, range, filter);
             self.send_trend(ctx, request, false);
         }
-        if let Some(request) = self.scoped.ask_again() {
+        if !held && let Some(request) = self.scoped.ask_again() {
             self.send_trend(ctx, request, true);
         }
         if let Some((run, range, filter)) = self.scoped.take_retry() {
             let request = self.scoped.begin(run, range, filter);
             self.send_trend(ctx, request, true);
         }
-        if let Some(request) = self.measure.ask_again() {
+        if !held && let Some(request) = self.measure.ask_again() {
             self.send_measure(ctx, request);
         }
         if let Some(run) = self.measure.take_retry() {
             let request = self.measure.begin(run);
             self.send_measure(ctx, request);
         }
-        self.keep_chart(ctx, scope);
+        if !held {
+            self.keep_chart(ctx, scope);
+        }
         self.keep_bodies(ctx);
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the context again from its first page.
@@ -1391,6 +1408,11 @@ impl Feature for DiagnosticsFeature {
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
+        // While the cut is replaced the reads that keep the numbers fresh are not made: what
+        // makes them due stays, and the install makes every one due again.
+        if ctx.reads_held() {
+            return;
+        }
         let now = Instant::now();
         self.keep_today(ctx, visibility, now);
         self.keep_thread_usage(ctx, visibility, now);
@@ -1710,8 +1732,10 @@ impl Feature for DiagnosticsFeature {
         }
         if self.view == View::Live {
             let now = Instant::now();
-            self.keep_choices(ctx);
-            self.keep_live(ctx, now);
+            if !ctx.reads_held() {
+                self.keep_choices(ctx);
+                self.keep_live(ctx, now);
+            }
             if let Some(wait) = self.live_refresh_in(now) {
                 ui.ctx().request_repaint_after(wait);
             }
@@ -1720,15 +1744,19 @@ impl Feature for DiagnosticsFeature {
         }
         let now = Instant::now();
         if self.view == View::Analysis {
-            self.keep_choices(ctx);
-            self.keep_analysis(ctx, now);
+            if !ctx.reads_held() {
+                self.keep_choices(ctx);
+                self.keep_analysis(ctx, now);
+            }
             if let Some(wait) = self.analysis_refresh_in(now) {
                 ui.ctx().request_repaint_after(wait);
             }
             self.analysis_body(ui, ctx);
             return;
         }
-        self.keep_usage(ctx, now);
+        if !ctx.reads_held() {
+            self.keep_usage(ctx, now);
+        }
         if let Some(wait) = self.usage_refresh_in(now) {
             ui.ctx().request_repaint_after(wait);
         }

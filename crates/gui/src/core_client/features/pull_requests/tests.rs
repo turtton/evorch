@@ -762,6 +762,7 @@ fn maintained_only(thread: &str) -> Harness<'static, Screen> {
         |_ui, screen: &mut Screen| {
             let capabilities = [Capability::Queries, Capability::Commands];
             let view = FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &capabilities,
                 cache: &screen.cache,

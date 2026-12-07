@@ -200,6 +200,7 @@ fn artifact_preview_route_only_passes_a_reference_to_the_browser_queue() {
     let mut ctx = FeatureContext {
         feature: FeatureId::Artifacts,
         view: FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &[],
             cache: &cache,

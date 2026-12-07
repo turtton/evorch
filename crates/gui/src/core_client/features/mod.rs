@@ -276,6 +276,10 @@ pub enum Navigation {
 #[derive(Clone, Copy)]
 pub struct FeatureView<'a> {
     pub connected: bool,
+    /// The cut on screen is being replaced (`Shared::syncing`): a read the feature makes by
+    /// itself for what it shows would be refused as a disconnection, so it is not made. The
+    /// install resets the features, and the next pass reads what is wanted then.
+    pub reads_held: bool,
     pub capabilities: &'a [Capability],
     pub cache: &'a Cache,
     pub selection: &'a Selection,
@@ -324,6 +328,13 @@ pub struct FeatureContext<'a> {
 impl FeatureContext<'_> {
     pub fn connected(&self) -> bool {
         self.view.connected
+    }
+
+    /// Whether the cut on screen is being replaced in this pass: the feature leaves the reads
+    /// it would make on its own for what it shows (an open tab, a due refresh) undone, and makes
+    /// them once the replacement is installed. What the person asked for is not held here.
+    pub fn reads_held(&self) -> bool {
+        self.view.reads_held
     }
 
     pub fn has(&self, capability: Capability) -> bool {
@@ -1789,7 +1800,9 @@ impl<'a> DockPass<'a> {
             };
             let now = Instant::now();
             let card_wake = diagnostics.keep_card_usage(&mut ctx, self.visible_cards, now);
-            let thread_wake = diagnostics.thread_usage_wake_in(now);
+            let thread_wake = (!ctx.reads_held())
+                .then(|| diagnostics.thread_usage_wake_in(now))
+                .flatten();
             if let Some(wait) = card_wake.into_iter().chain(thread_wake).min() {
                 ui.ctx().request_repaint_after(wait);
             }

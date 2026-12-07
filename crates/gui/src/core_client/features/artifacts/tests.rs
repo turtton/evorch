@@ -125,6 +125,7 @@ impl Rig {
         let mut ctx = FeatureContext {
             feature: FeatureId::Artifacts,
             view: FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache: &self.cache,
@@ -149,6 +150,7 @@ impl Rig {
         let mut ctx = FeatureContext {
             feature: FeatureId::Artifacts,
             view: FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache: &self.cache,

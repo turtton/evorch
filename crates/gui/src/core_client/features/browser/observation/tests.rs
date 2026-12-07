@@ -288,6 +288,7 @@ fn with_ctx<R>(
         ..
     } = state;
     let view = FeatureView {
+        reads_held: false,
         connected: *connected,
         capabilities: &CAPS,
         cache,

@@ -190,6 +190,7 @@ impl Gui {
                 ..
             } = &mut *state;
             features.maintain_minimized(FeatureView {
+                reads_held: false,
                 connected: *connected,
                 capabilities,
                 cache,

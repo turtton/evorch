@@ -48,6 +48,7 @@ impl Rig {
     ) -> (R, Vec<FeatureAction>) {
         let capabilities = [Capability::Queries];
         let view = FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &capabilities,
             cache: &self.cache,
@@ -522,6 +523,7 @@ fn the_band_and_the_screen_read_apart() {
         let capabilities = [Capability::Queries];
         let state = screen.state_mut();
         let view = FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &capabilities,
             cache: &state.cache,

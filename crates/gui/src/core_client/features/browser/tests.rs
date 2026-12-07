@@ -796,6 +796,7 @@ mod flow {
             let harness = Harness::builder().with_size(SIZE).build_ui_state(
                 |ui, state: &mut CompState| {
                     let view = FeatureView {
+                        reads_held: false,
                         connected: true,
                         capabilities: &CAPS,
                         cache: &state.cache,

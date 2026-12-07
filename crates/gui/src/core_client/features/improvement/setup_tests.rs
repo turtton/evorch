@@ -33,6 +33,7 @@ fn hidden_screen() -> Harness<'static, Screen> {
     Harness::new_ui_state(
         |ui, screen: &mut Screen| {
             let view = FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[Capability::Queries, Capability::Commands],
                 cache: &screen.cache,

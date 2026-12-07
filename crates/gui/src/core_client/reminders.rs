@@ -350,7 +350,7 @@ impl Model {
                 )),
             );
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || ctx.reads_held() {
             return;
         }
         let (status, cursor) = if self.dirty {

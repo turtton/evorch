@@ -719,6 +719,7 @@ impl Desktop {
                     let mut state = shared.lock().unwrap();
                     let state = &mut *state;
                     let view = FeatureView {
+                        reads_held: false,
                         connected: state.connected,
                         capabilities: &state.capabilities,
                         cache: &state.cache,

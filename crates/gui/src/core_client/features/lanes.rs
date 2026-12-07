@@ -1728,11 +1728,17 @@ impl Feature for LanesFeature {
         for action in std::mem::take(&mut self.card_actions) {
             self.apply_card_action(ctx, action);
         }
-        self.read_card(ctx);
-        self.read_lookups(ctx);
-        self.read_close(ctx);
+        // The reads that show something are made once the cut is replaced: what makes them due
+        // (a stale list, a lookup, a card, the dialog) stays, and the install makes it due again.
+        if !ctx.reads_held() {
+            self.read_card(ctx);
+            self.read_lookups(ctx);
+            self.read_close(ctx);
+        }
         if visibility.is_visible() {
-            self.read_tab(ctx);
+            if !ctx.reads_held() {
+                self.read_tab(ctx);
+            }
             self.drive_reattach(ctx);
         }
     }

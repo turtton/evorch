@@ -1020,14 +1020,25 @@ impl Feature for SettingsFeature {
             self.capabilities_wanted.extend(codex);
         }
         let wanted = !self.capabilities_wanted.is_empty();
-        self.auth.maintain(
-            ctx,
-            self.modal_tab() == Some(SettingsTab::Providers) || wanted,
-            !(self.setup.open && self.setup.with_diagnostics),
-        );
+        // What the reads below are due for stays (a stale snapshot, a model list, an operation to
+        // look up, the account probes wanted) and is read once the cut is replaced; the person's
+        // own steps (a login after a save, a diagnostic view asked for) are not held here.
+        let held = ctx.reads_held();
+        if !held {
+            self.auth.maintain(
+                ctx,
+                self.modal_tab() == Some(SettingsTab::Providers) || wanted,
+                !(self.setup.open && self.setup.with_diagnostics),
+            );
+        }
         self.start_login_after_save(ctx);
-        self.maintain_setup(ctx);
+        if !held {
+            self.maintain_setup(ctx);
+        }
         self.maintain_setup_diagnostics(ctx);
+        if held {
+            return;
+        }
         for id in std::mem::take(&mut self.read_models) {
             let tag = self.tag(Pending::ProviderModels(id.clone()));
             ctx.query(

@@ -1183,6 +1183,10 @@ impl Feature for PullRequestsFeature {
         for action in std::mem::take(&mut self.chip_actions) {
             self.apply_chip(ctx, action);
         }
+        // What is stale or still to be looked up is read once the cut is replaced.
+        if ctx.reads_held() {
+            return;
+        }
         self.read(ctx);
         for id in std::mem::take(&mut self.to_check) {
             let tag = self.tag(Pending::Operation(id.clone()));

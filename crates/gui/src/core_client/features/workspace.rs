@@ -1610,6 +1610,23 @@ impl Feature for WorkspaceFeature {
         // has never left the feature; sent commands are never queued again.
         self.refreshing = false;
         self.listing_projects = false;
+        // A page of the family or project list that was queued and not sent belongs to the cut
+        // that is replaced: its cursor means nothing to the new one, and the pages read so far
+        // are not the new list's. Both go with the tag that stood for the request, and `stale`
+        // (set below) reads the lists again from their first page.
+        self.family_pages.clear();
+        self.project_pages.clear();
+        let inflight = &mut self.inflight;
+        self.outbox.retain(|outgoing| match outgoing {
+            Outgoing::Query(
+                tag,
+                Query::Workspace(WorkspaceQuery::ListFamilies(_) | WorkspaceQuery::ListProjects(_)),
+            ) => {
+                inflight.remove(tag);
+                false
+            }
+            _ => true,
+        });
         // A new snapshot is not a run ending: what is unread stays, and states are
         // learned again from the snapshot.
         self.last_state.clear();
@@ -1800,12 +1817,19 @@ impl Feature for WorkspaceFeature {
 
 impl WorkspaceFeature {
     fn flush(&mut self, ctx: &mut FeatureContext<'_>) {
+        // While the cut is replaced a read is kept here, with its tag: the connection would
+        // refuse it as a disconnection. The pass after the install sends it, or the reset drops
+        // it when the lists are read again. A command is sent as before: it is refused and said so.
+        let held = ctx.reads_held();
+        let mut kept = Vec::new();
         for outgoing in self.take_outbox() {
             match outgoing {
                 Outgoing::Command(tag, command) => ctx.command(tag, command),
+                query @ Outgoing::Query(..) if held => kept.push(query),
                 Outgoing::Query(tag, query) => ctx.query(tag, query),
             }
         }
+        self.outbox.extend(kept);
     }
 }
 
@@ -1822,6 +1846,7 @@ mod tests {
 
     pub(super) mod discord_form_tests;
     pub(super) mod discord_tests;
+    pub(super) mod sync_hold_tests;
 
     fn thread(id: &str) -> ThreadId {
         ThreadId::new(id).unwrap()
@@ -3034,6 +3059,7 @@ mod tests {
         let mut ctx = FeatureContext {
             feature: FeatureId::Workspace,
             view: super::super::FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache,
@@ -3194,6 +3220,7 @@ mod tests {
         let mut ctx = FeatureContext {
             feature: FeatureId::Workspace,
             view: super::super::FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &[],
                 cache,

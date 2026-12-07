@@ -181,8 +181,9 @@ fn a_selection_during_the_replacement_is_read_once_after_it() {
     let start = Instant::now();
     syncing_at(&mut screen, start, SYNC_VISIBLE_AFTER);
     super::history_refresh::replace_with_snapshot(&screen, |_| {});
-    syncing_at(&mut screen, start, SYNC_VISIBLE_AFTER);
+    // The sidebar is answered on the new cut; a replacement that began again holds its reads.
     screen.settle();
+    syncing_at(&mut screen, start, SYNC_VISIBLE_AFTER);
 
     screen
         .harness

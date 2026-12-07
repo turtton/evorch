@@ -134,6 +134,10 @@ pub struct Shared {
     /// Each hold of the lock the actor ended with a publication, as the cursor it showed.
     #[cfg(test)]
     pub(crate) published: Vec<Option<workbench_protocol::events::EventCursor>>,
+    /// What the features asked the queue for while the cut was being replaced, in the order they
+    /// asked, whatever the queue then did with it: the feature, and the kind of request.
+    #[cfg(test)]
+    pub(crate) offered_while_syncing: Vec<(features::FeatureId, &'static str)>,
 }
 
 /// How long a re-read has to last before the window says so. Shorter ones refuse what a
@@ -1101,6 +1105,19 @@ pub(crate) const WAIT_FOR_SEND_TO_ATTACH: &str =
 
 /// Register local input before making it visible to the asynchronous actor.
 pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, action: Action) {
+    #[cfg(test)]
+    if shared.syncing() {
+        let offered = match &action {
+            Action::Feature(feature) => match feature.request {
+                features::FeatureRequest::Command(_) => Some((feature.feature, "command")),
+                features::FeatureRequest::Query(_) => Some((feature.feature, "query")),
+            },
+            Action::Data(data) => Some((data.feature, "data")),
+            Action::Html(_) => Some((features::FeatureId::Browser, "html")),
+            _ => None,
+        };
+        shared.offered_while_syncing.extend(offered);
+    }
     if shared.syncing() {
         match &action {
             // The cut these were made on is being replaced: nothing that changes state is
@@ -1339,6 +1356,7 @@ impl CoreClientScreen {
         let s = &mut *shared;
         let view = FeatureView {
             connected: s.connected,
+            reads_held: s.syncing(),
             capabilities: &s.capabilities,
             cache: &s.cache,
             selection: &selection,
@@ -1432,10 +1450,13 @@ impl CoreClientScreen {
             .flatten();
         let today_cost = diagnostics.and_then(|diagnostics| diagnostics.today_cost());
         let quotas = diagnostics.map_or(&[][..], |diagnostics| diagnostics.quotas.profiles());
-        if let Some(wait) = diagnostics.and_then(|d| d.quotas.refresh_in(now)) {
+        // Nothing is read while the cut is replaced, so a read that is due does not wake the
+        // screen: the install does.
+        let diagnostics_wake = diagnostics.filter(|_| !syncing_now);
+        if let Some(wait) = diagnostics_wake.and_then(|d| d.quotas.refresh_in(now)) {
             ui.ctx().request_repaint_after(wait);
         }
-        if let Some(wait) = diagnostics.and_then(|diagnostics| diagnostics.today_refresh_in(now)) {
+        if let Some(wait) = diagnostics_wake.and_then(|d| d.today_refresh_in(now)) {
             ui.ctx().request_repaint_after(wait);
         }
         let stats = diagnostics.and_then(|diagnostics| diagnostics.system_stats());
@@ -1585,6 +1606,7 @@ impl CoreClientScreen {
                 .and(s.previous_transcript.as_ref());
             let view = FeatureView {
                 connected: s.connected,
+                reads_held: s.syncing(),
                 capabilities: &s.capabilities,
                 cache: &s.cache,
                 selection: &selection,

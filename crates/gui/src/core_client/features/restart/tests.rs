@@ -39,6 +39,7 @@ fn window(feature: RestartFeature) -> Harness<'static, Window> {
                     data: &mut crate::core_client::features::data::DataInbox::default(),
                     feature: FeatureId::Restart,
                     view: crate::core_client::features::FeatureView {
+                        reads_held: false,
                         connected: true,
                         capabilities: &[],
                         cache,

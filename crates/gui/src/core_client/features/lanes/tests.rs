@@ -1107,6 +1107,7 @@ fn docked(
         |ui, screen: &mut Docked| {
             let capabilities = [Capability::Queries, Capability::Commands];
             let view = crate::core_client::features::FeatureView {
+                reads_held: false,
                 connected: true,
                 capabilities: &capabilities,
                 cache: &screen.cache,

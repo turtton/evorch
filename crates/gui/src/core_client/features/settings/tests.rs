@@ -2899,6 +2899,7 @@ mod account {
     ) {
         let capabilities = [Capability::Queries, Capability::Commands];
         let view = FeatureView {
+            reads_held: false,
             connected: true,
             capabilities: &capabilities,
             cache: &screen.cache,

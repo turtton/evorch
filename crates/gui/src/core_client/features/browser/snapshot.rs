@@ -347,7 +347,12 @@ impl BrowserFeature {
 
     /// Asks for the newest card in view that has no picture, no failure and no turn taken.
     fn start_snapshot(&mut self, ctx: &mut FeatureContext<'_>, board: &CardBoard) {
-        if !self.online || !ctx.connected() || self.snapshots.stopped || self.snapshots.held_back {
+        if !self.online
+            || !ctx.connected()
+            || ctx.reads_held()
+            || self.snapshots.stopped
+            || self.snapshots.held_back
+        {
             return;
         }
         let selection = ctx.selection().clone();

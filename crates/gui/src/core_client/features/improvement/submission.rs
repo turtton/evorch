@@ -320,7 +320,9 @@ impl ImprovementFeature {
                     },
                 )),
             );
-        } else if std::mem::take(&mut report.check) || ui.button("Check report status").clicked() {
+        } else if (!ctx.reads_held() && std::mem::take(&mut report.check))
+            || ui.button("Check report status").clicked()
+        {
             let tag = self.tag(Pending::Submission(Request {
                 target: Target::Candidate(candidate),
                 reference: reference.clone(),
