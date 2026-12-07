@@ -247,16 +247,6 @@ impl AgentRuntime {
             return Ok(DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake));
         };
         let current = source_epochs(&sources);
-        let issued_through = sources
-            .iter()
-            .map(|source| source.issued_through)
-            .max()
-            .unwrap_or(0);
-        store.handle.obsolete_stale_discord_notices(
-            thread.to_owned(),
-            current.clone(),
-            issued_through,
-        )?;
         let Some(state) = store.handle.discord_delivery_state(thread.to_owned())? else {
             return Ok(DiscordDeliveryOutcome::Empty);
         };

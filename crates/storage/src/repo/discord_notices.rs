@@ -79,6 +79,19 @@ pub(crate) fn commit_page(
         } => *recovered_floor,
         _ => 0,
     };
+    // A connection the host retired (the owner removed it, or it moved on) takes no more pages:
+    // a scanner that was still running when it was retired must not bring its notices back.
+    let retired_through: u64 = tx
+        .query_row(
+            "SELECT retired_through FROM discord_scan_state WHERE channel_id=?1",
+            [channel],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if commit.generation <= retired_through {
+        return Err(conflict("retired_source"));
+    }
     let mut state = match scan_state(&tx, channel)? {
         None => {
             tx.execute(
@@ -349,34 +362,73 @@ fn sources_json(sources: &[DiscordSourceEpoch]) -> String {
     .to_string()
 }
 
-/// Retire what the connection or the policy has left behind: a notice of an older connection
-/// or policy of a source, or one of a source the host dropped. Only what is older than what the
-/// host named is retired. `current` was drawn from the host before this runs, and a source can be
-/// registered, or scanned under a newer connection or policy, in between: its notices are not in
-/// `current` or are newer than it, and are kept. A source is taken to have been dropped, rather
-/// than registered since, only when its generation is not above `issued_through`, the highest
-/// connection generation the host had issued when it drew `current`. One source's change never
-/// retires another's. Visibility is judged at detection, so a policy that moved on may have
-/// hidden an author.
-pub(crate) fn obsolete_stale(
+/// Retire what a change the host has confirmed has left behind. `confirmed` is every source of
+/// the host's saved ledger (all bindings the owner's configuration holds, enabled or not, whether
+/// or not they resolve right now) and `issued_through` the highest connection generation that
+/// ledger had issued. It is never a list of what could be served at the moment: a source that is
+/// merely not resolvable, or is switched off, is still in it.
+///
+/// For each stored source:
+/// * named by `confirmed` under a newer connection (a new destination, bot or credential): its
+///   pending notices are retired and the connection is closed to scanners, so a late page of the
+///   old one cannot bring them back. The position, the floor and what it recorded of a lost
+///   position stay; the next page of the new connection takes the restart branch of
+///   [`commit_page`].
+/// * named under the same connection and a newer policy: what was judged under the older policy
+///   is retired and the stored policy moves up, as a page of the newer policy would do.
+/// * not named, with a generation no higher than `issued_through`: the owner removed it. Its
+///   pending notices are retired and the connection is closed. A source registered after the
+///   ledger was read has a generation above `issued_through` and is left alone.
+/// * named by `confirmed` at what is stored or older (the ledger was read before the source
+///   moved on): nothing.
+///
+/// Only a source's own values are touched. The unattended count belongs to the intake and no
+/// source's change moves it; a position is never reset here. Applying it again changes nothing.
+pub(crate) fn retire_sources(
     conn: &Connection,
-    thread: &str,
-    current: &[DiscordSourceEpoch],
+    confirmed: &[DiscordSourceEpoch],
     issued_through: u64,
 ) -> Result<usize, StorageError> {
-    Ok(conn.execute(
-        "UPDATE discord_notices SET state='obsolete'
-         WHERE destination_thread_id=?1 AND state='pending' AND (
-           EXISTS (SELECT 1 FROM json_each(?2) j
-             WHERE json_extract(j.value,'$.c')=discord_notices.channel_id
-               AND (discord_notices.generation<json_extract(j.value,'$.g')
-                    OR (discord_notices.generation=json_extract(j.value,'$.g')
-                        AND discord_notices.policy<json_extract(j.value,'$.p'))))
-           OR (NOT EXISTS (SELECT 1 FROM json_each(?2) j
-                 WHERE json_extract(j.value,'$.c')=discord_notices.channel_id)
-               AND discord_notices.generation<=?3))",
-        params![thread, sources_json(current), issued_through],
-    )?)
+    let tx = immediate(conn)?;
+    let stored: Vec<(String, u64, u64)> = {
+        let mut statement =
+            tx.prepare("SELECT channel_id,generation,policy FROM discord_scan_state")?;
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut retired = 0;
+    for (channel, generation, policy) in stored {
+        let named = confirmed.iter().find(|source| source.channel_id == channel);
+        let close = match named {
+            Some(source) if source.generation > generation => true,
+            Some(source) if source.generation == generation && source.policy > policy => {
+                retired += tx.execute(
+                    "UPDATE discord_notices SET state='obsolete' WHERE channel_id=?1 AND state='pending' AND policy<?2",
+                    params![channel, source.policy],
+                )?;
+                tx.execute(
+                    "UPDATE discord_scan_state SET policy=?2 WHERE channel_id=?1",
+                    params![channel, source.policy],
+                )?;
+                false
+            }
+            Some(_) => false,
+            None => generation <= issued_through,
+        };
+        if close {
+            retired += tx.execute(
+                "UPDATE discord_notices SET state='obsolete' WHERE channel_id=?1 AND state='pending'",
+                [&channel],
+            )?;
+            tx.execute(
+                "UPDATE discord_scan_state SET retired_through=MAX(retired_through,?2) WHERE channel_id=?1",
+                params![channel, generation],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(retired)
 }
 
 /// The sync of every source of `thread` is no longer known to be complete.

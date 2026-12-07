@@ -4,4 +4,5 @@ UPDATE discord_scan_state SET unattended_batches=COALESCE(
   (SELECT a.unattended_batches FROM discord_intake_attention a
     WHERE a.destination_thread_id=discord_scan_state.destination_thread_id),0);
 DROP TABLE discord_intake_attention;
+ALTER TABLE discord_scan_state DROP COLUMN retired_through;
 ALTER TABLE discord_scan_state DROP COLUMN floor_message_id;

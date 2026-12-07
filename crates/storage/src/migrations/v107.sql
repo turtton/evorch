@@ -4,6 +4,10 @@
 -- so a baseline that is stored always has its floor and a lost file cannot make a stored
 -- position read as an empty one.
 ALTER TABLE discord_scan_state ADD COLUMN floor_message_id TEXT;
+-- The newest connection generation of a source the host retired (the owner removed it, or it
+-- moved to another destination): a scanner of it is refused, so a late page cannot bring back what
+-- was retired. The position, the floor and the policy stay as evidence.
+ALTER TABLE discord_scan_state ADD COLUMN retired_through INTEGER NOT NULL DEFAULT 0;
 -- A position of the earlier layout has no floor and cannot be served. It is discarded, not read as
 -- an empty channel: the source takes a new baseline and its sync stays incomplete until the owner
 -- acts. A row of a deleted thread is left to the retention sweep, which removes it.

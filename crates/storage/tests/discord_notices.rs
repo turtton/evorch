@@ -184,7 +184,8 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "scan_upper_message_id",
             "scan_before_message_id",
             "sync_incomplete",
-            "floor_message_id"
+            "floor_message_id",
+            "retired_through"
         ]
     );
     assert_eq!(
@@ -426,25 +427,13 @@ fn stale_notices_are_retired_by_connection_and_policy_and_never_claimed() {
         .unwrap();
     // Another policy version (a block rule may have hidden the author since).
     assert!(pending(&h, 3, 6).is_empty());
-    assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6), TOP)
-            .unwrap(),
-        1
-    );
+    assert_eq!(h.retire_discord_sources(current(3, 6), TOP).unwrap(), 1);
     assert!(pending(&h, 3, 5).is_empty());
     h.commit_discord_page(commit(3, 6, &["11"], complete("11")))
         .unwrap();
-    assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), current(3, 6), TOP)
-            .unwrap(),
-        0
-    );
+    assert_eq!(h.retire_discord_sources(current(3, 6), TOP).unwrap(), 0);
     // An older connection is retired for a newer current one.
-    assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), current(4, 9), TOP)
-            .unwrap(),
-        1
-    );
+    assert_eq!(h.retire_discord_sources(current(4, 9), TOP).unwrap(), 1);
 }
 
 #[test]
@@ -558,8 +547,7 @@ fn adoption_refuses_another_connection_policy_destination_or_obsolete_notice() {
     let mut elsewhere = notices.clone();
     elsewhere[0].channel_id = "999".into();
     refused(claim(elsewhere));
-    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 5), TOP)
-        .unwrap();
+    h.retire_discord_sources(current(2, 5), TOP).unwrap();
     refused(claim(notices));
     assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
 }
@@ -629,8 +617,7 @@ fn pending_destinations_list_only_threads_with_pending_notices() {
             .unwrap()
             .is_empty()
     );
-    h.obsolete_stale_discord_notices(THREAD.into(), current(2, 1), TOP)
-        .unwrap();
+    h.retire_discord_sources(current(2, 1), TOP).unwrap();
     assert!(
         h.pending_discord_destinations(String::new())
             .unwrap()
@@ -757,8 +744,14 @@ fn two_sources_of_one_intake_keep_their_own_rows_positions_and_generations() {
         .unwrap();
 }
 
+// Given: two sources of one intake, each with a pending notice
+// When: the ledger the host saved no longer names the second, then names its policy as moved,
+//       then names nothing
+// Then: only what the change confirmed is retired, for that source alone; a late page of a
+//       retired connection is refused, a new connection of it starts again, and applying the
+//       same ledger twice changes nothing
 #[test]
-fn a_notice_only_stays_with_the_sources_the_host_still_names() {
+fn a_confirmed_change_retires_only_its_own_source_and_a_late_page_cannot_bring_it_back() {
     let db = Db::new();
     let storage = db.open();
     let h = storage.handle();
@@ -768,35 +761,183 @@ fn a_notice_only_stays_with_the_sources_the_host_still_names() {
         .unwrap();
     h.commit_discord_page(commit_to(OTHER, 2, 2, &["20"], complete("20")))
         .unwrap();
-    // The host no longer names the second source: its notice is retired, the first's is kept.
+
+    // The ledger no longer holds the second source: it was removed from the configuration.
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), vec![epoch(CHANNEL, 1, 1)], TOP)
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1)], TOP)
             .unwrap(),
         1
     );
+    assert_eq!(
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1)], TOP)
+            .unwrap(),
+        0,
+        "applying it again changes nothing"
+    );
     assert_eq!(notices_of(&h, vec![epoch(CHANNEL, 1, 1)], 10).len(), 1);
-    // A source whose policy moved retires its own pending notices only.
-    h.commit_discord_page(commit_to(OTHER, 2, 2, &["21"], complete("21")))
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .pending,
+        1,
+        "what the removed source held no longer counts as pending"
+    );
+    // A scanner that was still running for it is refused and writes nothing.
+    assert_eq!(
+        h.commit_discord_page(commit_to(OTHER, 2, 2, &["21"], complete("21"))),
+        Err(StorageError::LaneDeliveryConflict("retired_source"))
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE channel_id='201' AND state='pending'"),
+        0
+    );
+    // The position and the floor it had stay as they were.
+    let kept = h.discord_scan_state(OTHER.into()).unwrap().unwrap();
+    assert_eq!(kept.cursor.as_deref(), Some("20"));
+    assert_eq!(kept.floor, Some(DiscordFloor::At("10".into())));
+    // Registered again, it is a new connection: it starts over and the old retirement does not
+    // reach it. A late retire from a ledger that predates it is ignored.
+    let outcome = h
+        .commit_discord_page(commit_to(
+            OTHER,
+            5,
+            5,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("50".into()),
+                recovered_floor: 0,
+            },
+        ))
+        .unwrap();
+    assert!(outcome.restarted);
+    h.commit_discord_page(commit_to(OTHER, 5, 5, &["60"], complete("60")))
         .unwrap();
     assert_eq!(
-        h.obsolete_stale_discord_notices(
-            THREAD.into(),
-            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3)],
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1)], 3)
+            .unwrap(),
+        0,
+        "a ledger read before the source was registered again does not retire it"
+    );
+    assert_eq!(
+        notices_of(&h, vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 5, 5)], 10).len(),
+        2
+    );
+
+    // A policy that moved retires what the source judged under the older one, and only that.
+    h.commit_discord_page(commit_to(OTHER, 5, 5, &["61"], complete("61")))
+        .unwrap();
+    assert_eq!(
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 5, 6)], TOP)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        h.commit_discord_page(commit_to(OTHER, 5, 5, &["62"], complete("62"))),
+        Err(StorageError::LaneDeliveryConflict("stale_policy"))
+    );
+    assert_eq!(notices_of(&h, vec![epoch(CHANNEL, 1, 1)], 10).len(), 1);
+
+    // The owner removed everything: nothing stays pending.
+    assert_eq!(h.retire_discord_sources(vec![], TOP).unwrap(), 1);
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .pending,
+        0
+    );
+}
+
+// Given: a source that is not resolvable for the moment, one registered after the ledger was read,
+//        and a source switched off and on again, each with a pending notice
+// When: a list that does not name them, or names them at an older state, reaches storage
+// Then: nothing is retired and nothing is claimed that the list does not name; a fresh list claims the
+//       notice once, with no position moved back and no incompleteness used to hide a loss
+#[test]
+fn a_source_that_is_only_unavailable_or_newer_than_the_list_loses_nothing() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "100");
+    source_baseline(&h, OTHER, 2, "10");
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["20"], complete("20")))
+        .unwrap();
+
+    // The source cannot be resolved for a moment (the ledger still holds it): not retired. The
+    // claim's list is what is served now, so it is not claimed either.
+    assert_eq!(
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 2)], TOP)
+            .unwrap(),
+        0
+    );
+    assert_eq!(notices_of(&h, vec![epoch(CHANNEL, 1, 1)], 10).len(), 1);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE channel_id='201' AND state='pending'"),
+        1
+    );
+    // A source registered after the ledger was read is above what it had issued.
+    source_baseline(&h, "202", 7, "1");
+    h.commit_discord_page(commit_to("202", 7, 7, &["5"], complete("5")))
+        .unwrap();
+    assert_eq!(
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 2)], 2)
+            .unwrap(),
+        0
+    );
+
+    // Switched off (the policy moves) while a list that names only the first is held, then on again
+    // and a notice is committed under the newest policy.
+    assert_eq!(
+        h.retire_discord_sources(
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3), epoch("202", 7, 7)],
             TOP,
         )
         .unwrap(),
-        1
+        1,
+        "what was judged while it was on is retired when it goes off"
+    );
+    h.commit_discord_page(commit_to(OTHER, 2, 4, &["22"], complete("22")))
+        .unwrap();
+    // The ledger read while it was off reaches storage late.
+    assert_eq!(
+        h.retire_discord_sources(
+            vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3), epoch("202", 7, 7)],
+            TOP,
+        )
+        .unwrap(),
+        0
+    );
+    let held = vec![epoch(CHANNEL, 1, 1)];
+    assert!(
+        notices_of(&h, held, 10)
+            .iter()
+            .all(|n| n.channel_id != OTHER),
+        "a list that does not name it claims nothing of it"
     );
     assert_eq!(
-        notices_of(&h, vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 3)], 10).len(),
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE channel_id='201' AND state='pending'"),
         1
     );
-    // Nothing named, nothing stays.
-    assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), vec![], TOP)
-            .unwrap(),
-        1
-    );
+    // A fresh list claims it, once.
+    let fresh = vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 2, 4)];
+    let batch = claim(notices_of(&h, fresh.clone(), 10));
+    let ids: Vec<_> = batch
+        .notices
+        .iter()
+        .filter(|n| n.channel_id == OTHER)
+        .map(|n| n.message_id.clone())
+        .collect();
+    assert_eq!(ids, ["22"]);
+    h.adopt_discord_notices(batch.clone(), write(None, &batch), 7)
+        .unwrap();
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 2);
+    let state = h.discord_scan_state(OTHER.into()).unwrap().unwrap();
+    assert_eq!(state.cursor.as_deref(), Some("22"));
+    assert!(!state.sync_incomplete);
+    assert_eq!(state.policy, 4);
 }
 
 #[test]
@@ -1327,11 +1468,7 @@ fn a_list_drawn_before_a_newer_commit_never_retires_what_the_commit_wrote() {
 
     // The stale list retires only the dropped source's notice (generation 1 of "190"): its
     // own entry for CHANNEL is older than what was committed, and 3 is above its horizon of 1.
-    assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), list.clone(), 1)
-            .unwrap(),
-        1
-    );
+    assert_eq!(h.retire_discord_sources(list.clone(), 1).unwrap(), 1);
     let fresh = vec![epoch(CHANNEL, 2, 3), epoch(OTHER, 3, 3)];
     let kept: Vec<_> = notices_of(&h, fresh, 10)
         .into_iter()
@@ -1345,8 +1482,7 @@ fn a_list_drawn_before_a_newer_commit_never_retires_what_the_commit_wrote() {
         ]
     );
     assert_eq!(
-        h.obsolete_stale_discord_notices(THREAD.into(), list, 1)
-            .unwrap(),
+        h.retire_discord_sources(list, 1).unwrap(),
         0,
         "nothing the list names or that is newer than it is touched again"
     );
@@ -1497,5 +1633,69 @@ fn an_unattended_count_that_cannot_be_read_holds_the_intake_at_its_limit_until_t
             .unwrap()
             .unwrap()
             .paused()
+    );
+}
+
+// Given: a source that was given to another destination (the ledger issues it a newer
+//        connection), with a pending notice, beside an untouched source
+// When: the ledger reaches storage before any page of the new connection
+// Then: the old notice is retired and the old connection takes no more pages, the position it
+//       held stays as evidence until the new connection starts, and the other source is unchanged
+#[test]
+fn a_connection_the_ledger_has_replaced_is_closed_to_its_scanners_before_the_new_one_starts() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "100");
+    source_baseline(&h, OTHER, 2, "10");
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    h.commit_discord_page(commit_to(OTHER, 2, 2, &["20"], complete("20")))
+        .unwrap();
+    let a_before = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+
+    assert_eq!(
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 4, 4)], TOP)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .pending,
+        1
+    );
+    assert_eq!(
+        h.commit_discord_page(commit_to(OTHER, 2, 2, &["21"], complete("21"))),
+        Err(StorageError::LaneDeliveryConflict("retired_source"))
+    );
+    let kept = h.discord_scan_state(OTHER.into()).unwrap().unwrap();
+    assert_eq!(
+        (kept.generation, kept.cursor.as_deref(), kept.floor),
+        (2, Some("20"), Some(DiscordFloor::At("10".into())))
+    );
+    assert_eq!(
+        h.discord_scan_state(CHANNEL.into()).unwrap().unwrap(),
+        a_before
+    );
+    // The new connection starts over from its own baseline.
+    let outcome = h
+        .commit_discord_page(commit_to(
+            OTHER,
+            4,
+            4,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("90".into()),
+                recovered_floor: 0,
+            },
+        ))
+        .unwrap();
+    assert!(outcome.restarted);
+    assert_eq!(
+        h.retire_discord_sources(vec![epoch(CHANNEL, 1, 1), epoch(OTHER, 4, 4)], TOP)
+            .unwrap(),
+        0
     );
 }

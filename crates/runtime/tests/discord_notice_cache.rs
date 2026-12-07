@@ -85,9 +85,6 @@ struct Authority {
     epochs: Mutex<(u64, u64, u64)>,
     /// A second source of the same intake (the connection generation and the policy), or none.
     second: Mutex<Option<(u64, u64)>>,
-    /// The highest connection generation this authority has named so far, as a ledger would
-    /// report what it has issued.
-    issued: std::sync::atomic::AtomicU64,
     asked: watch::Sender<usize>,
 }
 
@@ -103,23 +100,16 @@ impl DiscordIntakeAuthority for Authority {
         }
         let (_, generation, policy) = *self.epochs.lock().unwrap();
         let second = *self.second.lock().unwrap();
-        let named = generation.max(second.map_or(0, |(g, _)| g));
-        let top = self
-            .issued
-            .fetch_max(named, std::sync::atomic::Ordering::SeqCst)
-            .max(named);
         let mut sources = vec![IntakeSource {
             channel: id(CHANNEL),
             generation: ConnectionGeneration::from_u64(generation),
             policy: PolicyVersion::from_u64(policy),
-            issued_through: top,
         }];
         if let Some((generation, policy)) = second {
             sources.push(IntakeSource {
                 channel: id(SECOND),
                 generation: ConnectionGeneration::from_u64(generation),
                 policy: PolicyVersion::from_u64(policy),
-                issued_through: top,
             });
         }
         sources
@@ -231,7 +221,6 @@ threshold=0.95
         let authority = Arc::new(Authority {
             epochs: Mutex::new((1, 1, 1)),
             second: Mutex::new(None),
-            issued: std::sync::atomic::AtomicU64::new(0),
             asked: asked_tx,
         });
         runtime.declare_discord_intake(authority.clone());
@@ -414,6 +403,29 @@ threshold=0.95
 
     fn count(&self, sql: &str) -> i64 {
         self.sql().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// What the host does once it has saved a change of the configuration: it tells storage which
+    /// sources its ledger still holds (the fake authority's) and the highest generation it has
+    /// issued. The runtime itself retires nothing on the strength of the list a claim carries.
+    fn host_confirms(&self) {
+        let (_, generation, policy) = *self.authority.epochs.lock().unwrap();
+        let mut confirmed = vec![storage::discord_notice::DiscordSourceEpoch {
+            channel_id: CHANNEL.into(),
+            generation,
+            policy,
+        }];
+        if let Some((generation, policy)) = *self.authority.second.lock().unwrap() {
+            confirmed.push(storage::discord_notice::DiscordSourceEpoch {
+                channel_id: SECOND.into(),
+                generation,
+                policy,
+            });
+        }
+        self.store
+            .handle()
+            .retire_discord_sources(confirmed, 100)
+            .unwrap();
     }
 
     fn mentions_notice(request: &Value) -> bool {
@@ -688,6 +700,7 @@ async fn a_policy_or_connection_change_before_adoption_adopts_nothing() {
     // The owner changes the policy (say, blocks the author) while the claim waits for the
     // boundary: the boundary asks the host again and adopts nothing.
     w.authority.epochs.lock().unwrap().2 = 2;
+    w.host_confirms();
     w.gate.release.notify_one();
     assert_eq!(
         delivery.await.unwrap().unwrap(),
@@ -1229,6 +1242,7 @@ async fn a_source_that_leaves_before_adoption_takes_its_notices_and_leaves_the_o
     // The second source leaves while the claim of both waits for the boundary: the boundary
     // asks the host again and adopts nothing of the claim, whole or in part.
     *w.authority.second.lock().unwrap() = None;
+    w.host_confirms();
     w.gate.release.notify_one();
     assert_eq!(
         delivery.await.unwrap().unwrap(),
@@ -1406,6 +1420,7 @@ async fn a_delivery_after_a_source_left_appends_only_what_remains_and_the_next_t
     let delivery = w.drive();
     w.wait_for_claim().await;
     *w.authority.second.lock().unwrap() = None;
+    w.host_confirms();
     w.gate.release.notify_one();
     assert_eq!(
         delivery.await.unwrap().unwrap(),

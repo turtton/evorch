@@ -287,6 +287,16 @@ impl DiscordEpochLedger {
         self.recovered_floor
     }
 
+    /// Every source the last observed configuration held, as `(channel, generation, policy
+    /// version)`: enabled or not, resolvable or not. A source missing from here was removed from
+    /// the configuration; one that is only unavailable at the moment is still listed.
+    pub fn sources(&self) -> Vec<(String, u64, u64)> {
+        self.sources
+            .iter()
+            .map(|(channel, entry)| (channel.clone(), entry.generation, entry.policy_version))
+            .collect()
+    }
+
     /// Record the whole effective configuration (user main file and included files, merged and
     /// validated). Returns whether anything must be saved.
     ///

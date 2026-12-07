@@ -58,9 +58,16 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
             [old.to_string()],
         )
         .unwrap();
+        // The database is made the one the earlier build left: this build's last migration is
+        // undone (its undo script does not move user_version) and the rows are written in the
+        // earlier layout. The new core then migrates it on its own start; the test calls no
+        // migration.
+        db.execute_batch(include_str!("../../../storage/undo/undo_v107.sql"))
+            .unwrap();
+        db.execute_batch("PRAGMA user_version=106").unwrap();
         db.execute_batch(&format!(
-            "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id)
-               VALUES ('200','{OLD_INTAKE}',3,3,1,'1000');
+            "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,unattended_batches)
+               VALUES ('200','{OLD_INTAKE}',3,3,1,'1000','1005','1002',2);
              INSERT INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id)
                VALUES ('discord:old','200',3,3,'1001','general',0,'{OLD_INTAKE}');"
         ))
@@ -137,16 +144,48 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
         "{refused}"
     );
 
-    // Nothing of it was read as delivered or reset: its rows are as they were left.
+    // The new core migrated the database itself. The position of the earlier layout is not served
+    // and not read as an empty channel: the source starts over and says its sync is incomplete,
+    // and the notice nobody delivered is still pending, with no receipt.
     let db = sql(&core.config_dir);
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("PRAGMA user_version"), 107);
+    #[allow(clippy::type_complexity)]
+    let (initialized, incomplete, cursor, upper, before, floor): (
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = db
+        .query_row(
+            "SELECT initialized,sync_incomplete,cursor_message_id,scan_upper_message_id,scan_before_message_id,floor_message_id
+               FROM discord_scan_state WHERE channel_id='200' AND destination_thread_id=?1",
+            [OLD_INTAKE],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap();
+    assert_eq!((initialized, incomplete), (0, 1));
+    assert_eq!((cursor, upper, before, floor), (None, None, None, None));
     assert_eq!(
-        count("SELECT COUNT(*) FROM discord_scan_state WHERE initialized=1 AND generation=3"),
+        count(
+            "SELECT COUNT(*) FROM discord_notices WHERE notification_id='discord:old' AND state='pending' AND receipt_prompt_id IS NULL"
+        ),
         1
     );
     assert_eq!(
-        count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
-        1
+        count(
+            "SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT unattended_batches FROM discord_intake_attention WHERE destination_thread_id='old-intake'"
+        ),
+        2,
+        "the count the earlier rows held is the intake's now"
     );
     assert_eq!(
         std::fs::read_to_string(core.config_dir.join("discord-epochs.json")).unwrap(),

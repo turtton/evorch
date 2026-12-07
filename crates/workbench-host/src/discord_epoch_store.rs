@@ -35,7 +35,7 @@ impl EpochStoreError {
                 "Discord stays closed. Free space or permissions for evorch's state directory, then restart evorch."
             }
             Self::Unreadable | Self::OtherLayout | Self::Behind => {
-                "Discord stays closed. Stop evorch, remove discord-epochs.json from evorch's configuration directory and start it again: Discord then reconnects as new connections, the positions it held are not assumed delivered and the sync is shown as incomplete."
+                "Discord stays closed and its earlier intake thread cannot be continued. First create a new dedicated thread in the same project and save it as the binding's intake thread; then stop evorch, move discord-epochs.json out of evorch's configuration directory (or delete it) and start it again: Discord then reconnects as new connections, the positions it held are not assumed delivered and the sync is shown as incomplete."
             }
         }
     }
@@ -102,20 +102,22 @@ impl DiscordEpochStore {
     /// Record what `config` holds now. The file is replaced before the new values are
     /// visible, so a value that was handed out is always one that was saved.
     ///
+    /// `true` when the ledger changed and was saved.
+    ///
     /// # Errors
     /// [`EpochStoreError::NotSaved`]; the values issued before stay as they were.
-    pub fn observe(&self, config: &DiscordConfig) -> Result<(), EpochStoreError> {
+    pub fn observe(&self, config: &DiscordConfig) -> Result<bool, EpochStoreError> {
         let mut current = self
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = current.clone();
         if !next.observe(config) {
-            return Ok(());
+            return Ok(false);
         }
         self.save(&next)?;
         *current = next;
-        Ok(())
+        Ok(true)
     }
 
     pub fn epochs(&self, binding: &DiscordBinding) -> Option<DiscordEpochs> {

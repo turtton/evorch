@@ -207,6 +207,13 @@ impl Sources {
 
     /// The configuration holds exactly the named sources of the one intake.
     fn configure(&self, names: &[&str]) {
+        self.rig
+            .host
+            .override_config(Some(self.config_of(names, &[])));
+    }
+
+    /// The configuration the named sources make, the ones in `off` switched off.
+    fn config_of(&self, names: &[&str], off: &[&str]) -> DiscordConfig {
         let mut discord = DiscordConfig::default();
         for name in names {
             let (channel, guild) = match *name {
@@ -214,11 +221,43 @@ impl Sources {
                 "b" => ("201", "100"),
                 _ => ("210", "101"),
             };
-            discord
-                .bindings
-                .insert((*name).into(), self.binding(channel, guild));
+            let mut binding = self.binding(channel, guild);
+            binding.enabled = !off.contains(name);
+            discord.bindings.insert((*name).into(), binding);
         }
-        self.rig.host.override_config(Some(discord));
+        discord
+    }
+
+    /// What the host names as sources right now, as storage takes them.
+    fn named(&self) -> Vec<storage::discord_notice::DiscordSourceEpoch> {
+        self.rig
+            .host
+            .resolved()
+            .iter()
+            .map(|b| storage::discord_notice::DiscordSourceEpoch {
+                channel_id: b.channel.to_string(),
+                generation: b.generation.get(),
+                policy: b.policy.get(),
+            })
+            .collect()
+    }
+
+    /// How many times the bot's identity was asked for, which is what a verification does.
+    async fn verifications(&self) -> usize {
+        self.rig
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/api/v10/users/@me")
+            .count()
+    }
+
+    fn pending_rows(&self, channel: &str) -> i64 {
+        self.rig.count(&format!(
+            "SELECT COUNT(*) FROM discord_notices WHERE channel_id='{channel}' AND state='pending'"
+        ))
     }
 
     fn feed(&self, name: &str) -> &Feed {
@@ -386,30 +425,25 @@ async fn a_source_that_comes_and_goes_leaves_the_others_position_notices_and_gen
         outcome,
         DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
     );
-    s.rig
-        .storage
-        .handle()
-        .obsolete_stale_discord_notices(
-            THREAD.into(),
-            s.rig
-                .host
-                .live()
-                .iter()
-                .map(|l| storage::discord_notice::DiscordSourceEpoch {
-                    channel_id: l.resolved.channel.to_string(),
-                    generation: l.resolved.generation.get(),
-                    policy: l.resolved.policy.get(),
-                })
-                .collect(),
-            s.rig
-                .host
-                .live()
-                .iter()
-                .map(|l| l.resolved.issued_through)
-                .max()
-                .unwrap_or(0),
-        )
-        .unwrap();
+    // The host's own handling of the change retired it: a scanner of the old connection that is
+    // still running is refused and writes nothing.
+    let late = storage::discord_notice::DiscordPageCommit {
+        channel_id: "201".into(),
+        destination_thread_id: THREAD.into(),
+        generation: b_first.generation,
+        policy: b_first.policy,
+        notices: vec![storage::discord_notice::DiscordNoticeInput {
+            message_id: "2200".into(),
+            standing: storage::discord_notice::DiscordNoticeStanding::General,
+            direct_mention: false,
+        }],
+        progress: storage::discord_notice::DiscordPageProgress::Complete {
+            upper: "2200".into(),
+        },
+        undecided: false,
+    };
+    assert!(s.rig.storage.handle().commit_discord_page(late).is_err());
+    assert_eq!(s.pending_rows("201"), 0);
     assert_eq!(
         s.state().pending,
         3,
@@ -917,4 +951,294 @@ async fn a_global_limit_met_while_a_connection_is_verified_holds_every_source_of
     assert!(s.history_requests("200").await > a_before);
     assert!(s.history_requests("210").await > c_before);
     assert_eq!(s.state().pending, 2);
+}
+
+/// A second plain thread of the project, as the owner creates one for a new intake.
+fn add_thread(rig: &Rig, thread: &str) {
+    let store = workspace_state::SidebarStore::new(rig.config_dir().join("sidebar.json"));
+    let mut document = store.read_unlocked().unwrap();
+    document
+        .sidebar
+        .threads
+        .push(workspace_state::ThreadRecord::new(
+            workspace_state::ThreadId::new(thread),
+            workspace_state::ProjectId::new("p1"),
+            "Discord 2",
+        ));
+    let lock = store.lock().unwrap();
+    store.write(&lock, &document).unwrap();
+    drop(lock);
+    rig.storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: thread.into(),
+            project_id: Some("p1".into()),
+            project_root: Some(rig.root().to_string_lossy().into_owned()),
+            chat_role: Some("Orchestrator".into()),
+            created_at_ns: 2,
+            updated_at_ns: 2,
+            ..Default::default()
+        }])
+        .unwrap();
+}
+
+// Given: a core whose ledger is of the earlier layout, a pending notice of the old intake thread,
+//        and a new thread that the owner saved as the binding's intake before moving the ledger
+//        aside (the order the recovery text gives)
+// When: the ledger is moved aside, the core starts again and the first tick runs
+// Then: the status of the new thread, read the way the GUI reads it, says the sync is incomplete;
+//       the old thread's notice is not adopted by anything and the new intake starts empty
+#[tokio::test]
+async fn a_new_intake_saved_before_the_ledger_is_moved_aside_shows_the_lost_position() {
+    let rig = Rig::new(true, true).await;
+    rig.channel.0.lock().unwrap().push((1000, "5".into()));
+    rig.host.tick().await;
+    rig.channel.0.lock().unwrap().push((1100, "5".into()));
+    rig.host.tick().await;
+    let delivery = |thread: &str| {
+        rig.storage
+            .handle()
+            .discord_delivery_state(thread.into())
+            .unwrap()
+    };
+    assert_eq!(delivery(THREAD).unwrap().pending, 1);
+
+    let ledger = rig.config_dir().join("discord-epochs.json");
+    std::fs::write(&ledger, OLD_LEDGER).unwrap();
+    assert!(reopen(&rig).is_err());
+
+    // First: a new thread, saved as the intake of the binding.
+    add_thread(&rig, "thread-new");
+    let config = rig.config_dir().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&format!("intake_thread = \"{THREAD}\"")));
+    std::fs::write(
+        &config,
+        text.replace(
+            &format!("intake_thread = \"{THREAD}\""),
+            "intake_thread = \"thread-new\"",
+        ),
+    )
+    .unwrap();
+    // Then: the ledger is moved aside and the core starts again.
+    std::fs::remove_file(&ledger).unwrap();
+    let restarted = reopen(&rig).expect("a ledger that is gone is made again");
+    restarted.tick().await;
+
+    restarted.refresh_status();
+    let project = workbench_protocol::ids::ProjectId::new("p1").unwrap();
+    let workbench_protocol::namespaces::settings::DiscordBindingStatus::Binding(view) =
+        restarted.project_status(&project).binding_status
+    else {
+        panic!("the binding resolves against the new thread")
+    };
+    assert_eq!(view.intake_thread, "thread-new");
+    assert!(
+        view.sync_incomplete,
+        "the position the old ledger held is shown as lost on the new intake"
+    );
+    let row = rig
+        .storage
+        .handle()
+        .discord_scan_state("200".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.destination_thread_id, "thread-new");
+    assert!(row.initialized && row.sync_incomplete);
+    assert_eq!(
+        delivery("thread-new").unwrap().pending,
+        0,
+        "nothing of the old intake is carried into the new one"
+    );
+    assert_eq!(delivery(THREAD).map_or(0, |state| state.pending), 0);
+    assert_eq!(rig.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+}
+
+// Given: a source with a pending notice that the owner switches off, a list of what the host named
+//        while it was off, and the source switched on again with a notice of the newest policy
+// When: a claim is made with that older list, and then with the fresh one
+// Then: the older list claims nothing of it and retires nothing: the notice stays pending, its
+//       position is where it was and nothing is called incomplete; the fresh list claims that
+//       notice, once. What was judged while it was on was retired when it went off.
+#[tokio::test]
+async fn a_source_switched_off_and_on_again_keeps_its_new_notice_against_an_older_list() {
+    let s = Sources::new().await;
+    s.configure(&["a", "b"]);
+    s.baselines(&["a", "b"]).await;
+    s.b.push([2000]);
+    s.rig.host.tick().await;
+    assert_eq!(s.pending_rows("201"), 1);
+
+    s.rig
+        .host
+        .override_config(Some(s.config_of(&["a", "b"], &["b"])));
+    s.rig.host.tick().await;
+    assert_eq!(
+        s.pending_rows("201"),
+        0,
+        "what was judged while it was on is not deliverable once it is off"
+    );
+    let held = s.named();
+    assert_eq!(held.len(), 1, "only the source that is on is named");
+
+    s.configure(&["a", "b"]);
+    s.b.push([2100]);
+    s.rig.host.tick().await;
+    s.rig.host.tick().await;
+    assert_eq!(s.pending_rows("201"), 1);
+    let b = s.scan("201").unwrap();
+    assert_eq!(b.cursor.as_deref(), Some("2100"));
+    assert!(!b.sync_incomplete);
+
+    let handle = s.rig.storage.handle();
+    let older = handle
+        .pending_discord_notices(THREAD.into(), held, 20)
+        .unwrap();
+    assert!(older.notices.iter().all(|n| n.channel_id != "201"));
+    assert_eq!(s.pending_rows("201"), 1, "the older list retired nothing");
+    assert_eq!(s.scan("201").unwrap(), b);
+
+    let fresh = handle
+        .pending_discord_notices(THREAD.into(), s.named(), 20)
+        .unwrap();
+    let ids: Vec<_> = fresh
+        .notices
+        .iter()
+        .filter(|n| n.channel_id == "201")
+        .map(|n| n.message_id.as_str())
+        .collect();
+    assert_eq!(ids, ["2100"]);
+}
+
+// Given: a source with a pending notice
+// When: only its policy changes, and then the configuration cannot be read at all
+// Then: the policy change retires what was judged under the old one and moves nothing else; an
+//       unreadable configuration retires nothing and closes no source: the other sources keep
+//       their rows, and the owner's next readable configuration carries on
+#[tokio::test]
+async fn a_policy_change_retires_its_own_rows_and_an_unreadable_configuration_retires_nothing() {
+    let s = Sources::new().await;
+    s.configure(&["a", "b"]);
+    s.baselines(&["a", "b"]).await;
+    s.a.push([1100]);
+    s.b.push([2000]);
+    s.rig.host.tick().await;
+    assert_eq!((s.pending_rows("200"), s.pending_rows("201")), (1, 1));
+    let (a_before, b_before) = (s.scan("200").unwrap(), s.scan("201").unwrap());
+
+    let mut config = s.config_of(&["a", "b"], &[]);
+    config.bindings.get_mut("b").unwrap().auto_reply = true;
+    s.rig.host.override_config(Some(config));
+    s.rig.host.tick().await;
+    assert_eq!(s.pending_rows("201"), 0);
+    assert_eq!(s.pending_rows("200"), 1);
+    assert_eq!(s.scan("200").unwrap(), a_before);
+    let b_after = s.scan("201").unwrap();
+    assert_eq!(b_after.generation, b_before.generation);
+    assert!(b_after.policy > b_before.policy);
+    assert_eq!(b_after.cursor, b_before.cursor);
+    assert_eq!(b_after.floor, b_before.floor);
+
+    // The configuration cannot be read: nothing is confirmed, so nothing is retired.
+    s.rig.host.override_config(None);
+    std::fs::write(
+        s.rig.config_dir().join("config.toml"),
+        "discord = [not toml",
+    )
+    .unwrap();
+    s.rig.host.tick().await;
+    assert_eq!(s.pending_rows("200"), 1);
+    assert_eq!(
+        s.rig
+            .count("SELECT COUNT(*) FROM discord_scan_state WHERE retired_through>0"),
+        0
+    );
+    assert_eq!(s.scan("200").unwrap(), a_before);
+    assert_eq!(s.scan("201").unwrap(), b_after);
+}
+
+// Given: a source with a pending notice that the owner removed, the ledger saved, and the core
+//        stopped before storage was told
+// When: a new core starts over the same files
+// Then: it applies the saved ledger itself: the removed source's notice is retired, a scanner of
+//       the old connection is refused, the other source is untouched, and applying it again
+//       (another start) changes nothing
+#[tokio::test]
+async fn a_stop_between_saving_the_ledger_and_retiring_is_made_good_by_the_next_start() {
+    let s = Sources::new().await;
+    s.configure(&["a", "b"]);
+    s.baselines(&["a", "b"]).await;
+    s.a.push([1100]);
+    s.b.push([2000]);
+    s.rig.host.tick().await;
+    assert_eq!((s.pending_rows("200"), s.pending_rows("201")), (1, 1));
+    let (a_before, b_before) = (s.scan("200").unwrap(), s.scan("201").unwrap());
+
+    let removed = s.config_of(&["a"], &[]);
+    s.rig.host.save_ledger_only(&removed);
+    assert_eq!(s.pending_rows("201"), 1, "storage was not told");
+
+    for _ in 0..2 {
+        let restarted = reopen(&s.rig).expect("the saved ledger opens");
+        restarted.override_config(Some(removed.clone()));
+        restarted.tick().await;
+        assert_eq!(s.pending_rows("201"), 0);
+        assert_eq!(s.pending_rows("200"), 1);
+        assert_eq!(s.scan("200").unwrap().cursor, a_before.cursor);
+        let b = s.scan("201").unwrap();
+        assert_eq!(
+            (b.generation, b.cursor.clone()),
+            (b_before.generation, b_before.cursor.clone())
+        );
+        assert_eq!(b.floor, b_before.floor);
+    }
+    assert_eq!(
+        s.rig
+            .count("SELECT retired_through FROM discord_scan_state WHERE channel_id='201'")
+            as u64,
+        b_before.generation
+    );
+}
+
+// Given: one connected source and two that are not yet, while Discord answers the bot's global
+//        limit to every verification
+// When: a tick brings the first unconnected source up and meets the limit, then the limit is over
+// Then: no verification of the other unconnected source is sent inside the limit, and it is
+//       tried again after it
+#[tokio::test]
+async fn a_source_not_yet_connected_waits_out_the_bots_global_limit_before_it_is_verified() {
+    let s = Sources::new().await;
+    s.configure(&["a"]);
+    s.baselines(&["a"]).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v10/users/@me"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "30")
+                .insert_header("x-ratelimit-global", "true")
+                .set_body_json(
+                    json!({"message": "slow down", "retry_after": 30.0, "global": true}),
+                ),
+        )
+        .with_priority(1)
+        .mount(&s.rig.server)
+        .await;
+    let before = s.verifications().await;
+    s.configure(&["a", "b", "c"]);
+    s.rig.host.rotate_to(1);
+    s.rig.host.tick().await;
+    assert_eq!(
+        s.verifications().await,
+        before + 1,
+        "the first source met the limit and the second was not asked"
+    );
+    assert!(s.scan("201").is_none() && s.scan("210").is_none());
+
+    s.advance(31_000).await;
+    s.rig.host.rotate_to(1);
+    s.rig.host.tick().await;
+    assert!(
+        s.verifications().await > before + 1,
+        "after the limit the sources are tried again"
+    );
 }

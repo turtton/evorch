@@ -34,7 +34,7 @@ use runtime::{AgentRuntime, WeakAgentRuntime};
 use sandbox::approval::ApprovalRegistry;
 use serde_json::json;
 use storage::StorageHandle;
-use storage::discord_notice::DiscordPageProgress;
+use storage::discord_notice::{DiscordPageProgress, DiscordSourceEpoch};
 use storage::discord_reply::DiscordReplyPause;
 use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
@@ -205,6 +205,10 @@ pub struct DiscordHost {
     config_dir: PathBuf,
     sidebar: PathBuf,
     epochs: DiscordEpochStore,
+    /// The saved ledger has not been applied to storage since it changed, or since this host
+    /// opened: what it confirms (a source removed, or with a newer policy) is applied before the
+    /// next resolution is trusted, and again after a restart.
+    retire_due: AtomicBool,
     runtime: WeakAgentRuntime,
     storage: StorageHandle,
     registry: Arc<ApprovalRegistry>,
@@ -266,6 +270,7 @@ impl DiscordHost {
             config_dir: parts.config_dir,
             sidebar: parts.sidebar,
             epochs,
+            retire_due: AtomicBool::new(true),
             runtime: parts.runtime,
             storage: parts.storage,
             registry: parts.registry,
@@ -308,8 +313,47 @@ impl DiscordHost {
             Some(discord) => discord,
             None => config::Config::load_discord_settings(&self.config_dir).ok()?,
         };
-        self.epochs.observe(&discord).ok()?;
+        if self.epochs.observe(&discord).ok()? {
+            self.retire_due.store(true, Ordering::SeqCst);
+        }
+        self.retire_confirmed();
         Some(discord)
+    }
+
+    /// Apply the saved ledger to storage: what a confirmed change left behind is retired, and a
+    /// connection the owner removed or moved on takes no more pages. It reads only the ledger,
+    /// which was saved before its values were visible, never what resolves at the moment, so a
+    /// source that is merely unavailable is not retired and an unreadable configuration (which
+    /// never reaches here) retires nothing. It is idempotent: a failure leaves it due, and a stop
+    /// between the save and this leaves it due on the next start.
+    fn retire_confirmed(&self) {
+        if !self.retire_due.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let ledger = self.epochs.snapshot();
+        let confirmed = ledger
+            .sources()
+            .into_iter()
+            .map(|(channel_id, generation, policy)| DiscordSourceEpoch {
+                channel_id,
+                generation,
+                policy,
+            })
+            .collect();
+        if self
+            .storage
+            .retire_discord_sources(confirmed, ledger.issued_through())
+            .is_err()
+        {
+            self.retire_due.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A stop between saving the ledger and applying it: the ledger takes `discord`, storage is
+    /// not told.
+    #[cfg(test)]
+    pub(super) fn save_ledger_only(&self, discord: &DiscordConfig) {
+        self.epochs.observe(discord).unwrap();
     }
 
     /// Record the configuration as saved. Called after every settings write, so a change
@@ -626,6 +670,17 @@ impl DiscordHost {
                 .insert(name.clone(), now + CONNECT_RETRY_MS);
         };
         let generation = live.resolved.generation;
+        let held_until = self
+            .bot_backoff_until_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&live.binding.bot_user_id.to_string())
+            .copied()
+            .unwrap_or(0);
+        if now < held_until {
+            // The bot's global limit holds every source of it, the ones not yet connected too.
+            return None;
+        }
         if self.observations.connecting(&name, generation) {
             self.status.signal().raise();
         }

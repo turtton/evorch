@@ -120,11 +120,26 @@ impl Editing {
 }
 
 const CONFIG_WHERE: &str = "in the Config file";
-const DISCORD_CLOSED_RESTART: &str = "Quit evorch, delete discord-epochs.json from its Config folder and start it again. Discord then connects as new connections; what was not collected is shown as Sync incomplete.";
+const DISCORD_CLOSED_OLD_INTAKE: &str =
+    "The earlier intake thread cannot be continued; do not reuse it.";
+const DISCORD_CLOSED_STOP: &str = "Then quit evorch.";
+const DISCORD_CLOSED_MOVE: &str =
+    "Move discord-epochs.json out of its Config folder (or delete it).";
+const DISCORD_CLOSED_START: &str = "Start evorch again. Discord then connects as new connections; what was not collected is shown as Sync incomplete.";
 const RE_ENABLE_FILE: &str = "Then turn the binding off and on again: save enabled = false, then enabled = true, in the Config file. That is your re-enable; nothing else lifts a stop. See docs/discord.md.";
 const RE_ENABLE_FORM: &str =
     "Then press Resume replies; that is your re-enable, and nothing else lifts a stop.";
 const RE_ENABLE_INCLUDED: &str = "Then turn the binding off and on again in the file that defines it (the form is read-only for it): enabled = false, then enabled = true. That is your re-enable; nothing else lifts a stop.";
+
+/// The new intake thread, saved while Discord is still closed: the order matters, because a new
+/// thread saved after the restart would not carry the warning about the position that was lost.
+fn thread_save_advice(edit: Editing) -> &'static str {
+    if edit.fields() {
+        "Create a new thread for this project, copy its ID with “Copy thread ID”, paste it into Intake thread below and save."
+    } else {
+        "Create a new thread for this project, copy its ID with “Copy thread ID”, paste it into intake_thread in the Config file and save."
+    }
+}
 
 fn thread_advice(edit: Editing) -> &'static str {
     if edit.fields() {
@@ -458,8 +473,11 @@ pub(super) fn card(
             one(match reason {
                 DiscordObservationFailure::DiscordUnavailable => block
                     .line("Discord is closed on this core: its saved connection state cannot be used.")
-                    .step(DISCORD_CLOSED_RESTART)
-                    .step(format!("The earlier intake thread cannot be continued. {}", thread_advice(edit))),
+                    .step(DISCORD_CLOSED_OLD_INTAKE)
+                    .step(thread_save_advice(edit))
+                    .step(DISCORD_CLOSED_STOP)
+                    .step(DISCORD_CLOSED_MOVE)
+                    .step(DISCORD_CLOSED_START),
                 DiscordObservationFailure::SettingsUnreadable => {
                     block.line("The user configuration cannot be read, so no binding is judged.")
                 }
@@ -688,11 +706,26 @@ mod tests {
         ] {
             let card = card(Some(&state), edit, None);
             let steps = &card.blocks[0].steps;
-            assert_eq!(steps.len(), 2, "{steps:?}");
-            assert!(steps[0].contains("discord-epochs.json"), "{steps:?}");
+            // The new intake thread is saved first; only then is the core stopped, the ledger
+            // moved aside and the core started: no step may send the owner the other way round.
+            assert_eq!(steps.len(), 5, "{steps:?}");
+            assert!(steps[0].contains("cannot be continued"), "{steps:?}");
             assert!(
-                steps[1].contains("cannot be continued") && steps[1].contains(field),
+                steps[1].contains("Create a new thread")
+                    && steps[1].contains(field)
+                    && steps[1].contains("save"),
                 "{steps:?}"
+            );
+            assert!(steps[2].contains("quit evorch"), "{steps:?}");
+            assert!(steps[3].contains("discord-epochs.json"), "{steps:?}");
+            assert!(steps[4].contains("Start evorch"), "{steps:?}");
+            assert!(
+                steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, step)| step.contains("discord-epochs.json"))
+                    .all(|(at, _)| at == 3),
+                "the file is named once, after the new thread is saved: {steps:?}"
             );
         }
     }

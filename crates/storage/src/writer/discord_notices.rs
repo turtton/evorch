@@ -42,18 +42,17 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now))
     }
 
-    /// Retire the pending notices of `thread` that are older than the connection and policy
-    /// `current` names for their source, and those of a source the host dropped (see
-    /// `repo::obsolete_stale`; `issued_through` is the host's highest issued generation when
-    /// it drew `current`).
-    pub fn obsolete_stale_discord_notices(
+    /// Retire what a change the host confirmed left behind: the sources of its saved ledger are
+    /// `confirmed`, `issued_through` the highest generation it had issued (see
+    /// `repo::retire_sources`). Idempotent; a list drawn before a source moved on retires nothing
+    /// of it.
+    pub fn retire_discord_sources(
         &self,
-        thread: String,
-        current: Vec<DiscordSourceEpoch>,
+        confirmed: Vec<DiscordSourceEpoch>,
         issued_through: u64,
     ) -> Result<usize, StorageError> {
         self.lane_job(true, move |c| {
-            repo::obsolete_stale(c, &thread, &current, issued_through)
+            repo::retire_sources(c, &confirmed, issued_through)
         })
     }
 

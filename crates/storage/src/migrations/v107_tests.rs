@@ -51,6 +51,11 @@ fn upgrading_a_v106_database_discards_positions_that_have_no_floor_and_undo_rest
     };
     assert_eq!(row("200"), (0, None, None, None, 1, None, 4, 5));
     assert_eq!(row("201"), (0, None, None, None, 0, None, 6, 7));
+    // Nothing of the earlier layout is closed to scanners: only the host's retirement does that.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM discord_scan_state WHERE retired_through=0"),
+        2
+    );
     assert_eq!(
         count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
         1
