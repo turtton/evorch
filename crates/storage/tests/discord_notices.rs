@@ -1129,7 +1129,8 @@ fn the_high_water_covers_every_generation_and_policy_storage_holds_a_trace_of() 
             policy: 6
         }
     );
-    // A reply attempt of a later generation counts too, and a row that is not a number does not.
+    // A reply attempt of a later generation counts too, and a value that is not a number does not,
+    // while the other column of its row still does.
     db.sql()
         .execute_batch(
             "INSERT INTO discord_reply_attempts(bot_user_id,channel_id,generation,policy,target_message_id,digest,mode,state,core_epoch,reserved_at,settled_at)
@@ -1142,7 +1143,7 @@ fn the_high_water_covers_every_generation_and_policy_storage_holds_a_trace_of() 
         h.discord_high_water().unwrap(),
         DiscordHighWater {
             generation: 9,
-            policy: 6
+            policy: 99
         }
     );
 }
@@ -1458,4 +1459,43 @@ fn the_unattended_count_belongs_to_its_intake_and_no_reassigned_source_carries_i
         0
     );
     assert!(!h.reset_discord_attention(THREAD.into()).unwrap());
+}
+
+// Given: an intake whose unattended count was written as something that is not a number
+// When: its state is read, adoption is tried and the owner then acts
+// Then: the state is still read and the intake is at its limit, not at zero; adoption is
+//       refused, and the owner's act replaces the count
+#[test]
+fn an_unattended_count_that_cannot_be_read_holds_the_intake_at_its_limit_until_the_owner_acts() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source_baseline(&h, CHANNEL, 1, "1");
+    h.commit_discord_page(commit(1, 1, &["10"], complete("10")))
+        .unwrap();
+    db.sql()
+        .execute(
+            "INSERT INTO discord_intake_attention(destination_thread_id,unattended_batches) VALUES (?1,'many')",
+            [THREAD],
+        )
+        .unwrap();
+    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert!(state.paused());
+    assert_eq!(state.pending, 1, "the rest of the state is read");
+    let batch = claim(notices_of(
+        &h,
+        vec![epoch(CHANNEL, 1, 1)],
+        DISCORD_CLAIM_MAX,
+    ));
+    assert_eq!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 6),
+        Err(StorageError::LaneDeliveryConflict("unattended_limit"))
+    );
+    assert!(h.reset_discord_attention(THREAD.into()).unwrap());
+    assert!(
+        !h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .paused()
+    );
 }

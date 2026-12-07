@@ -509,6 +509,11 @@ mod tests {
             )
             .is_err()
         );
+        // A marker of the earlier layout reads as the legacy generation, which the host never
+        // issues, so it matches no current intake and the saved conversation is not continued.
+        descriptor.discord_intake = Some(IntakeGeneration::LEGACY);
+        assert!(verify(&descriptor, &config).is_err());
+        descriptor.discord_intake = config.purpose.discord_intake();
         assert!(
             verify(
                 &descriptor,

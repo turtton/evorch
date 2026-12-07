@@ -290,14 +290,24 @@ pub(crate) fn delivery_state(
         [thread],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let unattended: u32 = conn
+    // A count that cannot be read is not zero: the intake stays at its limit until the owner acts,
+    // which replaces it, and the rest of the state is still read.
+    let unattended: u32 = match conn
         .query_row(
             "SELECT unattended_batches FROM discord_intake_attention WHERE destination_thread_id=?1",
             [thread],
             |r| r.get(0),
         )
-        .optional()?
-        .unwrap_or(0);
+        .optional()
+    {
+        Ok(count) => count.unwrap_or(0),
+        Err(
+            rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..),
+        ) => DISCORD_MAX_UNATTENDED_BATCHES,
+        Err(error) => return Err(error.into()),
+    };
     Ok((sources > 0).then_some(DiscordDeliveryState {
         pending,
         unattended_batches: unattended,
@@ -600,16 +610,17 @@ pub(crate) fn adopted_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Strin
 }
 
 /// The highest generation and policy version any Discord row holds, the replies' included.
-/// A row whose number is not an integer is not counted: it can never equal one that is issued.
+/// Each column is counted by itself: a value that is not an integer is not counted (it can never
+/// equal one that is issued), and it does not hide the other column of its row.
 pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageError> {
     let (generation, policy): (u64, u64) = conn.query_row(
         "SELECT COALESCE(MAX(g),0),COALESCE(MAX(p),0) FROM (
-           SELECT generation AS g,policy AS p FROM discord_scan_state
-             WHERE typeof(generation)='integer' AND typeof(policy)='integer'
-           UNION ALL SELECT generation,policy FROM discord_notices
-             WHERE typeof(generation)='integer' AND typeof(policy)='integer'
-           UNION ALL SELECT generation,policy FROM discord_reply_attempts
-             WHERE typeof(generation)='integer' AND typeof(policy)='integer')",
+           SELECT CASE WHEN typeof(generation)='integer' THEN generation END AS g,
+                  CASE WHEN typeof(policy)='integer' THEN policy END AS p FROM discord_scan_state
+           UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
+                  CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_notices
+           UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
+                  CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_reply_attempts)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;

@@ -664,6 +664,13 @@ impl DiscordHost {
                     pause(DiscordReplyPause::Unauthorized);
                 }
                 VerifyError::Rest(RestError::Forbidden) => pause(DiscordReplyPause::Forbidden),
+                VerifyError::Rest(RestError::RateLimited {
+                    retry_after,
+                    global: true,
+                }) => {
+                    let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
+                    self.hold_bot_until(&live.binding.bot_user_id, now.saturating_add(wait));
+                }
                 VerifyError::BotMismatch | VerifyError::ChannelMismatch => {
                     pause(DiscordReplyPause::Identity);
                 }
@@ -792,6 +799,21 @@ impl DiscordHost {
     fn is_current(&self, connection: &Arc<Connection>) -> bool {
         self.connection(&connection.name)
             .is_some_and(|held| Arc::ptr_eq(&held, connection))
+    }
+
+    /// Discord's global limit is the bot's: every source that reads with this bot waits until
+    /// `until`, whichever channel the request that met the limit was for.
+    fn hold_bot_until(&self, bot: &DiscordId, until: i64) {
+        let mut held = self
+            .bot_backoff_until_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = held.entry(bot.to_string()).or_insert(0);
+        *entry = (*entry).max(until);
+        drop(held);
+        for sibling in self.connections_of_bot(bot) {
+            self.note_problem(&sibling, DiscordProblem::RateLimited, Some(until));
+        }
     }
 
     /// Record what went wrong with `connection`, unless a newer connection of the binding
@@ -1015,20 +1037,7 @@ impl DiscordHost {
                 let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
                 let until = now.saturating_add(wait);
                 if global {
-                    // Discord's global limit is the bot's: every source that reads with
-                    // this bot waits, whichever channel the request was for.
-                    let mut held = self
-                        .bot_backoff_until_ms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let entry = held
-                        .entry(live.binding.bot_user_id.to_string())
-                        .or_insert(0);
-                    *entry = (*entry).max(until);
-                    drop(held);
-                    for sibling in self.connections_of_bot(&live.binding.bot_user_id) {
-                        self.note_problem(&sibling, DiscordProblem::RateLimited, Some(until));
-                    }
+                    self.hold_bot_until(&live.binding.bot_user_id, until);
                 } else {
                     *connection
                         .backoff_until_ms

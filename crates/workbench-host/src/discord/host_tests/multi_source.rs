@@ -873,3 +873,48 @@ async fn an_author_who_cannot_be_checked_marks_the_sync_incomplete_and_a_limit_w
     assert_eq!(s.scan("200").unwrap().cursor, cursor, "the page waits");
     assert_eq!(s.state().pending, 2);
 }
+
+// Given: two connected sources of a bot and a third source that is brought up while Discord
+//        answers the bot's global limit to the verification
+// When: the new source is verified first in the tick, and then the limit is over
+// Then: the sources already connected are not asked until the limit is over, though the request
+//       that met it was not theirs, and they are read again afterwards
+#[tokio::test]
+async fn a_global_limit_met_while_a_connection_is_verified_holds_every_source_of_the_bot() {
+    let s = Sources::new().await;
+    s.configure(&["a", "c"]);
+    s.baselines(&["a", "c"]).await;
+    s.a.push([1100]);
+    s.c.push([1300]);
+    Mock::given(method("GET"))
+        .and(path("/api/v10/users/@me"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "30")
+                .insert_header("x-ratelimit-global", "true")
+                .set_body_json(
+                    json!({"message": "slow down", "retry_after": 30.0, "global": true}),
+                ),
+        )
+        .with_priority(1)
+        .mount(&s.rig.server)
+        .await;
+    s.configure(&["a", "b", "c"]);
+    let (a_before, c_before) = (
+        s.history_requests("200").await,
+        s.history_requests("210").await,
+    );
+    // The sources are a, b, c: B is first and is brought up.
+    s.rig.host.rotate_to(1);
+    s.rig.host.tick().await;
+    assert_eq!(s.history_requests("200").await, a_before);
+    assert_eq!(s.history_requests("210").await, c_before);
+    assert!(s.scan("201").is_none(), "B was not verified");
+
+    s.advance(31_000).await;
+    s.rig.host.rotate_to(0);
+    s.rig.host.tick().await;
+    assert!(s.history_requests("200").await > a_before);
+    assert!(s.history_requests("210").await > c_before);
+    assert_eq!(s.state().pending, 2);
+}
