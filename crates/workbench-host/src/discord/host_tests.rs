@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use config::{ConnectionGeneration, DiscordConfig};
+use config::{DiscordConfig, IntakeGeneration};
 use event_bus::EventBus;
 use runtime::discord_tools::{CallerLive, DiscordCaller, DiscordToolAnswer, DiscordToolSink};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, RunId, RunStore};
@@ -486,7 +486,7 @@ visibility = "ignore"
             thread: THREAD.into(),
             call_id: "call-1".into(),
             project_root: binding.resolved.root.clone(),
-            generation: binding.resolved.generation,
+            generation: binding.resolved.intake,
             live: {
                 let alive = self.alive.clone();
                 CallerLive::new(move || alive.load(Ordering::SeqCst))
@@ -622,7 +622,7 @@ async fn a_caller_of_another_generation_or_thread_gets_the_same_unavailable() {
     rig.host.tick().await;
     let good = rig.caller();
     let mut stale = good.clone();
-    stale.generation = ConnectionGeneration::from_u64(good.generation.get() + 7);
+    stale.generation = IntakeGeneration::new(u64::MAX, 7);
     let mut elsewhere = good.clone();
     elsewhere.thread = "another-thread".into();
     let mut moved = good.clone();
@@ -683,7 +683,7 @@ async fn a_reference_from_a_read_works_for_its_own_intake_and_kind_only() {
 
     // Another generation, thread or project gets nothing from a reference that is real.
     let mut stale = caller.clone();
-    stale.generation = ConnectionGeneration::from_u64(caller.generation.get() + 7);
+    stale.generation = IntakeGeneration::new(u64::MAX, 7);
     let mut elsewhere = caller.clone();
     elsewhere.thread = "another-thread".into();
     let mut moved = caller.clone();
@@ -701,7 +701,7 @@ async fn a_reference_from_a_read_works_for_its_own_intake_and_kind_only() {
 
     // Text that looks like the stateless form of the first version opens nothing.
     for handwritten in [
-        format!("dref1.m.{}.1.200.1004", caller.generation.get()),
+        format!("dref1.m.{}.1.200.1004", caller.generation),
         "dref2.00000000000000000000000000000000".to_owned(),
     ] {
         refused(rig.host.reply(&caller, handwritten, REPLY.into()).await);
@@ -1139,4 +1139,5 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
     );
 }
 
+mod multi_source;
 mod status_cases;

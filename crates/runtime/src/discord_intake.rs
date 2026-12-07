@@ -4,7 +4,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use config::{ConnectionGeneration, PolicyVersion};
+use config::{ConnectionGeneration, DiscordId, IntakeGeneration, PolicyVersion};
 
 use crate::{AgentRuntime, Role, RunConfig, RunId, RunPurpose, runtime::lock_runs};
 
@@ -15,32 +15,44 @@ pub(crate) const RENEWAL_REQUIRED: &str = "discord_intake_authority_renewal_requ
 pub(crate) const REFUSED: &str =
     "A Discord intake conversation cannot be started, restored or derived this way.";
 
-/// What the runtime asks the host before it accepts or serves an intake run.
+/// What the runtime asks the host before it accepts or serves an intake run. The generation is
+/// the intake's (its project, thread, bot and credential), not any one source's: a source that
+/// comes or goes leaves a running intake conversation current.
 #[derive(Debug, Clone, Copy)]
 pub struct IntakeClaim<'a> {
     pub project_root: &'a Path,
     pub thread: &'a str,
+    pub generation: IntakeGeneration,
+}
+
+/// One source of an intake as the host judges it now: the connection and the policy version
+/// its notices must have been detected under to be adopted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeSource {
+    pub channel: DiscordId,
     pub generation: ConnectionGeneration,
+    pub policy: PolicyVersion,
 }
 
 /// Implemented by the host over the user's configuration. A run's own saved purpose is
 /// never authority: it is compared with what this says now.
 pub trait DiscordIntakeAuthority: Send + Sync {
-    /// Whether the user's current, enabled binding for this project root names this
-    /// connection and this thread as its intake, and the thread holds no work history.
+    /// Whether the user's current, enabled binding for this project root names this intake
+    /// (its thread, bot and credential), and the thread holds no work history.
     fn is_current(&self, claim: IntakeClaim<'_>) -> bool;
 
-    /// The policy version the current binding issues for this connection, under the same
-    /// conditions as [`Self::is_current`]. `None` fails closed: nothing judged under an
-    /// older policy is delivered, so a hidden author never reaches the conversation.
-    fn current_policy(&self, _claim: IntakeClaim<'_>) -> Option<PolicyVersion> {
-        None
+    /// The sources the host names for this intake right now, each under the connection and
+    /// policy version it issues, under the same conditions as [`Self::is_current`]. Empty fails
+    /// closed: nothing judged under an older connection or policy is delivered, so a hidden
+    /// author never reaches the conversation.
+    fn current_sources(&self, _claim: IntakeClaim<'_>) -> Vec<IntakeSource> {
+        Vec::new()
     }
 }
 
 impl RunPurpose {
-    /// The connection an intake run was started for.
-    pub fn discord_intake(self) -> Option<ConnectionGeneration> {
+    /// The intake an intake run was started for.
+    pub fn discord_intake(self) -> Option<IntakeGeneration> {
         match self {
             Self::DiscordIntake { generation } => Some(generation),
             _ => None,
@@ -144,9 +156,9 @@ impl AgentRuntime {
         }
     }
 
-    /// The connection `run` serves, if `run` is a live intake root conversing on
-    /// `thread` and the host still holds that binding. A tool executes only on `Some`.
-    pub fn discord_intake_caller(&self, run: RunId, thread: &str) -> Option<ConnectionGeneration> {
+    /// The intake `run` serves, if `run` is a live intake root conversing on
+    /// `thread` and the host still holds that intake. A tool executes only on `Some`.
+    pub fn discord_intake_caller(&self, run: RunId, thread: &str) -> Option<IntakeGeneration> {
         let authority = self.shared.discord_intake.get()?;
         let (generation, root) = {
             let runs = lock_runs(&self.shared.runs);
@@ -168,13 +180,13 @@ impl AgentRuntime {
         .then_some(generation)
     }
 
-    /// [`Self::discord_intake_caller`] together with the policy version the host issues
-    /// for that connection right now.
-    pub(crate) fn discord_intake_epochs(
+    /// [`Self::discord_intake_caller`] together with the sources the host names for that
+    /// intake right now, each under the connection and policy it issues.
+    pub(crate) fn discord_intake_sources(
         &self,
         run: RunId,
         thread: &str,
-    ) -> Option<(ConnectionGeneration, PolicyVersion)> {
+    ) -> Option<(IntakeGeneration, Vec<IntakeSource>)> {
         let generation = self.discord_intake_caller(run, thread)?;
         let authority = self.shared.discord_intake.get()?;
         let root = lock_runs(&self.shared.runs)
@@ -182,12 +194,12 @@ impl AgentRuntime {
             .config
             .project_root
             .clone()?;
-        let policy = authority.current_policy(IntakeClaim {
+        let sources = authority.current_sources(IntakeClaim {
             project_root: &root,
             thread,
             generation,
-        })?;
-        Some((generation, policy))
+        });
+        Some((generation, sources))
     }
 
     /// A saved intake marker identifies which authority must be renewed; it is not
@@ -251,8 +263,8 @@ mod tests {
         }
     }
 
-    fn generation(seed: u8) -> ConnectionGeneration {
-        ConnectionGeneration::from_u64(u64::from(seed))
+    fn generation(seed: u8) -> IntakeGeneration {
+        IntakeGeneration::new(7, u64::from(seed))
     }
 
     fn intake_config() -> RunConfig {
@@ -492,6 +504,11 @@ mod tests {
             )
             .is_err()
         );
+        // A marker of the earlier layout reads as the legacy generation, which the host never
+        // issues, so it matches no current intake and the saved conversation is not continued.
+        descriptor.discord_intake = Some(IntakeGeneration::LEGACY);
+        assert!(verify(&descriptor, &config).is_err());
+        descriptor.discord_intake = config.purpose.discord_intake();
         assert!(
             verify(
                 &descriptor,

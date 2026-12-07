@@ -28,6 +28,8 @@ use workbench_protocol::queries::{Query, QueryReply};
 
 #[path = "lane_continuation/close_archive.rs"]
 mod close_archive;
+#[path = "lane_continuation/discord_old_state.rs"]
+mod discord_old_state;
 
 const LEAD: &str = "lead";
 const OBJECTIVE_LINE: &str = "Investigate the flaky   build";
@@ -141,7 +143,15 @@ impl Core {
         clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     ) -> Self {
         // Owner hosts bind a unix socket below the ownership root, so the path stays short.
-        let dir = test_socket_dir::SplitDir::new();
+        Self::boot_in(test_socket_dir::SplitDir::new(), grace_days, clock).await
+    }
+
+    /// A core over `dir`, which may hold what an earlier core left.
+    async fn boot_in(
+        dir: test_socket_dir::SplitDir,
+        grace_days: u32,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    ) -> Self {
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(
             root.join("config.toml"),
@@ -179,6 +189,20 @@ impl Core {
         }
     }
 
+    /// Stops this core and hands back its directory, with everything it saved.
+    async fn stop(mut self) -> test_socket_dir::SplitDir {
+        self.boot.shutdown().await.unwrap();
+        let Self {
+            boot,
+            backend,
+            events,
+            _dir,
+            ..
+        } = self;
+        drop((events, backend, boot));
+        _dir
+    }
+
     fn request(&self, id: &str, body: RequestBody) -> ReplyPayload {
         let reply = self.backend.request(
             RequestEnvelope {
@@ -191,6 +215,55 @@ impl Core {
         match reply.result {
             ReplyResult::Success(payload) => payload,
             ReplyResult::Error(error) => panic!("{id} failed: {error:?}"),
+        }
+    }
+
+    /// [`Self::send`], but the core's refusal is returned instead of failing the test.
+    fn try_send(
+        &self,
+        id: &str,
+        thread: &str,
+        role: ComposerRole,
+        text: &str,
+    ) -> Result<RunId, String> {
+        let ReplyPayload::Query(QueryReply::Workspace(WorkspaceReply::Projects(projects))) = self
+            .request(
+                &format!("projects-{id}"),
+                RequestBody::Query(Query::Workspace(WorkspaceQuery::ListProjects(
+                    Default::default(),
+                ))),
+            )
+        else {
+            panic!("expected the project list");
+        };
+        let reply = self.backend.request(
+            RequestEnvelope {
+                request_id: RequestId::new(id).unwrap(),
+                session_id: SessionId::new("session").unwrap(),
+                body: RequestBody::Command(Command::Conversation(ConversationCommand::SendChat(
+                    SendChat {
+                        project: projects.items[0].id.clone(),
+                        thread: ThreadId::new(thread).unwrap(),
+                        submission_id: SubmissionId::new(format!("sub-{id}")).unwrap(),
+                        composer_role: role,
+                        text: text.into(),
+                        skills: Vec::new(),
+                        attachments: Vec::new(),
+                        model_preference: None,
+                        fork_seed: None,
+                        thread_review: None,
+                    },
+                ))),
+            },
+            Provenance::human(Surface::Cli, ClientId::new("client").unwrap()),
+        );
+        match reply.result {
+            ReplyResult::Success(ReplyPayload::Command(reply)) => reply
+                .run_id
+                .and_then(|run| run.as_str().parse().ok())
+                .ok_or_else(|| "no run".to_owned()),
+            ReplyResult::Success(_) => Err("not a command reply".to_owned()),
+            ReplyResult::Error(error) => Err(error.message),
         }
     }
 

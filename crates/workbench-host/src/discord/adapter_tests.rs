@@ -181,18 +181,28 @@ pub(super) async fn mount_guild_access(server: &MockServer, everyone_bits: u64) 
 /// [`mount_guild_access`] that answers before the mounts made earlier (a smaller number wins),
 /// so a test can take a permission away and give it back.
 pub(super) async fn mount_guild_access_over(server: &MockServer, everyone_bits: u64, priority: u8) {
+    mount_guild_access_in(server, "100", everyone_bits, priority).await;
+}
+
+/// The guild access of any guild (its `@everyone` role has the guild's own ID).
+pub(super) async fn mount_guild_access_in(
+    server: &MockServer,
+    guild: &str,
+    everyone_bits: u64,
+    priority: u8,
+) {
     Mock::given(method("GET"))
-        .and(path(format!("{API}/guilds/100")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(guild_with("1", json!([everyone(everyone_bits)]))),
-        )
+        .and(path(format!("{API}/guilds/{guild}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(guild_with(
+            "1",
+            json!([{"id": guild, "permissions": everyone_bits.to_string()}]),
+        )))
         .with_priority(priority)
         .mount(server)
         .await;
     mount_status(
         server,
-        "/guilds/100/members/300",
+        &format!("/guilds/{guild}/members/300"),
         200,
         bot_member(json!([])),
     )

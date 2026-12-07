@@ -25,6 +25,14 @@ impl StorageHandle {
         })
     }
 
+    /// Every source of the intake thread is no longer known to be complete.
+    pub fn mark_discord_thread_sync_incomplete(
+        &self,
+        thread: String,
+    ) -> Result<usize, StorageError> {
+        self.lane_job(true, move |c| repo::mark_thread_sync_incomplete(c, &thread))
+    }
+
     pub fn adopt_discord_notices(
         &self,
         claim: DiscordNoticeClaim,
@@ -34,14 +42,17 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now))
     }
 
-    pub fn obsolete_stale_discord_notices(
+    /// Retire what a change the host confirmed left behind: the sources of its saved ledger are
+    /// `confirmed`, `issued_through` the highest generation it had issued (see
+    /// `repo::retire_sources`). Idempotent; a list drawn before a source moved on retires nothing
+    /// of it.
+    pub fn retire_discord_sources(
         &self,
-        thread: String,
-        generation: u64,
-        policy: u64,
+        confirmed: Vec<DiscordSourceEpoch>,
+        issued_through: u64,
     ) -> Result<usize, StorageError> {
         self.lane_job(true, move |c| {
-            repo::obsolete_stale(c, &thread, generation, policy)
+            repo::retire_sources(c, &confirmed, issued_through)
         })
     }
 
@@ -75,15 +86,20 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::pending_destinations(c, &after))
     }
 
+    /// Up to `limit` pending notices of the intake, taking turns between its sources.
     pub fn pending_discord_notices(
         &self,
         thread: String,
-        generation: u64,
-        policy: u64,
+        current: Vec<DiscordSourceEpoch>,
         limit: usize,
-    ) -> Result<Vec<DiscordNotice>, StorageError> {
-        self.lane_job(false, move |c| {
-            repo::pending_notices(c, &thread, generation, policy, limit)
+    ) -> Result<DiscordPendingBatch, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::pending_notices(c, &thread, &current, limit)
         })
+    }
+
+    /// What a ledger made again must keep above.
+    pub fn discord_high_water(&self) -> Result<DiscordHighWater, StorageError> {
+        self.lane_job(false, repo::high_water)
     }
 }

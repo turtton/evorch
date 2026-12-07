@@ -339,6 +339,29 @@ impl DiscordBinding {
         ConnectionFingerprint(digest.finish())
     }
 
+    /// Which intake this binding feeds, whatever source it is: the project and the evorch
+    /// thread. Sources of one intake share it, so adding or removing a source never moves
+    /// the intake's generation (ADR 0049 §1).
+    pub fn intake_slot(&self) -> String {
+        let mut digest = Framed::new("evorch.discord.intake-slot.v1");
+        digest.text(&self.project_root.to_string_lossy());
+        digest.text(&self.intake_thread);
+        to_hex(&digest.finish())
+    }
+
+    /// Content of what identifies the intake itself: its slot, the bot and the credential.
+    /// A change (another bot, another credential) is a new intake generation; a source
+    /// coming or going is not.
+    pub fn intake_fingerprint(&self) -> IntakeFingerprint {
+        let mut digest = Framed::new("evorch.discord.intake.v1");
+        digest.text(&self.project_root.to_string_lossy());
+        digest.text(&self.intake_thread);
+        digest.text(self.bot_user_id.as_str());
+        digest.text(&self.credential.service);
+        digest.text(&self.credential.account);
+        IntakeFingerprint(digest.finish())
+    }
+
     /// Content of what the owner allows on this connection. Like the connection
     /// fingerprint it only detects a change; the issued policy version is the value in use.
     pub fn policy_fingerprint(&self) -> PolicyFingerprint {
@@ -469,6 +492,10 @@ digest_id!(
 digest_id!(
     /// Content digest of the owner's visibility and reply policy for one connection.
     PolicyFingerprint
+);
+digest_id!(
+    /// Content digest of one intake: project, intake thread, bot and credential.
+    IntakeFingerprint
 );
 
 #[cfg(test)]

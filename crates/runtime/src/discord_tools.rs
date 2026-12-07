@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use config::ConnectionGeneration;
+use config::IntakeGeneration;
 use providers::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ pub struct DiscordCaller {
     pub thread: String,
     pub call_id: String,
     pub project_root: PathBuf,
-    pub generation: ConnectionGeneration,
+    pub generation: IntakeGeneration,
     pub live: CallerLive,
 }
 

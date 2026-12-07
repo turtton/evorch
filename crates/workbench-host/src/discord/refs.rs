@@ -89,6 +89,13 @@ impl IssuedRefs {
         self.lock().open(handle, kind, binding, epochs, now)
     }
 
+    /// The parent channel `handle` was issued for, while it is live: it routes a call to the
+    /// source that issued it and opens nothing.
+    pub fn source_of(&self, handle: &str) -> Option<DiscordId> {
+        let now = self.now_ms();
+        self.lock().channel_of(handle, now)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, RefTable> {
         self.table
             .lock()
