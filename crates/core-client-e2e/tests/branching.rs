@@ -638,14 +638,14 @@ async fn one_ask_user_group_is_answered_by_one_command_after_a_resync() {
     let asked = model.recv().await.unwrap();
     assert_eq!(&asked[..initial.len()], &initial);
 
-    // One of two answers: Send stays refused and nothing leaves the window.
+    // One of two answers: Next question stands in for Send, and nothing leaves the window.
     desktop.pick("Plain text").await;
+    desktop.harness.get_by_label("Next question");
     assert!(
         desktop
             .harness
-            .get_by_label("Send answers")
-            .accesskit_node()
-            .is_disabled()
+            .query_by_label("Send answers")
+            .is_none_or(|send| send.accesskit_node().is_disabled())
     );
     assert!(desktop.group_commands().is_empty());
 
