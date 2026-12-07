@@ -524,6 +524,7 @@ fn a_hidden_or_gone_thread_stops_being_delivered_and_loses_its_subscription() {
         1,
         "4001".into(),
         DiscordThreadSettlement::Hidden,
+        None,
     )
     .unwrap();
     let hidden = h
@@ -542,6 +543,7 @@ fn a_hidden_or_gone_thread_stops_being_delivered_and_loses_its_subscription() {
         1,
         "4002".into(),
         DiscordThreadSettlement::Gone,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -557,11 +559,57 @@ fn a_hidden_or_gone_thread_stops_being_delivered_and_loses_its_subscription() {
         1,
         "9999".into(),
         DiscordThreadSettlement::Gone,
+        None,
     )
     .unwrap();
     assert_eq!(
         db.count("SELECT COUNT(*) FROM discord_threads WHERE thread_id='9999'"),
         0
+    );
+}
+
+// Given: a subscribed thread that was unsubscribed and subscribed again while Discord was asked
+// When: the verdict of the look that began under the first wish arrives
+// Then: it is not applied to the new wish; one for the current wish is
+#[test]
+fn a_verdict_reached_under_an_earlier_wish_does_not_end_the_current_one() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    source(&h, 1, 1);
+    begin(&h, 1, 1, 7_000);
+    let first = subscribe(&h, 1, 1, "4001", true, Some("4100"))
+        .unwrap()
+        .subscription;
+    subscribe(&h, 1, 1, "4001", false, None).unwrap();
+    let renewed = subscribe(&h, 1, 1, "4001", true, Some("4100"))
+        .unwrap()
+        .subscription;
+    assert_ne!(first, renewed);
+    let settle = |expected| {
+        h.settle_discord_thread(
+            CHANNEL.into(),
+            1,
+            1,
+            "4001".into(),
+            DiscordThreadSettlement::Hidden,
+            Some(expected),
+        )
+        .unwrap();
+    };
+    settle(first);
+    assert!(
+        h.discord_thread_row(CHANNEL.into(), 1, "4001".into())
+            .unwrap()
+            .unwrap()
+            .subscribed
+    );
+    settle(renewed);
+    assert!(
+        !h.discord_thread_row(CHANNEL.into(), 1, "4001".into())
+            .unwrap()
+            .unwrap()
+            .subscribed
     );
 }
 

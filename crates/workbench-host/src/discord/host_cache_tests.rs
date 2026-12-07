@@ -478,12 +478,15 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
             11,
             "5",
             "Release <plans>",
-            // The host of this rig runs on the real clock, which only ever raises the floor.
+            // The host of this rig runs on the real clock, and the first look of a source is a
+            // baseline at it: a thread counts as new only when it is made after that look, which
+            // the same millisecond does not show. Discord is made to say it a few seconds later.
             &chrono::DateTime::from_timestamp_millis(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_millis() as i64,
+                    .as_millis() as i64
+                    + 5_000,
             )
             .unwrap()
             .to_rfc3339(),
@@ -579,6 +582,19 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     );
     assert!(discovery.contains("thread_discovered"), "{discovery}");
     assert!(discovery.contains("Release ") && discovery.contains("Moderator"));
+    // The handles the announcement carries are the host's: the thread's opens, the source's does
+    // not open as a thread.
+    let mut opened = 0;
+    for (at, _) in discovery.match_indices("dref2.") {
+        let handle = &discovery[at..at + "dref2.".len() + 32];
+        if matches!(
+            world.rig.host.read_overview(&caller, handle).await,
+            runtime::discord_tools::DiscordToolAnswer::Json(_)
+        ) {
+            opened += 1;
+        }
+    }
+    assert_eq!(opened, 1, "{discovery}");
     let thread_notice = last_user_text(&requests[2]);
     assert!(thread_notice.contains(&thread_ref) || thread_notice.contains("thread_ref"));
     assert!(!thread_notice.contains("thread_discovered"));

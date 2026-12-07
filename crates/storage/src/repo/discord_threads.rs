@@ -513,11 +513,15 @@ pub(crate) fn settle_thread(
     policy: u64,
     thread: &str,
     settlement: DiscordThreadSettlement,
+    subscription: Option<u64>,
 ) -> Result<(), StorageError> {
     let tx = immediate(conn)?;
     let Some(row) = thread_row(&tx, channel, generation, thread)? else {
         return Ok(());
     };
+    if subscription.is_some_and(|expected| row.subscription != expected) {
+        return Ok(());
+    }
     match settlement {
         DiscordThreadSettlement::Visible => {
             if row.policy < policy && row.state != DiscordThreadState::Gone {

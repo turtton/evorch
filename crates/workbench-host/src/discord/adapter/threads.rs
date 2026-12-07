@@ -137,7 +137,8 @@ struct RawMemberUser {
 fn invisible(scalar: char) -> bool {
     matches!(
         scalar,
-        '\u{200b}'..='\u{200f}'
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'

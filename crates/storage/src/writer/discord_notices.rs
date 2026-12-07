@@ -142,7 +142,9 @@ impl StorageHandle {
         self.lane_job(true, move |c| threads::set_subscription(c, &change))
     }
 
-    /// Record that a thread was judged again and is hidden or gone: it stops being delivered.
+    /// Record that a thread was judged again and is hidden or gone: it stops being delivered. With
+    /// `subscription`, only while the thread is still at that subscription: a look at Discord that
+    /// began under an earlier wish says nothing about a later one.
     pub fn settle_discord_thread(
         &self,
         channel: String,
@@ -150,9 +152,18 @@ impl StorageHandle {
         policy: u64,
         thread: String,
         settlement: DiscordThreadSettlement,
+        subscription: Option<u64>,
     ) -> Result<(), StorageError> {
         self.lane_job(true, move |c| {
-            threads::settle_thread(c, &channel, generation, policy, &thread, settlement)
+            threads::settle_thread(
+                c,
+                &channel,
+                generation,
+                policy,
+                &thread,
+                settlement,
+                subscription,
+            )
         })
     }
 

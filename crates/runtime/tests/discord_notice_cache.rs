@@ -7,7 +7,8 @@
 use config::{
     AuthorKind, ConnectionGeneration, DetectedMessage, DiscordBinding, DiscordCredentialKind,
     DiscordCredentialRef, DiscordEpochs, DiscordId, DiscordRule, DiscordStanding,
-    DiscordVisibility, IntakeGeneration, MessageMentions, PolicyVersion,
+    DiscordVisibility, IntakeGeneration, MessageMentions, OriginAuthor, PolicyVersion,
+    ThreadOrigin,
 };
 use event_bus::{AgentRunPhase, EventBus, EventKind, EventReceiver, LifecycleEvent, ProviderEvent};
 use mock_openai::{
@@ -16,6 +17,7 @@ use mock_openai::{
 };
 use runtime::discord_delivery::{
     DISCORD_NOTICE_SENTENCE, DiscordDeliveryOutcome, DiscordHold, DiscordNack, ScannedMessage,
+    ScannedThread,
 };
 use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim, IntakeSource};
 use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
@@ -649,6 +651,58 @@ async fn a_notice_to_a_waiting_root_wakes_it_once_and_the_prefix_is_reused() {
         .unwrap();
     w.phase(AgentRunPhase::Waiting).await;
     w.verify(&["2001"]);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_thread_notice_is_not_adopted_unless_its_sink_vouches_for_it_and_a_parent_notice_is() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.store
+        .handle()
+        .begin_discord_thread_discovery(CHANNEL.into(), THREAD.into(), 1, 1, 0)
+        .unwrap();
+    let ordinary = |author: &str| OriginAuthor {
+        author: id(author),
+        kind: AuthorKind::Human,
+        roles: Some(vec![]),
+    };
+    let found = w
+        .runtime
+        .commit_discord_threads(
+            &w.binding,
+            w.epochs(),
+            &[ScannedThread {
+                thread: id("700001"),
+                title: "A thread".into(),
+                creator_role: None,
+                source_ref: "dref2.source".into(),
+                thread_ref: "dref2.thread".into(),
+                origin: ThreadOrigin {
+                    creator: ordinary("5"),
+                    starter: None,
+                },
+            }],
+        )
+        .unwrap();
+    assert_eq!(found.announced, 1);
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    // The stand-in sink cannot judge a thread again, so the announcement of one is not adopted
+    // (and not lost); the notice of the parent channel is, and is not held back by it.
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending' AND kind='thread_discovered'"),
+        1
+    );
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state<>'pending'"),
+        1
+    );
     w.finish().await;
 }
 

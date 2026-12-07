@@ -476,7 +476,12 @@ impl DiscordHost {
             return finish(stop);
         }
         let Some(found) = connection.adapter.public_thread(&thread).await? else {
-            self.settle(live, &thread, DiscordThreadSettlement::Gone);
+            self.settle(
+                live,
+                &thread,
+                DiscordThreadSettlement::Gone,
+                Some(row.subscription),
+            );
             return Ok(());
         };
         let visibility = match judge.origin(&found).await {
@@ -485,16 +490,31 @@ impl DiscordHost {
             Err(stop) => return finish(stop),
         };
         if visibility == Visibility::Hidden {
-            self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+            self.settle(
+                live,
+                &thread,
+                DiscordThreadSettlement::Hidden,
+                Some(row.subscription),
+            );
             return Ok(());
         }
         if row.policy != epochs.policy.get() {
-            self.settle(live, &thread, DiscordThreadSettlement::Visible);
+            self.settle(
+                live,
+                &thread,
+                DiscordThreadSettlement::Visible,
+                Some(row.subscription),
+            );
         }
         // An ignored origin moves the position along and announces nothing.
         let quiet = visibility != Visibility::Normal;
         if quiet {
-            self.settle(live, &thread, DiscordThreadSettlement::Quiet);
+            self.settle(
+                live,
+                &thread,
+                DiscordThreadSettlement::Quiet,
+                Some(row.subscription),
+            );
         }
         let mut cursor = row
             .cursor
@@ -512,7 +532,12 @@ impl DiscordHost {
             {
                 Ok(page) => page,
                 Err(RestError::NotFound) => {
-                    self.settle(live, &thread, DiscordThreadSettlement::Gone);
+                    self.settle(
+                        live,
+                        &thread,
+                        DiscordThreadSettlement::Gone,
+                        Some(row.subscription),
+                    );
                     return Ok(());
                 }
                 Err(error) => return Err(error),
@@ -700,12 +725,12 @@ impl DiscordHost {
         let found = match connection.adapter.public_thread(&thread).await {
             Ok(Some(found)) => found,
             Ok(None) => {
-                self.settle(live, &thread, DiscordThreadSettlement::Gone);
+                self.settle(live, &thread, DiscordThreadSettlement::Gone, None);
                 return Some(false);
             }
             Err(error) if transient(&error) => return None,
             Err(_) => {
-                self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+                self.settle(live, &thread, DiscordThreadSettlement::Hidden, None);
                 return Some(false);
             }
         };
@@ -717,17 +742,25 @@ impl DiscordHost {
         match visibility {
             Visibility::Normal => Some(true),
             Visibility::Hidden => {
-                self.settle(live, &thread, DiscordThreadSettlement::Hidden);
+                self.settle(live, &thread, DiscordThreadSettlement::Hidden, None);
                 Some(false)
             }
             _ => {
-                self.settle(live, &thread, DiscordThreadSettlement::Quiet);
+                self.settle(live, &thread, DiscordThreadSettlement::Quiet, None);
                 Some(false)
             }
         }
     }
 
-    fn settle(&self, live: &Live, thread: &DiscordId, settlement: DiscordThreadSettlement) {
+    /// `subscription`: only while the thread is still at that subscription (see
+    /// [`storage::StorageHandle::settle_discord_thread`]).
+    fn settle(
+        &self,
+        live: &Live,
+        thread: &DiscordId,
+        settlement: DiscordThreadSettlement,
+        subscription: Option<u64>,
+    ) {
         let epochs = live.epochs();
         let _ = self.storage.settle_discord_thread(
             live.binding.channel_id.to_string(),
@@ -735,6 +768,7 @@ impl DiscordHost {
             epochs.policy.get(),
             thread.to_string(),
             settlement,
+            subscription,
         );
     }
 }
@@ -813,7 +847,12 @@ impl DiscordHost {
         let found = match call.connection.adapter.public_thread(&call.thread).await {
             Ok(Some(found)) => found,
             Ok(None) => {
-                self.settle(&call.live, &call.thread, DiscordThreadSettlement::Gone);
+                self.settle(
+                    &call.live,
+                    &call.thread,
+                    DiscordThreadSettlement::Gone,
+                    None,
+                );
                 return None;
             }
             Err(_) => return None,
@@ -823,7 +862,12 @@ impl DiscordHost {
         };
         let visibility = call.live.binding.judge_thread(&origin, None).visibility;
         if visibility == Visibility::Hidden {
-            self.settle(&call.live, &call.thread, DiscordThreadSettlement::Hidden);
+            self.settle(
+                &call.live,
+                &call.thread,
+                DiscordThreadSettlement::Hidden,
+                None,
+            );
             return None;
         }
         Some((found, visibility))
@@ -1222,7 +1266,11 @@ async fn overview_of(
             }
             let roles = match judge.roles_of(&detected.author).await {
                 Ok(roles) => roles,
-                Err(Stop::Exhausted) => break 'pages,
+                // What the allowance could not look up is cut off like what the limit cut off.
+                Err(Stop::Exhausted) => {
+                    truncated = true;
+                    break 'pages;
+                }
                 Err(Stop::Transient(_)) => return None,
             };
             let resolution = match &roles {
@@ -1237,7 +1285,12 @@ async fn overview_of(
                 continue;
             }
             has_non_text |= message.has_non_text;
-            for scalar in message.content.chars().chain(std::iter::once('\n')) {
+            if message.content.is_empty() {
+                continue;
+            }
+            // A line break stands between two messages; it counts, but it alone never cuts.
+            let separator = (scalars > 0).then_some('\n');
+            for scalar in separator.into_iter().chain(message.content.chars()) {
                 if scalars == OVERVIEW_SCALARS {
                     truncated = true;
                     break 'pages;
