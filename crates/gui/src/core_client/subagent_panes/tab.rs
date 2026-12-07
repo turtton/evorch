@@ -517,4 +517,7 @@ fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics, flat: bool)
         }
     }
     viewer.pass.band_end(outcome.watching, outcome.chosen);
+    if let Some(action) = outcome.lane {
+        viewer.apply_agents_action(action);
+    }
 }

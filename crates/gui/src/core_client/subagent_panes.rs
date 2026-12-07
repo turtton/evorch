@@ -191,7 +191,7 @@ impl SubagentPanes {
             .running
             .iter()
             .chain(&self.finished)
-            .filter(move |entry| drawn && entry.external)
+            .filter(move |entry| drawn && entry.external())
             .map(|entry| (&entry.thread, &entry.run));
         self.wanted().chain(lanes)
     }

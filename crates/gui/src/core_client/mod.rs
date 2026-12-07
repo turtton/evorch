@@ -411,7 +411,7 @@ fn can_send(
             .any(|i| i.reference.is_none() || i.uploading)
 }
 
-pub(crate) const CONNECTED: &str = "Connected to the core";
+pub(crate) const CONNECTED: &str = "Connected";
 pub(crate) const QUEUE_FULL: &str =
     "The client's send queue is full or disconnected. Your input is kept.";
 

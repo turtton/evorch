@@ -936,3 +936,158 @@ fn a_connection_failure_is_short_normally_and_complete_only_on_hover() {
     screen.harness.run();
     screen.harness.get_by_label(detail);
 }
+
+fn disconnected_with(screen: &Screen, status: &str, detail: Option<&str>) {
+    let mut shared = screen.shared.lock().unwrap();
+    shared.connected = false;
+    shared.status = status.into();
+    shared.status_detail = detail.map(Into::into);
+}
+
+// Given: a connected window with a reading and the cost of today
+// When: the footer is drawn
+// Then: the usage button is at the left, the connection status (dot, then text) is the group
+//       right before CPU, and nothing of the connection is left of the usage button
+#[test]
+fn the_connection_status_sits_right_before_cpu_after_the_left_controls() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let (tag, operation) = todays_summary(screen.settle());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .features
+            .reply(FeatureId::Diagnostics, tag, today(operation, 2_340_000));
+        shared.features.event(&stats_event(machine()));
+    }
+    screen.harness.run_steps(2);
+
+    let harness = &screen.harness;
+    let usage = harness.get_by_label("$2.34 today").rect();
+    let status = harness.get_by_label("Connected").rect();
+    let cpu = harness.get_by_label("CPU").rect();
+    assert!(usage.right() < status.left(), "{usage:?} {status:?}");
+    assert!(status.right() < cpu.left(), "{status:?} {cpu:?}");
+    assert!(
+        cpu.left() - status.right() < 40.0,
+        "the status is next to CPU, with only a divider between: {status:?} {cpu:?}"
+    );
+}
+
+// Given: no reading, and one in which the core could read no part
+// When: the footer is drawn
+// Then: the connection status is at the right end of the footer
+#[test]
+fn without_a_reading_the_connection_status_is_at_the_right_end() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let status = screen.harness.get_by_label("Connected").rect();
+    assert!(status.right() > 1440.0 - 24.0, "no reading: {status:?}");
+
+    let nothing = SystemStats {
+        cpu_basis_points: None,
+        memory: None,
+        disk: None,
+    };
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&stats_event(nothing));
+    screen.harness.run_steps(2);
+    let status = screen.harness.get_by_label("Connected").rect();
+    assert!(status.right() > 1440.0 - 24.0, "empty reading: {status:?}");
+}
+
+/// A connected window with a reading whose status text is far longer than the footer allows.
+fn long_status_screen() -> (Screen, String) {
+    let screen = screen(egui::vec2(1440.0, 900.0));
+    let long = "Connection failed. ".repeat(30).trim().to_owned();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.status = long.clone();
+        shared.features.event(&stats_event(machine()));
+    }
+    let mut screen = screen;
+    screen.settle();
+    (screen, long)
+}
+
+// Given: a status text far longer than the footer allows, and a reading
+// When: the footer is drawn and the text is hovered
+// Then: it is cut to a bounded width left of CPU, and its tooltip holds the whole text
+#[test]
+fn a_long_status_is_cut_with_its_whole_text_on_hover() {
+    let (mut screen, long) = long_status_screen();
+    let status = screen.harness.get_by_label(&long);
+    let rect = status.rect();
+    let cpu = screen.harness.get_by_label("CPU").rect();
+    assert!(rect.width() <= 370.0, "bounded: {rect:?}");
+    assert!(rect.right() < cpu.left(), "{rect:?} {cpu:?}");
+    let before = screen.harness.get_all_by_label(&long).count();
+    status.hover();
+    screen.harness.run_steps(3);
+    assert!(
+        screen.harness.get_all_by_label(&long).count() > before,
+        "the tooltip holds the whole text besides the cut one"
+    );
+    screen.harness.run_steps(20);
+    screen.capture("footer-long-status");
+    screen
+        .harness
+        .get_by_label_contains("Right-click to reconnect");
+}
+
+// Given: the same cut status text
+// When: it is right-clicked and Reconnect is pressed / Then: one Reconnect is sent
+#[test]
+fn a_long_status_keeps_reconnect_in_its_context_menu() {
+    let (mut screen, long) = long_status_screen();
+    screen.harness.get_by_label(&long).click_secondary();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Reconnect").click();
+    let sent = screen
+        .settle()
+        .iter()
+        .filter(|action| matches!(action, Action::Reconnect))
+        .count();
+    assert_eq!(sent, 1);
+}
+
+// Given: a short status and a failure detail
+// When: the text is hovered / Then: the tooltip is the detail, and the text is not repeated in it
+#[test]
+fn a_short_status_is_not_repeated_in_its_tooltip() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    disconnected_with(&screen, "Not connected", Some("socket gone"));
+    screen.settle();
+    screen.harness.get_by_label("Not connected").hover();
+    screen.harness.run();
+    screen.harness.get_by_label("socket gone");
+}
+
+// Given: outcomes unknown and the connection status
+// When: the footer is drawn / Then: the warning stays left of the connection status
+#[test]
+fn outcomes_unknown_stay_at_the_left_of_the_connection_status() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .outcome_unknown
+        .insert("request-1".into());
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&stats_event(machine()));
+    screen.settle();
+    let warning = screen
+        .harness
+        .get_by_label_contains("outcome unknown")
+        .rect();
+    let status = screen.harness.get_by_label("Connected").rect();
+    assert!(warning.right() < status.left(), "{warning:?} {status:?}");
+}

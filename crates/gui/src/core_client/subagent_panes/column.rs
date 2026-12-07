@@ -20,7 +20,7 @@ use workbench_protocol::views::RunRole;
 use super::browser_mode::{self, Page};
 use super::layout::{self, BOTTOM_LINES, Metrics};
 use super::modes::{Modes, PaneMode};
-use super::scope::{Entry, role_name};
+use super::scope::{AgentsAction, Entry, role_name};
 use super::shell_mode::{self, Jobs};
 use super::tail;
 use crate::core_client::cache::Cache;
@@ -35,7 +35,7 @@ use crate::panes::transcript_widgets::model_line;
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::{SP_1, SP_2, ThreadRunPhase, palette};
-use crate::theme::widgets::reason_label;
+use crate::theme::widgets::{accessible, ghost, reason_label};
 
 /// What a pane's heading says of its run.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +53,8 @@ pub struct Outcome {
     pub watching: Vec<RunId>,
     /// The run the person chose to watch.
     pub chosen: Option<ObservationTarget>,
+    /// The lane thread whose mark the person pressed.
+    pub lane: Option<AgentsAction>,
 }
 
 /// What the column draws its panes from.
@@ -120,9 +122,17 @@ struct Choices {
     shell: bool,
 }
 
-/// The heading of a stacked pane, on one row: its title, a mark when it belongs to a lane
-/// thread other than the one the tab is on, its role, and what chooses what the pane shows.
-/// Nothing of how the run is doing is in it: that is the list's.
+/// What was pressed on a pane's heading.
+#[derive(Debug, Default)]
+struct Pressed {
+    mode: Option<PaneMode>,
+    /// The mark of the lane thread that owns the run.
+    lane: bool,
+}
+
+/// The heading of a stacked pane, on one row: its title, a button that opens the lane thread
+/// when the run belongs to one other than the one the tab is on, its role, and what chooses
+/// what the pane shows. Nothing of how the run is doing is in it: that is the list's.
 fn pane_heading(
     ui: &mut Ui,
     narrow: bool,
@@ -130,22 +140,22 @@ fn pane_heading(
     entry: &Entry,
     mode: PaneMode,
     choices: Choices,
-) -> Option<PaneMode> {
+) -> Pressed {
     let label = info.name.unwrap_or_else(|| entry.run.as_str());
     let role = role_name(info.role);
-    let mut picked = None;
+    let mut pressed = Pressed::default();
     ui.horizontal(|ui| {
         // The title keeps a share of the row: the role gives way to it, and is cut where the
         // pane is narrow.
         let title_min = (ui.available_width() * 0.35).clamp(48.0, 140.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            picked = if narrow {
+            pressed.mode = if narrow {
                 mode_menu(ui, &entry.run, label, mode, choices)
             } else {
                 mode_buttons(ui, label, mode, choices)
             };
-            let mark_width = if entry.external {
-                ui.spacing().interact_size.x.min(16.0) + ui.spacing().item_spacing.x
+            let mark_width = if entry.external() {
+                ui.spacing().interact_size.x.min(24.0) + ui.spacing().item_spacing.x
             } else {
                 0.0
             };
@@ -157,10 +167,13 @@ fn pane_heading(
                 ui.add(Label::new(muted(role)).truncate())
                     .on_hover_text(format!("Role: {role}"));
             });
-            if entry.external {
-                let mark = ui.add(Label::new(muted(icons::STACK)).selectable(false));
-                mark.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Lane thread"));
-                mark.on_hover_text("Lane thread");
+            if let Some(lane) = &entry.lane {
+                let hint = format!("Open lane: {}", lane.title);
+                let mark = ui
+                    .add(ghost(muted(icons::STACK)).small())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                accessible(&mark, &hint);
+                pressed.lane = mark.on_hover_text(hint).clicked();
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(Label::new(medium(label)).truncate())
@@ -168,7 +181,7 @@ fn pane_heading(
             });
         });
     });
-    picked
+    pressed
 }
 
 fn mode_enabled(mode: PaneMode, choices: Choices) -> bool {
@@ -327,7 +340,7 @@ fn pane(ui: &mut Ui, rect: Rect, entry: &Entry, column: &mut Column<'_, '_>, met
     let name = info.name.unwrap_or_else(|| run.as_str()).to_owned();
     // The page of a run of a lane thread is read through that thread, once the person chooses
     // it: nothing is known before, and no lane is listed on a period for it.
-    let availability = if entry.external {
+    let availability = if entry.external() {
         if column.observation.is_some() {
             Availability::Available
         } else {
@@ -371,12 +384,21 @@ fn pane(ui: &mut Ui, rect: Rect, entry: &Entry, column: &mut Column<'_, '_>, met
                 browser: availability == Availability::Available,
                 shell: has_jobs,
             };
-            let picked = ui
+            let pressed = ui
                 .scope_builder(UiBuilder::new().max_rect(head), |ui| {
                     pane_heading(ui, narrow, info, entry, mode, choices)
                 })
                 .inner;
-            if let Some(picked) = picked {
+            if pressed.lane
+                && let Some(lane) = &entry.lane
+            {
+                column.outcome.lane = Some(AgentsAction::OpenLane {
+                    project: lane.project.clone(),
+                    thread: entry.thread.clone(),
+                });
+                ui.ctx().request_repaint();
+            }
+            if let Some(picked) = pressed.mode {
                 mode = picked;
                 column.modes.set(run, mode);
                 if mode == PaneMode::Browser
@@ -449,7 +471,7 @@ fn browser(
         thread: entry.thread.clone(),
         run: run.clone(),
     });
-    let lane = if entry.external {
+    let lane = if entry.external() {
         observation.band_lane_page(run)
     } else {
         LanePage::Unasked
