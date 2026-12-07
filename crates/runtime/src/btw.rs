@@ -361,6 +361,7 @@ impl BtwPublisher {
                 model_id: String::new(),
                 attributes: config::ModelAttributes::default(),
                 connection: None,
+                resident_sdk: false,
             },
         );
     }

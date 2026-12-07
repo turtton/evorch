@@ -24,7 +24,8 @@
 //! The projection is only switched on by `CompactionLoopState::sdk_projection`. The product
 //! path that sets it is a compaction of the run's own (manual, automatic, an agent's) whose
 //! destination resolves to the resident SDK backend (`compaction::compact_now_with`, S2-A and
-//! 6b-T1/T2), at a turn boundary and over a tool batch the SDK session waits on.
+//! 6b-T1/T2), at a turn boundary and over a tool batch the SDK session waits on, and the idle
+//! compaction of such a run (6b-I), whose cut is the whole finished turn.
 
 use std::collections::HashSet;
 

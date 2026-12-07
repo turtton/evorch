@@ -35,6 +35,15 @@ pub(crate) fn checkpoints_are_ordinary_text(context: &AgentContext) -> bool {
     })
 }
 
+/// Whether every checkpoint of `context` carries the typed data of the SDK projection, which is
+/// all the host's own summary of an SDK run reads of an earlier one.
+pub(crate) fn sdk_checkpoints_are_readable(context: &AgentContext) -> bool {
+    context
+        .checkpoints()
+        .iter()
+        .all(|checkpoint| checkpoint.sdk_projection.is_some())
+}
+
 /// Whether the visible history has a safe range to replace.
 pub(crate) fn has_safe_cut(context: &AgentContext, keep_recent_tokens: u64) -> bool {
     let visible = context.visible_messages();

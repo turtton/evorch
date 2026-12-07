@@ -2,7 +2,8 @@
 //! automatic, an agent's) toward the resident SDK backend. At a turn boundary the compaction
 //! prepares the session that takes the run over before the host commits the checkpoint; over a
 //! tool batch the SDK session waits on, the cut ends before the batch and the host draws the batch
-//! once it is complete. Every other reason, and any other destination, keeps its earlier behaviour.
+//! once it is complete. Every other reason (the idle compaction of a run whose last request went
+//! to the SDK backend aside, 6b-I), and any other destination, keeps its earlier behaviour.
 
 use super::continuity_tests::stored_fixture_in;
 use super::*;

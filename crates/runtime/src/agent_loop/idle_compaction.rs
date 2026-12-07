@@ -298,11 +298,24 @@ impl LoopState {
         if compaction::policy::guard_decision(&self.compaction, &self.shared.compaction).is_some() {
             return false;
         }
-        if !compaction::idle::checkpoints_are_ordinary_text(&self.context)
-            || !compaction::idle::has_safe_cut(
-                &self.context,
-                self.shared.compaction.keep_recent_tokens,
-            )
+        // A summary the SDK backend takes (the host's own, 6b-I) reads the typed data of its own
+        // earlier checkpoints, never a text it would have to trust, and is made only once the
+        // request that follows the previous one has been answered.
+        let checkpoints_readable = if origin.resident_sdk {
+            !self.compaction.restart_b_pending
+                && compaction::idle::sdk_checkpoints_are_readable(&self.context)
+        } else {
+            compaction::idle::checkpoints_are_ordinary_text(&self.context)
+        };
+        // The SDK's own cut keeps no recent tail (a new session is given user input only), so
+        // the retention target does not decide whether there is something to replace.
+        let keep_recent_tokens = if origin.resident_sdk {
+            0
+        } else {
+            self.shared.compaction.keep_recent_tokens
+        };
+        if !checkpoints_readable
+            || !compaction::idle::has_safe_cut(&self.context, keep_recent_tokens)
         {
             return false;
         }

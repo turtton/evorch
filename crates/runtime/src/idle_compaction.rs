@@ -215,6 +215,9 @@ pub(crate) struct IdleOrigin {
     pub(crate) attributes: config::ModelAttributes,
     /// Where the request went. `None` names no connection, so nothing is sent again.
     pub(crate) connection: Option<IdleConnection>,
+    /// The request went to the resident Claude Agent SDK backend. Its idle compaction is the
+    /// host's own summary and a new session (6b-I), never a model request.
+    pub(crate) resident_sdk: bool,
 }
 
 /// What a profile connects to and with which credential. Two requests share a prompt
