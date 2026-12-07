@@ -1082,10 +1082,11 @@ pub(crate) async fn compact_candidate(
             format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n").len() + summary.len() + attachment,
         )
     };
-    // The turn an idle checkpoint covers was answered: its latest instruction is not carried
-    // into the checkpoint, where the new session would read it as one still to be done.
+    // The turn an idle checkpoint covers was answered: its input is handed on as a record of
+    // answered input (with its place in the history and its state), never as the latest
+    // instruction, which the new session would read as one still to be done.
     if idle_reason && let Some(parts) = sdk_built.as_mut() {
-        parts.carried.clear();
+        parts.carried = sdk_projection::answered_inputs(&context.messages, (plan.start, plan.end));
     }
     attach_projection_or_memory(state, &mut checkpoint, sdk_built)?;
     if let Some(first) = open_batch.filter(|_| sdk) {

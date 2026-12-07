@@ -307,15 +307,14 @@ impl LoopState {
         } else {
             compaction::idle::checkpoints_are_ordinary_text(&self.context)
         };
-        // The SDK's own cut keeps no recent tail (a new session is given user input only), so
-        // the retention target does not decide whether there is something to replace.
-        let keep_recent_tokens = if origin.resident_sdk {
-            0
-        } else {
-            self.shared.compaction.keep_recent_tokens
-        };
+        // The reservation asks what it always asked of the history: the retention target leaves
+        // something to replace. Only what a fired deadline then replaces differs (the whole
+        // finished turn), because a new session is given user input only.
         if !checkpoints_readable
-            || !compaction::idle::has_safe_cut(&self.context, keep_recent_tokens)
+            || !compaction::idle::has_safe_cut(
+                &self.context,
+                self.shared.compaction.keep_recent_tokens,
+            )
         {
             return false;
         }

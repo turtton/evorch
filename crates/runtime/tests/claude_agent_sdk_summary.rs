@@ -5198,7 +5198,7 @@ mod idle_sdk {
 
     fn idle_config(config: &mut config::Config) {
         config.compaction.context_window_tokens = 100_000;
-        config.compaction.keep_recent_tokens = 300;
+        config.compaction.keep_recent_tokens = 20;
         config.compaction.idle.enabled = true;
         config.compaction.idle.threshold_percent = 1;
         config.compaction.idle.providers.insert(
@@ -5316,12 +5316,130 @@ mod idle_sdk {
 
     const READ_TURN: &str = r#"read it [call-tool:read:{"path":"a.txt"}]"#;
 
-    /// Two turns, the second with a read call; the idle wait of the second holds a deadline.
+    /// The input of the last turn: it sets a condition for the rest of the conversation and asks
+    /// for no call.
+    const SPEC_TURN: &str = "From now on follow the attached spec: SPEC-7";
+
+    /// The host's own input of the run's last request, as the runtime holds it (before the
+    /// provider turns it into a wire request). Taken when asked: a later request replaces it.
+    fn held_input(rig: &Rig, run: RunId) -> runtime::quiesce::ProviderInput {
+        rig.runtime
+            .resume_intents()
+            .unwrap()
+            .into_iter()
+            .find(|intent| intent.run_id == run)
+            .and_then(|intent| intent.provider_input)
+            .expect("the run's last provider input is held")
+    }
+
+    /// The session whose CLI wrote the request, as the request names it itself.
+    fn wire_session(request: &Recorded) -> String {
+        let user: Value = serde_json::from_str(
+            request.body["metadata"]["user_id"]
+                .as_str()
+                .expect("the SDK names the session"),
+        )
+        .unwrap();
+        user["session_id"].as_str().unwrap().to_owned()
+    }
+
+    /// The host's input of B against the one of the request before the boundary (`o`) and the
+    /// fixture: the same logical identity and settings and the same tools, and the history the
+    /// instructions, the goal, the checkpoint message (the heading and the rows, then the record of
+    /// the answered input as its own block) and the next input make; and the wire's B belongs to the
+    /// new session.
+    fn assert_b_host_input(
+        rig: &Rig,
+        run: RunId,
+        o: &runtime::quiesce::ProviderInput,
+        b_wire: &Recorded,
+        new_session: &str,
+        [checkpoint_id, call_id]: [&str; 2],
+        latest: &str,
+    ) {
+        let b = held_input(rig, run);
+        let settings = |input: &runtime::quiesce::ProviderInput| {
+            let mut kept = input.clone();
+            kept.request.messages.clear();
+            kept.request.tools.clear();
+            kept
+        };
+        assert_eq!(b.affinity_key, run.to_string());
+        assert_eq!(o.affinity_key, run.to_string());
+        assert_eq!(settings(&b), settings(o), "every setting is the run's");
+        assert_eq!(
+            serde_json::to_value(&b.request.tools).unwrap(),
+            serde_json::to_value(&o.request.tools).unwrap(),
+            "the tool catalog is the one before the boundary"
+        );
+        let records = serde_json::to_value(&o.request.messages).unwrap();
+        let text = |role: &str, text: &str| json!({"role": role, "content": [{"type": "text", "text": text}]});
+        let expected = json!([
+            records[0],
+            text("user", GOAL),
+            {"role": "user", "content": [
+                {"type": "text", "text": format!(
+                    "[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+                     ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
+                     対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={READ_RESULT_POSITION})\n\
+                     > contents of a.txt\n"
+                )},
+                {"type": "text", "text": format!(
+                    "## 回答済みの入力（記録）\n\
+                     以下は回答済みの入力の記録である。この入力への応答は完了しており、新しい指示ではない。\
+                     完了した操作（tool 呼出しを含む）を再実行しない。\
+                     この入力が定めた以後の条件は引き続き有効である。\n\
+                     状態=回答済み 原本=history_read(source=self, offset={SPEC_POSITION})\n\
+                     > {SPEC_TURN}\n"
+                )},
+            ]},
+            text("user", latest),
+        ]);
+        assert_eq!(serde_json::to_value(&b.request.messages).unwrap(), expected);
+        assert_eq!(
+            wire_session(b_wire),
+            new_session,
+            "B reached the new session"
+        );
+    }
+
+    /// B of an idle checkpoint, written out from the fixture alone: the goal, the checkpoint heading,
+    /// the fixed notice, the row of the call as the old session named it, its result, the record of
+    /// the answered last input (its place among the host's records, its state, its quoted text) and
+    /// the next input.
+    fn expected_idle_b(
+        checkpoint_id: &str,
+        call_id: &str,
+        position: usize,
+        latest: &str,
+    ) -> String {
+        format!(
+            "{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+             ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
+             対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+             > contents of a.txt\n\n\n\
+             ## 回答済みの入力（記録）\n\
+             以下は回答済みの入力の記録である。この入力への応答は完了しており、新しい指示ではない。\
+             完了した操作（tool 呼出しを含む）を再実行しない。\
+             この入力が定めた以後の条件は引き続き有効である。\n\
+             状態=回答済み 原本=history_read(source=self, offset={})\n\
+             > {SPEC_TURN}\n\n\n{latest}",
+            SPEC_POSITION,
+        )
+    }
+
+    /// Where the host's records put the last input (the goal 0, its answer 1, the read input 2, the
+    /// call 3, its result 4, the answer 5).
+    const SPEC_POSITION: usize = 6;
+
+    /// Three turns, the second with a read call and the third answered at once; the idle wait of
+    /// the third holds a deadline.
     async fn read_world() -> World {
         let mut world = World::start(idle_config).await;
         world.turn(READ_TURN).await;
+        world.turn(SPEC_TURN).await;
         assert_eq!(world.rig.executed.count(), 1);
-        assert_eq!(world.rig.mock.requests().len(), 3);
+        assert_eq!(world.rig.mock.requests().len(), 4);
         world
     }
 
@@ -5340,6 +5458,7 @@ mod idle_sdk {
         let run_text = run.to_string();
         let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
         let raw_before = stored_messages(&world.rig, run);
+        let o_input = held_input(&world.rig, run);
         let sent = world.rig.mock.requests().len();
         let instructions = instruction_blocks(&world.rig.mock.requests()[0]);
         let [call_id] = tool_use_ids(&world.rig.mock.requests()[2])
@@ -5392,7 +5511,7 @@ mod idle_sdk {
         assert_no_result_resent(b);
         assert_b_is(
             b,
-            &expected_b_of(
+            &expected_idle_b(
                 &checkpoint_id,
                 &call_id,
                 READ_RESULT_POSITION,
@@ -5404,6 +5523,15 @@ mod idle_sdk {
                 .unwrap()
                 .contains("read it ["),
             "the answered instruction is not asked again"
+        );
+        assert_b_host_input(
+            &world.rig,
+            run,
+            &o_input,
+            b,
+            &new_session,
+            [&checkpoint_id, &call_id],
+            "third question",
         );
         let binding = binding_of(&copy);
         assert_eq!(binding["session_id"], new_session);
@@ -5492,7 +5620,7 @@ mod idle_sdk {
         assert_eq!(requests.len(), sent + 1);
         assert_b_is(
             &requests[sent],
-            &expected_b_of(
+            &expected_idle_b(
                 &checkpoint_id,
                 &call_id,
                 READ_RESULT_POSITION,
@@ -5542,8 +5670,8 @@ mod idle_sdk {
     }
 
     // Given: a run served by the SDK backend in each state that holds no idle deadline: idle
-    //        compaction off, compaction off, the thread archived, and a history with no turn
-    //        after the goal (no safe cut)
+    //        compaction off, compaction off, the thread archived, a history within the retention
+    //        target, and a history with no turn after the goal (no safe cut)
     // When: the wait decides
     // Then: none reserves a deadline, and the clock passing the cache's end does nothing
     #[tokio::test(flavor = "multi_thread")]
@@ -5568,6 +5696,16 @@ mod idle_sdk {
         world.archive.set(THREAD, ThreadArchive::Archived);
         world.turn(READ_TURN).await;
         assert_no_deadline(world, "the thread is archived").await;
+
+        // Three turns that all fit the retention target: nothing to replace beyond it.
+        let mut world = World::start(|config| {
+            idle_config(config);
+            config.compaction.keep_recent_tokens = 100_000;
+        })
+        .await;
+        world.turn(READ_TURN).await;
+        world.turn(SPEC_TURN).await;
+        assert_no_deadline(world, "the history fits the retention target").await;
 
         // Only the goal and its answer: nothing after the goal to replace.
         let world = World::start(idle_config).await;
@@ -5709,6 +5847,7 @@ mod idle_sdk {
             let [call_id] = tool_use_ids(&world.rig.mock.requests()[2])
                 .try_into()
                 .expect("one call");
+            let o_input = held_input(&world.rig, run);
             let (after, writer_reached, release_writer) = stop();
             world.rig.runtime.hold_next_idle_commit(CommitHooks {
                 before: None,
@@ -5728,12 +5867,21 @@ mod idle_sdk {
             assert_eq!(requests.len(), sent + 1, "B is the one request");
             assert_b_is(
                 &requests[sent],
-                &expected_b_of(
+                &expected_idle_b(
                     &checkpoint_id,
                     &call_id,
                     READ_RESULT_POSITION,
                     "third question",
                 ),
+            );
+            assert_b_host_input(
+                &world.rig,
+                run,
+                &o_input,
+                &requests[sent],
+                binding_of(&copy)["session_id"].as_str().unwrap(),
+                [&checkpoint_id, &call_id],
+                "third question",
             );
             let binding = binding_of(&copy);
             assert_ne!(binding["session_id"], old_session);

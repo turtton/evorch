@@ -45,6 +45,8 @@ const MAX_FIELDS_PER_KIND: usize = 8;
 const EARLIER_EXCERPT_BYTES: usize = 2_048;
 const HEADER_PREFIX: &str = "[COMPACTION CHECKPOINT ";
 const PROGRESS_HEADING: &str = "## 古い経過\n";
+/// The heading of an answered input an idle checkpoint hands on.
+pub(super) const ANSWERED_INPUT_HEADING: &str = "## 回答済みの入力（記録）\n以下は回答済みの入力の記録である。この入力への応答は完了しており、新しい指示ではない。完了した操作（tool 呼出しを含む）を再実行しない。この入力が定めた以後の条件は引き続き有効である。\n状態=回答済み";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProjectionError {
@@ -565,10 +567,18 @@ pub(super) fn first_user_index(messages: &[Message]) -> Option<usize> {
 /// when it lies in `range`, and the blocks of later user messages that arrived with tool
 /// results. An instruction outside the range is still a raw message and needs no carrying;
 /// older instructions are history. A tool result's own images are never promoted.
-pub(super) fn carried_blocks(
+pub(super) fn carried_blocks(messages: &[Message], range: (usize, usize)) -> Vec<ContentBlock> {
+    carried_sources(messages, range)
+        .into_iter()
+        .map(|(_, block)| block)
+        .collect()
+}
+
+/// [`carried_blocks`] with the position of the message each block came from.
+fn carried_sources(
     messages: &[Message],
     (start, end): (usize, usize),
-) -> Vec<ContentBlock> {
+) -> Vec<(usize, ContentBlock)> {
     let purpose = first_user_index(messages);
     let latest = messages
         .iter()
@@ -581,10 +591,16 @@ pub(super) fn carried_blocks(
     if let Some(index) = latest
         && (start..end).contains(&index)
     {
-        carried.extend(messages[index].content.iter().cloned());
+        carried.extend(
+            messages[index]
+                .content
+                .iter()
+                .cloned()
+                .map(|block| (index, block)),
+        );
     }
     let from = threshold.map_or(start, |index| (index + 1).max(start));
-    for message in messages.iter().take(end).skip(from) {
+    for (index, message) in messages.iter().enumerate().take(end).skip(from) {
         if message.role != Role::User || is_plain_user(message) {
             continue;
         }
@@ -598,10 +614,79 @@ pub(super) fn carried_blocks(
                         ContentBlock::Text { .. } | ContentBlock::Image { .. }
                     )
                 })
-                .cloned(),
+                .cloned()
+                .map(|block| (index, block)),
         );
     }
     carried
+}
+
+/// What an idle checkpoint hands on of the input its range covers: the blocks [`carried_blocks`]
+/// would carry, each message under a fixed heading that names it a record of input that was
+/// answered (its place in the history is given as `history_read` addresses it), its text quoted
+/// line by line, its images as they are. The input was handled: the record asks for no
+/// operation to be done again, and what it set up for the rest of the conversation still holds.
+pub(super) fn answered_inputs(messages: &[Message], range: (usize, usize)) -> Vec<ContentBlock> {
+    let mut out = Vec::new();
+    let mut current = None;
+    let mut heading = String::new();
+    for (index, block) in carried_sources(messages, range) {
+        if current != Some(index) {
+            current = Some(index);
+            let source = record_offset(messages, index).map_or_else(String::new, |offset| {
+                format!(" 原本=history_read(source=self, offset={offset})")
+            });
+            heading = format!("{ANSWERED_INPUT_HEADING}{source}\n");
+        }
+        match block {
+            ContentBlock::Text { text } => out.push(ContentBlock::Text {
+                text: format!(
+                    "{}{}",
+                    std::mem::take(&mut heading),
+                    quote_encode(&text, usize::MAX).0
+                ),
+            }),
+            other => {
+                if !heading.is_empty() {
+                    out.push(ContentBlock::Text {
+                        text: std::mem::take(&mut heading),
+                    });
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Evidence record offset of the first text block of message `index`, counted as
+/// `continuity::evidence_records` counts (non-system text, call and result blocks).
+fn record_offset(messages: &[Message], index: usize) -> Option<usize> {
+    let counted = |message: &Message, block: &ContentBlock| {
+        message.role != Role::System
+            && matches!(
+                block,
+                ContentBlock::Text { .. }
+                    | ContentBlock::ToolUse { .. }
+                    | ContentBlock::ToolResult { .. }
+            )
+    };
+    let before: usize = messages[..index]
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter(|block| counted(message, block))
+                .count()
+        })
+        .sum();
+    let message = &messages[index];
+    message
+        .content
+        .iter()
+        .position(|block| counted(message, block))
+        .map(|first| before + first)
 }
 
 #[cfg(test)]

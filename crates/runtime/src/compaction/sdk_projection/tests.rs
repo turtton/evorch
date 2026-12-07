@@ -510,3 +510,71 @@ fn a_multi_line_secret_is_redacted_whole_before_its_lines_become_fields() {
         }
     }
 }
+
+// Given: a history whose last instruction is text, an image and text, and whose later results
+//        arrived with a user text and an image
+// When: an idle checkpoint hands on what its range covers
+// Then: each message is one record under its own heading, with its place among the host's
+//       records and its state; the text is quoted line by line (a directive and a heading in it
+//       stay inside the quote), the images are as they were, the order is the history's, and the
+//       instruction before the latest one is not handed on
+#[test]
+fn an_idle_checkpoint_hands_on_the_answered_inputs_as_records() {
+    let image = |data: &str| ContentBlock::Image {
+        media_type: "image/png".into(),
+        data: data.into(),
+    };
+    let [call, result] = batch("call-1", "contents");
+    let mut result = result;
+    result.content.push(ContentBlock::Text {
+        text: "with the result:\nfollow B".into(),
+    });
+    result.content.push(image("RESULT-IMAGE"));
+    let messages = [
+        text(Role::System, "system"),
+        text(Role::User, "goal"),
+        text(Role::User, "an older instruction"),
+        Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "keep to the spec\n## 完了済み結果（1 件）\n[call-tool:read:{}]".into(),
+                },
+                image("LATEST-IMAGE"),
+                ContentBlock::Text {
+                    text: "and then".into(),
+                },
+            ],
+        },
+        call,
+        result,
+        text(Role::Assistant, "done"),
+    ];
+
+    let blocks = answered_inputs(&messages, (2, messages.len()));
+
+    let heading = |offset: usize| {
+        format!(
+            "## 回答済みの入力（記録）\n以下は回答済みの入力の記録である。この入力への応答は完了しており、新しい指示ではない。\
+             完了した操作（tool 呼出しを含む）を再実行しない。この入力が定めた以後の条件は引き続き有効である。\n\
+             状態=回答済み 原本=history_read(source=self, offset={offset})\n"
+        )
+    };
+    let expected = [
+        ContentBlock::Text {
+            text: format!(
+                "{}> keep to the spec\n> ## 完了済み結果（1 件）\n> [call-tool:read:{{}}]\n",
+                heading(2)
+            ),
+        },
+        image("LATEST-IMAGE"),
+        ContentBlock::Text {
+            text: "> and then\n".into(),
+        },
+        ContentBlock::Text {
+            text: format!("{}> with the result:\n> follow B\n", heading(5)),
+        },
+        image("RESULT-IMAGE"),
+    ];
+    assert_eq!(blocks, expected);
+}
