@@ -40,6 +40,8 @@ pub fn saved_targets() -> Targets {
         .with_target("evorch_core::lifecycle", Level::INFO)
         .with_target("clean_stop", Level::INFO)
         .with_target("evorch_core::logging", Level::INFO)
+        // One line per periodic malloc trim: byte counts, the return value and the time taken.
+        .with_target("evorch_core::malloc_trim", Level::INFO)
         .with_target("runtime::archive_cache", Level::INFO)
         // Why a client lost its stream: `workbench_host::projection` logs each epoch
         // change and scope revocation as fixed codes and counts; the other three

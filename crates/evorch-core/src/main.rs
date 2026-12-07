@@ -143,6 +143,7 @@ async fn serve(
     #[cfg(target_os = "linux")]
     let teardown = observer.clone();
     evorch_core::logging::start();
+    evorch_core::malloc_trim::spawn_periodic();
     let instance = Arc::new(Instance::acquire_default(&launch)?);
     #[cfg(target_os = "linux")]
     let options =
