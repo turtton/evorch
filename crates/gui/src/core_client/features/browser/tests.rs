@@ -720,6 +720,8 @@ mod flow {
         selection: Selection,
         cache: Cache,
         frames: Vec<FeatureFrame>,
+        /// The cut on screen is being replaced: nothing is read by itself.
+        reads_held: bool,
     }
 
     /// What the renderer was asked to do for a tab, in order.
@@ -792,11 +794,12 @@ mod flow {
                 selection: selection("t"),
                 cache: Cache::default(),
                 frames: Vec::new(),
+                reads_held: false,
             };
             let harness = Harness::builder().with_size(SIZE).build_ui_state(
                 |ui, state: &mut CompState| {
                     let view = FeatureView {
-                        reads_held: false,
+                        reads_held: state.reads_held,
                         connected: true,
                         capabilities: &CAPS,
                         cache: &state.cache,
@@ -1611,6 +1614,34 @@ mod flow {
         comp.pump();
         assert!(comp.snap.reads.iter().any(|(scope, _)| *scope != old));
         comp.settle_until(|c| c.board().pictures() == 1);
+    }
+
+    // Given: a page card in view that has no picture yet, and a replacement of the cut under way
+    // When: the passes run during the replacement, then after the install, then once more
+    // Then: the page is not read meanwhile (the card stays without a picture or a failure); it
+    //       is read once after the install and not again
+    #[test]
+    fn a_card_in_view_is_read_after_the_install_and_not_during_the_replacement() {
+        let mut comp = Comp::new();
+        assert_eq!(comp.snapshot_reads(), 0);
+        assert!(!comp.board().known(&artifact(1)));
+
+        comp.harness.state_mut().reads_held = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0, "read during the replacement");
+        assert!(
+            !comp.board().known(&artifact(1)),
+            "the card was given a state"
+        );
+
+        comp.harness.state_mut().reads_held = false;
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1, "read after the install");
+        comp.settle_until(|c| c.board().pictures() == 1);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1, "read twice");
     }
 
     // Given: a stream of pages, each alone in view in turn

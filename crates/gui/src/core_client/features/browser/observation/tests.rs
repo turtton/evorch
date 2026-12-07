@@ -1840,3 +1840,88 @@ fn the_token_and_the_stream_of_a_subscription_wait_for_the_install() {
         "the stream starts after the install"
     );
 }
+
+fn token_reads(rig: &Rig) -> usize {
+    rig.core
+        .queries
+        .iter()
+        .filter(|q| matches!(q, Query::Browser(BrowserQuery::GetAgentSubscription { .. })))
+        .count()
+}
+
+// Given: the runs listed and one chosen to observe, so that it can be subscribed to on the next
+//        pass, and a replacement of the cut that starts before that pass
+// When: the passes run during the replacement, then after the install, then once more
+// Then: no subscription is made meanwhile (the run is left unsubscribed); one is made after the
+//       install, and the next pass makes no other
+#[test]
+fn a_subscription_that_can_be_made_waits_for_the_install_and_is_made_once() {
+    let mut rig = Rig::new(&["run-1"]);
+    rig.feature().observe_run(target("run-1"));
+    assert!(rig.state().feature.candidate(false).is_some());
+    assert!(rig.state().feature.live.is_none());
+    assert_eq!(rig.core.subscribes(), 0);
+
+    rig.harness.state_mut().reads_held = true;
+    rig.pump();
+    rig.pump();
+    assert_eq!(
+        rig.core.subscribes(),
+        0,
+        "subscribed during the replacement"
+    );
+    assert!(rig.state().feature.live.is_none());
+
+    rig.harness.state_mut().reads_held = false;
+    rig.pump();
+    assert_eq!(rig.core.subscribes(), 1, "subscribed after the install");
+    rig.pump();
+    assert_eq!(rig.core.subscribes(), 1, "subscribed twice");
+}
+
+// Given: a run subscribed to whose token has been read, so that the stream can be bound on the
+//        next pass, and a replacement of the cut that starts before that pass
+// When: the passes run during the replacement, then after the install
+// Then: no stream is started meanwhile; exactly one is started after the install
+#[test]
+fn a_stream_that_can_be_bound_waits_for_the_install_and_is_started_once() {
+    let mut rig = Rig::new(&["run-1"]);
+    rig.feature().observe_run(target("run-1"));
+    for _ in 0..20 {
+        if token_reads(&rig) > 0 {
+            break;
+        }
+        rig.step();
+    }
+    assert_eq!(token_reads(&rig), 1, "the token was read");
+    assert!(
+        matches!(
+            rig.state().feature.live.as_ref().map(|live| &live.stage),
+            Some(Stage::NeedBind { .. })
+        ),
+        "the stream is ready to be bound"
+    );
+    assert!(rig.core.starts.is_empty());
+
+    rig.harness.state_mut().reads_held = true;
+    rig.pump();
+    rig.pump();
+    assert!(
+        rig.core.starts.is_empty(),
+        "a stream started during the replacement"
+    );
+    assert!(matches!(
+        rig.state().feature.live.as_ref().map(|live| &live.stage),
+        Some(Stage::NeedBind { .. })
+    ));
+
+    rig.harness.state_mut().reads_held = false;
+    rig.pump();
+    assert_eq!(
+        rig.core.starts.len(),
+        1,
+        "the stream starts after the install"
+    );
+    rig.pump();
+    assert_eq!(rig.core.starts.len(), 1, "started twice");
+}

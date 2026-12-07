@@ -714,6 +714,9 @@ fn answer_browser(action: &FeatureAction) -> Option<FeatureReply> {
 //       installed and the core answers the list of runs and the subscription
 // Then: nothing, of any kind, is offered during the replacement; after the install the runs are
 //       listed and the run is subscribed to exactly once
+//       (the list of runs is not answered before the replacement here, so the run cannot be
+//       subscribed to during it whatever the gate does: the case where the list was answered
+//       first is the test below)
 #[test]
 fn a_subscription_to_the_chosen_run_waits_for_the_install_and_is_made_once() {
     use workbench_protocol::namespaces::browser::{BrowserCommand, observation::ObservationTarget};
@@ -752,6 +755,95 @@ fn a_subscription_to_the_chosen_run_waits_for_the_install_and_is_made_once() {
         assert_eq!(
             subscribes, 1,
             "at {elapsed:?}: the run is subscribed once, after the install"
+        );
+    }
+}
+
+fn subscribes_in(asked: &[FeatureAction]) -> usize {
+    use workbench_protocol::namespaces::browser::BrowserCommand;
+    asked
+        .iter()
+        .filter(|action| {
+            matches!(
+                &action.request,
+                FeatureRequest::Command(Command::Browser(
+                    BrowserCommand::SubscribeAgentFrames { .. }
+                ))
+            )
+        })
+        .count()
+}
+
+/// A window with the Browser tab in front whose list of runs was answered, and a run chosen to
+/// observe once `elapsed` (if any) of a replacement has passed. What the features asked of the
+/// queue since the replacement began is in `offered_while_syncing`; nothing is answered after the
+/// choice.
+fn browser_with_listed_runs(elapsed: Option<Duration>) -> Screen {
+    use workbench_protocol::namespaces::browser::observation::ObservationTarget;
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    shell::focus(
+        &mut screen.harness.state_mut().dock,
+        CoreTab::Feature(FeatureId::Browser),
+    );
+    screen.harness.run_steps(4);
+    let asked = serve(&mut screen, &nothing, &answer_browser);
+    assert_eq!(subscribes_in(&asked), 0, "nothing was chosen yet");
+    let thread = screen
+        .harness
+        .state()
+        .selected
+        .clone()
+        .expect("a thread is selected");
+    if let Some(elapsed) = elapsed {
+        let start = Instant::now();
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.begin_resync_at(start);
+            shared.offered_while_syncing.clear();
+        }
+        screen.harness.state_mut().clock_at = Some(start + elapsed);
+    }
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .observe_run(ObservationTarget {
+            project: ProjectId::new("proj-1").unwrap(),
+            thread,
+            run: workbench_protocol::ids::RunId::new("run-1").unwrap(),
+        });
+    screen.harness.run_steps(4);
+    screen
+}
+
+// Given: the runs listed and a run chosen to observe, with the Browser tab in front
+// When: nothing is being replaced / a replacement of the cut began before the choice (before the
+//       band shows and after), and the new cut is installed
+// Then: without a replacement the run is subscribed to at once; during one nothing, of any kind,
+//       is offered, and the run is subscribed to exactly once after the install
+#[test]
+fn a_run_chosen_with_the_runs_listed_is_subscribed_after_the_install_and_not_during_the_replacement()
+ {
+    let mut control = browser_with_listed_runs(None);
+    let asked = serve(&mut control, &nothing, &answer_browser);
+    assert_eq!(subscribes_in(&asked), 1, "the control subscribes at once");
+
+    for elapsed in [BEFORE_BAND, SYNC_VISIBLE_AFTER] {
+        let mut screen = browser_with_listed_runs(Some(elapsed));
+        assert_eq!(
+            offered(&screen),
+            [],
+            "at {elapsed:?}: asked during the replacement"
+        );
+
+        super::history_refresh::replace_with_snapshot(&screen, |_| {});
+        let asked = serve(&mut screen, &nothing, &answer_browser);
+        assert_eq!(
+            subscribes_in(&asked),
+            1,
+            "at {elapsed:?}: subscribed once, after the install"
         );
     }
 }

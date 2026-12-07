@@ -1618,7 +1618,11 @@ impl Feature for WorkspaceFeature {
         // ask again from the state (`stale` is set below). A read that is sent keeps its tag.
         self.family_pages.clear();
         self.project_pages.clear();
-        let (inflight, generations) = (&mut self.inflight, &mut self.detail_generations);
+        let (inflight, generations, defaults) = (
+            &mut self.inflight,
+            &mut self.detail_generations,
+            &mut self.new_defaults,
+        );
         self.outbox.retain(|outgoing| {
             let Outgoing::Query(tag, _) = outgoing else {
                 return true;
@@ -1638,7 +1642,10 @@ impl Feature for WorkspaceFeature {
                 )
             });
             if display {
-                inflight.remove(tag);
+                // The cached default of that project was to be refreshed by the dropped read.
+                if let Some(Inflight::NewDefaults(project, _)) = inflight.remove(tag) {
+                    defaults.remove(&project);
+                }
                 generations.remove(tag);
             }
             !display

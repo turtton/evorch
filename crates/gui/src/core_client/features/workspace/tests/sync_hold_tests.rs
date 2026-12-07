@@ -336,3 +336,205 @@ fn reads_queued_for_the_old_selection_are_dropped_with_their_tags_at_the_install
     assert!(!asked.is_empty());
     assert!(asked.iter().all(|a| !a.contains("pa\"")), "{asked:?}");
 }
+
+fn new_defaults_reply(project: &str) -> FeatureReply {
+    FeatureReply::Query(Ok(QueryReply::Workspace(
+        WorkspaceReply::NewThreadDefaults(
+            workbench_protocol::namespaces::workspace::NewThreadDefaults {
+                project: ProjectId::new(project).unwrap(),
+                sandbox_review: None,
+            },
+        ),
+    )))
+}
+
+fn defaults_reads(actions: &[FeatureAction]) -> Vec<String> {
+    names(actions)
+        .into_iter()
+        .filter(|name| name.contains("GetNewThreadDefaults"))
+        .collect()
+}
+
+// Given: the default of two projects read, and a change that queued a refresh of both which was
+//        not sent when the replacement started
+// When: the cut is installed and the sidebar passes with only one of the projects selected
+// Then: the refresh of the other is not sent, the selected project's default is read once (its
+//       cached value went with the dropped refresh), and the other's is read when it is selected
+#[test]
+fn a_dropped_refresh_of_a_default_leaves_the_project_to_be_read_when_selected() {
+    let mut feature = WorkspaceFeature::default();
+    for project in ["pa", "pb"] {
+        feature.ask_new_defaults(project);
+    }
+    let first = flush_with(&mut feature, false);
+    assert_eq!(first.len(), 2);
+    for action in &first {
+        let project = if names(std::slice::from_ref(action))[0].contains("\"pa\"") {
+            "pa"
+        } else {
+            "pb"
+        };
+        feature.reply(action.tag, new_defaults_reply(project));
+    }
+    assert!(feature.new_thread_default("pa").is_some());
+    assert!(feature.new_thread_default("pb").is_some());
+    feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+        revision: Revision(2),
+    }));
+    assert_eq!(
+        feature
+            .outbox
+            .iter()
+            .filter(|out| matches!(
+                out,
+                Outgoing::Query(_, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))
+            ))
+            .count(),
+        2,
+        "the change queued a refresh for each project"
+    );
+
+    feature.reset();
+    assert!(feature.new_thread_default("pa").is_none());
+    assert!(feature.new_thread_default("pb").is_none());
+    assert!(
+        feature
+            .inflight
+            .values()
+            .all(|what| !matches!(what, Inflight::NewDefaults(..))),
+        "a tag stands for a refresh that was dropped"
+    );
+
+    let after = display_pass(&mut feature, "pa", false);
+    let reads = defaults_reads(&after);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].contains("\"pa\""), "{reads:?}");
+    assert!(
+        defaults_reads(&display_pass(&mut feature, "pa", false)).is_empty(),
+        "asked twice"
+    );
+    let selected_later = defaults_reads(&display_pass(&mut feature, "pb", false));
+    assert_eq!(selected_later.len(), 1, "{selected_later:?}");
+    assert!(selected_later[0].contains("\"pb\""));
+}
+
+fn selector_actions(
+    harness: &mut egui_kittest::Harness<'static, SelectorState>,
+) -> Vec<FeatureAction> {
+    harness.run_steps(2);
+    std::mem::take(&mut harness.state_mut().frame.actions)
+}
+
+struct SelectorState {
+    feature: WorkspaceFeature,
+    cache: Cache,
+    selection: Selection,
+    frame: FeatureFrame,
+    data: DataInbox,
+    reads_held: bool,
+}
+
+fn selector(reads_held: bool) -> egui_kittest::Harness<'static, SelectorState> {
+    let mut cache = Cache::default();
+    cache.projects.insert("pa".into(), project("pa", "alpha"));
+    cache
+        .threads
+        .insert("ta".into(), summary("ta", ThreadState::Idle));
+    let state = SelectorState {
+        feature: WorkspaceFeature {
+            stale: true,
+            ..Default::default()
+        },
+        cache,
+        selection: Selection {
+            project: Some(ProjectId::new("proj-1").unwrap()),
+            thread: Some(ThreadId::new("ta").unwrap()),
+        },
+        frame: FeatureFrame::default(),
+        data: DataInbox::default(),
+        reads_held,
+    };
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(480.0, 640.0))
+        .build_ui_state(
+            |ui, state: &mut SelectorState| {
+                let SelectorState {
+                    feature,
+                    cache,
+                    selection,
+                    frame,
+                    data,
+                    reads_held,
+                } = state;
+                let mut ctx = FeatureContext {
+                    feature: FeatureId::Workspace,
+                    view: FeatureView {
+                        reads_held: *reads_held,
+                        connected: true,
+                        capabilities: &[],
+                        cache,
+                        selection,
+                    },
+                    frame,
+                    data,
+                };
+                feature.render_selector(ui, &mut ctx);
+            },
+            state,
+        )
+}
+
+fn is_display_read(action: &FeatureAction) -> bool {
+    use workbench_protocol::namespaces::settings::SettingsQuery;
+    matches!(
+        &action.request,
+        FeatureRequest::Query(Query::Workspace(
+            WorkspaceQuery::ListFamilies(_)
+                | WorkspaceQuery::ListProjects(_)
+                | WorkspaceQuery::GetThreadDetail(_)
+                | WorkspaceQuery::GetProjectAccess(_)
+                | WorkspaceQuery::GetNewThreadDefaults(_)
+        )) | FeatureRequest::Query(Query::Settings(SettingsQuery::ModelChoices { .. }))
+    ) || names(std::slice::from_ref(action))[0].contains("ListSkills")
+}
+
+// Given: the sidebar drawn through render_selector with stale lists, a selected project and a
+//        thread in the cache, while the cut is being replaced
+// When: it is drawn during the replacement, then after the install
+// Then: it asks for no list, detail, access, catalog, skills or default meanwhile; the first
+//       pass after asks for them
+#[test]
+fn the_drawn_sidebar_asks_for_what_it_shows_only_after_the_install() {
+    let mut harness = selector(true);
+    for _ in 0..2 {
+        let during: Vec<_> = selector_actions(&mut harness)
+            .into_iter()
+            .filter(is_display_read)
+            .collect();
+        assert!(during.is_empty(), "{:?}", names(&during));
+    }
+    let feature = &harness.state().feature;
+    assert!(
+        feature.outbox.is_empty(),
+        "a read was queued during the replacement"
+    );
+    assert!(
+        feature.inflight.is_empty(),
+        "a tag was numbered during the replacement"
+    );
+
+    harness.state_mut().reads_held = false;
+    let after: Vec<_> = selector_actions(&mut harness)
+        .into_iter()
+        .filter(is_display_read)
+        .collect();
+    let asked = names(&after);
+    assert!(
+        asked.iter().any(|a| a.contains("ListFamilies")),
+        "{asked:?}"
+    );
+    assert!(
+        asked.iter().any(|a| a.contains("ModelChoices")),
+        "{asked:?}"
+    );
+}
