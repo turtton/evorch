@@ -70,6 +70,36 @@ pub trait EvaluatorHost: Send + Sync {
     /// Why no run could receive it.
     fn deliver_notice(&self, run_id: &str, notice: &str) -> Result<String, String>;
 
+    /// Register a group for the run that started it, before any of its processes
+    /// start. The returned watch makes the group a source of that run's `wait`
+    /// once activated. A host with no waiting runs returns `None`.
+    ///
+    /// # Errors
+    /// Why the group cannot be tracked for that run.
+    fn watch_group(
+        &self,
+        _run_id: &str,
+        _group: &str,
+    ) -> Result<Option<runtime::EvaluationGroupWatch>, String> {
+        Ok(None)
+    }
+
+    /// [`Self::deliver_notice`] for a group registered with [`Self::watch_group`]:
+    /// the starting run's `wait` also learns the group finished, whether or not a
+    /// run received the notice.
+    ///
+    /// # Errors
+    /// Why no run could receive it.
+    fn deliver_group_notice(
+        &self,
+        watch: Option<runtime::EvaluationGroupWatch>,
+        run_id: &str,
+        notice: &str,
+    ) -> Result<String, String> {
+        drop(watch);
+        self.deliver_notice(run_id, notice)
+    }
+
     /// Recompose the models after the user's configuration file was saved.
     ///
     /// # Errors
@@ -1161,7 +1191,7 @@ impl Tool for ReadReport {
     }
 
     fn description(&self) -> &'static str {
-        "Without arguments, list recent evaluations with their state and progress, and the groups eval_start launched. With group, show each of that group's evaluations with its state, progress or one-line result, and a per-thread table. With dir, summarize that evaluation's report: per-aspect results with the judge's reasons, run statuses and metrics, costs, warnings and the process analysis. Only directories under the evaluation directory can be read."
+        "Without arguments, list recent evaluations with their state and progress, and the groups eval_start launched. With group, show each of that group's evaluations with its state, progress or one-line result, and a per-thread table. With dir, summarize that evaluation's report: per-aspect results with the judge's reasons, run statuses and metrics, costs, warnings and the process analysis. Only directories under the evaluation directory can be read. It reads progress or a result; it is not how to wait: call wait with no arguments for a group you started, and do not call this repeatedly to detect completion."
     }
 
     fn schema(&self) -> Value {

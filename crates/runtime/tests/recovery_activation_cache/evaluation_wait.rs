@@ -1,0 +1,445 @@
+//! A run's targetless `wait` also waits on the evaluation groups it started, and the Evaluator's
+//! `eval_start` and `eval_report` descriptions tell it to wait for the group instead of polling.
+//! A conversation that already ran a read-only tool under the previous descriptions resumes on a
+//! build whose catalog differs only in those three texts, and whose instruction catalog differs
+//! too: one tools-only, one-request cache boundary on the Evaluator path, not a history
+//! replacement. Starting, waiting for and finishing an evaluation is no boundary of its own; the
+//! runtime's own tests cover that. The real Evaluator tools supply the new descriptions; only
+//! catalog selection of the predecessor is emulated, as for the other catalog changes in this suite.
+use super::*;
+use eval::evaluator::{EvaluatorContext, EvaluatorHost};
+use providers::ToolSpec;
+
+pub(super) const WAIT: &str = "wait";
+const START: &str = "eval_start";
+const REPORT: &str = "eval_report";
+
+/// `wait` as the build before evaluation groups became a source described it, written out
+/// rather than derived from the successor.
+const PREDECESSOR_WAIT: &str = "Wait without a deadline. Explicit targets are direct parent/children only; terminal targets return immediately. Give run_id, run_ids, both or neither; when both are given the targets are their union (deduplicated, at most 8). Waiting alone isn't completion; status=turn_completed means an interactive turn finished. With no targets (mode any/all is ignored), discovers children, reviews/admissions, own questions, lanes and own shells; a live parent alone is not a source. any/all applies only to run completion; messages/replies, questions/answers, host input, lanes, parent termination and shell teardown interrupt either. Returns structured event runs and bounded correlated messages for both run_id and run_ids. Completed child snapshots include bounded output (4096 UTF-8 bytes) or reason. When present, output_ref and output_bytes identify the original output; use run_output to read it. Presentation ACKs returned child snapshots/messages only. Parent questions/idle/output excluded. Lane bodies/answers/input follow tools. Running shells stay sources; completion cites original call ID, no duplicate ToolResult. Non-error no_wait_sources explains absence: report status, don't poll.";
+const PREDECESSOR_START: &str = "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. It needs no user approval: it starts at once, and its result carries user_cost_summary (the cost estimate, the budget's conversion to money, what is billed outside it and the stop conditions), which you tell the user in the conversation. Each sample replays in the background, and a notice arrives when all have ended. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples.";
+const PREDECESSOR_REPORT: &str = "Without arguments, list recent evaluations with their state and progress, and the groups eval_start launched. With group, show each of that group's evaluations with its state, progress or one-line result, and a per-thread table. With dir, summarize that evaluation's report: per-aspect results with the judge's reasons, run statuses and metrics, costs, warnings and the process analysis. Only directories under the evaluation directory can be read.";
+
+/// `wait` as this change defines it, written down in `successor-evaluation-wait-tools.json` and
+/// not read back from the build under test: the boundary test pins the current catalog to it, and
+/// the tests of older predecessors take it as the expectation for `wait`, so a later edit to its
+/// words or schema fails them instead of being copied into the expectation.
+pub(super) fn fixed_successor() -> Vec<ToolSpec> {
+    serde_json::from_str(include_str!("successor-evaluation-wait-tools.json")).unwrap()
+}
+
+/// For the tests of older predecessors: `wait` in `expected` becomes the fixed definition,
+/// marked as the independent Codex oracle says the current build marks it.
+pub(super) fn take_rewritten(expected: &mut [ToolSpec]) {
+    let fixed = fixed_successor();
+    for tool in expected.iter_mut().filter(|t| t.name == WAIT) {
+        *tool = super::nullable_oracle::expected(fixed[0].clone());
+    }
+}
+
+/// (description, parameters) of `name` by the fixed definition, after the Codex projection.
+pub(super) fn fixed_words(name: &str) -> Option<(String, Value)> {
+    fixed_successor()
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| {
+            let parameters = super::nullable_oracle::project(&tool.input_schema);
+            (tool.description, parameters)
+        })
+}
+
+/// The same for the tools as sent on `wire`.
+pub(super) fn take_rewritten_wire(wire: Wire, expected: &mut Value) {
+    let name = |tool: &Value| {
+        tool["name"]
+            .as_str()
+            .or_else(|| tool["function"]["name"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let fixed = super::nullable_oracle::expected_all(&fixed_successor());
+    let in_wire = wait_schema::wire_tools(wire, &fixed);
+    for tool in expected.as_array_mut().unwrap() {
+        if name(tool) == WAIT {
+            *tool = in_wire.as_array().unwrap()[0].clone();
+        }
+    }
+}
+
+/// The catalog of the build before this change: the successor's with the three descriptions of
+/// that build, nothing else.
+pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
+    let mut old = successor.to_vec();
+    for (name, text) in [
+        (WAIT, PREDECESSOR_WAIT),
+        (START, PREDECESSOR_START),
+        (REPORT, PREDECESSOR_REPORT),
+    ] {
+        // Only the Evaluator offers the evaluation tools.
+        if let Some(tool) = old.iter_mut().find(|tool| tool.name == name) {
+            tool.description = text.into();
+            tool.description_overridden = false;
+        }
+    }
+    old
+}
+
+/// The Orchestrator catalog: `wait` is the only tool whose words changed, and the change is
+/// exactly the fixed definition; nothing but the tool definitions differs across the boundary.
+pub(super) fn assert_transition(
+    wire: Wire,
+    requests: &[Value],
+    boundary: usize,
+    old: &[ToolSpec],
+    new: &[ToolSpec],
+) {
+    let previous = &requests[boundary - 1];
+    let current = &requests[boundary];
+    assert_eq!(previous["tools"], wait_schema::wire_tools(wire, old));
+    assert_eq!(current["tools"], wait_schema::wire_tools(wire, new));
+    let mut expected = super::nullable_oracle::predecessor(old_tools(new));
+    assert_eq!(old, expected);
+    let mut changed = Vec::new();
+    for (old, new) in expected.iter_mut().zip(new) {
+        if old.description != new.description {
+            changed.push(old.name.clone());
+            old.description.clone_from(&new.description);
+        }
+    }
+    assert_eq!(changed, [WAIT]);
+    // Only the expectation carries the mark the current build gives these tools.
+    assert_eq!(super::nullable_oracle::expected_all(&expected), new);
+    let wait = new.iter().find(|tool| tool.name == WAIT).unwrap();
+    assert_eq!(
+        *wait,
+        super::nullable_oracle::expected(fixed_successor()[0].clone()),
+        "the current `wait` is the definition written down for this change"
+    );
+    let history = if matches!(wire, Wire::ChatCompletions) {
+        "messages"
+    } else {
+        "input"
+    };
+    let stable = |request: &Value| {
+        let mut request = request.as_object().unwrap().clone();
+        request.remove(history);
+        request.remove("tools");
+        request
+    };
+    let prefix = previous[history].as_array().unwrap();
+    assert_eq!(
+        &current[history].as_array().unwrap()[..prefix.len()],
+        prefix
+    );
+    assert_eq!(stable(current), stable(previous));
+    for sample in [&requests[..boundary], &requests[boundary..]] {
+        for pair in sample.windows(2) {
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn planned_wait_description_change_is_tools_only_and_unchanged_catalog_is_not_a_boundary() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        recover_case(false, true, true, false, wire, SchemaCase::EvaluationWait).await;
+        recover_case(
+            false,
+            true,
+            true,
+            false,
+            wire,
+            SchemaCase::EvaluationWaitUnchanged,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn non_handoff_wait_description_change_preserves_history_and_reuses_prefix() {
+    wait_liveness::non_handoff_catalog(wait_liveness::Predecessor::EvaluationWait, false).await;
+}
+
+struct NoHost;
+impl EvaluatorHost for NoHost {
+    fn deliver_notice(&self, _: &str, _: &str) -> Result<String, String> {
+        Err("no run receives notices in this test".into())
+    }
+    fn reload_config(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The wire definition of `name` among the request's tools, on any wire.
+fn definition<'a>(request: &'a Value, name: &str) -> &'a Value {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == name || tool["function"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} is not in the request's tools"))
+}
+
+fn description(definition: &Value) -> &str {
+    definition["description"]
+        .as_str()
+        .or_else(|| definition["function"]["description"].as_str())
+        .unwrap()
+}
+
+/// The Evaluator path: a conversation that ran a read-only tool under the previous
+/// descriptions of `wait`, `eval_start` and `eval_report` resumes on this build, whose
+/// instructions differ too. The catalog change is one tools-only, one-request boundary; sent
+/// history, its ToolResult, the instructions of the build that sent them, settings and cache
+/// affinity are untouched, and the next turn reuses the new prefix.
+#[tokio::test]
+async fn evaluator_wait_descriptions_are_one_tools_only_boundary_and_reuse_the_new_prefix() {
+    for wire in [Wire::Responses, Wire::Codex] {
+        non_handoff(wire).await;
+    }
+}
+
+async fn non_handoff(wire: Wire) {
+    let h = harness_with_wire(
+        wire,
+        vec![
+            read_response(0),
+            text_response("saved"),
+            text_response("resumed"),
+            text_response("reuse"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.9,
+        |_| {},
+    );
+    let mut current = settings(&h);
+    let route = current.routing.routes["orchestrator"].clone();
+    current.routing.routes.insert("evaluator".into(), route);
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("evaluator-wait.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let user = h._directory.path().join("evaluator-user");
+    std::fs::create_dir_all(&user).unwrap();
+    let tools = eval::evaluator::tools(EvaluatorContext {
+        database: config.db_path.clone(),
+        storage: storage.handle(),
+        user_config_dir: user,
+        catalog_dir: None,
+        bus: Arc::new(EventBus::new(16)),
+        host: Arc::new(NoHost),
+        cli: None,
+    });
+    let predecessor = Arc::new(wait_schema::PredecessorCatalog {
+        evaluation_wait: true,
+        ..Default::default()
+    });
+    let (old, _, mut old_receiver) = process_with_tools_and_catalog(
+        &h,
+        &current,
+        &storage,
+        &config,
+        Arc::new(BulkRead),
+        tools.clone(),
+        Some(predecessor),
+    );
+    let run = old
+        .delegate_chat(
+            "evaluator-wait",
+            Role::Evaluator,
+            "Why did the reviewer miss it?".into(),
+            RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut events = through_phase(&mut old_receiver, run, AgentRunPhase::Waiting).await;
+    old.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    events.extend(through_phase(&mut old_receiver, run, AgentRunPhase::Stopped).await);
+    old.wait(run).await.unwrap();
+    super::super::plan_cache::age_record(&config, run);
+
+    let (new, _, mut receiver) = process_with_prompts(
+        &h,
+        &current,
+        &storage,
+        &config,
+        Arc::new(BulkRead),
+        tools.clone(),
+        None,
+        successor_prompts(),
+    );
+    new.resume_chat(
+        run,
+        RunConfig {
+            conversation: true,
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+    new.send_message(run, "Continue after the catalog update".into())
+        .unwrap();
+    events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+    new.send_message(run, "Continue to verify prefix reuse".into())
+        .unwrap();
+    events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+    new.cancel(run).unwrap();
+    new.wait(run).await.unwrap();
+
+    let requests = h
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == wire.path())
+        .map(|request| request.body)
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 4);
+    let (sent, before, after, reuse) = (&requests[0], &requests[1], &requests[2], &requests[3]);
+
+    // The previous build's request carried the read-only result; it is in the sent prefix.
+    assert!(
+        before.to_string().contains("result-0: 日本語とASCII"),
+        "the first request after the tool call carries its result"
+    );
+    assert_ne!(sent["input"], before["input"]);
+
+    // Exactly the three descriptions differ, each side carrying its build's text: the previous
+    // one written out above, the new one what the production tools declare, and `wait` the
+    // definition written down for this change.
+    let production = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.name() == name)
+            .map(|tool| tool.description().to_owned())
+    };
+    let wait_text = |request: &Value| description(definition(request, WAIT)).to_owned();
+    for (name, old_text) in [(START, PREDECESSOR_START), (REPORT, PREDECESSOR_REPORT)] {
+        assert_eq!(description(definition(before, name)), old_text);
+        assert_eq!(
+            description(definition(after, name)),
+            production(name).unwrap()
+        );
+        assert_ne!(old_text, production(name).unwrap());
+    }
+    assert_eq!(wait_text(before), PREDECESSOR_WAIT);
+    assert_eq!(wait_text(after), fixed_successor()[0].description);
+    assert_ne!(wait_text(before), wait_text(after));
+    let mut expected_tools = super::nullable_oracle::sent_now_all(before["tools"].clone());
+    for (name, text) in [
+        (WAIT, wait_text(after)),
+        (START, production(START).unwrap()),
+        (REPORT, production(REPORT).unwrap()),
+    ] {
+        let at = expected_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|tool| tool["name"] == name || tool["function"]["name"] == name)
+            .unwrap();
+        let entry = &mut expected_tools[at];
+        let slot = if entry["description"].is_string() {
+            &mut entry["description"]
+        } else {
+            &mut entry["function"]["description"]
+        };
+        *slot = Value::String(text);
+    }
+    assert_eq!(
+        after["tools"], expected_tools,
+        "only the wait, eval_start and eval_report descriptions change"
+    );
+
+    // Sent history (with its ToolResult) is an unchanged prefix, and the instructions of the
+    // build that sent it stay although the successor's catalog says otherwise.
+    let (old_input, new_input) = (
+        before["input"].as_array().unwrap(),
+        after["input"].as_array().unwrap(),
+    );
+    assert!(
+        old_input.len() < new_input.len() && &new_input[..old_input.len()] == old_input.as_slice(),
+        "the catalog change must not rewrite sent history"
+    );
+    for request in &requests {
+        let wire_text = request.to_string();
+        assert!(wire_text.contains(CONTRACT_BASELINE), "{wire_text}");
+        assert!(
+            !wire_text.contains(SUCCESSOR_BASELINE),
+            "a resumed run regenerated its instructions"
+        );
+    }
+
+    // Affinity is a real key and the same one before and after the boundary.
+    let key = after["prompt_cache_key"].as_str().unwrap_or_default();
+    assert!(!key.is_empty(), "the request carries no prompt_cache_key");
+    for request in &requests {
+        assert_eq!(request["prompt_cache_key"], after["prompt_cache_key"]);
+    }
+    let stable = |request: &Value| {
+        let mut object = request.as_object().unwrap().clone();
+        object.remove("tools");
+        object.remove("input");
+        object
+    };
+    assert_eq!(stable(before), stable(after));
+
+    // The next turn reuses the new prefix.
+    assert_eq!(reuse["tools"], after["tools"]);
+    assert_append_only(wire.protocol(), after, reuse).unwrap();
+    assert_append_only(wire.protocol(), sent, before).unwrap();
+
+    // The input-derived cache agrees: only the boundary request is cold, and the next one
+    // reads the whole previous request.
+    let usage = completed_requests(&events, run);
+    assert_eq!(usage.len(), requests.len());
+    assert_eq!(usage[1].1, usage[0].0, "the old build reuses its prefix");
+    assert!(
+        usage[2].1 < usage[1].0,
+        "the changed catalog is a one-request cold boundary"
+    );
+    assert_eq!(usage[3].1, usage[2].0);
+    assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
+/// `parameters` without the `uniqueItems` keyword, which Responses Lite does not send.
+pub(super) fn without_unique_items(mut parameters: Value) -> Value {
+    match &mut parameters {
+        Value::Object(map) => {
+            map.remove("uniqueItems");
+            map.values_mut()
+                .for_each(|value| *value = without_unique_items(value.take()));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|value| *value = without_unique_items(value.take())),
+        _ => {}
+    }
+    parameters
+}
+
+/// For a catalog digest taken before this change: `wait` in `tools` (as sent on `wire`) is put
+/// back to the description of the build before, so the digest of the result is the old one
+/// exactly when nothing else changed.
+pub(super) fn put_back_wire(wire: Wire, tools: &mut Value) {
+    let mut old = fixed_successor();
+    old[0].description = PREDECESSOR_WAIT.into();
+    let in_wire = wait_schema::wire_tools(wire, &super::nullable_oracle::expected_all(&old));
+    for tool in tools.as_array_mut().unwrap() {
+        let name = tool["name"]
+            .as_str()
+            .or_else(|| tool["function"]["name"].as_str());
+        if name == Some(WAIT) {
+            *tool = in_wire.as_array().unwrap()[0].clone();
+        }
+    }
+}

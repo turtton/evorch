@@ -90,6 +90,12 @@ impl LoopState {
         self.input_adoptions.push(adoption);
         if let Some(id) = &input.2 {
             self.consumed_intent_inputs.push(id.clone());
+            if let Some(runtime) = self.runtime() {
+                runtime
+                    .shared
+                    .evaluation_waits
+                    .input_entered(self.task.run_id, id);
+            }
         }
         let tracked = crate::runtime::user_inbox::tracked_prompt_id(&input).map(String::from);
         let (text, trusted_user, prompt_id, _, update) = input;

@@ -32,7 +32,7 @@ const TAIL_CHARS: usize = 1_200;
 pub(super) use crate::inspection::Purpose;
 use crate::inspection::{
     Artifact, EvaluationGroupSnapshot, EvaluationInspector, EvaluationMemberSnapshot, GROUP_SCHEMA,
-    GROUPS_DIR, GroupRecord, Member, OVERLAY_FILE, ProcessExit as Exit, lock,
+    GROUPS_DIR, GroupPhase, GroupRecord, Member, OVERLAY_FILE, ProcessExit as Exit, lock,
 };
 
 /// The `evorch` CLI next to `exe`, as Cargo and the Nix package install it
@@ -157,6 +157,7 @@ fn launch_with(
     };
     let now = SystemTime::now();
     let id = group_id(now)?;
+    let group_watch = context.host.watch_group(run_id, &id)?;
     let dir = context
         .user_config_dir
         .join("eval")
@@ -252,11 +253,18 @@ fn launch_with(
     let snapshot = record.clone();
     let record = Arc::new(Mutex::new(record));
     shared.groups.insert(Arc::clone(&record));
+    // The watch is shared by the group's watchers, which own it from here on, so a
+    // cancelled `eval_start` call cannot lose it; the last of them finishes it.
+    let group_watch = Arc::new(Mutex::new(group_watch.map(|mut watch| {
+        watch.activate();
+        watch
+    })));
     for (index, child) in children {
         admission.tasks.push(tokio::spawn(watch(
             shared.context.clone(),
             shared.lifecycle.stop.subscribe(),
             Arc::clone(&record),
+            Arc::clone(&group_watch),
             index,
             child,
         )));
@@ -268,6 +276,7 @@ async fn watch(
     context: super::EvaluatorContext,
     mut stopped: tokio::sync::watch::Receiver<bool>,
     record: Arc<Mutex<GroupRecord>>,
+    group_watch: Arc<Mutex<Option<runtime::EvaluationGroupWatch>>>,
     index: usize,
     mut child: OwnedChild,
 ) {
@@ -306,10 +315,20 @@ async fn watch(
         .await
         .unwrap_or_else(|error| (error.to_string(), false));
     let run_id = lock(&record).run_id.clone();
+    let group_watch = group_watch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     let delivered = if *stopped.borrow() {
+        // The result is known even though the notice is not delivered.
+        if let Some(watch) = group_watch {
+            watch.complete();
+        }
         Err("evaluation host stopped; notice retained in report".into())
     } else {
-        context.host.deliver_notice(&run_id, &notice)
+        context
+            .host
+            .deliver_group_notice(group_watch, &run_id, &notice)
     };
     let (target, outcome) = match &delivered {
         Ok(run) => (run.clone(), format!("notice delivered to {run}")),
@@ -479,6 +498,20 @@ fn evaluation_value(member: &EvaluationMemberSnapshot, report: Option<&Report>) 
     value
 }
 
+/// What a group read tells the model to do next, by where the group stands.
+pub(super) const NOTE_RUNNING: &str = "This process is running the group. Do not poll eval_report for completion: the run that started it calls wait with no arguments, which returns when the group ends; then read this group once more.";
+pub(super) const NOTE_RESULT: &str =
+    "This is the group's result. Read one evaluation in full with eval_report and its dir.";
+pub(super) const NOTE_UNTRACKED: &str = "Nothing in this process is running this group and no completion notice is expected for it. Read one evaluation in full with eval_report and its dir; do not wait for it.";
+
+fn group_note(phase: GroupPhase) -> &'static str {
+    match phase {
+        GroupPhase::Running => NOTE_RUNNING,
+        GroupPhase::Finished | GroupPhase::Incomplete => NOTE_RESULT,
+        GroupPhase::Unverified | GroupPhase::Partial => NOTE_UNTRACKED,
+    }
+}
+
 fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> (Value, bool) {
     let mut candidate_changed = false;
     let candidate = group.candidate.present().map(|overlay| {
@@ -514,7 +547,7 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> (
         "notice": group.notice,
         "candidate": candidate,
         "evaluations": evaluations,
-        "note": "read one evaluation in full with eval_report and its dir",
+        "note": group_note(group.phase),
     });
     let reports: Vec<Report> = reports.iter().flatten().cloned().collect();
     if reports.len() > 1 {

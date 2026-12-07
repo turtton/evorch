@@ -529,7 +529,14 @@ fn user_input_response(
     result["user_input_ready"] = Value::Bool(true);
     result["status"] = json!("ready");
     result.value.as_object_mut().unwrap().remove("reasons");
-    result.value.as_object_mut().unwrap().remove("note");
+    let evaluated = result["events"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|event| event["kind"] == "evaluation_completed")
+    });
+    if !evaluated {
+        result.value.as_object_mut().unwrap().remove("note");
+    }
     result["events"]
         .as_array_mut()
         .unwrap()
@@ -550,6 +557,7 @@ async fn observe(
     let mut turns = runtime.shared.turn_version.subscribe();
     let mut inbox = mailbox.subscribe_version();
     let mut lanes = runtime.shared.lanes.delivery.version.subscribe();
+    let mut evaluations = runtime.shared.evaluation_waits.subscribe();
     let executor = request.executor.clone().unwrap_or_else(|| {
         runtime
             .shared
@@ -592,6 +600,7 @@ async fn observe(
             changed = questions.changed() => { if changed.is_err() { return Err("question notifications closed".into()); } }
             changed = turns.changed() => { if changed.is_err() { return Err("run notifications closed".into()); } }
             changed = lanes.changed() => { if changed.is_err() { return Err("lane notifications closed".into()); } }
+            changed = evaluations.changed() => { if changed.is_err() { return Err("evaluation notifications closed".into()); } }
             changed = async { match shell.as_mut() { Some(s) => s.changed().await, None => std::future::pending().await } } => { if changed.is_err() { shell = None; } }
             _ = pending.next(), if !pending.is_empty() => {}
         }

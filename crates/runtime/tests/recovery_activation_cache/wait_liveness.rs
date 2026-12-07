@@ -151,6 +151,8 @@ async fn planned_wait_liveness_schema_boundary_and_unchanged_build_reuse() {
 pub(super) enum Predecessor {
     Liveness,
     ChildCompletion,
+    /// The `wait` description before evaluation groups became one of its sources.
+    EvaluationWait,
     /// The `wait` definition immediately before run_id / run_ids became a union.
     Union,
     /// The catalog before the Codex tool schemas became strict compatible.
@@ -198,6 +200,7 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         let predecessor = Arc::new(wait_schema::PredecessorCatalog {
             wait_liveness: predecessor_kind == Predecessor::Liveness,
             child_completion: predecessor_kind == Predecessor::ChildCompletion,
+            evaluation_wait: predecessor_kind == Predecessor::EvaluationWait,
             wait_union: predecessor_kind == Predecessor::Union,
             codex_nullable: predecessor_kind == Predecessor::CodexNullable,
             ..Default::default()
@@ -229,6 +232,7 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         let old_tools = match predecessor_kind {
             Predecessor::Liveness => old_tools,
             Predecessor::ChildCompletion => super::child_completion::old_tools,
+            Predecessor::EvaluationWait => super::evaluation_wait::old_tools,
             Predecessor::Union => super::wait_union::old_tools,
             Predecessor::CodexNullable => super::codex_nullable_optionals::old_tools,
         };
@@ -266,6 +270,13 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
                 assert_transition(wire, &requests, 3, &old_catalog, &new_catalog);
             }
             Predecessor::ChildCompletion => super::child_completion::assert_transition(
+                wire,
+                &requests,
+                3,
+                &old_catalog,
+                &new_catalog,
+            ),
+            Predecessor::EvaluationWait => super::evaluation_wait::assert_transition(
                 wire,
                 &requests,
                 3,

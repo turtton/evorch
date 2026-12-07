@@ -222,9 +222,10 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
             .unwrap()
             .iter()
             .map(|t| {
-                let rewritten = t["name"]
-                    .as_str()
-                    .is_some_and(|n| super::ask_user_schema::CHANGED.contains(&n));
+                let rewritten = t["name"].as_str().is_some_and(|n| {
+                    super::ask_user_schema::CHANGED.contains(&n)
+                        || n == super::evaluation_wait::WAIT
+                });
                 let description = if rewritten {
                     Value::Null
                 } else {
@@ -316,10 +317,10 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
         assert_eq!(old["name"], new["name"]);
         // Rewritten after this record by the question-group change: held to its fixed
         // definition (see `ask_user_schema`), not to this record.
-        if let Some((description, parameters)) = old["name"]
-            .as_str()
-            .and_then(super::ask_user_schema::fixed_words)
-        {
+        if let Some((description, parameters)) = old["name"].as_str().and_then(|name| {
+            super::ask_user_schema::fixed_words(name)
+                .or_else(|| super::evaluation_wait::fixed_words(name))
+        }) {
             assert_eq!(new["description"], description, "{}", old["name"]);
             assert_eq!(new["input_schema"], parameters, "{}", old["name"]);
             continue;

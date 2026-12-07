@@ -97,17 +97,13 @@ fn approvals_requested(events: &mut EventReceiver) -> usize {
 }
 
 async fn finished_diagnostic(events: &mut EventReceiver) -> DiagnosticEvent {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let EventKind::Diagnostic(diagnostic) = events.recv().await.unwrap().kind
-                && diagnostic.code == diagnostic_codes::EVALUATION_FINISHED
-            {
-                return diagnostic;
-            }
+    loop {
+        if let EventKind::Diagnostic(diagnostic) = events.recv().await.unwrap().kind
+            && diagnostic.code == diagnostic_codes::EVALUATION_FINISHED
+        {
+            return diagnostic;
         }
-    })
-    .await
-    .expect("an EvaluationFinished diagnostic")
+    }
 }
 
 fn started(result: &ToolResult) -> Value {
@@ -550,7 +546,7 @@ async fn an_evaluation_runs_every_sample_and_reports_once() {
     ));
     assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
     assert_eq!(diagnostic.run_id.as_deref(), Some("run-7-root"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The diagnostic follows the delivery, so a second notice would already be queued.
     assert_eq!(fixture.pending_notices(), 0);
 
     // Then: the group's report shows both outcomes.
@@ -571,6 +567,64 @@ async fn an_evaluation_runs_every_sample_and_reports_once() {
             .contains("unavailable")
     );
     assert_eq!(detail["candidate"], CANDIDATE);
+    assert_eq!(
+        detail["note"],
+        groups::NOTE_RESULT,
+        "an ended group is its own result"
+    );
+}
+
+#[tokio::test]
+async fn a_group_is_registered_for_its_starter_before_any_process_starts_and_its_notice_follows() {
+    // Given: a pinned sample.
+    let fixture = Fixture::new();
+    fixture.thread("thread-1").await;
+    fixture.pin("thread-1", "skipped the failing test").await;
+    let mut events = fixture.bus.subscribe();
+
+    // When: the evaluation is started and runs to its end.
+    let value = started(
+        &fixture
+            .call_in_run(
+                "eval_start",
+                json!({"thread_id": "thread-1", "candidate": CANDIDATE}),
+            )
+            .await,
+    );
+    let group = value["group"].as_str().unwrap();
+    finished_diagnostic(&mut events).await;
+
+    // Then: the host registered the group for the starting run while the evaluation
+    // directory did not exist yet, and its notice then went through that registration.
+    assert_eq!(
+        *fixture.host.log.lock().unwrap(),
+        [
+            format!("watch run-7 {group} started=false"),
+            "notice run-7".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_group_the_host_cannot_track_is_refused_before_anything_starts() {
+    // Given: a host that refuses to register the group for the starting run.
+    let fixture = Fixture::new();
+    fixture.thread("thread-1").await;
+    fixture.pin("thread-1", "skipped the failing test").await;
+    *fixture.host.watch_refusal.lock().unwrap() = Some("the run is gone".into());
+
+    // When: the evaluation is started.
+    let result = fixture
+        .call_in_run(
+            "eval_start",
+            json!({"thread_id": "thread-1", "candidate": CANDIDATE}),
+        )
+        .await;
+
+    // Then: it fails with the reason and no process, directory or notice was made.
+    assert!(result.is_error && result.content.contains("the run is gone"));
+    assert!(!fixture.user.path().join("eval").exists());
+    assert_eq!(fixture.pending_notices(), 0);
 }
 
 #[tokio::test]
@@ -629,6 +683,7 @@ async fn running_groups_show_progress_and_unfinished_ones_from_earlier_sessions_
     assert_eq!(detail["evaluations"][0]["state"], "running");
     assert_eq!(detail["evaluations"][0]["progress"]["planned_runs"], 2);
     assert_eq!(detail["evaluations"][0]["progress"]["finished_runs"], 0);
+    assert_eq!(detail["note"], groups::NOTE_RUNNING);
     let state = |name: &str| {
         listed["evaluations"]
             .as_array()
@@ -752,6 +807,12 @@ async fn groups_from_other_processes_are_judged_by_their_files_not_assumed_runni
     assert!(done["evaluations"][0]["report"].is_string());
     assert_eq!(unfinished["evaluations"][0]["state"], "interrupted");
     assert_eq!(unfinished["evaluations"][0]["phase"], "unverified");
+    assert_eq!(
+        unfinished["note"],
+        groups::NOTE_UNTRACKED,
+        "no completion is coming for a group this process does not run"
+    );
+    assert_eq!(done["note"], groups::NOTE_RESULT);
     assert_eq!(killed["evaluations"][0]["state"], "failed");
     assert_eq!(killed["evaluations"][0]["failure"], "killed by signal 9");
     assert_eq!(killed["evaluations"][0]["stderr_tail"], "boom");

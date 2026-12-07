@@ -16,6 +16,8 @@ use crate::runner;
 use crate::source::{ChatThread, OriginalThread};
 use config::{Config, EvalBudgetConfig};
 
+/// The note of a successful start: wait for the group, do not poll for it.
+const START_NOTE: &str = "Tell the user the group and the estimated cost, then call wait with no arguments: it returns when the group ends and a notice arrives; read the result once with eval_report {\"group\": ...}. Check progress only when needed, and do not call eval_report repeatedly to detect completion.";
 const ESTIMATE_NOTE: &str = "an estimate: each thread's original cost, repriced at current prices, times its replays (repeat × baseline and candidate); the simulated user's and the judge's requests are not included, and a replay can cost more or less than the original";
 
 #[derive(Deserialize)]
@@ -350,7 +352,7 @@ impl Tool for StartEvaluation {
     }
 
     fn description(&self) -> &'static str {
-        "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. It needs no user approval: it starts at once, and its result carries user_cost_summary (the cost estimate, the budget's conversion to money, what is billed outside it and the stop conditions), which you tell the user in the conversation. Each sample replays in the background, and a notice arrives when all have ended. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples."
+        "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. It needs no user approval: it starts at once, and its result carries user_cost_summary (the cost estimate, the budget's conversion to money, what is billed outside it and the stop conditions), which you tell the user in the conversation. Each sample replays in the background. After telling the user the group and the cost, call wait with no arguments: it returns when the group ends, with the group id to read once with eval_report, and a notice also arrives. Check eval_report for progress only when you need it; never call it repeatedly to detect completion. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples."
     }
 
     fn schema(&self) -> Value {
@@ -543,7 +545,7 @@ impl Tool for StartEvaluation {
             })).collect::<Vec<_>>(),
             "changes": changes,
             "estimate": estimate,
-            "note": "The evaluations run in the background and a notice arrives here when every one has ended; until then eval_report with this group shows their progress.",
+            "note": START_NOTE,
             // The result is shown to the model as its last 16 KiB and keys serialize in
             // order, so the text to tell the user is the last key: a long list of
             // evaluations or changes cannot push it out of the preview.

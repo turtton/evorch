@@ -48,6 +48,7 @@ pub(super) fn take_rewritten(expected: &mut [ToolSpec]) {
         let rewritten = fixed.iter().find(|f| f.name == tool.name).unwrap().clone();
         *tool = super::nullable_oracle::expected(rewritten);
     }
+    super::evaluation_wait::take_rewritten(expected);
 }
 
 /// The same for the tools as sent on `wire`: each rewritten tool of `expected` becomes the
@@ -73,6 +74,7 @@ pub(super) fn take_rewritten_wire(wire: Wire, expected: &mut Value) {
                 .clone();
         }
     }
+    super::evaluation_wait::take_rewritten_wire(wire, expected);
 }
 
 /// What a tool the change rewrote looks like by its fixed definition, as `(description,
@@ -116,6 +118,7 @@ pub(super) fn put_back_predecessor_wire(wire: Wire, tools: &mut Value) -> Value 
                 .clone();
         }
     }
+    super::evaluation_wait::put_back_wire(wire, tools);
     pinned
 }
 
