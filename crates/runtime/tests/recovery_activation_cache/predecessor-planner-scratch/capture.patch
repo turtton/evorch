@@ -1,0 +1,177 @@
+diff --git a/crates/runtime/tests/recovery_activation_cache/mod.rs b/crates/runtime/tests/recovery_activation_cache/mod.rs
+index 22611882..3bad98f0 100644
+--- a/crates/runtime/tests/recovery_activation_cache/mod.rs
++++ b/crates/runtime/tests/recovery_activation_cache/mod.rs
+@@ -223,7 +223,12 @@ fn process_with_prompts(
+ ) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
+     let bus = Arc::new(EventBus::new(1024));
+     let receiver = bus.subscribe();
+-    let mut executor = ToolExecutor::new(bus.clone());
++    let mut executor = ToolExecutor::with_standard_tools(
++        bus.clone(),
++        Arc::new(sandbox::DirectSandbox::new_unchecked()),
++    )
++    .with_web_tools()
++    .unwrap();
+     executor.register(read).unwrap();
+     for tool in extra_tools {
+         executor.register(tool).unwrap();
+@@ -1652,3 +1657,158 @@ pub(super) fn assert_system_kept(requests: &[Value]) {
+         );
+     }
+ }
++
++fn planner_fixture_dump(h: &Harness, config: &storage::StorageConfig, label: &str) {
++    let out = std::path::PathBuf::from(std::env::var_os("PLANNER_CAPTURE_OUT").unwrap())
++        .join(h.wire.provider_type())
++        .join(label);
++    std::fs::create_dir_all(&out).unwrap();
++    let src = rusqlite::Connection::open(&config.db_path).unwrap();
++    src.execute(
++        "VACUUM INTO ?1",
++        [out.join("run.sqlite").to_str().unwrap()],
++    )
++    .unwrap();
++    let bodies: Vec<_> = h
++        .mock
++        .recorded_requests()
++        .into_iter()
++        .filter(|r| r.path == h.wire.path())
++        .map(|r| r.body)
++        .collect();
++    std::fs::write(
++        out.join("requests.json"),
++        serde_json::to_vec_pretty(&bodies).unwrap(),
++    )
++    .unwrap();
++}
++
++#[tokio::test]
++#[ignore]
++async fn capture_before_planner_scratch() {
++    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
++        for planned in [false, true] {
++            let mut script = vec![
++                text_response("parent ready"),
++                read_response(0),
++                text_response("plan v1"),
++            ];
++            if !planned {
++                script.push(text_response("parent notes"));
++            }
++            let h = harness_with_wire(
++                wire,
++                script,
++                1_000_000,
++                Arc::new(BulkRead),
++                Vec::new(),
++                None,
++                0.9,
++                |_| {},
++            );
++            let mut current = settings(&h);
++            current.agents.roles.planner.generation.temperature = Some(0.25);
++            current.agents.roles.planner.generation.max_tokens = Some(321);
++            let config = storage::StorageConfig {
++                db_path: h._directory.path().join("activation.db"),
++                ..Default::default()
++            };
++            let storage = storage::Storage::open(config.clone()).unwrap();
++            let (old, _, mut events) =
++                process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
++            let parent = old
++                .delegate_chat(
++                    "planner-thread",
++                    Role::Orchestrator,
++                    "Coordinate".into(),
++                    RunConfig {
++                        interactive: true,
++                        keep_alive: true,
++                        ..Default::default()
++                    },
++                )
++                .unwrap();
++            through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
++            let planner = old
++                .delegate_background_as_child(
++                    parent,
++                    Role::Planner,
++                    "Plan it",
++                    RunConfig {
++                        interactive: planned,
++                        keep_alive: planned,
++                        ..Default::default()
++                    },
++                )
++                .unwrap();
++            through_phase(
++                &mut events,
++                planner,
++                if planned {
++                    AgentRunPhase::Waiting
++                } else {
++                    AgentRunPhase::Done
++                },
++            )
++            .await;
++            if !planned {
++                // The finished Planner reports to its parent, which takes one turn.
++                through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
++            }
++            if planned {
++                use storage::recovery::restart::RestartMutation;
++                let recipe = || RecoveryRecipe {
++                    settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
++                    policy: ResumePolicy::CoreOwned,
++                    goal_id: None,
++                    lane: None,
++                    descriptor: None,
++                };
++                let recipes = BTreeMap::from([(parent, recipe()), (planner, recipe())]);
++                old.begin_planned_restart_quiesce(&recipes).unwrap();
++                old.wait_quiesced().await.unwrap();
++                let fence = old.fence_dispatch_restart().await.unwrap();
++                let gate = runtime::quiesce::HostRestartGate::default();
++                assert!(gate.transition(1, runtime::quiesce::HostRestartPhase::Sealing));
++                let sealed = gate.sealed(&old, 1, fence).await.unwrap();
++                let mut metadata = support::fixture_restart_metadata("routed-wire");
++                metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
++                for intent in old.resume_intents().unwrap() {
++                    let input = intent.provider_input.unwrap();
++                    metadata
++                        .old_builtin_tool_names
++                        .extend(input.request.tools.iter().map(|t| t.name.clone()));
++                }
++                metadata.planned_target_mut().unwrap().successor_build =
++                    "different-fixture-build".into();
++                let tx = storage
++                    .handle()
++                    .mutate_restart(
++                        "routed-wire".into(),
++                        None,
++                        RestartMutation::Create(Box::new(metadata)),
++                    )
++                    .unwrap();
++                let mut session = sealed.begin_capture(&old, &tx, recipes).unwrap();
++                old.persist_restart_capture_expected(&mut session).unwrap();
++                old.persist_restart_tool_snapshots(&mut session).unwrap();
++                let committed = old.commit_restart_capture(&mut session).unwrap();
++                storage
++                    .handle()
++                    .mutate_restart(
++                        "routed-wire".into(),
++                        Some(committed.revision),
++                        RestartMutation::Arm {
++                            nonce_hash: "fixture-nonce".into(),
++                        },
++                    )
++                    .unwrap();
++            } else {
++                old.stop(parent, runtime::StopScope::SelfOnly).unwrap();
++                through_phase(&mut events, parent, AgentRunPhase::Stopped).await;
++                old.wait(parent).await.unwrap();
++            }
++            planner_fixture_dump(&h, &config, if planned { "planned" } else { "snapshot" });
++        }
++    }
++}

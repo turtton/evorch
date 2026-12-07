@@ -322,6 +322,10 @@ pub(crate) struct Shared {
     graph_reservations: Mutex<recovery_control::GraphReservations>,
     #[cfg(any(test, feature = "recovery-test-support"))]
     restart_builtin_catalog_fixture: OnceLock<Vec<providers::ToolSpec>>,
+    /// A `run_js` worker launcher for the executors this runtime builds for sandboxed runs
+    /// (tests cannot start the production worker). Absent in every shipped build.
+    #[cfg(feature = "recovery-test-support")]
+    pub(crate) run_js_launcher_fixture: OnceLock<::tools::tools::run_js::WorkerLauncher>,
     recovery_message_ids_safe: AtomicBool,
     /// Identity of this runtime instance (one process). A saved cache observation written under
     /// another identity proves the run was restored by a different process.
@@ -1077,6 +1081,8 @@ impl AgentRuntime {
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
+                #[cfg(feature = "recovery-test-support")]
+                run_js_launcher_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),
@@ -1550,6 +1556,8 @@ impl AgentRuntime {
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
+                #[cfg(feature = "recovery-test-support")]
+                run_js_launcher_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
                 boot_id: crate::cache_boot::new_boot_id(),
                 handoff_tool_runs: Mutex::new(Default::default()),

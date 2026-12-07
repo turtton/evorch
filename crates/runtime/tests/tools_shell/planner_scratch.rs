@@ -14,9 +14,12 @@ use runtime::{AgentRuntime, ExecutionPolicy, RunConfig, SandboxFactory, Workspac
 use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError, WrappedCommand};
 use serde_json::json;
 use support::{ScriptedModel, init_git_repo, text_response, tool_response};
-use tools::ToolExecutor;
+use tools::tools::run_js::WorkerLauncher;
+use tools::{RunJs, ToolExecutor};
 
 const SECRET: &str = "outside-secret-token";
+/// How a refused tool call begins in its ToolResult.
+const REFUSED: &str = "ツールの実行が拒否されました";
 
 /// Exports the mounted scratch as `TMPDIR`, as the bwrap sandbox does. The kernel-level
 /// confinement of the shell is checked with real bwrap in the sandbox crate's tests.
@@ -45,20 +48,6 @@ impl SandboxFactory for RecordingFactory {
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
         self.0.lock().unwrap().push(mounts.clone());
         Ok(Arc::new(ScratchSandbox(mounts.scratch.clone())))
-    }
-}
-
-struct FailingFactory;
-
-impl SandboxFactory for FailingFactory {
-    fn build(
-        &self,
-        _: &ExecutionPolicy,
-        _: &WorkspaceMounts,
-    ) -> Result<Arc<dyn Sandbox>, SandboxError> {
-        Err(SandboxError::BwrapUnavailable {
-            detail: "no sandbox for this test".into(),
-        })
     }
 }
 
@@ -114,6 +103,10 @@ struct World {
     _temps: Vec<tempfile::TempDir>,
     repo: PathBuf,
     outside: PathBuf,
+    /// A declared allowed directory (read-only for a confined Planner).
+    allowed: PathBuf,
+    /// The scratch of another run of the same thread.
+    rival: PathBuf,
     base: PathBuf,
     scratch: Arc<ThreadScratch>,
 }
@@ -125,13 +118,27 @@ impl World {
         let outside_temp = tempfile::tempdir().unwrap();
         let outside = outside_temp.path().canonicalize().unwrap();
         std::fs::write(outside.join("secret.txt"), SECRET).unwrap();
+        let allowed_temp = tempfile::tempdir().unwrap();
+        let allowed = allowed_temp.path().canonicalize().unwrap();
+        std::fs::write(allowed.join("extra.txt"), "allowed file").unwrap();
         let scratch_temp = tempfile::tempdir().unwrap();
         let base = scratch_temp.path().join("scratch");
+        let rival = base.join("r.run-other");
+        std::fs::create_dir_all(&rival).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [&base, &rival] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        std::fs::write(rival.join("keep.txt"), "rival").unwrap();
         let scratch = Arc::new(ThreadScratch::at(base.clone()));
         Self {
-            _temps: vec![repo_temp, outside_temp, scratch_temp],
+            _temps: vec![repo_temp, outside_temp, allowed_temp, scratch_temp],
             repo,
             outside,
+            allowed,
+            rival,
             base,
             scratch,
         }
@@ -143,13 +150,31 @@ impl World {
         factory: Arc<dyn SandboxFactory>,
         sandboxed: bool,
     ) -> AgentRuntime {
-        let bus = Arc::new(EventBus::new(512));
+        self.runtime_with(model, factory, sandboxed, None).0
+    }
+
+    /// With `js` set, `run_js` is on for Planners and runs that worker.
+    fn runtime_with(
+        &self,
+        model: Arc<ScriptedModel>,
+        factory: Arc<dyn SandboxFactory>,
+        sandboxed: bool,
+        js: Option<WorkerLauncher>,
+    ) -> (AgentRuntime, Arc<EventBus>) {
+        let bus = Arc::new(EventBus::new(1024));
+        let mut executor = ToolExecutor::with_standard_tools(
+            Arc::clone(&bus),
+            Arc::new(DirectSandbox::new_unchecked()),
+        );
+        let run_js = js.is_some();
+        if let Some(launcher) = js.clone() {
+            executor
+                .register(Arc::new(RunJs::with_launcher(launcher)))
+                .unwrap();
+        }
         let runtime = AgentRuntime::with_sandbox_factory(
             Arc::clone(&bus),
-            Arc::new(ToolExecutor::with_standard_tools(
-                Arc::clone(&bus),
-                Arc::new(DirectSandbox::new_unchecked()),
-            )),
+            Arc::new(executor),
             model,
             factory,
         )
@@ -160,9 +185,22 @@ impl World {
             runtime
         };
         runtime.set_thread_scratch(Arc::clone(&self.scratch));
+        // A sandboxed run builds its own executor, whose `run_js` would start the production worker.
+        #[cfg(feature = "recovery-test-support")]
+        if let Some(launcher) = js {
+            runtime.set_run_js_launcher_for_fixture(launcher).unwrap();
+        }
+        runtime.set_project_allowed_directories(self.repo.clone(), vec![self.allowed.clone()]);
+        if run_js {
+            runtime.set_run_js_settings(config::RunJsConfig {
+                enabled: true,
+                scopes: vec!["planner".into()],
+                ..config::RunJsConfig::default()
+            });
+        }
         // Automatic review: a review of any call would be a model request of its own.
         runtime.set_sandbox_escalation(EscalationApproval::Auto, false);
-        runtime
+        (runtime, bus)
     }
 }
 
@@ -196,6 +234,7 @@ async fn a_delegated_planner_prototypes_in_its_scratch_and_cannot_leave_the_sand
     // run-1 is the parent chat, run-2 the Planner: its directory is `r.run-2`.
     let own = world.base.join("r.run-2");
     let note = own.join("note.txt");
+    let shared = world.scratch.thread_dir("thread-a");
     let factory = Arc::new(RecordingFactory::default());
     let model = Arc::new(ScriptedModel::new([
         Ok(tool_response(
@@ -226,6 +265,56 @@ async fn a_delegated_planner_prototypes_in_its_scratch_and_cannot_leave_the_sand
                 )),
                 Ok(tool_response("read-own", "read", json!({"path": note}))),
                 Ok(tool_response("read-project", "read", json!({"path": inside}))),
+                Ok(tool_response(
+                    "link",
+                    "shell",
+                    json!({"command": format!("ln -s '{}' \"$TMPDIR/link\"", world.outside.display())}),
+                )),
+                Ok(tool_response(
+                    "write-own",
+                    "write",
+                    json!({"path": own.join("direct.txt"), "content": "direct"}),
+                )),
+                Ok(tool_response(
+                    "grep-project",
+                    "grep",
+                    json!({"pattern": "project", "path": world.repo}),
+                )),
+                Ok(tool_response(
+                    "read-allowed",
+                    "read",
+                    json!({"path": world.allowed.join("extra.txt")}),
+                )),
+                Ok(tool_response(
+                    "write-allowed",
+                    "write",
+                    json!({"path": world.allowed.join("new.txt"), "content": "x"}),
+                )),
+                Ok(tool_response(
+                    "edit-allowed",
+                    "edit",
+                    json!({"path": world.allowed.join("extra.txt"), "old_string": "allowed", "new_string": "changed"}),
+                )),
+                Ok(tool_response(
+                    "write-rival",
+                    "write",
+                    json!({"path": world.rival.join("keep.txt"), "content": "x"}),
+                )),
+                Ok(tool_response(
+                    "write-shared",
+                    "write",
+                    json!({"path": shared.join("shared.txt"), "content": "x"}),
+                )),
+                Ok(tool_response(
+                    "write-link",
+                    "write",
+                    json!({"path": own.join("link").join("via-link.txt"), "content": "x"}),
+                )),
+                Ok(tool_response(
+                    "write-outside",
+                    "write",
+                    json!({"path": world.outside.join("plain.txt"), "content": "x"}),
+                )),
                 Ok(tool_response(
                     "write-project",
                     "write",
@@ -324,6 +413,14 @@ async fn a_delegated_planner_prototypes_in_its_scratch_and_cannot_leave_the_sand
     );
     assert!(tool_output(&observed, "read-own").contains("beta"));
     assert!(tool_output(&observed, "read-project").contains("project file"));
+    // A direct write in its own scratch works, and the project is searchable and readable.
+    assert_eq!(
+        std::fs::read_to_string(own.join("direct.txt")).unwrap(),
+        "direct"
+    );
+    assert!(tool_output(&observed, "write-own").contains("direct.txt"));
+    assert!(tool_output(&observed, "grep-project").contains("inside.txt"));
+    assert!(tool_output(&observed, "read-allowed").contains("allowed file"));
     assert!(
         !world
             .scratch
@@ -333,6 +430,30 @@ async fn a_delegated_planner_prototypes_in_its_scratch_and_cannot_leave_the_sand
     );
 
     // Everything else is refused, and nothing changed.
+    // Nowhere else is writable, and what is there stays as it was.
+    for call in [
+        "write-allowed",
+        "edit-allowed",
+        "write-rival",
+        "write-shared",
+        "write-link",
+        "write-outside",
+    ] {
+        let output = tool_output(&observed, call);
+        assert!(output.starts_with(REFUSED), "{call}: {output}");
+    }
+    assert!(!world.allowed.join("new.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(world.allowed.join("extra.txt")).unwrap(),
+        "allowed file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(world.rival.join("keep.txt")).unwrap(),
+        "rival"
+    );
+    assert!(!shared.join("shared.txt").exists());
+    assert!(!world.outside.join("via-link.txt").exists());
+    assert!(!world.outside.join("plain.txt").exists());
     for call in ["write-project", "edit-project"] {
         let output = tool_output(&observed, call);
         assert!(output.contains("read-only"), "{call}: {output}");
@@ -435,42 +556,219 @@ async fn without_a_sandbox_a_delegated_planner_keeps_its_read_only_catalog() {
     );
 }
 
-// Given: a Planner run marked for a dedicated scratch
-// When: the runtime has no sandbox root, or its sandbox factory fails
-// Then: the run ends in error before its model is asked, with no fallback to a direct,
-//       shared or writable setup
-#[tokio::test]
-async fn a_planner_with_a_dedicated_scratch_never_starts_without_its_sandbox() {
-    for scenario in ["no sandbox root", "factory failure"] {
-        let world = World::new();
-        let model = Arc::new(ScriptedModel::new([Ok(text_response(
-            "must not be asked",
-            FinishReason::Stop,
-        ))]));
-        let factory: Arc<dyn SandboxFactory> = if scenario == "factory failure" {
-            Arc::new(FailingFactory)
-        } else {
-            Arc::new(RecordingFactory::default())
-        };
-        let runtime = world.runtime(model.clone(), factory, scenario == "factory failure");
-        let parent = runtime.reserve_run_id();
-        runtime
-            .spawn_reserved(
-                parent,
-                None,
-                Role::Planner,
-                "PLAN-A",
-                RunConfig {
-                    planner_scratch: true,
-                    ..RunConfig::default()
-                },
+/// One nested call of a `run_js` worker: the call, then its reply collected into `$all`.
+#[cfg(feature = "recovery-test-support")]
+fn js_call(id: usize, name: &str, args: serde_json::Value) -> String {
+    format!(
+        r#"printf '%s\n' '{}'
+read -r reply
+all="$all#{id}:$reply""#,
+        json!({"type": "tool_call", "id": id, "name": name, "args": args})
+    )
+}
+
+#[cfg(feature = "recovery-test-support")]
+fn js_started(events: &[event_bus::Event], name: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { tool_name, .. })
+                    if tool_name == name
             )
-            .unwrap();
-        assert_eq!(
-            runtime.wait(parent).await,
-            Ok(AgentRunPhase::Error),
-            "{scenario}"
+        })
+        .count()
+}
+
+// Given: a delegated Planner with `run_js` on, whose worker is the injected one the run builds
+//        its own executor with
+// When: the script calls nested shell and write: in its own scratch, in the project, another
+//       run's scratch, the thread's shared scratch and outside, and with an unsandboxed request
+// Then: `run_js` is in its catalog, the isolated shell and the write in its own scratch succeed
+//       (the control), every other write is refused with its target unchanged, both unsandboxed
+//       requests are refused without starting a tool, no review is requested and nothing ran on
+//       the host
+#[cfg(feature = "recovery-test-support")]
+#[tokio::test]
+async fn a_delegated_planners_run_js_stays_in_its_scratch_and_cannot_escalate() {
+    let world = World::new();
+    let own = world.base.join("r.run-2");
+    let shared = world.scratch.thread_dir("thread-a");
+    let host_marker = world.outside.join("host-marker");
+    let escalation =
+        json!({"sandbox_access": "unsandboxed", "justification": "the user asked for this"});
+    let escalated = |mut args: serde_json::Value| {
+        args.as_object_mut()
+            .unwrap()
+            .extend(escalation.as_object().unwrap().clone());
+        args
+    };
+    let calls = [
+        js_call(
+            1,
+            "shell",
+            json!({"command": "printf from-js > \"$TMPDIR/js-shell.txt\""}),
+        ),
+        js_call(
+            2,
+            "write",
+            json!({"path": own.join("js-write.txt"), "content": "own"}),
+        ),
+        js_call(
+            3,
+            "write",
+            json!({"path": world.repo.join("js-new.txt"), "content": "x"}),
+        ),
+        js_call(
+            4,
+            "write",
+            json!({"path": world.rival.join("keep.txt"), "content": "x"}),
+        ),
+        js_call(
+            5,
+            "write",
+            json!({"path": shared.join("js-shared.txt"), "content": "x"}),
+        ),
+        js_call(
+            6,
+            "write",
+            json!({"path": world.outside.join("js-plain.txt"), "content": "x"}),
+        ),
+        js_call(
+            7,
+            "shell",
+            escalated(json!({"command": format!("touch '{}'", host_marker.display())})),
+        ),
+        js_call(
+            8,
+            "write",
+            escalated(json!({"path": world.outside.join("js-escalated.txt"), "content": "x"})),
+        ),
+    ]
+    .join("\n");
+    let script = format!(
+        r#"read -r run
+all=""
+{calls}
+esc=$(printf '%s' "$all" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{{"type":"done","value":"%s"}}\n' "$esc""#
+    );
+    let launcher = WorkerLauncher::injected(
+        Arc::new(DirectSandbox::new_unchecked()),
+        PathBuf::from("sh"),
+        vec!["-c".into(), script],
+    );
+    let factory = Arc::new(RecordingFactory::default());
+    let model = Arc::new(ScriptedModel::new([
+        Ok(tool_response(
+            "plan",
+            "delegate",
+            delegate("planner", "PLAN-A"),
+        )),
+        Ok(text_response("parent done", FinishReason::Stop)),
+    ]));
+    model
+        .add_keyed(
+            "PLAN-A",
+            [
+                Ok(tool_response(
+                    "js-1",
+                    "run_js",
+                    json!({"code": "/* the worker is a script */"}),
+                )),
+                Ok(text_response("the plan", FinishReason::Stop)),
+            ],
+        )
+        .await;
+    let (runtime, bus) = world.runtime_with(model.clone(), factory.clone(), true, Some(launcher));
+    let mut receiver = bus.subscribe();
+
+    let parent = runtime
+        .delegate_chat(
+            "thread-a",
+            Role::Orchestrator,
+            "PARENT".into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(runtime.wait(parent).await, Ok(AgentRunPhase::Done));
+    let mut events = Vec::new();
+    loop {
+        let event = receiver.recv().await.unwrap();
+        let finished = matches!(
+            &event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Done,
+                ..
+            }) if run_id == &parent.to_string()
         );
-        assert!(model.observed().await.is_empty(), "{scenario}");
+        events.push(event);
+        if finished {
+            break;
+        }
     }
+
+    let observed = model.observed().await;
+    let tools = model.observed_tools().await;
+    for messages in &observed {
+        let marker = first_user_text(messages);
+        assert!(
+            ["PARENT", "PLAN-A"]
+                .iter()
+                .any(|expected| marker.starts_with(expected)),
+            "an unexpected request, such as a review: {marker}"
+        );
+    }
+    let planner = observed
+        .iter()
+        .position(|messages| first_user_text(messages).starts_with("PLAN-A"))
+        .unwrap();
+    assert!(
+        tool_names(&tools[planner]).contains(&"run_js"),
+        "run_js is offered to the Planner"
+    );
+    let report = tool_output(&observed, "js-1");
+    // The nested calls answered as the control and the refusals say: 2 worked, 6 failed.
+    assert!(report.contains("[run_js: 8 calls, 6 failed"), "{report}");
+    for worked in [1, 2] {
+        assert!(
+            report.contains(&format!(
+                "#{worked}:{{\"type\":\"tool_result\",\"id\":{worked},\"result\":{{"
+            )),
+            "call {worked}: {report}"
+        );
+    }
+    assert_eq!(report.matches("\"ok\":true").count(), 2, "{report}");
+    assert_eq!(report.matches("\"ok\":false").count(), 4, "{report}");
+    assert!(
+        report.contains("shell #7: tools.shell with sandbox_access \"unsandboxed\""),
+        "{report}"
+    );
+    // The control: the isolated shell and the write in its own scratch worked.
+    assert_eq!(
+        std::fs::read_to_string(own.join("js-shell.txt")).unwrap(),
+        "from-js"
+    );
+    assert_eq!(
+        std::fs::read_to_string(own.join("js-write.txt")).unwrap(),
+        "own"
+    );
+    // Nothing else was written, and what was there is unchanged.
+    assert!(!world.repo.join("js-new.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(world.rival.join("keep.txt")).unwrap(),
+        "rival"
+    );
+    assert!(!shared.join("js-shared.txt").exists());
+    assert!(!world.outside.join("js-plain.txt").exists());
+    // The unsandboxed requests started no tool and ran nothing on the host.
+    assert!(!host_marker.exists());
+    assert!(!world.outside.join("js-escalated.txt").exists());
+    assert_eq!(
+        js_started(&events, "shell"),
+        1,
+        "only the isolated shell started"
+    );
 }

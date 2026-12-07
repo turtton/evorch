@@ -892,6 +892,19 @@ pub(crate) async fn run_agent(
                             crate::runtime::BrowserTools::Inherit(&state.shared.executor),
                         )
                         .map(|executor| {
+                            #[cfg(feature = "recovery-test-support")]
+                            let executor = {
+                                let mut executor = executor;
+                                if let Some(launcher) =
+                                    state.shared.runtime.upgrade().and_then(|runtime| {
+                                        runtime.run_js_launcher_fixture.get().cloned()
+                                    })
+                                {
+                                    let _ = executor
+                                        .register(Arc::new(tools::RunJs::with_launcher(launcher)));
+                                }
+                                executor
+                            };
                             match state
                                 .shared
                                 .runtime
