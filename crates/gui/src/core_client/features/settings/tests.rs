@@ -3835,3 +3835,192 @@ fn an_unsaved_limit_of_a_read_only_provider_blocks_leaving_and_asks_before_closi
     assert!(!feature.confirm_close);
     assert!(feature.modal.is_none(), "an unedited field closes at once");
 }
+
+mod keyring_duplicate {
+    use super::*;
+    use workbench_protocol::namespaces::settings::ProviderInput;
+
+    const WARNING: &str = super::super::provider_form::KEYRING_TAKEN_WARNING;
+
+    fn stored(name: &str, kind: ProviderKind, account: &str) -> ProviderView {
+        ProviderView {
+            kind,
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: account.into(),
+            },
+            ..provider(name)
+        }
+    }
+
+    /// A snapshot whose providers keep their keys and sign-ins under the accounts a new
+    /// provider of each kind starts with, and `shared` under one a duplicate would copy.
+    fn loaded_with_stored_accounts() -> Harness<'static, Screen> {
+        let mut screen = screen(Box::<SettingsFeature>::default(), None);
+        let first = asked(&mut screen);
+        let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
+            snapshot('a', 'a')
+        else {
+            unreachable!()
+        };
+        snapshot.providers = vec![
+            provider("local"),
+            stored("work", ProviderKind::OpenaiCompatible, "openai-compat"),
+            stored("login-codex", ProviderKind::OpenaiCodex, "codex"),
+            stored(
+                "login-claude",
+                ProviderKind::AnthropicSubscription,
+                "claude",
+            ),
+            stored("login-cursor", ProviderKind::Cursor, "cursor"),
+            stored("shared", ProviderKind::OpenaiCodex, "shared-login"),
+        ];
+        answer(
+            &mut screen,
+            first[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(snapshot)))),
+        );
+        screen.set_size(egui::vec2(1100.0, 1700.0));
+        open_modal(&mut screen, "Providers");
+        screen
+    }
+
+    fn warned(screen: &Harness<'static, Screen>) -> bool {
+        screen.query_by_label(WARNING).is_some()
+    }
+
+    // Given: another provider keeps its key under the account a new provider starts with
+    // When: a new provider is added, and then its name, which its account follows, changes
+    // Then: the warning is under the open Keyring account, and goes once the account is free
+    #[test]
+    fn a_new_provider_on_a_used_keyring_account_is_warned() {
+        let mut screen = loaded_with_stored_accounts();
+        add_provider(&mut screen, "OpenAI-compatible");
+        screen.run_steps(2);
+        assert!(warned(&screen));
+        let account = screen.get_by_role_and_label(Role::TextInput, "Keyring account");
+        assert_eq!(account.value().unwrap_or_default(), "openai-compat");
+
+        screen
+            .get_by_role_and_label(Role::TextInput, "Name")
+            .focus();
+        screen.run_steps(2);
+        screen
+            .get_by_role_and_label(Role::TextInput, "Name")
+            .type_text("-2");
+        screen.run_steps(4);
+        assert!(!warned(&screen));
+    }
+
+    // Given: a new provider warned about its keyring account, with its base URL filled in
+    // When: Save is pressed with the warning on screen
+    // Then: the warning stays and the save command is sent for the shared service and account
+    #[test]
+    fn a_warned_provider_can_still_be_saved() {
+        let mut screen = loaded_with_stored_accounts();
+        add_provider(&mut screen, "OpenAI-compatible");
+        screen.run_steps(2);
+        screen
+            .get_by_role_and_label(Role::TextInput, "Base URL")
+            .focus();
+        screen.run_steps(2);
+        screen
+            .get_by_role_and_label(Role::TextInput, "Base URL")
+            .type_text("https://llm.example.invalid/v1");
+        screen.run_steps(2);
+        assert!(warned(&screen));
+        screen.get_by_label("Save").click();
+        assert!(warned(&screen));
+        let sent = asked(&mut screen);
+        assert_eq!(sent.len(), 1, "the warning does not block the save");
+        let ProviderInput::OpenaiCompatible { credential, .. } = provider_save(&sent[0]).provider
+        else {
+            panic!("an OpenAI-compatible provider was expected");
+        };
+        assert_eq!(
+            credential,
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "openai-compat".into()
+            }
+        );
+    }
+
+    // Given: new providers of the login kinds, whose account is always on screen
+    // When: another provider already holds their starting account
+    // Then: the warning is under the account field, with no Advanced fold
+    #[test]
+    fn a_new_login_provider_on_a_used_account_is_warned_under_the_account() {
+        for (title, label) in [
+            ("Codex", "Account"),
+            ("Claude", "Credential account"),
+            ("Cursor", "Credential account"),
+        ] {
+            let mut screen = loaded_with_stored_accounts();
+            add_provider(&mut screen, title);
+            screen.run_steps(2);
+            assert!(warned(&screen), "{title}");
+            screen.get_by_role_and_label(Role::TextInput, label);
+            assert!(screen.query_by_label("Advanced").is_none());
+        }
+    }
+
+    // Given: a new provider whose account no other provider uses
+    // When: it is drawn
+    // Then: there is no warning and Advanced stays folded
+    #[test]
+    fn a_new_provider_on_a_free_account_is_not_warned() {
+        let mut screen = loaded('a');
+        open_modal(&mut screen, "Providers");
+        add_provider(&mut screen, "OpenAI-compatible");
+        screen.run_steps(2);
+        assert!(!warned(&screen));
+        assert!(screen.query_by_label("Keyring account").is_none());
+    }
+
+    // Given: a provider with a stored credential, and a login provider
+    // When: each is duplicated, which copies its service and account
+    // Then: Advanced opens by itself with the warning for the first, and the second is warned
+    //       under its account
+    #[test]
+    fn a_duplicate_shares_the_account_and_is_warned() {
+        let mut screen = loaded_with_stored_accounts();
+        select_provider(&mut screen, "work");
+        screen.get_by_label("Duplicate provider").click();
+        screen.run_steps(4);
+        assert!(warned(&screen));
+        let account = screen.get_by_role_and_label(Role::TextInput, "Keyring account");
+        assert_eq!(account.value().unwrap_or_default(), "openai-compat");
+        if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
+            let mut path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-keyring-duplicate.png"));
+            crate::theme::install(&screen.ctx);
+            screen.run_steps(4);
+            screen.render().unwrap().save(path).unwrap();
+        }
+
+        let mut screen = loaded_with_stored_accounts();
+        screen.get_by_role_and_label(Role::Button, "shared").click();
+        screen.run_steps(4);
+        assert!(!warned(&screen));
+        screen.get_by_label("Duplicate provider").click();
+        screen.run_steps(4);
+        assert!(warned(&screen));
+        let account = screen.get_by_role_and_label(Role::TextInput, "Account");
+        assert_eq!(account.value().unwrap_or_default(), "shared-login");
+    }
+
+    // Given: a provider that is saved and uses the account itself
+    // When: it is opened for editing
+    // Then: it is not warned about its own account, even with Advanced open
+    #[test]
+    fn editing_a_saved_provider_is_never_warned() {
+        let mut screen = loaded_with_stored_accounts();
+        select_provider(&mut screen, "work");
+        screen.get_by_label("Advanced").click();
+        screen.run_steps(4);
+        screen.get_by_role_and_label(Role::TextInput, "Keyring account");
+        assert!(!warned(&screen));
+    }
+}
