@@ -66,10 +66,14 @@ fn bars(stats: &SystemStats) -> Vec<(&'static str, f64, Vec<String>)> {
     bars
 }
 
-fn show_bars(ui: &mut egui::Ui, stats: &SystemStats) {
+/// Draws the bars of `stats` into a row laid out right to left, the last bar first. Returns
+/// whether any bar was drawn.
+fn show_bars(ui: &mut egui::Ui, stats: &SystemStats) -> bool {
+    let bars = bars(stats);
+    let drawn = !bars.is_empty();
     // The row is laid out right to left, so the last bar is added first, and each
     // bar before its label, which reads as "label: bar" in the order of `bars`.
-    for (label, ratio, details) in bars(stats).into_iter().rev() {
+    for (label, ratio, details) in bars.into_iter().rev() {
         let tooltip = |ui: &mut egui::Ui| {
             for line in &details {
                 ui.label(line);
@@ -87,26 +91,37 @@ fn show_bars(ui: &mut egui::Ui, stats: &SystemStats) {
         .on_hover_ui(tooltip);
         ui.label(muted(label)).on_hover_ui(tooltip);
     }
+    drawn
 }
 
-/// Lays out one footer row: `left` fills the row and the bars of `stats` sit at its right end.
-/// The layout is the same with or without a reading, and `left` has an explicit id, so the
-/// widget ids in `left` (an open menu, say) survive the first reading arriving.
-pub fn with_right_stats(
+/// Lays out one footer row: `left` fills the row, and at its right end sit `status`, then a
+/// divider and the bars of `stats` when there are any. `status` is drawn at the right edge when
+/// no bar is, and both it and `left` have explicit ids, so the widget ids in them (an open
+/// menu, say) survive the first reading arriving. Both closures get `context`, which only one
+/// of them borrows at a time.
+pub fn with_right_stats<C>(
     ui: &mut egui::Ui,
     stats: Option<&SystemStats>,
-    left: impl FnOnce(&mut egui::Ui),
+    context: &mut C,
+    status: impl FnOnce(&mut egui::Ui, &mut C),
+    left: impl FnOnce(&mut egui::Ui, &mut C),
 ) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(stats) = stats {
-                show_bars(ui, stats);
+            if stats.is_some_and(|stats| show_bars(ui, stats)) {
+                ui.separator();
             }
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id(ui.id().with("system-footer-status"))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| status(ui, context),
+            );
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .id(ui.id().with("system-footer-left"))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                left,
+                |ui| left(ui, context),
             );
         });
     });
@@ -204,9 +219,15 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::vec2(900.0, 100.0))
             .build_ui(|ui| {
-                with_right_stats(ui, Some(&reading), |ui| {
-                    ui.label("left");
-                });
+                with_right_stats(
+                    ui,
+                    Some(&reading),
+                    &mut (),
+                    |_, ()| {},
+                    |ui, ()| {
+                        ui.label("left");
+                    },
+                );
             });
         harness.run();
         let labels: Vec<f32> = ["CPU", "Mem", "Disk"]
@@ -248,9 +269,15 @@ mod tests {
                 crate::theme::install(ui.ctx());
                 let reading = snapshot(true);
                 let mut left = egui::Rect::NOTHING;
-                with_right_stats(ui, Some(&reading), |ui| {
-                    left = ui.label("left").rect;
-                });
+                with_right_stats(
+                    ui,
+                    Some(&reading),
+                    &mut (),
+                    |_, ()| {},
+                    |ui, ()| {
+                        left = ui.label("left").rect;
+                    },
+                );
                 rects.set(Some((left, ui.min_rect())));
             });
         harness.run();
@@ -262,6 +289,51 @@ mod tests {
         );
     }
 
+    // Given: a footer row with left content, a status group and a reading
+    // When: it is laid out, with and without a reading
+    // Then: the status group is right before the bars, with the left content before it; with no
+    //       bar it is at the right edge
+    #[test]
+    fn the_status_group_sits_between_the_left_content_and_the_bars() {
+        const WIDTH: f32 = 900.0;
+        let rects = std::cell::Cell::new(None);
+        let reading = std::cell::Cell::new(Some(snapshot(true)));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(WIDTH, 100.0))
+            .build_ui(|ui| {
+                let stats = reading.take();
+                let (mut left, mut status) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+                with_right_stats(
+                    ui,
+                    stats.as_ref(),
+                    &mut (),
+                    |ui, ()| status = ui.label("status").rect,
+                    |ui, ()| left = ui.label("left").rect,
+                );
+                rects.set(Some((left, status)));
+                reading.set(stats);
+            });
+        harness.run();
+        let (left, status) = rects.get().expect("row drawn");
+        let cpu = harness.get_by_label("CPU").rect();
+        assert!(left.right() < status.left(), "{left:?} {status:?}");
+        assert!(status.right() < cpu.left(), "{status:?} {cpu:?}");
+
+        reading.set(None);
+        harness.run();
+        let (_, status) = rects.get().expect("row drawn");
+        assert!(status.right() > WIDTH - 20.0, "no bars: {status:?}");
+
+        reading.set(Some(SystemStats {
+            cpu_basis_points: None,
+            memory: None,
+            disk: None,
+        }));
+        harness.run();
+        let (_, status) = rects.get().expect("row drawn");
+        assert!(status.right() > WIDTH - 20.0, "nothing read: {status:?}");
+    }
+
     // Given: a settings-style menu in the left content, opened before any reading exists
     // When: the first reading arrives and the bars appear / Then: the menu is still open
     #[test]
@@ -271,11 +343,17 @@ mod tests {
             .with_size(egui::vec2(900.0, 200.0))
             .build_ui(|ui| {
                 let snapshot = reading.take();
-                with_right_stats(ui, snapshot.as_ref(), |ui| {
-                    ui.menu_button("Menu", |ui| {
-                        let _ = ui.button("Entry");
-                    });
-                });
+                with_right_stats(
+                    ui,
+                    snapshot.as_ref(),
+                    &mut (),
+                    |_, ()| {},
+                    |ui, ()| {
+                        ui.menu_button("Menu", |ui| {
+                            let _ = ui.button("Entry");
+                        });
+                    },
+                );
                 reading.set(snapshot);
             });
         harness.get_by_label("Menu").click();

@@ -343,7 +343,7 @@ fn the_filter_chooses_what_the_list_the_band_and_the_panes_show() {
             .running()
             .iter()
             .chain(panes.finished())
-            .all(|entry| entry.external)
+            .all(|entry| entry.external())
     );
     for (run, owner) in [
         ("lc1", "l1"),
@@ -388,7 +388,7 @@ fn a_lane_thread_shows_its_own_subagents_whatever_the_filter_and_its_close() {
                 .running()
                 .iter()
                 .chain(panes.finished())
-                .all(|entry| !entry.external && entry.thread.as_str() == "l1")
+                .all(|entry| !entry.external() && entry.thread.as_str() == "l1")
         );
     }
 
@@ -619,4 +619,34 @@ fn a_tab_that_was_not_drawn_reads_no_lanes() {
     assert!(panes.take_intents().is_empty());
     assert!(!panes.list_view().lanes && panes.list_view().rows.is_empty());
     assert_eq!(entries(panes.running()), ["run-1a"]);
+}
+
+// Given: a lead with its own subagent, lanes with subagents, and a lane whose title is empty
+// When: the tab is on All
+// Then: a lane's run carries where its lane thread is and its title (its id while the title is
+//       empty), and the lead's own run carries none
+#[test]
+fn a_lane_runs_entry_names_the_lane_thread_to_open() {
+    let (mut cache, directory) = fixture();
+    cache
+        .threads
+        .insert("l2".into(), thread_summary("l2", "", Some("t1")));
+    let mut panes = drawn_panes();
+    sync(&mut panes, "t1", &cache, &directory);
+    let lane_of = |run: &str| {
+        panes
+            .running()
+            .iter()
+            .find(|entry| entry.run.as_str() == run)
+            .unwrap_or_else(|| panic!("{run} is a pane"))
+            .lane
+            .clone()
+    };
+    let named = lane_of("lc1").expect("a lane's run has a lane");
+    assert_eq!(
+        (named.project.as_str(), named.title.as_str()),
+        ("p1", "Lane l1")
+    );
+    assert_eq!(lane_of("lc2").map(|lane| lane.title), Some("l2".to_owned()));
+    assert_eq!(lane_of("run-1a"), None);
 }

@@ -802,7 +802,7 @@ async fn an_ended_subscription_read_while_the_snapshot_is_paged_is_read_again_on
             ],
             "the cut of the last subscription, whole, and nothing of the others"
         );
-        assert_eq!(shared.status, "Connected to the core");
+        assert_eq!(shared.status, "Connected");
     }
     gui.actions.send(Action::Shutdown).await.unwrap();
     gui.actor.await.unwrap();
@@ -1074,7 +1074,7 @@ async fn what_is_on_screen_stays_as_it_was_until_the_new_cut_is_complete() {
     {
         let shared = gui.shared.lock().unwrap();
         assert_eq!(shared.projection, projection + 1, "one replacement");
-        assert_eq!(shared.status, "Connected to the core");
+        assert_eq!(shared.status, "Connected");
         assert!(
             shared.cache.composing_preview(&thread, &run).is_none(),
             "a preview of the old cut is not carried into the new one: no text, reasoning or call"

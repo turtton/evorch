@@ -525,14 +525,20 @@ impl Viewer<'_, '_> {
         let actions = execution.take_agent_actions();
         self.effects.extend(pane.map(Effect::OpenRun));
         for action in actions {
-            match action {
-                AgentsAction::OpenLane { project, thread } => {
-                    self.pass
-                        .navigate(Navigation::SelectThread { project, thread });
-                }
-                AgentsAction::RetryLanes => self.subagents.retry_failed(),
-            }
+            self.apply_agents_action(action);
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// What was pressed on the Agents tab: a lane's row or the mark of a lane's pane opens the
+    /// lane thread.
+    pub(super) fn apply_agents_action(&mut self, action: AgentsAction) {
+        match action {
+            AgentsAction::OpenLane { project, thread } => {
+                self.pass
+                    .navigate(Navigation::SelectThread { project, thread });
+            }
+            AgentsAction::RetryLanes => self.subagents.retry_failed(),
         }
     }
 
@@ -917,10 +923,18 @@ pub struct FooterState<'a> {
 }
 
 pub fn footer(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>) {
-    crate::panes::system_footer::with_right_stats(ui, state.stats, |ui| {
-        footer_content(ui, state, effects);
-    });
+    crate::panes::system_footer::with_right_stats(
+        ui,
+        state.stats,
+        effects,
+        |ui, effects| connection_status(ui, &state, effects),
+        |ui, effects| footer_content(ui, &state, effects),
+    );
 }
+
+/// The widest the status text grows before it is cut with an ellipsis; its full text, and the
+/// failure it names, are in its tooltip.
+const STATUS_MAX_WIDTH: f32 = 360.0;
 
 /// One entry of the ⚙ menu: an icon before its name, which is also its accessible name and its
 /// tooltip, and an optional hint at the right.
@@ -1097,53 +1111,84 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
     accessible(&response.response, "Panels");
 }
 
-fn footer_content(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>) {
+/// The connection dot and its status text, for a row laid out right to left (so the text is
+/// added first and the dot ends up before it). The text is cut at [`STATUS_MAX_WIDTH`]; a right
+/// click on it offers Reconnect.
+fn connection_status(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
+    let max_width = ui.available_width().min(STATUS_MAX_WIDTH);
+    let text = muted(state.status).size(FONT_SMALL);
+    let cut = egui::WidgetText::from(text.clone())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_width,
+            egui::TextStyle::Body,
+        )
+        .elided;
+    let status = ui
+        .scope(|ui| {
+            ui.set_max_width(max_width);
+            ui.add(
+                egui::Label::new(text)
+                    .truncate()
+                    .show_tooltip_when_elided(false)
+                    .sense(egui::Sense::click()),
+            )
+        })
+        .inner;
+    accessible(&status, state.status);
+    let hint = state.status_detail.unwrap_or("Right-click to reconnect");
+    let status = if cut {
+        status.on_hover_ui(|ui| {
+            ui.label(state.status);
+            ui.label(hint);
+        })
+    } else {
+        status.on_hover_text(hint)
+    };
+    status.context_menu(|ui| {
+        if ui.button("Reconnect").clicked() {
+            effects.push(Effect::send(Action::Reconnect));
+            ui.close();
+        }
+    });
+    let color = if state.connected {
+        palette().SUCCESS
+    } else {
+        palette().WARNING
+    };
+    status_dot(ui, color);
+}
+
+fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
     ui.horizontal_wrapped(|ui| {
         ui.menu_button("⚙", |ui| {
-            settings_menu(ui, &state, effects);
+            settings_menu(ui, state, effects);
         })
         .response
-        .on_hover_text("Workbench settings");
+        .on_hover_text("Settings");
         let usage = crate::panes::system_footer::usage_label(state.today_cost.clone());
         if ghost_icon_button(ui, icons::CHART_BAR, &usage)
-            .on_hover_text("Token usage statistics")
+            .on_hover_text("Token usage")
             .clicked()
         {
             effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
         }
         super::features::diagnostics::quota::footer(ui, state.quotas);
-        ui.separator();
-        let color = if state.connected {
-            palette().SUCCESS
-        } else {
-            palette().WARNING
-        };
-        status_dot(ui, color).on_hover_text(if state.connected {
-            "Connected to the core"
-        } else {
-            "Not connected. Nothing runs in this window in the core's place."
-        });
-        let status = ui.add(egui::Label::new(muted(state.status).size(FONT_SMALL))
-            .sense(egui::Sense::click()));
-        accessible(&status, state.status);
-        let status = status.on_hover_text(state.status_detail.unwrap_or(
-            "Right-click for Reconnect. Reconnect may start the core within its start budget."
-        ));
-        status.context_menu(|ui| {
-            if ui.button("Reconnect").clicked() {
-                effects.push(Effect::send(Action::Reconnect));
-                ui.close();
-            }
-        });
+        if !state.outcome_unknown.is_empty() || !state.unsupported.is_empty() {
+            ui.separator();
+        }
         if !state.outcome_unknown.is_empty() {
             let text = format!(
                 "{} outcome{} unknown",
                 state.outcome_unknown.len(),
-                if state.outcome_unknown.len() == 1 { "" } else { "s" }
+                if state.outcome_unknown.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             );
-            let mut hover = String::from(
-                "These requests were sent, but their replies were lost. They are not sent again.",
-            );
+            let mut hover = String::from("Sent, but no reply. Not sent again.");
             for request in state.outcome_unknown {
                 hover.push('\n');
                 hover.push_str(request);
@@ -1159,9 +1204,7 @@ fn footer_content(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>
             ui.menu_button(
                 muted(icons::with_icon(icons::INFO, "Unsupported")).size(FONT_SMALL),
                 |ui| {
-                    ui.label(
-                        "Only the operations shown are available here. The database is never opened directly to make up for the rest.",
-                    );
+                    ui.label("Not available with this core.");
                     for (title, note) in state.unsupported {
                         ui.label(format!("{title}: {note}"));
                     }

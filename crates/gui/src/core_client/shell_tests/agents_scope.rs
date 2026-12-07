@@ -385,11 +385,11 @@ impl Screen {
     }
 
     /// The marks of a lane thread's run that the panes of the tab carry: what sits in the tab
-    /// and is named "Lane thread" (the sidebar's lane rows are named so too).
+    /// and is the button named "Open lane: <title>".
     fn lane_marks_in_tab(&self) -> usize {
         let tab = self.rect(TAB);
         self.harness
-            .query_all_by_label("Lane thread")
+            .query_all_by_label_contains("Open lane: ")
             .filter(|mark| tab.contains_rect(mark.rect().shrink(0.5)))
             .count()
     }
@@ -556,6 +556,50 @@ fn a_lane_thread_shows_its_own_subagents_only() {
     screen.harness.get_by_label(&band_label(1, 1));
     assert_eq!(screen.finished_names(1, 1), ["lane worker done"]);
     screen.harness.key_press(egui::Key::Escape);
+}
+
+// Given: All, with a working subagent of Lane Gamma shown as a pane under a lane mark
+// When: the mark is hovered, then pressed
+// Then: its tooltip names the lane, and Gamma's thread is selected with its own subagents
+//       shown (no mark on its own pane)
+#[test]
+fn the_lane_mark_of_a_pane_opens_that_lane_thread() {
+    let mut screen = scope_screen(vec2(1440.0, 2400.0));
+    let world = LANES;
+    screen.settle_agents(&world);
+    assert_eq!(screen.lane_marks_in_tab(), 4);
+    let mark = "Open lane: Lane Gamma";
+
+    let cursor = |screen: &Screen| screen.harness.output().platform_output.cursor_icon;
+    assert_ne!(cursor(&screen), egui::CursorIcon::PointingHand);
+
+    screen.harness.get_by_label(mark).hover();
+    screen.harness.run_steps(3);
+    assert_eq!(
+        cursor(&screen),
+        egui::CursorIcon::PointingHand,
+        "the mark shows it can be pressed"
+    );
+    assert_eq!(
+        screen.harness.get_all_by_label(mark).count(),
+        2,
+        "the button and its tooltip"
+    );
+    screen.harness.run_steps(20);
+    screen.capture("lane-mark-hover");
+
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, mark)
+        .click();
+    screen.harness.run_steps(3);
+    screen.settle_agents(&world);
+    assert_eq!(
+        screen.harness.state().selected.as_ref().map(|t| t.as_str()),
+        Some("thr-ag-c")
+    );
+    assert!(screen.has_pane("gamma worker"));
+    assert_eq!(screen.lane_marks_in_tab(), 0, "its own run carries no mark");
 }
 
 // Given: the lane thread of Delta, whose close stands, and what the lead lists for it
@@ -826,7 +870,7 @@ fn a_pane_heading_is_one_row_even_with_a_long_title() {
                 "{size:?}: {part} is on the menu's row"
             );
         }
-        let mark = row_of("Lane thread").expect("the lane mark is on the row");
+        let mark = row_of("Open lane: Lane Alpha").expect("the lane mark is on the row");
         assert!(tab.contains_rect(mark.shrink(0.5)));
         for how in ["Running", "Waiting", "worker running"] {
             assert!(
@@ -860,7 +904,7 @@ fn a_wide_pane_heading_is_one_row_with_buttons() {
             .query_all_by_label(label)
             .any(|node| (node.rect().center().y - y).abs() < 2.0)
     };
-    assert!(on_row("lane worker") && on_row("worker") && on_row("Lane thread"));
+    assert!(on_row("lane worker") && on_row("worker") && on_row("Open lane: Lane Alpha"));
     assert!(
         !screen
             .harness

@@ -48,8 +48,23 @@ impl Scope {
 pub struct Entry {
     pub run: RunId,
     pub thread: ThreadId,
+    /// The lane thread that owns the run, when it is one seen from the lead that manages it.
+    pub lane: Option<LaneRef>,
+}
+
+impl Entry {
     /// A run of a lane thread, seen from the lead that manages it.
-    pub external: bool,
+    pub const fn external(&self) -> bool {
+        self.lane.is_some()
+    }
+}
+
+/// Where a lane thread is and what it is called: what the mark of a pane needs to open it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneRef {
+    pub project: ProjectId,
+    /// The lane thread's title; its id while that is empty.
+    pub title: String,
 }
 
 /// A subagent under the current root of an open lane, as a row of the list.
@@ -225,7 +240,7 @@ pub fn resolve(
                 let entry = Entry {
                     run: run.id.clone(),
                     thread: selected.clone(),
-                    external: false,
+                    lane: None,
                 };
                 if is_running(run.phase) {
                     out.running.push(entry);
@@ -300,7 +315,10 @@ pub fn resolve(
             let entry = Entry {
                 run: run.id.clone(),
                 thread: (*thread).clone(),
-                external: true,
+                lane: Some(LaneRef {
+                    project: (*project).clone(),
+                    title: lane.clone(),
+                }),
             };
             if is_running(run.phase) {
                 out.running.push(entry);
