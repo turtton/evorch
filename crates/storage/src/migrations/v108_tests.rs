@@ -81,3 +81,54 @@ fn upgrading_a_v107_database_keeps_notices_as_messages_and_undo_restores_v107() 
     assert_eq!(count("SELECT COUNT(*) FROM discord_scan_state"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM discord_notices"), 1);
 }
+
+// Given: a v108 database with a message notice and the notice of a thread, a thread row for an
+//        intake thread, and then that intake thread tombstoned
+// When: a thread row is written or changed for the tombstoned intake, and v108 is undone
+// Then: the fence refuses both writes; the undo drops the notices of threads and keeps the notices
+//       of messages and the source, which are what v107 holds
+#[test]
+fn a_tombstoned_intake_fences_thread_rows_and_the_undo_keeps_only_what_v107_holds() {
+    let db = Connection::open_in_memory().unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    apply_up_to(&db, 108).unwrap();
+    db.execute_batch(
+        "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,floor_message_id)
+           VALUES ('200','thread-a',4,5,1,'900','800');
+         INSERT INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id)
+           VALUES ('discord:n1','200',4,5,'901','general',0,'thread-a');
+         INSERT INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_title,thread_ref)
+           VALUES ('discord:n2','200',4,5,'700','general',0,'thread-a','thread_discovered','700','Title','dref2.x');
+         INSERT INTO discord_threads(channel_id,thread_id,generation,policy,destination_thread_id,state)
+           VALUES ('200','700',4,5,'thread-a','announced');
+         INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('thread-a','family',1);",
+    )
+    .unwrap();
+    assert!(
+        db.execute(
+            "INSERT INTO discord_threads(channel_id,thread_id,generation,policy,destination_thread_id,state)
+               VALUES ('200','701',4,5,'thread-a','announced')",
+            [],
+        )
+        .is_err(),
+        "no thread row is written for a tombstoned intake"
+    );
+    assert!(
+        db.execute(
+            "UPDATE discord_threads SET subscribed=1 WHERE thread_id='700'",
+            [],
+        )
+        .is_err(),
+        "no thread row of a tombstoned intake is changed"
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM discord_threads"), 1);
+
+    db.execute_batch(include_str!("../../undo/undo_v108.sql"))
+        .unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM discord_notices"), 1);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM discord_notices WHERE message_id='901'"),
+        1
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM discord_scan_state"), 1);
+}

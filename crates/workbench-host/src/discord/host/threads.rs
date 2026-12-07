@@ -41,19 +41,27 @@ use crate::discord::adapter::{
 use crate::discord::read::{self, Floor};
 use crate::discord::rest::RestError;
 
-/// REST requests one source may spend on threads in one tick.
+// What a REST request is counted as in the limits below: one HTTP request to Discord, whatever it
+// asks for: the list of active threads, one thread, the message a thread started from, the
+// thread-starter message of a thread, the guild's roles, one member, one page of messages.
+
+/// REST requests the threads of one source may spend in one tick: its list, the judgement of the
+/// threads it announces or follows, and their pages (per source, per tick).
 pub(super) const REQUESTS_PER_TICK: usize = 40;
-/// REST requests every source of a host may spend on threads in one tick.
+/// REST requests the threads of all the sources of a host may spend in one tick, together.
 pub(super) const REQUESTS_PER_TICK_ALL: usize = 80;
 /// New threads one source judges in one tick; the rest wait for the next.
 pub const NEW_THREADS_PER_TICK: usize = 10;
 /// Pages of one subscribed thread read in one tick.
 pub const THREAD_PAGES_PER_TICK: usize = 2;
-/// Threads one source lists in one `sources` answer.
+/// Threads one `sources` answer shows for one source; hidden threads take no place.
 pub const SOURCES_CHILDREN: usize = 25;
-/// Member lookups one explicit call may make.
+/// Member lookups one explicit call may make for one source or thread.
 pub const CALL_LOOKUPS: usize = 50;
-/// REST requests one explicit call may make.
+/// REST requests one explicit call may make for one source (`sources`) or one thread (`overview`,
+/// `messages`, `subscribe`'s judgement; `subscribe` then reads one more page to find its starting
+/// position), and for the pending notices of the threads of one source before they are adopted. A
+/// `sources` call over several parents spends this much for each parent.
 pub const CALL_REQUESTS: usize = 150;
 /// Longest overview, in Unicode scalars.
 pub const OVERVIEW_SCALARS: usize = 200;
