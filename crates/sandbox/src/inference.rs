@@ -20,6 +20,10 @@ pub const SANDBOX_HOME: &str = "/home/sdk";
 pub const SANDBOX_TMP: &str = "/tmp";
 pub const SANDBOX_WORK: &str = "/work";
 pub const SANDBOX_CONFIG_DIR: &str = "/session/config";
+/// Where a dedicated profile's credential store is mounted (live launches only). It is a
+/// directory of its own, never inside [`SANDBOX_CONFIG_DIR`]: the run's transcript area and the
+/// authentication surface are different mounts.
+pub const SANDBOX_AUTH_DIR: &str = "/session/auth";
 pub const SANDBOX_RELAY_SOCKET: &str = "/run/evorch/egress.sock";
 
 /// What the inference child is allowed to see.
@@ -31,6 +35,9 @@ pub struct InferenceSandbox {
     config_dir: PathBuf,
     relay_socket: PathBuf,
     extra_ro_files: Vec<(PathBuf, PathBuf)>,
+    /// The dedicated profile's credential store, writable (the official CLI refreshes the
+    /// token in place). `None` for an offline launch.
+    auth_dir: Option<PathBuf>,
 }
 
 impl InferenceSandbox {
@@ -119,7 +126,37 @@ impl InferenceSandbox {
             config_dir,
             relay_socket,
             extra_ro_files: Vec::new(),
+            auth_dir: None,
         })
+    }
+
+    /// Makes a dedicated profile's credential store visible read-write at
+    /// [`SANDBOX_AUTH_DIR`]. It is the only authentication surface of a live launch and must
+    /// be a directory of its own: the same as, inside of or holding the run's transcript
+    /// directory is refused, so a credential file never travels with a run's copy.
+    ///
+    /// # Errors
+    /// The path is not an absolute existing directory, or it overlaps the transcript directory.
+    pub fn with_auth_dir(mut self, dir: PathBuf) -> Result<Self, SandboxError> {
+        let invalid = |detail: String| SandboxError::InvalidSpec { detail };
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err(invalid(format!(
+                "認証ディレクトリは存在する絶対パスのディレクトリでなければなりません: {}",
+                dir.display()
+            )));
+        }
+        let (auth, config) = (
+            std::fs::canonicalize(&dir).map_err(|error| invalid(error.to_string()))?,
+            std::fs::canonicalize(&self.config_dir).map_err(|error| invalid(error.to_string()))?,
+        );
+        if auth.starts_with(&config) || config.starts_with(&auth) {
+            return Err(invalid(format!(
+                "認証ディレクトリが run の transcript 領域と重なっています: {}",
+                dir.display()
+            )));
+        }
+        self.auth_dir = Some(auth);
+        Ok(self)
     }
 
     /// Makes one more host file visible read-only (for example a test CA file).
@@ -188,6 +225,9 @@ impl InferenceSandbox {
             &self.config_dir.to_string_lossy(),
             Some(SANDBOX_CONFIG_DIR),
         );
+        if let Some(auth) = &self.auth_dir {
+            push("--bind", &auth.to_string_lossy(), Some(SANDBOX_AUTH_DIR));
+        }
         push(
             "--bind",
             &self.relay_socket.to_string_lossy(),
@@ -275,6 +315,47 @@ mod tests {
             argv.windows(2)
                 .any(|w| w[0] == "--tmpfs" && w[1] == SANDBOX_WORK)
         );
+    }
+
+    #[test]
+    fn the_auth_dir_is_a_mount_of_its_own_and_never_overlaps_the_transcript_area() {
+        let (dir, sandbox) = fixture();
+        let auth = dir.path().join("auth");
+        std::fs::create_dir_all(&auth).unwrap();
+        let mounted = sandbox.clone().with_auth_dir(auth.clone()).unwrap();
+        let argv = mounted.argv(Path::new("/runtime/node"), &[]);
+        let auth_host = std::fs::canonicalize(&auth).unwrap();
+        assert!(argv.windows(3).any(|w| {
+            w[0] == "--bind" && Path::new(&w[1]) == auth_host && w[2] == SANDBOX_AUTH_DIR
+        }));
+        assert!(
+            !SANDBOX_AUTH_DIR.starts_with(SANDBOX_CONFIG_DIR)
+                && !SANDBOX_CONFIG_DIR.starts_with(SANDBOX_AUTH_DIR)
+        );
+        // Without the call no credential mount exists.
+        assert!(
+            !sandbox
+                .argv(Path::new("/runtime/node"), &[])
+                .iter()
+                .any(|a| a == SANDBOX_AUTH_DIR)
+        );
+
+        let inside = dir.path().join("config").join("auth");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert!(sandbox.clone().with_auth_dir(inside).is_err());
+        assert!(
+            sandbox
+                .clone()
+                .with_auth_dir(dir.path().to_path_buf())
+                .is_err()
+        );
+        assert!(
+            sandbox
+                .clone()
+                .with_auth_dir(dir.path().join("config"))
+                .is_err()
+        );
+        assert!(sandbox.with_auth_dir(PathBuf::from("relative")).is_err());
     }
 
     #[test]

@@ -105,6 +105,34 @@ pub struct CliLaunch {
     pub library_path: String,
 }
 
+/// How the Claude Code child authenticates. A closed set of two: a launch is exactly one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuthStart {
+    /// The dummy credential of the offline loopback mock (it travels in the child's environment).
+    OfflineDummy,
+    /// A dedicated profile's credential store at `dir` in the sandbox. No token is carried by
+    /// this frame; the child reads the store itself.
+    Profile { dir: String },
+}
+
+/// What the CLI reports about the signed-in account: its own strings, bounded by the bridge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct AccountReport {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub organization: Option<String>,
+    #[serde(default, rename = "subscriptionType")]
+    pub subscription_type: Option<String>,
+    #[serde(default, rename = "tokenSource")]
+    pub token_source: Option<String>,
+    #[serde(default, rename = "apiKeySource")]
+    pub api_key_source: Option<String>,
+    #[serde(default, rename = "apiProvider")]
+    pub api_provider: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StartFrame {
     pub protocol: u32,
@@ -128,6 +156,7 @@ pub struct StartFrame {
     /// tool catalog. Only a resume may say `false`: a new session has nothing saved.
     pub system_snapshot: bool,
     pub cli: CliLaunch,
+    pub auth: AuthStart,
     pub cwd: String,
     pub config_dir: String,
     pub home: String,
@@ -221,6 +250,9 @@ pub enum BridgeFrame {
         /// The MCP tool timeout the SDK was configured with.
         mcp_timeout_ms: u64,
         mcp_servers: Vec<McpServerStatus>,
+        /// The account the CLI is signed in as, from its local state.
+        #[serde(default)]
+        account: AccountReport,
     },
     SessionInit {
         session_id: String,

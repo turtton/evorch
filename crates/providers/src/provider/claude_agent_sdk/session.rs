@@ -17,10 +17,10 @@ use std::{
 
 use sandbox::{
     ChildKind, SpawnLedger,
-    egress::{Connector, EgressPolicy, EgressRelay},
+    egress::{Connector, EgressPolicy, EgressRelay, global_only_connector},
     inference::{
-        InferenceSandbox, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET, SANDBOX_TMP,
-        SANDBOX_WORK,
+        InferenceSandbox, SANDBOX_AUTH_DIR, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET,
+        SANDBOX_TMP, SANDBOX_WORK,
     },
     owned::{OwnedChild, OwnedGroup},
 };
@@ -34,11 +34,12 @@ mod tree;
 pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
 
 use super::{
+    auth::{AuthRefusal, Endpoints, LiveProfile},
     bundle::{BridgeBundle, BundleError},
     protocol::{
-        BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, InputKind, Isolation,
-        McpServerStatus, PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode,
-        encode_stream, input_frames, tool_result_frames,
+        AuthStart, BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, InputKind,
+        Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent,
+        encode, encode_stream, input_frames, tool_result_frames,
     },
 };
 
@@ -52,6 +53,8 @@ const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
 pub enum BridgeError {
     #[error(transparent)]
     Bundle(#[from] BundleError),
+    #[error("the live launch is refused before anything is sent: {0}")]
+    Auth(#[from] AuthRefusal),
     #[error("inference sandbox refused to start: {0}")]
     Sandbox(#[from] sandbox::SandboxError),
     #[error("cannot start the bridge: {0}")]
@@ -107,6 +110,85 @@ impl LoopbackUpstream {
     }
 }
 
+/// The two launch configurations, exclusive: the offline one (dummy credential, loopback
+/// mock) and the live one (dedicated profile, official destinations). A value is one of them,
+/// so no launch can carry both a dummy credential and a profile, or the mock CA and the
+/// official hosts.
+#[derive(Clone)]
+pub enum AuthLaunch {
+    Offline(LoopbackUpstream),
+    Live(LiveProfile),
+}
+
+impl AuthLaunch {
+    pub const fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+
+    /// The destinations the egress relay allows for this launch.
+    pub fn egress_policy(&self) -> EgressPolicy {
+        match self {
+            Self::Offline(_) => EgressPolicy::anthropic_inference(),
+            Self::Live(_) => EgressPolicy::anthropic_live(),
+        }
+    }
+
+    fn connector(&self) -> Connector {
+        match self {
+            Self::Offline(upstream) => upstream.connector(),
+            Self::Live(profile) => match &profile.endpoints {
+                Endpoints::Official => global_only_connector(),
+                #[cfg(feature = "live-test-endpoints")]
+                Endpoints::Redirected(upstream) => upstream.connector(),
+            },
+        }
+    }
+
+    /// The CA file the child is told to trust in addition to the public roots: only the
+    /// loopback mock has one. The official live launch has none.
+    fn ca_file(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Offline(upstream) => Some(&upstream.ca_file),
+            Self::Live(profile) => match &profile.endpoints {
+                Endpoints::Official => None,
+                #[cfg(feature = "live-test-endpoints")]
+                Endpoints::Redirected(upstream) => Some(&upstream.ca_file),
+            },
+        }
+    }
+
+    fn auth_start(&self) -> AuthStart {
+        match self {
+            Self::Offline(_) => AuthStart::OfflineDummy,
+            Self::Live(_) => AuthStart::Profile {
+                dir: SANDBOX_AUTH_DIR.to_owned(),
+            },
+        }
+    }
+
+    /// The whole environment of the bridge process. No HOME or passwd entry exists in the
+    /// namespace, and Node needs a home directory. Only the offline launch carries a
+    /// credential (the dummy one); a live launch carries none: the child reads the profile's
+    /// store itself, and no token ever travels in the environment, argv or a frame.
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
+            ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ];
+        if self.ca_file().is_some() {
+            env.push(("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()));
+        }
+        if !self.is_live() {
+            env.push((
+                "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                "offline-dummy".to_owned(),
+            ));
+        }
+        env
+    }
+}
+
 #[derive(Clone)]
 pub struct BridgeConfig {
     pub bundle: BridgeBundle,
@@ -130,9 +212,9 @@ pub struct BridgeConfig {
     /// Where the transcript copy lives. `None` keeps it inside `work_dir`; a run that
     /// can be resumed keeps it in its own persistent directory instead.
     pub config_dir: Option<PathBuf>,
-    /// Where the child's only permitted destination, `api.anthropic.com:443`,
-    /// is really connected.
-    pub upstream: LoopbackUpstream,
+    /// How the child authenticates and where it is allowed to go. Exactly one of the two
+    /// launch configurations; there is no value that is both.
+    pub launch: AuthLaunch,
     /// The core-owned ledger: the sandbox probe and the bridge are both registered in it.
     pub ledger: SpawnLedger,
     /// An explicit bubblewrap executable. `None` locates one the usual way; either
@@ -153,6 +235,48 @@ impl BridgeConfig {
         ledger: SpawnLedger,
         upstream: LoopbackUpstream,
     ) -> Self {
+        Self::with_launch(
+            bundle,
+            work_dir,
+            model,
+            system_prompt,
+            catalog,
+            ledger,
+            AuthLaunch::Offline(upstream),
+        )
+    }
+
+    /// A live launch: the dedicated profile's credential store and the official destinations.
+    /// No dummy credential and no mock CA exist on this path.
+    pub fn live(
+        bundle: BridgeBundle,
+        work_dir: PathBuf,
+        model: String,
+        system_prompt: String,
+        catalog: Vec<CatalogTool>,
+        ledger: SpawnLedger,
+        profile: LiveProfile,
+    ) -> Self {
+        Self::with_launch(
+            bundle,
+            work_dir,
+            model,
+            system_prompt,
+            catalog,
+            ledger,
+            AuthLaunch::Live(profile),
+        )
+    }
+
+    fn with_launch(
+        bundle: BridgeBundle,
+        work_dir: PathBuf,
+        model: String,
+        system_prompt: String,
+        catalog: Vec<CatalogTool>,
+        ledger: SpawnLedger,
+        launch: AuthLaunch,
+    ) -> Self {
         Self {
             bundle,
             work_dir,
@@ -166,7 +290,7 @@ impl BridgeConfig {
             resume: false,
             system_snapshot: true,
             config_dir: None,
-            upstream,
+            launch,
             ledger,
             bwrap_program: None,
             startup_timeout: Duration::from_secs(60),
@@ -257,10 +381,15 @@ impl BridgeSession {
         for dir in [&config_dir, &relay_dir] {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
         }
+        // Before the relay, the sandbox or any process exists: a profile that cannot be used
+        // refuses the run here, and the run's directory gets its account projection.
+        if let AuthLaunch::Live(profile) = &config.launch {
+            profile.prepare(&config_dir)?;
+        }
         let relay = EgressRelay::start(
             relay_dir.join("e.sock"),
-            EgressPolicy::anthropic_inference(),
-            config.upstream.connector(),
+            config.launch.egress_policy(),
+            config.launch.connector(),
         )
         .map_err(BridgeError::Spawn)?;
 
@@ -294,22 +423,13 @@ impl BridgeSession {
         .await
         .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
 
-        // The dummy credential stands in until the authentication surface is approved.
-        // No HOME or passwd entry exists in the namespace, and Node needs a home directory.
-        let env = vec![
-            ("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()),
-            ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
-            ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
-            ("LANG".to_owned(), "C.UTF-8".to_owned()),
-            (
-                "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
-                "offline-dummy".to_owned(),
-            ),
-        ];
-        sandbox = sandbox.with_ro_file(
-            config.upstream.ca_file.clone(),
-            PathBuf::from(SANDBOX_CA_FILE),
-        )?;
+        let env = config.launch.child_env();
+        if let Some(ca) = config.launch.ca_file() {
+            sandbox = sandbox.with_ro_file(ca.to_path_buf(), PathBuf::from(SANDBOX_CA_FILE))?;
+        }
+        if let AuthLaunch::Live(profile) = &config.launch {
+            sandbox = sandbox.with_auth_dir(profile.dir().to_path_buf())?;
+        }
         let mut command = sandbox.command(
             bundle.node(),
             &[bundle.entry().to_string_lossy().into_owned()],
@@ -335,11 +455,17 @@ impl BridgeSession {
         };
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let tail = Arc::clone(&stderr_tail);
+        // A live child's stderr can carry credentials or account data: it is drained and
+        // dropped, never kept, so no error, log or diagnostic can hold it.
+        let keep_stderr = !config.launch.is_live();
         let stderr_task = tokio::spawn(async move {
             let mut chunk = [0u8; 1024];
             while let Ok(read) = stderr.read(&mut chunk).await {
                 if read == 0 {
                     break;
+                }
+                if !keep_stderr {
+                    continue;
                 }
                 if let Ok(mut tail) = tail.lock() {
                     tail.extend_from_slice(&chunk[..read]);
@@ -464,6 +590,7 @@ impl BridgeSession {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),
             },
+            auth: config.launch.auth_start(),
             cwd: SANDBOX_WORK.to_owned(),
             config_dir: SANDBOX_CONFIG_DIR.to_owned(),
             home: SANDBOX_HOME.to_owned(),
@@ -479,9 +606,15 @@ impl BridgeSession {
                 cli_pid,
                 mcp_timeout_ms,
                 mcp_servers,
+                account,
                 ..
             } => {
                 verify_effective_catalog(&config.catalog, &mcp_servers)?;
+                // The account and the kind of sign-in are matched before the host can hand
+                // the session any input: a refusal here has sent nothing.
+                if let AuthLaunch::Live(profile) = &config.launch {
+                    profile.verify(&account)?;
+                }
                 self.ready = ReadyInfo {
                     cli_pid,
                     mcp_timeout_ms,

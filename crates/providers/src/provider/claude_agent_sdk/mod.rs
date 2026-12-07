@@ -3,6 +3,7 @@
 //! the provider client that serves a run's inference from it. Only an explicit
 //! offline configuration reaches it: the upstream is a loopback mock.
 
+mod auth;
 mod bundle;
 mod client;
 mod convert;
@@ -14,6 +15,7 @@ mod protocol;
 mod session;
 mod store;
 
+pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 pub use bundle::{BridgeBundle, BundleError};
 pub use client::{ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings};
 pub use hub::{
@@ -26,13 +28,13 @@ pub use limits::{
     effort_levels, output_upper,
 };
 pub use protocol::{
-    BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation, MAX_FRAME_BYTES, McpServerStatus,
-    PROTOCOL_VERSION, ProtocolError, ToolContent,
+    AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation, MAX_FRAME_BYTES,
+    McpServerStatus, PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
 pub use session::{
-    BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS, LinuxProc,
-    LoopbackUpstream, ProcId, ProcSource, ProcStat, RETIRE_DEADLINE, ReadyInfo, RetireError,
-    Retired, StartupTimings, TreeWatch,
+    AuthLaunch, BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
+    LinuxProc, LoopbackUpstream, ProcId, ProcSource, ProcStat, RETIRE_DEADLINE, ReadyInfo,
+    RetireError, Retired, StartupTimings, TreeWatch,
 };
 
 /// The digest of the effective tool catalog a session is started with (the tools, in order, as
