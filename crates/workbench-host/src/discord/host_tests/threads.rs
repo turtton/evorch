@@ -1499,3 +1499,131 @@ async fn a_title_and_a_role_name_are_made_safe_before_they_are_kept() {
     assert_eq!(found[0].creator_role.as_deref(), Some("Mod erator <b>"));
     assert_eq!(found[1].title.as_deref().unwrap().chars().count(), 100);
 }
+
+// Given: a thread whose messages come from an ordinary, an ignored and a blocked author
+// When: the agent reads its messages before and after subscribing, and the thread is
+//       subscribed to while those authors speak
+// Then: a blocked author is never shown or announced, an ignored one is shown and never announced,
+//       only a subscribed thread's messages carry references, and a reference of an earlier
+//       subscription names a count that is no longer current
+#[tokio::test]
+async fn a_threads_messages_follow_the_visibility_of_their_authors_and_their_refs_the_subscription()
+{
+    let rules = Rules {
+        users: vec![
+            ("8", DiscordVisibility::Ignore, None),
+            ("9", DiscordVisibility::Blocked, None),
+        ],
+        roles: vec![],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    for user in ["5", "6", "8", "9"] {
+        w.member("100", user, &[], false);
+    }
+    w.baseline().await;
+    w.add_thread(thread_object(
+        "700901",
+        "100",
+        "200",
+        11,
+        "5",
+        "Open talk",
+        NEW,
+        false,
+    ));
+    w.tick().await;
+    let caller = w.rig.caller();
+    let thread_ref = w.discoveries()[0].thread_ref.clone().unwrap();
+    for (id, author, text) in [
+        (700_902, "6", "ORDINARY-BODY"),
+        (700_903, "8", "IGNORED-BODY"),
+        (700_904, "9", "BLOCKED-BODY"),
+    ] {
+        w.say("700901", id, author, text, json!({}));
+    }
+
+    let before = json_of(
+        w.rig
+            .host
+            .read_thread_messages(&caller, &thread_ref, None, None)
+            .await,
+    );
+    let wire = before.to_string();
+    assert!(wire.contains("ORDINARY-BODY") && wire.contains("IGNORED-BODY"));
+    assert!(!wire.contains("BLOCKED-BODY"), "{wire}");
+    assert!(
+        !wire.contains("message_ref"),
+        "an unsubscribed thread's messages have no reference: {wire}"
+    );
+
+    json_of(w.rig.host.subscribe(&caller, &thread_ref, true).await);
+    for (id, author, text) in [
+        (700_905, "6", "LATER-ORDINARY"),
+        (700_906, "8", "LATER-IGNORED"),
+        (700_907, "9", "LATER-BLOCKED"),
+    ] {
+        w.say("700901", id, author, text, json!({}));
+    }
+    w.tick().await;
+    let announced: Vec<String> = w
+        .notices()
+        .into_iter()
+        .filter(|n| n.kind == DiscordNoticeKind::Message)
+        .map(|n| n.message_id)
+        .collect();
+    assert_eq!(
+        announced,
+        ["700905"],
+        "neither the ignored nor the blocked author"
+    );
+
+    let after = json_of(
+        w.rig
+            .host
+            .read_thread_messages(&caller, &thread_ref, None, None)
+            .await,
+    );
+    let wire = after.to_string();
+    assert!(wire.contains("LATER-ORDINARY") && wire.contains("LATER-IGNORED"));
+    assert!(!wire.contains("BLOCKED-BODY") && !wire.contains("LATER-BLOCKED"));
+    let refs: Vec<String> = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["message_ref"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(refs.len(), 4, "{after}");
+    let live = w.rig.host.live().remove(0);
+    let epochs = live.epochs();
+    let held = w
+        .rig
+        .host
+        .refs()
+        .open_in_thread(
+            &refs[0],
+            config::RefKind::ThreadMessage,
+            &live.binding,
+            &epochs,
+        )
+        .expect("a live reference of the thread");
+    assert!(
+        held.open(config::RefKind::ThreadMessage, &live.binding, &epochs)
+            .is_err(),
+        "a thread reference is no reference of a parent message"
+    );
+    let first_count = held
+        .open_in_thread(config::RefKind::ThreadMessage, &live.binding, &epochs)
+        .unwrap()
+        .subscription;
+    json_of(w.rig.host.subscribe(&caller, &thread_ref, false).await);
+    json_of(w.rig.host.subscribe(&caller, &thread_ref, true).await);
+    let current: i64 = w
+        .rig
+        .count("SELECT subscription FROM discord_threads WHERE thread_id='700901'");
+    assert!(
+        i64::try_from(first_count).unwrap() < current,
+        "the reference names {first_count}, the subscription is {current}"
+    );
+    assert_eq!(w.writes().await, 0);
+}

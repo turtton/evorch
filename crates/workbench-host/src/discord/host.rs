@@ -174,7 +174,7 @@ pub struct Live {
 }
 
 impl Live {
-    fn epochs(&self) -> DiscordEpochs {
+    pub(super) fn epochs(&self) -> DiscordEpochs {
         DiscordEpochs {
             generation: self.resolved.generation,
             policy: self.resolved.policy,
