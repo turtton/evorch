@@ -34,12 +34,12 @@ mod tree;
 pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
 
 use super::{
-    auth::{AuthRefusal, Endpoints, LiveProfile},
+    auth::{AuthRefusal, Endpoints, LiveProfile, StoreIdentity},
     bundle::{BridgeBundle, BundleError},
     protocol::{
-        AuthStart, BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, InputKind,
-        Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent,
-        encode, encode_stream, input_frames, tool_result_frames,
+        AccountProof, AccountReport, AuthStart, BridgeFrame, CatalogTool, CliLaunch, FrameReader,
+        HostFrame, InputKind, Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError,
+        StartFrame, ToolContent, encode, encode_stream, input_frames, tool_result_frames,
     },
 };
 
@@ -157,12 +157,14 @@ impl AuthLaunch {
         }
     }
 
-    fn auth_start(&self) -> AuthStart {
-        match self {
-            Self::Offline(_) => AuthStart::OfflineDummy,
-            Self::Live(_) => AuthStart::Profile {
+    fn auth_start(&self, store: Option<&StoreIdentity>) -> AuthStart {
+        match (self, store) {
+            (Self::Live(_), Some(store)) => AuthStart::Profile {
                 dir: SANDBOX_AUTH_DIR.to_owned(),
+                dev: store.dev.to_string(),
+                ino: store.ino.to_string(),
             },
+            _ => AuthStart::OfflineDummy,
         }
     }
 
@@ -314,6 +316,10 @@ pub struct ReadyInfo {
     pub cli_pid: Option<u32>,
     pub mcp_timeout_ms: u64,
     pub mcp_servers: Vec<McpServerStatus>,
+    /// What the CLI reported about its account when it became ready.
+    pub account: AccountReport,
+    /// What the service showed about the credential (a live launch only).
+    pub proof: Option<AccountProof>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,10 +388,11 @@ impl BridgeSession {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
         }
         // Before the relay, the sandbox or any process exists: a profile that cannot be used
-        // refuses the run here, and the run's directory gets its account projection.
-        if let AuthLaunch::Live(profile) = &config.launch {
-            profile.prepare(&config_dir)?;
-        }
+        // refuses the run here, and the run's old account record is removed.
+        let store = match &config.launch {
+            AuthLaunch::Live(profile) => Some(profile.prepare(&config_dir)?),
+            AuthLaunch::Offline(_) => None,
+        };
         let relay = EgressRelay::start(
             relay_dir.join("e.sock"),
             config.launch.egress_policy(),
@@ -501,6 +508,8 @@ impl BridgeSession {
                 cli_pid: None,
                 mcp_timeout_ms: 0,
                 mcp_servers: Vec::new(),
+                account: AccountReport::default(),
+                proof: None,
             },
             timings: StartupTimings {
                 bundle_verify,
@@ -514,13 +523,20 @@ impl BridgeSession {
             stopped: false,
             retired: None,
         };
-        match session.handshake(&config, launch_started).await {
+        match session
+            .handshake(&config, launch_started, store.as_ref())
+            .await
+        {
             Ok(()) => {
                 session.pin_tree();
                 Ok(session)
             }
             Err(error) => {
-                let _ = session.child.kill_and_wait().await;
+                // A refusal is reported even when the guard could not confirm the stop; the
+                // failed stop is not hidden.
+                if let Err(stop) = session.child.kill_and_wait().await {
+                    tracing::warn!(%stop, "the guard could not confirm the stop of a refused bridge launch");
+                }
                 Err(error)
             }
         }
@@ -530,6 +546,7 @@ impl BridgeSession {
         &mut self,
         config: &BridgeConfig,
         launch_started: Instant,
+        store: Option<&StoreIdentity>,
     ) -> Result<(), BridgeError> {
         let deadline = config.startup_timeout;
         let hello = tokio::time::timeout(deadline, self.read_frame())
@@ -590,7 +607,7 @@ impl BridgeSession {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),
             },
-            auth: config.launch.auth_start(),
+            auth: config.launch.auth_start(store),
             cwd: SANDBOX_WORK.to_owned(),
             config_dir: SANDBOX_CONFIG_DIR.to_owned(),
             home: SANDBOX_HOME.to_owned(),
@@ -607,22 +624,28 @@ impl BridgeSession {
                 mcp_timeout_ms,
                 mcp_servers,
                 account,
+                proof,
                 ..
             } => {
                 verify_effective_catalog(&config.catalog, &mcp_servers)?;
                 // The account and the kind of sign-in are matched before the host can hand
                 // the session any input: a refusal here has sent nothing.
                 if let AuthLaunch::Live(profile) = &config.launch {
-                    profile.verify(&account)?;
+                    profile.verify(&account, proof.as_ref())?;
                 }
                 self.ready = ReadyInfo {
                     cli_pid,
                     mcp_timeout_ms,
                     mcp_servers,
+                    account,
+                    proof,
                 };
                 self.timings.start_to_ready = start_sent.elapsed();
                 self.timings.launch_to_ready = launch_started.elapsed();
                 Ok(())
+            }
+            BridgeFrame::Fatal { code, .. } if code == "auth_store_changed" => {
+                Err(AuthRefusal::StoreChanged.into())
             }
             BridgeFrame::Fatal { code, message, .. } => Err(BridgeError::Fatal { code, message }),
             other => Err(BridgeError::Startup(format!(

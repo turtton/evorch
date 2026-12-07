@@ -94,6 +94,11 @@ jobs:
         run: |
           scripts/tests/test_check_workbench_boundaries.sh
           scripts/check-workbench-boundaries.sh
+      # ADR 0048 stage 1C: the test-only redirect of the live SDK launch is in no product build.
+      - name: Live test endpoints absent from product builds
+        run: |
+          scripts/check-live-endpoints-absent.sh --self-test
+          scripts/check-live-endpoints-absent.sh
       - name: GUI English literals
         run: |
           scripts/tests/test_check_gui_english.sh
@@ -512,7 +517,7 @@ jobs:
         with:
           # strace: the process-guard lifecycle cells need it, and they run in
           # the support and runtime groups.
-          packages: mold ripgrep cmake clang libclang-dev ninja-build perl git${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' strace' || '' }}${{ matrix.group == 'runtime' && ' bubblewrap' || '' }}
+          packages: mold ripgrep cmake clang libclang-dev ninja-build perl git${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' strace' || '' }}${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' bubblewrap' || '' }}
       # `evorch-renderer` links CEF, so a group that builds it (matrix.cef) runs
       # setup-cef. Without `runtime-path: full` it only links libcef.so: no test of
       # the group starts CEF, so only a libcef.so link goes on the loader path.
@@ -617,11 +622,19 @@ jobs:
       # The Claude Agent SDK backend tests (ADR 0048) run the pinned bridge bundle, a
       # Nix output (the bundle is trusted only from the Nix store). They never skip: a
       # runtime shard without the bundle fails with how to build it.
+      # The support group holds the live-profile launch test (stage 1C), which runs the same
+      # bundle inside the product bubblewrap boundary: it needs the bundle and unprivileged
+      # user namespaces here too.
+      - name: Allow unprivileged user namespaces for the bridge sandbox
+        if: matrix.group == 'support'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          command -v bwrap
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
-        if: matrix.group == 'runtime'
+        if: matrix.group == 'runtime' || matrix.group == 'support'
       - name: Build the pinned Claude Agent SDK bridge bundle
         id: sdk-bridge
-        if: matrix.group == 'runtime'
+        if: matrix.group == 'runtime' || matrix.group == 'support'
         timeout-minutes: 30
         run: |
           nix build -L .#claude-agent-sdk-bridge --out-link "$RUNNER_TEMP/claude-agent-sdk-bridge"

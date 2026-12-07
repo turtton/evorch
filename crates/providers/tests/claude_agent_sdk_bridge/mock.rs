@@ -80,10 +80,23 @@ struct OAuth {
     refresh: String,
     delay_ms: u64,
     fail_refresh: bool,
+    /// The token endpoint answers 503 (a transient failure, not a refusal of the token).
+    transient_failure: bool,
+    /// The access token the service issued first is past its lifetime: lookups and Messages
+    /// with it are refused until a refresh issued a new one.
+    access_expired: bool,
+    /// Refresh requests that arrived, whatever the answer.
+    refresh_posts: u64,
     grants: u64,
     refused_refresh_tokens: u64,
     unauthorized_messages: u64,
     issued: Vec<String>,
+    /// What `GET /api/oauth/profile` answers for the credential family (it survives rotation).
+    profile: Option<Value>,
+    /// The bearer of every profile lookup, in arrival order.
+    profile_bearers: Vec<Option<String>>,
+    /// Messages are refused (401) although the credential still passes the profile lookup.
+    messages_revoked: bool,
 }
 
 /// What the token endpoint did.
@@ -234,6 +247,36 @@ impl Mock {
         });
     }
 
+    /// Sets the profile the service holds for this credential family: what a lookup with the
+    /// valid access token answers, whatever the files on the user's disk say.
+    pub fn oauth_profile(&self, profile: Value) {
+        self.state.lock().unwrap().oauth.as_mut().unwrap().profile = Some(profile);
+    }
+
+    /// From now on every Messages request is answered 401, while the profile lookup still
+    /// accepts the credential: a token revoked after the account was shown.
+    pub fn oauth_revoke_messages(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .messages_revoked = true;
+    }
+
+    /// The bearer of every `GET /api/oauth/profile`, in arrival order.
+    pub fn profile_bearers(&self) -> Vec<Option<String>> {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_ref()
+            .unwrap()
+            .profile_bearers
+            .clone()
+    }
+
     /// Every grant waits this long before it answers.
     pub fn oauth_delay(&self, milliseconds: u64) {
         self.state.lock().unwrap().oauth.as_mut().unwrap().delay_ms = milliseconds;
@@ -248,6 +291,50 @@ impl Mock {
             .as_mut()
             .unwrap()
             .fail_refresh = true;
+    }
+
+    /// From now on the token endpoint answers 503 without looking at the token.
+    pub fn oauth_transient_failure(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .transient_failure = true;
+    }
+
+    /// The service's access token is past its lifetime (see [`Mock::enable_oauth`]).
+    pub fn oauth_access_expired(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .access_expired = true;
+    }
+
+    /// The token endpoint is available again.
+    pub fn oauth_recover(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .transient_failure = false;
+    }
+
+    /// Refresh requests that reached the token endpoint, whatever the answer.
+    pub fn refresh_posts(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_ref()
+            .unwrap()
+            .refresh_posts
     }
 
     pub fn oauth_stats(&self) -> OAuthStats {
@@ -399,6 +486,24 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .unwrap()
             .seen
             .push((host, request_line.clone()));
+        if request_line.starts_with("GET ") && path.split('?').next() == Some("/api/oauth/profile")
+        {
+            let bearer = header_value(&head, "authorization")
+                .map(|v| v.trim_start_matches("Bearer ").to_owned());
+            let answer = {
+                let mut state = state.lock().unwrap();
+                state.oauth.as_mut().and_then(|oauth| {
+                    oauth.profile_bearers.push(bearer.clone());
+                    let valid =
+                        !oauth.access_expired && bearer.as_deref() == Some(oauth.access.as_str());
+                    oauth.profile.clone().filter(|_| valid)
+                })
+            };
+            return match answer {
+                Some(profile) => respond_json(&mut stream, "200 OK", &profile.to_string()).await,
+                None => respond_json(&mut stream, "401 Unauthorized", "{}").await,
+            };
+        }
         if request_line.starts_with("POST ")
             && path
                 .split('?')
@@ -415,6 +520,21 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
+            let transient = {
+                let mut state = state.lock().unwrap();
+                state.oauth.as_mut().is_some_and(|oauth| {
+                    oauth.refresh_posts += 1;
+                    oauth.transient_failure
+                })
+            };
+            if transient {
+                return respond_json(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    r#"{"error":"overloaded"}"#,
+                )
+                .await;
+            }
             let granted = {
                 let mut state = state.lock().unwrap();
                 match state.oauth.as_mut() {
@@ -422,6 +542,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                         if !oauth.fail_refresh
                             && sent["refresh_token"].as_str() == Some(oauth.refresh.as_str()) =>
                     {
+                        oauth.access_expired = false;
                         oauth.access = synthetic_secret("access");
                         oauth.refresh = synthetic_secret("refresh");
                         oauth.grants += 1;
@@ -469,7 +590,11 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let mut state = state.lock().unwrap();
         let bearer = state.bearers[ordinal - 1].clone();
         match state.oauth.as_mut() {
-            Some(oauth) if bearer.as_deref() != Some(oauth.access.as_str()) => {
+            Some(oauth)
+                if oauth.messages_revoked
+                    || oauth.access_expired
+                    || bearer.as_deref() != Some(oauth.access.as_str()) =>
+            {
                 oauth.unauthorized_messages += 1;
                 false
             }

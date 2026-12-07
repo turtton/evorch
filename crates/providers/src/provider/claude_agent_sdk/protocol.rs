@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// replayed of a turn input that has an image; 6 = `system_snapshot` in `start`;
 /// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -113,7 +113,28 @@ pub enum AuthStart {
     OfflineDummy,
     /// A dedicated profile's credential store at `dir` in the sandbox. No token is carried by
     /// this frame; the child reads the store itself.
-    Profile { dir: String },
+    Profile {
+        dir: String,
+        /// The device and inode (decimal) of the credential store the host checked: the bridge
+        /// refuses to start the CLI when what is mounted at `dir` is another object.
+        dev: String,
+        ino: String,
+    },
+}
+
+/// What the service said about the credential the CLI will send, as the CLI recorded it from
+/// its own `GET /api/oauth/profile` of this launch. The bridge reports it only when that
+/// record was written after the bridge started.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AccountProof {
+    pub account_uuid: String,
+    pub organization_uuid: String,
+    /// `None` when the service did not say.
+    #[serde(default)]
+    pub has_extra_usage_enabled: Option<bool>,
+    #[serde(default)]
+    pub billing_type: Option<String>,
+    pub fetched_at_ms: u64,
 }
 
 /// What the CLI reports about the signed-in account: its own strings, bounded by the bridge.
@@ -253,6 +274,9 @@ pub enum BridgeFrame {
         /// The account the CLI is signed in as, from its local state.
         #[serde(default)]
         account: AccountReport,
+        /// The service's own answer for the credential, when the CLI obtained one.
+        #[serde(default)]
+        proof: Option<AccountProof>,
     },
     SessionInit {
         session_id: String,

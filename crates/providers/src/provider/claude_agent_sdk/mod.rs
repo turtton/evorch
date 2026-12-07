@@ -28,8 +28,8 @@ pub use limits::{
     effort_levels, output_upper,
 };
 pub use protocol::{
-    AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation, MAX_FRAME_BYTES,
-    McpServerStatus, PROTOCOL_VERSION, ProtocolError, ToolContent,
+    AccountProof, AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation,
+    MAX_FRAME_BYTES, McpServerStatus, PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
 pub use session::{
     AuthLaunch, BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,

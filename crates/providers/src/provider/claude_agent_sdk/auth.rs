@@ -10,13 +10,16 @@
 //! - `<store>/.credentials.json`, opened `O_NOFOLLOW` and written back atomically with mode
 //!   0600 when the access token is refreshed. `<store>` is `CLAUDE_SECURESTORAGE_CONFIG_DIR`,
 //!   else `CLAUDE_CONFIG_DIR`. The launcher sets the first, so the credential store is a mount
-//!   of its own, apart from the run's transcript directory.
+//!   of its own, apart from the run's transcript directory. The store holds nothing else but
+//!   the lock below: the launcher refuses a profile directory with any other content.
 //! - `<store>/.oauth_refresh.lock`, a lock directory (stale after 60 s, touched every 5 s) taken
 //!   around a refresh. It lives in the shared profile directory, so two sessions of one profile
 //!   exclude each other there, whatever their PID namespaces.
-//! - `<config>/.claude.json` (`oauthAccount`): the account metadata the CLI reports. It is a
-//!   projection written by the launcher into the run's directory; nothing else of the profile's
-//!   global configuration is copied.
+//! - `<config>/.claude.json` (`oauthAccount`): the account the CLI works as. **The launcher
+//!   writes nothing into it.** It removes the run's old copy, so that the CLI has no local
+//!   account record and fetches `GET /api/oauth/profile` with the credential it is about to
+//!   use; what the service answers for that bearer (account and organisation UUIDs, whether
+//!   Extra Usage is enabled) is the CLI's own record, which the bridge reports as the proof.
 //! - A refresh posts the refresh token to `https://platform.claude.com/v1/oauth/token` (JSON,
 //!   `grant_type=refresh_token`); inference and profile lookups go to `api.anthropic.com`.
 //!   Those two `host:443` pairs are the only destinations the relay allows.
@@ -26,15 +29,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::protocol::AccountReport;
+use super::protocol::{AccountProof, AccountReport};
 
 const CREDENTIALS_FILE: &str = ".credentials.json";
-const ACCOUNT_FILE: &str = ".claude.json";
-const MAX_ACCOUNT_BYTES: u64 = 64 * 1024;
-const MAX_OAUTH_ACCOUNT_BYTES: usize = 16 * 1024;
+const REFRESH_LOCK: &str = ".oauth_refresh.lock";
+const RUN_ACCOUNT_FILE: &str = ".claude.json";
 
 /// The plan names the CLI reports for a subscription login. Anything else (an API-key label,
 /// an environment token, a name this build does not know) is not a plan login.
@@ -52,16 +53,18 @@ pub enum ProfileProblem {
     DirectoryMissing,
     #[error("the profile directory is readable by others or owned by someone else")]
     DirectoryNotPrivate,
+    #[error("a directory above the profile can be replaced by someone else")]
+    UntrustedAncestor,
+    #[error("the profile directory holds something besides the credential file and its lock")]
+    ForeignContent,
     #[error("the profile directory holds no credential file")]
     CredentialsMissing,
-    #[error("the credential file is not a private regular file")]
+    #[error("the credential file is not a private regular file of this user")]
     CredentialsNotPrivate,
-    #[error("the profile holds no readable account record")]
-    AccountRecordMissing,
-    #[error("the profile's account record is malformed")]
-    AccountRecordMalformed,
     #[error("the profile overlaps the run's own directories")]
     OverlapsRun,
+    #[error("the run's old account record cannot be removed")]
+    RunRecordNotRemovable,
 }
 
 /// What kind of sign-in the CLI reported when it is not a plan login.
@@ -88,36 +91,27 @@ pub enum AuthRefusal {
     AccountNotReported,
     #[error("the sign-in is not a plan login")]
     NotPlanLogin(AuthKind),
-    #[error("the profile is signed in as a different account than the run is bound to")]
+    #[error("the service has not shown which account the credential belongs to")]
+    AccountNotProven,
+    #[error("the credential belongs to a different account than the run is bound to")]
     AccountMismatch,
+    #[error("Extra Usage (paid overflow) is not shown to be off for the account")]
+    ExtraUsageNotExcluded,
+    #[error("the credential store that is mounted is not the one that was checked")]
+    StoreChanged,
 }
 
-/// A non-secret identifier of an account: a digest of what the CLI reports as its e-mail
-/// address and organisation. It names the account, not the profile.
+/// A non-secret identifier of an account: a digest of the account and organisation UUIDs the
+/// service returned for the credential. It names the account, not the profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountId(String);
 
 impl AccountId {
-    /// The identifier of the account the report names, or `None` without an e-mail address.
-    pub fn of_report(report: &AccountReport) -> Option<Self> {
-        let email = report.email.as_deref()?.trim().to_lowercase();
-        if email.is_empty() {
-            return None;
-        }
-        let organization = report
-            .organization
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
-        Some(Self::digest(&email, &organization))
-    }
-
-    pub fn digest(email: &str, organization: &str) -> Self {
+    pub fn of_uuids(account_uuid: &str, organization_uuid: &str) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(email.as_bytes());
+        hasher.update(account_uuid.trim().to_lowercase().as_bytes());
         hasher.update([0]);
-        hasher.update(organization.as_bytes());
+        hasher.update(organization_uuid.trim().to_lowercase().as_bytes());
         let hex: String = hasher
             .finalize()
             .iter()
@@ -125,6 +119,10 @@ impl AccountId {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         Self(format!("acct-{hex}"))
+    }
+
+    pub fn of_proof(proof: &AccountProof) -> Self {
+        Self::of_uuids(&proof.account_uuid, &proof.organization_uuid)
     }
 
     pub fn as_str(&self) -> &str {
@@ -145,6 +143,14 @@ pub(super) enum Endpoints {
     Redirected(super::session::LoopbackUpstream),
 }
 
+/// The identity of the credential store directory that was checked: the bridge looks at what
+/// is actually mounted in the sandbox and refuses a different object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoreIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
 /// A dedicated profile the launch signs in with, and the account the run is bound to.
 #[derive(Clone)]
 pub struct LiveProfile {
@@ -154,9 +160,9 @@ pub struct LiveProfile {
 }
 
 impl LiveProfile {
-    /// `dir` is the credential store of the dedicated profile (the directory the official
-    /// login wrote to); `expected` the account the run is bound to: the saved binding on a
-    /// resume, the account the user chose for a new run.
+    /// `dir` is the credential store of the dedicated profile: a directory that holds the
+    /// credential file and nothing else; `expected` the account the run is bound to: the
+    /// saved binding on a resume, the account the user chose for a new run.
     pub fn new(dir: PathBuf, expected: AccountId) -> Self {
         Self {
             dir,
@@ -177,13 +183,14 @@ impl LiveProfile {
         &self.dir
     }
 
-    /// Checks the profile on disk and writes the account projection into the run's config
-    /// directory. Reads no credential: only that the credential file exists and is private.
+    /// Checks the profile on disk and removes the run's old account record. Reads no credential:
+    /// only that the credential file exists and is private, and that the directory is the
+    /// kind of place the credential may live in. Returns the identity of the checked store.
     ///
     /// # Errors
     /// [`AuthRefusal::Profile`] with the problem found.
-    pub(super) fn prepare(&self, run_config_dir: &Path) -> Result<(), AuthRefusal> {
-        let refuse = |problem| AuthRefusal::Profile(problem);
+    pub(super) fn prepare(&self, run_config_dir: &Path) -> Result<StoreIdentity, AuthRefusal> {
+        let refuse = AuthRefusal::Profile;
         let dir_meta = std::fs::symlink_metadata(&self.dir)
             .ok()
             .filter(std::fs::Metadata::is_dir)
@@ -201,27 +208,68 @@ impl LiveProfile {
         if real.starts_with(&run) || run.starts_with(&real) {
             return Err(refuse(ProfileProblem::OverlapsRun));
         }
-        let credentials = match std::fs::symlink_metadata(self.dir.join(CREDENTIALS_FILE)) {
-            Ok(meta) => meta,
-            Err(_) => return Err(refuse(ProfileProblem::CredentialsMissing)),
-        };
-        if !credentials.is_file() || credentials.permissions().mode() & 0o077 != 0 {
+        for ancestor in real.ancestors().skip(1) {
+            let meta = std::fs::symlink_metadata(ancestor)
+                .map_err(|_| refuse(ProfileProblem::UntrustedAncestor))?;
+            let mode = meta.permissions().mode();
+            let ours = meta.uid() == run_owner || meta.uid() == 0;
+            let replaceable = mode & 0o022 != 0 && mode & 0o1000 == 0;
+            if !meta.is_dir() || !ours || replaceable {
+                return Err(refuse(ProfileProblem::UntrustedAncestor));
+            }
+        }
+        let entries =
+            std::fs::read_dir(&real).map_err(|_| refuse(ProfileProblem::DirectoryMissing))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| refuse(ProfileProblem::DirectoryMissing))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let known = name == CREDENTIALS_FILE
+                || name == REFRESH_LOCK
+                || name.starts_with(&format!("{CREDENTIALS_FILE}."));
+            if !known {
+                return Err(refuse(ProfileProblem::ForeignContent));
+            }
+        }
+        let credentials = std::fs::symlink_metadata(real.join(CREDENTIALS_FILE))
+            .map_err(|_| refuse(ProfileProblem::CredentialsMissing))?;
+        if !credentials.is_file()
+            || credentials.permissions().mode() & 0o077 != 0
+            || credentials.uid() != run_owner
+        {
             return Err(refuse(ProfileProblem::CredentialsNotPrivate));
         }
-        let oauth_account = read_oauth_account(&self.dir.join(ACCOUNT_FILE))?;
-        write_projection(run_config_dir, oauth_account)
+        match std::fs::remove_file(run_config_dir.join(RUN_ACCOUNT_FILE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(refuse(ProfileProblem::RunRecordNotRemovable)),
+        }
+        Ok(StoreIdentity {
+            dev: dir_meta.dev(),
+            ino: dir_meta.ino(),
+        })
     }
 
-    /// Matches what the CLI reports against the plan-login rule and the run's binding. This
-    /// runs before the first input of the session is handed over.
+    /// Matches what the CLI reports and the service has shown about the credential against the
+    /// plan-login rule, the run's binding and the Extra Usage rule. This runs before the first
+    /// input of the session is handed over. The account is the one the **service** returned for
+    /// the bearer the session will send (`proof`), never what a local file displays.
     ///
     /// # Errors
-    /// The refusal that applies; a report that cannot be classified is refused, never accepted.
-    pub(super) fn verify(&self, report: &AccountReport) -> Result<AccountId, AuthRefusal> {
+    /// The refusal that applies; anything that cannot be classified is refused, never accepted.
+    pub(super) fn verify(
+        &self,
+        report: &AccountReport,
+        proof: Option<&AccountProof>,
+    ) -> Result<AccountId, AuthRefusal> {
         classify(report)?;
-        let actual = AccountId::of_report(report).ok_or(AuthRefusal::AccountNotReported)?;
+        let proof = proof.ok_or(AuthRefusal::AccountNotProven)?;
+        let actual = AccountId::of_proof(proof);
         if actual != self.expected {
             return Err(AuthRefusal::AccountMismatch);
+        }
+        if proof.has_extra_usage_enabled != Some(false) {
+            return Err(AuthRefusal::ExtraUsageNotExcluded);
         }
         Ok(actual)
     }
@@ -254,62 +302,24 @@ fn classify(report: &AccountReport) -> Result<(), AuthRefusal> {
     }
 }
 
-fn read_oauth_account(path: &Path) -> Result<Map<String, Value>, AuthRefusal> {
-    let missing = AuthRefusal::Profile(ProfileProblem::AccountRecordMissing);
-    let malformed = AuthRefusal::Profile(ProfileProblem::AccountRecordMalformed);
-    let meta = std::fs::symlink_metadata(path).map_err(|_| missing)?;
-    if !meta.is_file() {
-        return Err(missing);
-    }
-    if meta.len() > MAX_ACCOUNT_BYTES {
-        return Err(malformed);
-    }
-    let text = std::fs::read_to_string(path).map_err(|_| missing)?;
-    let value: Value = serde_json::from_str(&text).map_err(|_| malformed)?;
-    let account = value
-        .get("oauthAccount")
-        .and_then(Value::as_object)
-        .ok_or(malformed)?;
-    if serde_json::to_vec(account).map_or(usize::MAX, |bytes| bytes.len()) > MAX_OAUTH_ACCOUNT_BYTES
-    {
-        return Err(malformed);
-    }
-    Ok(account.clone())
-}
-
-/// Writes `oauthAccount` into the run's `.claude.json`, keeping whatever else the CLI of an
-/// earlier session of the run recorded there.
-fn write_projection(run_config_dir: &Path, account: Map<String, Value>) -> Result<(), AuthRefusal> {
-    let failed = AuthRefusal::Profile(ProfileProblem::AccountRecordMalformed);
-    let target = run_config_dir.join(ACCOUNT_FILE);
-    let mut document = std::fs::read_to_string(&target)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default();
-    document.insert("oauthAccount".to_owned(), Value::Object(account));
-    document.insert("hasCompletedOnboarding".to_owned(), Value::Bool(true));
-    let bytes = serde_json::to_vec(&Value::Object(document)).map_err(|_| failed)?;
-    let temporary = run_config_dir.join(".claude.json.evorch-tmp");
-    std::fs::write(&temporary, bytes).map_err(|_| failed)?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-        .map_err(|_| failed)?;
-    std::fs::rename(&temporary, &target).map_err(|_| failed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn report(email: &str, subscription: Option<&str>) -> AccountReport {
+    fn report(subscription: Option<&str>) -> AccountReport {
         AccountReport {
-            email: Some(email.to_owned()),
-            organization: Some("Org".to_owned()),
             subscription_type: subscription.map(str::to_owned),
             ..AccountReport::default()
+        }
+    }
+
+    fn proof(account: &str, organization: &str, extra: Option<bool>) -> AccountProof {
+        AccountProof {
+            account_uuid: account.to_owned(),
+            organization_uuid: organization.to_owned(),
+            has_extra_usage_enabled: extra,
+            billing_type: None,
+            fetched_at_ms: 1,
         }
     }
 
@@ -320,10 +330,10 @@ mod tests {
     #[test]
     fn only_a_known_plan_label_without_a_token_or_key_is_a_plan_login() {
         for plan in PLAN_SUBSCRIPTIONS {
-            assert_eq!(classify(&report("a@example.invalid", Some(plan))), Ok(()));
+            assert_eq!(classify(&report(Some(plan))), Ok(()));
         }
         let with = |edit: fn(&mut AccountReport)| {
-            let mut r = report("a@example.invalid", Some("Claude Max"));
+            let mut r = report(Some("Claude Max"));
             edit(&mut r);
             classify(&r)
         };
@@ -363,16 +373,57 @@ mod tests {
         assert_eq!(with(|r| r.token_source = Some(" ".into())), Ok(()));
     }
 
+    // Given: a run bound to one account and the proofs the service could have returned
+    // When: they are verified
+    // Then: only the bound account with Extra Usage shown off passes; no proof, another
+    //       account or organisation, and Extra Usage on or unknown are each their own refusal
     #[test]
-    fn the_account_id_names_the_account_and_ignores_case_and_blanks() {
-        let a = AccountId::of_report(&report("User@Example.invalid ", Some("Claude Max")));
-        let b = AccountId::of_report(&report("user@example.invalid", Some("Claude Pro")));
-        assert_eq!(a, b);
-        let other = AccountId::of_report(&report("other@example.invalid", None));
-        assert_ne!(a, other);
-        assert_eq!(AccountId::of_report(&report("  ", None)), None);
-        let id = a.unwrap();
+    fn the_credential_must_be_shown_to_belong_to_the_bound_account_with_extra_usage_off() {
+        let expected = AccountId::of_uuids("account-1", "org-1");
+        let live = LiveProfile::new(PathBuf::from("/nonexistent"), expected.clone());
+        let plan = report(Some("Claude Max"));
+        assert_eq!(
+            live.verify(&plan, Some(&proof("Account-1 ", "ORG-1", Some(false)))),
+            Ok(expected)
+        );
+        assert_eq!(live.verify(&plan, None), Err(AuthRefusal::AccountNotProven));
+        assert_eq!(
+            live.verify(&plan, Some(&proof("account-2", "org-1", Some(false)))),
+            Err(AuthRefusal::AccountMismatch)
+        );
+        assert_eq!(
+            live.verify(&plan, Some(&proof("account-1", "org-2", Some(false)))),
+            Err(AuthRefusal::AccountMismatch)
+        );
+        assert_eq!(
+            live.verify(&plan, Some(&proof("account-1", "org-1", Some(true)))),
+            Err(AuthRefusal::ExtraUsageNotExcluded)
+        );
+        assert_eq!(
+            live.verify(&plan, Some(&proof("account-1", "org-1", None))),
+            Err(AuthRefusal::ExtraUsageNotExcluded)
+        );
+        // A proof does not make a non-plan sign-in a plan login.
+        assert_eq!(
+            live.verify(
+                &report(None),
+                Some(&proof("account-1", "org-1", Some(false)))
+            ),
+            Err(AuthRefusal::AccountNotReported)
+        );
+    }
+
+    #[test]
+    fn the_account_id_names_the_account_not_the_spelling() {
+        assert_eq!(
+            AccountId::of_uuids(" A-1", "O-1"),
+            AccountId::of_uuids("a-1", "o-1 ")
+        );
+        assert_ne!(
+            AccountId::of_uuids("a-1", "o-1"),
+            AccountId::of_uuids("a-1", "o-2")
+        );
+        let id = AccountId::of_uuids("a-1", "o-1");
         assert!(id.as_str().starts_with("acct-") && id.as_str().len() == 5 + 32);
-        assert!(!id.as_str().contains("example"));
     }
 }

@@ -245,20 +245,27 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 
 | 項目 | 結果 |
 |---|---|
-| 読む・書くファイル | `<store>/.credentials.json`（`O_NOFOLLOW` で読み、更新時は mode 0600 で書き戻す）。`<store>` は **`CLAUDE_SECURESTORAGE_CONFIG_DIR`、無ければ `CLAUDE_CONFIG_DIR`**。launcher は前者だけを profile に向け、後者（transcript・`.claude.json`）は run の領域に置く。account 表示の元は `<config>/.claude.json` の `oauthAccount` で、launcher が profile の同名ファイルから `oauthAccount` だけを run 側へ書き写す（他の項目は写さない）。 |
+| 読む・書くファイル | `<store>/.credentials.json`（`O_NOFOLLOW` で読み、更新時は mode 0600 で書き戻す）。`<store>` は **`CLAUDE_SECURESTORAGE_CONFIG_DIR`、無ければ `CLAUDE_CONFIG_DIR`**。launcher は前者だけを profile に向け、後者（transcript・`.claude.json`）は run の領域に置く。account は `<config>/.claude.json` の `oauthAccount`。**launcher は何も書かない**：run 側の古い record を（symlink なら link ごと）消し、CLI が起動時に自分の credential で `GET /api/oauth/profile` を引いて record を書く（`profileFetchedAt` 付き）。bridge はその record を、bridge 起動後に書かれ、UUID 2 つが揃う場合に限り proof として `ready` で報告する。 |
 | refresh の宛先 | 期限切れの access token を見つけると、CLI は **`POST https://platform.claude.com/v1/oauth/token`**（JSON、`grant_type=refresh_token`）を送る（実測：`platform.claude.com:443` への tunnel 1 本）。その後 `GET api.anthropic.com/api/oauth/profile`（`api.anthropic.com:443`）。必要な宛先はこの 2 つの `host:443` のみ。relay の `EgressPolicy::anthropic_live()` はこの 2 つだけ許す（offline の `anthropic_inference()` は `api.anthropic.com:443` のみのまま）。 |
 | 排他 | 更新は `<store>/.oauth_refresh.lock`（proper-lockfile の lock ディレクトリ、stale 60 s、5 s ごとに更新）と、`<store>.lock`（旧 lock、取得に失敗しても続行）で排他する。lock は共有の profile ディレクトリ内にあるので、PID namespace が別でも 2 session は互いに排他される。実測：更新を 1.5 s 遅らせた token 端点に 2 session を同時に起動し、grant は 1 回、古い refresh token の送信は 0（端点が拒否した数 0）、後続 session は先行の rotation を読んで使った。 |
-| 失敗時 | refresh が `invalid_grant` で拒否されると、CLI 自身が store の `refreshToken` を空にする（実測）。当該 profile は公式ログインのやり直しが要る。他の profile・run は影響を受けない。ネットワーク／TLS の失敗では store は変わらず、turn が error になる。 |
+| 失敗時 | refresh が `invalid_grant` で拒否されると、CLI 自身が store の `refreshToken` を空にする（実測）。当該 profile は公式ログインのやり直しが要る。**同じ profile を使う他の run も、次に refresh が要るとき明示エラーになる**（共有の dead token は分離できない。狭い認証面の限界として lead に報告）。他の profile は影響を受けない。一時的な失敗（503）では store の refresh token は変わらず、回復後は走行中の run も新しい run も続く（実測）。 |
 | 狭い認証面で成立するか | **成立した。** 通常 home・keyring・core socket・workspace は見せず、見せるのは profile の credential store（書込可、`/session/auth`）と run の transcript（別 mount）だけで、4 項目（S4）を満たした。成立しなければここで止める条件だったが、止める理由は見つからなかった。 |
 
 ## 起動構成（混ぜない）
 
 - `AuthLaunch::Offline`（dummy credential・loopback mock・`NODE_EXTRA_CA_CERTS`・relay は `api.anthropic.com:443` のみ）と `AuthLaunch::Live`（専用 profile・公式 2 宛先・credential は子の環境にも argv にも frame にも載せない・mock CA なし）の enum。bridge の `start.auth` も閉じた 2 種（`offline_dummy` / `profile`）で、他は protocol 違反。
-- 公式 live は `global_only_connector()`（名前解決は host、global でない address は拒否）に結ぶ。TLS と hostname の検証は子の CLI が公開 root で行う。試験先への差替え（`LiveProfile::redirected_to`）は **cargo feature `live-test-endpoints` の下にだけ存在**し、providers の dev-dependency でだけ有効になる（製品 build に variant が無いことを `cargo tree -p evorch-core -e features` で確認）。config 型にも該当項目はない。
+- 公式 live は `global_only_connector()`（名前解決は host、global でない address は拒否）に結ぶ。TLS と hostname の検証は子の CLI が公開 root で行う。試験先への差替え（`LiveProfile::redirected_to`）は **cargo feature `live-test-endpoints` の下にだけ存在**し、providers の dev-dependency でだけ有効になる（製品 build に無いことを `scripts/check-live-endpoints-absent.sh` が CI で確認）。config 型にも該当項目はない。
 
 ## 送信前の照合（S3）
 
-`BridgeSession::start` は `ready` の後、最初の入力を渡す前に CLI が報告する account（`initializationResult().account`）を照合する。**plan ログインの閉じた規則**：`tokenSource` と `apiKeySource` が空、`apiProvider` が空か `firstParty`、`subscriptionType` が `Claude Pro/Max/Team/Enterprise` のいずれか。account の識別子は報告された e-mail と organization の digest（`acct-…`）で、保存した binding（resume）または利用者が選んだ account と一致しなければならない。profile 名だけでは一致としない。不一致・plan 以外・欠落は型付きの `AuthRefusal`（値を含まない固定文）で、その run の起動だけが失敗し、子は回収される。profile 側の欠落・権限・symlink・overlap は子を起動する前に `ProfileProblem` で拒否する。
+`BridgeSession::start` は `ready` の後、最初の入力（resume・seed の履歴を含む）を渡す前に次を照合する。
+
+- **plan ログインの閉じた規則**（CLI の表示。account の証明ではない）：`tokenSource`・`apiKeySource` が空、`apiProvider` が空か `firstParty`、`subscriptionType` が既知の plan 名。
+- **account の証明**：表示ではなく、**CLI が自分の credential（bearer）で `GET api.anthropic.com/api/oauth/profile` を引いた結果**（account UUID・organization UUID）。account の識別子はこの 2 つの digest（`acct-…`）で、保存した binding（resume・seed）または利用者が選んだ account と一致しなければならない。proof が無い（応答なし・TLS 不一致・401・古い record）場合は `AccountNotProven`。
+- **有料 overflow の排除**：同じ応答の `has_extra_usage_enabled` が **`false` と示されている**ことを要求する。`true` は `ExtraUsageNotExcluded`。**限界：CLI は応答にこの項目が無いと `false` として記録する**ため、「示されていない」と「off」は CLI の record からは区別できない（実測）。
+- **検査した実体**：host は profile の store の dev/inode を `start.auth` で bridge へ渡し、bridge は CLI を起こす前に mount された実体と照合する（不一致は `StoreChanged`）。store は credential と lock だけを置く専用 directory で、他の entry・祖先の差替え・所有者違いは子を起動する前に `ProfileProblem` で拒否する。
+
+いずれも値を含まない固定文の型付き `AuthRefusal` で、その run の起動だけが失敗し、子は回収される。
 
 ## 試験
 
@@ -268,13 +275,15 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 |---|---|---|
 | offline／live を混ぜない | `session.rs::AuthLaunch`、`bridge.mjs` の `start.auth` | `the_launch_shapes_do_not_mix` |
 | 認証面は transcript 領域と別 mount | `inference.rs::with_auth_dir`、`CLAUDE_SECURESTORAGE_CONFIG_DIR` | `an_expired_profile_is_refreshed_through_the_official_hosts_and_infers`、`the_auth_dir_is_a_mount_of_its_own_and_never_overlaps_the_transcript_area` |
-| S3 別 account／plan 以外／欠落で 0 件 | `auth.rs`（`verify`・`classify`・`prepare`） | `a_profile_signed_in_again_as_another_account_sends_nothing`、`a_login_that_is_not_a_plan_login_sends_nothing`、`an_unusable_profile_refuses_before_anything_starts`、`a_resumed_session_is_matched_against_the_saved_binding_first` |
+| S3 bearer に結び付いた account の照合（表示と bearer の不一致を含む）／plan 以外／欠落で 0 件 | `auth.rs`（`verify`・`classify`・`prepare`）、`redact.mjs::accountProof` | `a_profile_signed_in_again_as_another_account_sends_nothing`、`a_login_that_is_not_a_plan_login_sends_nothing`、`an_unusable_profile_refuses_before_anything_starts`、`a_resumed_session_is_matched_against_the_saved_binding_first`（resume と seed） |
+| 有料 overflow を推論前に拒否 | `auth.rs::verify`（`ExtraUsageNotExcluded`） | `overflow_or_an_unproven_account_is_refused_before_any_input` |
 | S4 ① 期限切れから 2 session | 共有 profile dir の CLI lock | `two_sessions_of_one_expired_profile_start_together_and_a_third_follows` |
 | S4 ② その後の新 session | 同上 | 同上（3 本目） |
-| S4 ③ 終端・thread 削除・異常終了後も残る | profile は run の領域の外 | `the_profile_outlives_a_run_end_a_crash_and_a_thread_deletion` |
-| S4 ④ 更新失敗は当該 run のみ | 起動前の照合 | `a_failed_refresh_stops_that_run_only` |
+| S4 ③ 終端・thread 削除・異常終了後も残る | profile は run の領域の外。製品の回収経路（`retire`・guard の kill/reap・`RunDir::reclaim`） | `the_profile_outlives_a_run_end_a_crash_and_a_thread_deletion`（隣接 run が続く）、`ending_a_run_never_reaches_the_profile_beside_it`（store.rs） |
+| S4 ④ 更新失敗は当該 run のみ（別 profile）／同一 profile では限界 | 起動前の照合 | `a_failed_refresh_stops_that_run_only`、`a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only`、`a_transient_refresh_failure_leaves_the_profile_usable` |
 | 公式 2 宛先のみ | `egress.rs::anthropic_live`、`allowed_destinations` | `the_live_policy_tunnels_the_two_official_hosts_and_refuses_everything_else`、`the_inference_policy_does_not_reach_the_refresh_host` |
-| TLS／hostname 検証 | 子の CLI（mock CA は試験 feature のみ） | `a_certificate_for_another_name_is_not_accepted` |
-| 秘密・診断 | bridge の `redact`、stderr 非保持 | `no_token_appears_in_argv_environment_frames_stderr_or_the_run_copy`、`a_failed_turn_and_a_dead_child_report_closed_reasons_only` |
+| TLS／hostname 検証（2 host を別々に）・relay 欠落 | 子の CLI（mock CA は試験 feature のみ） | `a_certificate_for_another_name_is_not_accepted`、`each_official_host_is_checked_for_its_own_name`、`a_live_launch_without_its_relay_is_refused_and_spawns_nothing` |
+| 秘密・診断 | bridge の `redact.mjs`（fatal・turn error・stderr diag）、stderr 非保持 | `no_token_appears_in_argv_environment_frames_stderr_or_the_run_copy`、`a_failed_turn_and_a_dead_child_report_closed_reasons_only`、bridge の `test/redact.test.mjs`（CLI の stderr ring・unanswered call の identifying marker） |
+| `live-test-endpoints` が製品 build に無い | `scripts/check-live-endpoints-absent.sh`（CI） | 同 script の `--self-test` |
 
 未許可宛先・直接接続・中継欠落は 1A-ii の隔離（`Isolation`：`lo` のみ・直接接続は `ENETUNREACH`、bridge の起動時 self-check）と relay の exact 照合を live でも同じ経路で使う（`an_expired_profile…` が `isolation` を再確認）。
