@@ -859,8 +859,12 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   restricted to direct parent and direct children only; terminal targets return
   immediately. With no targets (`wait()`), it discovers active wait sources:
   direct children (including reviews and in-flight admissions),
-  the caller's unanswered questions, managed lanes, and the caller's own running
-  background shell jobs. When no sources exist and no unread events are ready,
+  the caller's unanswered questions, managed lanes, the caller's own running
+  background shell jobs, and the evaluation groups the caller started with
+  `eval_start` (only a targetless wait; a finished group is returned once with
+  its id and a note to read it with `eval_report`, which the model must not
+  poll for completion; the state is process memory and a restarted core begins
+  without it). When no sources exist and no unread events are ready,
   it returns a non-error `no_wait_sources` result immediately without advancing
   progress; report status rather than polling. A live parent alone is not a
   source; explicit parent waits remain supported, and parent termination still
@@ -868,7 +872,7 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   to `wait()`. `any`/`all` applies only to run
   completion; ordinary messages and replies, questions and answers, host input,
   managed lanes, direct-parent termination, and shell teardown interrupt either
-  mode. Parent questions, idle turns, and output are not observed. A waking
+  mode; an evaluation group finishing does not interrupt an explicit wait. Parent questions, idle turns, and output are not observed. A waking
   message is returned in `messages` and consumed, and presenting child output
   acknowledges that completion/generation and its automatic notice (phase-only
   reads do not acknowledge); only unobserved automatic notices remain queued
@@ -877,7 +881,8 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   the original call ID without duplicate ToolResults, and is acknowledged only
   upon presentation into context. New events (new messages, new questions or
   answers, newly observed completions, host input, lane readiness, parent
-  termination, or shell completion) are progress for `max_no_progress_rounds`;
+  termination, shell completion, or the first presentation of a finished
+  evaluation group) are progress for `max_no_progress_rounds`;
   repeated `no_wait_sources` or identical unadvancing waits count toward
   `max_identical_tool_call_repeats`. Provider admission retains parent identity
   before registration.

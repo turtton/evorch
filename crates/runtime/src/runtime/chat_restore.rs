@@ -494,6 +494,7 @@ impl AgentRuntime {
                 authority.initial_thread_goal,
                 prompt_id,
                 update,
+                None,
             )?;
             if operator_resume {
                 self.commit_chat_resume(run_id, &self.execution_snapshot(run_id)?)?;

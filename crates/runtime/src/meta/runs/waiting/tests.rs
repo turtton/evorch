@@ -11,6 +11,8 @@ use tools::ToolExecutor;
 use super::*;
 use crate::{AgentInvocationContext, AgentModel, RunConfig, RuntimeError};
 
+#[path = "evaluation_tests.rs"]
+mod evaluation_tests;
 #[path = "lane_tests.rs"]
 mod lane_tests;
 

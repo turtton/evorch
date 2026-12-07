@@ -136,7 +136,12 @@ fn table() -> BTreeMap<&'static str, Guard> {
                 via: &["send_inbox_message", "validate_run_mutation"],
             },
         ),
-        ("runtime.rs::deliver_notice", Guarded { via: &[] }),
+        (
+            "runtime.rs::deliver_notice",
+            Guarded {
+                via: &["deliver_notice_linked"],
+            },
+        ),
         (
             "runtime.rs::deliver_follow_ups_next_turn",
             Guarded {
@@ -414,6 +419,8 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
         let text = definition(&all, path, name).unwrap_or_else(|| panic!("{key} removed"));
         let text = if text.contains("deny_deleted_spawn(") {
             definition(&all, "runtime.rs", "deny_deleted_spawn").expect("spawn admission helper")
+        } else if text.contains("self.deliver_notice_linked(") {
+            definition(&all, path, "deliver_notice_linked").expect("linked notice delivery")
         } else if text.contains("self.continue_goal_with_model_update(") {
             definition(&all, path, "continue_goal_with_model_update")
                 .expect("input-scoped continuation admission helper")

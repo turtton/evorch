@@ -20,6 +20,7 @@ mod codex_nullable_optionals;
 mod codex_nullable_record;
 #[cfg(target_os = "linux")]
 mod cold_chat;
+mod evaluation_wait;
 mod evaluator_start_description;
 mod investigator_catalog;
 mod lane_list_closed_schema;
@@ -52,6 +53,11 @@ enum SchemaCase {
     WaitUnion,
     ChildCompletion,
     ChildCompletionUnchanged,
+    EvaluationWait,
+    EvaluationWaitUnchanged,
+    /// The Evaluator's catalog, where `eval_start` and `eval_report` change with `wait`.
+    EvaluationWaitEvaluator,
+    EvaluationWaitEvaluatorUnchanged,
     Plan,
     PlanUnchanged,
     PlanRetry,
@@ -353,6 +359,14 @@ async fn recover_case(
     let lite = matches!(schema_case, SchemaCase::CodexNullableLite);
     let wait_union = matches!(schema_case, SchemaCase::WaitUnion);
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
+    let evaluation_wait = matches!(
+        schema_case,
+        SchemaCase::EvaluationWait | SchemaCase::EvaluationWaitEvaluator
+    );
+    let evaluator = matches!(
+        schema_case,
+        SchemaCase::EvaluationWaitEvaluator | SchemaCase::EvaluationWaitEvaluatorUnchanged
+    );
     let code_symbols = matches!(schema_case, SchemaCase::CodeSymbols);
     let code_symbols_registered = matches!(
         schema_case,
@@ -398,6 +412,7 @@ async fn recover_case(
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation = plan_schema || plan_description || lane_scope.is_some();
     let schema_change = child_completion
+        || evaluation_wait
         || codex_nullable
         || shell_poll
         || plan_description
@@ -427,6 +442,7 @@ async fn recover_case(
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
                 | SchemaCase::ChildCompletionUnchanged
+                | SchemaCase::EvaluationWaitUnchanged
                 | SchemaCase::AskUserUnchanged
                 | SchemaCase::AskUserLaneRootUnchanged
                 | SchemaCase::CodeSymbolsUnchanged
@@ -465,7 +481,7 @@ async fn recover_case(
         text_response("attachment read"),
         text_response("reuse after read"),
     ]);
-    if wait_liveness || child_completion || wait_union || codex_nullable {
+    if wait_liveness || child_completion || evaluation_wait || wait_union || codex_nullable {
         script.insert(0, wait_liveness::legacy_call());
     }
     if output_attachments || review_of || plan_review_verdict {
@@ -539,6 +555,12 @@ async fn recover_case(
         |_| {},
     );
     let mut current = settings(&h);
+    if evaluator {
+        let route = current.routing.routes["orchestrator"].clone();
+        current.routing.routes.insert("evaluator".into(), route);
+        current.agents.roles.evaluator.generation.temperature = Some(0.25);
+        current.agents.roles.evaluator.generation.max_tokens = Some(321);
+    }
     if apply_patch_description {
         if apply_patch_description_change {
             apply_patch_description::configure(&mut current);
@@ -566,6 +588,7 @@ async fn recover_case(
             wait_liveness,
             wait_union,
             child_completion,
+            evaluation_wait,
             codex_nullable,
             code_symbols,
             apply_patch_description,
@@ -578,7 +601,9 @@ async fn recover_case(
             ..Default::default()
         })
     });
-    let extra_tools = if apply_patch_description {
+    let extra_tools = if evaluator {
+        evaluation_wait::evaluator_tools(&h, &storage, &config)
+    } else if apply_patch_description {
         vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
     } else if shell_poll {
         vec![shell_poll_schema::shell()]
@@ -602,7 +627,9 @@ async fn recover_case(
     let run = old
         .delegate_chat(
             "wire-recovery-thread",
-            if orchestrator {
+            if evaluator {
+                Role::Evaluator
+            } else if orchestrator {
                 Role::Orchestrator
             } else {
                 Role::Worker
@@ -618,7 +645,9 @@ async fn recover_case(
         )
         .unwrap();
     let pin = runtime::RoutePinRecord {
-        chain: if orchestrator {
+        chain: if evaluator {
+            "evaluator"
+        } else if orchestrator {
             "orchestrator"
         } else {
             "worker"
@@ -894,6 +923,7 @@ async fn recover_case(
             || wait_liveness
             || wait_union
             || child_completion
+            || evaluation_wait
             || codex_nullable
             || code_symbols
             || question_listing
@@ -981,6 +1011,7 @@ async fn recover_case(
                 || wait_liveness
                 || wait_union
                 || child_completion
+                || evaluation_wait
                 || code_symbols
                 || question_listing
                 || ask_user
@@ -1401,6 +1432,26 @@ async fn recover_case(
                 .successor_tools
                 .lock()
                 .unwrap(),
+        );
+    }
+    if evaluation_wait {
+        evaluation_wait::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+        let offered = |name: &str| old_input.request.tools.iter().any(|tool| tool.name == name);
+        assert_eq!(
+            [offered("eval_start"), offered("eval_report")],
+            [evaluator; 2],
+            "only the Evaluator's catalog carries the evaluation tools"
         );
     }
     if question_listing {

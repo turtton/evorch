@@ -1,6 +1,7 @@
 //! A predicate over current memory state; only selected child events fetch output.
 use super::*;
 use crate::meta::Observations;
+use crate::runtime::evaluation_waits::{EvaluationSources, evaluation_note};
 
 pub(super) fn poll(
     runtime: &AgentRuntime,
@@ -83,6 +84,16 @@ pub(super) fn poll_with(
             .clone()
     });
     let jobs = executor.shell_job_snapshots(&caller.to_string());
+    let explicit = !request.runs.is_empty();
+    // An explicit target list never waits on evaluation groups.
+    let evaluations = if explicit {
+        EvaluationSources::default()
+    } else {
+        runtime.shared.evaluation_waits.sources(caller)
+    };
+    for group in &evaluations.unpresented {
+        events.push(json!({"kind":"evaluation_completed","group":group,"identity":format!("evaluation_completed:{group}")}));
+    }
     let mut shell_jobs = Vec::new();
     let mut previews = PreviewRedactions::default();
     for job in jobs
@@ -105,7 +116,6 @@ pub(super) fn poll_with(
         events.push(json!({"kind":"shell","job_id":job.identity.id(),"call_id":job.call_id,"identity":format!("shell:{}",job.identity.id())}));
         shell_jobs.push(json!({"job_id":job.identity.id(),"call_id":job.call_id,"exit_code":job.exit_code,"is_error":outcome.result.is_error,"content":content}));
     }
-    let explicit = !request.runs.is_empty();
     let complete = |id: &RunId| {
         sources
             .iter()
@@ -141,7 +151,12 @@ pub(super) fn poll_with(
             || !j.teardown_confirmed
             || (!j.observed && !request.shown_shell.contains(j.identity.id()))
     });
-    let empty = !explicit && !children && !pending_question && !managed_lanes && !shell_source;
+    let empty = !explicit
+        && !children
+        && !pending_question
+        && !managed_lanes
+        && !shell_source
+        && !evaluations.active;
     // No run_output/continuation (storage-backed) read on a partial all
     // predicate, including every unrelated global version wake.
     if !ready && !empty && !force_return {
@@ -194,6 +209,9 @@ pub(super) fn poll_with(
     } else {
         "ready"
     });
+    if !evaluations.unpresented.is_empty() {
+        result["note"] = json!(evaluation_note(&evaluations.unpresented));
+    }
     if !ready && empty {
         let mut reasons = vec![
             "no_active_or_unread_children",
@@ -308,6 +326,11 @@ pub(super) fn observe_events(
         if let Some(id) = event["identity"].as_str() {
             advanced |= !state.budget.wait_event_observed(id);
             observations.events.push(id.into());
+        }
+        if event["kind"] == "evaluation_completed"
+            && let Some(group) = event["group"].as_str()
+        {
+            observations.evaluations.push(group.into());
         }
     }
     for job in result["shell_jobs"].as_array().into_iter().flatten() {

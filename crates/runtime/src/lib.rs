@@ -154,12 +154,13 @@ pub use run::{
 pub use run_store::{RunStore, RunStoreOpenError};
 pub use runtime::{
     AgentRuntime, AnswerQuestionError, ChatResumeObservation, ColdComponentRejection,
-    ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority, FollowUpStatus,
-    FollowUpWithdrawalError, GroupAnswerOutcome, HostSkill, PausedRecoveryComponent,
-    ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver, RecoveryClaimHandle,
-    RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels, RunWait, SandboxFactory,
-    WeakAgentRuntime, WorkspaceMounts, production_executor, production_executor_with_config,
-    production_executor_with_host_tools, production_executor_with_prepared_sandbox,
+    ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority, EvaluationGroupWatch,
+    FollowUpStatus, FollowUpWithdrawalError, GroupAnswerOutcome, HostSkill,
+    PausedRecoveryComponent, ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver,
+    RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels, RunWait,
+    SandboxFactory, WeakAgentRuntime, WorkspaceMounts, production_executor,
+    production_executor_with_config, production_executor_with_host_tools,
+    production_executor_with_prepared_sandbox,
     production_executor_with_prepared_sandbox_and_ledger,
 };
 pub use runtime::{

@@ -39,6 +39,7 @@ pub(crate) struct Observations {
     pub(crate) messages: Vec<QueuedMessage>,
     pub(crate) shell: Vec<tools::ShellJobIdentity>,
     pub(crate) events: Vec<String>,
+    pub(crate) evaluations: Vec<String>,
     pub(crate) lane_reports: Vec<String>,
 }
 impl Observations {
@@ -105,6 +106,12 @@ impl Observations {
         }
         for event in self.events {
             state.budget.observe_wait_event(&event);
+        }
+        if !self.evaluations.is_empty() {
+            runtime
+                .shared
+                .evaluation_waits
+                .presented(state.caller_run_id(), &self.evaluations);
         }
         drop(self.foreground);
     }

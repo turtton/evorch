@@ -63,8 +63,10 @@ mod project;
 pub(crate) mod questions;
 pub(crate) mod saved_children;
 use saved_children::RunRegistry;
+pub(crate) mod evaluation_waits;
 mod saved_compaction;
 mod wait_sources;
+pub use evaluation_waits::EvaluationGroupWatch;
 pub use project::{ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver};
 pub use questions::{AnswerQuestionError, GroupAnswerOutcome, RunWait};
 #[cfg(test)]
@@ -202,6 +204,7 @@ pub(crate) struct Shared {
     pub(crate) benchmark_executors: Mutex<HashMap<RunId, Arc<ToolExecutor>>>,
     pub(crate) restart_shell_executors: Mutex<HashMap<RunId, Weak<ToolExecutor>>>,
     pub(crate) question_version: watch::Sender<u64>,
+    pub(crate) evaluation_waits: evaluation_waits::EvaluationWaits,
     pub(crate) turn_version: watch::Sender<u64>,
     pub(crate) lesson_staging: Mutex<crate::learning::LearningStaging>,
     admissions: admission::Admissions,
@@ -973,6 +976,7 @@ impl AgentRuntime {
                 benchmark_executors: Mutex::new(HashMap::new()),
                 restart_shell_executors: Mutex::new(HashMap::new()),
                 question_version: watch::channel(0).0,
+                evaluation_waits: Default::default(),
                 turn_version: watch::channel(0).0,
                 lesson_staging: Mutex::new(crate::learning::LearningStaging::default()),
                 quiesce: Default::default(),
@@ -1445,6 +1449,7 @@ impl AgentRuntime {
                 benchmark_executors: Mutex::new(HashMap::new()),
                 restart_shell_executors: Mutex::new(HashMap::new()),
                 question_version: watch::channel(0).0,
+                evaluation_waits: Default::default(),
                 turn_version: watch::channel(0).0,
                 quiesce: Default::default(),
                 dispatch_tails: Arc::new(Default::default()),
@@ -2925,6 +2930,7 @@ impl AgentRuntime {
             None,
             submission_id,
             crate::ModelPreferenceUpdate::Keep,
+            None,
         )
     }
 
@@ -2941,6 +2947,26 @@ impl AgentRuntime {
             None,
             None,
             crate::ModelPreferenceUpdate::Keep,
+            None,
+        )
+    }
+
+    /// [`Self::send_internal_message`] for a finished-evaluation notice, tied to its group.
+    fn send_internal_notice(
+        &self,
+        run_id: RunId,
+        text: String,
+        link: Option<&evaluation_waits::NoticeLink<'_>>,
+    ) -> Result<(), RuntimeError> {
+        let _retention_admission = self.retention_run_admission(run_id);
+        self.send_inbox_message(
+            run_id,
+            HostPrompt::plain(text),
+            false,
+            None,
+            None,
+            crate::ModelPreferenceUpdate::Keep,
+            link,
         )
     }
 
@@ -2953,6 +2979,15 @@ impl AgentRuntime {
     /// [`RuntimeError::UnknownRun`] for an unregistered run, otherwise the
     /// last delivery error, [`RuntimeError::RunTerminated`] when none was tried.
     pub fn deliver_notice(&self, run_id: RunId, text: &str) -> Result<RunId, RuntimeError> {
+        self.deliver_notice_linked(run_id, text, None)
+    }
+
+    pub(crate) fn deliver_notice_linked(
+        &self,
+        run_id: RunId,
+        text: &str,
+        link: Option<&evaluation_waits::NoticeLink<'_>>,
+    ) -> Result<RunId, RuntimeError> {
         let _retention_admission = self.retention_run_admission(run_id);
         self.deny_deleted_run(&run_id.to_string())?;
         let candidates = {
@@ -3000,7 +3035,9 @@ impl AgentRuntime {
             run_id: run_id.to_string(),
         };
         for candidate in candidates {
-            match self.send_internal_message(candidate, text.to_owned()) {
+            // Only the starter's own copy of the notice is tied to its group.
+            let link = link.filter(|link| link.run == candidate);
+            match self.send_internal_notice(candidate, text.to_owned(), link) {
                 Ok(()) => return Ok(candidate),
                 Err(error) => failure = error,
             }
@@ -3021,6 +3058,7 @@ impl AgentRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_inbox_message(
         &self,
         run_id: RunId,
@@ -3029,6 +3067,7 @@ impl AgentRuntime {
         initial_goal: Option<(String, Vec<String>)>,
         submission_id: Option<String>,
         model_preference_update: crate::ModelPreferenceUpdate,
+        notice_link: Option<&evaluation_waits::NoticeLink<'_>>,
     ) -> Result<(), RuntimeError> {
         self.validate_run_mutation(run_id)?;
         let phase = *self.entry(run_id)?.phase_rx.borrow();
@@ -3134,6 +3173,11 @@ impl AgentRuntime {
                 },
             )?;
             let enqueue = |seq| {
+                // The starter's `wait` must see the group finished no later than this
+                // input wakes it, so both happen inside this one step.
+                if let Some(link) = notice_link {
+                    link.enqueue(&input_id);
+                }
                 permit.send((
                     host.prompt.clone(),
                     trusted_user,

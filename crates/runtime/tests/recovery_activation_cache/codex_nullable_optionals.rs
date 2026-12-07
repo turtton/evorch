@@ -178,12 +178,22 @@ pub(super) fn assert_transition(
     let mut changed = Vec::new();
     // The question-group change rewrote these after this predecessor: they are held to their
     // fixed definition in the loop, and whether they change is not the predecessor's to say.
-    let rewritten = |name: &str| super::ask_user_schema::CHANGED.contains(&name);
+    let rewritten = |name: &str| {
+        super::ask_user_schema::CHANGED.contains(&name) || name == super::evaluation_wait::WAIT
+    };
     for (before, after) in old_defs.iter().zip(&new_defs) {
         if rewritten(&before.0) {
             // Held to the fixed definition, not to the predecessor.
-            let (description, parameters) = super::ask_user_schema::fixed_words(&before.0).unwrap();
+            let (description, parameters) = super::ask_user_schema::fixed_words(&before.0)
+                .or_else(|| super::evaluation_wait::fixed_words(&before.0))
+                .unwrap();
             assert_eq!(after.1, description, "{} description", before.0);
+            // Responses Lite leaves `uniqueItems` out of what it sends.
+            let parameters = if lite {
+                super::evaluation_wait::without_unique_items(parameters)
+            } else {
+                parameters
+            };
             assert_eq!(after.2, parameters, "{} parameters", before.0);
             continue;
         }

@@ -27,6 +27,11 @@ models = [{ id = "gpt-test", enabled = true, input_price = 2.0, output_price = 1
 /// Records notices and reloads, and answers every notice as the run's root.
 struct RecordingHost {
     notices: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    /// Registrations and group notices, in the order the host saw them.
+    log: Mutex<Vec<String>>,
+    /// Where evaluations are written: it exists only once a launch has begun creating them.
+    eval_dir: PathBuf,
+    watch_refusal: Mutex<Option<String>>,
     reloads: AtomicUsize,
     reload_failure: Mutex<Option<String>>,
 }
@@ -35,6 +40,32 @@ impl EvaluatorHost for RecordingHost {
     fn deliver_notice(&self, run_id: &str, notice: &str) -> Result<String, String> {
         let _ = self.notices.send((run_id.to_owned(), notice.to_owned()));
         Ok(format!("{run_id}-root"))
+    }
+
+    fn watch_group(
+        &self,
+        run_id: &str,
+        group: &str,
+    ) -> Result<Option<runtime::EvaluationGroupWatch>, String> {
+        if let Some(reason) = self.watch_refusal.lock().unwrap().clone() {
+            return Err(reason);
+        }
+        self.log.lock().unwrap().push(format!(
+            "watch {run_id} {group} started={}",
+            self.eval_dir.exists()
+        ));
+        Ok(None)
+    }
+
+    fn deliver_group_notice(
+        &self,
+        watch: Option<runtime::EvaluationGroupWatch>,
+        run_id: &str,
+        notice: &str,
+    ) -> Result<String, String> {
+        assert!(watch.is_none());
+        self.log.lock().unwrap().push(format!("notice {run_id}"));
+        self.deliver_notice(run_id, notice)
     }
 
     fn reload_config(&self) -> Result<(), String> {
@@ -68,6 +99,9 @@ impl Fixture {
         let (sender, notices) = tokio::sync::mpsc::unbounded_channel();
         let host = Arc::new(RecordingHost {
             notices: sender,
+            log: Mutex::default(),
+            eval_dir: user.path().join("eval"),
+            watch_refusal: Mutex::new(None),
             reloads: AtomicUsize::new(0),
             reload_failure: Mutex::new(None),
         });

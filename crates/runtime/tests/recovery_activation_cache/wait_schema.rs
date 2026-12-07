@@ -29,6 +29,7 @@ pub(super) struct PredecessorCatalog {
     pub wait_liveness: bool,
     pub wait_union: bool,
     pub child_completion: bool,
+    pub evaluation_wait: bool,
     pub code_symbols: bool,
     pub apply_patch_description: bool,
     pub apply_patch_description_override: bool,
@@ -102,6 +103,9 @@ impl PredecessorCatalog {
             .into();
             patch.description_overridden = false;
             return old;
+        }
+        if self.evaluation_wait {
+            return super::evaluation_wait::old_tools(successor);
         }
         if self.child_completion {
             return super::child_completion::old_tools(successor);
