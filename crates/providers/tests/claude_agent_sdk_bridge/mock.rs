@@ -119,6 +119,8 @@ struct OAuth {
     profile_bearers: Vec<Option<String>>,
     /// Messages are refused (401) although the credential still passes the profile lookup.
     messages_revoked: bool,
+    /// Messages requests from this ordinal on are answered 401.
+    revoked_from: Option<usize>,
 }
 
 /// What the token endpoint did.
@@ -290,6 +292,18 @@ impl Mock {
             .as_mut()
             .unwrap()
             .messages_revoked = true;
+    }
+
+    /// As [`Self::oauth_revoke_messages`] for the Messages requests that arrive as number
+    /// `ordinal` or later.
+    pub fn oauth_revoke_messages_from(&self, ordinal: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .revoked_from = Some(ordinal);
     }
 
     /// The bearer of every `GET /api/oauth/profile`, in arrival order.
@@ -673,6 +687,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         match state.oauth.as_mut() {
             Some(oauth)
                 if oauth.messages_revoked
+                    || oauth.revoked_from.is_some_and(|from| ordinal >= from)
                     || oauth.access_expired
                     || bearer.as_deref() != Some(oauth.access.as_str()) =>
             {

@@ -446,7 +446,11 @@ impl BridgeSession {
                     });
                     return Ok(session);
                 }
-                Some(_) if !restarted => {
+                Some(_)
+                    if !restarted
+                        && !matches!(&config.launch,
+                            AuthLaunch::Live(profile) if profile.stops_on_refresh()) =>
+                {
                     restarted = true;
                     session
                         .retire()

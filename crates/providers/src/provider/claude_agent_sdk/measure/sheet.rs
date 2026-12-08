@@ -37,6 +37,11 @@ pub enum Record {
         sdk_attempts: u32,
         native_attempts: u32,
         window_secs: u64,
+        /// When the window began: the first official connection of the allowance (the login
+        /// that was made for it included), in seconds since the epoch.
+        began_unix_secs: u64,
+        /// What was left of the window when the measurement was armed.
+        remaining_secs: u64,
         repeat_permitted: bool,
     },
     /// Written before the send: what was reserved for it.
@@ -65,6 +70,26 @@ pub enum Record {
         missing: Vec<&'static str>,
         /// Signals that did not arrive are listed as not observed, never as clear.
         not_observed: Vec<&'static str>,
+        /// The call ran from `began_ms` to `ended_ms` of the measurement.
+        began_ms: u64,
+        ended_ms: u64,
+        /// How many of the CLI's own resends of a refused credential were charged to the
+        /// refused-arrival count (not to the attempts).
+        refused_resends: u32,
+    },
+    /// The parallel pair: when each side ran, and for how long they ran together.
+    Parallel {
+        a_began_ms: u64,
+        a_ended_ms: u64,
+        b_began_ms: u64,
+        b_ended_ms: u64,
+        overlap_ms: u64,
+    },
+    /// Sessions were ended and their processes confirmed gone (or not).
+    Reclaimed {
+        when: &'static str,
+        runs: usize,
+        confirmed: bool,
     },
     /// The pair of first calls and what was judged of it.
     Pair {
@@ -92,6 +117,8 @@ pub enum Record {
         sent: u32,
         sdk_left: u32,
         native_left: u32,
+        /// The arrivals of the CLI's resends of refused credentials.
+        refused_resends: u32,
     },
 }
 
@@ -195,6 +222,7 @@ mod tests {
                 sent: 1,
                 sdk_left: 5,
                 native_left: 0,
+                refused_resends: 0,
             })
             .unwrap();
         let text = std::fs::read_to_string(sheet.path()).unwrap();
@@ -261,6 +289,9 @@ mod tests {
             total_ms: Some(9),
             missing: vec![],
             not_observed: vec!["overage"],
+            began_ms: 1,
+            ended_ms: 10,
+            refused_resends: 0,
         };
         let json = serde_json::to_value(&record).unwrap();
         let keys: Vec<&str> = json

@@ -11,10 +11,19 @@
 //! cargo run -p providers --example sdk_stage2_measure -- <start.json>
 //! ```
 //!
-//! The native comparison is not wired into this program: a start file that asks for it is
-//! refused (the harness accepts a native driver, none is given here).
+//! The native comparison is not wired into this program (this PR is the SDK's only): a start file
+//! that asks for it is refused. Allowing it needs a native driver wired and rehearsed first, in a
+//! PR of its own.
+//!
+//! `window_began_unix_secs` is when the allowance's first official connection was made: the
+//! login that was made for it counts, and the time it took is not given back. The measurement
+//! ends `window_secs` after it, and no call outlives that.
 
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use providers::{
     ProviderAuth, ToolSpec,
@@ -41,6 +50,7 @@ struct StartFile {
     bundle: PathBuf,
     sheet_dir: PathBuf,
     window_secs: u64,
+    window_began_unix_secs: u64,
     #[serde(default)]
     native: bool,
     #[serde(default)]
@@ -63,7 +73,10 @@ async fn main() {
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
         .unwrap_or_else(|e| refuse(&format!("the start file cannot be read: {e}")));
     if file.native {
-        refuse("the native comparison is not wired into this program; start with `native: false`");
+        refuse(
+            "the native comparison is not wired into this program (it needs a native driver \
+             wired and rehearsed in a PR of its own first); start with `native: false`",
+        );
     }
     let Some(expected) = AccountId::parse(&file.expected_account) else {
         refuse("the expected account is not an account digest");
@@ -77,6 +90,7 @@ async fn main() {
         store: file.store.clone(),
         expected_account: file.expected_account,
         sheet_dir: file.sheet_dir,
+        began_at: UNIX_EPOCH + Duration::from_secs(file.window_began_unix_secs),
         window: Duration::from_secs(file.window_secs),
         native: false,
         repeat: file.repeat,
@@ -93,7 +107,7 @@ async fn main() {
         account_id: expected.as_str().to_owned(),
         models: vec![MODEL.into()],
         bundle_dir: file.bundle,
-        launch: SdkLaunch::Live {
+        launch: SdkLaunch::LiveMeasured {
             store: file.store,
             expected: expected.clone(),
         },
@@ -130,6 +144,21 @@ async fn main() {
     println!("cache check passed: {:?}", report.cache_passed);
     println!("parallel pair passed: {:?}", report.parallel_passed);
     println!("not measured: {:?}", report.unmeasured);
+    println!(
+        "refused resends (counted apart): {}",
+        report.refused_resends
+    );
+    println!("sessions ended and confirmed gone: {}", report.reclaimed);
     println!("sheet: {}", report.sheet.display());
-    let _ = std::fs::remove_dir_all(&work);
+    // The harness has ended every session and waited for its processes before it returned; the
+    // directory is removed only after that, and kept when that could not be confirmed.
+    if report.reclaimed {
+        let _ = std::fs::remove_dir_all(&work);
+    } else {
+        eprintln!(
+            "sdk_stage2_measure: not every session was confirmed gone; {} is kept",
+            work.display()
+        );
+        std::process::exit(3);
+    }
 }

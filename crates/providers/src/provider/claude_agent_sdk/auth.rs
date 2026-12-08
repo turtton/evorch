@@ -175,6 +175,10 @@ pub struct LiveProfile {
     dir: PathBuf,
     expected: AccountId,
     pub(super) endpoints: Endpoints,
+    /// A credential that changes while the session starts ends the launch instead of starting
+    /// it once more (the measurement of stage 2 uses a fresh credential and stops when it needed
+    /// a refresh).
+    stop_on_refresh: bool,
 }
 
 impl LiveProfile {
@@ -186,7 +190,21 @@ impl LiveProfile {
             dir,
             expected,
             endpoints: Endpoints::Official,
+            stop_on_refresh: false,
         }
+    }
+
+    /// A launch that refuses, before any input is handed over, when the credential changed
+    /// while it started (a refresh happened), instead of starting once more.
+    #[must_use]
+    pub const fn stopping_on_refresh(mut self) -> Self {
+        self.stop_on_refresh = true;
+        self
+    }
+
+    /// Whether a credential that changed during the start ends the launch.
+    pub const fn stops_on_refresh(&self) -> bool {
+        self.stop_on_refresh
     }
 
     /// Sends the launch to a loopback stand-in of the official hosts. Tests only.

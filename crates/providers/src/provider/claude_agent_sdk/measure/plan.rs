@@ -14,13 +14,15 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{ContentBlock, Message, Role, provider::claude_agent_sdk::AccountId};
+use crate::{
+    ChatRequest, ContentBlock, Message, ProviderError, Role, provider::claude_agent_sdk::AccountId,
+};
 
 use super::{
-    budget::{Backend, Budget, REFUSED_CREDENTIAL_RESENDS, Refused, SDK_ATTEMPTS, WINDOW},
+    budget::{Backend, Budget, CALL_TIME, Refused, SDK_ATTEMPTS, WINDOW},
     driver::{CallOutput, Done, Driver},
     fixture::{self, FIXTURE_VERSION, FOLLOW_UP, FOLLOW_UP_AGAIN, Lines, MAX_OUTPUT_TOKENS, Side},
     judge::{self, Call, Reported},
@@ -39,7 +41,11 @@ pub struct Start {
     pub expected_account: String,
     /// Where the private sheet goes.
     pub sheet_dir: PathBuf,
-    /// The length of the measurement, at most [`WINDOW`].
+    /// When the window of the allowance began: the first official connection made for it, the
+    /// login that was made for it included. The measurement ends `window` after this, and
+    /// the time already used is not given back.
+    pub began_at: SystemTime,
+    /// The length of the allowance, at most [`WINDOW`].
     pub window: Duration,
     /// The native comparison was permitted.
     pub native: bool,
@@ -59,8 +65,10 @@ pub enum StartRefusal {
     NoAccount,
     #[error("the person has not confirmed that Extra Usage is off for the account")]
     ExtraUsageNotConfirmed,
-    #[error("the window of {0:?} is empty or longer than the allowance")]
+    #[error("the window of {0:?} is empty or longer than the allowance, or began in the future")]
     Window(Duration),
+    #[error("{0:?} of the window is left, which is not enough for a call")]
+    Expired(Duration),
     #[error(transparent)]
     Sheet(#[from] SheetError),
 }
@@ -85,6 +93,13 @@ impl Armed {
 }
 
 impl Start {
+    /// What is left of the window now.
+    pub fn remaining(&self) -> Duration {
+        (self.began_at + self.window)
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+    }
+
     /// Checks everything a measurement needs before it may start, and creates its sheet.
     /// `keep_out` are the paths the sheet may not be inside (the transcripts, the temporary
     /// directory); the credential store is always one.
@@ -105,8 +120,15 @@ impl Start {
         if !self.extra_usage_off_confirmed {
             return Err(StartRefusal::ExtraUsageNotConfirmed);
         }
-        if self.window.is_zero() || self.window > WINDOW {
+        if self.window.is_zero()
+            || self.window > WINDOW
+            || self.began_at > SystemTime::now() + Duration::from_secs(5)
+        {
             return Err(StartRefusal::Window(self.window));
+        }
+        let remaining = self.remaining();
+        if remaining < CALL_TIME {
+            return Err(StartRefusal::Expired(remaining));
         }
         let mut forbidden = vec![self.store.as_path()];
         forbidden.extend_from_slice(keep_out);
@@ -125,6 +147,11 @@ impl Start {
                 0
             },
             window_secs: self.window.as_secs(),
+            began_unix_secs: self
+                .began_at
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            remaining_secs: remaining.as_secs(),
             repeat_permitted: self.repeat,
         })?;
         Ok(Armed {
@@ -173,6 +200,10 @@ pub struct Report {
     pub cache_passed: Option<bool>,
     /// The parallel pair both finished, with their own answers.
     pub parallel_passed: Option<bool>,
+    /// The sessions of the measurement were ended and their processes confirmed gone.
+    pub reclaimed: bool,
+    /// The arrivals the CLI's own resends of refused credentials made (not attempts).
+    pub refused_resends: u32,
     pub sheet: PathBuf,
 }
 
@@ -223,6 +254,11 @@ pub struct Harness<'a> {
     calls: Vec<CallLine>,
     unmeasured: Vec<&'static str>,
     ended: Option<Ending>,
+    /// The agreed end of the measurement; no call outlives it.
+    deadline: Instant,
+    /// The runs that hold a session, until they are ended.
+    runs: Vec<(Backend, String)>,
+    reclaimed: bool,
 }
 
 impl<'a> Harness<'a> {
@@ -233,8 +269,13 @@ impl<'a> Harness<'a> {
         pace: Pace,
     ) -> Self {
         let Armed { start, sheet, .. } = armed;
-        let budget = Budget::new(start.native, Instant::now(), start.window);
+        let now = Instant::now();
+        let remaining = start.remaining();
+        let budget = Budget::new(start.native, now, remaining);
         Self {
+            deadline: now + remaining.min(WINDOW),
+            runs: Vec::new(),
+            reclaimed: true,
             start,
             sheet,
             budget,
@@ -256,7 +297,7 @@ impl<'a> Harness<'a> {
             self.unmeasured.push("native");
             let _ = self.note_unmeasured("native", "the native driver was not given");
             self.start.native = false;
-            self.budget = Budget::new(false, Instant::now(), self.start.window);
+            self.budget = Budget::new(false, Instant::now(), self.start.remaining());
         }
         let cache = self.cache_check().await;
         let mut parallel = None;
@@ -268,6 +309,9 @@ impl<'a> Harness<'a> {
                 self.unmeasured.push("native");
             }
         }
+        // Whatever ended the measurement, the sessions are ended and their processes confirmed gone
+        // before anything of the run's directory is removed.
+        self.reclaim(None, "end").await;
         let ending = self.ended.clone().unwrap_or(Ending::Completed);
         let reason = match &ending {
             Ending::Completed => "completed".to_owned(),
@@ -279,8 +323,11 @@ impl<'a> Harness<'a> {
             sent: self.budget.sent(),
             sdk_left: self.budget.left(Backend::Sdk),
             native_left: self.budget.left(Backend::Native),
+            refused_resends: self.budget.refused_resends(),
         });
         Report {
+            reclaimed: self.reclaimed,
+            refused_resends: self.budget.refused_resends(),
             ending,
             calls: self.calls,
             sdk_left: self.budget.left(Backend::Sdk),
@@ -307,9 +354,90 @@ impl<'a> Harness<'a> {
         }
     }
 
+    /// Ends the sessions of the runs that start with `prefix` (all of them without one) and waits
+    /// until their processes are gone. A session that cannot be confirmed gone is reported, and
+    /// nothing new is started after it.
+    async fn reclaim(&mut self, prefix: Option<&str>, when: &'static str) -> bool {
+        let (mut sdk, mut native) = (Vec::new(), Vec::new());
+        self.runs.retain(|(backend, run)| {
+            if prefix.is_some_and(|p| !run.starts_with(p)) {
+                return true;
+            }
+            match backend {
+                Backend::Sdk => sdk.push(run.clone()),
+                Backend::Native => native.push(run.clone()),
+            }
+            false
+        });
+        let runs = sdk.len() + native.len();
+        let mut confirmed = true;
+        if !sdk.is_empty() {
+            confirmed &= self.sdk.release(&sdk).await;
+        }
+        if !native.is_empty() {
+            confirmed &= self.driver(Backend::Native).release(&native).await;
+        }
+        if runs > 0 {
+            if !confirmed {
+                self.reclaimed = false;
+            }
+            if self
+                .sheet
+                .append(&Record::Reclaimed {
+                    when,
+                    runs,
+                    confirmed,
+                })
+                .is_err()
+            {
+                self.ended.get_or_insert(Ending::SheetFailed);
+                self.budget.stop();
+            }
+        }
+        confirmed
+    }
+
+    fn note_run(&mut self, backend: Backend, run: &str) {
+        if !self.runs.iter().any(|(b, r)| *b == backend && r == run) {
+            self.runs.push((backend, run.to_owned()));
+        }
+    }
+
+    /// One send that does not outlive the agreed end of the measurement. A call cut by it has
+    /// an outcome nobody knows: it is reported as a timeout and stays in the denominator.
+    async fn send_bounded(
+        driver: &dyn Driver,
+        deadline: Instant,
+        request: &ChatRequest,
+    ) -> CallOutput {
+        let began = Instant::now();
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            driver.send(request),
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(_) => CallOutput {
+                result: Err(ProviderError::Timeout),
+                signals: Vec::new(),
+                signals_lost: false,
+                first_delta: None,
+                total: began.elapsed(),
+                began,
+                ended: Instant::now(),
+                cut: true,
+            },
+        }
+    }
+
     async fn pause(&mut self) {
         if let Some(last) = self.last_send {
-            let wait = self.pace.gap.saturating_sub(last.elapsed());
+            let wait = self
+                .pace
+                .gap
+                .saturating_sub(last.elapsed())
+                .min(self.budget.remaining(Instant::now()));
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
@@ -342,6 +470,16 @@ impl<'a> Harness<'a> {
                 if !can_repeat {
                     self.unmeasured.push("cache");
                     self.end(StopReason::Unjudgeable);
+                    return CacheOutcome {
+                        passed: None,
+                        verdict: None,
+                    };
+                }
+                // The first pair is ended and confirmed gone before the second one starts: the
+                // resident sessions are never more than the two that are being measured.
+                if !self.reclaim(Some("stage2-1-"), "before_repeat").await {
+                    self.unmeasured.push("cache");
+                    self.end(StopReason::NotReclaimed);
                     return CacheOutcome {
                         passed: None,
                         verdict: None,
@@ -513,8 +651,9 @@ impl<'a> Harness<'a> {
         if !self.reserve(backend, &[label], &[bytes], MAX_OUTPUT_TOKENS, started) {
             return None;
         }
+        self.note_run(backend, run);
         self.last_send = Some(started);
-        let output = driver.send(&request).await;
+        let output = Self::send_bounded(driver, self.deadline, &request).await;
         let seq = self.seq;
         self.settle(seq, backend, label, run, driver, output)
     }
@@ -576,8 +715,24 @@ impl<'a> Harness<'a> {
         driver: &dyn Driver,
         output: CallOutput,
     ) -> Option<(Call, Done)> {
-        let mut not_observed = Vec::new();
+        // What did not arrive is recorded for a failed call as for a finished one.
+        let mut not_observed: Vec<&'static str> = if driver.reports_signals() {
+            stop::unobserved(&output.signals)
+        } else {
+            vec![
+                "rate_limit_window",
+                "overage",
+                "model_usage",
+                "retry_notice",
+            ]
+        };
         let mut missing = Vec::new();
+        let (began_ms, ended_ms) = (
+            millis(self.budget.elapsed(output.began)),
+            millis(self.budget.elapsed(output.ended)),
+        );
+        let mut refused_resends = 0;
+        let cut = output.cut;
         let mut line = CallLine {
             label: label.to_owned(),
             backend,
@@ -595,12 +750,19 @@ impl<'a> Harness<'a> {
         let outcome;
         match output.result {
             Err(error) => {
-                let reason = stop::from_error(&error);
+                let reason = if cut {
+                    StopReason::Deadline
+                } else {
+                    stop::from_error(&error)
+                };
                 if reason == StopReason::Unauthorized {
-                    self.budget
-                        .charge_resends(backend, REFUSED_CREDENTIAL_RESENDS);
+                    // The CLI's own resends are no attempts (the allowance counts what the
+                    // service processes, one per permission): they are counted apart, and the
+                    // refusal ends the whole measurement below.
+                    self.budget.note_refused_credential();
+                    refused_resends = super::budget::REFUSED_CREDENTIAL_RESENDS;
                 }
-                outcome = if matches!(reason, StopReason::Failed(None)) {
+                outcome = if matches!(reason, StopReason::Failed(None) | StopReason::Deadline) {
                     "unknown"
                 } else {
                     "failed"
@@ -620,22 +782,6 @@ impl<'a> Harness<'a> {
                             .iter()
                             .find_map(|signal| stop::from_signal(signal, driver.model()));
                     }
-                    if !output.signals.iter().any(|s| {
-                        matches!(
-                            s,
-                            crate::provider::claude_agent_sdk::SdkSignal::RateLimit { .. }
-                        )
-                    }) {
-                        not_observed.push("rate_limit_window");
-                    }
-                    not_observed.push("retry_notice");
-                } else {
-                    not_observed.extend([
-                        "rate_limit_window",
-                        "overage",
-                        "model_usage",
-                        "retry_notice",
-                    ]);
                 }
                 let reported = if signals_ok {
                     stop::reported_of(&output.signals)
@@ -685,7 +831,11 @@ impl<'a> Harness<'a> {
                                     stop.get_or_insert(StopReason::AuxiliaryInference);
                                 }
                             }
-                            None => not_observed.push("model_usage"),
+                            // The models arrived without the counts the check needs.
+                            None if !not_observed.contains(&"model_usage") => {
+                                not_observed.push("model_usage_counts");
+                            }
+                            None => {}
                         }
                     }
                     if done.asks_for_tool {
@@ -718,6 +868,9 @@ impl<'a> Harness<'a> {
             total_ms: Some(millis(line.total)),
             missing,
             not_observed,
+            began_ms,
+            ended_ms,
+            refused_resends,
         };
         self.calls.push(line);
         if self.sheet.append(&record).is_err() {
@@ -758,11 +911,38 @@ impl<'a> Harness<'a> {
             return None;
         }
         self.last_send = Some(now);
-        let (out_a, out_b) =
-            futures_util::future::join(driver.send(&request_a), driver.send(&request_b)).await;
+        let deadline = self.deadline;
+        let (out_a, out_b) = futures_util::future::join(
+            Self::send_bounded(driver, deadline, &request_a),
+            Self::send_bounded(driver, deadline, &request_b),
+        )
+        .await;
+        // The sides ran together only if each began before the other ended; both finishing
+        // says nothing about that.
+        let together = out_a
+            .ended
+            .min(out_b.ended)
+            .saturating_duration_since(out_a.began.max(out_b.began));
+        let spans = [out_a.began, out_a.ended, out_b.began, out_b.ended]
+            .map(|at| millis(self.budget.elapsed(at)));
         // Both were sent: both are settled (and stay in the denominator) whatever the first shows.
         let done_a = self.settle(self.seq - 1, Backend::Sdk, "A3", &a.run, driver, out_a);
         let done_b = self.settle(self.seq, Backend::Sdk, "B3", &b.run, driver, out_b);
+        if self
+            .sheet
+            .append(&Record::Parallel {
+                a_began_ms: spans[0],
+                a_ended_ms: spans[1],
+                b_began_ms: spans[2],
+                b_ended_ms: spans[3],
+                overlap_ms: millis(together),
+            })
+            .is_err()
+        {
+            self.ended.get_or_insert(Ending::SheetFailed);
+            self.budget.stop();
+            return Some(false);
+        }
         let (Some((_, done_a)), Some((_, done_b))) = (done_a, done_b) else {
             return Some(false);
         };
@@ -776,8 +956,16 @@ impl<'a> Harness<'a> {
             && !done_b.text.contains(fixture::first_line(Side::A, b.lines));
         if !(own_a && own_b) {
             self.end(StopReason::CacheFailed);
+            return Some(false);
         }
-        Some(own_a && own_b)
+        if together.is_zero() {
+            // Two answers that came one after the other are not two inferences that ran
+            // together: nothing is said of the parallel case.
+            self.unmeasured.push("parallel_overlap");
+            let _ = self.note_unmeasured("parallel_overlap", "the two sends did not overlap");
+            return Some(false);
+        }
+        Some(true)
     }
 
     /// The native comparison: two sessions of their own, each a first call and an ordinary

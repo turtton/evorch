@@ -58,6 +58,10 @@ pub enum SdkLaunch {
     /// bound to `expected`: the account the user chose for a new run (a resumed run is
     /// judged against its saved binding too). It is never taken from the current credential.
     Live { store: PathBuf, expected: AccountId },
+    /// As [`Self::Live`] for the measurement of stage 2 (a person starts it; no configuration
+    /// reaches it): a credential that had to be refreshed while a session started ends the
+    /// launch before any input is handed over, where the product starts it once more.
+    LiveMeasured { store: PathBuf, expected: AccountId },
 }
 
 /// What a profile selects: which bundle runs, and how its sessions authenticate.
@@ -1846,7 +1850,7 @@ fn launch_target(settings: &SdkSettings) -> Result<LaunchTarget, ProviderError> 
         SdkLaunch::Offline { addr, ca } => LoopbackUpstream::new(*addr, ca.clone())
             .map(LaunchTarget::Offline)
             .map_err(|error| unavailable(error.to_string())),
-        SdkLaunch::Live { store, expected } => {
+        SdkLaunch::Live { store, expected } | SdkLaunch::LiveMeasured { store, expected } => {
             if !store.is_absolute() {
                 return Err(unavailable(
                     "the credential store of a live launch must be an absolute path",
@@ -1857,7 +1861,10 @@ fn launch_target(settings: &SdkSettings) -> Result<LaunchTarget, ProviderError> 
                     "the account a live launch is bound to is not the profile's account",
                 ));
             }
-            let profile = LiveProfile::new(store.clone(), expected.clone());
+            let mut profile = LiveProfile::new(store.clone(), expected.clone());
+            if matches!(settings.launch, SdkLaunch::LiveMeasured { .. }) {
+                profile = profile.stopping_on_refresh();
+            }
             Ok(LaunchTarget::Live(super::redirect_for_tests(profile)))
         }
     }

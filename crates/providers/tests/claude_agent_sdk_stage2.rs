@@ -153,8 +153,9 @@ async fn a_refused_credential_costs_at_most_three_refused_arrivals() {
     let arrived = rig.mock.requests().len();
     let refused = rig.mock.oauth_stats().unauthorized_messages as usize;
     assert_eq!(refused, arrived, "no arrival was processed");
-    assert!((1..=3).contains(&arrived), "{arrived}");
-    assert!(rig.mock.refresh_posts() <= 1);
+    // The boundary exactly: the send and the CLI's two resends, after one token refresh.
+    assert_eq!(arrived, 3, "{arrived}");
+    assert_eq!(rig.mock.refresh_posts(), 1);
 }
 
 async fn signals_of_one_turn(rig: &LiveRig, run: &str) -> Vec<SdkSignal> {
@@ -327,6 +328,7 @@ async fn rehearse(rig: &LiveRig) -> (Report, tempfile::TempDir) {
     let sheets = tempfile::tempdir().unwrap();
     std::fs::set_permissions(sheets.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let start = Start {
+        began_at: std::time::SystemTime::now(),
         question_id: "question-0123456789abcdef".into(),
         store: rig.profile.dir.clone(),
         expected_account: rig.account.as_str().to_owned(),
@@ -497,23 +499,85 @@ async fn an_overage_signal_through_the_product_client_ends_the_measurement_at_th
     assert_eq!(rig.mock.requests().len(), 1);
 }
 
-// Given: a refused credential
-// Then: the harness ends at the first call, all arrivals were refused, at most three arrived,
-//       and the attempts left are charged for the resends
+// Given: a service that reports the ordinary window as nearly used and nothing about overage
+// Then: the first call's notice alone ends the measurement; one arrival only, however long it waits
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_credential_through_the_product_client_ends_the_measurement_and_is_charged() {
+async fn a_quota_warning_alone_through_the_product_client_ends_the_measurement_at_the_first_call() {
     let rig = LiveRig::new().await;
-    rig.mock.oauth_revoke_messages();
+    rig.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: allowed_warning",
+        "anthropic-ratelimit-unified-reset: 4102444800",
+        "anthropic-ratelimit-unified-representative-claim: five_hour",
+        // What makes the CLI report the window as `allowed_warning`: the 5-hour window is past
+        // its warning threshold. No overage header of any kind.
+        "anthropic-ratelimit-unified-5h-utilization: 0.91",
+        "anthropic-ratelimit-unified-5h-reset: 4102444800",
+        "anthropic-ratelimit-unified-5h-surpassed-threshold: 0.9",
+    ]);
+    let (report, _sheets) = rehearse(&rig).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::QuotaWarning));
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1);
+}
+
+// Given: a refused credential at the first call, and at the first follow-up
+// Then: the harness ends there; every arrival was refused; the arrivals are the send and exactly
+//       the two resends the harness counts apart (three), after one token refresh; none arrives
+//       after the refusal however long the stand-in is watched; the attempts left only count
+//       the sends reserved (the resends are no attempts) and never more than six were sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_credential_through_the_product_client_ends_the_measurement_and_its_resends_are_counted_apart()
+ {
+    for (case, first_refused) in [("the first call", 1), ("a follow-up", 3)] {
+        let rig = LiveRig::new().await;
+        rig.mock.oauth_revoke_messages_from(first_refused);
+        let (report, _sheets) = rehearse(&rig).await;
+        assert_eq!(
+            report.ending,
+            Ending::Stopped(StopReason::Unauthorized),
+            "{case}"
+        );
+        rig.settle().await;
+        let arrived = rig.mock.requests().len();
+        // The calls before the refusal were processed (one arrival each), the refused one
+        // arrived three times.
+        assert_eq!(arrived, (first_refused - 1) + 3, "{case}");
+        assert_eq!(
+            rig.mock.oauth_stats().unauthorized_messages as usize,
+            3,
+            "{case}"
+        );
+        assert_eq!(report.refused_resends, 2, "{case}");
+        assert_eq!(
+            usize::try_from(6 - report.sdk_left).unwrap(),
+            first_refused,
+            "{case}: the sends reserved, the resends are no attempts"
+        );
+        assert!(report.reclaimed, "{case}");
+    }
+}
+
+// Given: a refused credential for both sides of the parallel pair
+// Then: the measurement ends, the two sides were sent (both stay in the denominator), no more
+//       than the three arrivals of each side reached the service, and none came after
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_both_parallel_sides_costs_at_most_six_refused_arrivals_and_ends_it() {
+    let rig = LiveRig::new().await;
+    rig.mock.oauth_revoke_messages_from(5);
     let (report, _sheets) = rehearse(&rig).await;
     assert_eq!(report.ending, Ending::Stopped(StopReason::Unauthorized));
     rig.settle().await;
     let arrived = rig.mock.requests().len();
-    assert!((1..=3).contains(&arrived), "{arrived}");
+    let in_parallel = arrived - 4;
+    assert!((2..=6).contains(&in_parallel), "{in_parallel}");
+    assert_eq!(report.refused_resends, 4);
+    assert_eq!(report.sdk_left, 0, "all six sends were reserved");
+    rig.settle().await;
     assert_eq!(
-        rig.mock.oauth_stats().unauthorized_messages as usize,
-        arrived
+        rig.mock.requests().len(),
+        arrived,
+        "nothing after the refusal"
     );
-    assert_eq!(report.sdk_left, 6 - 1 - 2);
 }
 
 // Given: the product client in its live configuration, and a start that fails each check: another
@@ -594,4 +658,177 @@ async fn a_missing_overflow_item_is_accepted_which_is_the_known_limit_of_the_sta
         .await
         .expect("accepted: the CLI reports the missing item as false");
     assert_eq!(rig.mock.requests().len(), 1);
+}
+
+// Given: a credential that is expired when the measurement starts, and the same credential
+//        under the product's own launch
+// When: the harness sends its first call
+// Then: the measured start stops before any input is handed over: no Messages request arrived
+//       (the refresh itself is the one request of the platform host), and the sessions are gone;
+//       the product launch (the positive control) refreshes, starts again and does send
+#[tokio::test(flavor = "multi_thread")]
+async fn a_measurement_start_that_needs_a_refresh_sends_nothing() {
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expired: true,
+        ..Default::default()
+    })
+    .await;
+    let (report, _sheets) = rehearse(&rig).await;
+    assert!(matches!(report.ending, Ending::Stopped(_)), "{report:?}");
+    assert_eq!(rig.mock.requests().len(), 0, "no Messages request");
+    assert_eq!(rig.mock.refresh_posts(), 1);
+    assert!(report.reclaimed);
+    assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
+    // The positive control: the product's own launch sends after its refresh.
+    let control = LiveRig::with(live_rig::RigSpec {
+        expired: true,
+        ..Default::default()
+    })
+    .await;
+    control
+        .send("run-control", &first_turn("hello there"))
+        .await
+        .unwrap();
+    assert_eq!(control.mock.requests().len(), 1);
+}
+
+// Given: the host's own input: instructions, a three-tool catalog in a chosen order, a first
+//        turn that makes the model call a tool, the tool's result, and then an ordinary follow-up
+// When: they go through the product client in its live configuration against the cache-deriving stand-in
+// Then: the wire carries the host's instructions, the catalog in the host's order with the
+//       host's descriptions and schemas, the host's first message; the result goes back under
+//       the id of the call the model made, with the host's text; and the follow-up keeps the
+//       previous request whole and is served from the cache by its input (the previous input
+//       within 32 tokens)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wire_carries_the_hosts_input_and_catalog_and_a_tool_result_keeps_its_call() {
+    use providers::{ProviderClient as _, ToolResultContent, ToolSpec};
+    let rig = LiveRig::new().await;
+    let tool = |name: &str, description: &str| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        description_overridden: false,
+        codex_nullable_closed_v1: false,
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": format!("for {name}")}},
+            "required": ["path"]
+        }),
+    };
+    let catalog = vec![
+        tool("write", "Write a file of the fixture"),
+        tool("list", "List the files of the fixture"),
+        tool("read", "Read a file of the fixture"),
+    ];
+    let send = |conversation: Vec<providers::Message>| {
+        let mut request = LiveRig::request("run-catalog", &conversation);
+        request.tools = catalog.clone();
+        let client = &rig.client;
+        let auth = rig.auth.clone();
+        async move { client.send(&auth, &request).await.unwrap() }
+    };
+    let first = first_turn(r#"go [call-tool:write:{"path":"fixture"}]"#);
+    let called = send(first.clone()).await;
+    let call_id = called
+        .message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } => {
+                assert!(name.ends_with("write"), "{name}");
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .expect("the model called a tool");
+    let mut history = first;
+    history.push(called.message);
+    history.push(providers::Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: call_id.clone(),
+            content: vec![ToolResultContent::Text {
+                text: "written: fixture".into(),
+            }],
+            is_error: false,
+        }],
+    });
+    let done = send(history.clone()).await;
+    history.push(done.message);
+    history.push(LiveRig::text(Role::User, "and once more"));
+    send(history).await;
+
+    let wire = rig.mock.requests();
+    assert_eq!(wire.len(), 3);
+    for request in &wire {
+        // The whole catalog of the host, once each, in the order the pinned Claude Code puts
+        // the tools of an MCP server on the wire (by name; the same on every request), each
+        // with the host's description and schema.
+        let mut expected: Vec<&ToolSpec> = catalog.iter().collect();
+        expected.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(
+            request.tools,
+            expected
+                .iter()
+                .map(|t| format!("mcp__evorch__{}", t.name))
+                .collect::<Vec<_>>()
+        );
+        for (wire_tool, host_tool) in request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+        {
+            assert_eq!(wire_tool["description"], host_tool.description.as_str());
+            assert_eq!(
+                wire_tool["input_schema"]["required"],
+                host_tool.input_schema["required"]
+            );
+            assert_eq!(
+                wire_tool["input_schema"]["properties"],
+                host_tool.input_schema["properties"]
+            );
+        }
+        // The host's instructions follow the SDK's billing header.
+        let system = request.body["system"].as_array().unwrap();
+        assert!(
+            system[1..].iter().any(|block| block["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(live_rig::SYSTEM))),
+            "{system:?}"
+        );
+    }
+    assert_eq!(
+        wire[0].body["messages"][0]["content"]
+            .to_string()
+            .matches("call-tool:write")
+            .count(),
+        1,
+        "the host's first message is the first message"
+    );
+    // The result went back under the call's own id with the host's text, once.
+    assert!(wire[0].tool_results.is_empty());
+    assert_eq!(wire[1].tool_results.len(), 1);
+    assert_eq!(wire[1].tool_results[0].id, call_id);
+    // The SDK appends its own reminder to a result; the host's text leads, once.
+    assert!(wire[1].tool_results[0].text.starts_with("written: fixture"));
+    assert_eq!(
+        wire[1].tool_results[0]
+            .text
+            .matches("written: fixture")
+            .count(),
+        1
+    );
+    assert!(!wire[1].tool_results[0].is_error);
+    assert_eq!(
+        wire[2].tool_results.len(),
+        1,
+        "kept in the history, not sent again as a new one"
+    );
+    assert_eq!(wire[2].tool_results[0].id, call_id);
+    // The follow-up continues the previous request and reuses its input by the bytes.
+    assert_eq!(host_prefix_broken(&wire[1].body, &wire[2].body), None);
+    assert_eq!(host_prefix_broken(&wire[0].body, &wire[1].body), None);
+    assert!(wire[2].cached_bytes + 32 * mock::BYTES_PER_TOKEN >= wire[1].prompt_bytes);
+    assert!(wire[1].cached_bytes + 32 * mock::BYTES_PER_TOKEN >= wire[0].prompt_bytes);
 }

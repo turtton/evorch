@@ -3,6 +3,10 @@
 //! launch, the credential check, the sandbox and the relay are the product's; only the
 //! destination is redirected (a test-only feature) and every credential is made when the test
 //! runs. No real account and no real service is involved.
+//!
+//! A rig owns process-wide state (the host services, the redirect of the live hosts): run these
+//! tests with nextest, which gives each test a process of its own (the CI does); two rigs in one
+//! process, as plain `cargo test` threads would make, are not supported.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -142,8 +146,14 @@ impl LiveRig {
     /// [`Self::request`].
     pub fn driver(&self) -> ClientDriver<ClaudeAgentSdkClient> {
         let tools = Self::request("shape", &[]).tools;
+        // The measurement is always the measured launch: a credential that needed a refresh
+        // while a session started ends the start before any input is handed over.
+        let mut settings = self.settings.clone();
+        if let SdkLaunch::Live { store, expected } = settings.launch.clone() {
+            settings.launch = SdkLaunch::LiveMeasured { store, expected };
+        }
         ClientDriver::new(
-            ClaudeAgentSdkClient::new(self.settings.clone(), None),
+            ClaudeAgentSdkClient::new(settings, None),
             self.auth.clone(),
             RequestShape {
                 model: MODEL.into(),

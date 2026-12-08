@@ -354,11 +354,11 @@ bridge が CLI に渡す env（`bridge.mjs::NO_INTERNAL_RETRY_ENV`）：`CLAUDE_
 |---|---|---|
 | 429、500、529、400、応答前の切断、stream 途中の切断 | 1（待機 6 秒後も 1） | `claude_agent_sdk_stage2` の `a_429_is_not_sent_again` ほか 5 件 |
 | tool 呼出しの応答 | 1（ToolResult を含む要求なし、host に batch が渡る） | `a_tool_call_is_handed_to_the_host_and_nothing_more_is_sent` |
-| 認証拒否（401） | **3**（すべて拒否、token 更新 1 回、session は止まる） | `a_refused_credential_costs_at_most_three_refused_arrivals` |
+| 認証拒否（401） | **3**（すべて拒否、token 更新 1 回、session は止まる。mock の到着数で境界ちょうど 3） | `a_refused_credential_costs_at_most_three_refused_arrivals`、`a_refused_credential_through_the_product_client_ends_the_measurement_and_its_resends_are_counted_apart`、`a_refusal_of_both_parallel_sides_costs_at_most_six_refused_arrivals_and_ends_it` |
 
 実測した既定 env では 5xx/529 が 60 秒に 7 件以上再送され、`MAX_RETRIES=0` だけでは切断が非 stream の再送を起こした（これが 7 変数を揃える理由）。
 
-**既知の限界：401 は env で止められない。** CLI は 401 を受けると token を 1 回 refresh し（`platform.claude.com` への POST 1 件、profile の再取得）、同じ要求を最大 2 回再送する。到着はすべて拒否され推論にならないが、1 許可につき上流の `/v1/messages` 到着は最大 3 件。harness は 401 を停止条件とし、再送分（`REFUSED_CREDENTIAL_RESENDS` = 2）を試行数から差し引く。K11 の依頼文の見込み欄にこの件数を書く。
+**既知の限界：401 は env で止められない。** CLI は 401 を受けると token を 1 回 refresh し（`platform.claude.com` への POST 1 件、profile の再取得）、同じ要求を最大 2 回再送する。到着はすべて拒否され推論にならないが、1 許可につき上流の `/v1/messages` 到着は最大 3 件。**数え方（本人の選択 `question-db5c1ccb10e302b19dfe1f3fa41240ca-0`、案 A）：** 上限の 6 件（native 比較を含めて 10 件）は「サービスが処理した推論の試行」で、送信前の予約は 1 送信につき 1 件（並列は 2 件）。401 で拒否されて届いた CLI の再送は推論の試行ではなく、別に数える（`Budget::refused_resends`、sheet の `refused_resends`）。401 が 1 回でも返ったら測定全体を止め、以後は並列・native を含めて新しい送信も新しい試行もない。並列の片方が 401 でも、もう片方が送信済みなら分母に残る。401 で届く上限は、直列の 1 送信で 3 件（初回 1＋再送 2）、並列の両側で 6 件（再送は 4）。`REFUSED_CREDENTIAL_RESENDS` = 2、`MAX_REFUSED_ARRIVALS` = 6。K11 の依頼文の見込み欄・件数欄に、この数え方を本人の承認事項として書く。
 
 ## 停止信号（bridge → host → harness）
 
@@ -382,9 +382,10 @@ protocol 9。`signals.mjs` が、`rate_limit_event` の `isUsingOverage`・`over
 
 ## 測定 harness（`measure/`、`examples/sdk_stage2_measure.rs`）
 
-`Start`（K11 の question ID・store・期待 account・Extra Usage off の確認・sheet の場所・窓）が揃わなければ何も起動しない。実行は example だけで、CI では build されるだけで走らない。事前予約（件数・時間・入力 bytes・出力 tokens・入力 token の最悪値、並列は 2 件同時）、送信の前後の追記（本人領域の private directory、store・transcript・tmp の外、既存ならば拒否）、判定（`judge.rs`：T_A = T_B、S ≠ 0、S・R_A が各 `T − 32` 未満、A2・B2 が各 `T − 32` 以上かつ自分の識別子）、やり直し 1 回（K11 に含まれ、SDK 4 件分と時間が残るとき）を持つ。native の driver を渡す口はあるが、example には配線していない。
+`Start`（K11 の question ID・store・期待 account・Extra Usage off の確認・sheet の場所・窓）が揃わなければ何も起動しない。実行は example だけで、CI では build されるだけで走らない。事前予約（件数・時間・入力 bytes・出力 tokens、並列は 2 件同時。入力 bytes は送信前の上限で、入力 token の事前計数はなく、24,576 tokens/call とその 6（native 込み 10）件分は実 usage が分かってからの事後の停止線）、送信の前後の追記（本人領域の private directory、store・transcript・tmp の外、既存ならば拒否）、判定（`judge.rs`：T_A = T_B、S ≠ 0、S・R_A が各 `T − 32` 未満、A2・B2 が各 `T − 32` 以上かつ自分の識別子）、やり直し 1 回（K11 に含まれ、SDK 4 件分と時間が残るとき。やり直しの前に旧組を run 単位で終了し、プロセスの消滅を確認する。確認できなければやり直さない。終了時も全 session を終了・確認してから作業領域を消す）を持つ。窓（20 分）は最初の公式接続（今回のための login を含む）から数え（`Start.began_at`、example の `window_began_unix_secs`）、起動・送信・待機のどれも期限を越えない。越えた呼出しは成否不明で分母に残る。並列は 2 件の処理区間（開始・終了）を sheet に残し、重なりが 0 なら並列合格にしない。信号は成否にかかわらず項目別に「観測／未観測」を記録し、CLI が補う `is_using_overage: false` は観測に数えない。通常枠の `allowed_warning`（未知の status を含む）も単独で停止する。測定の起動は `SdkLaunch::LiveMeasured`（資格情報が起動中に更新されたら、入力を渡す前に停止し、製品の 1 回の再起動はしない）。
+**native 比較はこの PR では配線していない。** example は native を含む start file を拒否する。native 比較を許可する場合は、別の PR で native の driver を配線して予行することが先に要る（harness の native 分岐は rehearsal で検証済みで、停止後に native への到着が 0 であることを各停止で確認している）。TTFT の判定は、測定前に決めた扱い（同条件の既存値／免除／PR3 保留）に従う。
 
-試験（`measure/rehearsal.rs`、製品 client を通すもの `claude_agent_sdk_stage2` の harness 系）：総入力不一致・`S=0`・等号で follow-up 0、1 token 不足・429・成否不明・混線で以後 0（やり直しを含む）、2 回目の判定不能で終了、byte 超過・usage 欠落・入力線で送信 0、停止後に native 0、並列で送信済みの片側が分母に残る、sheet の前後追記。
+試験（`measure/rehearsal.rs`、製品 client を通すもの `claude_agent_sdk_stage2` の harness 系）：総入力不一致・`S=0`・等号で follow-up 0、1 token 不足・429・成否不明・混線で以後 0（やり直しを含む）、2 回目の判定不能で終了、byte 超過・usage 欠落・入力線で送信 0、停止後に native 0（native を許可して driver を渡した状態の 4 通りを含む）、並列で送信済みの片側が分母に残る、sheet の前後追記と、書けなければ送らない、期限での打切り、やり直し前の旧組の回収、並列の重なり、未観測の項目別記録。
 
 ## 製品経路の診断（R3-DIAG-6）
 

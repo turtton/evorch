@@ -275,7 +275,7 @@ async fn a_service_error_text_is_in_no_place_the_host_shows_or_keeps() {
         let outside_transcript: Vec<&String> = seen
             .file_hits
             .iter()
-            .filter(|path| !path.contains("projects/") && !path.ends_with(".jsonl"))
+            .filter(|path| !(path.contains("/projects/") && path.ends_with(".jsonl")))
             .collect();
         if offline {
             assert!(

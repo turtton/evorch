@@ -31,10 +31,16 @@ pub const INPUT_TOKEN_LINE_PER_CALL: u64 = 24_576;
 pub const fn input_token_line(attempts: u32) -> u64 {
     INPUT_TOKEN_LINE_PER_CALL * attempts as u64
 }
-/// Requests the CLI may send again by itself when a credential is refused: it refreshes the
-/// token once and sends once more (three arrivals for one permission; none is processed).
-/// No setting prevents it, so a refused credential is charged this many more.
+/// Requests the CLI sends again by itself when a credential is refused: it refreshes the token
+/// and sends the request up to twice more (three arrivals for one permission, all refused, none
+/// processed). No setting prevents it. They are not inference attempts: the allowance of six
+/// counts the sends the service processes, one per permission. They are counted apart
+/// ([`Budget::refused_resends`]), and the first refusal ends the whole measurement, so at most
+/// two (a serial call) or four (both sides of the parallel pair) of them can happen.
 pub const REFUSED_CREDENTIAL_RESENDS: u32 = 2;
+/// The most refused arrivals one measurement can show: the three of each side of the parallel
+/// pair (the first send of each and its two resends).
+pub const MAX_REFUSED_ARRIVALS: u32 = 2 * (1 + REFUSED_CREDENTIAL_RESENDS);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
@@ -67,6 +73,8 @@ pub struct Budget {
     attempts_total: u32,
     stopped: bool,
     sent: u32,
+    /// Arrivals the CLI's own resends of refused credentials made; not inference attempts.
+    refused_resends: u32,
 }
 
 impl Budget {
@@ -84,6 +92,7 @@ impl Budget {
             attempts_total,
             stopped: false,
             sent: 0,
+            refused_resends: 0,
         }
     }
 
@@ -180,14 +189,16 @@ impl Budget {
         total_input >= INPUT_TOKEN_LINE_PER_CALL || self.used_tokens >= self.token_line
     }
 
-    /// A refused credential is charged the resends the CLI makes on its own; they use the
-    /// backend's attempts up (never below none).
-    pub fn charge_resends(&mut self, backend: Backend, extra: u32) {
-        match backend {
-            Backend::Sdk => self.sdk_left = self.sdk_left.saturating_sub(extra),
-            Backend::Native => self.native_left = self.native_left.saturating_sub(extra),
-        }
-        self.sent += extra;
+    /// A send came back as a refused credential: the CLI sent it again by itself
+    /// ([`REFUSED_CREDENTIAL_RESENDS`] arrivals, all refused). They are counted apart; the
+    /// attempts left do not change (the refused send itself stays reserved, as every send does).
+    pub fn note_refused_credential(&mut self) {
+        self.refused_resends += REFUSED_CREDENTIAL_RESENDS;
+    }
+
+    /// The arrivals of the CLI's resends of refused credentials so far.
+    pub const fn refused_resends(&self) -> u32 {
+        self.refused_resends
     }
 
     /// Nothing more is reserved.
@@ -322,16 +333,20 @@ mod tests {
     }
 
     // Given: a refused credential
-    // When: its resends are charged
-    // Then: the attempts left fall by them, never below none
+    // When: it is noted
+    // Then: the CLI's resends are counted apart and the attempts left do not change: the six of
+    //       the allowance are the sends the service processes, one per permission
     #[test]
-    fn a_refused_credentials_resends_use_the_attempts_up() {
+    fn a_refused_credentials_resends_are_counted_apart_and_are_no_attempts() {
         let (mut budget, now) = budget(false);
         budget.reserve(Backend::Sdk, 1, &[10], 128, now).unwrap();
-        budget.charge_resends(Backend::Sdk, REFUSED_CREDENTIAL_RESENDS);
-        assert_eq!(budget.left(Backend::Sdk), 3);
-        assert_eq!(budget.sent(), 3);
-        budget.charge_resends(Backend::Sdk, 10);
-        assert_eq!(budget.left(Backend::Sdk), 0);
+        assert_eq!(budget.refused_resends(), 0);
+        budget.note_refused_credential();
+        assert_eq!(budget.refused_resends(), 2);
+        assert_eq!(budget.left(Backend::Sdk), 5);
+        assert_eq!(budget.sent(), 1);
+        budget.note_refused_credential();
+        assert_eq!(budget.refused_resends(), 2 * REFUSED_CREDENTIAL_RESENDS);
+        assert_eq!(MAX_REFUSED_ARRIVALS, 6);
     }
 }

@@ -7,9 +7,9 @@ use std::{
     os::unix::fs::PermissionsExt,
     sync::{
         Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -76,11 +76,29 @@ struct Scripted {
     /// Added to the instructions of every request.
     padding: usize,
     signals: bool,
+    /// How long a call takes (so that two calls can be in flight together).
+    delay: Duration,
+    /// Calls wait for each other: nothing is ever in flight with another call.
+    serialize: bool,
+    gate: tokio::sync::Mutex<()>,
+    in_flight: AtomicU32,
+    max_in_flight: AtomicU32,
+    /// What reached the backend, in order: `send <run>` and `release <runs>`.
+    events: Mutex<Vec<String>>,
+    /// What `release` answers.
+    release_confirms: AtomicBool,
 }
 
 impl Scripted {
     fn new(replies: Vec<Reply>) -> Self {
         Self {
+            delay: Duration::from_millis(5),
+            serialize: false,
+            gate: tokio::sync::Mutex::new(()),
+            in_flight: AtomicU32::new(0),
+            max_in_flight: AtomicU32::new(0),
+            events: Mutex::new(Vec::new()),
+            release_confirms: AtomicBool::new(true),
             replies: Mutex::new(replies.into()),
             arrivals: AtomicU32::new(0),
             seen: Mutex::new(Vec::new()),
@@ -132,6 +150,35 @@ impl Driver for Scripted {
     }
 
     async fn send(&self, request: &ChatRequest) -> CallOutput {
+        let _gate = if self.serialize {
+            Some(self.gate.lock().await)
+        } else {
+            None
+        };
+        let began = Instant::now();
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        let run = request.observation.as_ref().unwrap().run_id.clone();
+        self.events.lock().unwrap().push(format!("send {run}"));
+        tokio::time::sleep(self.delay).await;
+        let mut output = self.answer(request);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        output.began = began;
+        output.ended = Instant::now();
+        output
+    }
+
+    async fn release(&self, runs: &[String]) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("release {}", runs.join(",")));
+        self.release_confirms.load(Ordering::SeqCst)
+    }
+}
+
+impl Scripted {
+    fn answer(&self, request: &ChatRequest) -> CallOutput {
         self.arrivals.fetch_add(1, Ordering::SeqCst);
         let run = request.observation.as_ref().unwrap().run_id.clone();
         self.seen
@@ -148,15 +195,25 @@ impl Driver for Scripted {
                 signals_lost: false,
                 first_delta: None,
                 total: Duration::from_millis(1),
+                began: Instant::now(),
+                ended: Instant::now(),
+                cut: false,
             };
         };
         if let Some(error) = reply.error {
             return CallOutput {
                 result: Err(error),
-                signals: Vec::new(),
+                signals: if self.signals {
+                    reply.extra_signals
+                } else {
+                    Vec::new()
+                },
                 signals_lost: false,
                 first_delta: None,
                 total: Duration::from_millis(1),
+                began: Instant::now(),
+                ended: Instant::now(),
+                cut: false,
             };
         }
         // The first marker line of the session: line 2 of its first message.
@@ -214,6 +271,9 @@ impl Driver for Scripted {
             signals_lost: false,
             first_delta: Some(Duration::from_millis(1)),
             total: Duration::from_millis(2),
+            began: Instant::now(),
+            ended: Instant::now(),
+            cut: false,
         }
     }
 }
@@ -235,6 +295,7 @@ impl Rig {
             store: "/nonexistent/private/auth".into(),
             expected_account: "acct-0123456789abcdef0123456789abcdef".into(),
             sheet_dir: self.dir.path().to_path_buf(),
+            began_at: SystemTime::now(),
             window: WINDOW,
             native,
             repeat,
@@ -537,6 +598,14 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
         max_retries: Some(2),
         error_status: Some(529),
     }];
+    let mut quota_warning = ok(5000, 0);
+    quota_warning.extra_signals = vec![SdkSignal::RateLimit {
+        status: Some("allowed_warning".into()),
+        is_using_overage: None,
+        overage_in_use: None,
+        overage_enabled: None,
+        overage_status: None,
+    }];
     let mut other_model = ok(5000, 0);
     other_model.extra_signals = vec![SdkSignal::ModelUsage {
         models: Some(vec![ModelUsageSeen {
@@ -586,6 +655,11 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
             StopReason::AuxiliaryInference,
         ),
         ("a retry notice", retry, StopReason::RetryAnnounced),
+        (
+            "a quota warning alone",
+            quota_warning,
+            StopReason::QuotaWarning,
+        ),
         ("another model", other_model, StopReason::UnexpectedModel),
         (
             "the per-call input line",
@@ -608,20 +682,302 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
     }
 }
 
-// Given: a refused credential
-// Then: the CLI's own resends are charged to the attempts (three arrivals for the one send)
+// Given: a refused credential at each place of the measurement
+// Then: the measurement ends there and nothing arrives after it; the CLI's own resends (two for
+//       each refused send) are counted apart and are no attempt: the attempts left are the six
+//       minus the sends that were reserved, and more than six never arrive
 #[tokio::test]
-async fn a_refused_credential_is_charged_its_three_arrivals() {
-    let (report, arrivals, _) = arrivals_of(
-        vec![fails(ProviderError::Http {
+async fn a_refused_credential_ends_everything_and_its_resends_are_no_attempts() {
+    let refused = || {
+        fails(ProviderError::Http {
             status: 401,
             body: String::new(),
-        })],
-        true,
-    )
-    .await;
+        })
+    };
+    // The first send.
+    let (report, arrivals, _) = arrivals_of(vec![refused(), ok(5000, 600)], true).await;
     assert_eq!(arrivals, 1);
-    assert_eq!(report.sdk_left, 3, "6 - 1 sent - 2 resends");
+    assert_eq!(report.ending, Ending::Stopped(StopReason::Unauthorized));
+    assert_eq!(report.refused_resends, 2);
+    assert_eq!(report.sdk_left, 5, "the resends took no attempt");
+    // A follow-up, after two sends that were processed.
+    let mut replies = vec![ok(5000, 0), ok(5000, 600), refused()];
+    replies.push(ok(5100, 5000));
+    let (report, arrivals, rig) = arrivals_of(replies, true).await;
+    assert_eq!(arrivals, 3, "nothing arrives after the refusal");
+    assert_eq!(report.refused_resends, 2);
+    assert_eq!(report.sdk_left, 3);
+    let results: Vec<_> = rig
+        .sheet()
+        .into_iter()
+        .filter(|r| r["record"] == "result")
+        .collect();
+    assert_eq!(results[2]["refused_resends"], 2);
+    assert_eq!(results[0]["refused_resends"], 0);
+    // Both sides of the parallel pair refused: four resends in all, six sends at most.
+    let mut replies = pair(5000, 600);
+    replies.extend([refused(), refused()]);
+    let (report, arrivals, _) = arrivals_of(replies, true).await;
+    assert_eq!(arrivals, 6);
+    assert_eq!(report.refused_resends, 4);
+    assert_eq!(
+        report.refused_resends,
+        2 * super::budget::REFUSED_CREDENTIAL_RESENDS
+    );
+    assert!(report.refused_resends + arrivals <= 2 * super::budget::MAX_REFUSED_ARRIVALS);
+    assert_eq!(report.sdk_left, 0);
+    assert_eq!(report.ending, Ending::Stopped(StopReason::Unauthorized));
+    // One side refused, the other processed: the processed one stays in the denominator.
+    let mut replies = pair(5000, 600);
+    replies.extend([ok(5200, 5100), refused()]);
+    let (report, arrivals, _) = arrivals_of(replies, true).await;
+    assert_eq!(arrivals, 6);
+    assert_eq!(report.refused_resends, 2);
+    assert_eq!(report.calls.len(), 6);
+}
+
+// Given: a measurement whose window began before the allowance was armed (the login that was
+//        made for it took the time)
+// Then: what is left is what the sheet says and what the budget works with; a window that is
+//       used up (or has less than one call's time left) refuses to start, and nothing is made
+#[tokio::test]
+async fn the_window_began_with_the_first_connection_and_the_time_is_not_given_back() {
+    let rig = Rig::new();
+    let mut start = rig.start(false, false);
+    start.began_at = SystemTime::now() - Duration::from_secs(5 * 60);
+    let mut replies = pair(5000, 600);
+    replies.extend(parallel(5000));
+    let sdk = Scripted::new(replies);
+    let report = rig.run(start, &sdk, None).await;
+    assert_eq!(report.ending, Ending::Completed);
+    let sheet = rig.sheet();
+    let remaining = sheet[0]["remaining_secs"].as_u64().unwrap();
+    assert!(
+        (14 * 60 + 50..=15 * 60).contains(&remaining),
+        "{remaining} s left of 20 minutes after 5 minutes of login"
+    );
+    // Used up, or too little left for a call, or begun in the future.
+    for (case, began_at) in [
+        (
+            "used up",
+            SystemTime::now() - WINDOW - Duration::from_secs(1),
+        ),
+        (
+            "less than a call is left",
+            SystemTime::now() - WINDOW + Duration::from_secs(30),
+        ),
+    ] {
+        let rig = Rig::new();
+        let mut start = rig.start(false, false);
+        start.began_at = began_at;
+        assert!(
+            matches!(start.arm(&[]), Err(StartRefusal::Expired(_))),
+            "{case}"
+        );
+    }
+    let rig = Rig::new();
+    let mut start = rig.start(false, false);
+    start.began_at = SystemTime::now() + Duration::from_secs(600);
+    assert!(matches!(start.arm(&[]), Err(StartRefusal::Window(_))));
+}
+
+// Given: a call that is still out when the agreed end comes
+// Then: it is cut, its outcome is unknown and stays in the sheet and the denominator, nothing is
+//       sent after it, and the sessions are ended
+#[tokio::test(start_paused = true)]
+async fn a_call_is_cut_by_the_agreed_end_and_stays_unknown() {
+    let rig = Rig::new();
+    let mut start = rig.start(false, false);
+    // 100 seconds left: a call may start (90 s needed), and the Scripted call takes longer.
+    start.began_at = SystemTime::now() - WINDOW + Duration::from_secs(100);
+    let mut sdk = Scripted::new(pair(5000, 600));
+    sdk.delay = Duration::from_secs(1000);
+    let report = rig.run(start, &sdk, None).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::Deadline));
+    assert_eq!(
+        sdk.arrivals(),
+        0,
+        "the call was cut before the backend answered"
+    );
+    assert_eq!(report.calls.len(), 1);
+    assert_eq!(report.sdk_left, 5, "the cut call stays reserved");
+    let results: Vec<_> = rig
+        .sheet()
+        .into_iter()
+        .filter(|r| r["record"] == "result")
+        .collect();
+    assert_eq!(results[0]["outcome"], "unknown");
+    assert_eq!(results[0]["stop"], "Deadline");
+    let events = sdk.events.lock().unwrap().clone();
+    assert_eq!(events.last().unwrap(), "release stage2-1-A", "{events:?}");
+    assert!(report.reclaimed);
+}
+
+// Given: a first pair that cannot be judged and a repeat that is allowed
+// Then: the first pair's sessions are ended and confirmed gone before the first send of the
+//       second pair; at the end of the measurement the rest are ended; an end that cannot be
+//       confirmed stops the repeat and is reported
+#[tokio::test]
+async fn the_first_pair_is_ended_before_the_repeat_and_everything_at_the_end() {
+    let mut replies = vec![ok(5000, 0), ok(5000, 0)];
+    replies.extend(pair(5000, 600));
+    let rig = Rig::new();
+    let sdk = Scripted::new(replies);
+    let report = rig.run(rig.start(true, false), &sdk, None).await;
+    assert_eq!(sdk.arrivals(), 6);
+    let events = sdk.events.lock().unwrap().clone();
+    let at = |what: &str| events.iter().position(|e| e == what).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("release")).count(),
+        2,
+        "{events:?}"
+    );
+    assert!(
+        at("release stage2-1-A,stage2-1-B") < at("send stage2-2-A"),
+        "{events:?}"
+    );
+    assert!(at("send stage2-2-B") < at("release stage2-2-A,stage2-2-B"));
+    assert!(report.reclaimed);
+    assert!(rig.sheet().iter().any(|r| r["record"] == "reclaimed"
+        && r["when"] == "before_repeat"
+        && r["confirmed"] == true));
+    // The end of the first pair cannot be confirmed.
+    let rig = Rig::new();
+    let sdk = Scripted::new(vec![ok(5000, 0), ok(5000, 0), ok(5000, 0), ok(5000, 600)]);
+    sdk.release_confirms.store(false, Ordering::SeqCst);
+    let report = rig.run(rig.start(true, false), &sdk, None).await;
+    assert_eq!(sdk.arrivals(), 2, "the second pair was not started");
+    assert_eq!(report.ending, Ending::Stopped(StopReason::NotReclaimed));
+    assert!(!report.reclaimed);
+}
+
+// Given: a parallel pair that ran together, and one whose sides could not
+// Then: only the first is a parallel pass; both calls were in flight together (the backend saw
+//       two in flight), and the sheet says for how long
+#[tokio::test]
+async fn two_answers_that_came_one_after_the_other_are_no_parallel_pass() {
+    let mut replies = pair(5000, 600);
+    replies.extend(parallel(5000));
+    let rig = Rig::new();
+    let sdk = Scripted::new(replies.clone());
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(report.parallel_passed, Some(true));
+    assert_eq!(sdk.max_in_flight.load(Ordering::SeqCst), 2);
+    let sheet = rig.sheet();
+    let parallel_record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
+    assert!(parallel_record["overlap_ms"].as_u64().unwrap() > 0);
+
+    let rig = Rig::new();
+    let mut sdk = Scripted::new(replies);
+    sdk.serialize = true;
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(sdk.max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(report.parallel_passed, Some(false));
+    assert!(report.unmeasured.contains(&"parallel_overlap"));
+    let sheet = rig.sheet();
+    let parallel_record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
+    assert_eq!(parallel_record["overlap_ms"], 0);
+}
+
+// Given: a call with no overage item and a failed call that carried one
+// Then: what did not arrive is listed in both, an observed item is not, and the CLI's default
+//       `false` is no observation
+#[tokio::test]
+async fn the_sheet_lists_what_did_not_arrive_for_finished_and_failed_calls() {
+    let rig = Rig::new();
+    let mut failing = fails(ProviderError::Http {
+        status: 500,
+        body: String::new(),
+    });
+    failing.extra_signals = vec![SdkSignal::RateLimit {
+        status: Some("allowed".into()),
+        is_using_overage: Some(false),
+        overage_in_use: Some(false),
+        overage_enabled: None,
+        overage_status: None,
+    }];
+    let sdk = Scripted::new(vec![ok(5000, 0), failing]);
+    rig.run(rig.start(false, false), &sdk, None).await;
+    let results: Vec<_> = rig
+        .sheet()
+        .into_iter()
+        .filter(|r| r["record"] == "result")
+        .collect();
+    let listed = |r: &serde_json::Value| -> Vec<String> {
+        r["not_observed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let first = listed(&results[0]);
+    assert!(!first.contains(&"rate_limit_window".to_owned()));
+    for item in [
+        "is_using_overage",
+        "overage_in_use",
+        "overage_enabled",
+        "overage_status",
+        "retry_notice",
+    ] {
+        assert!(first.contains(&item.to_owned()), "{item}: {first:?}");
+    }
+    let failed = listed(&results[1]);
+    assert!(!failed.contains(&"overage_in_use".to_owned()), "{failed:?}");
+    assert!(failed.contains(&"overage_enabled".to_owned()), "{failed:?}");
+    assert!(
+        failed.contains(&"is_using_overage".to_owned()),
+        "{failed:?}"
+    );
+}
+
+// Given: the native comparison permitted with a native backend that has replies, and each way
+//        the measurement ends before it (no repeat for an unjudgeable pair, a second unjudgeable
+//        pair, a failed follow-up, a stop)
+// Then: no call reached the native backend, and the SDK side got only what led up to the end
+#[tokio::test]
+async fn no_end_before_the_native_comparison_reaches_the_native_backend() {
+    let cases: Vec<(&str, Vec<Reply>, bool, u32)> = vec![
+        (
+            "no repeat allowed",
+            vec![ok(5000, 0), ok(5000, 0)],
+            false,
+            2,
+        ),
+        (
+            "the repeat is unjudgeable too",
+            vec![ok(5000, 0), ok(5000, 0), ok(5000, 0), ok(5000, 0)],
+            true,
+            4,
+        ),
+        (
+            "a follow-up that falls short",
+            vec![ok(5000, 0), ok(5000, 600), ok(5100, 10)],
+            true,
+            3,
+        ),
+        (
+            "a quota rejection",
+            vec![fails(ProviderError::RateLimited { retry_after: None })],
+            true,
+            1,
+        ),
+    ];
+    for (case, replies, repeat, sdk_arrivals) in cases {
+        let rig = Rig::new();
+        let sdk = Scripted::new(replies);
+        let mut native = Scripted::new(vec![
+            ok(3000, 0),
+            ok(3100, 3000),
+            ok(3000, 0),
+            ok(3100, 3000),
+        ]);
+        native.signals = false;
+        let report = rig.run(rig.start(repeat, true), &sdk, Some(&native)).await;
+        assert_eq!(native.arrivals(), 0, "{case}");
+        assert_eq!(sdk.arrivals(), sdk_arrivals, "{case}");
+        assert!(matches!(report.ending, Ending::Stopped(_)), "{case}");
+    }
 }
 
 // Given: a call whose outcome is not known

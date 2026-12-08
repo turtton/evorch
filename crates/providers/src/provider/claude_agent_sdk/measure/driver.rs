@@ -11,7 +11,9 @@ use futures_util::StreamExt;
 use crate::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient,
     ProviderError, Role, StreamEvent, ToolSpec,
-    provider::claude_agent_sdk::{SdkSignal, SdkSignalEvent, subscribe_signals},
+    provider::claude_agent_sdk::{
+        SdkSignal, SdkSignalEvent, live_sessions, release_run, subscribe_signals, wait_retired,
+    },
 };
 
 use super::fixture::MAX_OUTPUT_TOKENS;
@@ -42,6 +44,12 @@ pub struct CallOutput {
     /// Monotonic time from the start of the call to the first non-empty text delta.
     pub first_delta: Option<Duration>,
     pub total: Duration,
+    /// When the call began and ended on the monotonic clock, to tell calls that ran together
+    /// from calls that only both finished.
+    pub began: Instant,
+    pub ended: Instant,
+    /// The call was cut by the agreed end of the measurement.
+    pub cut: bool,
 }
 
 #[async_trait]
@@ -58,6 +66,13 @@ pub trait Driver: Send + Sync {
 
     /// Sends `request` once. Never again: a failure is returned as it is.
     async fn send(&self, request: &ChatRequest) -> CallOutput;
+
+    /// Ends the sessions of `runs` and waits until their processes are gone; `true` when that
+    /// is confirmed (and nothing of this backend lives on). A backend without sessions has
+    /// nothing to end.
+    async fn release(&self, _runs: &[String]) -> bool {
+        true
+    }
 }
 
 /// The instructions, catalog and generation settings of every request of a measurement.
@@ -138,6 +153,17 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
         &self.shape.model
     }
 
+    async fn release(&self, runs: &[String]) -> bool {
+        if !self.signals {
+            return true;
+        }
+        for run in runs {
+            release_run(run);
+        }
+        wait_retired().await;
+        live_sessions() == 0
+    }
+
     async fn send(&self, request: &ChatRequest) -> CallOutput {
         let run_id = request
             .observation
@@ -204,6 +230,9 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
             signals_lost: lost,
             first_delta,
             total,
+            began: started,
+            ended: started + total,
+            cut: false,
         }
     }
 }
