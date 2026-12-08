@@ -1718,11 +1718,25 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         .expect("the Claude Code process");
     // The child's own `/work`, `/tmp` and `/home` (tmpfs of its namespace, which the host sees
     // through the process's root while it lives): empty work directory, and no token anywhere.
+    // The stand-in bundle's three files are mounted read-only at their own host path, so they
+    // appear below `/home` (or `/tmp`) of the child when this test's temporary directory is
+    // there (a CI runner's is below `/home/runner`). They are the test's apparatus, named
+    // exactly and left out; nothing else is.
+    let child_root = PathBuf::from(format!("/proc/{}/root", claude.pid));
+    let apparatus: Vec<PathBuf> = ["bundle.json", "entry.mjs", "claude"]
+        .iter()
+        .map(|name| {
+            let path = stub.path().join(name);
+            child_root.join(path.strip_prefix("/").expect("an absolute path"))
+        })
+        .collect();
     let mut inside = Vec::new();
     let mut listing = Vec::new();
+    let mut apparatus_seen = 0;
     for dir in ["work", "tmp", "home"] {
-        let root = PathBuf::from(format!("/proc/{}/root/{dir}", claude.pid));
-        let scan = scan_tree(&root, &tokens, &[]).unwrap_or_else(|e| panic!("{e}"));
+        let root = child_root.join(dir);
+        let scan = scan_tree(&root, &tokens, &apparatus).unwrap_or_else(|e| panic!("{e}"));
+        apparatus_seen += scan.fixtures;
         inside.push((dir, scan.files, scan.symlinks, scan.hits));
         // What a mismatch shows: each entry's path, type and size, never its content.
         for (path, kind) in entries_under(&root) {
@@ -1742,6 +1756,14 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
             ));
         }
     }
+    let below_child_dirs = ["/home/", "/tmp/", "/work/"]
+        .iter()
+        .any(|dir| stub.path().starts_with(dir));
+    assert_eq!(
+        apparatus_seen,
+        if below_child_dirs { 3 } else { 0 },
+        "the stand-in files are where the mount puts them, and nowhere else"
+    );
     assert_eq!(
         inside,
         [
