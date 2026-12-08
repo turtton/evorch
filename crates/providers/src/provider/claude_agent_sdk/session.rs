@@ -64,6 +64,8 @@ pub enum BridgeError {
     Protocol(#[from] ProtocolError),
     #[error("bridge did not become ready: {0}")]
     Startup(String),
+    #[error("the first attempt of the launch could not be confirmed gone")]
+    FirstAttemptNotGone(#[source] RetireError),
     #[error("the effective MCP catalog is not the expected one: {0}")]
     CatalogMismatch(String),
     #[error("the upstream {0} is not a loopback address; only an offline loopback mock is allowed")]
@@ -446,11 +448,10 @@ impl BridgeSession {
                 }
                 Some(_) if !restarted => {
                     restarted = true;
-                    session.retire().await.map_err(|error| {
-                        BridgeError::Startup(format!(
-                            "the first attempt of the launch could not be confirmed gone: {error}"
-                        ))
-                    })?;
+                    session
+                        .retire()
+                        .await
+                        .map_err(BridgeError::FirstAttemptNotGone)?;
                 }
                 Some(_) => {
                     session.stop_after_refusal().await;

@@ -362,6 +362,28 @@ fn scan_run_files(run_dir: &Path, secrets: &[String]) -> (Vec<String>, usize, us
     (hits, read, unreadable)
 }
 
+/// Returns once the file system's clock is past the last change of the credential file, so that
+/// a rewrite in place that follows carries a newer ctime and mtime. Nothing is waited for by
+/// time: a probe file in the directory above the store is written until its own timestamps
+/// are newer.
+fn after_the_clock_moved(store: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = |meta: &std::fs::Metadata| {
+        let ctime = (meta.ctime(), meta.ctime_nsec());
+        let mtime = (meta.mtime(), meta.mtime_nsec());
+        ctime.max(mtime)
+    };
+    let last = stamp(&std::fs::metadata(store.join(".credentials.json")).unwrap());
+    let probe = store.parent().unwrap().join("clock-probe");
+    loop {
+        std::fs::write(&probe, b"tick").unwrap();
+        if stamp(&std::fs::metadata(&probe).unwrap()) > last {
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
 fn run_config(launched: &Launch) -> PathBuf {
     launched._dir.path().join("session").join("config")
 }
@@ -2186,7 +2208,7 @@ async fn a_lock_left_by_a_dead_holder_is_neither_refused_nor_removed_by_the_host
     mock.oauth_refuse_all();
     mock.oauth_release_refresh();
     while mock.oauth_stats().refused_refresh_tokens == 0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     mock.oauth_accept();
     let remains = store_names(&profile.dir);
@@ -2299,7 +2321,7 @@ async fn a_credential_that_changes_after_ready_stops_the_first_input_and_each_la
         ..profile.clone()
     };
     b.serve(&mock);
-    std::thread::sleep(Duration::from_millis(20));
+    after_the_clock_moved(&profile.dir);
     b.write_credentials("max", false);
     private(&profile.dir.join(".credentials.json"), 0o600);
 
@@ -2346,7 +2368,6 @@ async fn a_credential_that_changes_between_turns_stops_the_next_turn() {
     assert!(reply_of(&frames).starts_with("Mock reply"));
     assert_eq!(mock.requests().len(), 1);
     let before = run.input_bytes();
-    std::thread::sleep(Duration::from_millis(20));
     replace_credentials(&profile.dir);
     let refused = run.session().send_turn("t2", "again").await;
     assert_refused(
@@ -2372,7 +2393,7 @@ async fn only_a_change_of_the_credential_file_is_a_new_generation() {
         profile.serve(&mock);
         let mut launched = launch(&mock, &profile, profile.account()).await;
         run_turn(session_of(&mut launched), "t1", "hello").await;
-        std::thread::sleep(Duration::from_millis(20));
+        after_the_clock_moved(&profile.dir);
         let file = profile.dir.join(".credentials.json");
         match change {
             "replace" => replace_credentials(&profile.dir),
@@ -2470,8 +2491,8 @@ async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
         let (dir, stop) = (profile.dir.clone(), stop.clone());
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(25));
                 replace_credentials(&dir);
+                std::thread::yield_now();
             }
         })
     };
@@ -2582,7 +2603,6 @@ async fn a_queued_input_is_checked_against_the_credential_too() {
     let call = tool_call_waiting(&mut run).await;
     assert_eq!(mock.requests().len(), 1);
     let before = run.input_bytes();
-    std::thread::sleep(Duration::from_millis(20));
     replace_credentials(&profile.dir);
     let refused = run.session().queue_input("q1", "one more thing").await;
     assert_refused(
@@ -2608,7 +2628,6 @@ async fn a_tool_result_is_checked_against_the_credential_too() {
     let mut run = watched(&mock, &profile, stub.path()).await;
     let call = tool_call_waiting(&mut run).await;
     let before = run.input_bytes();
-    std::thread::sleep(Duration::from_millis(20));
     replace_credentials(&profile.dir);
     let answer = vec![ToolContent::Text {
         text: "contents".to_owned(),
@@ -2676,7 +2695,7 @@ async fn an_answered_call_stays_answered_when_the_write_fails() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while session.send_turn("probe", "x").await.is_ok() {
         assert!(std::time::Instant::now() < deadline, "the pipe never broke");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
     }
     let first = session.reply_tool(call_id, answer.clone(), false).await;
     assert!(matches!(&first, Err(BridgeError::Protocol(_))), "{first:?}");
