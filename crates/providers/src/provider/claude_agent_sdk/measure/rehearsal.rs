@@ -1320,11 +1320,11 @@ fn the_repeat_markers_are_unused_by_the_first_pair() {
     }
 }
 
-fn launch_refused(failure: LaunchFailure, child_started: bool) -> Reply {
+fn launch_refused(failure: LaunchFailure, spawn_attempted: bool) -> Reply {
     Reply {
         launch: Some(LaunchFailureNote {
             failure,
-            child_started,
+            spawn_attempted,
         }),
         ..fails(ProviderError::Request(
             "Claude Agent SDK backend: a text that names the profile SYNTHETIC-MARKER-7f3a".into(),
@@ -1357,19 +1357,26 @@ async fn a_launch_that_failed_before_any_process_is_failed_not_sent() {
     );
 }
 
-// Given: a launch that failed after its child process started
+// Given: a launch that failed after its spawn was tried, whether the child was refused later (the
+//        credential check) or the spawn itself returned an error (which does not prove that no
+//        process exists: the exec can be confirmed and the monitoring of the child fail)
 // Then: it is not "not sent": the outcome stays unknown, with the kind of the failure
 #[tokio::test]
-async fn a_launch_that_failed_after_its_child_started_stays_unknown() {
-    let rig = Rig::new();
-    let sdk = Scripted::new(vec![launch_refused(LaunchFailure::CredentialCheck, true)]);
-    let report = rig.run(rig.start(false, false), &sdk, None).await;
-    assert_eq!(report.ending, Ending::Stopped(StopReason::Failed(None)));
-    let sheet = rig.sheet();
-    let result = sheet.iter().find(|r| r["record"] == "result").unwrap();
-    assert_eq!(result["outcome"], "unknown");
-    assert_eq!(result["failure_class"], "request");
-    assert_eq!(result["launch_failure"], "credential_check");
+async fn a_launch_whose_spawn_was_tried_is_never_called_not_sent() {
+    for (failure, word) in [
+        (LaunchFailure::CredentialCheck, "credential_check"),
+        (LaunchFailure::Spawn, "spawn"),
+    ] {
+        let rig = Rig::new();
+        let sdk = Scripted::new(vec![launch_refused(failure, true)]);
+        let report = rig.run(rig.start(false, false), &sdk, None).await;
+        assert_eq!(report.ending, Ending::Stopped(StopReason::Failed(None)));
+        let sheet = rig.sheet();
+        let result = sheet.iter().find(|r| r["record"] == "result").unwrap();
+        assert_eq!(result["outcome"], "unknown", "{word}");
+        assert_eq!(result["failure_class"], "request");
+        assert_eq!(result["launch_failure"], word);
+    }
 }
 
 // Given: a failed call that is no launch failure

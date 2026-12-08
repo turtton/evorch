@@ -552,6 +552,15 @@ impl BridgeSession {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // Noted before the spawn is tried: a spawn that returns an error does not prove that no
+        // process exists (the child's exec can be confirmed and its monitoring still fail to
+        // start, which is reported as an error with the cleanup unconfirmed).
+        super::hub::note_spawn_attempted(&config.run_id);
+        if super::spawn_fails_for_tests() {
+            return Err(BridgeError::Spawn(std::io::Error::other(
+                "the spawn failed, as a test made it",
+            )));
+        }
         let mut child = OwnedChild::spawn_blocking(
             Some(spawn_ledger),
             ChildKind::ClaudeAgentSdk,
@@ -560,7 +569,6 @@ impl BridgeSession {
         )
         .await
         .map_err(BridgeError::Spawn)?;
-        super::hub::note_child_started(&config.run_id);
 
         let taken = (child.take_stdin(), child.take_stdout(), child.take_stderr());
         let (Some(stdin), Some(stdout), Some(mut stderr)) = taken else {

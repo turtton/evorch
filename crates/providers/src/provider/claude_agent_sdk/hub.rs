@@ -172,12 +172,13 @@ impl LaunchFailure {
     }
 }
 
-/// What a launch that failed left to say about itself: its kind, and whether any process of it
-/// existed. Without one, no request of that launch can have reached the service.
+/// What a launch that failed left to say about itself: its kind, and whether it tried to spawn
+/// its child. Without a spawn attempt, no process of the launch can have existed, so no request
+/// of it can have reached the service; with one, a failure does not say whether a process exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchFailureNote {
     pub failure: LaunchFailure,
-    pub child_started: bool,
+    pub spawn_attempted: bool,
 }
 
 type FailureNotes = Option<HashMap<String, (Option<LaunchFailure>, bool)>>;
@@ -203,8 +204,8 @@ pub(super) fn end_launch(run_id: &str) {
     }
 }
 
-/// The launch of `run_id` has a child process (the bridge was spawned).
-pub(super) fn note_child_started(run_id: &str) {
+/// The launch of `run_id` is about to try to spawn its child (the bridge).
+pub(super) fn note_spawn_attempted(run_id: &str) {
     if let Some(note) = failure_notes().as_mut().and_then(|n| n.get_mut(run_id)) {
         note.1 = true;
     }
@@ -220,10 +221,10 @@ pub(super) fn note_launch_failure(run_id: &str, failure: LaunchFailure) {
 /// What the last launch of `run_id` noted of its failure, once: a measurement reads it right
 /// after the failed call.
 pub fn take_launch_failure(run_id: &str) -> Option<LaunchFailureNote> {
-    let (failure, child_started) = failure_notes().as_mut()?.remove(run_id)?;
+    let (failure, spawn_attempted) = failure_notes().as_mut()?.remove(run_id)?;
     Some(LaunchFailureNote {
         failure: failure?,
-        child_started,
+        spawn_attempted,
     })
 }
 

@@ -1082,15 +1082,15 @@ async fn a_launch_over_the_socket_path_limit_is_seen_as_not_sent() {
     assert!(output.result.is_err());
     let note = output.launch_failure.expect("the launch noted its failure");
     assert_eq!(note.failure, LaunchFailure::Spawn);
-    assert!(!note.child_started, "no process of the launch existed");
+    assert!(!note.spawn_attempted, "the spawn was never tried");
     assert_eq!(rig.mock.requests().len(), 0);
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
+    assert_eq!(take_launch_failure("run-deep"), None, "read once");
     assert_eq!(
         driver.release(&["run-deep".to_owned()]).await,
         Vec::<String>::new(),
         "nothing was spawned, so nothing is unconfirmed"
     );
-    assert_eq!(take_launch_failure("run-deep"), None, "read once");
 }
 
 // Given: the same too-deep session directory, through the whole harness
@@ -1163,7 +1163,7 @@ async fn the_harness_stops_on_a_deep_session_directory_with_or_without_the_local
 // Then: the call's record says the launch failed in `credential_check`, with a process: it is not
 //       "not sent", whatever is known of the child afterwards
 #[tokio::test(flavor = "multi_thread")]
-async fn a_launch_refused_after_its_child_started_is_not_called_not_sent() {
+async fn a_launch_refused_after_its_spawn_is_not_called_not_sent() {
     let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
     let rig = LiveRig::with(live_rig::RigSpec {
         expected: Some(other),
@@ -1176,7 +1176,7 @@ async fn a_launch_refused_after_its_child_started_is_not_called_not_sent() {
     assert!(output.result.is_err());
     let note = output.launch_failure.expect("the launch noted its failure");
     assert_eq!(note.failure, LaunchFailure::CredentialCheck);
-    assert!(note.child_started);
+    assert!(note.spawn_attempted);
     assert_eq!(rig.mock.requests().len(), 0, "nothing was handed over");
 }
 
@@ -1191,4 +1191,57 @@ fn sheet_kinds(sheets: &tempfile::TempDir) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+// Given: a launch whose spawn was tried and returned an error, which does not prove that no
+//        process exists (the stand-in for a child whose exec was confirmed and whose monitoring
+//        then failed to start), through the whole harness
+// Then: the sheet records the call `unknown` with the kind `spawn`, never `failed_not_sent`, and
+//       the attempt stays reserved
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_that_was_tried_and_failed_is_unknown_in_the_sheet() {
+    let rig = LiveRig::new().await;
+    providers::provider::claude_agent_sdk::fail_the_spawn_for_tests(true);
+    let driver = rig.driver_unchecked();
+    let request = driver.request("run-spawn", &first_turn("hello there"));
+    let output = driver.send(&request).await;
+    let note = output.launch_failure.expect("the launch noted its failure");
+    assert_eq!(note.failure, LaunchFailure::Spawn);
+    assert!(note.spawn_attempted, "the spawn was tried before it failed");
+
+    let sheets = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(sheets.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = Start {
+        began_at: std::time::SystemTime::now(),
+        question_id: "question-0123456789abcdef".into(),
+        store: rig.profile.dir.clone(),
+        expected_account: rig.account.as_str().to_owned(),
+        sheet_dir: sheets.path().to_path_buf(),
+        window: WINDOW,
+        native: false,
+        repeat: false,
+        extra_usage_off_confirmed: true,
+    };
+    let report = Harness::new(
+        start.arm(&[]).unwrap(),
+        &driver,
+        None,
+        Pace {
+            gap: Duration::ZERO,
+        },
+    )
+    .run()
+    .await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::Failed(None)));
+    assert_eq!(report.sdk_left, 5);
+    assert_eq!(rig.mock.requests().len(), 0);
+    let result: Value =
+        std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|r| r["record"] == "result")
+            .unwrap();
+    assert_eq!(result["outcome"], "unknown");
+    assert_eq!(result["launch_failure"], "spawn");
 }

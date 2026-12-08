@@ -84,6 +84,27 @@ const fn bundles_outside_the_store_allowed() -> bool {
     false
 }
 
+/// Makes every launch of this process fail at the spawn of its child, once the spawn was noted
+/// as tried: a stand-in for a spawn whose error does not prove that no process exists (the exec
+/// confirmed and the monitoring of the child then failing). Tests only, like the redirect above.
+#[cfg(feature = "live-test-endpoints")]
+pub fn fail_the_spawn_for_tests(fail: bool) {
+    SPAWN_FAILS.store(fail, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static SPAWN_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "live-test-endpoints")]
+fn spawn_fails_for_tests() -> bool {
+    SPAWN_FAILS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+const fn spawn_fails_for_tests() -> bool {
+    false
+}
+
 #[cfg(feature = "live-test-endpoints")]
 fn redirect_for_tests(profile: LiveProfile) -> LiveProfile {
     let redirect = LIVE_REDIRECT

@@ -16,3 +16,4 @@ pub mod plan;
 mod rehearsal;
 pub mod sheet;
 pub mod stop;
+pub mod workdir;

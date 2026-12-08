@@ -25,7 +25,9 @@
 //!
 //! The session directories are under a short fixed base (`$XDG_RUNTIME_DIR/evorch-s2`, else
 //! `/tmp/evorch-s2`, mode 0700) and do not follow `TMPDIR`: a relay socket path is limited to
-//! 107 bytes.
+//! 107 bytes. Each start makes a directory of its own under it, exclusively (scratch and the runs'
+//! copies both live in it), so that no other start shares a path with it; the local check binds a
+//! socket at the real path below it, and only that directory is removed when the start ends.
 //!
 //! The native comparison is not wired into this program (this PR is the SDK's only): a start file
 //! that asks for it is refused. Allowing it needs a native driver wired and rehearsed first, in a
@@ -47,6 +49,7 @@ use providers::{
         measure::{
             driver::{ClientDriver, RequestShape},
             plan::{Harness, Pace, Start},
+            workdir,
         },
     },
 };
@@ -78,39 +81,6 @@ fn refuse(message: &str) -> ! {
     std::process::exit(2);
 }
 
-/// The base of the session directories: short, fixed, and private to this user. A session's relay
-/// socket lives under it, and the path of a unix socket is limited to 107 bytes, so it must not
-/// follow `TMPDIR` (a thread's temporary directory alone can be 70 bytes).
-fn work_base() -> PathBuf {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let own = std::fs::metadata("/proc/self")
-        .unwrap_or_else(|e| refuse(&format!("the process's own user cannot be read: {e}")))
-        .uid();
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.as_os_str().len() <= 24)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let base = root.join("evorch-s2");
-    match std::fs::symlink_metadata(&base) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.uid() != own || meta.mode() & 0o077 != 0 {
-                refuse(&format!(
-                    "{} is not a private (0700) directory of this user",
-                    base.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&base)
-                .unwrap_or_else(|e| refuse(&format!("work directory: {e}")));
-        }
-        Err(e) => refuse(&format!("work directory: {e}")),
-    }
-    base
-}
-
 #[tokio::main]
 async fn main() {
     let Some(path) = std::env::args().nth(1) else {
@@ -129,8 +99,8 @@ async fn main() {
     let Some(expected) = AccountId::parse(&file.expected_account) else {
         refuse("the expected account is not an account digest");
     };
-    let base = work_base();
-    let work = base.join(std::process::id().to_string());
+    let base = workdir::private_base(&workdir::default_root())
+        .unwrap_or_else(|e| refuse(&format!("work directory: {e}")));
     let start = Start {
         question_id: file.question_id,
         store: file.store.clone(),
@@ -146,7 +116,9 @@ async fn main() {
     let armed = start
         .arm(&[temp.as_path(), base.as_path()])
         .unwrap_or_else(|e| refuse(&format!("{e}; nothing was started")));
-    install_host_services(SpawnLedger::new(), &base)
+    let work = workdir::start_dir(&base)
+        .unwrap_or_else(|e| refuse(&format!("the start's own directory cannot be made: {e}")));
+    install_host_services(SpawnLedger::new(), &work)
         .unwrap_or_else(|e| refuse(&format!("host services: {e}")));
     let settings = SdkSettings {
         profile: "stage2".into(),

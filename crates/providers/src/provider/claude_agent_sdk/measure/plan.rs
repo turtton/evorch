@@ -829,7 +829,7 @@ impl<'a> Harness<'a> {
                 let not_sent = !cut
                     && output
                         .launch_failure
-                        .is_some_and(|note| !note.child_started);
+                        .is_some_and(|note| !note.spawn_attempted);
                 let reason = if cut {
                     StopReason::Deadline
                 } else if not_sent {
