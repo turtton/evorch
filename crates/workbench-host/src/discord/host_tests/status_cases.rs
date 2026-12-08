@@ -682,7 +682,7 @@ async fn a_stale_connection_that_is_being_closed_does_not_hold_back_an_approved_
     );
 }
 
-fn restarted_host(rig: &Rig) -> Arc<DiscordHost> {
+pub(super) fn restarted_host(rig: &Rig) -> Arc<DiscordHost> {
     DiscordHost::open(DiscordHostParts {
         config_dir: rig.config_dir(),
         sidebar: rig.config_dir().join("sidebar.json"),

@@ -614,3 +614,217 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     );
     finish(world).await;
 }
+
+/// A followed thread, a reply into it and the deletion of one of its messages, all on one intake
+/// run, then a follow-up turn. Neither the reply into a thread nor the deletion adds anything to
+/// the conversation the provider holds (the deletion is not a tool, and a thread's reply is the
+/// host's own write), and the catalog is the two tools it always was: the wire stays append-only
+/// and the input-derived cache reuses every earlier prefix (ADR 0049 §4; DC-5, DC-13).
+#[tokio::test]
+async fn a_reply_into_a_followed_thread_and_a_deletion_keep_the_wire_append_only() {
+    use runtime::discord_tools::{DiscordToolAnswer, DiscordToolSink};
+    use serde_json::json;
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, ResponseTemplate};
+
+    use super::adapter_tests::{HISTORY, VIEW, mount_guild_access_over};
+    use super::host_tests::threads::{OLD, mount_thread_routes, thread_object};
+
+    let mut world = World::new(true).await;
+    let discord = mount_thread_routes(&world.rig.server).await;
+    mount_guild_access_over(
+        &world.rig.server,
+        VIEW | HISTORY | (1 << 11) | (1 << 38) | (1 << 13),
+        1,
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/v10/channels/700020/messages$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "90001"})))
+        .mount(&world.rig.server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/api/v10/channels/700020/messages/700021$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&world.rig.server)
+        .await;
+    {
+        let mut state = discord.lock().unwrap();
+        state
+            .roles
+            .insert("100".into(), vec![("11".into(), 1, "Member".into())]);
+        for user in ["5", "6"] {
+            state
+                .members
+                .insert(("100".into(), user.into()), (vec![], false));
+        }
+        state.threads.push(thread_object(
+            "700001",
+            "100",
+            "200",
+            11,
+            "5",
+            "OLD-LISTED",
+            OLD,
+            false,
+        ));
+    }
+    let mut binding = world.rig.host.live()[0].binding.clone();
+    binding.discover_public_threads = true;
+    binding.thread_auto_reply = true;
+    let mut discord_config = config::DiscordConfig::default();
+    discord_config.bindings.insert("main".into(), binding);
+    world.rig.host.override_config(Some(discord_config));
+    world.rig.host.tick().await;
+    world.rig.host.tick().await;
+
+    world.mock.enqueue(vec![text("noticed the thread")]);
+    {
+        let mut state = discord.lock().unwrap();
+        state.threads.push(thread_object(
+            "700020",
+            "100",
+            "200",
+            11,
+            "5",
+            "Release plans",
+            // The host of this rig runs on the real clock: Discord is made to say the thread was
+            // made a few seconds after the first look, which is what makes it a new one.
+            &chrono::DateTime::from_timestamp_millis(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+                    + 5_000,
+            )
+            .unwrap()
+            .to_rfc3339(),
+            false,
+        ));
+        state.messages.insert(
+            "700020".into(),
+            vec![(700_021, "6".into(), "OPENING-WORDS".into(), json!({}))],
+        );
+    }
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+
+    let caller = world.rig.caller();
+    let announcement = last_user_text(&world.requests()[1]);
+    let mut thread_ref = None;
+    for (at, _) in announcement.match_indices("dref2.") {
+        let handle = &announcement[at..at + "dref2.".len() + 32];
+        if matches!(
+            world.rig.host.read_overview(&caller, handle).await,
+            DiscordToolAnswer::Json(_)
+        ) {
+            thread_ref = Some(handle.to_owned());
+        }
+    }
+    let thread_ref = thread_ref.expect("the announcement carries a reference that opens");
+    assert!(matches!(
+        world.rig.host.subscribe(&caller, &thread_ref, true).await,
+        DiscordToolAnswer::Json(ref line) if line.contains("subscribed")
+    ));
+
+    world.mock.enqueue(vec![text("noted")]);
+    discord
+        .lock()
+        .unwrap()
+        .messages
+        .get_mut("700020")
+        .unwrap()
+        .push((700_022, "6".into(), "QUESTION-WORDS".into(), json!({})));
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+
+    // Between turns the host reads the thread and writes to it: a reply to the question and the
+    // deletion of the opening post, both by references it issued under the subscription.
+    let read = match world
+        .rig
+        .host
+        .read_thread_messages(&caller, &thread_ref, None, None)
+        .await
+    {
+        DiscordToolAnswer::Json(line) => serde_json::from_str::<Value>(&line).unwrap(),
+        DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    };
+    let reference = |marker: &str| {
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["text"].as_str().is_some_and(|t| t.contains(marker)))
+            .unwrap_or_else(|| panic!("{marker} is not shown: {read}"))["message_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let answered = world
+        .rig
+        .host
+        .reply(&caller, reference("QUESTION-WORDS"), REPLY.into())
+        .await;
+    assert!(matches!(answered, DiscordToolAnswer::Json(ref line) if line.contains("\"sent\"")));
+    let removed = world
+        .rig
+        .host
+        .delete_message(&caller, reference("OPENING-WORDS"))
+        .await;
+    assert!(matches!(removed, DiscordToolAnswer::Json(ref line) if line.contains("\"deleted\"")));
+    world.next_turn().await;
+
+    let requests = world.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "initial, discovery, thread message, follow-up: a write of the host is no request"
+    );
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        let old = pair[0]["messages"].as_array().unwrap();
+        let new = pair[1]["messages"].as_array().unwrap();
+        assert_eq!(&new[..old.len()], old, "an already-sent message changed");
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+    }
+    for request in &requests {
+        assert_eq!(
+            wire_tool_names(request),
+            ["discord_read", "discord_reply"],
+            "no tool of deletion reaches the catalog"
+        );
+    }
+    let everything = requests[3].to_string();
+    for private in ["OPENING-WORDS", "QUESTION-WORDS", REPLY] {
+        assert!(
+            !everything.contains(private),
+            "{private} reached the provider"
+        );
+    }
+    assert_eq!(world.cached.len(), requests.len());
+    assert_eq!(world.cached[0], 0);
+    assert!(
+        world.cached.iter().skip(1).all(|n| *n > 0),
+        "the input-derived cache must reuse every earlier prefix: {:?}",
+        world.cached
+    );
+    let posts = world.rig.posts().await;
+    assert_eq!(posts.len(), 1, "one reply, into the thread");
+    assert_eq!(posts[0]["content"], REPLY);
+    assert_eq!(posts[0]["message_reference"]["channel_id"], "700020");
+    let deletes = world
+        .rig
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .count();
+    assert_eq!(deletes, 1, "one deletion");
+    finish(world).await;
+}

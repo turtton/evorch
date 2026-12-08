@@ -167,6 +167,21 @@ impl Respond for Discord {
                     missing()
                 }
             }
+            ["channels", parent, "messages", started]
+                if state
+                    .messages
+                    .get(*parent)
+                    .is_some_and(|all| all.iter().any(|m| m.0.to_string() == *started)) =>
+            {
+                let found = state.messages[*parent]
+                    .iter()
+                    .find(|m| m.0.to_string() == *started)
+                    .cloned()
+                    .unwrap();
+                ResponseTemplate::new(200).set_body_json(message_object(
+                    parent, found.0, &found.1, &found.2, &found.3,
+                ))
+            }
             ["channels", parent, "messages", started] => match state.starters.get(*started) {
                 Some(author) => ResponseTemplate::new(200).set_body_json(message_object(
                     parent,
@@ -230,21 +245,21 @@ impl Respond for Parent210 {
     }
 }
 
-struct World {
-    rig: Rig,
-    state: Shared,
-    parent_210: Arc<Mutex<Vec<u64>>>,
+pub(super) struct World {
+    pub(super) rig: Rig,
+    pub(super) state: Shared,
+    pub(super) parent_210: Arc<Mutex<Vec<u64>>>,
 }
 
 /// The rules of one source: which users and roles the owner has a rule for.
 #[derive(Default, Clone)]
-struct Rules {
-    users: Vec<(&'static str, DiscordVisibility, Option<&'static str>)>,
-    roles: Vec<(&'static str, DiscordVisibility, Option<&'static str>)>,
+pub(super) struct Rules {
+    pub(super) users: Vec<(&'static str, DiscordVisibility, Option<&'static str>)>,
+    pub(super) roles: Vec<(&'static str, DiscordVisibility, Option<&'static str>)>,
 }
 
 impl World {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let rig = Rig::new(false, true).await;
         rig.host.refs().count_instead_of_random();
         mount_guild_access_in(&rig.server, "101", VIEW | HISTORY | (1 << 11), 5).await;
@@ -273,7 +288,7 @@ impl World {
     }
 
     /// Sources `(channel, guild, rules)`, every one with discovery on.
-    fn configure(&self, sources: &[(&str, &str, Rules)]) {
+    pub(super) fn configure(&self, sources: &[(&str, &str, Rules)]) {
         let mut discord = DiscordConfig::default();
         for (channel, guild, rules) in sources {
             let rule = |visibility, note: &Option<&str>| DiscordRule {
@@ -298,6 +313,7 @@ impl World {
                     content_disclosure_confirmed: true,
                     auto_reply: true,
                     discover_public_threads: true,
+                    thread_auto_reply: true,
                     users: rules
                         .users
                         .iter()
@@ -314,14 +330,14 @@ impl World {
         self.rig.host.override_config(Some(discord));
     }
 
-    fn member(&self, guild: &str, user: &str, roles: &[&str], bot: bool) {
+    pub(super) fn member(&self, guild: &str, user: &str, roles: &[&str], bot: bool) {
         self.state.lock().unwrap().members.insert(
             (guild.into(), user.into()),
             (roles.iter().map(|r| (*r).to_owned()).collect(), bot),
         );
     }
 
-    fn role(&self, guild: &str, role: &str, position: u64, name: &str) {
+    pub(super) fn role(&self, guild: &str, role: &str, position: u64, name: &str) {
         self.state
             .lock()
             .unwrap()
@@ -331,11 +347,11 @@ impl World {
             .push((role.into(), position, name.into()));
     }
 
-    fn add_thread(&self, object: Value) {
+    pub(super) fn add_thread(&self, object: Value) {
         self.state.lock().unwrap().threads.push(object);
     }
 
-    fn archive(&self, thread: &str, archived: bool) {
+    pub(super) fn archive(&self, thread: &str, archived: bool) {
         for t in &mut self.state.lock().unwrap().threads {
             if t["id"] == thread {
                 t["thread_metadata"]["archived"] = json!(archived);
@@ -343,7 +359,7 @@ impl World {
         }
     }
 
-    fn delete(&self, thread: &str) {
+    pub(super) fn delete(&self, thread: &str) {
         self.state
             .lock()
             .unwrap()
@@ -351,7 +367,7 @@ impl World {
             .retain(|t| t["id"] != thread);
     }
 
-    fn start_from(&self, thread: &str, author: &str) {
+    pub(super) fn start_from(&self, thread: &str, author: &str) {
         self.state
             .lock()
             .unwrap()
@@ -361,7 +377,7 @@ impl World {
 
     /// The thread was started from a message of its parent, so Discord keeps a thread-starter
     /// message in it; give the parent's message a `start_from` entry for as long as it exists.
-    fn mark_from_message(&self, thread: &str) {
+    pub(super) fn mark_from_message(&self, thread: &str) {
         self.state
             .lock()
             .unwrap()
@@ -370,18 +386,18 @@ impl World {
     }
 
     /// The message a thread was started from is deleted; the thread-starter message stays.
-    fn delete_starter(&self, thread: &str) {
+    pub(super) fn delete_starter(&self, thread: &str) {
         self.state.lock().unwrap().starters.remove(thread);
     }
 
-    fn set_member_roles(&self, guild: &str, user: &str, roles: &[&str]) {
+    pub(super) fn set_member_roles(&self, guild: &str, user: &str, roles: &[&str]) {
         self.state.lock().unwrap().members.insert(
             (guild.into(), user.into()),
             (roles.iter().map(|r| (*r).to_owned()).collect(), false),
         );
     }
 
-    fn say(&self, thread: &str, id: u64, author: &str, content: &str, extra: Value) {
+    pub(super) fn say(&self, thread: &str, id: u64, author: &str, content: &str, extra: Value) {
         self.state
             .lock()
             .unwrap()
@@ -392,19 +408,19 @@ impl World {
     }
 
     /// The parent has its baseline and so does thread discovery.
-    async fn baseline(&self) {
+    pub(super) async fn baseline(&self) {
         self.rig.channel.0.lock().unwrap().push((1000, "5".into()));
         self.rig.host.rotate_to(0);
         self.rig.host.tick().await;
         self.rig.host.tick().await;
     }
 
-    async fn tick(&self) {
+    pub(super) async fn tick(&self) {
         self.rig.host.rotate_to(0);
         self.rig.host.tick().await;
     }
 
-    fn notices(&self) -> Vec<DiscordNotice> {
+    pub(super) fn notices(&self) -> Vec<DiscordNotice> {
         let epochs: Vec<_> = self
             .rig
             .host
@@ -424,18 +440,18 @@ impl World {
             .notices
     }
 
-    fn discoveries(&self) -> Vec<DiscordNotice> {
+    pub(super) fn discoveries(&self) -> Vec<DiscordNotice> {
         self.notices()
             .into_iter()
             .filter(|n| n.kind == DiscordNoticeKind::ThreadDiscovered)
             .collect()
     }
 
-    fn thread_rows(&self) -> i64 {
+    pub(super) fn thread_rows(&self) -> i64 {
         self.rig.count("SELECT COUNT(*) FROM discord_threads")
     }
 
-    fn pending(&self) -> u64 {
+    pub(super) fn pending(&self) -> u64 {
         self.rig
             .storage
             .handle()
@@ -445,7 +461,7 @@ impl World {
     }
 
     /// Requests of the rig's server that were not reads.
-    async fn writes(&self) -> usize {
+    pub(super) async fn writes(&self) -> usize {
         self.rig
             .server
             .received_requests()
@@ -456,7 +472,7 @@ impl World {
             .count()
     }
 
-    async fn gets(&self, needle: &str) -> usize {
+    pub(super) async fn gets(&self, needle: &str) -> usize {
         self.rig
             .server
             .received_requests()
@@ -467,12 +483,12 @@ impl World {
             .count()
     }
 
-    async fn sources(&self) -> Value {
+    pub(super) async fn sources(&self) -> Value {
         json_of(self.rig.host.read_sources(&self.rig.caller()).await)
     }
 
     /// The reference of a thread as its announcement carries it: the only way to a thread.
-    fn thread_ref(&self, title: &str) -> String {
+    pub(super) fn thread_ref(&self, title: &str) -> String {
         self.discoveries()
             .into_iter()
             .find(|n| n.title.as_deref() == Some(title))
@@ -482,20 +498,20 @@ impl World {
     }
 }
 
-fn json_of(answer: DiscordToolAnswer) -> Value {
+pub(super) fn json_of(answer: DiscordToolAnswer) -> Value {
     match answer {
         DiscordToolAnswer::Json(line) => serde_json::from_str(&line).unwrap(),
         DiscordToolAnswer::Unavailable => panic!("unavailable"),
     }
 }
 
-fn is_unavailable(answer: &DiscordToolAnswer) -> bool {
+pub(super) fn is_unavailable(answer: &DiscordToolAnswer) -> bool {
     matches!(answer, DiscordToolAnswer::Unavailable)
 }
 
 /// A world with the roles and members the discovery tests use, and a baseline over one listed
 /// old thread.
-async fn standard() -> World {
+pub(super) async fn standard() -> World {
     let w = World::new().await;
     w.role("100", "10", 5, "Moderator");
     w.role("100", "11", 1, "Member");

@@ -274,6 +274,16 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "a stop that only the owner lifts; it names a bot and a channel, never a thread",
     ),
+    (
+        "discord_delete_attempts",
+        Keep,
+        "deletion budget and one-deletion-per-message evidence of a bot in a parent channel; a deleted or re-registered intake thread must not reset it",
+    ),
+    (
+        "discord_delete_pause",
+        Keep,
+        "a stop that only the owner lifts; it names a bot and a parent channel, never a thread",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",

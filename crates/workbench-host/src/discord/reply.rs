@@ -15,10 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use config::{
-    AuthorKind, ConfirmedReply, DiscordBinding, DiscordEpochs, DiscordId, RefKind, RoleResolution,
-    current_visibility,
-};
+use config::{ConfirmedReply, DiscordBinding, DiscordEpochs, DiscordId};
 use sandbox::approval::{ApprovalId, ApprovalOutcome, ApprovalRegistry, DiscordReplyConfirmation};
 use serde_json::json;
 use storage::StorageHandle;
@@ -31,6 +28,7 @@ use tokio::task::JoinHandle;
 use workbench_protocol::envelope::{Actor, Provenance};
 
 use super::adapter::{DiscordAdapter, PostOutcome, SendRefused};
+use super::place::{self, Place, Write};
 use super::refs::IssuedRefs;
 use super::rest::RestError;
 
@@ -160,6 +158,48 @@ impl std::fmt::Debug for ReplyCall {
     }
 }
 
+/// Whether a reply of this place goes out without asking: the owner decides it place by place,
+/// `auto_reply` for the parent and `thread_auto_reply` for a thread the owner follows. Neither
+/// implies the other, and neither is a permission to follow a thread or to write to an
+/// unfollowed one (the subscription is checked apart, in the same gate).
+fn auto_reply_allowed(binding: &DiscordBinding, reply: &ConfirmedReply) -> bool {
+    if reply.thread().is_some() {
+        binding.thread_auto_reply
+    } else {
+        binding.auto_reply
+    }
+}
+
+/// Where a decided reply goes, as the place its target's reference opened to.
+fn place_of(reply: &ConfirmedReply) -> Place {
+    match reply.thread() {
+        None => Place::Parent,
+        Some((thread, subscription)) => Place::Thread {
+            thread: thread.clone(),
+            subscription,
+        },
+    }
+}
+
+/// A reply in the parent needs no subscription; a reply in a thread needs the one its target's
+/// reference was issued under, still current: a thread unsubscribed since, or unsubscribed and
+/// subscribed again, sends nothing.
+fn thread_is_followed(
+    storage: &StorageHandle,
+    current: &CurrentBinding,
+    reply: &ConfirmedReply,
+) -> bool {
+    reply.thread().is_none_or(|(thread, subscription)| {
+        place::subscription_is_current(
+            storage,
+            &current.binding,
+            &current.epochs,
+            thread,
+            subscription,
+        )
+    })
+}
+
 struct Inner {
     storage: StorageHandle,
     adapter: Arc<DiscordAdapter>,
@@ -266,26 +306,29 @@ impl ReplyService {
             Ok(Some(_)) => return ReplyStatus::Paused,
             Err(_) => return ReplyStatus::Unavailable,
         }
-        let Ok(target_ref) = inner
-            .refs
-            .open(&call.message_ref, RefKind::Message, binding, epochs)
-        else {
+        let Ok(opened) = place::open(&inner.refs, &call.message_ref, binding, epochs) else {
             return ReplyStatus::Unavailable;
         };
-        let Ok(target) = target_ref.open(RefKind::Message, binding, epochs).cloned() else {
-            return ReplyStatus::Unavailable;
-        };
-        if !inner.target_is_replyable(&current, &target).await {
+        if !inner
+            .target_is_replyable(&current, &opened.place, &opened.message)
+            .await
+        {
             return ReplyStatus::Unavailable;
         }
         let masked = inner.adapter.mask_reply_text(&call.text);
-        let Ok(reply) = ConfirmedReply::new(binding, epochs, &target_ref, masked) else {
+        let built = match &opened.place {
+            Place::Parent => ConfirmedReply::new(binding, epochs, &opened.scoped, masked),
+            Place::Thread { .. } => {
+                ConfirmedReply::new_in_thread(binding, epochs, &opened.scoped, masked)
+            }
+        };
+        let Ok(reply) = built else {
             return ReplyStatus::TextRejected;
         };
         if inner.adapter.check_reply(binding, epochs, &reply).is_err() {
             return ReplyStatus::Unavailable;
         }
-        if binding.auto_reply {
+        if auto_reply_allowed(binding, &reply) {
             inner
                 .send(&reply, DiscordReplyMode::Auto, None, call.live.as_ref())
                 .await
@@ -395,35 +438,25 @@ impl Inner {
     }
 
     /// Whether the message is, now, a human's message that the owner's rules let the agent
-    /// read. Anything that cannot be shown is not: the answer of Discord, the roles of the
-    /// author and the rules all have to say yes.
-    async fn target_is_replyable(&self, current: &CurrentBinding, target: &DiscordId) -> bool {
-        let Ok(Some(message)) = self.adapter.fetch_message(target).await else {
-            return false;
-        };
-        let detected = &message.detected;
-        if detected.kind != AuthorKind::Human || detected.author == current.binding.bot_user_id {
-            return false;
-        }
-        let decision = if current.binding.requires_role_resolution(&detected.author) {
-            match self.adapter.member_roles(&detected.author).await {
-                Ok(roles) => {
-                    current_visibility(&current.binding, &detected.author, roles.resolution())
-                }
-                Err(_) => current_visibility(
-                    &current.binding,
-                    &detected.author,
-                    RoleResolution::Unresolved,
-                ),
-            }
-        } else {
-            current_visibility(
-                &current.binding,
-                &detected.author,
-                RoleResolution::Resolved(&[]),
-            )
-        };
-        decision.visibility.can_read()
+    /// read, in a place that may be written to now (for a thread: still under the subscription
+    /// of the reference, and still shown). Anything that cannot be shown is not: the answer of
+    /// Discord, the roles of the author and the rules all have to say yes.
+    async fn target_is_replyable(
+        &self,
+        current: &CurrentBinding,
+        place: &Place,
+        target: &DiscordId,
+    ) -> bool {
+        place::is_writable(
+            &self.storage,
+            &self.adapter,
+            &current.binding,
+            &current.epochs,
+            place,
+            Write::Reply,
+        )
+        .await
+            && place::is_visible_human_message(&self.adapter, &current.binding, place, target).await
     }
 
     /// The channel does not allow automatic replies: put the one reply in front of the
@@ -463,7 +496,7 @@ impl Inner {
             target: target.clone(),
         };
         let digest = reply.digest_hex();
-        let input = json!({
+        let mut input = json!({
             "action": "Send one reply to a Discord message",
             "guild_id": binding.guild_id.as_str(),
             "channel_id": binding.channel_id.as_str(),
@@ -474,10 +507,18 @@ impl Inner {
             "link_previews": "suppressed",
             "decide_within_minutes": CONFIRMATION_TTL.as_secs() / 60,
         });
-        let summary = format!(
-            "Discord reply to message {target} in channel {}",
-            binding.channel_id
-        );
+        let summary = if let Some((thread, _)) = reply.thread() {
+            input["thread_id"] = json!(thread.as_str());
+            format!(
+                "Discord reply to message {target} in thread {thread} of channel {}",
+                binding.channel_id
+            )
+        } else {
+            format!(
+                "Discord reply to message {target} in channel {}",
+                binding.channel_id
+            )
+        };
         let Ok(pending) = self.registry.register_discord_reply(
             DiscordReplyConfirmation {
                 run_id: &call.run_id,
@@ -530,7 +571,9 @@ impl Inner {
             return ReplyStatus::Unavailable;
         };
         if !reply.is_current(&current.binding, &current.epochs)
-            || !self.target_is_replyable(&current, reply.target()).await
+            || !self
+                .target_is_replyable(&current, &place_of(reply), reply.target())
+                .await
         {
             return ReplyStatus::Unavailable;
         }
@@ -592,12 +635,14 @@ impl Inner {
                 && self.binding.current().is_some_and(|now| {
                     now.epochs == *epochs
                         && reply.is_current(&now.binding, &now.epochs)
-                        && (mode != DiscordReplyMode::Auto || now.binding.auto_reply)
+                        && (mode != DiscordReplyMode::Auto
+                            || auto_reply_allowed(&now.binding, reply))
+                        && thread_is_followed(&self.storage, &now, reply)
                 })
         };
         if !authorized()
             || !reply.is_current(binding, epochs)
-            || (mode == DiscordReplyMode::Auto && !binding.auto_reply)
+            || (mode == DiscordReplyMode::Auto && !auto_reply_allowed(binding, reply))
             || self.adapter.check_reply(binding, epochs, reply).is_err()
         {
             return ReplyStatus::Unavailable;
@@ -649,6 +694,11 @@ impl Inner {
                 DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Unauthorized),
                 ReplyStatus::Paused,
             ),
+            // A refusal for one thread (it may be locked, or its permissions differ) does not say that
+            // the bot may not write to the parent or to another thread: it stops nothing else.
+            Ok(PostOutcome::NotDelivered(RestError::Forbidden)) if reply.thread().is_some() => {
+                (DiscordReplyResult::NotDelivered, ReplyStatus::Unavailable)
+            }
             Ok(PostOutcome::NotDelivered(RestError::Forbidden)) => (
                 DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Forbidden),
                 ReplyStatus::Paused,

@@ -425,8 +425,13 @@ pub struct ConfirmedReply {
     generation: ConnectionGeneration,
     policy: PolicyVersion,
     guild: DiscordId,
+    /// The registered parent channel: the connection the reply belongs to and the scope of its
+    /// budget, whether it is posted in the parent or in one of its threads.
     channel: DiscordId,
     target: DiscordId,
+    /// The public thread of `channel` the reply is posted in, and the subscription of it that
+    /// the target was issued under (ADR 0049 §4). `None` is a reply in the parent itself.
+    thread: Option<(DiscordId, u64)>,
     text: String,
 }
 
@@ -452,6 +457,38 @@ impl ConfirmedReply {
             .open(RefKind::Message, binding, epochs)
             .map_err(|_| ReplyRejected::Unsupported)?
             .clone();
+        Self::decided(binding, epochs, target, None, text)
+    }
+
+    /// [`Self::new`] for a message of a public thread: it is answered in that thread, under the
+    /// subscription its reference was issued under. Whether that subscription is still the
+    /// current one is for the caller to compare.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_in_thread(
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        target: &ScopedRef,
+        text: String,
+    ) -> Result<Self, ReplyRejected> {
+        let held = target
+            .open_in_thread(RefKind::ThreadMessage, binding, epochs)
+            .map_err(|_| ReplyRejected::Unsupported)?;
+        let (message, thread) = (
+            held.message.clone(),
+            (held.thread.clone(), held.subscription),
+        );
+        Self::decided(binding, epochs, message, Some(thread), text)
+    }
+
+    fn decided(
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        target: DiscordId,
+        thread: Option<(DiscordId, u64)>,
+        text: String,
+    ) -> Result<Self, ReplyRejected> {
         if text.trim().is_empty() {
             return Err(ReplyRejected::Empty);
         }
@@ -470,6 +507,7 @@ impl ConfirmedReply {
             guild: binding.guild_id.clone(),
             channel: binding.channel_id.clone(),
             target,
+            thread,
             text,
         })
     }
@@ -480,6 +518,26 @@ impl ConfirmedReply {
 
     pub fn target(&self) -> &DiscordId {
         &self.target
+    }
+
+    /// The thread the reply is posted in and the subscription its target was issued under, or
+    /// `None` for a reply in the registered parent.
+    pub fn thread(&self) -> Option<(&DiscordId, u64)> {
+        self.thread
+            .as_ref()
+            .map(|(thread, subscription)| (thread, *subscription))
+    }
+
+    /// The channel the reply is posted in: the thread, or else the registered parent.
+    pub fn destination(&self) -> &DiscordId {
+        self.thread
+            .as_ref()
+            .map_or(&self.channel, |(thread, _)| thread)
+    }
+
+    /// The registered parent channel the reply belongs to.
+    pub fn parent(&self) -> &DiscordId {
+        &self.channel
     }
 
     /// Whether the binding still is the one this was decided under.
@@ -494,7 +552,7 @@ impl ConfirmedReply {
             "content": self.text,
             "message_reference": {
                 "message_id": self.target.as_str(),
-                "channel_id": self.channel.as_str(),
+                "channel_id": self.destination().as_str(),
                 "guild_id": self.guild.as_str(),
                 "fail_if_not_exists": true,
             },
@@ -506,11 +564,22 @@ impl ConfirmedReply {
     /// Binds an approval to this exact connection, policy, destination, target, text and
     /// mention policy.
     pub fn digest_hex(&self) -> String {
-        let mut digest = Framed::new("evorch.discord.reply.v1");
+        // A reply in the parent keeps the digest it has always had. One in a thread is another
+        // frame that also binds the thread and the subscription, so an approval of one can never
+        // stand for the other.
+        let mut digest = Framed::new(if self.thread.is_some() {
+            "evorch.discord.reply.thread.v1"
+        } else {
+            "evorch.discord.reply.v1"
+        });
         digest.text(&self.generation.to_string());
         digest.text(&self.policy.to_string());
         digest.text(self.guild.as_str());
         digest.text(self.channel.as_str());
+        if let Some((thread, subscription)) = &self.thread {
+            digest.text(thread.as_str());
+            digest.text(&subscription.to_string());
+        }
         digest.text(self.target.as_str());
         digest.text(&self.text);
         digest.text("allowed_mentions:none;replied_user:false;suppress_embeds");
@@ -563,6 +632,7 @@ mod tests {
             content_disclosure_confirmed: true,
             auto_reply: true,
             discover_public_threads: false,
+            thread_auto_reply: false,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }

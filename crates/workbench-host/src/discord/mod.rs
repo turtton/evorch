@@ -9,9 +9,11 @@
 
 pub mod adapter;
 pub mod credential;
+pub mod delete;
 pub mod editor;
 pub mod host;
 pub mod identity;
+mod place;
 pub mod read;
 pub mod refs;
 pub mod reply;
@@ -33,10 +35,11 @@ mod reply_tests;
 mod transport_tests;
 
 pub use adapter::{
-    Baseline, DetectionPage, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT, PageAnchor,
-    PostOutcome, ReadMessage, ReadPage, ScanStep, SendRefused, VerifyError,
+    Baseline, DeleteOutcome, DetectionPage, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT,
+    PageAnchor, PostOutcome, ReadMessage, ReadPage, ScanStep, SendRefused, VerifyError,
 };
 pub use credential::{BotToken, CredentialFailure, open_keyring, resolve_token};
+pub use delete::{DeleteCall, DeleteService, DeleteStatus};
 pub use host::{
     Connector, DiscordHost, DiscordHostParts, KeyringConnector, POLL_INTERVAL, install,
 };

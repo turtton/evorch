@@ -180,6 +180,15 @@ pub struct DiscordBinding {
     #[serde(skip)]
     #[schemars(skip)]
     pub discover_public_threads: bool,
+    /// Reply, without asking each time, in the followed public threads of this channel (ADR 0049
+    /// §4). It is the owner's wish for those threads alone: `auto_reply` governs the parent and
+    /// neither implies the other. Like `discover_public_threads` it is never read from, and never
+    /// written to, the user's settings in this build, so a binding that comes from them has it
+    /// off (and follows no thread anyway). Only code that builds a binding in memory sets it; the
+    /// settings that offer it, on for a new binding, come with the public switch of Phase 2 (P6).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub thread_auto_reply: bool,
     /// Rules by author user ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub users: BTreeMap<DiscordId, DiscordRule>,
@@ -382,6 +391,9 @@ impl DiscordBinding {
         if self.discover_public_threads {
             digest.text("discover_public_threads");
         }
+        if self.thread_auto_reply {
+            digest.text("thread_auto_reply");
+        }
         for (tag, rules) in [("users", &self.users), ("roles", &self.roles)] {
             digest.text(tag);
             digest.count(rules.len());
@@ -535,6 +547,7 @@ mod tests {
             content_disclosure_confirmed: true,
             auto_reply: false,
             discover_public_threads: false,
+            thread_auto_reply: false,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }

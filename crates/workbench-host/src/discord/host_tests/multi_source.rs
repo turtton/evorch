@@ -191,6 +191,7 @@ impl Sources {
             content_disclosure_confirmed: true,
             auto_reply: false,
             discover_public_threads: false,
+            thread_auto_reply: false,
             users: BTreeMap::new(),
             roles: if self.roles.load(Ordering::SeqCst) {
                 BTreeMap::from([(

@@ -254,6 +254,63 @@ impl<'a> Judge<'a> {
     }
 }
 
+/// What Discord and the owner's rules say of a public thread now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::discord) enum ThreadStanding {
+    /// The thread is there and the agent may see it: how far, by the least visible of the people
+    /// it comes from, and whether Discord has archived it (a post into an archived thread
+    /// unarchives it, which nothing here may cause).
+    Shown {
+        visibility: Visibility,
+        archived: bool,
+    },
+    /// The thread may not be shown: one of its origins is blocked, or an origin cannot be
+    /// established.
+    Hidden,
+    /// Discord has no such public thread of the registered parent any more.
+    Gone,
+    /// Nothing could be established now: a failed request, or an allowance that was spent.
+    Unknown,
+}
+
+/// The standing of `thread` as Discord has it now, judged from everyone it comes from like every
+/// other look at a thread. It writes nothing, and it never says a thread is shown unless every
+/// part of the judgement was answered: the writes of a reply and of a deletion need the same
+/// answer as a read.
+pub(in crate::discord) async fn thread_standing(
+    adapter: &DiscordAdapter,
+    binding: &DiscordBinding,
+    thread: &DiscordId,
+) -> ThreadStanding {
+    let mut judge = Judge::new(
+        adapter,
+        binding,
+        Allowance {
+            requests: CALL_REQUESTS,
+            lookups: CALL_LOOKUPS,
+        },
+    );
+    if judge.allowance.request().is_err() {
+        return ThreadStanding::Unknown;
+    }
+    let found = match adapter.public_thread(thread).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return ThreadStanding::Gone,
+        Err(_) => return ThreadStanding::Unknown,
+    };
+    match judge.origin(&found).await {
+        Ok(Some(origin)) => match binding.judge_thread(&origin, None).visibility {
+            Visibility::Hidden => ThreadStanding::Hidden,
+            visibility => ThreadStanding::Shown {
+                visibility,
+                archived: found.archived,
+            },
+        },
+        Ok(None) => ThreadStanding::Hidden,
+        Err(_) => ThreadStanding::Unknown,
+    }
+}
+
 impl DiscordHost {
     /// What a source's tick does for its threads, after its channel history: list the active
     /// public threads, announce the new ones, and follow the subscribed ones. A source whose

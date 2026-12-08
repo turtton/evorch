@@ -456,6 +456,7 @@ mod tests {
             content_disclosure_confirmed: true,
             auto_reply: true,
             discover_public_threads: false,
+            thread_auto_reply: false,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }
