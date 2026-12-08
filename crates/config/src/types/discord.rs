@@ -172,6 +172,14 @@ pub struct DiscordBinding {
     /// Reply in this channel without asking each time. Reading never implies it.
     #[serde(default)]
     pub auto_reply: bool,
+    /// Discover the public threads of this channel (ADR 0049 §3). Never read from, and never
+    /// written to, the user's settings: this build's format has no such setting, so nothing a
+    /// user, a repository, an environment variable or a tool argument says can turn it on.
+    /// Only code that builds a binding in memory (the host's tests) sets it; the settings
+    /// format that offers it comes with the public switch of Phase 2 (P6).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub discover_public_threads: bool,
     /// Rules by author user ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub users: BTreeMap<DiscordId, DiscordRule>,
@@ -369,6 +377,11 @@ impl DiscordBinding {
         digest.flag(self.enabled);
         digest.flag(self.content_disclosure_confirmed);
         digest.flag(self.auto_reply);
+        // Only when it is on, so that every binding of this build (where it never is) keeps the
+        // fingerprint it had before the field existed and no policy version is issued for it.
+        if self.discover_public_threads {
+            digest.text("discover_public_threads");
+        }
         for (tag, rules) in [("users", &self.users), ("roles", &self.roles)] {
             digest.text(tag);
             digest.count(rules.len());
@@ -521,6 +534,7 @@ mod tests {
             },
             content_disclosure_confirmed: true,
             auto_reply: false,
+            discover_public_threads: false,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }

@@ -41,15 +41,15 @@ pub mod types;
 pub use discord_contract::{
     AuthorKind, ConfirmedReply, DetectedMessage, IntakeKey, IntakeService, NoticeCandidate,
     REF_TABLE_CAPACITY, REF_TTL_MS, RefKind, RefTable, RefUnavailable, ReplyRejected, ScopedRef,
-    current_visibility,
+    ThreadTarget, current_visibility,
 };
 pub use discord_epoch::{
     ConnectionGeneration, DiscordEpochLedger, DiscordEpochs, IntakeGeneration, LEDGER_FORMAT,
     LedgerLayoutMismatch, PolicyVersion, deserialize_saved_intake,
 };
 pub use discord_trust::{
-    GuildRoleOrder, MessageMentions, RankedDecision, RoleResolution, TopRole, TrustDecision,
-    Visibility,
+    GuildRoleOrder, MessageMentions, OriginAuthor, RankedDecision, RoleResolution, ThreadJudgement,
+    ThreadOrigin, TopRole, TrustDecision, Visibility,
 };
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;

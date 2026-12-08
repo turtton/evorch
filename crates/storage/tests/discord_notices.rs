@@ -169,7 +169,15 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "direct_mention",
             "destination_thread_id",
             "state",
-            "receipt_prompt_id"
+            "receipt_prompt_id",
+            // The only free texts of a notice are the title of a discovered thread and the one
+            // role name of its creator (ADR 0049 §3); the rest are opaque IDs and references.
+            "kind",
+            "thread_id",
+            "thread_title",
+            "creator_role",
+            "source_ref",
+            "thread_ref"
         ]
     );
     assert_eq!(
@@ -185,7 +193,22 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "scan_before_message_id",
             "sync_incomplete",
             "floor_message_id",
-            "retired_through"
+            "retired_through",
+            "thread_floor_ms"
+        ]
+    );
+    assert_eq!(
+        columns("discord_threads"),
+        [
+            "channel_id",
+            "thread_id",
+            "generation",
+            "policy",
+            "destination_thread_id",
+            "state",
+            "subscribed",
+            "subscription",
+            "cursor_message_id"
         ]
     );
     assert_eq!(

@@ -117,6 +117,12 @@ pub enum RefKind {
     Message,
     /// Where `discord_read` continues.
     Cursor,
+    /// A registered parent channel the agent may read (ADR 0049 §3).
+    Source,
+    /// A public thread of a registered parent (ADR 0049 §3).
+    Thread,
+    /// A message in a thread whose subscription was current when it was issued.
+    ThreadMessage,
 }
 
 /// The one failure of opening a reference. It deliberately says nothing about why:
@@ -138,6 +144,19 @@ pub struct ScopedRef {
     guild: DiscordId,
     channel: DiscordId,
     message: DiscordId,
+    /// The public thread of `channel` this stands in, if any. A reference of a thread never
+    /// opens as one of the parent, and the other way round.
+    thread: Option<DiscordId>,
+    /// The subscription of the thread that was current when this was issued.
+    subscription: u64,
+}
+
+/// What a reference of a thread names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadTarget<'a> {
+    pub thread: &'a DiscordId,
+    pub message: &'a DiscordId,
+    pub subscription: u64,
 }
 
 impl ScopedRef {
@@ -155,7 +174,44 @@ impl ScopedRef {
             guild: binding.guild_id.clone(),
             channel: binding.channel_id.clone(),
             message,
+            thread: None,
+            subscription: 0,
         }
+    }
+
+    /// A reference that stands in `thread`, under the subscription of it that is current now.
+    pub fn issue_in_thread(
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        thread: DiscordId,
+        message: DiscordId,
+        subscription: u64,
+    ) -> Self {
+        Self {
+            thread: Some(thread),
+            subscription,
+            ..Self::issue(kind, binding, epochs, message)
+        }
+    }
+
+    fn belongs(
+        &self,
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+    ) -> Result<(), RefUnavailable> {
+        if !binding.enabled
+            || self.kind != kind
+            || self.intake != binding.intake_key()
+            || self.generation != epochs.generation
+            || self.policy != epochs.policy
+            || self.guild != binding.guild_id
+            || self.channel != binding.channel_id
+        {
+            return Err(RefUnavailable);
+        }
+        Ok(())
     }
 
     /// The message this names, if it is of `kind` and still belongs to the binding's
@@ -167,17 +223,29 @@ impl ScopedRef {
         binding: &DiscordBinding,
         epochs: &DiscordEpochs,
     ) -> Result<&DiscordId, RefUnavailable> {
-        if !binding.enabled
-            || self.kind != kind
-            || self.intake != binding.intake_key()
-            || self.generation != epochs.generation
-            || self.policy != epochs.policy
-            || self.guild != binding.guild_id
-            || self.channel != binding.channel_id
-        {
+        self.belongs(kind, binding, epochs)?;
+        if self.thread.is_some() {
             return Err(RefUnavailable);
         }
         Ok(&self.message)
+    }
+
+    /// What this names if it stands in a thread, is of `kind` and still belongs to the
+    /// binding's intake, connection and policy. Whether the subscription it carries is still
+    /// the current one is for the caller to compare.
+    pub fn open_in_thread(
+        &self,
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+    ) -> Result<ThreadTarget<'_>, RefUnavailable> {
+        self.belongs(kind, binding, epochs)?;
+        let thread = self.thread.as_ref().ok_or(RefUnavailable)?;
+        Ok(ThreadTarget {
+            thread,
+            message: &self.message,
+            subscription: self.subscription,
+        })
     }
 }
 
@@ -276,6 +344,27 @@ impl RefTable {
             return Err(RefUnavailable);
         }
         issued.scope.open(kind, binding, epochs)?;
+        Ok(issued.scope.clone())
+    }
+
+    /// [`Self::open`] for a handle that was issued in a thread.
+    pub fn open_in_thread(
+        &mut self,
+        handle: &str,
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        now_ms: i64,
+    ) -> Result<ScopedRef, RefUnavailable> {
+        if !well_formed(handle) {
+            return Err(RefUnavailable);
+        }
+        let issued = self.entries.get(handle).ok_or(RefUnavailable)?;
+        if now_ms >= issued.expires_at_ms {
+            self.entries.remove(handle);
+            return Err(RefUnavailable);
+        }
+        issued.scope.open_in_thread(kind, binding, epochs)?;
         Ok(issued.scope.clone())
     }
 
@@ -473,6 +562,7 @@ mod tests {
             },
             content_disclosure_confirmed: true,
             auto_reply: true,
+            discover_public_threads: false,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }
@@ -600,6 +690,71 @@ mod tests {
         table
             .issue(scope, at, fixed_entropy(0xab))
             .expect("a handle")
+    }
+
+    #[test]
+    fn a_thread_handle_opens_only_as_a_thread_handle_and_carries_its_subscription() {
+        let base = binding();
+        let issued = epochs(&base);
+        let mut table = RefTable::default();
+        let scope = ScopedRef::issue_in_thread(
+            RefKind::ThreadMessage,
+            &base,
+            &issued,
+            id("7001"),
+            id("7002"),
+            3,
+        );
+        let handle = table
+            .issue(scope, 0, fixed_entropy(0xcd))
+            .expect("a handle");
+        let opened = table
+            .open_in_thread(&handle, RefKind::ThreadMessage, &base, &issued, 1)
+            .expect("opens as a thread reference");
+        let target = opened
+            .open_in_thread(RefKind::ThreadMessage, &base, &issued)
+            .unwrap();
+        assert_eq!(
+            (target.thread, target.message, target.subscription),
+            (&id("7001"), &id("7002"), 3)
+        );
+        // A reference of a thread is no reference of a parent message, and the other way round.
+        assert!(
+            table
+                .open(&handle, RefKind::ThreadMessage, &base, &issued, 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open(&handle, RefKind::Message, &base, &issued, 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open_in_thread(&handle, RefKind::Thread, &base, &issued, 1)
+                .is_err(),
+            "another kind"
+        );
+        let parent = issue_message(&mut table, &base, 0);
+        assert!(
+            table
+                .open_in_thread(&parent, RefKind::Message, &base, &issued, 1)
+                .is_err(),
+            "a parent message has no thread"
+        );
+        // Another policy or intake, and the end of its time, close it as for any handle.
+        let mut other = base.clone();
+        other.intake_thread = "thread-2".into();
+        assert!(
+            table
+                .open_in_thread(&handle, RefKind::ThreadMessage, &other, &epochs(&other), 1)
+                .is_err()
+        );
+        assert!(
+            table
+                .open_in_thread(&handle, RefKind::ThreadMessage, &base, &issued, REF_TTL_MS)
+                .is_err()
+        );
     }
 
     #[test]

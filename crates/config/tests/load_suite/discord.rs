@@ -224,6 +224,24 @@ credential = {{ type = \"keyring\", service = \"evorch\", account = \"discord-al
 
     let integer_id = user_dir(&BINDING.replace("channel_id = \"200\"", "channel_id = 200"));
     assert!(strict(&integer_id).is_err());
+
+    // Discovering public threads has no setting in this build (DC-13): no file, include, or layer
+    // can switch it on, and the schema does not offer it.
+    let discovery = user_dir(&BINDING.replace(
+        "auto_reply = false",
+        "auto_reply = false\ndiscover_public_threads = true",
+    ));
+    assert!(strict(&discovery).is_err());
+    let loaded = strict(&user_dir(BINDING)).unwrap();
+    assert!(
+        loaded
+            .discord
+            .bindings
+            .values()
+            .all(|binding| !binding.discover_public_threads)
+    );
+    let schema = serde_json::to_string(&schemars::schema_for!(config::DiscordBinding)).unwrap();
+    assert!(!schema.contains("discover_public_threads"));
 }
 
 #[test]

@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 
 use config::{
-    AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding, RefKind, RoleResolution,
-    current_visibility,
+    AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding, GuildRoleOrder, RefKind,
+    RoleResolution,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +25,49 @@ use super::rest::RestError;
 
 /// The credential changed under the read: nothing that was fetched is handed over.
 struct CredentialLost;
+
+/// What a read walks: the parent channel, or one public thread of it.
+#[derive(Debug, Clone, Copy)]
+pub enum Scope<'a> {
+    Parent,
+    Thread {
+        thread: &'a DiscordId,
+        /// The subscription of the thread now, when it is subscribed: only then do its messages
+        /// carry a reference, and the reference dies with the subscription.
+        subscription: Option<u64>,
+    },
+}
+
+impl Scope<'_> {
+    fn channel<'a>(&'a self, binding: &'a DiscordBinding) -> &'a DiscordId {
+        match self {
+            Self::Parent => &binding.channel_id,
+            Self::Thread { thread, .. } => thread,
+        }
+    }
+}
+
+/// The guild's role order, asked for once and only when an author's roles can matter.
+#[derive(Default)]
+struct RoleOrder(Option<Option<GuildRoleOrder>>);
+
+impl RoleOrder {
+    /// `None` when the guild's roles cannot be had: the author is then described by the owner's
+    /// rule for them alone, and no role is guessed.
+    async fn get(
+        &mut self,
+        adapter: &DiscordAdapter,
+    ) -> Result<Option<&GuildRoleOrder>, CredentialLost> {
+        if self.0.is_none() {
+            self.0 = Some(match adapter.guild_roles().await {
+                Ok(roles) => Some(roles.order),
+                Err(RestError::CredentialLost) => return Err(CredentialLost),
+                Err(_) => None,
+            });
+        }
+        Ok(self.0.as_ref().and_then(Option::as_ref))
+    }
+}
 
 /// Messages shown when the agent names no limit.
 pub const DEFAULT_LIMIT: usize = 10;
@@ -68,28 +111,45 @@ struct Shown {
 }
 
 /// `None` when nothing may be said: a cursor that does not open, or Discord could not be read.
+#[allow(clippy::too_many_arguments)]
 pub async fn read(
     adapter: &DiscordAdapter,
     refs: &IssuedRefs,
     binding: &DiscordBinding,
     epochs: &DiscordEpochs,
     floor: &Floor,
+    scope: Scope<'_>,
     cursor: Option<&str>,
     limit: Option<usize>,
 ) -> Option<String> {
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let mut anchor = match cursor {
-        None => PageAnchor::Latest,
-        Some(text) => {
-            let scope = refs.open(text, RefKind::Cursor, binding, epochs).ok()?;
-            let id = scope.open(RefKind::Cursor, binding, epochs).ok()?.clone();
+    let channel = scope.channel(binding).clone();
+    let mut anchor = match (cursor, scope) {
+        (None, _) => PageAnchor::Latest,
+        (Some(text), Scope::Parent) => {
+            let held = refs.open(text, RefKind::Cursor, binding, epochs).ok()?;
+            let id = held.open(RefKind::Cursor, binding, epochs).ok()?.clone();
             PageAnchor::Before(id)
+        }
+        (Some(text), Scope::Thread { thread, .. }) => {
+            let held = refs
+                .open_in_thread(text, RefKind::Cursor, binding, epochs)
+                .ok()?;
+            let target = held.open_in_thread(RefKind::Cursor, binding, epochs).ok()?;
+            if target.thread != thread {
+                return None;
+            }
+            PageAnchor::Before(target.message.clone())
         }
     };
     let mut lookups: HashMap<DiscordId, Option<Vec<DiscordId>>> = HashMap::new();
+    let mut order = RoleOrder::default();
     let mut shown: Vec<Shown> = Vec::new();
     'pages: for _ in 0..MAX_PAGES {
-        let page = adapter.read_page(&anchor, PAGE_SIZE).await.ok()?;
+        let page = adapter
+            .read_page_in(&channel, &anchor, PAGE_SIZE)
+            .await
+            .ok()?;
         let full = page.messages.len() >= usize::from(PAGE_SIZE);
         let Some(oldest) = page.messages.last().map(|m| m.detected.id.clone()) else {
             break;
@@ -98,7 +158,9 @@ pub async fn read(
             if floor.excludes(&message.detected.id) {
                 break 'pages;
             }
-            let Ok(value) = visible(adapter, binding, message, &mut lookups).await else {
+            let Ok(value) =
+                visible(adapter, binding, message, &mut lookups, &mut order, scope).await
+            else {
                 return None;
             };
             if let Some(value) = value {
@@ -119,7 +181,7 @@ pub async fn read(
     }
     let has_more = shown.len() > limit;
     shown.truncate(limit);
-    render(refs, binding, epochs, shown, has_more)
+    render(refs, binding, epochs, scope, shown, has_more)
 }
 
 async fn visible(
@@ -127,6 +189,8 @@ async fn visible(
     binding: &DiscordBinding,
     message: &ReadMessage,
     lookups: &mut HashMap<DiscordId, Option<Vec<DiscordId>>>,
+    order: &mut RoleOrder,
+    scope: Scope<'_>,
 ) -> Result<Option<Value>, CredentialLost> {
     let detected = &message.detected;
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
@@ -153,7 +217,26 @@ async fn visible(
         Some(roles) => RoleResolution::Resolved(roles),
         None => RoleResolution::Unresolved,
     };
-    let decision = current_visibility(binding, &detected.author, resolution);
+    let decision = match scope {
+        // The parent channel keeps the judgement it has always had until the owner-visible
+        // switch (ADR 0049, DC-13): the rule-by-rule description, with no ranking of roles.
+        Scope::Parent => config::current_visibility(binding, &detected.author, resolution),
+        // A thread is new in this build and not reachable from the catalog: its authors are
+        // described by their highest role, which Discord's own order decides. Visibility still
+        // takes every role the author holds; the role itself is judged here and not shown.
+        Scope::Thread { .. } => {
+            let ranked_order = match (&roles, binding.roles.is_empty()) {
+                (Some(_), false) => order.get(adapter).await?,
+                _ => None,
+            };
+            if !binding.enabled {
+                return Ok(None);
+            }
+            binding
+                .judge_author_ranked(&detected.author, resolution, ranked_order)
+                .decision
+        }
+    };
     if !decision.visibility.can_read() {
         return Ok(None);
     }
@@ -178,6 +261,7 @@ fn render(
     refs: &IssuedRefs,
     binding: &DiscordBinding,
     epochs: &DiscordEpochs,
+    scope: Scope<'_>,
     mut shown: Vec<Shown>,
     mut has_more: bool,
 ) -> Option<String> {
@@ -187,7 +271,28 @@ fn render(
         if let Some(known) = table.get(id) {
             return Some(known.clone());
         }
-        let issued = refs.issue(kind, binding, epochs, id.clone())?;
+        let issued = match scope {
+            Scope::Parent => refs.issue(kind, binding, epochs, id.clone())?,
+            Scope::Thread {
+                thread,
+                subscription,
+            } => {
+                // A message of a thread is referred to under the subscription that is current
+                // now; a cursor only says where to continue.
+                let (kind, subscription) = match kind {
+                    RefKind::Message => (RefKind::ThreadMessage, subscription?),
+                    other => (other, 0),
+                };
+                refs.issue_in_thread(
+                    kind,
+                    binding,
+                    epochs,
+                    thread.clone(),
+                    id.clone(),
+                    subscription,
+                )?
+            }
+        };
         table.insert(id.clone(), issued.clone());
         Some(issued)
     };
@@ -199,8 +304,18 @@ fn render(
         let mut values = Vec::with_capacity(shown.len());
         for message in &shown {
             let mut value = message.value.clone();
-            value["message_ref"] =
-                Value::String(reference(&mut messages, RefKind::Message, &message.id)?);
+            // The messages of a thread that is not subscribed have no reference to name.
+            if matches!(
+                scope,
+                Scope::Parent
+                    | Scope::Thread {
+                        subscription: Some(_),
+                        ..
+                    }
+            ) {
+                value["message_ref"] =
+                    Value::String(reference(&mut messages, RefKind::Message, &message.id)?);
+            }
             values.push(value);
         }
         let envelope = json!({
@@ -233,7 +348,7 @@ fn render(
 
 /// JSON escapes for `<` and `>`: valid wherever they can occur (only inside strings), and
 /// no tag or marker can be spelled afterwards.
-fn escape_angle_brackets(json: &str) -> String {
+pub(super) fn escape_angle_brackets(json: &str) -> String {
     json.replace('<', "\\u003c").replace('>', "\\u003e")
 }
 

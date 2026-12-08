@@ -34,6 +34,11 @@ use super::rest::{Call, DiscordRest, RestError};
 
 /// Discord's page size limit for channel history.
 pub const PAGE_LIMIT: u8 = 100;
+mod threads;
+pub use threads::{
+    GuildRoles, LABEL_SCALARS, MemberFacts, PublicThread, StarterMark, snowflake_ms,
+};
+
 /// A page of 100 messages with embeds can be large; more than this is not read.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 const SMALL_BYTES: usize = 256 * 1024;
@@ -658,10 +663,14 @@ impl DiscordAdapter {
     /// to be allowed to read the history, so it is a real empty history.
     async fn history(
         &self,
+        channel: &DiscordId,
         anchor: &PageAnchor,
         limit: u8,
     ) -> Result<(Vec<u8>, Vec<RawMessage>), RestError> {
-        let bytes = self.rest.execute(self.history_call(anchor, limit)).await?;
+        let bytes = self
+            .rest
+            .execute(self.history_call(channel, anchor, limit))
+            .await?;
         let raws: Vec<RawMessage> = parse(&bytes)?;
         if raws.is_empty() {
             self.require_history_access().await?;
@@ -669,11 +678,11 @@ impl DiscordAdapter {
         Ok((bytes, raws))
     }
 
-    fn history_call(&self, anchor: &PageAnchor, limit: u8) -> Call {
+    fn history_call(&self, channel: &DiscordId, anchor: &PageAnchor, limit: u8) -> Call {
         let mut call = self.call(
             "GET /channels/{channel}/messages".into(),
             Method::GET,
-            format!("/channels/{}/messages", self.channel),
+            format!("/channels/{channel}/messages"),
             PAGE_BYTES,
         );
         call.query
@@ -686,9 +695,13 @@ impl DiscordAdapter {
         call
     }
 
-    fn detect(&self, raw: &RawMessage) -> Result<DetectedMessage, RestError> {
+    fn detect(
+        &self,
+        in_channel: &DiscordId,
+        raw: &RawMessage,
+    ) -> Result<DetectedMessage, RestError> {
         if let Some(channel) = &raw.channel_id
-            && id(channel)? != self.channel
+            && id(channel)? != *in_channel
         {
             return Err(RestError::Malformed);
         }
@@ -718,10 +731,14 @@ impl DiscordAdapter {
     }
 
     /// Newest first, each message once.
-    fn detect_all(&self, raws: &[RawMessage]) -> Result<Vec<DetectedMessage>, RestError> {
+    fn detect_all(
+        &self,
+        channel: &DiscordId,
+        raws: &[RawMessage],
+    ) -> Result<Vec<DetectedMessage>, RestError> {
         let mut messages = raws
             .iter()
-            .map(|raw| self.detect(raw))
+            .map(|raw| self.detect(channel, raw))
             .collect::<Result<Vec<_>, _>>()?;
         messages.sort_by_key(|message| std::cmp::Reverse(value_of(&message.id)));
         messages.dedup_by(|a, b| a.id == b.id);
@@ -738,9 +755,23 @@ impl DiscordAdapter {
         anchor: &PageAnchor,
         limit: u8,
     ) -> Result<DetectionPage, RestError> {
-        let (_, raws) = self.history(anchor, limit).await?;
+        self.detection_page_in(&self.channel, anchor, limit).await
+    }
+
+    /// [`Self::detection_page`] of one of the channel's public threads (a thread is a channel of
+    /// its own for history).
+    ///
+    /// # Errors
+    /// As [`DiscordAdapter::detection_page`].
+    pub async fn detection_page_in(
+        &self,
+        channel: &DiscordId,
+        anchor: &PageAnchor,
+        limit: u8,
+    ) -> Result<DetectionPage, RestError> {
+        let (_, raws) = self.history(channel, anchor, limit).await?;
         Ok(DetectionPage {
-            messages: self.detect_all(&raws)?,
+            messages: self.detect_all(channel, &raws)?,
         })
     }
 
@@ -749,12 +780,25 @@ impl DiscordAdapter {
     /// # Errors
     /// As [`DiscordAdapter::detection_page`].
     pub async fn read_page(&self, anchor: &PageAnchor, limit: u8) -> Result<ReadPage, RestError> {
-        let (bytes, raws) = self.history(anchor, limit).await?;
+        self.read_page_in(&self.channel, anchor, limit).await
+    }
+
+    /// [`Self::read_page`] of one of the channel's public threads.
+    ///
+    /// # Errors
+    /// As [`DiscordAdapter::detection_page`].
+    pub async fn read_page_in(
+        &self,
+        channel: &DiscordId,
+        anchor: &PageAnchor,
+        limit: u8,
+    ) -> Result<ReadPage, RestError> {
+        let (bytes, raws) = self.history(channel, anchor, limit).await?;
         let texts: Vec<RawText> = parse(&bytes)?;
         let mut messages = raws
             .iter()
             .zip(texts)
-            .map(|(raw, text)| Ok(self.read_message(self.detect(raw)?, text)))
+            .map(|(raw, text)| Ok(self.read_message(self.detect(channel, raw)?, text)))
             .collect::<Result<Vec<_>, RestError>>()?;
         messages.sort_by_key(|message| std::cmp::Reverse(value_of(&message.detected.id)));
         messages.dedup_by(|a, b| a.detected.id == b.detected.id);
@@ -794,23 +838,54 @@ impl DiscordAdapter {
         &self,
         message: &DiscordId,
     ) -> Result<Option<ReadMessage>, RestError> {
-        let call = self.call(
-            "GET /channels/{channel}/messages/{id}".into(),
-            Method::GET,
-            format!("/channels/{}/messages/{message}", self.channel),
-            SMALL_BYTES,
-        );
-        let bytes = match self.rest.execute(call).await {
-            Ok(bytes) => bytes,
-            Err(RestError::NotFound) => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(bytes) = self.message_bytes(&self.channel, message).await? else {
+            return Ok(None);
         };
         let raw: RawMessage = parse(&bytes)?;
-        let detected = self.detect(&raw)?;
+        let detected = self.detect(&self.channel, &raw)?;
         if &detected.id != message {
             return Err(RestError::Malformed);
         }
         Ok(Some(self.read_message(detected, parse(&bytes)?)))
+    }
+
+    /// The structure of one message of `channel` (the parent, or one of its threads), without its
+    /// text: who wrote it and what kind of author that is. `None` when it is gone.
+    ///
+    /// # Errors
+    /// As [`DiscordAdapter::fetch_message`].
+    pub async fn fetch_detected_in(
+        &self,
+        channel: &DiscordId,
+        message: &DiscordId,
+    ) -> Result<Option<DetectedMessage>, RestError> {
+        let Some(bytes) = self.message_bytes(channel, message).await? else {
+            return Ok(None);
+        };
+        let raw: RawMessage = parse(&bytes)?;
+        let detected = self.detect(channel, &raw)?;
+        if &detected.id != message {
+            return Err(RestError::Malformed);
+        }
+        Ok(Some(detected))
+    }
+
+    async fn message_bytes(
+        &self,
+        channel: &DiscordId,
+        message: &DiscordId,
+    ) -> Result<Option<Vec<u8>>, RestError> {
+        let call = self.call(
+            "GET /channels/{channel}/messages/{id}".into(),
+            Method::GET,
+            format!("/channels/{channel}/messages/{message}"),
+            SMALL_BYTES,
+        );
+        match self.rest.execute(call).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(RestError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The roles of one author in the binding's guild. REST history does not carry them.
@@ -863,7 +938,17 @@ impl DiscordAdapter {
     /// # Errors
     /// As [`DiscordAdapter::detection_page`].
     pub async fn baseline(&self) -> Result<Baseline, RestError> {
-        let page = self.detection_page(&PageAnchor::Latest, 1).await?;
+        self.baseline_in(&self.channel).await
+    }
+
+    /// [`Self::baseline`] of one of the channel's public threads.
+    ///
+    /// # Errors
+    /// As [`DiscordAdapter::detection_page`].
+    pub async fn baseline_in(&self, channel: &DiscordId) -> Result<Baseline, RestError> {
+        let page = self
+            .detection_page_in(channel, &PageAnchor::Latest, 1)
+            .await?;
         Ok(page
             .newest()
             .cloned()

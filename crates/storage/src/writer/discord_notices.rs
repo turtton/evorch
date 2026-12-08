@@ -2,7 +2,7 @@ use super::StorageHandle;
 use crate::{
     StorageError,
     discord_notice::*,
-    repo::discord_notices as repo,
+    repo::{discord_notices as repo, discord_threads as threads},
     thread_index::{SnapshotReceipt, SnapshotWrite},
 };
 
@@ -101,5 +101,101 @@ impl StorageHandle {
     /// What a ledger made again must keep above.
     pub fn discord_high_water(&self) -> Result<DiscordHighWater, StorageError> {
         self.lane_job(false, repo::high_water)
+    }
+
+    /// Thread discovery begins for a source under its current connection: the time before which
+    /// no thread is a new one is stored once. `true` when this call stored it.
+    pub fn begin_discord_thread_discovery(
+        &self,
+        channel: String,
+        destination: String,
+        generation: u64,
+        policy: u64,
+        floor_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.lane_job(true, move |c| {
+            threads::begin_discovery(c, &channel, &destination, generation, policy, floor_ms)
+        })
+    }
+
+    /// New threads of a source and their discovery notices, committed together.
+    pub fn commit_discord_threads(
+        &self,
+        commit: DiscordThreadsCommit,
+    ) -> Result<DiscordThreadsOutcome, StorageError> {
+        self.lane_job(true, move |c| threads::commit_findings(c, &commit))
+    }
+
+    /// One page of a subscribed thread and its cursor, committed together.
+    pub fn commit_discord_thread_page(
+        &self,
+        page: DiscordThreadPage,
+    ) -> Result<DiscordThreadPageOutcome, StorageError> {
+        self.lane_job(true, move |c| threads::commit_thread_page(c, &page))
+    }
+
+    /// Store the wish to follow a thread, or to stop following it (idempotent).
+    pub fn set_discord_thread_subscription(
+        &self,
+        change: DiscordSubscriptionChange,
+    ) -> Result<DiscordSubscription, StorageError> {
+        self.lane_job(true, move |c| threads::set_subscription(c, &change))
+    }
+
+    /// Record that a thread was judged again and is hidden or gone: it stops being delivered. With
+    /// `subscription`, only while the thread is still at that subscription: a look at Discord that
+    /// began under an earlier wish says nothing about a later one.
+    pub fn settle_discord_thread(
+        &self,
+        channel: String,
+        generation: u64,
+        policy: u64,
+        thread: String,
+        settlement: DiscordThreadSettlement,
+        subscription: Option<u64>,
+    ) -> Result<(), StorageError> {
+        self.lane_job(true, move |c| {
+            threads::settle_thread(
+                c,
+                &channel,
+                generation,
+                policy,
+                &thread,
+                settlement,
+                subscription,
+            )
+        })
+    }
+
+    pub fn discord_known_threads(
+        &self,
+        channel: String,
+        generation: u64,
+        policy: u64,
+    ) -> Result<Vec<String>, StorageError> {
+        self.lane_job(false, move |c| {
+            threads::known_threads(c, &channel, generation, policy)
+        })
+    }
+
+    pub fn discord_subscribed_threads(
+        &self,
+        channel: String,
+        generation: u64,
+    ) -> Result<Vec<DiscordThreadRow>, StorageError> {
+        self.lane_job(false, move |c| {
+            threads::subscribed_threads(c, &channel, generation)
+        })
+    }
+
+    pub fn discord_thread_row(
+        &self,
+        channel: String,
+        generation: u64,
+        thread: String,
+    ) -> Result<Option<DiscordThreadRow>, StorageError> {
+        self.lane_job(false, move |c| {
+            threads::thread_row(c, &channel, generation, &thread)
+        })
     }
 }

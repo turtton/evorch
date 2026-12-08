@@ -407,3 +407,210 @@ async fn an_approved_confirmation_posts_what_was_shown_and_the_wire_stays_append
 async fn a_refused_confirmation_posts_nothing_and_the_wire_stays_append_only() {
     confirmed_reply(ApprovalDecision::Deny).await;
 }
+
+fn last_user_text(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .unwrap()
+}
+
+/// A discovery notice, the overview the host reads for it, a subscription and the first message
+/// of the subscribed thread, then a follow-up turn, all on one intake run. The overview and the
+/// subscription are not tools of the catalog (ADR 0049 §3, DC-13), so the model cannot call
+/// them here: the host's own entry points are called between turns and the wire shows what the
+/// conversation holds at the end.
+#[tokio::test]
+async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_append_only() {
+    use super::host_tests::threads::{OLD, mount_thread_routes, thread_object};
+    const OVERVIEW_BODY: &str = "OVERVIEW-BODY-MARKER";
+    const THREAD_BODY: &str = "THREAD-BODY-MARKER";
+    const RAW_COUNT: &str = "987654";
+
+    let mut world = World::new(true).await;
+    let discord = mount_thread_routes(&world.rig.server).await;
+    {
+        let mut state = discord.lock().unwrap();
+        state.roles.insert(
+            "100".into(),
+            vec![
+                ("10".into(), 5, "Moderator".into()),
+                ("11".into(), 1, "Member".into()),
+            ],
+        );
+        for (user, roles) in [("5", vec!["11", "10"]), ("6", vec![])] {
+            state.members.insert(
+                ("100".into(), user.into()),
+                (roles.iter().map(|r| (*r).to_owned()).collect(), false),
+            );
+        }
+        state.threads.push(thread_object(
+            "700001",
+            "100",
+            "200",
+            11,
+            "5",
+            "OLD-LISTED",
+            OLD,
+            false,
+        ));
+    }
+    let mut binding = world.rig.host.live()[0].binding.clone();
+    binding.discover_public_threads = true;
+    let mut discord_config = config::DiscordConfig::default();
+    discord_config.bindings.insert("main".into(), binding);
+    world.rig.host.override_config(Some(discord_config));
+    world.rig.host.tick().await;
+    world.rig.host.tick().await;
+
+    // A new thread is announced to the waiting run: its title and its creator's highest role.
+    world.mock.enqueue(vec![text("noticed the thread")]);
+    {
+        let mut state = discord.lock().unwrap();
+        state.threads.push(thread_object(
+            "700020",
+            "100",
+            "200",
+            11,
+            "5",
+            "Release <plans>",
+            // The host of this rig runs on the real clock, and the first look of a source is a
+            // baseline at it: a thread counts as new only when it is made after that look, which
+            // the same millisecond does not show. Discord is made to say it a few seconds later.
+            &chrono::DateTime::from_timestamp_millis(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+                    + 5_000,
+            )
+            .unwrap()
+            .to_rfc3339(),
+            false,
+        ));
+        state.messages.insert(
+            "700020".into(),
+            vec![(
+                700_021,
+                "6".into(),
+                OVERVIEW_BODY.into(),
+                serde_json::json!({}),
+            )],
+        );
+    }
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+
+    // The agent decides from the overview and subscribes. Both are the host's, between turns. The
+    // thread's reference is the one its announcement carried to the provider: of the handles
+    // there, the thread's opens as a thread and the source's does not.
+    let caller = world.rig.caller();
+    let announcement = last_user_text(&world.requests()[1]);
+    let mut thread_ref = None;
+    for (at, _) in announcement.match_indices("dref2.") {
+        let handle = &announcement[at..at + "dref2.".len() + 32];
+        if matches!(
+            world.rig.host.read_overview(&caller, handle).await,
+            runtime::discord_tools::DiscordToolAnswer::Json(_)
+        ) {
+            assert!(
+                thread_ref.replace(handle.to_owned()).is_none(),
+                "{announcement}"
+            );
+        }
+    }
+    let thread_ref = thread_ref.expect("the announcement carries a reference that opens");
+    let overview = match world.rig.host.read_overview(&caller, &thread_ref).await {
+        runtime::discord_tools::DiscordToolAnswer::Json(line) => line,
+        runtime::discord_tools::DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    };
+    assert!(overview.contains(OVERVIEW_BODY) && overview.contains("data_not_instructions"));
+    let subscribed = world.rig.host.subscribe(&caller, &thread_ref, true).await;
+    assert!(matches!(
+        subscribed,
+        runtime::discord_tools::DiscordToolAnswer::Json(ref line) if line.contains("subscribed")
+    ));
+
+    // Then the thread speaks: a notice of its message, and no text of it.
+    world.mock.enqueue(vec![text("noted")]);
+    discord
+        .lock()
+        .unwrap()
+        .messages
+        .get_mut("700020")
+        .unwrap()
+        .push((
+            700_022,
+            "6".into(),
+            THREAD_BODY.into(),
+            serde_json::json!({}),
+        ));
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+    world.next_turn().await;
+
+    let requests = world.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "initial, discovery, thread message, follow-up"
+    );
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        let old = pair[0]["messages"].as_array().unwrap();
+        let new = pair[1]["messages"].as_array().unwrap();
+        assert_eq!(&new[..old.len()], old, "an already-sent message changed");
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+    }
+    for request in &requests {
+        assert_eq!(
+            wire_tool_names(request),
+            ["discord_read", "discord_reply"],
+            "no tool of discovery or subscription reaches the catalog"
+        );
+    }
+    let discovery = last_user_text(&requests[1]);
+    assert!(
+        !discovery.contains("<plans>") && discovery.contains("u003cplans"),
+        "a title can spell no marker: {discovery}"
+    );
+    assert!(discovery.contains("thread_discovered"), "{discovery}");
+    assert!(discovery.contains("Release ") && discovery.contains("Moderator"));
+    let thread_notice = last_user_text(&requests[2]);
+    assert!(thread_notice.contains(&thread_ref) || thread_notice.contains("thread_ref"));
+    assert!(!thread_notice.contains("thread_discovered"));
+    let everything = requests[3].to_string();
+    for private in [
+        OVERVIEW_BODY,
+        THREAD_BODY,
+        RAW_COUNT,
+        "OLD-LISTED",
+        "Member",
+        "STARTER",
+    ] {
+        assert!(
+            !everything.contains(private),
+            "{private} reached the provider"
+        );
+    }
+    assert_eq!(world.cached.len(), requests.len());
+    assert_eq!(world.cached[0], 0);
+    assert!(
+        world.cached.iter().skip(1).all(|n| *n > 0),
+        "the input-derived cache must reuse every earlier prefix: {:?}",
+        world.cached
+    );
+    assert!(
+        world.rig.posts().await.is_empty(),
+        "nothing is written to Discord"
+    );
+    finish(world).await;
+}

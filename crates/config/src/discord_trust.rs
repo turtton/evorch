@@ -270,6 +270,80 @@ impl DiscordBinding {
     }
 }
 
+/// One person a public thread comes from: who started it, and the author of the message it
+/// was started from, when there is one in the parent. `roles` is `None` when the member could
+/// not be resolved (not a member any more, or Discord would not say).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginAuthor {
+    pub author: DiscordId,
+    pub kind: crate::discord_contract::AuthorKind,
+    pub roles: Option<Vec<DiscordId>>,
+}
+
+/// Where a public thread comes from (ADR 0049 §3). The two may be different people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadOrigin {
+    pub creator: OriginAuthor,
+    pub starter: Option<OriginAuthor>,
+}
+
+/// How far a thread may be shown, judged from everyone it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadJudgement {
+    /// The least visible of the origins: one blocked origin hides the thread, one ignored
+    /// origin keeps it from being notified or counted but leaves it readable.
+    pub visibility: Visibility,
+    /// The creator's one highest role; [`TopRole::Unknown`] unless the thread may be shown.
+    pub creator_top_role: TopRole,
+}
+
+impl DiscordBinding {
+    /// The visibility of a thread from its origins, by `blocked > ignore > normal` over every
+    /// rule of every origin. An origin that is not a human, or is the bot itself, hides the
+    /// thread: its posts are not there for the agent either.
+    pub fn judge_thread(
+        &self,
+        origin: &ThreadOrigin,
+        order: Option<&GuildRoleOrder>,
+    ) -> ThreadJudgement {
+        let hidden = ThreadJudgement {
+            visibility: Visibility::Hidden,
+            creator_top_role: TopRole::Unknown,
+        };
+        if !self.enabled {
+            return hidden;
+        }
+        let mut visibility = Visibility::Normal;
+        let mut creator_top_role = TopRole::Unknown;
+        for (index, person) in std::iter::once(&origin.creator)
+            .chain(origin.starter.iter())
+            .enumerate()
+        {
+            if person.kind != crate::discord_contract::AuthorKind::Human
+                || person.author == self.bot_user_id
+            {
+                return hidden;
+            }
+            let resolution = match &person.roles {
+                Some(roles) => RoleResolution::Resolved(roles),
+                None => RoleResolution::Unresolved,
+            };
+            let ranked = self.judge_author_ranked(&person.author, resolution, order);
+            visibility = visibility.min(ranked.decision.visibility);
+            if index == 0 {
+                creator_top_role = ranked.top_role;
+            }
+        }
+        if visibility == Visibility::Hidden {
+            return hidden;
+        }
+        ThreadJudgement {
+            visibility,
+            creator_top_role,
+        }
+    }
+}
+
 /// Structured mention data of one message, as Discord reports it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MessageMentions {
@@ -333,6 +407,7 @@ mod tests {
             },
             content_disclosure_confirmed: true,
             auto_reply: false,
+            discover_public_threads: false,
             users: map(users.into_iter().collect()),
             roles: map(roles.into_iter().collect()),
         }
@@ -778,6 +853,132 @@ mod tests {
         assert_eq!(described.top_role, TopRole::Everyone);
         assert_eq!(described.decision.standing, OWNER);
         assert_eq!(described.decision.description.as_deref(), Some("everyone"));
+    }
+
+    fn human(author: &str, roles: Option<&[&str]>) -> OriginAuthor {
+        OriginAuthor {
+            author: id(author),
+            kind: crate::discord_contract::AuthorKind::Human,
+            roles: roles.map(ids),
+        }
+    }
+
+    #[test]
+    fn a_thread_is_as_visible_as_the_least_visible_person_it_comes_from() {
+        let rules = binding(
+            [
+                ("6", rule(Ignore, None, None)),
+                ("7", rule(Blocked, None, None)),
+            ],
+            [
+                ("10", rule(Ignore, None, None)),
+                ("11", rule(Blocked, None, None)),
+            ],
+        );
+        let judged = |creator: OriginAuthor, starter: Option<OriginAuthor>| {
+            rules
+                .judge_thread(&ThreadOrigin { creator, starter }, None)
+                .visibility
+        };
+        let normal = || human("5", Some(&[]));
+        assert_eq!(judged(normal(), None), Visibility::Normal);
+        assert_eq!(judged(normal(), Some(normal())), Visibility::Normal);
+        // The creator and the author of the message the thread was started from differ: either one
+        // alone lowers the thread, whichever it is, and blocked beats ignore across the two.
+        assert_eq!(
+            judged(normal(), Some(human("6", Some(&[])))),
+            Visibility::Quiet
+        );
+        assert_eq!(
+            judged(human("6", Some(&[])), Some(normal())),
+            Visibility::Quiet
+        );
+        assert_eq!(
+            judged(normal(), Some(human("7", Some(&[])))),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            judged(human("7", Some(&[])), Some(normal())),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            judged(human("6", Some(&[])), Some(human("7", Some(&[])))),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            judged(normal(), Some(human("5", Some(&["10"])))),
+            Visibility::Quiet,
+            "a role of the starter counts"
+        );
+        assert_eq!(
+            judged(human("5", Some(&["10", "11"])), None),
+            Visibility::Hidden
+        );
+        // A role that cannot be resolved may carry a block: neither person may be unresolved.
+        assert_eq!(judged(normal(), Some(human("5", None))), Visibility::Hidden);
+        assert_eq!(judged(human("5", None), None), Visibility::Hidden);
+    }
+
+    #[test]
+    fn a_thread_of_a_bot_the_bot_itself_or_a_disabled_binding_is_hidden() {
+        let rules = binding([], []);
+        let origin = |creator: OriginAuthor| ThreadOrigin {
+            creator,
+            starter: None,
+        };
+        let mut bot = human("5", Some(&[]));
+        bot.kind = crate::discord_contract::AuthorKind::Bot;
+        assert_eq!(
+            rules.judge_thread(&origin(bot), None).visibility,
+            Visibility::Hidden
+        );
+        assert_eq!(
+            rules
+                .judge_thread(&origin(human("300", Some(&[]))), None)
+                .visibility,
+            Visibility::Hidden
+        );
+        let mut webhook_starter = origin(human("5", Some(&[])));
+        let mut starter = human("6", Some(&[]));
+        starter.kind = crate::discord_contract::AuthorKind::Webhook;
+        webhook_starter.starter = Some(starter);
+        assert_eq!(
+            rules.judge_thread(&webhook_starter, None).visibility,
+            Visibility::Hidden
+        );
+        let mut off = binding([], []);
+        off.enabled = false;
+        assert_eq!(
+            off.judge_thread(&origin(human("5", Some(&[]))), None)
+                .visibility,
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn the_creators_top_role_is_the_creators_and_differs_per_guild() {
+        // One person holds two roles in each of two guilds, with different role IDs in each.
+        let creator = |held: &[&str]| ThreadOrigin {
+            creator: human("5", Some(held)),
+            starter: Some(human("6", Some(&["20"]))),
+        };
+        let guild_a = binding([], []);
+        let order_a = order("100", &[("10", 3), ("11", 9)]);
+        let found = guild_a.judge_thread(&creator(&["10", "11"]), Some(&order_a));
+        assert_eq!(found.creator_top_role, TopRole::Role(id("11")));
+        let mut guild_b = binding([], []);
+        guild_b.guild_id = id("101");
+        let order_b = order("101", &[("20", 9), ("21", 1)]);
+        let found = guild_b.judge_thread(&creator(&["21"]), Some(&order_b));
+        assert_eq!(
+            found.creator_top_role,
+            TopRole::Role(id("21")),
+            "not the starter's"
+        );
+        let none = guild_b.judge_thread(&creator(&[]), Some(&order_b));
+        assert_eq!(none.creator_top_role, TopRole::Everyone);
+        let unranked = guild_b.judge_thread(&creator(&["21"]), None);
+        assert_eq!(unranked.creator_top_role, TopRole::Unknown);
     }
 
     #[test]

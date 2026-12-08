@@ -40,6 +40,7 @@ pub(super) fn binding() -> DiscordBinding {
         },
         content_disclosure_confirmed: true,
         auto_reply: true,
+        discover_public_threads: false,
         users: BTreeMap::new(),
         roles: BTreeMap::new(),
     }

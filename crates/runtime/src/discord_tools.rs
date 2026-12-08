@@ -16,6 +16,7 @@ use config::IntakeGeneration;
 use providers::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use storage::discord_notice::DiscordNotice;
 
 use crate::discord_intake::{DISCORD_READ, DISCORD_REPLY};
 use crate::{AgentRuntime, Role, RunId, agent_loop::LoopState, meta};
@@ -93,6 +94,20 @@ pub trait DiscordToolSink: Send + Sync {
     /// flag was acknowledged, say). It only tells the host to look again: it never waits for a
     /// poll or a connection, and it starts neither.
     fn attention_changed(&self) {}
+
+    /// The pending notices of public threads (an announcement, or messages of a subscribed
+    /// thread) that may still be delivered, after judging again, against Discord as it is now,
+    /// who each thread comes from. What is left out was retired by the host (the thread may no
+    /// longer be shown) or is kept for a later try. Called before adoption, outside every lock
+    /// of the delivery. What it returns is what is delivered: the references of a notice may have
+    /// been issued again, because the table of references does not survive a restart. The default
+    /// delivers none of them: a sink that cannot judge fails closed.
+    async fn deliverable_thread_notices(&self, notices: Vec<DiscordNotice>) -> Vec<DiscordNotice> {
+        notices
+            .into_iter()
+            .filter(|notice| notice.thread_id.is_none())
+            .collect()
+    }
 }
 
 impl AgentRuntime {

@@ -319,6 +319,7 @@ mod tests {
                 },
                 content_disclosure_confirmed: true,
                 auto_reply: false,
+                discover_public_threads: false,
                 users: BTreeMap::new(),
                 roles: BTreeMap::new(),
             },
