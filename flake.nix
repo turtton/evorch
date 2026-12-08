@@ -180,6 +180,7 @@
                 (dir + "/mcp.mjs")
                 (dir + "/isolation.mjs")
                 (dir + "/egress-forwarder.mjs")
+                (dir + "/redact.mjs")
                 (dir + "/pin.json")
                 (dir + "/test")
               ];
@@ -196,7 +197,7 @@
               bridge=$out/bridge
               mkdir -p $bridge/node_modules/@anthropic-ai/claude-agent-sdk \
                        $bridge/node_modules/${platform.package}
-              cp bridge.mjs frames.mjs result-stream.mjs mcp.mjs isolation.mjs egress-forwarder.mjs $bridge/
+              cp bridge.mjs frames.mjs result-stream.mjs mcp.mjs isolation.mjs egress-forwarder.mjs redact.mjs $bridge/
               cp pin.json $out/pin.json
               tar -xzf ${tarball "@anthropic-ai/claude-agent-sdk"} --strip-components=1 \
                 -C $bridge/node_modules/@anthropic-ai/claude-agent-sdk

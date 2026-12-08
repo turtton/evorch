@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// replayed of a turn input that has an image; 6 = `system_snapshot` in `start`;
 /// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -105,6 +105,55 @@ pub struct CliLaunch {
     pub library_path: String,
 }
 
+/// How the Claude Code child authenticates. A closed set of two: a launch is exactly one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuthStart {
+    /// The dummy credential of the offline loopback mock (it travels in the child's environment).
+    OfflineDummy,
+    /// A dedicated profile's credential store at `dir` in the sandbox. No token is carried by
+    /// this frame; the child reads the store itself.
+    Profile {
+        dir: String,
+        /// The device and inode (decimal) of the credential store the host checked: the bridge
+        /// refuses to start the CLI when what is mounted at `dir` is another object.
+        dev: String,
+        ino: String,
+    },
+}
+
+/// What the service said about the credential the CLI will send, as the CLI recorded it from
+/// its own `GET /api/oauth/profile` of this launch. The bridge reports it only when that
+/// record was written after the bridge started.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AccountProof {
+    pub account_uuid: String,
+    pub organization_uuid: String,
+    /// `None` when the service did not say.
+    #[serde(default)]
+    pub has_extra_usage_enabled: Option<bool>,
+    #[serde(default)]
+    pub billing_type: Option<String>,
+    pub fetched_at_ms: u64,
+}
+
+/// What the CLI reports about the signed-in account: its own strings, bounded by the bridge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct AccountReport {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub organization: Option<String>,
+    #[serde(default, rename = "subscriptionType")]
+    pub subscription_type: Option<String>,
+    #[serde(default, rename = "tokenSource")]
+    pub token_source: Option<String>,
+    #[serde(default, rename = "apiKeySource")]
+    pub api_key_source: Option<String>,
+    #[serde(default, rename = "apiProvider")]
+    pub api_provider: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StartFrame {
     pub protocol: u32,
@@ -128,6 +177,7 @@ pub struct StartFrame {
     /// tool catalog. Only a resume may say `false`: a new session has nothing saved.
     pub system_snapshot: bool,
     pub cli: CliLaunch,
+    pub auth: AuthStart,
     pub cwd: String,
     pub config_dir: String,
     pub home: String,
@@ -221,6 +271,12 @@ pub enum BridgeFrame {
         /// The MCP tool timeout the SDK was configured with.
         mcp_timeout_ms: u64,
         mcp_servers: Vec<McpServerStatus>,
+        /// The account the CLI is signed in as, from its local state.
+        #[serde(default)]
+        account: AccountReport,
+        /// The service's own answer for the credential, when the CLI obtained one.
+        #[serde(default)]
+        proof: Option<AccountProof>,
     },
     SessionInit {
         session_id: String,

@@ -13,12 +13,13 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
+import { accountProof, accountReport, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
 import {
   InputAssembler,
@@ -31,6 +32,9 @@ import {
 } from "./result-stream.mjs";
 
 const BRIDGE_VERSION = "1";
+// The CLI's record of the service's answer about the credential only counts when it is newer than this.
+const BRIDGE_STARTED_AT = Date.now();
+const PROOF_WAIT_MS = 15_000;
 // The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
 // ambient environment variable can change it. The host may lower it for tests.
 const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
@@ -49,7 +53,10 @@ let cli;
 let stopping = false;
 let started = false;
 let sdkInfo;
-
+// A live (profile) session never puts free text of the CLI or the SDK on the pipe: stderr,
+// authentication error bodies and the like can carry credentials or account data. Only the
+// closed codes below leave the bridge, each with a fixed message.
+let redact = false;
 function send(frame) {
   process.stdout.write(encodeFrame(frame));
 }
@@ -67,8 +74,8 @@ async function die(code, message, detail) {
   if (stopping) return new Promise(() => {});
   stopping = true;
   killCli();
-  diag(`fatal ${code}: ${message}`);
-  await flush({ type: "fatal", code, message, ...(detail === undefined ? {} : { detail }) });
+  diag(diagFatal(redact, code, message));
+  await flush(fatalFrame(redact, code, message, detail));
   process.exit(code === "isolation_failed" ? 71 : 70);
 }
 
@@ -144,6 +151,31 @@ async function startSession(query, start) {
     throw new ProtocolError("start.cli.path must be an absolute path");
   }
   const mcpTimeout = start.mcp_timeout_ms ?? DEFAULT_MCP_TIMEOUT_MS;
+  const auth = start.auth;
+  // A closed set: anything but these two shapes is refused, so a launch can be neither
+  // both nor neither.
+  if (!auth || typeof auth !== "object") throw new ProtocolError("start.auth is missing");
+  if (auth.kind === "profile") {
+    if (typeof auth.dir !== "string" || !auth.dir.startsWith("/")) throw new ProtocolError("start.auth.dir must be an absolute path");
+    if (typeof auth.dev !== "string" || typeof auth.ino !== "string" || !/^[0-9]+$/.test(auth.dev) || !/^[0-9]+$/.test(auth.ino)) {
+      throw new ProtocolError("start.auth must name the checked store");
+    }
+    redact = true;
+    // What is mounted here must be the very directory the host checked, before the CLI exists.
+    let mounted;
+    try {
+      mounted = statSync(auth.dir, { bigint: true });
+    } catch {
+      mounted = null;
+    }
+    if (!mounted || !mounted.isDirectory() || String(mounted.dev) !== auth.dev || String(mounted.ino) !== auth.ino) {
+      await die("auth_store_changed", "the mounted credential store is not the checked one");
+      return never();
+    }
+  } else if (auth.kind !== "offline_dummy") {
+    throw new ProtocolError("start.auth.kind is not a known kind");
+  }
+  const live = auth.kind === "profile";
   if (!Number.isSafeInteger(mcpTimeout) || mcpTimeout < 1000) throw new ProtocolError("start.mcp_timeout_ms is invalid");
   const maxOutput = start.max_output_tokens ?? null;
   if (maxOutput !== null && (!Number.isSafeInteger(maxOutput) || maxOutput < 1)) throw new ProtocolError("start.max_output_tokens is invalid");
@@ -276,7 +308,8 @@ async function startSession(query, start) {
     ENABLE_TOOL_SEARCH: "false",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     ...(cliConfig.library_path ? { LD_LIBRARY_PATH: cliConfig.library_path } : {}),
-    ...(process.env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN } : {}),
+    ...(live ? { CLAUDE_SECURESTORAGE_CONFIG_DIR: auth.dir } : {}),
+    ...(!live && process.env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN } : {}),
     ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}),
   };
 
@@ -292,10 +325,7 @@ async function startSession(query, start) {
           // A result the host never provided (timeout, interrupt, CLI error) is
           // about to become model input. Do not reply: kill the CLI first.
           const timeout = /timed out|MCP tool timeout/i.test(hook.error ?? "");
-          await die(timeout ? "mcp_tool_timeout" : "mcp_tool_failed", `unanswered MCP call ${hook.tool_use_id} failed`, {
-            tool_use_id: hook.tool_use_id,
-            error: String(hook.error ?? "").slice(0, 512),
-          });
+          await die(...unansweredCall(hook.tool_use_id, timeout, hook.error));
           return never();
         }
         return {};
@@ -340,7 +370,7 @@ async function startSession(query, start) {
         cli.once("exit", (exitCode, signal) => {
           if (!stopping) {
             const tail = Buffer.concat(stderrRing).toString("utf8").slice(-STDERR_RING_BYTES);
-            void die("cli_exit", `Claude Code exited (code ${exitCode}, signal ${signal})`, { stderr_tail: tail });
+            void die(...cliExit(exitCode, signal, tail));
           }
         });
         return cli;
@@ -385,7 +415,7 @@ async function startSession(query, start) {
             // Why a failed turn failed: the HTTP status the CLI saw (429 and friends)
             // and its own short message. Nothing else of the result body is forwarded.
             api_error_status: m.is_error && Number.isInteger(m.api_error_status) ? m.api_error_status : null,
-            error_text: m.is_error && typeof m.result === "string" ? m.result.slice(0, 512) : null,
+            error_text: turnErrorText(redact, m),
           });
         } else if (m.type === "rate_limit_event") {
           // The plan's 5h/7d window as the CLI reports it; the host decides what it means.
@@ -409,13 +439,26 @@ async function startSession(query, start) {
   // The command list is read once, before any input: an input that begins like one of these
   // would otherwise run as a CLI command (summary, new session, model change) and not reach the model.
   let commandNames;
+  let account = {};
   const init = await Promise.race([
     q.initializationResult().then((result) => {
       commandNames = slashCommandNames(result.commands);
+      account = accountReport(result.account);
       return q.mcpServerStatus();
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("session did not become ready")), READY_TIMEOUT_MS).unref()),
   ]);
+  // The record the CLI made of the service's answer for the credential it sends. The launcher
+  // removed the run's old record, so the CLI has to ask; wait for that answer, never for ever.
+  let proof = null;
+  if (live) {
+    const deadline = Date.now() + PROOF_WAIT_MS;
+    for (;;) {
+      proof = readProof();
+      if (proof !== null || Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
   const servers = init.map((s) => ({ name: s.name, status: s.status, tools: (s.tools ?? []).map((t) => t.name) }));
   send({
     type: "ready",
@@ -423,7 +466,20 @@ async function startSession(query, start) {
     cli_pid: cli?.pid ?? null,
     mcp_timeout_ms: mcpTimeout,
     mcp_servers: servers,
+    account,
+    proof,
   });
+
+  function readProof() {
+    const path = join(start.config_dir, ".claude.json");
+    try {
+      const meta = lstatSync(path);
+      if (!meta.isFile() || meta.size > 1024 * 1024) return null;
+      return accountProof(JSON.parse(readFileSync(path, "utf8")), BRIDGE_STARTED_AT);
+    } catch {
+      return null;
+    }
+  }
 
   // One stream at a time: a begin while another stream is open is a protocol error.
   function assertNoOpenStream(type) {

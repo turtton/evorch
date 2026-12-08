@@ -42,8 +42,14 @@ wreq = { version = "=0.16.1", default-features = false, features = ["tokio-rt", 
 
 [dev-dependencies]
 mock-openai = { path = "../mock-openai" }
+providers = { path = ".", features = ["live-test-endpoints"] }
 rcgen = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
+
+[features]
+# A live launch redirected to a loopback stand-in of the official hosts. Tests only: nothing in
+# a product build, and no configuration, can name it.
+live-test-endpoints = []

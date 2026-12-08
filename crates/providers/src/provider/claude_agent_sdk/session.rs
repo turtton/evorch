@@ -17,10 +17,10 @@ use std::{
 
 use sandbox::{
     ChildKind, SpawnLedger,
-    egress::{Connector, EgressPolicy, EgressRelay},
+    egress::{Connector, EgressPolicy, EgressRelay, global_only_connector},
     inference::{
-        InferenceSandbox, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET, SANDBOX_TMP,
-        SANDBOX_WORK,
+        InferenceSandbox, SANDBOX_AUTH_DIR, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET,
+        SANDBOX_TMP, SANDBOX_WORK,
     },
     owned::{OwnedChild, OwnedGroup},
 };
@@ -34,11 +34,13 @@ mod tree;
 pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
 
 use super::{
+    auth::{AuthRefusal, Endpoints, LiveProfile, StoreIdentity},
+    auth_store::{Generation, PreparedStore},
     bundle::{BridgeBundle, BundleError},
     protocol::{
-        BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, InputKind, Isolation,
-        McpServerStatus, PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode,
-        encode_stream, input_frames, tool_result_frames,
+        AccountProof, AccountReport, AuthStart, BridgeFrame, CatalogTool, CliLaunch, FrameReader,
+        HostFrame, InputKind, Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError,
+        StartFrame, ToolContent, encode, encode_stream, input_frames, tool_result_frames,
     },
 };
 
@@ -52,6 +54,8 @@ const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
 pub enum BridgeError {
     #[error(transparent)]
     Bundle(#[from] BundleError),
+    #[error("the credential check refused the session: {0}")]
+    Auth(#[from] AuthRefusal),
     #[error("inference sandbox refused to start: {0}")]
     Sandbox(#[from] sandbox::SandboxError),
     #[error("cannot start the bridge: {0}")]
@@ -60,6 +64,8 @@ pub enum BridgeError {
     Protocol(#[from] ProtocolError),
     #[error("bridge did not become ready: {0}")]
     Startup(String),
+    #[error("the first attempt of the launch could not be confirmed gone")]
+    FirstAttemptNotGone(#[source] RetireError),
     #[error("the effective MCP catalog is not the expected one: {0}")]
     CatalogMismatch(String),
     #[error("the upstream {0} is not a loopback address; only an offline loopback mock is allowed")]
@@ -107,6 +113,87 @@ impl LoopbackUpstream {
     }
 }
 
+/// The two launch configurations, exclusive: the offline one (dummy credential, loopback
+/// mock) and the live one (dedicated profile, official destinations). A value is one of them,
+/// so no launch can carry both a dummy credential and a profile, or the mock CA and the
+/// official hosts.
+#[derive(Clone)]
+pub enum AuthLaunch {
+    Offline(LoopbackUpstream),
+    Live(LiveProfile),
+}
+
+impl AuthLaunch {
+    pub const fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+
+    /// The destinations the egress relay allows for this launch.
+    pub fn egress_policy(&self) -> EgressPolicy {
+        match self {
+            Self::Offline(_) => EgressPolicy::anthropic_inference(),
+            Self::Live(_) => EgressPolicy::anthropic_live(),
+        }
+    }
+
+    fn connector(&self) -> Connector {
+        match self {
+            Self::Offline(upstream) => upstream.connector(),
+            Self::Live(profile) => match &profile.endpoints {
+                Endpoints::Official => global_only_connector(),
+                #[cfg(feature = "live-test-endpoints")]
+                Endpoints::Redirected(upstream) => upstream.connector(),
+            },
+        }
+    }
+
+    /// The CA file the child is told to trust in addition to the public roots: only the
+    /// loopback mock has one. The official live launch has none.
+    fn ca_file(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Offline(upstream) => Some(&upstream.ca_file),
+            Self::Live(profile) => match &profile.endpoints {
+                Endpoints::Official => None,
+                #[cfg(feature = "live-test-endpoints")]
+                Endpoints::Redirected(upstream) => Some(&upstream.ca_file),
+            },
+        }
+    }
+
+    fn auth_start(&self, store: Option<&StoreIdentity>) -> AuthStart {
+        match (self, store) {
+            (Self::Live(_), Some(store)) => AuthStart::Profile {
+                dir: SANDBOX_AUTH_DIR.to_owned(),
+                dev: store.dev.to_string(),
+                ino: store.ino.to_string(),
+            },
+            _ => AuthStart::OfflineDummy,
+        }
+    }
+
+    /// The whole environment of the bridge process. No HOME or passwd entry exists in the
+    /// namespace, and Node needs a home directory. Only the offline launch carries a
+    /// credential (the dummy one); a live launch carries none: the child reads the profile's
+    /// store itself, and no token ever travels in the environment, argv or a frame.
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
+            ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ];
+        if self.ca_file().is_some() {
+            env.push(("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()));
+        }
+        if !self.is_live() {
+            env.push((
+                "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                "offline-dummy".to_owned(),
+            ));
+        }
+        env
+    }
+}
+
 #[derive(Clone)]
 pub struct BridgeConfig {
     pub bundle: BridgeBundle,
@@ -130,9 +217,9 @@ pub struct BridgeConfig {
     /// Where the transcript copy lives. `None` keeps it inside `work_dir`; a run that
     /// can be resumed keeps it in its own persistent directory instead.
     pub config_dir: Option<PathBuf>,
-    /// Where the child's only permitted destination, `api.anthropic.com:443`,
-    /// is really connected.
-    pub upstream: LoopbackUpstream,
+    /// How the child authenticates and where it is allowed to go. Exactly one of the two
+    /// launch configurations; there is no value that is both.
+    pub launch: AuthLaunch,
     /// The core-owned ledger: the sandbox probe and the bridge are both registered in it.
     pub ledger: SpawnLedger,
     /// An explicit bubblewrap executable. `None` locates one the usual way; either
@@ -153,6 +240,48 @@ impl BridgeConfig {
         ledger: SpawnLedger,
         upstream: LoopbackUpstream,
     ) -> Self {
+        Self::with_launch(
+            bundle,
+            work_dir,
+            model,
+            system_prompt,
+            catalog,
+            ledger,
+            AuthLaunch::Offline(upstream),
+        )
+    }
+
+    /// A live launch: the dedicated profile's credential store and the official destinations.
+    /// No dummy credential and no mock CA exist on this path.
+    pub fn live(
+        bundle: BridgeBundle,
+        work_dir: PathBuf,
+        model: String,
+        system_prompt: String,
+        catalog: Vec<CatalogTool>,
+        ledger: SpawnLedger,
+        profile: LiveProfile,
+    ) -> Self {
+        Self::with_launch(
+            bundle,
+            work_dir,
+            model,
+            system_prompt,
+            catalog,
+            ledger,
+            AuthLaunch::Live(profile),
+        )
+    }
+
+    fn with_launch(
+        bundle: BridgeBundle,
+        work_dir: PathBuf,
+        model: String,
+        system_prompt: String,
+        catalog: Vec<CatalogTool>,
+        ledger: SpawnLedger,
+        launch: AuthLaunch,
+    ) -> Self {
         Self {
             bundle,
             work_dir,
@@ -166,7 +295,7 @@ impl BridgeConfig {
             resume: false,
             system_snapshot: true,
             config_dir: None,
-            upstream,
+            launch,
             ledger,
             bwrap_program: None,
             startup_timeout: Duration::from_secs(60),
@@ -190,6 +319,10 @@ pub struct ReadyInfo {
     pub cli_pid: Option<u32>,
     pub mcp_timeout_ms: u64,
     pub mcp_servers: Vec<McpServerStatus>,
+    /// What the CLI reported about its account when it became ready.
+    pub account: AccountReport,
+    /// What the service showed about the credential (a live launch only).
+    pub proof: Option<AccountProof>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +348,9 @@ pub struct BridgeSession {
     reader: FrameReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: tokio::task::JoinHandle<()>,
-    relay: EgressRelay,
+    relay: Arc<EgressRelay>,
+    /// A live session's pinned store and the generation the account was shown for.
+    guard: Option<CredentialGuard>,
     pending: BTreeSet<String>,
     identity: BridgeIdentity,
     ready: ReadyInfo,
@@ -257,13 +392,90 @@ impl BridgeSession {
         for dir in [&config_dir, &relay_dir] {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
         }
-        let relay = EgressRelay::start(
-            relay_dir.join("e.sock"),
-            EgressPolicy::anthropic_inference(),
-            config.upstream.connector(),
-        )
-        .map_err(BridgeError::Spawn)?;
+        // Before the relay, the sandbox or any process exists: the store of a live launch is
+        // opened by its plain path and judged through that one descriptor, which is kept for
+        // as long as the session lives. A store that cannot be used refuses the run here.
+        let store = match &config.launch {
+            AuthLaunch::Live(profile) => Some(Arc::new(profile.pin(&config_dir)?)),
+            AuthLaunch::Offline(_) => None,
+        };
+        // One relay for the whole logical launch, also across the one restart below: the
+        // socket is not unlinked and made again between attempts, and what the relay allowed
+        // (the refresh host of the first attempt) stays in its statistics.
+        let relay = Arc::new(
+            EgressRelay::start(
+                relay_dir.join("e.sock"),
+                config.launch.egress_policy(),
+                config.launch.connector(),
+            )
+            .map_err(BridgeError::Spawn)?,
+        );
 
+        let mut restarted = false;
+        loop {
+            // Before Claude Code can exist: the store's entries are judged, the run's old
+            // account record goes, and the generation of the credential file is taken.
+            let before = match (&config.launch, &store) {
+                (AuthLaunch::Live(profile), Some(store)) => {
+                    Some(profile.begin_attempt(store, &config_dir)?)
+                }
+                _ => None,
+            };
+            let mut session = Self::launch(
+                &config,
+                &config_dir,
+                Arc::clone(&relay),
+                store.clone(),
+                bundle_verify,
+                launch_started,
+            )
+            .await?;
+            let (Some(before), Some(store)) = (before, &store) else {
+                return Ok(session);
+            };
+            // The account was shown for the credential Claude Code read. If the credential
+            // file is another version now (a refresh happened while it started), the proof is
+            // not for this generation: nothing was handed to the session yet, so it is
+            // stopped and started once more, and the second start asks the service again.
+            match store.generation() {
+                Some(after) if after == before => {
+                    session.guard = Some(CredentialGuard {
+                        store: Arc::clone(store),
+                        generation: before,
+                        refused: false,
+                    });
+                    return Ok(session);
+                }
+                Some(_) if !restarted => {
+                    restarted = true;
+                    session
+                        .retire()
+                        .await
+                        .map_err(BridgeError::FirstAttemptNotGone)?;
+                }
+                Some(_) => {
+                    session.stop_after_refusal().await;
+                    return Err(AuthRefusal::CredentialGenerationChanged.into());
+                }
+                None => {
+                    session.stop_after_refusal().await;
+                    return Err(AuthRefusal::CredentialGenerationUnverifiable.into());
+                }
+            }
+        }
+    }
+
+    /// One launch: sandbox, bridge process, handshake and the checks of what `ready` reports.
+    /// Any failure kills what was started.
+    async fn launch(
+        config: &BridgeConfig,
+        config_dir: &std::path::Path,
+        relay: Arc<EgressRelay>,
+        store: Option<Arc<PreparedStore>>,
+        bundle_verify: Duration,
+        launch_started: Instant,
+    ) -> Result<Self, BridgeError> {
+        let config_dir = config_dir.to_path_buf();
         let bundle = config.bundle.clone();
         let detect_ledger = config.ledger.clone();
         let spawn_ledger = config.ledger.clone();
@@ -294,22 +506,13 @@ impl BridgeSession {
         .await
         .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
 
-        // The dummy credential stands in until the authentication surface is approved.
-        // No HOME or passwd entry exists in the namespace, and Node needs a home directory.
-        let env = vec![
-            ("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()),
-            ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
-            ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
-            ("LANG".to_owned(), "C.UTF-8".to_owned()),
-            (
-                "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
-                "offline-dummy".to_owned(),
-            ),
-        ];
-        sandbox = sandbox.with_ro_file(
-            config.upstream.ca_file.clone(),
-            PathBuf::from(SANDBOX_CA_FILE),
-        )?;
+        let env = config.launch.child_env();
+        if let Some(ca) = config.launch.ca_file() {
+            sandbox = sandbox.with_ro_file(ca.to_path_buf(), PathBuf::from(SANDBOX_CA_FILE))?;
+        }
+        if let Some(store) = &store {
+            sandbox = sandbox.with_auth_dir(store.path().to_path_buf())?;
+        }
         let mut command = sandbox.command(
             bundle.node(),
             &[bundle.entry().to_string_lossy().into_owned()],
@@ -335,11 +538,17 @@ impl BridgeSession {
         };
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let tail = Arc::clone(&stderr_tail);
+        // A live child's stderr can carry credentials or account data: it is drained and
+        // dropped, never kept, so no error, log or diagnostic can hold it.
+        let keep_stderr = !config.launch.is_live();
         let stderr_task = tokio::spawn(async move {
             let mut chunk = [0u8; 1024];
             while let Ok(read) = stderr.read(&mut chunk).await {
                 if read == 0 {
                     break;
+                }
+                if !keep_stderr {
+                    continue;
                 }
                 if let Ok(mut tail) = tail.lock() {
                     tail.extend_from_slice(&chunk[..read]);
@@ -360,6 +569,7 @@ impl BridgeSession {
             stderr_tail,
             stderr_task,
             relay,
+            guard: None,
             pending: BTreeSet::new(),
             identity: BridgeIdentity {
                 bridge: String::new(),
@@ -375,6 +585,8 @@ impl BridgeSession {
                 cli_pid: None,
                 mcp_timeout_ms: 0,
                 mcp_servers: Vec::new(),
+                account: AccountReport::default(),
+                proof: None,
             },
             timings: StartupTimings {
                 bundle_verify,
@@ -388,13 +600,21 @@ impl BridgeSession {
             stopped: false,
             retired: None,
         };
-        match session.handshake(&config, launch_started).await {
+        let identity = store.as_ref().map(|store| store.identity());
+        match session
+            .handshake(config, launch_started, identity.as_ref())
+            .await
+        {
             Ok(()) => {
                 session.pin_tree();
                 Ok(session)
             }
             Err(error) => {
-                let _ = session.child.kill_and_wait().await;
+                // A refusal is reported even when the guard could not confirm the stop; the
+                // failed stop is not hidden.
+                if let Err(stop) = session.child.kill_and_wait().await {
+                    tracing::warn!(%stop, "the guard could not confirm the stop of a refused bridge launch");
+                }
                 Err(error)
             }
         }
@@ -404,6 +624,7 @@ impl BridgeSession {
         &mut self,
         config: &BridgeConfig,
         launch_started: Instant,
+        store: Option<&StoreIdentity>,
     ) -> Result<(), BridgeError> {
         let deadline = config.startup_timeout;
         let hello = tokio::time::timeout(deadline, self.read_frame())
@@ -464,6 +685,7 @@ impl BridgeSession {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),
             },
+            auth: config.launch.auth_start(store),
             cwd: SANDBOX_WORK.to_owned(),
             config_dir: SANDBOX_CONFIG_DIR.to_owned(),
             home: SANDBOX_HOME.to_owned(),
@@ -479,17 +701,29 @@ impl BridgeSession {
                 cli_pid,
                 mcp_timeout_ms,
                 mcp_servers,
+                account,
+                proof,
                 ..
             } => {
                 verify_effective_catalog(&config.catalog, &mcp_servers)?;
+                // The account and the kind of sign-in are matched before the host can hand
+                // the session any input: a refusal here has sent nothing.
+                if let AuthLaunch::Live(profile) = &config.launch {
+                    profile.verify(&account, proof.as_ref())?;
+                }
                 self.ready = ReadyInfo {
                     cli_pid,
                     mcp_timeout_ms,
                     mcp_servers,
+                    account,
+                    proof,
                 };
                 self.timings.start_to_ready = start_sent.elapsed();
                 self.timings.launch_to_ready = launch_started.elapsed();
                 Ok(())
+            }
+            BridgeFrame::Fatal { code, .. } if code == "auth_store_changed" => {
+                Err(AuthRefusal::StoreChanged.into())
             }
             BridgeFrame::Fatal { code, message, .. } => Err(BridgeError::Fatal { code, message }),
             other => Err(BridgeError::Startup(format!(
@@ -507,7 +741,55 @@ impl BridgeSession {
     /// stream that is incomplete, out of order or over a limit writes nothing.
     async fn send_stream(&mut self, frames: &[HostFrame]) -> Result<(), BridgeError> {
         let bytes = encode_stream(frames)?;
-        self.write_bytes(&bytes).await
+        self.write_gated(&bytes, None).await
+    }
+
+    /// Whether the credential is still the version the session's account was shown for. A
+    /// live session only; an offline one has no generation. Nothing awaits between this check
+    /// and the write that follows it.
+    fn credential_gate(&mut self) -> Result<(), AuthRefusal> {
+        let Some(guard) = self.guard.as_mut() else {
+            return Ok(());
+        };
+        if guard.refused {
+            return Err(AuthRefusal::CredentialGenerationChanged);
+        }
+        match guard.store.generation() {
+            Some(now) if now == guard.generation => Ok(()),
+            Some(_) => {
+                guard.refused = true;
+                Err(AuthRefusal::CredentialGenerationChanged)
+            }
+            None => {
+                guard.refused = true;
+                Err(AuthRefusal::CredentialGenerationUnverifiable)
+            }
+        }
+    }
+
+    /// The one place an authenticated data stream (a turn, a queued input, a tool result) is
+    /// written: the credential is checked first, the stream is written whole or not at all,
+    /// and `answered` (the call this stream answers) leaves the pending list in between.
+    async fn write_gated(
+        &mut self,
+        bytes: &[u8],
+        answered: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        if let Err(refusal) = self.credential_gate() {
+            self.stop_after_refusal().await;
+            return Err(refusal.into());
+        }
+        if let Some(call_id) = answered {
+            self.pending.remove(call_id);
+        }
+        self.write_bytes(bytes).await
+    }
+
+    /// A refused session never writes again: its tree is stopped and reaped.
+    async fn stop_after_refusal(&mut self) {
+        if let Err(stop) = self.kill().await {
+            tracing::warn!(%stop, "the guard could not confirm the stop of a session refused for its credential");
+        }
     }
 
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -624,10 +906,15 @@ impl BridgeSession {
         // Before the call is taken off the pending list: a result the bridge cannot
         // carry is an error of this step, not an answered call.
         let frames = tool_result_frames(call_id, &content, is_error)?;
-        if !self.pending.remove(call_id) {
+        if !self.pending.contains(call_id) {
             return Err(BridgeError::UnknownCall(call_id.to_owned()));
         }
-        self.send_stream(&frames).await
+        let bytes = encode_stream(&frames)?;
+        // A call that was answered stays answered, whatever happens to the write: once the
+        // credential check passed the call leaves the pending list before the first byte is
+        // written, so a write that failed half-way is never answered a second time. A check
+        // that refuses leaves it pending and writes nothing.
+        self.write_gated(&bytes, Some(call_id)).await
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &str> {
@@ -810,6 +1097,14 @@ impl BridgeSession {
         }
         self.kill().await
     }
+}
+
+/// What ties a live session to the credential its account was shown for.
+struct CredentialGuard {
+    store: Arc<PreparedStore>,
+    generation: Generation,
+    /// Set by the first refusal: nothing is written to this session again.
+    refused: bool,
 }
 
 impl Drop for BridgeSession {

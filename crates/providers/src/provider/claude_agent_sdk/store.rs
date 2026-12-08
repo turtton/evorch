@@ -3152,6 +3152,29 @@ mod tests {
         }
     }
 
+    // Given: a run directory and a dedicated profile store beside it (never inside it)
+    // When: the run is ended, both ways (a terminal run without a record, a deleted thread)
+    // Then: the run's directory is gone and the profile's credential file is byte-identical
+    #[test]
+    fn ending_a_run_never_reaches_the_profile_beside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join(".credentials.json"), "synthetic-credential").unwrap();
+        for (end, name) in [(End::Terminal, "terminal"), (End::Deleted, "deleted")] {
+            let run = RunDir(temp.path().join(name));
+            std::fs::create_dir_all(run.0.join("config")).unwrap();
+            std::fs::write(run.0.join("config").join(".claude.json"), "{}").unwrap();
+            run.reclaim(end).unwrap();
+            assert!(!run.0.exists(), "{name}: the run is gone");
+            assert_eq!(
+                std::fs::read(profile.join(".credentials.json")).unwrap(),
+                b"synthetic-credential",
+                "{name}: the profile is untouched"
+            );
+        }
+    }
+
     // Given: a record the host history has fallen behind, and one it no longer matches
     // When: each is judged
     // Then: each is its own cause

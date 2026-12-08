@@ -3580,7 +3580,7 @@ async fn an_unproven_catalog_change_or_another_account_beside_a_version_differen
 // Then: the same SDK session resumes: no checkpoint, no new session, no summary notice
 #[tokio::test(flavor = "multi_thread")]
 async fn a_protocol_only_difference_resumes_the_same_session_after_a_restart() {
-    let edit = version_edit(|binding| binding["versions"]["protocol"] = json!(6));
+    let edit = version_edit(|binding| binding["versions"]["protocol"] = json!(7));
     let mut restarted = restart_over_edited_copy(&edit, None, false, true).await;
     let run = restarted.run;
     let copy = restarted.rig.copy_of(run).unwrap();
@@ -3597,7 +3597,7 @@ async fn a_protocol_only_difference_resumes_the_same_session_after_a_restart() {
     let binding = binding_of(&copy);
     assert_eq!(binding["session_id"], session, "the same session");
     assert!(binding["transition"].is_null(), "{}", binding["transition"]);
-    assert_eq!(binding["versions"]["protocol"], 7);
+    assert_eq!(binding["versions"]["protocol"], 8);
     let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0);
     assert!(!seen.iter().any(|event| matches!(

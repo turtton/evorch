@@ -5476,6 +5476,7 @@ dependencies = [
  "hyper-util",
  "image",
  "mock-openai",
+ "providers",
  "rcgen",
  "reqwest 0.12.28",
  "sandbox",

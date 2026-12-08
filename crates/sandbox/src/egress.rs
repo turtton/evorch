@@ -58,6 +58,14 @@ impl EgressPolicy {
         Self::new([("api.anthropic.com", 443)])
     }
 
+    /// What a launch with a dedicated, officially signed-in profile may reach: inference and
+    /// profile lookups on `api.anthropic.com:443`, and the OAuth token refresh the pinned
+    /// Claude Code 2.1.329 posts to `https://platform.claude.com/v1/oauth/token` when the
+    /// access token has expired. Nothing else is reachable.
+    pub fn anthropic_live() -> Self {
+        Self::new([("api.anthropic.com", 443), ("platform.claude.com", 443)])
+    }
+
     pub fn allows(&self, host: &str, port: u16) -> bool {
         self.allowed.contains(&(canonical_host(host), port))
     }
@@ -139,6 +147,8 @@ pub struct EgressStats {
     pub denied: u64,
     /// Destinations refused, as `host:port`, at most 64, for diagnosis.
     pub denied_destinations: Vec<String>,
+    /// Tunnels opened per allowed destination, as `host:port`.
+    pub allowed_destinations: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -146,6 +156,7 @@ struct Counters {
     allowed: AtomicU64,
     denied: AtomicU64,
     denied_destinations: Mutex<Vec<String>>,
+    allowed_destinations: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 /// A running relay. Dropping it stops accepting and removes the socket.
@@ -206,6 +217,12 @@ impl EgressRelay {
                 .lock()
                 .map(|list| list.clone())
                 .unwrap_or_default(),
+            allowed_destinations: self
+                .counters
+                .allowed_destinations
+                .lock()
+                .map(|map| map.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -247,11 +264,15 @@ async fn serve(
         deny(format!("{host}:{port}"));
         return respond(&mut client, "403 Forbidden").await;
     }
-    let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connector(host, port)).await {
-        Ok(Ok(stream)) => stream,
-        _ => return respond(&mut client, "502 Bad Gateway").await,
-    };
+    let mut upstream =
+        match tokio::time::timeout(CONNECT_TIMEOUT, connector(host.clone(), port)).await {
+            Ok(Ok(stream)) => stream,
+            _ => return respond(&mut client, "502 Bad Gateway").await,
+        };
     counters.allowed.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = counters.allowed_destinations.lock() {
+        *map.entry(format!("{host}:{port}")).or_default() += 1;
+    }
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
@@ -464,6 +485,58 @@ mod tests {
                 .denied_destinations
                 .contains(&"example.com:443".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn the_live_policy_tunnels_the_two_official_hosts_and_refuses_everything_else() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4];
+                    if stream.read_exact(&mut buffer).await.is_ok() {
+                        let _ = stream.write_all(b"pong").await;
+                    }
+                });
+            }
+        });
+        let (_dir, relay) = relay_with(EgressPolicy::anthropic_live(), target).await;
+        for host in ["api.anthropic.com:443", "platform.claude.com:443"] {
+            let request = format!("CONNECT {host} HTTP/1.1\r\n\r\nping");
+            let tunnelled = exchange(&relay, request.as_bytes()).await;
+            assert!(tunnelled.ends_with(b"pong"), "{host}");
+        }
+        for refused in [
+            "claude.ai:443",
+            "console.anthropic.com:443",
+            "platform.claude.com:80",
+            "api.anthropic.com:8443",
+            "platform.claude.com.evil.example:443",
+            "160.79.104.10:443",
+            "[2606:4700::1]:443",
+        ] {
+            let request = format!("CONNECT {refused} HTTP/1.1\r\n\r\n");
+            let denied = exchange(&relay, request.as_bytes()).await;
+            assert!(denied.starts_with(b"HTTP/1.1 403 Forbidden"), "{refused}");
+        }
+        let stats = relay.stats();
+        assert_eq!(stats.allowed, 2);
+        assert_eq!(stats.denied, 7);
+        assert_eq!(
+            stats
+                .allowed_destinations
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["api.anthropic.com:443", "platform.claude.com:443"]
+        );
+    }
+
+    #[test]
+    fn the_inference_policy_does_not_reach_the_refresh_host() {
+        assert!(!EgressPolicy::anthropic_inference().allows("platform.claude.com", 443));
+        assert!(EgressPolicy::anthropic_live().allows("api.anthropic.com", 443));
     }
 
     #[tokio::test]

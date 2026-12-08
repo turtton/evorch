@@ -1,4 +1,4 @@
-//! Loopback TLS stand-in for the Anthropic Messages API. Every request is
+//! Loopback TLS stand-in for the Anthropic Messages API. Eery request is
 //! counted when its headers arrive, before the body is read, so a request that
 //! the client aborts still counts.
 //!
@@ -54,6 +54,10 @@ pub struct Recorded {
 /// model exists, so the mock states its counting method instead of faking one.
 pub const BYTES_PER_TOKEN: usize = 4;
 
+/// The text of the 401 body the mock sends for a bearer it does not know: nothing of it may
+/// reach the host from a live session.
+pub const REVOKED_MARKER: &str = "revoked-marker-5c1d9e27";
+
 struct State {
     requests: Vec<Recorded>,
     held_ordinal: Option<usize>,
@@ -62,6 +66,71 @@ struct State {
     other_paths: Vec<String>,
     prompts: Vec<Vec<u8>>,
     count: tokio::sync::watch::Sender<usize>,
+    oauth: Option<OAuth>,
+    /// The bearer credential each Messages request carried, by ordinal (synthetic in these tests).
+    bearers: Vec<Option<String>>,
+    /// Every request that is not a Messages request: its Host header and request line.
+    seen: Vec<(String, String)>,
+    /// Refresh requests whose body has been read (before any hold or delay).
+    refresh_received: tokio::sync::watch::Sender<u64>,
+    /// Open: refresh requests answer. Closed: they wait here after their body was read.
+    refresh_gate: tokio::sync::watch::Sender<bool>,
+}
+
+/// A token endpoint that rotates the refresh token at every grant and refuses an old one.
+#[derive(Default)]
+struct OAuth {
+    access: String,
+    refresh: String,
+    delay_ms: u64,
+    fail_refresh: bool,
+    /// The token endpoint answers 503 (a transient failure, not a refusal of the token).
+    transient_failure: bool,
+    /// The access token the service issued first is past its lifetime: lookups and Messages
+    /// with it are refused until a refresh issued a new one.
+    access_expired: bool,
+    /// Refresh requests that arrived, whatever the answer.
+    refresh_posts: u64,
+    grants: u64,
+    refused_refresh_tokens: u64,
+    unauthorized_messages: u64,
+    issued: Vec<String>,
+    /// What `GET /api/oauth/profile` answers for the credential family (it survives rotation).
+    profile: Option<Value>,
+    /// The bearer of every profile lookup, in arrival order.
+    profile_bearers: Vec<Option<String>>,
+    /// Messages are refused (401) although the credential still passes the profile lookup.
+    messages_revoked: bool,
+}
+
+/// What the token endpoint did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthStats {
+    pub grants: u64,
+    pub refused_refresh_tokens: u64,
+    pub unauthorized_messages: u64,
+    /// The access token that is valid now.
+    pub access: String,
+    /// The refresh token that is valid now.
+    pub refresh: String,
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+/// A fresh value of a synthetic secret, made when asked for: nothing of it is in the source.
+fn synthetic_secret(kind: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("synthetic-{kind}-{n:04}-{nanos:x}")
 }
 
 impl Default for State {
@@ -73,6 +142,11 @@ impl Default for State {
             other_paths: Vec::new(),
             prompts: Vec::new(),
             count: tokio::sync::watch::channel(0).0,
+            oauth: None,
+            bearers: Vec::new(),
+            seen: Vec::new(),
+            refresh_received: tokio::sync::watch::channel(0).0,
+            refresh_gate: tokio::sync::watch::channel(true).0,
         }
     }
 }
@@ -103,8 +177,22 @@ impl Mock {
     }
 
     async fn start_with(script: Option<Arc<Vec<Vec<Value>>>>) -> Self {
+        Self::start_named(
+            script,
+            vec!["api.anthropic.com".into(), "platform.claude.com".into()],
+        )
+        .await
+    }
+
+    /// A mock whose certificate is valid for exactly these names: a name the client
+    /// connects with that is not among them fails the TLS handshake.
+    pub async fn start_for_names(names: Vec<String>) -> Self {
+        Self::start_named(None, names).await
+    }
+
+    async fn start_named(script: Option<Arc<Vec<Vec<Value>>>>, names: Vec<String>) -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["api.anthropic.com".into()]).unwrap();
+            rcgen::generate_simple_self_signed(names).unwrap();
         let ca_pem = cert.pem();
         let mut config = ServerConfig::builder_with_provider(Arc::new(
             tokio_rustls::rustls::crypto::ring::default_provider(),
@@ -153,6 +241,168 @@ impl Mock {
 
     pub fn other_paths(&self) -> Vec<String> {
         self.state.lock().unwrap().other_paths.clone()
+    }
+
+    /// Starts the token endpoint with these (synthetic) tokens. From now on a Messages
+    /// request must carry the access token that is valid at that moment, else it is a 401.
+    pub fn enable_oauth(&self, access: &str, refresh: &str) {
+        self.state.lock().unwrap().oauth = Some(OAuth {
+            access: access.to_owned(),
+            refresh: refresh.to_owned(),
+            ..OAuth::default()
+        });
+    }
+
+    /// Sets the profile the service holds for this credential family: what a lookup with the
+    /// valid access token answers, whatever the files on the user's disk say.
+    pub fn oauth_profile(&self, profile: Value) {
+        self.state.lock().unwrap().oauth.as_mut().unwrap().profile = Some(profile);
+    }
+
+    /// From now on every Messages request is answered 401, while the profile lookup still
+    /// accepts the credential: a token revoked after the account was shown.
+    pub fn oauth_revoke_messages(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .messages_revoked = true;
+    }
+
+    /// The bearer of every `GET /api/oauth/profile`, in arrival order.
+    pub fn profile_bearers(&self) -> Vec<Option<String>> {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_ref()
+            .unwrap()
+            .profile_bearers
+            .clone()
+    }
+
+    /// Every grant waits this long before it answers.
+    pub fn oauth_delay(&self, milliseconds: u64) {
+        self.state.lock().unwrap().oauth.as_mut().unwrap().delay_ms = milliseconds;
+    }
+
+    /// Every refresh is refused (`invalid_grant`) from now on, whatever token it carries.
+    pub fn oauth_refuse_all(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .fail_refresh = true;
+    }
+
+    /// From now on the token endpoint answers 503 without looking at the token.
+    pub fn oauth_transient_failure(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .transient_failure = true;
+    }
+
+    /// The token endpoint grants again after `oauth_refuse_all`.
+    pub fn oauth_accept(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .fail_refresh = false;
+    }
+
+    /// The service's access token is past its lifetime (see [`Mock::enable_oauth`]).
+    pub fn oauth_access_expired(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .access_expired = true;
+    }
+
+    /// The token endpoint is available again.
+    pub fn oauth_recover(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .transient_failure = false;
+    }
+
+    /// From now on a refresh request waits, once its body is read, until
+    /// [`Mock::oauth_release_refresh`]. The wait is not counted by `refresh_posts`.
+    pub fn oauth_hold_refresh(&self) {
+        self.state.lock().unwrap().refresh_gate.send_replace(false);
+    }
+
+    /// Lets the held refresh requests, now and later, answer.
+    pub fn oauth_release_refresh(&self) {
+        self.state.lock().unwrap().refresh_gate.send_replace(true);
+    }
+
+    /// Resolves once `count` refresh requests have had their body read.
+    pub async fn wait_refresh_received(&self, count: u64) {
+        let mut seen = self.state.lock().unwrap().refresh_received.subscribe();
+        let _ = seen.wait_for(|n| *n >= count).await;
+    }
+
+    /// Refresh requests that reached the token endpoint, whatever the answer.
+    pub fn refresh_posts(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_ref()
+            .unwrap()
+            .refresh_posts
+    }
+
+    pub fn oauth_stats(&self) -> OAuthStats {
+        let state = self.state.lock().unwrap();
+        let oauth = state.oauth.as_ref().unwrap();
+        OAuthStats {
+            grants: oauth.grants,
+            refused_refresh_tokens: oauth.refused_refresh_tokens,
+            unauthorized_messages: oauth.unauthorized_messages,
+            access: oauth.access.clone(),
+            refresh: oauth.refresh.clone(),
+        }
+    }
+
+    /// Every token the endpoint has issued, oldest first.
+    pub fn oauth_issued(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_ref()
+            .unwrap()
+            .issued
+            .clone()
+    }
+
+    /// The bearer each Messages request carried, in arrival order.
+    pub fn bearers(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().bearers.clone()
+    }
+
+    /// `(Host header, request line)` of every request that was not a Messages request.
+    pub fn seen_requests(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().seen.clone()
     }
 
     /// Resolves once at least `count` Messages requests have arrived (their headers
@@ -239,6 +489,10 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             prompt_bytes: 0,
             cached_bytes: 0,
         });
+        state.bearers.push(
+            header_value(&head, "authorization")
+                .map(|v| v.trim_start_matches("Bearer ").to_owned()),
+        );
         state.requests.len()
     } else {
         state.lock().unwrap().other_paths.push(request_line.clone());
@@ -260,6 +514,111 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         buffer.extend_from_slice(&chunk[..read]);
     }
     if !is_messages {
+        let host = header_value(&head, "host").unwrap_or_default();
+        state
+            .lock()
+            .unwrap()
+            .seen
+            .push((host, request_line.clone()));
+        if request_line.starts_with("GET ") && path.split('?').next() == Some("/api/oauth/profile")
+        {
+            let bearer = header_value(&head, "authorization")
+                .map(|v| v.trim_start_matches("Bearer ").to_owned());
+            let answer = {
+                let mut state = state.lock().unwrap();
+                state.oauth.as_mut().and_then(|oauth| {
+                    oauth.profile_bearers.push(bearer.clone());
+                    let valid =
+                        !oauth.access_expired && bearer.as_deref() == Some(oauth.access.as_str());
+                    oauth.profile.clone().filter(|_| valid)
+                })
+            };
+            return match answer {
+                Some(profile) => respond_json(&mut stream, "200 OK", &profile.to_string()).await,
+                None => respond_json(&mut stream, "401 Unauthorized", "{}").await,
+            };
+        }
+        if request_line.starts_with("POST ")
+            && path
+                .split('?')
+                .next()
+                .is_some_and(|p| p.ends_with("/v1/oauth/token"))
+        {
+            let sent: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
+            // The body is read: tell the test, then wait while the gate is closed.
+            let mut gate = {
+                let state = state.lock().unwrap();
+                state.refresh_received.send_modify(|n| *n += 1);
+                state.refresh_gate.subscribe()
+            };
+            let _ = gate.wait_for(|open| *open).await;
+            let delay = state
+                .lock()
+                .unwrap()
+                .oauth
+                .as_ref()
+                .map_or(0, |o| o.delay_ms);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            let transient = {
+                let mut state = state.lock().unwrap();
+                state.oauth.as_mut().is_some_and(|oauth| {
+                    oauth.refresh_posts += 1;
+                    oauth.transient_failure
+                })
+            };
+            if transient {
+                return respond_json(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    r#"{"error":"overloaded"}"#,
+                )
+                .await;
+            }
+            let granted = {
+                let mut state = state.lock().unwrap();
+                match state.oauth.as_mut() {
+                    Some(oauth)
+                        if !oauth.fail_refresh
+                            && sent["refresh_token"].as_str() == Some(oauth.refresh.as_str()) =>
+                    {
+                        oauth.access_expired = false;
+                        oauth.access = synthetic_secret("access");
+                        oauth.refresh = synthetic_secret("refresh");
+                        oauth.grants += 1;
+                        oauth.issued.push(oauth.access.clone());
+                        oauth.issued.push(oauth.refresh.clone());
+                        Some((oauth.access.clone(), oauth.refresh.clone()))
+                    }
+                    Some(oauth) => {
+                        oauth.refused_refresh_tokens += 1;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            return match granted {
+                Some((access, refresh)) => {
+                    let body = json!({
+                        "token_type": "Bearer",
+                        "access_token": access,
+                        "expires_in": 3600,
+                        "refresh_token": refresh,
+                        "scope": "user:inference user:profile",
+                    });
+                    respond_json(&mut stream, "200 OK", &body.to_string()).await
+                }
+                None => {
+                    respond_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        r#"{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}"#,
+                    )
+                    .await
+                }
+            };
+        }
         // Organisation settings and policy limits: an account without any gets 404.
         let status = if path.starts_with("/api/claude_code/") {
             "404 Not Found"
@@ -267,6 +626,29 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             "200 OK"
         };
         return respond_json(&mut stream, status, "{}").await;
+    }
+    let valid_bearer = {
+        let mut state = state.lock().unwrap();
+        let bearer = state.bearers[ordinal - 1].clone();
+        match state.oauth.as_mut() {
+            Some(oauth)
+                if oauth.messages_revoked
+                    || oauth.access_expired
+                    || bearer.as_deref() != Some(oauth.access.as_str()) =>
+            {
+                oauth.unauthorized_messages += 1;
+                false
+            }
+            _ => true,
+        }
+    };
+    if !valid_bearer {
+        return respond_json(
+            &mut stream,
+            "401 Unauthorized",
+            &format!(r#"{{"type":"error","error":{{"type":"authentication_error","message":"{REVOKED_MARKER}"}}}}"#),
+        )
+        .await;
     }
     let body: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
     let mut recorded = describe(&body);
