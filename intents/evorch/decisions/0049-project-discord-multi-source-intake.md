@@ -54,12 +54,12 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 |---|---|
 | 通常の新着 | 固定文、通知／接続先の不透明 ref、優先区分、直接 mention の有無。投稿本文・引用・表示名は入れない |
 | 公開 thread の新規発見 | 固定のイベント種別、親・thread の不透明 ref、安全化したタイトル、判明した作成者の最上位 role。通知だけでは購読しない |
-| 明示 read | `discord_read` に host 発行 ref を渡す。`overview` は接続開始以降の可視な冒頭投稿を最大約 200 Unicode scalar、`messages` は上限付きの本文を返す。`sources` から登録親と明示閲覧可能な子の ref を得る。新着が一度もない親や `ignore` の投稿も pull できる。read は購読・送信しない |
+| 明示 read | `discord_read` に host 発行 ref を渡す。`overview` は接続開始以降の可視な冒頭投稿を最大約 200 Unicode scalar、`messages` は上限付きの本文を返す。`sources` は登録親の source ref だけを返し、子 thread の一覧は提供しない。`overview` と購読は、発見通知（および購読中の thread の通知）が運ぶ thread ref から行う。上限付き走査の一覧応答から blocked な thread の存在を推測できるため、一覧を廃止した。これはユーザーの判断（question-f8e5f4ff5b0ba8e361f0172e5cd53d30-0）によるもので、そのため発見機能を有効にする前からある thread は購読できない。将来必要になれば、可視の索引を作る別課題とする。新着が一度もない親や `ignore` の投稿も pull できる。read は購読・送信しない |
 | 購読判断 | `discord_subscribe(thread_ref, subscribed: bool)` で evorch 内の配送希望を冪等に保存する。Discord に join・招待・作成する操作ではない。未購読は発見と明示 read まで。購読後だけ通常の新着配送、返信、moderation の対象。解除は以降の配送と書込みを止める |
 
 `message_count` は ignore/blocked の存在を示し得るため、全 thread で一律に通知項目から外す。約 200 字は通知の例外でなく、明示 read の上限である。概要でも引用元、添付、forward、別 channel の starter を展開しない。
 
-作成者、元投稿がある場合はその著者、親、閲覧権限を照合してからタイトルを公開する。blocked に由来する thread は一覧・タイトル・子投稿・購読候補にも出さない。ignore に由来する thread は pull では見えても発見通知・件数・wake を生まない。通常の thread 内でも投稿ごとに判定する。由来を確かめられず block を除外できなければ非表示。タイトル・role 名にも伏せ字、制御文字対策、escape 後のサイズ制限を適用する。
+作成者、元投稿がある場合はその著者、親、閲覧権限を照合してからタイトルを公開する。blocked に由来する thread は発見通知・タイトル・子投稿・購読候補にも出さない。ignore に由来する thread は取得済みの thread ref による pull では見えても発見通知・件数・wake を生まない。通常の thread 内でも投稿ごとに判定する。由来を確かめられず block を除外できなければ非表示。タイトル・role 名にも伏せ字、制御文字対策、escape 後のサイズ制限を適用する。
 
 検出は Gateway でなく既存の REST tick を使う。guild の active threads を取得する場合、登録親・型・guild で即時に絞り、対象外の名前・件数等は保存も通知もしない。初回は既存 active 集合を baseline とし、後で初めて見えたことを作成の証拠にしない。新規作成を確認して一度だけ通知する。購読時点の最新位置から新着を開始し、それ以前の対象投稿は read で確認できる。再起動・再走査・unarchive を理由に再発見通知を出さない。archive、lock、削除、権限喪失は再検査し、書込みのための暗黙 unarchive はしない。tick 間に作成・archive された thread の完全検出は保証しない。
 
@@ -133,7 +133,26 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 | 走査間隔・再接続 | 30 秒、再接続の試行は 60 秒以上空ける | |
 | 429 / 401 / 403 | global 429 は同じ bot の全 source、401 は同じ credential の全 source、403 は該当 source | 接続検証で受けた global 429 も含む |
 
-source 数・1 tick の総 byte 数の上限は P2 では新設していない（P3 以降で ADR に追記する）。
+### P3 の上限値
+
+数える単位: **1 要求 = Discord への HTTP 1 回**（active thread 一覧、thread 1 件の取得、元投稿の取得、thread-starter メッセージの取得、guild の role 一覧、member 1 人、メッセージの 1 ページ）。
+
+| 上限 | 値 | 単位 |
+|---|---:|---|
+| thread 用の要求数（tick） | 40 | **親（source）ごと・tick ごと** |
+| thread 用の要求数（tick・全体） | 80 | host の全 source 合計・tick ごと |
+| 1 tick に新規判定する thread 数 | 10 | 親ごと・tick ごと |
+| 購読 thread の 1 tick のページ数 | 2 | thread ごと・tick ごと |
+| 購読できる thread 数 | 25 | 親ごと（同時） |
+| 明示呼出の要求数 | 150 | **呼出ごと・thread ごと**（`overview`・`messages`・購読の判定と開始ページ）。採用前の再照合は親ごとに 150 |
+| メッセージ 1 ページの計上 | 4 | **ページ本体 1 + 空の履歴を受け取ったときの権限確認の最大 3 GET（channel・guild・bot の member）を、ページの前に 4 として予約**（tick の購読 thread・overview・購読の開始ページ。ページの中身で費用が変わらない） |
+| 明示呼出の member lookup | 50 | 同上（呼出ごと・thread ごと。採用前の再照合は親ごと） |
+| overview の長さ | 200 scalar | 1 回の応答 |
+| 明示呼出の応答の大きさ（escape 後） | 12 KiB | 1 回の応答 |
+| 保留（pending） | 100 | 親配下（P2 から不変） |
+| 採用 1 回 / 無人バッチ | 20 件 / 5 回 | 受付全体（P2 から不変） |
+
+source 数・1 tick の総 byte 数の上限は P2・P3 では新設しない。
 
 ## Alternatives and consequences
 
