@@ -198,13 +198,37 @@ pub struct Report {
     pub unmeasured: Vec<&'static str>,
     /// The cache check passed: A2 and B2 each read what their line asks, with their own answers.
     pub cache_passed: Option<bool>,
-    /// The parallel pair both finished, with their own answers.
-    pub parallel_passed: Option<bool>,
-    /// The sessions of the measurement were ended and their processes confirmed gone.
+    /// The parallel pair, as far as it was sent.
+    pub parallel: Option<Parallel>,
+    /// Every session of the measurement was ended and the retirement of each confirmed its
+    /// processes gone (not: the session table is empty).
     pub reclaimed: bool,
-    /// The arrivals the CLI's own resends of refused credentials made (not attempts).
-    pub refused_resends: u32,
+    /// The refusals of the credential the host confirmed.
+    pub refusals_confirmed: u32,
+    /// The most resends of the CLI those refusals can have caused: a maximum, not a count.
+    pub resends_max_expected: u32,
     pub sheet: PathBuf,
+}
+
+/// What the parallel pair showed. It is never a "2/2": whether the service processed the two
+/// calls together is not something the host can observe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parallel {
+    /// Both calls came back.
+    pub completed: bool,
+    /// Each answered with its own session's marker (and neither with the other's).
+    pub not_crossed: bool,
+    pub upstream_overlap: UpstreamOverlap,
+}
+
+/// Whether the two calls of the parallel pair were processed together at the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamOverlap {
+    /// The pair was sent and nothing observes the service's processing: the host's own waiting
+    /// times are not evidence of it.
+    Unconfirmed,
+    /// The pair was not sent.
+    NotMeasured,
 }
 
 /// One session of a pair: its run and its conversation so far.
@@ -323,18 +347,20 @@ impl<'a> Harness<'a> {
             sent: self.budget.sent(),
             sdk_left: self.budget.left(Backend::Sdk),
             native_left: self.budget.left(Backend::Native),
-            refused_resends: self.budget.refused_resends(),
+            refusals_confirmed: self.budget.refusals_confirmed(),
+            resends_max_expected: self.budget.resends_max_expected(),
         });
         Report {
             reclaimed: self.reclaimed,
-            refused_resends: self.budget.refused_resends(),
+            refusals_confirmed: self.budget.refusals_confirmed(),
+            resends_max_expected: self.budget.resends_max_expected(),
             ending,
             calls: self.calls,
             sdk_left: self.budget.left(Backend::Sdk),
             native_left: self.budget.left(Backend::Native),
             unmeasured: self.unmeasured,
             cache_passed: cache.verdict,
-            parallel_passed: parallel,
+            parallel,
             sheet: self.sheet.path().to_path_buf(),
         }
     }
@@ -370,13 +396,14 @@ impl<'a> Harness<'a> {
             false
         });
         let runs = sdk.len() + native.len();
-        let mut confirmed = true;
+        let mut unconfirmed = Vec::new();
         if !sdk.is_empty() {
-            confirmed &= self.sdk.release(&sdk).await;
+            unconfirmed.extend(self.sdk.release(&sdk).await);
         }
         if !native.is_empty() {
-            confirmed &= self.driver(Backend::Native).release(&native).await;
+            unconfirmed.extend(self.driver(Backend::Native).release(&native).await);
         }
+        let confirmed = unconfirmed.is_empty();
         if runs > 0 {
             if !confirmed {
                 self.reclaimed = false;
@@ -387,6 +414,7 @@ impl<'a> Harness<'a> {
                     when,
                     runs,
                     confirmed,
+                    unconfirmed,
                 })
                 .is_err()
             {
@@ -731,7 +759,12 @@ impl<'a> Harness<'a> {
             millis(self.budget.elapsed(output.began)),
             millis(self.budget.elapsed(output.ended)),
         );
-        let mut refused_resends = 0;
+        let observed = if driver.reports_signals() {
+            stop::observed(&output.signals)
+        } else {
+            stop::Observed::default()
+        };
+        let mut refusal: Option<&'static str> = None;
         let cut = output.cut;
         let mut line = CallLine {
             label: label.to_owned(),
@@ -756,11 +789,13 @@ impl<'a> Harness<'a> {
                     stop::from_error(&error)
                 };
                 if reason == StopReason::Unauthorized {
-                    // The CLI's own resends are no attempts (the allowance counts what the
-                    // service processes, one per permission): they are counted apart, and the
-                    // refusal ends the whole measurement below.
-                    self.budget.note_refused_credential();
-                    refused_resends = super::budget::REFUSED_CREDENTIAL_RESENDS;
+                    // What the host confirmed is a refusal. The CLI's own resends are no attempts
+                    // (the allowance counts one per permission) and the host cannot count them:
+                    // the pinned maximum is noted for the refusal, and the refusal ends the
+                    // whole measurement below.
+                    self.budget
+                        .note_refusal(super::budget::REFUSED_CREDENTIAL_RESENDS);
+                    refusal = Some("final_401");
                 }
                 outcome = if matches!(reason, StopReason::Failed(None) | StopReason::Deadline) {
                     "unknown"
@@ -773,6 +808,17 @@ impl<'a> Harness<'a> {
                 outcome = "completed";
                 let signals_ok = driver.reports_signals();
                 if signals_ok {
+                    // A 401 the CLI told of is a refusal even when the send went through the
+                    // second time: success does not undo it.
+                    if observed
+                        .retry_notice
+                        .as_ref()
+                        .is_some_and(|notice| notice.error_status == Some(401))
+                    {
+                        self.budget
+                            .note_refusal(super::budget::REFUSED_CREDENTIAL_RESENDS);
+                        refusal = Some("retried_401");
+                    }
                     if output.signals_lost {
                         stop = Some(StopReason::SignalLost);
                     }
@@ -870,7 +916,14 @@ impl<'a> Harness<'a> {
             not_observed,
             began_ms,
             ended_ms,
-            refused_resends,
+            refusal,
+            resends_max_expected: if refusal.is_some() {
+                super::budget::REFUSED_CREDENTIAL_RESENDS
+            } else {
+                0
+            },
+            arrivals_observed: None,
+            observed: Box::new(observed),
         };
         self.calls.push(line);
         if self.sheet.append(&record).is_err() {
@@ -886,7 +939,7 @@ impl<'a> Harness<'a> {
     }
 
     /// The parallel pair: one more ordinary follow-up of each passing session, sent together.
-    async fn parallel(&mut self, (mut a, mut b): (Session, Session)) -> Option<bool> {
+    async fn parallel(&mut self, (mut a, mut b): (Session, Session)) -> Option<Parallel> {
         if self.budget.left(Backend::Sdk) < 2 {
             self.unmeasured.push("parallel");
             let _ = self.note_unmeasured("parallel", "fewer than two SDK attempts are left");
@@ -917,8 +970,9 @@ impl<'a> Harness<'a> {
             Self::send_bounded(driver, deadline, &request_b),
         )
         .await;
-        // The sides ran together only if each began before the other ended; both finishing
-        // says nothing about that.
+        // The host's own waiting times: from the host's send to the host's receipt. They are
+        // recorded as that and rest no verdict: they include the host's waiting, and the
+        // service may have processed the calls one after the other whatever they show.
         let together = out_a
             .ended
             .min(out_b.ended)
@@ -928,44 +982,54 @@ impl<'a> Harness<'a> {
         // Both were sent: both are settled (and stay in the denominator) whatever the first shows.
         let done_a = self.settle(self.seq - 1, Backend::Sdk, "A3", &a.run, driver, out_a);
         let done_b = self.settle(self.seq, Backend::Sdk, "B3", &b.run, driver, out_b);
+        // Each side's own answer, judged before anything is written of the pair.
+        let (completed, not_crossed) = match (&done_a, &done_b) {
+            (Some((_, done_a)), Some((_, done_b))) => {
+                let own_a = done_a
+                    .text
+                    .contains(fixture::expected_answer(Side::A, a.lines))
+                    && !done_a.text.contains(fixture::first_line(Side::B, a.lines));
+                let own_b = done_b
+                    .text
+                    .contains(fixture::expected_answer(Side::B, b.lines))
+                    && !done_b.text.contains(fixture::first_line(Side::A, b.lines));
+                (true, own_a && own_b)
+            }
+            _ => (false, false),
+        };
+        // Sent, and nothing observes the service's processing of the two.
+        self.unmeasured.push("parallel_upstream_overlap");
+        let result = Parallel {
+            completed,
+            not_crossed,
+            upstream_overlap: UpstreamOverlap::Unconfirmed,
+        };
         if self
             .sheet
             .append(&Record::Parallel {
-                a_began_ms: spans[0],
-                a_ended_ms: spans[1],
-                b_began_ms: spans[2],
-                b_ended_ms: spans[3],
-                overlap_ms: millis(together),
+                host_a_began_ms: spans[0],
+                host_a_ended_ms: spans[1],
+                host_b_began_ms: spans[2],
+                host_b_ended_ms: spans[3],
+                host_overlap_ms: millis(together),
+                completed,
+                not_crossed,
+                upstream_overlap: "unconfirmed",
             })
             .is_err()
         {
             self.ended.get_or_insert(Ending::SheetFailed);
             self.budget.stop();
-            return Some(false);
+            return Some(result);
         }
-        let (Some((_, done_a)), Some((_, done_b))) = (done_a, done_b) else {
-            return Some(false);
-        };
-        let own_a = done_a
-            .text
-            .contains(fixture::expected_answer(Side::A, a.lines))
-            && !done_a.text.contains(fixture::first_line(Side::B, a.lines));
-        let own_b = done_b
-            .text
-            .contains(fixture::expected_answer(Side::B, b.lines))
-            && !done_b.text.contains(fixture::first_line(Side::A, b.lines));
-        if !(own_a && own_b) {
+        let _ = self.note_unmeasured(
+            "parallel_upstream_overlap",
+            "no observation of the service's processing of the two calls exists",
+        );
+        if completed && !not_crossed {
             self.end(StopReason::CacheFailed);
-            return Some(false);
         }
-        if together.is_zero() {
-            // Two answers that came one after the other are not two inferences that ran
-            // together: nothing is said of the parallel case.
-            self.unmeasured.push("parallel_overlap");
-            let _ = self.note_unmeasured("parallel_overlap", "the two sends did not overlap");
-            return Some(false);
-        }
-        Some(true)
+        Some(result)
     }
 
     /// The native comparison: two sessions of their own, each a first call and an ordinary

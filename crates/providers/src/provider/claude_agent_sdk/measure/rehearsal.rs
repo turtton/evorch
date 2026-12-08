@@ -23,7 +23,7 @@ use super::{
     budget::WINDOW,
     driver::{CallOutput, Done, Driver},
     fixture::{self, PRIMARY, REPEAT},
-    plan::{Ending, Harness, Pace, Report, Start, StartRefusal},
+    plan::{Ending, Harness, Pace, Parallel, Report, Start, StartRefusal, UpstreamOverlap},
     stop::StopReason,
 };
 
@@ -168,12 +168,16 @@ impl Driver for Scripted {
         output
     }
 
-    async fn release(&self, runs: &[String]) -> bool {
+    async fn release(&self, runs: &[String]) -> Vec<String> {
         self.events
             .lock()
             .unwrap()
             .push(format!("release {}", runs.join(",")));
-        self.release_confirms.load(Ordering::SeqCst)
+        if self.release_confirms.load(Ordering::SeqCst) {
+            Vec::new()
+        } else {
+            runs.to_vec()
+        }
     }
 }
 
@@ -354,7 +358,12 @@ async fn a_measurement_that_passes_makes_six_calls_and_no_other() {
     assert_eq!(report.ending, Ending::Completed);
     assert_eq!(sdk.arrivals(), 6);
     assert_eq!(report.cache_passed, Some(true));
-    assert_eq!(report.parallel_passed, Some(true));
+    assert!(
+        report
+            .parallel
+            .as_ref()
+            .is_some_and(|p| p.completed && p.not_crossed)
+    );
     assert_eq!(report.sdk_left, 0);
     let sheet = rig.sheet();
     let kinds: Vec<&str> = sheet
@@ -464,7 +473,7 @@ async fn one_repeat_with_new_markers_passes_and_leaves_no_parallel_pair() {
     assert_eq!(sdk.arrivals(), 6);
     assert_eq!(report.cache_passed, Some(true));
     assert!(report.unmeasured.contains(&"parallel"));
-    assert_eq!(report.parallel_passed, None);
+    assert_eq!(report.parallel, None);
     assert_eq!(report.sdk_left, 0);
     let runs: Vec<String> = sdk
         .seen
@@ -683,9 +692,10 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
 }
 
 // Given: a refused credential at each place of the measurement
-// Then: the measurement ends there and nothing arrives after it; the CLI's own resends (two for
-//       each refused send) are counted apart and are no attempt: the attempts left are the six
-//       minus the sends that were reserved, and more than six never arrive
+// Then: the measurement ends there and nothing arrives after it. What is recorded is what the
+//       host confirmed (the refusals) and, apart, the most resends the pinned CLI can have made
+//       for them (a maximum, never a count of arrivals); the resends are no attempt: the
+//       attempts left are the six minus the sends that were reserved
 #[tokio::test]
 async fn a_refused_credential_ends_everything_and_its_resends_are_no_attempts() {
     let refused = || {
@@ -695,45 +705,117 @@ async fn a_refused_credential_ends_everything_and_its_resends_are_no_attempts() 
         })
     };
     // The first send.
-    let (report, arrivals, _) = arrivals_of(vec![refused(), ok(5000, 600)], true).await;
+    let (report, arrivals, rig) = arrivals_of(vec![refused(), ok(5000, 600)], true).await;
     assert_eq!(arrivals, 1);
     assert_eq!(report.ending, Ending::Stopped(StopReason::Unauthorized));
-    assert_eq!(report.refused_resends, 2);
+    assert_eq!(report.refusals_confirmed, 1);
+    assert_eq!(report.resends_max_expected, 2);
     assert_eq!(report.sdk_left, 5, "the resends took no attempt");
+    let sheet = rig.sheet();
+    let result = sheet.iter().find(|r| r["record"] == "result").unwrap();
+    assert_eq!(result["refusal"], "final_401");
+    assert_eq!(result["resends_max_expected"], 2);
+    assert!(
+        result["arrivals_observed"].is_null(),
+        "the host cannot see what arrived"
+    );
     // A follow-up, after two sends that were processed.
     let mut replies = vec![ok(5000, 0), ok(5000, 600), refused()];
     replies.push(ok(5100, 5000));
     let (report, arrivals, rig) = arrivals_of(replies, true).await;
     assert_eq!(arrivals, 3, "nothing arrives after the refusal");
-    assert_eq!(report.refused_resends, 2);
+    assert_eq!(report.refusals_confirmed, 1);
     assert_eq!(report.sdk_left, 3);
     let results: Vec<_> = rig
         .sheet()
         .into_iter()
         .filter(|r| r["record"] == "result")
         .collect();
-    assert_eq!(results[2]["refused_resends"], 2);
-    assert_eq!(results[0]["refused_resends"], 0);
-    // Both sides of the parallel pair refused: four resends in all, six sends at most.
+    assert_eq!(results[2]["refusal"], "final_401");
+    assert!(results[0]["refusal"].is_null());
+    assert_eq!(results[0]["resends_max_expected"], 0);
+    // Both sides of the parallel pair refused: two refusals confirmed, at most four resends
+    // (a maximum), and six sends at most.
     let mut replies = pair(5000, 600);
     replies.extend([refused(), refused()]);
     let (report, arrivals, _) = arrivals_of(replies, true).await;
     assert_eq!(arrivals, 6);
-    assert_eq!(report.refused_resends, 4);
+    assert_eq!(report.refusals_confirmed, 2);
     assert_eq!(
-        report.refused_resends,
+        report.resends_max_expected,
         2 * super::budget::REFUSED_CREDENTIAL_RESENDS
     );
-    assert!(report.refused_resends + arrivals <= 2 * super::budget::MAX_REFUSED_ARRIVALS);
     assert_eq!(report.sdk_left, 0);
     assert_eq!(report.ending, Ending::Stopped(StopReason::Unauthorized));
-    // One side refused, the other processed: the processed one stays in the denominator.
+    // One side refused, the other processed: nothing is inferred of the other side, and the
+    // processed one stays in the denominator.
     let mut replies = pair(5000, 600);
     replies.extend([ok(5200, 5100), refused()]);
     let (report, arrivals, _) = arrivals_of(replies, true).await;
     assert_eq!(arrivals, 6);
-    assert_eq!(report.refused_resends, 2);
+    assert_eq!(report.refusals_confirmed, 1);
+    assert_eq!(report.resends_max_expected, 2);
     assert_eq!(report.calls.len(), 6);
+}
+
+// Given: a credential refused once and then accepted (the CLI refreshed and sent again), at the
+//        first call and at a follow-up, with the call ending as a success
+// Then: the host observes the refusal from the CLI's own typed notice (nothing of the service's
+//       side is told to the harness), the whole measurement ends at that call whatever its
+//       outcome, nothing is sent after it, and the later success does not undo it
+#[tokio::test]
+async fn a_refusal_the_cli_recovered_from_still_ends_everything() {
+    let recovered = |mut reply: Reply| {
+        reply.extra_signals = vec![SdkSignal::ApiRetry {
+            attempt: Some(0),
+            max_retries: Some(0),
+            error_status: Some(401),
+        }];
+        reply
+    };
+    for (case, replies, arrivals_expected, left) in [
+        (
+            "the first call",
+            vec![recovered(ok(5000, 0)), ok(5000, 600)],
+            1,
+            5,
+        ),
+        (
+            "a follow-up",
+            vec![
+                ok(5000, 0),
+                ok(5000, 600),
+                recovered(ok(5100, 5000)),
+                ok(5100, 5000),
+            ],
+            3,
+            3,
+        ),
+    ] {
+        let (report, arrivals, rig) = arrivals_of(replies, true).await;
+        assert_eq!(arrivals, arrivals_expected, "{case}");
+        assert_eq!(
+            report.ending,
+            Ending::Stopped(StopReason::RefusedAndResent),
+            "{case}"
+        );
+        assert_eq!(report.refusals_confirmed, 1, "{case}");
+        assert_eq!(
+            report.sdk_left, left,
+            "{case}: the call that went through is reserved"
+        );
+        let last = rig
+            .sheet()
+            .into_iter()
+            .rfind(|r| r["record"] == "result")
+            .unwrap();
+        assert_eq!(last["outcome"], "completed", "{case}: it did succeed");
+        assert_eq!(last["refusal"], "retried_401", "{case}");
+        assert_eq!(
+            last["observed"]["retry_notice"]["error_status"], 401,
+            "{case}"
+        );
+    }
 }
 
 // Given: a measurement whose window began before the allowance was armed (the login that was
@@ -851,32 +933,59 @@ async fn the_first_pair_is_ended_before_the_repeat_and_everything_at_the_end() {
     assert!(!report.reclaimed);
 }
 
-// Given: a parallel pair that ran together, and one whose sides could not
-// Then: only the first is a parallel pass; both calls were in flight together (the backend saw
-//       two in flight), and the sheet says for how long
+// Given: a parallel pair that was sent, with the sends running together on the host and, in
+//        another run, one after the other
+// Then: the report never says the service processed them together: both completed with their
+//       own answers, and the upstream overlap is unconfirmed either way; the sheet's times are
+//       named as the host's and decide nothing
 #[tokio::test]
-async fn two_answers_that_came_one_after_the_other_are_no_parallel_pass() {
+async fn a_parallel_pair_is_completed_and_not_crossed_but_never_confirmed_upstream() {
     let mut replies = pair(5000, 600);
     replies.extend(parallel(5000));
     let rig = Rig::new();
     let sdk = Scripted::new(replies.clone());
     let report = rig.run(rig.start(false, false), &sdk, None).await;
-    assert_eq!(report.parallel_passed, Some(true));
+    assert_eq!(
+        report.parallel,
+        Some(Parallel {
+            completed: true,
+            not_crossed: true,
+            upstream_overlap: UpstreamOverlap::Unconfirmed,
+        })
+    );
+    assert!(report.unmeasured.contains(&"parallel_upstream_overlap"));
     assert_eq!(sdk.max_in_flight.load(Ordering::SeqCst), 2);
     let sheet = rig.sheet();
-    let parallel_record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
-    assert!(parallel_record["overlap_ms"].as_u64().unwrap() > 0);
+    let record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
+    assert_eq!(record["upstream_overlap"], "unconfirmed");
+    assert!(record["host_overlap_ms"].as_u64().unwrap() > 0);
+    assert!(
+        record.get("overlap_ms").is_none(),
+        "no unqualified overlap field"
+    );
 
+    // The same pair when the host's sends cannot have overlapped: the verdict is the same
+    // (nothing the host sees tells the two apart upstream), and the host times say so.
     let rig = Rig::new();
     let mut sdk = Scripted::new(replies);
     sdk.serialize = true;
     let report = rig.run(rig.start(false, false), &sdk, None).await;
     assert_eq!(sdk.max_in_flight.load(Ordering::SeqCst), 1);
-    assert_eq!(report.parallel_passed, Some(false));
-    assert!(report.unmeasured.contains(&"parallel_overlap"));
+    assert_eq!(
+        report.parallel.as_ref().map(|p| p.upstream_overlap),
+        Some(UpstreamOverlap::Unconfirmed)
+    );
     let sheet = rig.sheet();
-    let parallel_record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
-    assert_eq!(parallel_record["overlap_ms"], 0);
+    let record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
+    assert_eq!(record["host_overlap_ms"], 0);
+}
+
+// Given: a measurement that ends before the parallel pair is sent
+// Then: nothing is said of the pair at all
+#[tokio::test]
+async fn a_pair_that_was_not_sent_is_not_measured() {
+    let (report, _, _) = arrivals_of(vec![ok(5000, 0), ok(5000, 0)], false).await;
+    assert_eq!(report.parallel, None);
 }
 
 // Given: a call with no overage item and a failed call that carried one
@@ -929,6 +1038,53 @@ async fn the_sheet_lists_what_did_not_arrive_for_finished_and_failed_calls() {
         failed.contains(&"is_using_overage".to_owned()),
         "{failed:?}"
     );
+}
+
+// Given: a failed call that carried a quota warning and an explicit `false`, and a finished call
+//        that carried neither
+// Then: the sheet, read back, holds the values as they arrived (an explicit false is a value, a
+//       CLI default `false` of the overage use is not one, a field that did not arrive is null),
+//       for the failed call as for the finished one, beside the failure's own reason
+#[tokio::test]
+async fn the_sheet_read_back_holds_the_observed_values_of_every_call() {
+    let rig = Rig::new();
+    let mut failing = fails(ProviderError::Http {
+        status: 500,
+        body: String::new(),
+    });
+    failing.extra_signals = vec![SdkSignal::RateLimit {
+        status: Some("allowed_warning".into()),
+        is_using_overage: Some(false),
+        overage_in_use: Some(false),
+        overage_enabled: None,
+        overage_status: Some("rejected".into()),
+    }];
+    let sdk = Scripted::new(vec![ok(5000, 0), failing]);
+    rig.run(rig.start(false, false), &sdk, None).await;
+    let results: Vec<_> = rig
+        .sheet()
+        .into_iter()
+        .filter(|r| r["record"] == "result")
+        .collect();
+    let finished = &results[0]["observed"];
+    assert_eq!(finished["quota_status"], "allowed");
+    assert!(
+        finished["is_using_overage"].is_null(),
+        "a CLI default false is no value"
+    );
+    assert!(finished["overage_in_use"].is_null(), "it did not arrive");
+    assert_eq!(finished["models"][0]["input_tokens"], 5000);
+    let failed = &results[1];
+    assert_eq!(failed["stop"], "Failed(Some(500))");
+    assert_eq!(failed["outcome"], "failed");
+    assert_eq!(failed["observed"]["quota_status"], "allowed_warning");
+    assert_eq!(
+        failed["observed"]["overage_in_use"], false,
+        "an explicit false is a value"
+    );
+    assert_eq!(failed["observed"]["overage_status"], "rejected");
+    assert!(failed["observed"]["overage_enabled"].is_null());
+    assert!(failed["observed"]["is_using_overage"].is_null());
 }
 
 // Given: the native comparison permitted with a native backend that has replies, and each way
@@ -1010,7 +1166,13 @@ async fn a_parallel_pair_keeps_the_side_that_was_sent_in_the_denominator() {
     let report = rig.run(rig.start(false, false), &sdk, None).await;
     assert_eq!(sdk.arrivals(), 6);
     assert_eq!(report.calls.len(), 6);
-    assert_eq!(report.parallel_passed, Some(false));
+    assert_eq!(
+        report
+            .parallel
+            .as_ref()
+            .map(|p| (p.completed, p.not_crossed)),
+        Some((false, false))
+    );
     assert_eq!(report.ending, Ending::Stopped(StopReason::RateLimited));
 }
 

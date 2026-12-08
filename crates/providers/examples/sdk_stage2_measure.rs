@@ -142,11 +142,11 @@ async fn main() {
         report.native_left
     );
     println!("cache check passed: {:?}", report.cache_passed);
-    println!("parallel pair passed: {:?}", report.parallel_passed);
+    println!("parallel pair (sent, never a 2/2): {:?}", report.parallel);
     println!("not measured: {:?}", report.unmeasured);
     println!(
-        "refused resends (counted apart): {}",
-        report.refused_resends
+        "refusals confirmed {}; most resends they can have caused {} (a maximum, not a count)",
+        report.refusals_confirmed, report.resends_max_expected
     );
     println!("sessions ended and confirmed gone: {}", report.reclaimed);
     println!("sheet: {}", report.sheet.display());

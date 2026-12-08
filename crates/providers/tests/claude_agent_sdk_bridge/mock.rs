@@ -121,6 +121,8 @@ struct OAuth {
     messages_revoked: bool,
     /// Messages requests from this ordinal on are answered 401.
     revoked_from: Option<usize>,
+    /// Only the Messages request that arrives as this number is answered 401.
+    revoked_once: Option<usize>,
 }
 
 /// What the token endpoint did.
@@ -292,6 +294,18 @@ impl Mock {
             .as_mut()
             .unwrap()
             .messages_revoked = true;
+    }
+
+    /// Answers 401 to the one Messages request that arrives as number `ordinal`, and serves the
+    /// others: a refusal the CLI recovers from by itself (it refreshes the token and sends again).
+    pub fn oauth_revoke_message_once(&self, ordinal: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .revoked_once = Some(ordinal);
     }
 
     /// As [`Self::oauth_revoke_messages`] for the Messages requests that arrive as number
@@ -688,6 +702,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             Some(oauth)
                 if oauth.messages_revoked
                     || oauth.revoked_from.is_some_and(|from| ordinal >= from)
+                    || oauth.revoked_once == Some(ordinal)
                     || oauth.access_expired
                     || bearer.as_deref() != Some(oauth.access.as_str()) =>
             {

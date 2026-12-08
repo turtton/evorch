@@ -401,7 +401,16 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
     let (report, _sheets) = rehearse(&rig).await;
     assert_eq!(report.ending, Ending::Completed, "{report:?}");
     assert_eq!(report.cache_passed, Some(true));
-    assert_eq!(report.parallel_passed, Some(true));
+    assert!(
+        report
+            .parallel
+            .as_ref()
+            .is_some_and(|p| p.completed && p.not_crossed)
+    );
+    assert!(
+        report.reclaimed,
+        "every session was retired and confirmed gone"
+    );
     let wire = rig.mock.requests();
     assert_eq!(wire.len(), 6, "one arrival per permission");
     let [a1, b1, a2, b2] = [&wire[0], &wire[1], &wire[2], &wire[3]];
@@ -547,7 +556,15 @@ async fn a_refused_credential_through_the_product_client_ends_the_measurement_an
             3,
             "{case}"
         );
-        assert_eq!(report.refused_resends, 2, "{case}");
+        // The host confirmed one refusal; the resends are a pinned maximum, not what arrived
+        // (the stand-in's own count above is the only count).
+        assert_eq!(report.refusals_confirmed, 1, "{case}");
+        assert_eq!(report.resends_max_expected, 2, "{case}");
+        assert!(
+            arrived
+                <= 1 + usize::try_from(report.resends_max_expected).unwrap() + (first_refused - 1),
+            "{case}"
+        );
         assert_eq!(
             usize::try_from(6 - report.sdk_left).unwrap(),
             first_refused,
@@ -570,7 +587,11 @@ async fn a_refusal_of_both_parallel_sides_costs_at_most_six_refused_arrivals_and
     let arrived = rig.mock.requests().len();
     let in_parallel = arrived - 4;
     assert!((2..=6).contains(&in_parallel), "{in_parallel}");
-    assert_eq!(report.refused_resends, 4);
+    // Two refusals confirmed, and at most four resends: a maximum. What reached the service
+    // (the stand-in's count) is only checked against it, never taken from it.
+    assert_eq!(report.refusals_confirmed, 2);
+    assert_eq!(report.resends_max_expected, 4);
+    assert!(in_parallel <= 2 + usize::try_from(report.resends_max_expected).unwrap());
     assert_eq!(report.sdk_left, 0, "all six sends were reserved");
     rig.settle().await;
     assert_eq!(
@@ -831,4 +852,130 @@ async fn the_wire_carries_the_hosts_input_and_catalog_and_a_tool_result_keeps_it
     assert_eq!(host_prefix_broken(&wire[0].body, &wire[1].body), None);
     assert!(wire[2].cached_bytes + 32 * mock::BYTES_PER_TOKEN >= wire[1].prompt_bytes);
     assert!(wire[1].cached_bytes + 32 * mock::BYTES_PER_TOKEN >= wire[0].prompt_bytes);
+}
+
+// Given: the two sessions of a parallel pair, and the first side's answer held at the stand-in
+// When: the harness sends the pair through the product client
+// Then: the second side's request reaches the stand-in while the first one's answer is still
+//       held (the host really sends both before either is answered), and the pair is reported
+//       as completed and not crossed with its upstream overlap unconfirmed, never as a pass
+//       (the stand-in's order says nothing of how the service would process them)
+#[tokio::test(flavor = "multi_thread")]
+async fn both_parallel_requests_reach_the_service_before_either_is_answered() {
+    let rig = LiveRig::new().await;
+    rig.mock.hold_response(5);
+    let control = async {
+        let reached = tokio::time::timeout(Duration::from_secs(60), rig.mock.wait_requests(6))
+            .await
+            .is_ok();
+        rig.mock.release();
+        reached
+    };
+    let ((report, sheets), reached) = tokio::join!(rehearse(&rig), control);
+    assert!(
+        reached,
+        "the sixth request did not arrive while the fifth one's answer was held"
+    );
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(
+        report.parallel,
+        Some(providers::provider::claude_agent_sdk::measure::plan::Parallel {
+            completed: true,
+            not_crossed: true,
+            upstream_overlap:
+                providers::provider::claude_agent_sdk::measure::plan::UpstreamOverlap::Unconfirmed,
+        })
+    );
+    let sheet =
+        std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    assert!(sheet.contains(r#""upstream_overlap":"unconfirmed""#));
+}
+
+// Given: one of two runs whose session's retirement cannot confirm the tree gone (its process
+//        table cannot be read), the other's retirement fine, and the session table empty after
+//        both ended
+// When: the harness ends the measurement
+// Then: the retirement result of that run reaches the harness: the measurement is reported as
+//       not confirmed gone, with that run named, in the report and in the sheet, though no
+//       session is left in the table (an empty table is not a confirmation)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retirement_that_cannot_confirm_is_reported_though_the_session_table_is_empty() {
+    use providers::provider::claude_agent_sdk::{
+        ProcSource, ProcStat, live_sessions, retire_with_proc_source_for_tests,
+    };
+    struct Blind;
+    impl ProcSource for Blind {
+        fn pids(&self) -> Result<Vec<u32>, String> {
+            Err("the process table cannot be read".into())
+        }
+        fn stat(&self, _: u32) -> Result<Option<ProcStat>, String> {
+            Err("the process table cannot be read".into())
+        }
+        fn ns_pids(&self, _: u32) -> Result<Option<Vec<u32>>, String> {
+            Err("the process table cannot be read".into())
+        }
+    }
+    let rig = LiveRig::new().await;
+    retire_with_proc_source_for_tests(Some(("stage2-1-B".into(), std::sync::Arc::new(Blind))));
+    let (report, sheets) = rehearse(&rig).await;
+    retire_with_proc_source_for_tests(None);
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(live_sessions(), 0, "the table is empty");
+    assert!(!report.reclaimed, "an empty table is not a confirmation");
+    let sheet =
+        std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    let reclaimed: Vec<Value> = sheet
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["record"] == "reclaimed")
+        .collect();
+    assert_eq!(reclaimed.len(), 1, "{reclaimed:?}");
+    assert_eq!(reclaimed[0]["confirmed"], false);
+    assert_eq!(
+        reclaimed[0]["unconfirmed"],
+        serde_json::json!(["stage2-1-B"])
+    );
+}
+
+// Given: a credential refused once and accepted when the CLI sent the call again, at the first
+//        call and at a follow-up (the stand-in refuses one request by its number and tells the
+//        harness nothing)
+// When: the harness runs through the product client
+// Then: the host observes the refusal from the CLI's own typed notice, ends the whole measurement
+//       at that call although the call succeeded, and nothing arrives after it: the stand-in saw
+//       the refused request and the one that went through, and no more, however long it waits
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_the_cli_recovered_from_ends_the_measurement_and_a_later_success_does_not_undo_it()
+ {
+    for (case, refused_ordinal) in [("the first call", 1), ("a follow-up", 3)] {
+        let rig = LiveRig::new().await;
+        rig.mock.oauth_revoke_message_once(refused_ordinal);
+        let (report, sheets) = rehearse(&rig).await;
+        assert_eq!(
+            report.ending,
+            Ending::Stopped(StopReason::RefusedAndResent),
+            "{case}"
+        );
+        rig.settle().await;
+        // The calls before it, the refused request, and the one the CLI sent again.
+        assert_eq!(rig.mock.requests().len(), refused_ordinal + 1, "{case}");
+        assert_eq!(rig.mock.oauth_stats().unauthorized_messages, 1, "{case}");
+        assert_eq!(report.refusals_confirmed, 1, "{case}");
+        assert_eq!(report.calls.len(), refused_ordinal, "{case}");
+        let sheet =
+            std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+        let results: Vec<Value> = sheet
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|r| r["record"] == "result")
+            .collect();
+        let last = results.last().unwrap();
+        assert_eq!(last["outcome"], "completed", "{case}: the call did succeed");
+        assert_eq!(last["refusal"], "retried_401", "{case}");
+        assert_eq!(
+            last["observed"]["retry_notice"]["error_status"], 401,
+            "{case}"
+        );
+        assert_eq!(rig.mock.refresh_posts(), 1, "{case}");
+    }
 }

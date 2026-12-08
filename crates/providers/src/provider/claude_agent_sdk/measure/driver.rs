@@ -12,7 +12,8 @@ use crate::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient,
     ProviderError, Role, StreamEvent, ToolSpec,
     provider::claude_agent_sdk::{
-        SdkSignal, SdkSignalEvent, live_sessions, release_run, subscribe_signals, wait_retired,
+        RunEnd, SdkSignal, SdkSignalEvent, release_runs_confirmed, subscribe_signals,
+        unconfirmed_children,
     },
 };
 
@@ -67,11 +68,11 @@ pub trait Driver: Send + Sync {
     /// Sends `request` once. Never again: a failure is returned as it is.
     async fn send(&self, request: &ChatRequest) -> CallOutput;
 
-    /// Ends the sessions of `runs` and waits until their processes are gone; `true` when that
-    /// is confirmed (and nothing of this backend lives on). A backend without sessions has
-    /// nothing to end.
-    async fn release(&self, _runs: &[String]) -> bool {
-        true
+    /// Ends the sessions of `runs`, waits, and returns the runs whose processes were not
+    /// confirmed gone (none: all confirmed). A confirmation is the retirement's own outcome per
+    /// run, not an empty session table. A backend without sessions has nothing to end.
+    async fn release(&self, _runs: &[String]) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -153,15 +154,21 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
         &self.shape.model
     }
 
-    async fn release(&self, runs: &[String]) -> bool {
+    async fn release(&self, runs: &[String]) -> Vec<String> {
         if !self.signals {
-            return true;
+            return Vec::new();
         }
-        for run in runs {
-            release_run(run);
+        let ends = release_runs_confirmed(runs).await;
+        let mut unconfirmed: Vec<String> = ends
+            .into_iter()
+            .filter(|(_, end)| matches!(end, RunEnd::NotConfirmed(_)))
+            .map(|(run, _)| run)
+            .collect();
+        // A child the ledger let go of without a confirmed reap is not confirmed gone either.
+        if unconfirmed.is_empty() && unconfirmed_children() > 0 {
+            unconfirmed.extend(runs.iter().cloned());
         }
-        wait_retired().await;
-        live_sessions() == 0
+        unconfirmed
     }
 
     async fn send(&self, request: &ChatRequest) -> CallOutput {

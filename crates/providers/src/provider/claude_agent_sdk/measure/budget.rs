@@ -31,12 +31,13 @@ pub const INPUT_TOKEN_LINE_PER_CALL: u64 = 24_576;
 pub const fn input_token_line(attempts: u32) -> u64 {
     INPUT_TOKEN_LINE_PER_CALL * attempts as u64
 }
-/// Requests the CLI sends again by itself when a credential is refused: it refreshes the token
-/// and sends the request up to twice more (three arrivals for one permission, all refused, none
-/// processed). No setting prevents it. They are not inference attempts: the allowance of six
-/// counts the sends the service processes, one per permission. They are counted apart
-/// ([`Budget::refused_resends`]), and the first refusal ends the whole measurement, so at most
-/// two (a serial call) or four (both sides of the parallel pair) of them can happen.
+/// The most requests the pinned CLI sends again by itself after a refused credential: it
+/// refreshes the token and sends the request up to twice more (a pinned maximum measured offline
+/// where every one of them was refused; no setting prevents it). They are no inference attempts:
+/// the allowance of six counts one per permission. The host cannot see how many arrive: the
+/// measurement records the refusals it confirmed (`refusals_confirmed`) and this maximum for
+/// each of them (`resends_max_expected`), never a count of arrivals, and the first confirmed
+/// refusal ends the whole measurement.
 pub const REFUSED_CREDENTIAL_RESENDS: u32 = 2;
 /// The most refused arrivals one measurement can show: the three of each side of the parallel
 /// pair (the first send of each and its two resends).
@@ -73,8 +74,11 @@ pub struct Budget {
     attempts_total: u32,
     stopped: bool,
     sent: u32,
-    /// Arrivals the CLI's own resends of refused credentials made; not inference attempts.
-    refused_resends: u32,
+    /// Refusals of the credential the host confirmed (a call that failed with 401, or told of a
+    /// 401 the CLI then sent again).
+    refusals_confirmed: u32,
+    /// The most resends of the CLI those refusals can have caused (a maximum, not a count).
+    resends_max_expected: u32,
 }
 
 impl Budget {
@@ -92,7 +96,8 @@ impl Budget {
             attempts_total,
             stopped: false,
             sent: 0,
-            refused_resends: 0,
+            refusals_confirmed: 0,
+            resends_max_expected: 0,
         }
     }
 
@@ -189,16 +194,22 @@ impl Budget {
         total_input >= INPUT_TOKEN_LINE_PER_CALL || self.used_tokens >= self.token_line
     }
 
-    /// A send came back as a refused credential: the CLI sent it again by itself
-    /// ([`REFUSED_CREDENTIAL_RESENDS`] arrivals, all refused). They are counted apart; the
-    /// attempts left do not change (the refused send itself stays reserved, as every send does).
-    pub fn note_refused_credential(&mut self) {
-        self.refused_resends += REFUSED_CREDENTIAL_RESENDS;
+    /// The host confirmed a refusal of the credential in one send. The attempts left do not
+    /// change (the send stays reserved, as every send does); the refusal is counted apart with
+    /// the most resends the pinned CLI can have made after it.
+    pub fn note_refusal(&mut self, resends_at_most: u32) {
+        self.refusals_confirmed += 1;
+        self.resends_max_expected += resends_at_most;
     }
 
-    /// The arrivals of the CLI's resends of refused credentials so far.
-    pub const fn refused_resends(&self) -> u32 {
-        self.refused_resends
+    /// The refusals the host confirmed so far.
+    pub const fn refusals_confirmed(&self) -> u32 {
+        self.refusals_confirmed
+    }
+
+    /// The most resends of the CLI the confirmed refusals can have caused (not a count seen).
+    pub const fn resends_max_expected(&self) -> u32 {
+        self.resends_max_expected
     }
 
     /// Nothing more is reserved.
@@ -340,13 +351,18 @@ mod tests {
     fn a_refused_credentials_resends_are_counted_apart_and_are_no_attempts() {
         let (mut budget, now) = budget(false);
         budget.reserve(Backend::Sdk, 1, &[10], 128, now).unwrap();
-        assert_eq!(budget.refused_resends(), 0);
-        budget.note_refused_credential();
-        assert_eq!(budget.refused_resends(), 2);
+        assert_eq!(budget.refusals_confirmed(), 0);
+        budget.note_refusal(REFUSED_CREDENTIAL_RESENDS);
+        assert_eq!(budget.refusals_confirmed(), 1);
+        assert_eq!(budget.resends_max_expected(), 2);
         assert_eq!(budget.left(Backend::Sdk), 5);
         assert_eq!(budget.sent(), 1);
-        budget.note_refused_credential();
-        assert_eq!(budget.refused_resends(), 2 * REFUSED_CREDENTIAL_RESENDS);
+        budget.note_refusal(REFUSED_CREDENTIAL_RESENDS);
+        assert_eq!(budget.refusals_confirmed(), 2);
+        assert_eq!(
+            budget.resends_max_expected(),
+            2 * REFUSED_CREDENTIAL_RESENDS
+        );
         assert_eq!(MAX_REFUSED_ARRIVALS, 6);
     }
 }
