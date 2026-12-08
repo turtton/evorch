@@ -1,8 +1,9 @@
 //! `anthropic-subscription` プロファイルの推論 backend 選択 (ADR 0048)。
 //!
-//! 指定がなければ native。`agent-sdk` は offline の loopback mock を必ず併記した
-//! ときだけ書ける。実サービスへ到達する設定は、認証と提供条件が確定するまで
-//! 表現そのものを持たない。
+//! 指定がなければ native。`agent-sdk` は、offline の loopback mock (`offline_mock`) と、
+//! 専用 profile の公式 account で動く live 構成 (`live`) の**ちょうど一方**を併記したときだけ
+//! 書ける。live 構成にも、試験先や CA を差し替える項目は無い (差替えは試験専用の
+//! cargo feature の下にだけ存在し、設定からは名指しできない)。
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,14 +25,45 @@ pub struct AgentSdkOfflineMock {
     pub ca_file: PathBuf,
 }
 
+/// Claude Agent SDK を専用 profile の公式 account で動かす指定 (ADR 0048 段階 2)。
+///
+/// 新規 run はここで選んだ account に束縛され、再開する run は保存された binding の
+/// account にも一致しなければならない。現在の資格情報から期待値を作り直すことはない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSdkLive {
+    /// 固定済みの bridge bundle (Nix store の出力ディレクトリ)。
+    pub bundle: PathBuf,
+    /// 専用 profile の credential store (1 directory = 1 account)。絶対パス。
+    pub store: PathBuf,
+    /// 本人が選んだ account の識別子 (`acct-` と 32 桁の 16 進数)。account と organization の
+    /// UUID から作った digest で、メールや UUID そのものではない。
+    pub expected_account: String,
+}
+
 /// プロファイルの推論 backend。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ProviderBackendConfig {
     /// 従来の自前 OAuth Messages 通信。
     Native,
-    /// 常駐する Claude Agent SDK。offline の mock 指定が必須。
-    AgentSdk { offline_mock: AgentSdkOfflineMock },
+    /// 常駐する Claude Agent SDK。`offline_mock` と `live` のちょうど一方が必須。
+    AgentSdk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offline_mock: Option<AgentSdkOfflineMock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<AgentSdkLive>,
+    },
+}
+
+/// `acct-` と 32 桁の小文字 16 進数か。
+fn is_account_id(text: &str) -> bool {
+    text.strip_prefix("acct-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 impl ProviderBackendConfig {
@@ -43,8 +75,22 @@ impl ProviderBackendConfig {
                 provider_type.as_str()
             ));
         }
-        let Self::AgentSdk { offline_mock } = self else {
+        let Self::AgentSdk { offline_mock, live } = self else {
             return None;
+        };
+        let offline_mock = match (offline_mock, live) {
+            (Some(offline_mock), None) => offline_mock,
+            (None, Some(live)) => return live_problem(live),
+            (Some(_), Some(_)) => {
+                return Some(
+                    "the agent-sdk backend takes offline_mock or live, not both".to_owned(),
+                );
+            }
+            (None, None) => {
+                return Some(
+                    "the agent-sdk backend needs exactly one of offline_mock and live".to_owned(),
+                );
+            }
         };
         if !offline_mock.address.ip().is_loopback() {
             return Some(format!(
@@ -69,19 +115,58 @@ impl ProviderBackendConfig {
     }
 }
 
+fn live_problem(live: &AgentSdkLive) -> Option<String> {
+    if !live.bundle.starts_with("/nix/store") {
+        return Some(format!(
+            "live.bundle {} must be a Nix store output (/nix/store/...)",
+            live.bundle.display()
+        ));
+    }
+    let plain = |path: &std::path::Path| {
+        path.is_absolute()
+            && path.components().all(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+    };
+    if !plain(&live.store) {
+        return Some("live.store must be a plain absolute path (no . or .. components)".to_owned());
+    }
+    if !is_account_id(&live.expected_account) {
+        return Some(
+            "live.expected_account must be the account digest: acct- and 32 lowercase hex digits"
+                .to_owned(),
+        );
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sdk(address: &str, bundle: &str) -> ProviderBackendConfig {
         ProviderBackendConfig::AgentSdk {
-            offline_mock: AgentSdkOfflineMock {
+            offline_mock: Some(AgentSdkOfflineMock {
                 bundle: bundle.into(),
                 address: address.parse().unwrap(),
                 ca_file: "/tmp/ca.pem".into(),
-            },
+            }),
+            live: None,
         }
     }
+
+    fn live(bundle: &str, store: &str, account: &str) -> AgentSdkLive {
+        AgentSdkLive {
+            bundle: bundle.into(),
+            store: store.into(),
+            expected_account: account.into(),
+        }
+    }
+
+    const ACCOUNT: &str = "acct-0123456789abcdef0123456789abcdef";
 
     #[test]
     fn only_the_subscription_profile_takes_a_backend() {
@@ -125,6 +210,115 @@ mod tests {
             sdk("127.0.0.1:1", "/home/me/bundle")
                 .problem(subscription)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn exactly_one_of_the_offline_mock_and_the_live_launch_is_chosen() {
+        let subscription = ProviderTypeConfig::AnthropicSubscription;
+        let chosen = live("/nix/store/x", "/home/me/sdk/auth", ACCOUNT);
+        let live_only = ProviderBackendConfig::AgentSdk {
+            offline_mock: None,
+            live: Some(chosen.clone()),
+        };
+        assert_eq!(live_only.problem(subscription), None);
+        let both = match sdk("127.0.0.1:1", "/nix/store/x") {
+            ProviderBackendConfig::AgentSdk { offline_mock, .. } => {
+                ProviderBackendConfig::AgentSdk {
+                    offline_mock,
+                    live: Some(chosen),
+                }
+            }
+            ProviderBackendConfig::Native => unreachable!(),
+        };
+        assert!(
+            both.problem(subscription)
+                .is_some_and(|reason| reason.contains("not both"))
+        );
+        let neither = ProviderBackendConfig::AgentSdk {
+            offline_mock: None,
+            live: None,
+        };
+        assert!(
+            neither
+                .problem(subscription)
+                .is_some_and(|reason| reason.contains("exactly one"))
+        );
+    }
+
+    #[test]
+    fn a_live_launch_names_a_store_outside_the_bundle_and_the_account_it_is_bound_to() {
+        let subscription = ProviderTypeConfig::AnthropicSubscription;
+        let problem = |live: AgentSdkLive| {
+            ProviderBackendConfig::AgentSdk {
+                offline_mock: None,
+                live: Some(live),
+            }
+            .problem(subscription)
+        };
+        assert_eq!(problem(live("/nix/store/x", "/p/auth", ACCOUNT)), None);
+        for (case, bundle, store, account) in [
+            (
+                "a bundle outside the store",
+                "/home/me/bundle",
+                "/p/auth",
+                ACCOUNT,
+            ),
+            ("a relative store", "/nix/store/x", "auth", ACCOUNT),
+            (
+                "a store with a parent link",
+                "/nix/store/x",
+                "/p/../q/auth",
+                ACCOUNT,
+            ),
+            ("no account", "/nix/store/x", "/p/auth", ""),
+            (
+                "an email as the account",
+                "/nix/store/x",
+                "/p/auth",
+                "me@example.com",
+            ),
+            ("a short digest", "/nix/store/x", "/p/auth", "acct-0123"),
+            (
+                "an upper-case digest",
+                "/nix/store/x",
+                "/p/auth",
+                "acct-0123456789ABCDEF0123456789abcdef",
+            ),
+        ] {
+            assert!(problem(live(bundle, store, account)).is_some(), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_settings_file_has_no_way_to_redirect_a_live_launch() {
+        let toml = r#"
+type = "agent-sdk"
+[live]
+bundle = "/nix/store/x"
+store = "/p/auth"
+expected_account = "acct-0123456789abcdef0123456789abcdef"
+address = "127.0.0.1:1"
+"#;
+        let error = toml::from_str::<ProviderBackendConfig>(toml).unwrap_err();
+        assert!(error.to_string().contains("address"), "{error}");
+        let both = r#"
+type = "agent-sdk"
+[offline_mock]
+bundle = "/nix/store/x"
+address = "127.0.0.1:1"
+ca_file = "/tmp/ca.pem"
+[live]
+bundle = "/nix/store/x"
+store = "/p/auth"
+expected_account = "acct-0123456789abcdef0123456789abcdef"
+"#;
+        let parsed: ProviderBackendConfig = toml::from_str(both).unwrap();
+        assert!(
+            parsed
+                .problem(ProviderTypeConfig::AnthropicSubscription)
+                .is_some(),
+            "a mixed configuration is a configuration error"
         );
     }
 }

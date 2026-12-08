@@ -1,0 +1,1032 @@
+//! Stage 2 preparation (ADR 0048): the product client of the SDK backend in its live
+//! configuration against a synthetic dedicated profile and a loopback stand-in of the official
+//! hosts. Non-ignored cache-gate tests; like the SDK E2E they need the pinned bundle
+//! (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail, never skip, without it.
+//!
+//! What they establish is what the measurement relies on and cannot observe live: how many
+//! requests reach the service for one host permission, whatever the service answers.
+#![cfg(target_os = "linux")]
+
+#[path = "claude_agent_sdk_bridge/live_rig.rs"]
+mod live_rig;
+#[path = "claude_agent_sdk_bridge/mock.rs"]
+mod mock;
+#[path = "claude_agent_sdk_bridge/profile.rs"]
+mod profile;
+
+use live_rig::LiveRig;
+use mock::MessagesFailure;
+use providers::{
+    ContentBlock, Role,
+    provider::claude_agent_sdk::{SdkSignal, subscribe_signals},
+};
+
+fn first_turn(text: &str) -> Vec<providers::Message> {
+    vec![LiveRig::text(Role::User, text)]
+}
+
+/// How many requests arrived at the service for one permitted send that it answered with
+/// `failure`, after waiting long enough for any send the CLI makes on its own.
+async fn arrivals_after(failure: MessagesFailure) -> (LiveRig, usize, bool) {
+    let rig = LiveRig::new().await;
+    rig.mock.fail_messages(failure);
+    let outcome = rig.send("run-fail", &first_turn("hello there")).await;
+    rig.settle().await;
+    let arrived = rig.mock.requests().len();
+    (rig, arrived, outcome.is_err())
+}
+
+macro_rules! one_arrival {
+    ($name:ident, $failure:expr) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            let (rig, arrived, failed) = arrivals_after($failure).await;
+            assert!(failed, "the failure reaches the host as a failure");
+            assert_eq!(
+                arrived, 1,
+                "one host permission is one upstream attempt: no internal resend"
+            );
+            assert!(
+                rig.mock
+                    .seen_requests()
+                    .iter()
+                    .all(|(_, line)| line.starts_with("GET /api/oauth/profile")),
+                "no other request follows a failure: {:?}",
+                rig.mock.seen_requests()
+            );
+        }
+    };
+}
+
+// Given: the service answers the one permitted send with each failure it can
+// When: the host waits for any send the CLI makes by itself
+// Then: exactly one request arrived, the failure is the host's to see, and nothing else was
+//       asked of the service (no retry, no fallback to another request)
+one_arrival!(
+    a_429_is_not_sent_again,
+    MessagesFailure::Status(
+        429,
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#.into()
+    )
+);
+one_arrival!(
+    a_500_is_not_sent_again,
+    MessagesFailure::Status(
+        500,
+        r#"{"type":"error","error":{"type":"api_error","message":"boom"}}"#.into()
+    )
+);
+one_arrival!(
+    a_529_is_not_sent_again,
+    MessagesFailure::Status(
+        529,
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#.into()
+    )
+);
+one_arrival!(
+    a_400_is_not_sent_again,
+    MessagesFailure::Status(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#.into()
+    )
+);
+one_arrival!(
+    a_disconnect_before_the_answer_is_not_sent_again,
+    MessagesFailure::Disconnect
+);
+one_arrival!(
+    a_disconnect_mid_stream_is_not_sent_again,
+    MessagesFailure::DisconnectMidStream
+);
+
+// Given: an answer that is a tool call
+// When: the host has the batch and waits
+// Then: one request arrived, the call is handed to the host, and no request carries a tool result
+//       (the SDK executed nothing and sent nothing more on its own)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_is_handed_to_the_host_and_nothing_more_is_sent() {
+    let rig = LiveRig::new().await;
+    let response = rig
+        .send(
+            "run-tool",
+            &first_turn(r#"go [call-tool:read:{"path":"fixture"}]"#),
+        )
+        .await
+        .unwrap();
+    rig.settle().await;
+    assert!(
+        response
+            .message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. })),
+        "the batch is the host's to run"
+    );
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 1, "one permission, one attempt");
+    assert!(requests.iter().all(|r| r.tool_results.is_empty()));
+}
+
+// Given: a service that refuses the credential the CLI sends
+// When: one send is permitted
+// Then: every request that arrived was refused (none was processed), at most three arrived (the
+//       CLI refreshes the token once by itself and sends again, which no setting prevents), the
+//       one refresh used the same synthetic credential family, and the host sees a failure
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_credential_costs_at_most_three_refused_arrivals() {
+    let rig = LiveRig::new().await;
+    rig.mock.oauth_revoke_messages();
+    let outcome = rig.send("run-401", &first_turn("hello there")).await;
+    rig.settle().await;
+    assert!(
+        matches!(
+            outcome,
+            Err(providers::ProviderError::Http { status: 401, .. })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        providers::provider::claude_agent_sdk::live_sessions(),
+        0,
+        "the session that met the refusal is stopped, not kept for another send"
+    );
+    let arrived = rig.mock.requests().len();
+    let refused = rig.mock.oauth_stats().unauthorized_messages as usize;
+    assert_eq!(refused, arrived, "no arrival was processed");
+    // The boundary exactly: the send and the CLI's two resends, after one token refresh.
+    assert_eq!(arrived, 3, "{arrived}");
+    assert_eq!(rig.mock.refresh_posts(), 1);
+}
+
+async fn signals_of_one_turn(rig: &LiveRig, run: &str) -> Vec<SdkSignal> {
+    let mut receiver = subscribe_signals();
+    rig.send(run, &first_turn("hello there")).await.unwrap();
+    let mut seen = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        if event.run_id == run {
+            seen.push(event.signal);
+        }
+    }
+    seen
+}
+
+// Given: a service whose answer carries the plan window with the overage fields set
+// When: one turn is served
+// Then: the host is told, for that run, each overage field as reported (a false stays false, an
+//       unreported field stays unobserved) and the models the turn called with their counts
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overage_fields_and_the_models_of_a_turn_reach_the_host() {
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: allowed_warning",
+        "anthropic-ratelimit-unified-reset: 4102444800",
+        "anthropic-ratelimit-unified-representative-claim: five_hour",
+        "anthropic-ratelimit-unified-overage-status: rejected",
+        "anthropic-ratelimit-unified-overage-in-use: true",
+        "anthropic-ratelimit-unified-overage-reset: 4102444800",
+    ]);
+    let seen = signals_of_one_turn(&rig, "run-sig").await;
+    let window = seen.iter().find_map(|signal| match signal {
+        SdkSignal::RateLimit {
+            overage_status,
+            overage_in_use,
+            ..
+        } => Some((overage_status.clone(), *overage_in_use)),
+        _ => None,
+    });
+    assert_eq!(window, Some((Some("rejected".to_owned()), Some(true))));
+    let models = seen.iter().find_map(|signal| match signal {
+        SdkSignal::ModelUsage { models } => models.clone(),
+        _ => None,
+    });
+    let models = models.expect("the result carried the models of the turn");
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert!(models[0].model.starts_with("claude-sonnet"), "{models:?}");
+    assert!(models[0].input_tokens.is_some() && models[0].output_tokens.is_some());
+}
+
+// Given: a service that sends no overage header at all
+// When: one turn is served
+// Then: the CLI still reports a window with `is_using_overage: false` of its own making, and the
+//       other overage fields stay unobserved: a false of that kind is not evidence that the
+//       account's overflow is off, and the harness does not take it for one
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_reports_no_overage_leaves_the_fields_but_the_cli_default_unobserved() {
+    let rig = LiveRig::new().await;
+    let seen = signals_of_one_turn(&rig, "run-quiet").await;
+    let windows: Vec<_> = seen
+        .iter()
+        .filter_map(|signal| match signal {
+            SdkSignal::RateLimit {
+                is_using_overage,
+                overage_in_use,
+                overage_enabled,
+                overage_status,
+                ..
+            } => Some((
+                *is_using_overage,
+                *overage_in_use,
+                *overage_enabled,
+                overage_status.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(windows, vec![(Some(false), None, None, None)], "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|s| matches!(s, SdkSignal::ModelUsage { .. }))
+    );
+}
+
+/// Every request that reached the service, as \`METHOD host path\` with how many times, sorted.
+fn inventory(rig: &LiveRig) -> Vec<String> {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for (host, line) in rig.mock.seen_requests() {
+        let mut parts = line.split(' ');
+        let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+        let path = path.split('?').next().unwrap();
+        *counts.entry(format!("{method} {host} {path}")).or_default() += 1;
+    }
+    for host in rig.mock.message_hosts() {
+        *counts
+            .entry(format!("POST {host} /v1/messages"))
+            .or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(k, n)| format!("{k} x{n}"))
+        .collect()
+}
+
+async fn two_turns(rig: &LiveRig, run: &str) {
+    let first = first_turn("hello there");
+    let answer = rig.send(run, &first).await.unwrap();
+    let mut history = first;
+    history.push(answer.message);
+    history.push(LiveRig::text(Role::User, "and once more"));
+    rig.send(run, &history).await.unwrap();
+    rig.settle().await;
+}
+
+// Given: a session started on a valid credential, and one started on an expired one
+// When: it serves a first turn and an ordinary follow-up
+// Then: the whole of what reached the service is the credential's profile lookup once per start,
+//       one Messages request per turn, and the one token refresh the expired start needs; the
+//       organisation settings, policy limits and every other non-essential request are never
+//       made, so none of their answers (a body, \`{}\`, 404) can cause a resend
+#[tokio::test(flavor = "multi_thread")]
+async fn the_requests_of_a_start_and_of_each_turn_are_all_accounted_for() {
+    let rig = LiveRig::new().await;
+    two_turns(&rig, "run-inv").await;
+    assert_eq!(
+        inventory(&rig),
+        vec![
+            "GET api.anthropic.com /api/oauth/profile x1",
+            "POST api.anthropic.com /v1/messages x2",
+        ]
+    );
+}
+
+// Given: the credential is expired when the session starts
+// When: it serves two turns
+// Then: exactly one token refresh reaches the platform host, and three profile lookups the API host
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_credential_adds_exactly_one_token_refresh() {
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expired: true,
+        ..Default::default()
+    })
+    .await;
+    two_turns(&rig, "run-inv-expired").await;
+    let found = inventory(&rig);
+    // The start looks the credential up (refused with the expired token), refreshes it once, and
+    // looks it up again, the second time for the account check of the next attempt.
+    assert_eq!(
+        found,
+        vec![
+            "GET api.anthropic.com /api/oauth/profile x3",
+            "POST api.anthropic.com /v1/messages x2",
+            "POST platform.claude.com /v1/oauth/token x1",
+        ]
+    );
+}
+
+// ---- the measurement harness, through the product client ----------------------------------
+
+use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+use providers::provider::claude_agent_sdk::measure::{
+    budget::WINDOW,
+    plan::{Ending, Harness, Pace, Report, Start},
+    stop::StopReason,
+};
+use serde_json::Value;
+
+/// A harness over the rig's product client, with a private sheet directory of its own.
+async fn rehearse(rig: &LiveRig) -> (Report, tempfile::TempDir) {
+    let sheets = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(sheets.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = Start {
+        began_at: std::time::SystemTime::now(),
+        question_id: "question-0123456789abcdef".into(),
+        store: rig.profile.dir.clone(),
+        expected_account: rig.account.as_str().to_owned(),
+        sheet_dir: sheets.path().to_path_buf(),
+        window: WINDOW,
+        native: false,
+        repeat: false,
+        extra_usage_off_confirmed: true,
+    };
+    let driver = rig.driver();
+    let armed = start.arm(&[]).unwrap();
+    let report = Harness::new(
+        armed,
+        &driver,
+        None,
+        Pace {
+            gap: Duration::ZERO,
+        },
+    )
+    .run()
+    .await;
+    (report, sheets)
+}
+
+fn without_cache_control(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, inner)| (key.clone(), without_cache_control(inner)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_cache_control).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Why `next` is not a continuation of `previous` as far as the host owns the wire: the
+/// instructions after the SDK's own billing header, the ordered tools, and the messages that
+/// `previous` already carried, byte for byte (ignoring where the SDK put `cache_control`).
+fn host_prefix_broken(previous: &Value, next: &Value) -> Option<String> {
+    let (previous, next) = (without_cache_control(previous), without_cache_control(next));
+    let rest = |body: &Value| body["system"].as_array().map(|s| s[1..].to_vec());
+    if rest(&previous) != rest(&next) {
+        return Some("the instructions after the billing header changed".into());
+    }
+    if previous["tools"] != next["tools"] {
+        return Some("the tool catalog or its order changed".into());
+    }
+    let (old, new) = (
+        previous["messages"].as_array().cloned().unwrap_or_default(),
+        next["messages"].as_array().cloned().unwrap_or_default(),
+    );
+    if new.len() < old.len() || new[..old.len()] != old[..] {
+        return Some("a message the previous request carried was rewritten".into());
+    }
+    None
+}
+
+// Given: the whole measurement run by the harness through the product client in its live
+//        configuration, against the stand-in whose cache is derived from the bytes it receives
+// When: it ends
+// Then: six upstream arrivals, in the order A1 B1 A2 B2 (A3 B3 together), the cache check and the
+//       parallel pair passed, the follow-ups kept everything of their own session's previous
+//       request on the wire (independently of any usage), and the other session's first input is
+//       not the follow-up's prefix beyond the shared preamble
+#[tokio::test(flavor = "multi_thread")]
+async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_sessions_prefix() {
+    let rig = LiveRig::new().await;
+    let (report, _sheets) = rehearse(&rig).await;
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(report.cache_passed, Some(true));
+    assert!(
+        report
+            .parallel
+            .as_ref()
+            .is_some_and(|p| p.completed && p.not_crossed)
+    );
+    assert!(
+        report.reclaimed,
+        "every session was retired and confirmed gone"
+    );
+    let wire = rig.mock.requests();
+    assert_eq!(wire.len(), 6, "one arrival per permission");
+    let [a1, b1, a2, b2] = [&wire[0], &wire[1], &wire[2], &wire[3]];
+    assert_eq!(host_prefix_broken(&a1.body, &a2.body), None);
+    assert_eq!(host_prefix_broken(&b1.body, &b2.body), None);
+    // The sessions are different runs: B's first request is not A's continuation.
+    assert!(host_prefix_broken(&a1.body, &b2.body).is_some());
+    // The usage the harness judged by is what the wire carried: A2 reused A1's input.
+    assert!(a2.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= a1.prompt_bytes);
+    assert!(b2.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= b1.prompt_bytes);
+    // What B1 shared with A1 is far below that line: the preamble only.
+    assert!(b1.cached_bytes + 32 * mock::BYTES_PER_TOKEN < b1.prompt_bytes);
+    assert!(b1.cached_bytes > 0);
+    // The parallel follow-ups continue their own sessions too.
+    let third: Vec<&mock::Recorded> = wire[4..].iter().collect();
+    assert!(
+        third
+            .iter()
+            .any(|r| host_prefix_broken(&a2.body, &r.body).is_none())
+    );
+    assert!(
+        third
+            .iter()
+            .any(|r| host_prefix_broken(&b2.body, &r.body).is_none())
+    );
+}
+
+// Given: copies of a real follow-up with one thing each changed
+// Then: the independent wire check names each (the check is able to fail)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wire_prefix_check_fails_for_each_kind_of_rewrite() {
+    let rig = LiveRig::new().await;
+    let first = first_turn("hello there");
+    let answer = rig.send("run-prefix", &first).await.unwrap();
+    let mut history = first;
+    history.push(answer.message);
+    history.push(LiveRig::text(Role::User, "and once more"));
+    rig.send("run-prefix", &history).await.unwrap();
+    let wire = rig.mock.requests();
+    let (previous, next) = (&wire[0].body, &wire[1].body);
+    assert_eq!(host_prefix_broken(previous, next), None);
+    let mutate = |change: &dyn Fn(&mut Value)| {
+        let mut body = next.clone();
+        change(&mut body);
+        host_prefix_broken(previous, &body)
+    };
+    assert!(mutate(&|b| b["system"][1]["text"] = "rewritten instructions".into()).is_some());
+    assert!(
+        mutate(&|b| b["tools"].as_array_mut().unwrap().reverse()).is_some()
+            || previous["tools"].as_array().unwrap().len() < 2
+    );
+    assert!(mutate(&|b| b["tools"][0]["description"] = "another description".into()).is_some());
+    assert!(
+        mutate(&|b| b["messages"][0]["content"][0]["text"] = "a first message that changed".into())
+            .is_some()
+    );
+    assert!(mutate(&|b| b["messages"] = Value::Array(Vec::new())).is_some());
+}
+
+// Given: the answer to the second call is a 429 and then the stand-in is watched for a while
+// Then: the harness ended at it, and no request arrived after it, however long it waits
+#[tokio::test(flavor = "multi_thread")]
+async fn a_429_through_the_product_client_ends_the_measurement_with_no_later_arrival() {
+    let rig = LiveRig::new().await;
+    rig.mock.rate_limit_response(2);
+    let (report, _sheets) = rehearse(&rig).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::RateLimited));
+    assert_eq!(rig.mock.requests().len(), 2);
+    rig.settle().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        2,
+        "nothing arrived after the stop"
+    );
+    assert_eq!(report.calls.len(), 2);
+}
+
+// Given: a service that reports the overflow as in use
+// Then: the first call's signal ends the measurement; one arrival only
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overage_signal_through_the_product_client_ends_the_measurement_at_the_first_call() {
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: allowed",
+        "anthropic-ratelimit-unified-overage-status: allowed",
+        "anthropic-ratelimit-unified-overage-in-use: true",
+    ]);
+    let (report, _sheets) = rehearse(&rig).await;
+    assert!(
+        matches!(report.ending, Ending::Stopped(StopReason::Overage(_))),
+        "{:?}",
+        report.ending
+    );
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1);
+}
+
+// Given: a service that reports the ordinary window as nearly used and nothing about overage
+// Then: the first call's notice alone ends the measurement; one arrival only, however long it waits
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quota_warning_alone_through_the_product_client_ends_the_measurement_at_the_first_call() {
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: allowed_warning",
+        "anthropic-ratelimit-unified-reset: 4102444800",
+        "anthropic-ratelimit-unified-representative-claim: five_hour",
+        // What makes the CLI report the window as `allowed_warning`: the 5-hour window is past
+        // its warning threshold. No overage header of any kind.
+        "anthropic-ratelimit-unified-5h-utilization: 0.91",
+        "anthropic-ratelimit-unified-5h-reset: 4102444800",
+        "anthropic-ratelimit-unified-5h-surpassed-threshold: 0.9",
+    ]);
+    let (report, _sheets) = rehearse(&rig).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::QuotaWarning));
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1);
+}
+
+// Given: a refused credential at the first call, and at the first follow-up
+// Then: the harness ends there; every arrival was refused; the arrivals are the send and exactly
+//       the two resends the harness counts apart (three), after one token refresh; none arrives
+//       after the refusal however long the stand-in is watched; the attempts left only count
+//       the sends reserved (the resends are no attempts) and never more than six were sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_credential_through_the_product_client_ends_the_measurement_and_its_resends_are_counted_apart()
+ {
+    for (case, first_refused) in [("the first call", 1), ("a follow-up", 3)] {
+        let rig = LiveRig::new().await;
+        rig.mock.oauth_revoke_messages_from(first_refused);
+        let (report, _sheets) = rehearse(&rig).await;
+        assert_eq!(
+            report.ending,
+            Ending::Stopped(StopReason::Unauthorized),
+            "{case}"
+        );
+        rig.settle().await;
+        let arrived = rig.mock.requests().len();
+        // The calls before the refusal were processed (one arrival each), the refused one
+        // arrived three times.
+        assert_eq!(arrived, (first_refused - 1) + 3, "{case}");
+        assert_eq!(
+            rig.mock.oauth_stats().unauthorized_messages as usize,
+            3,
+            "{case}"
+        );
+        // The host confirmed one refusal; the resends are a pinned maximum, not what arrived
+        // (the stand-in's own count above is the only count).
+        assert_eq!(report.refusals_confirmed, 1, "{case}");
+        assert_eq!(report.resends_max_expected, 2, "{case}");
+        assert!(
+            arrived
+                <= 1 + usize::try_from(report.resends_max_expected).unwrap() + (first_refused - 1),
+            "{case}"
+        );
+        assert_eq!(
+            usize::try_from(6 - report.sdk_left).unwrap(),
+            first_refused,
+            "{case}: the sends reserved, the resends are no attempts"
+        );
+        assert!(report.reclaimed, "{case}");
+    }
+}
+
+// Given: a refused credential for both sides of the parallel pair
+// Then: the measurement ends, the two sides were sent (both stay in the denominator), no more
+//       than the three arrivals of each side reached the service, and none came after
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_both_parallel_sides_costs_at_most_six_refused_arrivals_and_ends_it() {
+    let rig = LiveRig::new().await;
+    rig.mock.oauth_revoke_messages_from(5);
+    let (report, _sheets) = rehearse(&rig).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::Unauthorized));
+    rig.settle().await;
+    let arrived = rig.mock.requests().len();
+    let in_parallel = arrived - 4;
+    assert!((2..=6).contains(&in_parallel), "{in_parallel}");
+    // Two refusals confirmed, and at most four resends: a maximum. What reached the service
+    // (the stand-in's count) is only checked against it, never taken from it.
+    assert_eq!(report.refusals_confirmed, 2);
+    assert_eq!(report.resends_max_expected, 4);
+    assert!(in_parallel <= 2 + usize::try_from(report.resends_max_expected).unwrap());
+    assert_eq!(report.sdk_left, 0, "all six sends were reserved");
+    rig.settle().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        arrived,
+        "nothing after the refusal"
+    );
+}
+
+// Given: the product client in its live configuration, and a start that fails each check: another
+//        account than the one the run is bound to, a login that is not a plan login, the
+//        overflow reported on, and a store others can open
+// When: a first turn is sent
+// Then: it fails before any input is handed over: no Messages request arrived and no session
+//       lives (P2-WIRE, P2-READY)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_a_check_hands_nothing_over_through_the_product_client() {
+    use std::os::unix::fs::PermissionsExt;
+    let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
+    type Spoil = Box<dyn Fn(&LiveRig)>;
+    let cases: Vec<(&str, live_rig::RigSpec, Spoil)> = vec![
+        (
+            "another account than the run is bound to",
+            live_rig::RigSpec {
+                expected: Some(other),
+                ..Default::default()
+            },
+            Box::new(|_| {}),
+        ),
+        (
+            "a login that is not a plan login",
+            live_rig::RigSpec {
+                subscription: "api",
+                ..Default::default()
+            },
+            Box::new(|_| {}),
+        ),
+        (
+            "the overflow reported on",
+            live_rig::RigSpec::default(),
+            Box::new(|rig| {
+                rig.mock
+                    .oauth_profile(rig.profile.service_profile(serde_json::json!(true)));
+            }),
+        ),
+        (
+            "a store others can open",
+            live_rig::RigSpec::default(),
+            Box::new(|rig| {
+                std::fs::set_permissions(&rig.profile.dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }),
+        ),
+    ];
+    for (case, spec, spoil) in cases {
+        let rig = LiveRig::with(spec).await;
+        spoil(&rig);
+        let outcome = rig.send("run-refused", &first_turn("hello there")).await;
+        assert!(outcome.is_err(), "{case}: the start was accepted");
+        assert_eq!(rig.mock.requests().len(), 0, "{case}");
+        assert_eq!(
+            providers::provider::claude_agent_sdk::live_sessions(),
+            0,
+            "{case}"
+        );
+    }
+}
+
+// Given: a service whose profile answer lacks the overflow item altogether
+// When: a first turn is sent
+// Then: the start is accepted. This is the known limit of the start check (the CLI turns a missing
+//       item into `false` before the host reads it): the person's confirmation on the contract
+//       screen at the time of the allowance is what stands for it, not this check. The test keeps
+//       the limit visible: if the CLI starts to tell the two apart, it fails and the plan is re-read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_overflow_item_is_accepted_which_is_the_known_limit_of_the_start_check() {
+    let rig = LiveRig::new().await;
+    let mut profile = rig.profile.service_profile(serde_json::json!(false));
+    profile["organization"]
+        .as_object_mut()
+        .unwrap()
+        .remove("has_extra_usage_enabled");
+    rig.mock.oauth_profile(profile);
+    rig.send("run-missing", &first_turn("hello there"))
+        .await
+        .expect("accepted: the CLI reports the missing item as false");
+    assert_eq!(rig.mock.requests().len(), 1);
+}
+
+// Given: a credential that is expired when the measurement starts, and the same credential
+//        under the product's own launch
+// When: the harness sends its first call
+// Then: the measured start stops before any input is handed over: no Messages request arrived
+//       (the refresh itself is the one request of the platform host), and the sessions are gone;
+//       the product launch (the positive control) refreshes, starts again and does send
+#[tokio::test(flavor = "multi_thread")]
+async fn a_measurement_start_that_needs_a_refresh_sends_nothing() {
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expired: true,
+        ..Default::default()
+    })
+    .await;
+    let (report, _sheets) = rehearse(&rig).await;
+    assert!(matches!(report.ending, Ending::Stopped(_)), "{report:?}");
+    assert_eq!(rig.mock.requests().len(), 0, "no Messages request");
+    assert_eq!(rig.mock.refresh_posts(), 1);
+    assert!(report.reclaimed);
+    assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
+    // The positive control: the product's own launch sends after its refresh.
+    let control = LiveRig::with(live_rig::RigSpec {
+        expired: true,
+        ..Default::default()
+    })
+    .await;
+    control
+        .send("run-control", &first_turn("hello there"))
+        .await
+        .unwrap();
+    assert_eq!(control.mock.requests().len(), 1);
+}
+
+// Given: the host's own input: instructions, a three-tool catalog in a chosen order, a first
+//        turn that makes the model call a tool, the tool's result, and then an ordinary follow-up
+// When: they go through the product client in its live configuration against the cache-deriving stand-in
+// Then: the wire carries the host's instructions, the catalog in the host's order with the
+//       host's descriptions and schemas, the host's first message; the result goes back under
+//       the id of the call the model made, with the host's text; and the follow-up keeps the
+//       previous request whole and is served from the cache by its input (the previous input
+//       within 32 tokens)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wire_carries_the_hosts_input_and_catalog_and_a_tool_result_keeps_its_call() {
+    use providers::{ProviderClient as _, ToolResultContent, ToolSpec};
+    let rig = LiveRig::new().await;
+    let tool = |name: &str, description: &str| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        description_overridden: false,
+        codex_nullable_closed_v1: false,
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": format!("for {name}")}},
+            "required": ["path"]
+        }),
+    };
+    let catalog = vec![
+        tool("write", "Write a file of the fixture"),
+        tool("list", "List the files of the fixture"),
+        tool("read", "Read a file of the fixture"),
+    ];
+    let send = |conversation: Vec<providers::Message>| {
+        let mut request = LiveRig::request("run-catalog", &conversation);
+        request.tools = catalog.clone();
+        let client = &rig.client;
+        let auth = rig.auth.clone();
+        async move { client.send(&auth, &request).await.unwrap() }
+    };
+    let first = first_turn(r#"go [call-tool:write:{"path":"fixture"}]"#);
+    let called = send(first.clone()).await;
+    let call_id = called
+        .message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } => {
+                assert!(name.ends_with("write"), "{name}");
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .expect("the model called a tool");
+    let mut history = first;
+    history.push(called.message);
+    history.push(providers::Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: call_id.clone(),
+            content: vec![ToolResultContent::Text {
+                text: "written: fixture".into(),
+            }],
+            is_error: false,
+        }],
+    });
+    let done = send(history.clone()).await;
+    history.push(done.message);
+    history.push(LiveRig::text(Role::User, "and once more"));
+    send(history).await;
+
+    let wire = rig.mock.requests();
+    assert_eq!(wire.len(), 3);
+    for request in &wire {
+        // The whole catalog of the host, once each, in the order the pinned Claude Code puts
+        // the tools of an MCP server on the wire (by name; the same on every request), each
+        // with the host's description and schema.
+        let mut expected: Vec<&ToolSpec> = catalog.iter().collect();
+        expected.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(
+            request.tools,
+            expected
+                .iter()
+                .map(|t| format!("mcp__evorch__{}", t.name))
+                .collect::<Vec<_>>()
+        );
+        for (wire_tool, host_tool) in request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+        {
+            assert_eq!(wire_tool["description"], host_tool.description.as_str());
+            assert_eq!(
+                wire_tool["input_schema"]["required"],
+                host_tool.input_schema["required"]
+            );
+            assert_eq!(
+                wire_tool["input_schema"]["properties"],
+                host_tool.input_schema["properties"]
+            );
+        }
+        // The host's instructions follow the SDK's billing header.
+        let system = request.body["system"].as_array().unwrap();
+        assert!(
+            system[1..].iter().any(|block| block["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(live_rig::SYSTEM))),
+            "{system:?}"
+        );
+    }
+    assert_eq!(
+        wire[0].body["messages"][0]["content"]
+            .to_string()
+            .matches("call-tool:write")
+            .count(),
+        1,
+        "the host's first message is the first message"
+    );
+    // The result went back under the call's own id with the host's text, once.
+    assert!(wire[0].tool_results.is_empty());
+    assert_eq!(wire[1].tool_results.len(), 1);
+    assert_eq!(wire[1].tool_results[0].id, call_id);
+    // The SDK appends its own reminder to a result; the host's text leads, once.
+    assert!(wire[1].tool_results[0].text.starts_with("written: fixture"));
+    assert_eq!(
+        wire[1].tool_results[0]
+            .text
+            .matches("written: fixture")
+            .count(),
+        1
+    );
+    assert!(!wire[1].tool_results[0].is_error);
+    assert_eq!(
+        wire[2].tool_results.len(),
+        1,
+        "kept in the history, not sent again as a new one"
+    );
+    assert_eq!(wire[2].tool_results[0].id, call_id);
+    // The follow-up continues the previous request and reuses its input by the bytes.
+    assert_eq!(host_prefix_broken(&wire[1].body, &wire[2].body), None);
+    assert_eq!(host_prefix_broken(&wire[0].body, &wire[1].body), None);
+    assert!(wire[2].cached_bytes + 32 * mock::BYTES_PER_TOKEN >= wire[1].prompt_bytes);
+    assert!(wire[1].cached_bytes + 32 * mock::BYTES_PER_TOKEN >= wire[0].prompt_bytes);
+}
+
+// Given: the two sessions of a parallel pair, and the first side's answer held at the stand-in
+// When: the harness sends the pair through the product client
+// Then: the second side's request reaches the stand-in while the first one's answer is still
+//       held (the host really sends both before either is answered), and the pair is reported
+//       as completed and not crossed with its upstream overlap unconfirmed, never as a pass
+//       (the stand-in's order says nothing of how the service would process them)
+#[tokio::test(flavor = "multi_thread")]
+async fn both_parallel_requests_reach_the_service_before_either_is_answered() {
+    let rig = LiveRig::new().await;
+    rig.mock.hold_response(5);
+    let control = async {
+        let reached = tokio::time::timeout(Duration::from_secs(60), rig.mock.wait_requests(6))
+            .await
+            .is_ok();
+        rig.mock.release();
+        reached
+    };
+    let ((report, sheets), reached) = tokio::join!(rehearse(&rig), control);
+    assert!(
+        reached,
+        "the sixth request did not arrive while the fifth one's answer was held"
+    );
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(
+        report.parallel,
+        Some(providers::provider::claude_agent_sdk::measure::plan::Parallel {
+            completed: true,
+            not_crossed: true,
+            upstream_overlap:
+                providers::provider::claude_agent_sdk::measure::plan::UpstreamOverlap::Unconfirmed,
+        })
+    );
+    let sheet =
+        std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    assert!(sheet.contains(r#""upstream_overlap":"unconfirmed""#));
+}
+
+// Given: one of two runs whose session's retirement cannot confirm the tree gone (its process
+//        table cannot be read), the other's retirement fine, and the session table empty after
+//        both ended
+// When: the harness ends the measurement
+// Then: the retirement result of that run reaches the harness: the measurement is reported as
+//       not confirmed gone, with that run named, in the report and in the sheet, though no
+//       session is left in the table (an empty table is not a confirmation)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retirement_that_cannot_confirm_is_reported_though_the_session_table_is_empty() {
+    use providers::provider::claude_agent_sdk::{
+        ProcSource, ProcStat, live_sessions, retire_with_proc_source_for_tests,
+    };
+    struct Blind;
+    impl ProcSource for Blind {
+        fn pids(&self) -> Result<Vec<u32>, String> {
+            Err("the process table cannot be read".into())
+        }
+        fn stat(&self, _: u32) -> Result<Option<ProcStat>, String> {
+            Err("the process table cannot be read".into())
+        }
+        fn ns_pids(&self, _: u32) -> Result<Option<Vec<u32>>, String> {
+            Err("the process table cannot be read".into())
+        }
+    }
+    let rig = LiveRig::new().await;
+    retire_with_proc_source_for_tests(Some(("stage2-1-B".into(), std::sync::Arc::new(Blind))));
+    let (report, sheets) = rehearse(&rig).await;
+    retire_with_proc_source_for_tests(None);
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(live_sessions(), 0, "the table is empty");
+    assert!(!report.reclaimed, "an empty table is not a confirmation");
+    let sheet =
+        std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    let reclaimed: Vec<Value> = sheet
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["record"] == "reclaimed")
+        .collect();
+    assert_eq!(reclaimed.len(), 1, "{reclaimed:?}");
+    assert_eq!(reclaimed[0]["confirmed"], false);
+    assert_eq!(
+        reclaimed[0]["unconfirmed"],
+        serde_json::json!(["stage2-1-B"])
+    );
+}
+
+// Given: a credential refused once and accepted when the CLI sent the call again, at the first
+//        call and at a follow-up (the stand-in refuses one request by its number and tells the
+//        harness nothing)
+// When: the harness runs through the product client
+// Then: the host observes the refusal from the CLI's own typed notice, ends the whole measurement
+//       at that call although the call succeeded, and nothing arrives after it: the stand-in saw
+//       the refused request and the one that went through, and no more, however long it waits
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_the_cli_recovered_from_ends_the_measurement_and_a_later_success_does_not_undo_it()
+ {
+    for (case, refused_ordinal) in [("the first call", 1), ("a follow-up", 3)] {
+        let rig = LiveRig::new().await;
+        rig.mock.oauth_revoke_message_once(refused_ordinal);
+        let (report, sheets) = rehearse(&rig).await;
+        assert_eq!(
+            report.ending,
+            Ending::Stopped(StopReason::RefusedAndResent),
+            "{case}"
+        );
+        rig.settle().await;
+        // The calls before it, the refused request, and the one the CLI sent again.
+        assert_eq!(rig.mock.requests().len(), refused_ordinal + 1, "{case}");
+        assert_eq!(rig.mock.oauth_stats().unauthorized_messages, 1, "{case}");
+        assert_eq!(report.refusals_confirmed, 1, "{case}");
+        assert_eq!(report.calls.len(), refused_ordinal, "{case}");
+        let sheet =
+            std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+        let results: Vec<Value> = sheet
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|r| r["record"] == "result")
+            .collect();
+        let last = results.last().unwrap();
+        assert_eq!(last["outcome"], "completed", "{case}: the call did succeed");
+        assert_eq!(last["refusal"], "retried_401", "{case}");
+        assert_eq!(
+            last["observed"]["retry_notice"]["error_status"], 401,
+            "{case}"
+        );
+        assert_eq!(rig.mock.refresh_posts(), 1, "{case}");
+    }
+}
+
+// Given: runs the harness would end, of which nothing was ever launched (no slot, no retirement
+//        result, no launch record), a launch refused before any process was spawned, a launch
+//        refused after its child started and whose retirement nobody noted, and a launch that
+//        stopped on a refreshed credential and retired its own tree
+// When: the driver ends them
+// Then: only the last two kinds of evidence confirm: a launch that spawned nothing, and a
+//       retirement that observed the tree gone; an empty table and an unknown run do not
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_confirmed_gone_only_by_a_retirement_or_by_a_launch_that_spawned_nothing() {
+    use providers::provider::claude_agent_sdk::measure::driver::Driver as _;
+    use std::os::unix::fs::PermissionsExt;
+    // No slot and no result: not confirmed.
+    let rig = LiveRig::new().await;
+    let driver = rig.driver();
+    assert_eq!(
+        driver.release(&["run-ghost".to_owned()]).await,
+        vec!["run-ghost".to_owned()],
+        "an empty table is not a confirmation"
+    );
+    // Refused before any process: nothing to confirm.
+    let rig = LiveRig::new().await;
+    std::fs::set_permissions(&rig.profile.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        rig.send("run-before", &first_turn("hello there"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.driver().release(&["run-before".to_owned()]).await,
+        Vec::<String>::new(),
+        "no child was spawned"
+    );
+    // Refused after the child started, with no record of its retirement: not confirmed.
+    let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expected: Some(other),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        rig.send("run-after", &first_turn("hello there"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.driver().release(&["run-after".to_owned()]).await,
+        vec!["run-after".to_owned()],
+        "a child was started and nothing observed its tree gone"
+    );
+}

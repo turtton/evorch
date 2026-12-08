@@ -10,8 +10,8 @@ use event_bus::{
     AgentRunPhase, CompactionEvent, EventBus, EventKind, ProviderEvent, RequestPurpose,
 };
 use providers::provider::claude_agent_sdk::{
-    ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, install_host_services, release_run,
-    run_copy_dir, wait_retired,
+    ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, install_host_services,
+    release_run, run_copy_dir, wait_retired,
 };
 use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
@@ -79,8 +79,10 @@ impl Ingress {
                 account_id: OFFLINE_ACCOUNT_ID.into(),
                 models: vec![MODEL.into()],
                 bundle_dir,
-                upstream_addr: mock.addr,
-                upstream_ca: ca,
+                launch: SdkLaunch::Offline {
+                    addr: mock.addr,
+                    ca,
+                },
             },
             Some(bus),
         );

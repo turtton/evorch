@@ -625,11 +625,12 @@ mod agent_sdk_profiles {
 
     fn backend() -> Option<ProviderBackendConfig> {
         Some(ProviderBackendConfig::AgentSdk {
-            offline_mock: AgentSdkOfflineMock {
+            offline_mock: Some(AgentSdkOfflineMock {
                 bundle: "/nix/store/fixture-bridge".into(),
                 address: "127.0.0.1:9".parse().unwrap(),
                 ca_file: "/nonexistent/ca.pem".into(),
-            },
+            }),
+            live: None,
         })
     }
 

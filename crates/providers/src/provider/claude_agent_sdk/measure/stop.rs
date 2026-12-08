@@ -1,0 +1,546 @@
+//! What stops a measurement. Every rule is a stop for everything that has not been sent: the
+//! measurement has no retry, no wait-and-try-again and no other model. A signal that did not
+//! arrive is "not observed", recorded as such, and is not a reason to go on either way.
+
+use crate::{ProviderError, provider::claude_agent_sdk::SdkSignal};
+
+use super::judge::Reported;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    /// HTTP 429, or the SDK's quota notice reporting a rejection.
+    RateLimited,
+    /// The quota notice says the allowance is nearly used (`allowed_warning`), or a status this
+    /// plan does not know: the measurement does not go on into a window that is closing.
+    QuotaWarning,
+    /// The CLI told of a 401 it then sent the request again after (the credential was refused
+    /// once and the send may have gone through): the refusal is not undone by a later success.
+    RefusedAndResent,
+    /// A refused credential. The CLI sends the refused request again after refreshing the token,
+    /// so up to three requests may have arrived (all refused).
+    Unauthorized,
+    /// Any other failed call: the outcome of the request is not known.
+    Failed(Option<u16>),
+    /// The service said the account is using, or may use, paid overflow.
+    Overage(&'static str),
+    /// The CLI announced that it will send a request again.
+    RetryAnnounced,
+    /// A model other than the planned one was called, or too many to list.
+    UnexpectedModel,
+    /// A model call that is not this step's: the models' totals grew by more than the step used.
+    AuxiliaryInference,
+    /// The answer asks for a tool, or ends in anything but text.
+    UnexpectedToolCall,
+    /// The usage the plan judges by was not fully reported.
+    UsageMissing(Vec<&'static str>),
+    /// The host's usage and the result's disagree.
+    UsageMismatch,
+    /// A signal was lost (a receiver fell behind): nothing can be said of what it carried.
+    SignalLost,
+    /// More output than the limit of the call.
+    OutputOverLimit,
+    /// One call's input reached the stop line, or the total did.
+    InputLine,
+    /// The request is larger than the host input limit: refused before sending.
+    InputBytesOver,
+    /// Time or the count of attempts is used up.
+    BudgetUsed,
+    /// The agreed end of the measurement came while a call was out: the outcome of the call is
+    /// not known and it stays in the denominator.
+    Deadline,
+    /// The sessions of the first pair could not be confirmed gone, so the repeat was not started.
+    NotReclaimed,
+    /// A follow-up read less than its line, or was answered with the other session's marker.
+    CacheFailed,
+    /// The pair could not be judged and may not (or could not) be repeated.
+    Unjudgeable,
+    /// Both the repeat and the first pair were unjudgeable.
+    UnjudgeableTwice,
+}
+
+/// The stop a failed call is.
+pub fn from_error(error: &ProviderError) -> StopReason {
+    match error {
+        ProviderError::RateLimited { .. } | ProviderError::Http { status: 429, .. } => {
+            StopReason::RateLimited
+        }
+        ProviderError::Http { status: 401, .. } => StopReason::Unauthorized,
+        ProviderError::Http { status, .. } => StopReason::Failed(Some(*status)),
+        _ => StopReason::Failed(None),
+    }
+}
+
+/// The stop a signal is, if it is one. `model` is the planned model.
+pub fn from_signal(signal: &SdkSignal, model: &str) -> Option<StopReason> {
+    match signal {
+        SdkSignal::RateLimit {
+            status,
+            is_using_overage,
+            overage_in_use,
+            overage_enabled,
+            overage_status,
+        } => {
+            match status.as_deref() {
+                Some("rejected") => return Some(StopReason::RateLimited),
+                Some("allowed") | None => {}
+                Some(_) => return Some(StopReason::QuotaWarning),
+            }
+            // `is_using_overage: false` is what the CLI says when the service said nothing, so
+            // only a `true` counts; `rejected` overage is what an account without overflow
+            // reports, so only a status that allows it (or one not known) counts.
+            if *is_using_overage == Some(true) {
+                return Some(StopReason::Overage("is_using_overage"));
+            }
+            if *overage_in_use == Some(true) {
+                return Some(StopReason::Overage("overage_in_use"));
+            }
+            if *overage_enabled == Some(true) {
+                return Some(StopReason::Overage("overage_enabled"));
+            }
+            match overage_status.as_deref() {
+                Some("allowed" | "allowed_warning" | "other") => {
+                    Some(StopReason::Overage("overage_status"))
+                }
+                _ => None,
+            }
+        }
+        SdkSignal::ApiRetry {
+            error_status: Some(401),
+            ..
+        } => Some(StopReason::RefusedAndResent),
+        SdkSignal::ApiRetry { .. } => Some(StopReason::RetryAnnounced),
+        SdkSignal::ModelUsage { models } => {
+            let models = models.as_ref()?;
+            let planned = models.iter().all(|entry| entry.model == model);
+            (!planned || models.len() >= MODEL_LIST_LIMIT).then_some(StopReason::UnexpectedModel)
+        }
+        SdkSignal::TurnUsage { .. } => None,
+    }
+}
+
+/// The bridge lists at most this many models of a result; a list that long may be cut.
+const MODEL_LIST_LIMIT: usize = 8;
+
+/// What was observed of a call's signals, typed, for the sheet: a value that arrived (an explicit
+/// `false` or 0 included) is `Some`, one that did not is `None`. `is_using_overage` is `Some` only
+/// when `true`: a `false` of it is what the CLI says when the service said nothing, so it is no
+/// observation of the service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Observed {
+    /// The ordinary window's status, as one of the bridge's closed words.
+    pub quota_status: Option<String>,
+    pub is_using_overage: Option<bool>,
+    pub overage_in_use: Option<bool>,
+    pub overage_enabled: Option<bool>,
+    pub overage_status: Option<String>,
+    /// The CLI's notice that it sends a request again.
+    pub retry_notice: Option<RetryNotice>,
+    /// The models the turn called, with their counts as reported.
+    pub models: Option<Vec<crate::provider::claude_agent_sdk::ModelUsageSeen>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RetryNotice {
+    pub attempt: Option<u64>,
+    pub max_retries: Option<u64>,
+    pub error_status: Option<u64>,
+}
+
+fn keep_true(slot: &mut Option<bool>, value: Option<bool>) {
+    match value {
+        Some(true) => *slot = Some(true),
+        Some(false) if *slot != Some(true) => *slot = Some(false),
+        _ => {}
+    }
+}
+
+/// What the signals of a call showed, whether the call succeeded or failed.
+pub fn observed(signals: &[SdkSignal]) -> Observed {
+    let mut seen = Observed::default();
+    for signal in signals {
+        match signal {
+            SdkSignal::RateLimit {
+                status,
+                is_using_overage,
+                overage_in_use,
+                overage_enabled,
+                overage_status,
+            } => {
+                if status.is_some() {
+                    seen.quota_status.clone_from(status);
+                }
+                if *is_using_overage == Some(true) {
+                    seen.is_using_overage = Some(true);
+                }
+                keep_true(&mut seen.overage_in_use, *overage_in_use);
+                keep_true(&mut seen.overage_enabled, *overage_enabled);
+                if overage_status.is_some() {
+                    seen.overage_status.clone_from(overage_status);
+                }
+            }
+            SdkSignal::ApiRetry {
+                attempt,
+                max_retries,
+                error_status,
+            } => {
+                seen.retry_notice = Some(RetryNotice {
+                    attempt: *attempt,
+                    max_retries: *max_retries,
+                    error_status: *error_status,
+                });
+            }
+            SdkSignal::ModelUsage {
+                models: Some(models),
+            } => seen.models = Some(models.clone()),
+            SdkSignal::ModelUsage { models: None } | SdkSignal::TurnUsage { .. } => {}
+        }
+    }
+    seen
+}
+
+/// The items of a call that did not arrive, as closed words. A value that did not arrive is "not
+/// observed" and never "clear"; `is_using_overage` is listed unless it is `true` because a
+/// `false` is also what the CLI says when the service said nothing. An item is listed whether
+/// the call succeeded or failed.
+pub fn unobserved(signals: &[SdkSignal]) -> Vec<&'static str> {
+    let mut window = false;
+    let (mut using, mut in_use, mut enabled, mut overage_status) = (false, false, false, false);
+    let (mut retry, mut models) = (false, false);
+    for signal in signals {
+        match signal {
+            SdkSignal::RateLimit {
+                status,
+                is_using_overage,
+                overage_in_use,
+                overage_enabled,
+                overage_status: overage,
+            } => {
+                window |= status.is_some();
+                using |= *is_using_overage == Some(true);
+                in_use |= overage_in_use.is_some();
+                enabled |= overage_enabled.is_some();
+                overage_status |= overage.is_some();
+            }
+            SdkSignal::ApiRetry { .. } => retry = true,
+            SdkSignal::ModelUsage { models: Some(_) } => models = true,
+            SdkSignal::ModelUsage { models: None } | SdkSignal::TurnUsage { .. } => {}
+        }
+    }
+    let mut missing = Vec::new();
+    for (seen, name) in [
+        (window, "rate_limit_window"),
+        (using, "is_using_overage"),
+        (in_use, "overage_in_use"),
+        (enabled, "overage_enabled"),
+        (overage_status, "overage_status"),
+        (models, "model_usage"),
+        (retry, "retry_notice"),
+    ] {
+        if !seen {
+            missing.push(name);
+        }
+    }
+    missing
+}
+
+/// The usage of a call as the result reported it.
+pub fn reported_of(signals: &[SdkSignal]) -> Option<Reported> {
+    signals.iter().find_map(|signal| match signal {
+        SdkSignal::TurnUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        } => Some(Reported {
+            input: *input_tokens,
+            output: *output_tokens,
+            read: *cache_read_input_tokens,
+            creation: *cache_creation_input_tokens,
+        }),
+        _ => None,
+    })
+}
+
+/// The total input the planned model's cumulative usage grew by in this call, from the models of
+/// the result and the totals before it. `None` when the result does not carry the counts.
+pub fn model_total(signals: &[SdkSignal], model: &str) -> Option<u64> {
+    signals.iter().find_map(|signal| match signal {
+        SdkSignal::ModelUsage {
+            models: Some(models),
+        } => {
+            let entry = models.iter().find(|entry| entry.model == model)?;
+            entry
+                .input_tokens?
+                .checked_add(entry.cache_read_input_tokens?)?
+                .checked_add(entry.cache_creation_input_tokens?)
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::claude_agent_sdk::ModelUsageSeen;
+
+    const MODEL: &str = "claude-sonnet-4-6";
+
+    fn window(
+        status: &str,
+        using: Option<bool>,
+        in_use: Option<bool>,
+        enabled: Option<bool>,
+        overage: Option<&str>,
+    ) -> SdkSignal {
+        SdkSignal::RateLimit {
+            status: Some(status.into()),
+            is_using_overage: using,
+            overage_in_use: in_use,
+            overage_enabled: enabled,
+            overage_status: overage.map(str::to_owned),
+        }
+    }
+
+    // Given: each overage field alone, set to the value that contradicts "off"
+    // Then: it stops; the CLI's own default (`is_using_overage: false`), an overage that is
+    //       rejected, and fields the service did not report do not
+    #[test]
+    fn only_a_signal_that_contradicts_off_stops_and_a_default_false_does_not() {
+        let stop = |s: SdkSignal| from_signal(&s, MODEL);
+        assert_eq!(stop(window("allowed", Some(false), None, None, None)), None);
+        assert_eq!(stop(window("allowed", None, None, None, None)), None);
+        assert_eq!(
+            stop(window(
+                "allowed",
+                Some(false),
+                Some(false),
+                Some(false),
+                Some("rejected")
+            )),
+            None
+        );
+        assert!(stop(window("allowed", Some(true), None, None, None)).is_some());
+        assert!(stop(window("allowed", None, Some(true), None, None)).is_some());
+        assert!(stop(window("allowed", None, None, Some(true), None)).is_some());
+        for word in ["allowed", "allowed_warning", "other"] {
+            assert!(
+                stop(window("allowed", None, None, None, Some(word))).is_some(),
+                "{word}"
+            );
+        }
+        assert_eq!(
+            stop(window("rejected", None, None, None, None)),
+            Some(StopReason::RateLimited)
+        );
+    }
+
+    // Given: the quota notice of the ordinary window alone (no overage field at all)
+    // Then: `allowed_warning` and a status that is not known stop; `allowed` does not
+    #[test]
+    fn a_quota_warning_alone_stops() {
+        let stop = |status: &str| from_signal(&window(status, None, None, None, None), MODEL);
+        assert_eq!(stop("allowed"), None);
+        assert_eq!(stop("allowed_warning"), Some(StopReason::QuotaWarning));
+        assert_eq!(stop("something_new"), Some(StopReason::QuotaWarning));
+        assert_eq!(stop("rejected"), Some(StopReason::RateLimited));
+    }
+
+    // Given: signals of a call, with and without each item
+    // Then: what did not arrive is listed, a CLI-default `false` does not count as observed
+    #[test]
+    fn what_did_not_arrive_is_listed_and_a_default_false_is_not_an_observation() {
+        let all = [
+            "rate_limit_window",
+            "is_using_overage",
+            "overage_in_use",
+            "overage_enabled",
+            "overage_status",
+            "model_usage",
+            "retry_notice",
+        ];
+        assert_eq!(unobserved(&[]), all);
+        // Only the ordinary window and a default `false`.
+        let plain = unobserved(&[window("allowed", Some(false), None, None, None)]);
+        assert_eq!(
+            plain,
+            [
+                "is_using_overage",
+                "overage_in_use",
+                "overage_enabled",
+                "overage_status",
+                "model_usage",
+                "retry_notice"
+            ]
+        );
+        let full = unobserved(&[
+            window(
+                "allowed",
+                Some(true),
+                Some(false),
+                Some(false),
+                Some("rejected"),
+            ),
+            SdkSignal::ModelUsage {
+                models: Some(vec![]),
+            },
+            SdkSignal::ApiRetry {
+                attempt: None,
+                max_retries: None,
+                error_status: None,
+            },
+        ]);
+        assert!(full.is_empty(), "{full:?}");
+    }
+
+    // Given: a 401 the CLI told of, and another retry notice
+    // Then: the 401 is its own stop (a refusal that a later success does not undo)
+    #[test]
+    fn a_retried_401_is_a_refusal_and_another_retry_notice_is_not() {
+        let retry = |status| SdkSignal::ApiRetry {
+            attempt: Some(0),
+            max_retries: Some(0),
+            error_status: status,
+        };
+        assert_eq!(
+            from_signal(&retry(Some(401)), MODEL),
+            Some(StopReason::RefusedAndResent)
+        );
+        assert_eq!(
+            from_signal(&retry(Some(529)), MODEL),
+            Some(StopReason::RetryAnnounced)
+        );
+        assert_eq!(
+            from_signal(&retry(None), MODEL),
+            Some(StopReason::RetryAnnounced)
+        );
+    }
+
+    // Given: signals with explicit false values, a CLI default false, a retry notice and models
+    // Then: the observed values keep an explicit false and 0, drop the CLI's default false, and
+    //       leave a field that did not arrive empty
+    #[test]
+    fn observed_values_keep_an_explicit_false_and_leave_the_missing_empty() {
+        let seen = observed(&[
+            window(
+                "allowed_warning",
+                Some(false),
+                Some(false),
+                None,
+                Some("rejected"),
+            ),
+            SdkSignal::ApiRetry {
+                attempt: Some(1),
+                max_retries: Some(2),
+                error_status: Some(529),
+            },
+            SdkSignal::ModelUsage {
+                models: Some(vec![ModelUsageSeen {
+                    model: MODEL.into(),
+                    input_tokens: Some(0),
+                    output_tokens: Some(3),
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: Some(0),
+                }]),
+            },
+        ]);
+        assert_eq!(seen.quota_status.as_deref(), Some("allowed_warning"));
+        assert_eq!(
+            seen.is_using_overage, None,
+            "a CLI default false is no observation"
+        );
+        assert_eq!(seen.overage_in_use, Some(false));
+        assert_eq!(seen.overage_enabled, None);
+        assert_eq!(seen.overage_status.as_deref(), Some("rejected"));
+        assert_eq!(seen.retry_notice.as_ref().unwrap().error_status, Some(529));
+        let models = seen.models.unwrap();
+        assert_eq!(models[0].input_tokens, Some(0));
+        assert_eq!(models[0].cache_read_input_tokens, None);
+        assert_eq!(observed(&[]), Observed::default());
+        // A true is kept over a later false.
+        let both = observed(&[
+            window("allowed", None, Some(true), None, None),
+            window("allowed", None, Some(false), None, None),
+        ]);
+        assert_eq!(both.overage_in_use, Some(true));
+    }
+
+    #[test]
+    fn a_retry_notice_and_an_unplanned_model_stop() {
+        assert_eq!(
+            from_signal(
+                &SdkSignal::ApiRetry {
+                    attempt: None,
+                    max_retries: None,
+                    error_status: None
+                },
+                MODEL
+            ),
+            Some(StopReason::RetryAnnounced)
+        );
+        let seen = |name: &str| ModelUsageSeen {
+            model: name.into(),
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(0),
+        };
+        let usage = |models: Vec<ModelUsageSeen>| {
+            from_signal(
+                &SdkSignal::ModelUsage {
+                    models: Some(models),
+                },
+                MODEL,
+            )
+        };
+        assert_eq!(usage(vec![seen(MODEL)]), None);
+        assert_eq!(
+            usage(vec![seen(MODEL), seen("claude-haiku")]),
+            Some(StopReason::UnexpectedModel)
+        );
+        assert_eq!(
+            usage(vec![seen("claude-haiku")]),
+            Some(StopReason::UnexpectedModel)
+        );
+        assert_eq!(
+            usage((0..8).map(|_| seen(MODEL)).collect()),
+            Some(StopReason::UnexpectedModel)
+        );
+        assert_eq!(
+            from_signal(&SdkSignal::ModelUsage { models: None }, MODEL),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_call_is_a_stop_with_its_kind() {
+        assert_eq!(
+            from_error(&ProviderError::RateLimited { retry_after: None }),
+            StopReason::RateLimited
+        );
+        assert_eq!(
+            from_error(&ProviderError::Http {
+                status: 429,
+                body: String::new()
+            }),
+            StopReason::RateLimited
+        );
+        assert_eq!(
+            from_error(&ProviderError::Http {
+                status: 401,
+                body: String::new()
+            }),
+            StopReason::Unauthorized
+        );
+        assert_eq!(
+            from_error(&ProviderError::Http {
+                status: 529,
+                body: String::new()
+            }),
+            StopReason::Failed(Some(529))
+        );
+        assert_eq!(
+            from_error(&ProviderError::Timeout),
+            StopReason::Failed(None)
+        );
+    }
+}

@@ -76,6 +76,9 @@ CACHE_CONTRACT_FILTER='
       | (binary(=codex_web_search) & test(hosted_search_does_not_replace_the_chat_cache_baseline))))
   | (package(=eval) & binary(=structured_retry_cache))
   | (package(=providers) & binary(=claude_agent_sdk_profile))
+  | (package(=providers) & binary(=claude_agent_sdk_stage2))
+  | (package(=providers) & binary(=claude_agent_sdk_diagnostics))
+  | (package(=providers) & kind(lib) & (test(provider::claude_agent_sdk::measure::) | test(provider::claude_agent_sdk::signals::)))
   | (package(=routing) & binary(=claude_identity))
   | (package(=runtime) & (
       binary(=cache_preservation_e2e)

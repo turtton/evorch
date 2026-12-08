@@ -333,20 +333,55 @@ fn build_agent_sdk(
             reason: "backend can only be set on an anthropic-subscription profile".into(),
         });
     }
-    let config::ProviderBackendConfig::AgentSdk { offline_mock } = backend else {
+    let config::ProviderBackendConfig::AgentSdk { offline_mock, live } = backend else {
         return Err(RoutingError::InvalidProfile {
             reason: "only agent-sdk is built here; native has no backend selection".into(),
         });
     };
     #[cfg(target_os = "linux")]
     {
-        let settings = providers::provider::claude_agent_sdk::SdkSettings {
+        use providers::provider::claude_agent_sdk::{
+            AccountId, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
+        };
+        // Exactly one of the two launch configurations; the configuration check refuses
+        // anything else at load, and this refuses it again for a profile built by hand.
+        let (bundle_dir, launch, account_id) = match (offline_mock, live) {
+            (Some(mock), None) => (
+                mock.bundle.clone(),
+                SdkLaunch::Offline {
+                    addr: mock.address,
+                    ca: mock.ca_file.clone(),
+                },
+                OFFLINE_ACCOUNT_ID.to_owned(),
+            ),
+            (None, Some(live)) => {
+                let expected = AccountId::parse(&live.expected_account).ok_or_else(|| {
+                    RoutingError::InvalidProfile {
+                        reason: "live.expected_account is not an account digest".into(),
+                    }
+                })?;
+                (
+                    live.bundle.clone(),
+                    SdkLaunch::Live {
+                        store: live.store.clone(),
+                        expected: expected.clone(),
+                    },
+                    expected.as_str().to_owned(),
+                )
+            }
+            _ => {
+                return Err(RoutingError::InvalidProfile {
+                    reason: "the agent-sdk backend takes exactly one of offline_mock and live"
+                        .into(),
+                });
+            }
+        };
+        let settings = SdkSettings {
             profile: profile.name.clone(),
-            account_id: providers::provider::claude_agent_sdk::OFFLINE_ACCOUNT_ID.to_owned(),
+            account_id,
             models: profile.models.clone(),
-            bundle_dir: offline_mock.bundle.clone(),
-            upstream_addr: offline_mock.address,
-            upstream_ca: offline_mock.ca_file.clone(),
+            bundle_dir,
+            launch,
         };
         Ok(Box::new(
             providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus),
@@ -354,7 +389,7 @@ fn build_agent_sdk(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (offline_mock, event_bus);
+        let _ = (offline_mock, live, event_bus);
         Err(RoutingError::InvalidProfile {
             reason: "the agent-sdk backend needs Linux".into(),
         })

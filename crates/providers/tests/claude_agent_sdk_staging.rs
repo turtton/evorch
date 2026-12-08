@@ -33,8 +33,9 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, LinuxProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkSettings,
-        install_host_services, live_sessions, release_run, run_copy_dir, suspend_all, wait_retired,
+        ClaudeAgentSdkClient, LinuxProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch,
+        SdkSettings, install_host_services, live_sessions, release_run, run_copy_dir, suspend_all,
+        wait_retired,
     },
 };
 use sandbox::SpawnLedger;
@@ -73,8 +74,10 @@ impl Rig {
             account_id: OFFLINE_ACCOUNT_ID.into(),
             models: vec![MODEL.into()],
             bundle_dir,
-            upstream_addr: mock.addr,
-            upstream_ca: ca,
+            launch: SdkLaunch::Offline {
+                addr: mock.addr,
+                ca,
+            },
         };
         let client = ClaudeAgentSdkClient::new(settings.clone(), None);
         Self {

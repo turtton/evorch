@@ -457,6 +457,30 @@
       },
       "additionalProperties": false
     },
+    "AgentSdkLive": {
+      "description": "Claude Agent SDK を専用 profile の公式 account で動かす指定 (ADR 0048 段階 2)。\n\n新規 run はここで選んだ account に束縛され、再開する run は保存された binding の\naccount にも一致しなければならない。現在の資格情報から期待値を作り直すことはない。",
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "description": "固定済みの bridge bundle (Nix store の出力ディレクトリ)。",
+          "type": "string"
+        },
+        "expected_account": {
+          "description": "本人が選んだ account の識別子 (`acct-` と 32 桁の 16 進数)。account と organization の\nUUID から作った digest で、メールや UUID そのものではない。",
+          "type": "string"
+        },
+        "store": {
+          "description": "専用 profile の credential store (1 directory = 1 account)。絶対パス。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bundle",
+        "store",
+        "expected_account"
+      ]
+    },
     "AgentSdkOfflineMock": {
       "description": "Claude Agent SDK を offline の mock に向ける指定。",
       "type": "object",
@@ -1954,11 +1978,28 @@
           ]
         },
         {
-          "description": "常駐する Claude Agent SDK。offline の mock 指定が必須。",
+          "description": "常駐する Claude Agent SDK。`offline_mock` と `live` のちょうど一方が必須。",
           "type": "object",
           "properties": {
+            "live": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSdkLive"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "offline_mock": {
-              "$ref": "#/$defs/AgentSdkOfflineMock"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSdkOfflineMock"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "type": {
               "type": "string",
@@ -1967,8 +2008,7 @@
           },
           "additionalProperties": false,
           "required": [
-            "type",
-            "offline_mock"
+            "type"
           ]
         }
       ]

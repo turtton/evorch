@@ -335,3 +335,59 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 | `live-test-endpoints` が製品 build に無い | `scripts/check-live-endpoints-absent.sh`（CI） | 同 script の `--self-test` |
 
 未許可宛先・直接接続・中継欠落は 1A-ii の隔離（`Isolation`：`lo` のみ・直接接続は `ENETUNREACH`、bridge の起動時 self-check）と relay の exact 照合を live でも同じ経路で使う（`an_expired_profile…` が `isolation` を再確認）。
+
+# 段階 2 準備 PR：live 構成の製品配線と測定 harness（offline、実 account なし）
+
+実接続・ログインはしない。live 開始条件 6 項目のうち、この PR が満たすのは 1（受入後）だけ。
+
+## 決定（本人回答 `question-b0b48d7dd6554d6b6fd3b916ae4e0fc8-0/-1/-2` はいずれも A、lead の解釈 `question-1b59c83ba9e2b4030df98c7717ca9c43-0`）
+
+- Extra Usage は K11 許可時に本人が契約画面で off を確認する。プログラムからの確認通信・probe・追加 GET・製品 env の緩和はしない（上の「限界／本人決定」の `question-8619ed…-0` の「ready まで起動して実在を確認する」手順は、この決定で置き換わる。起動時の `Some(false)` 以外の拒否は残す）。
+- 事前 token 計数はしない。cache の判定は固定 fixture と各 call の実 usage だけで行う（`measure/judge.rs`）。
+- W0 は固定 fixture の確認だけ。`crates/providers/tests/claude_agent_sdk_profile.rs::the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_markers_and_metadata` が、A1/B1 の wire 本文の差が billing header・識別子の並び順・`metadata.user_id` だけであること、instructions・tools・reminder が同一であること、A2/B2 の最初の message が A1/B1 のままであること、`cache_control` の位置が製品のままであることを確認する。
+
+## 内部再送の抑止（K11：1 許可 = 1 上流試行）
+
+bridge が CLI に渡す env（`bridge.mjs::NO_INTERNAL_RETRY_ENV`）：`CLAUDE_CODE_MAX_RETRIES=0`、`CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`、`CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES=0`、`CLAUDE_CODE_NO_MODEL_FALLBACK=1`、`CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1`、`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`、`CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1`。
+
+| 応答（製品 client・live 構成・mock） | 上流到着 | 試験 |
+|---|---|---|
+| 429、500、529、400、応答前の切断、stream 途中の切断 | 1（待機 6 秒後も 1） | `claude_agent_sdk_stage2` の `a_429_is_not_sent_again` ほか 5 件 |
+| tool 呼出しの応答 | 1（ToolResult を含む要求なし、host に batch が渡る） | `a_tool_call_is_handed_to_the_host_and_nothing_more_is_sent` |
+| 認証拒否（401）が全回続く対照 | **3**（この対照では 3 件すべてが拒否され、token 更新 1 回、session は止まる。mock の到着数で境界ちょうど 3。実サービスでの到着数は host から見えない） | `a_refused_credential_costs_at_most_three_refused_arrivals`、`a_refused_credential_through_the_product_client_ends_the_measurement_and_its_resends_are_counted_apart`、`a_refusal_of_both_parallel_sides_costs_at_most_six_refused_arrivals_and_ends_it` |
+| 認証拒否（401）を CLI が回復する対照（初回だけ 401、refresh 後は成功） | 2（拒否 1＋成功 1。host は CLI の型付きの通知 `api_retry`（`error_status` 401）で拒否を観測し、成功しても測定全体を止める） | `a_refusal_the_cli_recovered_from_ends_the_measurement_and_a_later_success_does_not_undo_it`、`rehearsal::a_refusal_the_cli_recovered_from_still_ends_everything` |
+
+実測した既定 env では 5xx/529 が 60 秒に 7 件以上再送され、`MAX_RETRIES=0` だけでは切断が非 stream の再送を起こした（これが 7 変数を揃える理由）。
+
+**既知の限界：401 は env で止められない。** CLI は 401 を受けると token を 1 回 refresh し（`platform.claude.com` への POST 1 件、profile の再取得）、同じ要求を最大 2 回再送する。全回拒否した offline の対照では、到着はすべて拒否され推論にならず、1 許可につき上流の `/v1/messages` 到着は 3 件だった（回復する 401 では、拒否 1 件のあと成功する）。**数え方（lead の判断 `question-db5c1ccb10e302b19dfe1f3fa41240ca-0` の案 A。本人の承認は K11 の依頼で得る予定で、まだ得ていない）：** 上限の 6 件（native 比較を含めて 10 件）は「サービスが処理した推論の試行」で、送信前の予約は 1 送信につき 1 件（並列は 2 件）。401 で拒否されて届いた CLI の再送は推論の試行ではなく、別に記録する。記録するのは次の 3 つで、混ぜない：①host が確認した拒否（`refusals_confirmed`：呼出しが 401 で失敗したか、CLI が 401 を通知して再送した）、②実際の到着数（host からは見えない。個票の `arrivals_observed` は常に null で、数えられるのは mock 側だけ）、③pinned 構成で見込まれる再送の最大（`resends_max_expected`、拒否 1 件につき 2。実績ではない）。401 が 1 回でも確認できたら（最終の失敗でも、CLI が再送して成功した場合でも）測定全体を止め、成功しても解除しない。以後は並列・native を含めて新しい送信も新しい試行もない。並列の片方が 401 でも、もう片方が送信済みなら分母に残る。401 で届く上限（pinned 構成の見込みの最大）は、直列の 1 送信で 3 件（初回 1＋再送 2）、並列の両側で 6 件（再送は 4）。`REFUSED_CREDENTIAL_RESENDS` = 2、`MAX_REFUSED_ARRIVALS` = 6。K11 の依頼文の見込み欄・件数欄に、この数え方を本人の承認事項として書く。
+
+## 停止信号（bridge → host → harness）
+
+protocol 9。`signals.mjs` が、`rate_limit_event` の `isUsingOverage`・`overageInUse`・`overageEnabled`・`overageStatus`、`system/api_retry` の件数、`result.usage` の各 count、`result.modelUsage` のモデル別 count を、bool・閉じた語・数値だけにして送る（自由文・SDK message 全体は渡さない）。値が来なかった項目は `null`（未観測）で、false や 0 にしない。`subscribe_signals()` で受ける。
+
+- **CLI は overage の header が無くても `isUsingOverage: false` を出す**（`a_service_that_reports_no_overage_leaves_the_fields_but_the_cli_default_unobserved`）。この false は off の証拠ではないので、harness は `true`、`overage_in_use`/`overage_enabled` の true、`allowed`・`allowed_warning`・未知の `overage_status` を停止とし、false と `rejected` では止まらない。
+- 製品の env では CLI は再送しないので `api_retry` は出ない。受信すれば停止（`measure/stop.rs`）。frame の変換は JS（`test/signals.test.mjs`）と Rust（`signals.rs` の試験）で確認する。live では「来なかった」は「無かった」ではない。
+
+## 全上流要求の棚卸し（offline mock、製品 client、live 構成）
+
+| 構成 | 要求（method host path） | 件数 |
+|---|---|---|
+| SDK 起動 1 回（fresh 認証） | `GET api.anthropic.com /api/oauth/profile` | 1 |
+| SDK の 1 turn | `POST api.anthropic.com /v1/messages` | 1 |
+| SDK の起動（期限切れ認証。K11 では fresh が前提で、refresh が要れば停止） | profile 3、`POST platform.claude.com /v1/oauth/token` 1、turn ごとの messages | 3 / 1 / turn |
+| 組織 settings・policy limits・その他の非必須通信 | 製品 env（`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`）では**要求されない**ので、応答（本文あり・`{}`・404）に依らず 0 | 0 |
+| native（fresh 認証） | `POST /v1/messages` | 1 / turn |
+| 401 | 上記 | messages 最大 3 |
+
+試験：`the_requests_of_a_start_and_of_each_turn_are_all_accounted_for`、`an_expired_credential_adds_exactly_one_token_refresh`、routing の `the_native_client_sends_one_messages_request_per_turn_and_nothing_else`。live で数えられるのは宛先（`api.anthropic.com:443`・`platform.claude.com:443`）と推論試行数で、全 HTTP 件数は TLS を復号しないので数えられない。
+
+## 測定 harness（`measure/`、`examples/sdk_stage2_measure.rs`）
+
+`Start`（K11 の question ID・store・期待 account・Extra Usage off の確認・sheet の場所・窓）が揃わなければ何も起動しない。実行は example だけで、CI では build されるだけで走らない。事前予約（件数・時間・入力 bytes・出力 tokens、並列は 2 件同時。入力 bytes は送信前の上限で、入力 token の事前計数はなく、24,576 tokens/call とその 6（native 込み 10）件分は実 usage が分かってからの事後の停止線）、送信の前後の追記（本人領域の private directory、store・transcript・tmp の外、既存ならば拒否）、判定（`judge.rs`：T_A = T_B、S ≠ 0、S・R_A が各 `T − 32` 未満、A2・B2 が各 `T − 32` 以上かつ自分の識別子）、やり直し 1 回（K11 に含まれ、SDK 4 件分と時間が残るとき。やり直しの前に旧組を run 単位で終了し、各 run の退役の結果（session の process tree を消滅まで確認した `Retired`、確認できなかった `RetireError`）を呼出し元まで受け取る。session の表が空であることは確認ではない。片方でも未確認なら新しい組を起動せず、作業領域も残す。終了時も全 session について同じ結果を受け取ってから作業領域を消す。確認できなければ「未確認」と報告する）を持つ。窓（20 分）は最初の公式接続（今回のための login を含む）から数え（`Start.began_at`、example の `window_began_unix_secs`）、起動・送信・待機のどれも期限を越えない。越えた呼出しは成否不明で分母に残る。並列は、host の送信と受信の時刻（host の待ち時間を含む「host 区間」）を sheet に残すが、合格判定には使わない。並列の個票は「完了」「非混線」「上流の重なり」を分け、上流の重なり（サービスが 2 件を同時に処理したか）は、送ったが裏付けとなる観測がないので常に「未確認」（送っていなければ「未測定」）。製品経路の mock 試験で確かめるのは、先着側の応答を保留しても他方の要求が mock に届くこと（host が両方を送ること）だけで、実サービスの処理は言えない。**したがって live の並列は「完了 2/2・非混線・上流の重なり未確認」としか書けず、PR3 条件の「並列 2/2」をそのまま満たすとは言えない（条件の扱いは測定前に本人へ戻す事項）。** 信号は成否にかかわらず、観測した型付きの値（明示的な false／0 は値、届かなかった項目は null、CLI が補う `is_using_overage: false` は値に数えない）と未観測の項目を別々に記録し、CLI が補う `is_using_overage: false` は観測に数えない。通常枠の `allowed_warning`（未知の status を含む）も単独で停止する。測定の起動は `SdkLaunch::LiveMeasured`（資格情報が起動中に更新されたら、入力を渡す前に停止し、製品の 1 回の再起動はしない）。
+**native 比較はこの PR では配線していない。** example は native を含む start file を拒否する。native 比較を許可する場合は、別の PR で native の driver を配線して予行することが先に要る（harness の native 分岐は rehearsal で検証済みで、停止後に native への到着が 0 であることを各停止で確認している）。TTFT の判定は、測定前に決めた扱い（同条件の既存値／免除／PR3 保留）に従う。
+
+試験（`measure/rehearsal.rs`、製品 client を通すもの `claude_agent_sdk_stage2` の harness 系）：総入力不一致・`S=0`・等号で follow-up 0、1 token 不足・429・成否不明・混線で以後 0（やり直しを含む）、2 回目の判定不能で終了、byte 超過・usage 欠落・入力線で送信 0、停止後に native 0（native を許可して driver を渡した状態の 4 通りを含む）、並列で送信済みの片側が分母に残る、sheet の前後追記と、書けなければ送らない、期限での打切り、やり直し前の旧組の回収、並列の重なり、未観測の項目別記録。
+
+## 製品経路の診断（R3-DIAG-6）
+
+`claude_agent_sdk_diagnostics`（stand-in の CLI・bridge で identifying な値を実 stderr に出し、製品 client から送る。pipe の両方向の生 bytes を tee で残し、run 領域を全件走査）。offline を陽性対照に、live では error 表示・ログ・応答・mock に届いた要求（ToolResult を含む）・run 領域・pipe 両方向のどこにも値がない。CLI の transcript 副本に service の error 本文が残る件は既知の限界として別に出す（host が表示・保持する場所ではない）。**未検査：** 診断の `shown` は試験内で provider の応答・エラーを文字列にしたもので、実際の lead/user の表示や保存済みの host 履歴を読み戻したものではない（それらは runtime・UI の経路にあり、この PR の範囲では合成 marker で点検していない）。漏えいを確認したものではなく、確認していない箇所として残す。

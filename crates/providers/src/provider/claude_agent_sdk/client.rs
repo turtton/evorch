@@ -20,6 +20,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
 use super::{
+    auth::{AccountId, LiveProfile},
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, Queued, WindowSeen},
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
@@ -29,6 +30,7 @@ use super::{
     session::{
         BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, ProcSource, Retired,
     },
+    signals,
     store::{self, RunDir},
 };
 use crate::{
@@ -44,8 +46,25 @@ const PROTOCOL_LABEL: &str = "claude-agent-sdk";
 /// The account every offline launch runs as: the dummy credential of the loopback mock.
 pub const OFFLINE_ACCOUNT_ID: &str = "offline-dummy";
 
-/// What a profile selects: which bundle runs, and the offline upstream it talks to.
-/// Neither names a real service: the upstream must be a loopback address.
+/// How a profile's sessions authenticate and where they may go. Exactly one of the two; there is
+/// no value that is both, and neither carries a destination other than the official ones (live)
+/// or a loopback mock (offline).
+#[derive(Debug, Clone)]
+pub enum SdkLaunch {
+    /// The dummy credential and the loopback mock upstream. The upstream must be a loopback
+    /// address.
+    Offline { addr: SocketAddr, ca: PathBuf },
+    /// The dedicated profile's credential store and the official destinations. The run is
+    /// bound to `expected`: the account the user chose for a new run (a resumed run is
+    /// judged against its saved binding too). It is never taken from the current credential.
+    Live { store: PathBuf, expected: AccountId },
+    /// As [`Self::Live`] for the measurement of stage 2 (a person starts it; no configuration
+    /// reaches it): a credential that had to be refreshed while a session started ends the
+    /// launch before any input is handed over, where the product starts it once more.
+    LiveMeasured { store: PathBuf, expected: AccountId },
+}
+
+/// What a profile selects: which bundle runs, and how its sessions authenticate.
 #[derive(Debug, Clone)]
 pub struct SdkSettings {
     pub profile: String,
@@ -54,8 +73,7 @@ pub struct SdkSettings {
     pub account_id: String,
     pub models: Vec<String>,
     pub bundle_dir: PathBuf,
-    pub upstream_addr: SocketAddr,
-    pub upstream_ca: PathBuf,
+    pub launch: SdkLaunch,
 }
 
 pub struct ClaudeAgentSdkClient {
@@ -73,15 +91,10 @@ impl ClaudeAgentSdkClient {
         }
     }
 
-    fn open_bundle(&self) -> Result<(BridgeBundle, LoopbackUpstream), ProviderError> {
+    fn open_bundle(&self) -> Result<(BridgeBundle, LaunchTarget), ProviderError> {
         let bundle = open_pinned_bundle(&self.settings.bundle_dir)
             .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
-        let upstream = LoopbackUpstream::new(
-            self.settings.upstream_addr,
-            self.settings.upstream_ca.clone(),
-        )
-        .map_err(|error| unavailable(error.to_string()))?;
-        Ok((bundle, upstream))
+        Ok((bundle, launch_target(&self.settings)?))
     }
 
     fn validate(request: &ChatRequest) -> Result<(String, Generation), ProviderError> {
@@ -607,7 +620,12 @@ fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
 /// Opens the bundle the core trusts and checks that its Claude Code is the build the
 /// generation-limit tables describe. Nothing is started before both hold.
 fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
-    let bundle = BridgeBundle::open_trusted(dir).map_err(|error| error.to_string())?;
+    let bundle = if super::bundles_outside_the_store_allowed() {
+        BridgeBundle::open(dir)
+    } else {
+        BridgeBundle::open_trusted(dir)
+    }
+    .map_err(|error| error.to_string())?;
     limits::ensure_table_matches(bundle.claude_code_version())?;
     Ok(bundle)
 }
@@ -1086,7 +1104,10 @@ async fn run_step(
     let session_id = session.identity.session_id.clone();
     let done = match pump(
         session.bridge(),
-        &session_id,
+        PumpFor {
+            run_id: &step.run_id,
+            session_id: &session_id,
+        },
         outstanding,
         awaiting_input,
         &mut images,
@@ -1815,7 +1836,38 @@ enum Stopped {
 struct Launchable {
     host: hub::HostServices,
     bundle: BridgeBundle,
-    upstream: LoopbackUpstream,
+    target: LaunchTarget,
+}
+
+/// The authentication and destinations of one launch, checked but not yet used.
+enum LaunchTarget {
+    Offline(LoopbackUpstream),
+    Live(LiveProfile),
+}
+
+fn launch_target(settings: &SdkSettings) -> Result<LaunchTarget, ProviderError> {
+    match &settings.launch {
+        SdkLaunch::Offline { addr, ca } => LoopbackUpstream::new(*addr, ca.clone())
+            .map(LaunchTarget::Offline)
+            .map_err(|error| unavailable(error.to_string())),
+        SdkLaunch::Live { store, expected } | SdkLaunch::LiveMeasured { store, expected } => {
+            if !store.is_absolute() {
+                return Err(unavailable(
+                    "the credential store of a live launch must be an absolute path",
+                ));
+            }
+            if expected.as_str() != settings.account_id {
+                return Err(unavailable(
+                    "the account a live launch is bound to is not the profile's account",
+                ));
+            }
+            let mut profile = LiveProfile::new(store.clone(), expected.clone());
+            if matches!(settings.launch, SdkLaunch::LiveMeasured { .. }) {
+                profile = profile.stopping_on_refresh();
+            }
+            Ok(LaunchTarget::Live(super::redirect_for_tests(profile)))
+        }
+    }
 }
 
 fn preflight(step: &Step) -> Result<Launchable, ProviderError> {
@@ -1824,15 +1876,11 @@ fn preflight(step: &Step) -> Result<Launchable, ProviderError> {
     })?;
     let bundle = open_pinned_bundle(&step.settings.bundle_dir)
         .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
-    let upstream = LoopbackUpstream::new(
-        step.settings.upstream_addr,
-        step.settings.upstream_ca.clone(),
-    )
-    .map_err(|error| unavailable(error.to_string()))?;
+    let target = launch_target(&step.settings)?;
     Ok(Launchable {
         host,
         bundle,
-        upstream,
+        target,
     })
 }
 
@@ -2578,7 +2626,7 @@ async fn launch_session(
     let Launchable {
         host,
         bundle,
-        upstream,
+        target,
     } = launchable;
     let own_dir = host.run_dir(&step.run_id);
     let mut run_dir = own_dir.clone();
@@ -2631,15 +2679,29 @@ async fn launch_session(
     })?;
     let work = WorkDir(scratch.clone());
     let versions = store::Versions::of(&bundle);
-    let mut config = BridgeConfig::offline(
-        bundle,
-        scratch,
-        step.model.clone(),
-        step.system.clone(),
-        catalog,
-        host.ledger,
-        upstream,
-    );
+    // What a launch spawned is read off the core's ledger, which registers every child: a
+    // launch that spawned nothing is one whose end needs no process confirmed gone.
+    let ledger = host.ledger.clone();
+    let mut config = match target {
+        LaunchTarget::Offline(upstream) => BridgeConfig::offline(
+            bundle,
+            scratch,
+            step.model.clone(),
+            step.system.clone(),
+            catalog,
+            host.ledger,
+            upstream,
+        ),
+        LaunchTarget::Live(profile) => BridgeConfig::live(
+            bundle,
+            scratch,
+            step.model.clone(),
+            step.system.clone(),
+            catalog,
+            host.ledger,
+            profile,
+        ),
+    };
     config.max_output_tokens = step.generation.max_output_tokens;
     config.effort = step.generation.effort.clone();
     config.session_id = session_id.clone();
@@ -2652,7 +2714,17 @@ async fn launch_session(
         }
     );
     config.config_dir = Some(run_dir.config_dir());
-    let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
+    config.run_id = step.run_id.clone();
+    let registered_before = ledger.child_stats().registered;
+    let started = BridgeSession::start(config).await;
+    hub::note_launch(
+        &step.run_id,
+        ledger
+            .child_stats()
+            .registered
+            .saturating_sub(registered_before),
+    );
+    let bridge = started.map_err(bridge_error)?;
     discard.started();
     let mut session = RunSession::new(
         bridge,
@@ -2728,15 +2800,23 @@ struct Done {
 
 /// Reads frames until the host has what it asked for: the finished assistant
 /// message of a tool batch, or of a turn once the SDK reported the turn over.
+/// Whose turn a pump serves: the run (what its signals are told for) and the SDK session the host
+/// recorded for it (what the bridge must report).
+struct PumpFor<'a> {
+    run_id: &'a str,
+    session_id: &'a str,
+}
+
 async fn pump(
     bridge: &mut BridgeSession,
-    session_id: &str,
+    whose: PumpFor<'_>,
     mut outstanding: Vec<HostResult>,
     mut awaiting_input: Option<String>,
     images: &mut ImageWatch,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, StepFailure> {
+    let PumpFor { run_id, session_id } = whose;
     let mut finished: Option<convert::Step> = None;
     let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
@@ -2744,7 +2824,10 @@ async fn pump(
     // A refusal is confirmed only while it has not.
     let mut output_seen = false;
     loop {
-        match bridge.next_frame().await.map_err(bridge_error)? {
+        let frame = bridge.next_frame().await.map_err(bridge_error)?;
+        // What the harness stops on: told before the frame is acted on, whatever it leads to.
+        signals::observe(run_id, &frame);
+        match frame {
             BridgeFrame::StreamEvent { event, .. } => {
                 output_seen = true;
                 for delta in convert::deltas(&event) {
@@ -2857,6 +2940,7 @@ async fn pump(
                     resets_at,
                 });
             }
+            BridgeFrame::ApiRetry { .. } => {}
             BridgeFrame::InputConsumed { input_id } => {
                 if awaiting_input.as_deref() != Some(input_id.as_str()) {
                     return Err(unavailable(format!(
@@ -3071,8 +3155,10 @@ mod tests {
                 account_id: OFFLINE_ACCOUNT_ID.into(),
                 models: vec!["claude-test".into()],
                 bundle_dir: "/nix/store/absent-bridge".into(),
-                upstream_addr: "127.0.0.1:9".parse().unwrap(),
-                upstream_ca: "/ca.pem".into(),
+                launch: SdkLaunch::Offline {
+                    addr: "127.0.0.1:9".parse().unwrap(),
+                    ca: "/ca.pem".into(),
+                },
             },
             None,
         )

@@ -83,6 +83,136 @@ static HOST: RwLock<Option<HostServices>> = RwLock::new(None);
 static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 /// Sessions being stopped and swept on their drop task, with the run each belongs to.
 static RETIRING: Mutex<Vec<(String, tokio::task::JoinHandle<()>)>> = Mutex::new(Vec::new());
+/// What the drop task of a run's session found when it retired the session's process tree: the
+/// outcome of the retirement itself, by run (the last session of each). It is what a caller that
+/// ended a run asks for to know that the processes are gone: an empty session table is not that.
+type Retirements = Option<HashMap<String, Vec<Result<(), String>>>>;
+static RETIREMENTS: Mutex<Retirements> = Mutex::new(None);
+
+fn retirements() -> MutexGuard<'static, Retirements> {
+    RETIREMENTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many children the launches of each run spawned (read off the ledger around each start),
+/// until the run is ended and asked about. A run whose launches spawned none had no process to
+/// confirm gone; a run with no record at all is one nothing is known of.
+static LAUNCHES: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+fn launches() -> MutexGuard<'static, Option<HashMap<String, u64>>> {
+    LAUNCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A launch of `run_id` ended (a session or a refusal) having spawned `spawned` children.
+pub(super) fn note_launch(run_id: &str, spawned: u64) {
+    *launches()
+        .get_or_insert_with(HashMap::new)
+        .entry(run_id.to_owned())
+        .or_default() += spawned;
+}
+
+/// A launch of `run_id` that did not become a session retired its own tree; this is how that
+/// went.
+pub(super) fn note_launch_retirement(run_id: &str, outcome: Result<(), String>) {
+    retirements()
+        .get_or_insert_with(HashMap::new)
+        .entry(run_id.to_owned())
+        .or_default()
+        .push(outcome);
+}
+
+/// What became of a run's session when the run was ended and waited for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The process tree of every session (or failed launch) of the run was retired and
+    /// observed gone.
+    Retired,
+    /// The run's launches spawned no process at all (the ledger registered no child): there was
+    /// nothing to confirm gone.
+    NotStarted,
+    /// A retirement did not confirm the tree gone (or could not look): the processes may still
+    /// run, whatever the session table says.
+    NotConfirmed(String),
+    /// Nothing says either way: no retirement result, and no launch that spawned nothing. This
+    /// is a not-confirmed too: an empty session table, a run id nothing was launched under, or
+    /// a launch that spawned a child and left no record of its retirement all end here.
+    Unknown,
+}
+
+impl RunEnd {
+    /// Whether the end of the run is confirmed: the processes are gone, or there were none.
+    pub const fn is_confirmed(&self) -> bool {
+        matches!(self, Self::Retired | Self::NotStarted)
+    }
+}
+
+/// Ends each run as [`release_run`] does, waits for every session that was stopping, and says
+/// per run what the retirement found. A run's earlier outcome is forgotten first, so what is
+/// returned is this end's.
+pub async fn release_runs_confirmed(runs: &[String]) -> Vec<(String, RunEnd)> {
+    // Nothing recorded before is thrown away here: a retirement that finished before this end
+    // (a launch that failed after its child started) is the evidence this end is judged by.
+    for run in runs {
+        release_run(run);
+    }
+    wait_retired().await;
+    let mut found = retirements();
+    let mut spawned = launches();
+    runs.iter()
+        .map(|run| {
+            let outcomes = found
+                .as_mut()
+                .and_then(|found| found.remove(run))
+                .unwrap_or_default();
+            let spawned = spawned.as_mut().and_then(|spawned| spawned.remove(run));
+            let end = if let Some(error) = outcomes.iter().find_map(|o| o.as_ref().err()) {
+                RunEnd::NotConfirmed(error.clone())
+            } else if !outcomes.is_empty() {
+                RunEnd::Retired
+            } else if spawned == Some(0) {
+                RunEnd::NotStarted
+            } else {
+                RunEnd::Unknown
+            };
+            (run.clone(), end)
+        })
+        .collect()
+}
+
+/// Children the ledger lost without a confirmed reap, over the life of this process.
+pub fn unconfirmed_children() -> u64 {
+    host_services().map_or(0, |host| host.ledger.child_stats().unconfirmed)
+}
+
+/// The process table one run's dropped session looks at instead of `/proc`: a test's own, to make
+/// a retirement that cannot confirm (the `live-test-endpoints` feature, which no product build
+/// carries).
+#[cfg(feature = "live-test-endpoints")]
+type RetireOverride = Option<(String, std::sync::Arc<dyn ProcSource>)>;
+#[cfg(feature = "live-test-endpoints")]
+static RETIRE_SOURCE: Mutex<RetireOverride> = Mutex::new(None);
+
+/// Makes the retirement of `run`'s dropped session look at `source` (`None` restores `/proc`).
+/// Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn retire_with_proc_source_for_tests(source: RetireOverride) {
+    *RETIRE_SOURCE.lock().unwrap_or_else(PoisonError::into_inner) = source;
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn retire_source_override(run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
+    RETIRE_SOURCE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(run, _)| run == run_id)
+        .map(|(_, source)| source.clone())
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+const fn retire_source_override(_run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
+    None
+}
+
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
 static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
@@ -575,13 +705,24 @@ impl Drop for RunSession {
                 // Held from before the task exists, so that an end of the run that looks for
                 // stopping sessions (see `end_run_dir`) cannot miss this one.
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+                let retired_run = run_id.clone();
                 let task = handle.spawn(async move {
                     // The same retirement as at a boundary, so that a session whose earlier
-                    // retirement failed is killed again and its tree looked at again. This is
-                    // recovery, not a proof for anyone: nobody waits on the result.
-                    if let Err(error) = bridge.retire_with(&LinuxProc, DROP_RETIRE_DEADLINE).await {
+                    // retirement failed is killed again and its tree looked at again. Its
+                    // outcome is kept by run for whoever ended the run and asks (see
+                    // [`release_runs_confirmed`]).
+                    let outcome = match retire_source_override(&retired_run) {
+                        Some(source) => bridge.retire_with(&*source, DROP_RETIRE_DEADLINE).await,
+                        None => bridge.retire_with(&LinuxProc, DROP_RETIRE_DEADLINE).await,
+                    };
+                    if let Err(error) = &outcome {
                         tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
                     }
+                    retirements()
+                        .get_or_insert_with(HashMap::new)
+                        .entry(retired_run)
+                        .or_default()
+                        .push(outcome.map(|_| ()).map_err(|e| e.to_string()));
                     if let Some(work) = &work {
                         remove_with_retries(&work.0).await;
                     }

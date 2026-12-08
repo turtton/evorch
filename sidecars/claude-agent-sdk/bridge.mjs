@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
+import { apiRetryFrame, modelUsageEntries, rateLimitFrame } from "./signals.mjs";
 import { accountProof, accountReport, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
 import {
@@ -41,6 +42,15 @@ const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
 const READY_TIMEOUT_MS = 60_000;
 const QUEUE_TIMEOUT_MS = 10_000;
 const STDERR_RING_BYTES = 8192;
+const NO_INTERNAL_RETRY_ENV = {
+  CLAUDE_CODE_MAX_RETRIES: "0",
+  CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+  CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES: "0",
+  CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
+  CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK: "1",
+  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+  CLAUDE_CODE_DISABLE_REFUSAL_RETRY: "1",
+};
 const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 // Nothing but frames may reach stdout.
@@ -305,6 +315,11 @@ async function startSession(query, start) {
     DISABLE_AUTO_COMPACT: "1",
     ...(maxOutput === null ? {} : { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxOutput) }),
     DISABLE_TELEMETRY: "1",
+    // One inference attempt per host permission (K11): the CLI neither retries a failed request
+    // (5xx, 429, a dropped connection), nor repeats a cut stream as a non-streaming request, nor
+    // falls back to another model. What it still does by itself, and the host therefore watches
+    // for, is its one token-refresh retry of a 401 (sidecars/claude-agent-sdk/GATE.md, "段階 2").
+    ...NO_INTERNAL_RETRY_ENV,
     ENABLE_TOOL_SEARCH: "false",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     ...(cliConfig.library_path ? { LD_LIBRARY_PATH: cliConfig.library_path } : {}),
@@ -416,17 +431,15 @@ async function startSession(query, start) {
             // and its own short message. Nothing else of the result body is forwarded.
             api_error_status: m.is_error && Number.isInteger(m.api_error_status) ? m.api_error_status : null,
             error_text: turnErrorText(redact, m),
+            // Every model the turn called, auxiliary ones included; `usage` above is the main loop only.
+            model_usage: modelUsageEntries(m.modelUsage),
           });
         } else if (m.type === "rate_limit_event") {
           // The plan's 5h/7d window as the CLI reports it; the host decides what it means.
-          const info = m.rate_limit_info ?? {};
-          send({
-            type: "rate_limit",
-            status: typeof info.status === "string" ? info.status : null,
-            resets_at: Number.isFinite(info.resetsAt) ? info.resetsAt : null,
-            rate_limit_type: typeof info.rateLimitType === "string" ? info.rateLimitType : null,
-            utilization: Number.isFinite(info.utilization) ? info.utilization : null,
-          });
+          send(rateLimitFrame(m.rate_limit_info));
+        } else if (m.type === "system" && m.subtype === "api_retry") {
+          // The CLI will send an API request again: the host stops on it (numbers only).
+          send(apiRetryFrame(m));
         }
         // `assistant`/`user` echoes are not host history and are never forwarded.
       }
