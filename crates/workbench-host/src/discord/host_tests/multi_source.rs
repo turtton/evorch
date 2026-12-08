@@ -192,6 +192,7 @@ impl Sources {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            quarantine_role_id: None,
             users: BTreeMap::new(),
             roles: if self.roles.load(Ordering::SeqCst) {
                 BTreeMap::from([(
@@ -436,6 +437,7 @@ async fn a_source_that_comes_and_goes_leaves_the_others_position_notices_and_gen
         policy: b_first.policy,
         notices: vec![storage::discord_notice::DiscordNoticeInput {
             message_id: "2200".into(),
+            author: None,
             standing: storage::discord_notice::DiscordNoticeStanding::General,
             direct_mention: false,
         }],

@@ -34,6 +34,8 @@ use super::rest::{Call, DiscordRest, RestError};
 
 /// Discord's page size limit for channel history.
 pub const PAGE_LIMIT: u8 = 100;
+mod roles;
+pub use roles::{RoleCheck, RoleWriteOutcome};
 mod threads;
 pub use threads::{
     GuildRoles, LABEL_SCALARS, MemberFacts, PublicThread, StarterMark, snowflake_ms,
@@ -111,6 +113,14 @@ pub enum PostOutcome {
     /// Discord may have created the message. Never post again for this target without
     /// the owner looking at the channel.
     OutcomeUnknown(RestError),
+}
+
+/// Says whether a role change for a member is under way (reserved, or of unknown outcome) that the
+/// connection of this adapter has a rule for. While it is, the member's roles are not known: what
+/// Discord says now may be one side of the change, and a block or an ignore that the change brings
+/// cannot be ruled out.
+pub trait RoleHold: Send + Sync + std::fmt::Debug {
+    fn holds(&self, member: &DiscordId) -> bool;
 }
 
 /// What became of one DELETE.
@@ -498,6 +508,8 @@ pub struct DiscordAdapter {
     channel: DiscordId,
     bot: DiscordId,
     redactor: SecretRedactor,
+    /// Whose role is being changed (ADR 0049 §4): their roles are not answered while it is.
+    hold: Option<std::sync::Arc<dyn RoleHold>>,
 }
 
 impl DiscordAdapter {
@@ -557,7 +569,19 @@ impl DiscordAdapter {
             channel: binding.channel_id.clone(),
             bot: binding.bot_user_id.clone(),
             redactor,
+            hold: None,
         }
+    }
+
+    /// Attach the check that says whose roles are not known now (ADR 0049 §4). Set once, when the
+    /// connection is made.
+    pub fn set_role_hold(&mut self, hold: std::sync::Arc<dyn RoleHold>) {
+        self.hold = Some(hold);
+    }
+
+    /// Whether `member` is one whose role is being changed under a rule this connection has.
+    pub fn role_holds(&self, member: &DiscordId) -> bool {
+        self.hold.as_ref().is_some_and(|hold| hold.holds(member))
     }
 
     fn call(&self, route: String, method: Method, path: String, max_response: usize) -> Call {
@@ -932,6 +956,11 @@ impl DiscordAdapter {
     /// # Errors
     /// [`RestError`] other than "unknown member", which is [`MemberRoles::NotAMember`].
     pub async fn member_roles(&self, user: &DiscordId) -> Result<MemberRoles, RestError> {
+        // A member whose role is being changed is not known as to their roles: the answer is the
+        // one for a member that cannot be resolved, which allows for every rule.
+        if self.role_holds(user) {
+            return Ok(MemberRoles::NotAMember);
+        }
         // `roles` has no default: a member answer without it says nothing about roles,
         // and `[]` would read as "no role", hiding a role block. Only an explicit empty
         // list resolves to no roles.

@@ -383,8 +383,11 @@ fn the_reply_ledger_of_an_earlier_build_keeps_its_reservation_its_single_send_an
     }
     {
         let conn = db.sql();
-        conn.execute_batch(include_str!("../undo/undo_v109.sql"))
-            .unwrap();
+        conn.execute_batch(concat!(
+            include_str!("../undo/undo_v110.sql"),
+            include_str!("../undo/undo_v109.sql")
+        ))
+        .unwrap();
         conn.execute_batch("PRAGMA user_version=108").unwrap();
         conn.execute_batch(&format!(
             "INSERT INTO discord_reply_attempts(bot_user_id,channel_id,generation,policy,target_message_id,digest,mode,state,core_epoch,reserved_at,settled_at)

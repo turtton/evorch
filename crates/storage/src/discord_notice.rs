@@ -1,9 +1,11 @@
 //! Durable Discord new-message notices (ADR 0047 §2, §6).
 //!
 //! What is stored is only what a notice may carry: opaque IDs, the owner-configured
-//! standing and whether the bot was mentioned directly. No message text, author, attachment
-//! or channel name reaches this module, so none can be persisted, logged or delivered
-//! from it.
+//! standing and whether the bot was mentioned directly. The one thing a notice remembers of its
+//! message beyond its ID is the author's opaque user ID (never a name), so that a role change for
+//! that person can hold back what they wrote (ADR 0049 §4); it is not part of what is delivered.
+//! No message text, attachment or channel name reaches this module, so none can be persisted,
+//! logged or delivered from it.
 
 use sha2::{Digest, Sha256};
 
@@ -51,6 +53,8 @@ impl DiscordNoticeStanding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordNoticeInput {
     pub message_id: String,
+    /// Who wrote the message, as an opaque user ID.
+    pub author: Option<String>,
     pub standing: DiscordNoticeStanding,
     pub direct_mention: bool,
 }
@@ -92,6 +96,9 @@ pub struct DiscordPageCommit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DiscordPageOutcome {
     pub inserted: usize,
+    /// Not recorded because a role change for its author is under way (ADR 0049 §4). It is no gap
+    /// in the sync: the message stays readable.
+    pub held_back: usize,
     /// Already known (a replayed page) or at or below the cursor.
     pub duplicates: usize,
     /// Over [`DISCORD_MAX_PENDING`]; the sync is now incomplete.
@@ -246,7 +253,11 @@ impl DiscordPageCommit {
                 "requires a channel, a thread, a generation and a policy",
             ));
         }
-        if self.notices.iter().any(|n| !valid_id(&n.message_id)) {
+        if self
+            .notices
+            .iter()
+            .any(|n| !valid_id(&n.message_id) || n.author.as_deref().is_some_and(|a| !valid_id(a)))
+        {
             return Err(bad("a message ID is not a snowflake"));
         }
         match &self.progress {
@@ -343,6 +354,8 @@ pub struct DiscordThreadsOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordThreadMessageNotice {
     pub message_id: String,
+    /// Who wrote the message, as an opaque user ID.
+    pub author: Option<String>,
     pub standing: DiscordNoticeStanding,
     pub direct_mention: bool,
 }
@@ -369,6 +382,8 @@ pub struct DiscordThreadPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DiscordThreadPageOutcome {
     pub inserted: usize,
+    /// As [`DiscordPageOutcome::held_back`].
+    pub held_back: usize,
     pub dropped: usize,
 }
 

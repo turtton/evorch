@@ -299,6 +299,7 @@ fn trigger_classification_matches_committed_subkinds_and_undo_is_registered() {
     assert_eq!(triggers, 6);
     db.conn
         .execute_batch(concat!(
+            include_str!("../../undo/undo_v110.sql"),
             include_str!("../../undo/undo_v109.sql"),
             include_str!("../../undo/undo_v108.sql"),
             include_str!("../../undo/undo_v107.sql"),

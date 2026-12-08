@@ -189,6 +189,17 @@ pub struct DiscordBinding {
     #[serde(skip)]
     #[schemars(skip)]
     pub thread_auto_reply: bool,
+    /// The one role of this binding's guild the owner chose for the agent to give to a person and
+    /// take away again (ADR 0049 §4). Nothing else about roles is ever the agent's to change. In
+    /// this binding, and only in it, the host treats the role as an `ignore` rule without the owner
+    /// writing one: whoever holds it is neither notified nor counted and stays readable; a `blocked`
+    /// rule of the owner for the same role still wins. Never read from, and never written to, the
+    /// user's settings in this build (the setting comes with the public switch of Phase 2, P6), so
+    /// nothing a user, a repository, an environment variable or a tool argument says can choose a
+    /// role. Only code that builds a binding in memory sets it.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub quarantine_role_id: Option<DiscordId>,
     /// Rules by author user ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub users: BTreeMap<DiscordId, DiscordRule>,
@@ -218,6 +229,14 @@ fn valid_name(name: &str, max: usize) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+impl DiscordBinding {
+    /// Whether an author's holding `role` changes how this binding treats them: the owner has a
+    /// rule for the role, or chose it as the role the agent gives and takes away.
+    pub fn rules_for_role(&self, role: &DiscordId) -> bool {
+        self.roles.contains_key(role) || self.quarantine_role_id.as_ref() == Some(role)
+    }
 }
 
 impl DiscordConfig {
@@ -394,6 +413,13 @@ impl DiscordBinding {
         if self.thread_auto_reply {
             digest.text("thread_auto_reply");
         }
+        // Likewise only when chosen: choosing, replacing or dropping the role moves the policy
+        // version of this connection (and of no other), so what was judged under the old choice is
+        // not delivered under the new one.
+        if let Some(role) = &self.quarantine_role_id {
+            digest.text("quarantine_role_id");
+            digest.text(role.as_str());
+        }
         for (tag, rules) in [("users", &self.users), ("roles", &self.roles)] {
             digest.text(tag);
             digest.count(rules.len());
@@ -548,6 +574,7 @@ mod tests {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            quarantine_role_id: None,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }

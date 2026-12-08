@@ -270,6 +270,7 @@ threshold=0.95
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            quarantine_role_id: None,
             users: BTreeMap::from([
                 (
                     id(OWNER_AUTHOR),

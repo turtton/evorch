@@ -366,8 +366,11 @@ visibility = "ignore"
                 .unwrap()
                 .close();
             let db = rusqlite::Connection::open(&storage_config.db_path).unwrap();
-            db.execute_batch(include_str!("../../../storage/undo/undo_v109.sql"))
-                .unwrap();
+            db.execute_batch(concat!(
+                include_str!("../../../storage/undo/undo_v110.sql"),
+                include_str!("../../../storage/undo/undo_v109.sql")
+            ))
+            .unwrap();
             db.execute_batch("PRAGMA user_version=108").unwrap();
             db.execute_batch(rows).unwrap();
         }
@@ -1168,6 +1171,7 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
 
 mod ledgers;
 mod multi_source;
+mod role_tests;
 mod status_cases;
 pub(super) mod threads;
 mod writes;

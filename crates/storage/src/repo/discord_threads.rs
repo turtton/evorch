@@ -431,7 +431,10 @@ pub(crate) fn commit_thread_page(
 ) -> Result<DiscordThreadPageOutcome, StorageError> {
     if !valid_id(&page.thread_id)
         || !valid_id(&page.cursor)
-        || page.notices.iter().any(|n| !valid_id(&n.message_id))
+        || page
+            .notices
+            .iter()
+            .any(|n| !valid_id(&n.message_id) || n.author.as_deref().is_some_and(|a| !valid_id(a)))
     {
         return Err(conflict("invalid_thread"));
     }
@@ -465,13 +468,19 @@ pub(crate) fn commit_thread_page(
         {
             return Err(conflict("message_outside_page"));
         }
+        if let Some(author) = notice.author.as_deref()
+            && super::discord_notices::author_held_back(&tx, &page.channel_id, author)?
+        {
+            outcome.held_back += 1;
+            continue;
+        }
         if pending >= DISCORD_MAX_PENDING {
             outcome.dropped += 1;
             continue;
         }
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_ref)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'message',?9,?10)",
+            "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_ref,author_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'message',?9,?10,?11)",
             params![
                 discord_notification_id(&page.channel_id, page.generation, id),
                 page.channel_id,
@@ -483,6 +492,7 @@ pub(crate) fn commit_thread_page(
                 page.destination_thread_id,
                 page.thread_id,
                 page.thread_ref,
+                notice.author,
             ],
         )?;
         if inserted > 0 {

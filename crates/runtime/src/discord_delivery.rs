@@ -151,9 +151,11 @@ fn page_notices(
                 None => RoleResolution::Unresolved,
             };
             NoticeCandidate::from_detected(binding, epochs, &scanned.message, roles)
+                .map(|candidate| (scanned.message.author.as_str().to_owned(), candidate))
         })
-        .map(|candidate| DiscordNoticeInput {
+        .map(|(author, candidate)| DiscordNoticeInput {
             message_id: candidate.message.as_str().to_owned(),
+            author: Some(author),
             standing: standing(candidate.standing),
             direct_mention: candidate.direct_mention,
         })
@@ -282,6 +284,7 @@ impl AgentRuntime {
                 .into_iter()
                 .map(|notice| DiscordThreadMessageNotice {
                     message_id: notice.message_id,
+                    author: notice.author,
                     standing: notice.standing,
                     direct_mention: notice.direct_mention,
                 })

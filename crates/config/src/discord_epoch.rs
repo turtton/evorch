@@ -457,6 +457,7 @@ mod tests {
             auto_reply: true,
             discover_public_threads: false,
             thread_auto_reply: false,
+            quarantine_role_id: None,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),
         }

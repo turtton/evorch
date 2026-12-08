@@ -62,7 +62,7 @@ impl DiscordBinding {
     /// Whether the author's roles are needed to judge them. A user already blocked by
     /// name is final, and without role rules the roles say nothing.
     pub fn requires_role_resolution(&self, author: &DiscordId) -> bool {
-        !self.roles.is_empty()
+        (!self.roles.is_empty() || self.quarantine_role_id.is_some())
             && self
                 .users
                 .get(author)
@@ -97,6 +97,17 @@ impl DiscordBinding {
             .iter()
             .map(|rule| rule.visibility)
             .fold(certain, DiscordVisibility::max);
+        // The role the owner chose for the agent to give and take away is an `ignore` rule of this
+        // binding whether or not the owner wrote a rule for it; roles that could not be resolved
+        // might include it. A `blocked` rule for the same role still wins (the maximum), and the
+        // chosen role says nothing of standing or note.
+        let strongest = match (&self.quarantine_role_id, roles) {
+            (Some(chosen), RoleResolution::Resolved(held)) if held.contains(chosen) => {
+                strongest.max(DiscordVisibility::Ignore)
+            }
+            (Some(_), RoleResolution::Unresolved) => strongest.max(DiscordVisibility::Ignore),
+            _ => strongest,
+        };
         let visibility = match strongest {
             DiscordVisibility::Blocked => return TrustDecision::hidden(),
             DiscordVisibility::Ignore => Visibility::Quiet,
@@ -409,6 +420,7 @@ mod tests {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            quarantine_role_id: None,
             users: map(users.into_iter().collect()),
             roles: map(roles.into_iter().collect()),
         }
@@ -994,5 +1006,84 @@ mod tests {
         assert!(!mention(&["1"], &["300"], false).directly_mentions(&bot));
         assert!(!mention(&[], &[], true).directly_mentions(&bot));
         assert!(!MessageMentions::default().directly_mentions(&bot));
+    }
+
+    // Given: a binding that chose a role for the agent to give and take away, with no rule of the
+    //        owner for it
+    // When: authors who hold it, do not hold it, or cannot be resolved are judged
+    // Then: whoever holds it is quiet (readable, never notified) without any `roles.<id>` rule, an
+    //       unresolved author might hold it, the owner's `blocked` for the same role still hides, and
+    //       the chosen role says nothing of standing or note
+    #[test]
+    fn the_chosen_role_is_an_ignore_rule_of_its_binding_only() {
+        let mut chosen = binding([], []);
+        chosen.quarantine_role_id = Some(id("20"));
+        let verdict = |binding: &DiscordBinding, held: &[&str]| {
+            let held: Vec<DiscordId> = held.iter().map(|role| id(role)).collect();
+            binding.judge_author(&id("5"), RoleResolution::Resolved(&held))
+        };
+        assert_eq!(verdict(&chosen, &["20"]).visibility, Visibility::Quiet);
+        assert_eq!(
+            verdict(&chosen, &["20", "30"]).visibility,
+            Visibility::Quiet
+        );
+        assert_eq!(verdict(&chosen, &["30"]).visibility, Visibility::Normal);
+        assert_eq!(verdict(&chosen, &[]).visibility, Visibility::Normal);
+        assert_eq!(
+            chosen
+                .judge_author(&id("5"), RoleResolution::Unresolved)
+                .visibility,
+            Visibility::Quiet,
+            "an author whose roles are unknown might hold it"
+        );
+        assert!(chosen.requires_role_resolution(&id("5")));
+        // Another binding that does not choose it, or has no rule for it, is not affected.
+        assert_eq!(
+            verdict(&binding([], []), &["20"]).visibility,
+            Visibility::Normal
+        );
+        assert!(!binding([], []).requires_role_resolution(&id("5")));
+        // The owner's `blocked` for the same role wins, and standing and note are the owner's own.
+        let mut both = binding([], [("20", rule(Blocked, None, None))]);
+        both.quarantine_role_id = Some(id("20"));
+        assert_eq!(verdict(&both, &["20"]).visibility, Visibility::Hidden);
+        let mut noted = binding(
+            [("5", rule(Normal, Some(OWNER), Some("the owner's friend")))],
+            [(
+                "20",
+                rule(Ignore, Some(DiscordStanding::General), Some("on the role")),
+            )],
+        );
+        noted.quarantine_role_id = Some(id("20"));
+        let found = verdict(&noted, &["20"]);
+        assert_eq!(found.visibility, Visibility::Quiet);
+        assert_eq!(found.standing, OWNER);
+        assert_eq!(found.description.as_deref(), Some("the owner's friend"));
+        let plain = verdict(&chosen, &["20"]);
+        assert_eq!(
+            (plain.standing, plain.description),
+            (DiscordStanding::General, None)
+        );
+    }
+
+    #[test]
+    fn choosing_replacing_or_dropping_the_role_changes_the_policy_and_nothing_else_does() {
+        let plain = binding([], []);
+        let mut chosen = plain.clone();
+        chosen.quarantine_role_id = Some(id("20"));
+        let mut replaced = plain.clone();
+        replaced.quarantine_role_id = Some(id("21"));
+        assert_ne!(plain.policy_fingerprint(), chosen.policy_fingerprint());
+        assert_ne!(chosen.policy_fingerprint(), replaced.policy_fingerprint());
+        assert_eq!(
+            plain.connection_fingerprint(),
+            chosen.connection_fingerprint()
+        );
+        assert!(chosen.rules_for_role(&id("20")));
+        assert!(!chosen.rules_for_role(&id("21")));
+        assert!(
+            binding([], [("21", rule(Ignore, None, None))]).rules_for_role(&id("21")),
+            "a rule of the owner counts as one"
+        );
     }
 }

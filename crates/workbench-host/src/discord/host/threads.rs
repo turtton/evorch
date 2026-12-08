@@ -137,6 +137,9 @@ struct Judge<'a> {
     allowance: Allowance,
     roles: Option<Option<GuildRoles>>,
     members: HashMap<DiscordId, Option<MemberFacts>>,
+    /// [`DiscordHost::role_epoch`] when the tick this judge belongs to began; `0` for a judge of a
+    /// single call, which commits nothing.
+    role_epoch: u64,
 }
 
 impl<'a> Judge<'a> {
@@ -147,6 +150,7 @@ impl<'a> Judge<'a> {
             allowance,
             roles: None,
             members: HashMap::new(),
+            role_epoch: 0,
         }
     }
 
@@ -342,6 +346,7 @@ impl DiscordHost {
             lookups: budget.lookups,
         };
         let mut judge = Judge::new(&connection.adapter, binding, allowance);
+        judge.role_epoch = budget.role_epoch;
         let result = async {
             self.discover(
                 runtime,
@@ -445,7 +450,11 @@ impl DiscordHost {
                 .current(&live.resolved.name, epochs.generation)
                 .filter(|current| current.epochs == epochs)
         {
-            // A refused commit leaves the threads unrecorded: they are judged again next tick.
+            // A refused commit leaves the threads unrecorded: they are judged again next tick. So
+            // does a role change since the tick began, whose people may be one side of it.
+            if self.role_epoch.load(std::sync::atomic::Ordering::SeqCst) != judge.role_epoch {
+                return stopped.map_or(Ok(()), finish);
+            }
             let _ = runtime.commit_discord_threads(&current.binding, current.epochs, &scanned);
         }
         stopped.map_or(Ok(()), finish)
@@ -632,8 +641,24 @@ impl DiscordHost {
             ascending.reverse();
             let mut scanned = Vec::new();
             let mut stopped = None;
+            // The newest message of the page that was judged or deliberately left out.
+            let mut judged_to = None;
+            let Ok(held) = self
+                .storage
+                .discord_role_quiet_members(binding.channel_id.to_string())
+            else {
+                return Ok(());
+            };
             if !quiet {
                 for message in ascending {
+                    // Someone whose role is being changed is not noticed meanwhile; the position
+                    // moves past what they wrote, which is no gap in the sync.
+                    if message.kind == AuthorKind::Human
+                        && held.iter().any(|held| held == message.author.as_str())
+                    {
+                        judged_to = Some(message.id.clone());
+                        continue;
+                    }
                     let roles = if message.kind == AuthorKind::Human {
                         match judge.roles_of(&message.author).await {
                             Ok(roles) => roles,
@@ -645,17 +670,21 @@ impl DiscordHost {
                     } else {
                         Some(Vec::new())
                     };
+                    judged_to = Some(message.id.clone());
                     scanned.push(ScannedMessage { message, roles });
                 }
             }
             let reached = if quiet {
                 newest
             } else {
-                match scanned.last() {
-                    Some(last) => last.message.id.clone(),
+                match judged_to {
+                    Some(last) => last,
                     None => return stopped.map_or(Ok(()), finish),
                 }
             };
+            if self.role_epoch.load(std::sync::atomic::Ordering::SeqCst) != judge.role_epoch {
+                return Ok(());
+            }
             let Some(current) = self
                 .current(&live.resolved.name, epochs.generation)
                 .filter(|current| current.epochs == epochs)

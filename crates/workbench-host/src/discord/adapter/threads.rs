@@ -307,6 +307,18 @@ impl DiscordAdapter {
     /// # Errors
     /// As [`DiscordAdapter::member_roles`].
     pub async fn member_facts(&self, user: &DiscordId) -> Result<Option<MemberFacts>, RestError> {
+        if self.role_holds(user) {
+            return Ok(None);
+        }
+        self.member_facts_unheld(user).await
+    }
+
+    /// [`Self::member_facts`] without the hold: the look that confirms a role change must see the
+    /// member as Discord shows them.
+    pub(super) async fn member_facts_unheld(
+        &self,
+        user: &DiscordId,
+    ) -> Result<Option<MemberFacts>, RestError> {
         let call = self.call(
             "GET /guilds/{guild}/members/{id}".into(),
             Method::GET,

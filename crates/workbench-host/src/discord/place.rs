@@ -114,6 +114,9 @@ pub(super) fn subscription_is_current(
 pub(super) enum Write {
     Reply,
     Delete,
+    /// Giving or taking away the chosen role of the message's author: like a deletion, it posts
+    /// nothing, so an archived thread does not matter.
+    Role,
 }
 
 /// Whether the place may be written to now: the parent always (the binding decides the rest), a
@@ -143,7 +146,7 @@ pub(super) async fn is_writable(
                 return false;
             };
             match write {
-                Write::Delete => true,
+                Write::Delete | Write::Role => true,
                 Write::Reply => {
                     !archived && matches!(adapter.can_reply_in_threads().await, Ok(true))
                 }
@@ -152,24 +155,24 @@ pub(super) async fn is_writable(
     }
 }
 
-/// Whether the message is, now, a human's message that the owner's rules let the agent read.
-/// Anything that cannot be shown is not: the answer of Discord, the roles of the author and the
-/// rules all have to say yes.
-pub(super) async fn is_visible_human_message(
+/// The author of the message when it is, now, a human's message that the owner's rules let the
+/// agent read. Anything that cannot be shown is not: the answer of Discord, the roles of the author
+/// and the rules all have to say yes.
+pub(super) async fn visible_human_author(
     adapter: &DiscordAdapter,
     binding: &DiscordBinding,
     place: &Place,
     message: &DiscordId,
-) -> bool {
+) -> Option<DiscordId> {
     let Ok(Some(found)) = adapter
         .fetch_message_in(place.channel(binding), message)
         .await
     else {
-        return false;
+        return None;
     };
     let detected = &found.detected;
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
-        return false;
+        return None;
     }
     let decision = if binding.requires_role_resolution(&detected.author) {
         match adapter.member_roles(&detected.author).await {
@@ -179,5 +182,8 @@ pub(super) async fn is_visible_human_message(
     } else {
         current_visibility(binding, &detected.author, RoleResolution::Resolved(&[]))
     };
-    decision.visibility.can_read()
+    decision
+        .visibility
+        .can_read()
+        .then(|| detected.author.clone())
 }

@@ -1,0 +1,318 @@
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::StorageError;
+use crate::discord_notice::valid_id;
+use crate::discord_role::*;
+
+fn conflict(reason: &'static str) -> StorageError {
+    StorageError::LaneDeliveryConflict(reason)
+}
+
+fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
+    Ok(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    )?)
+}
+
+fn bad_pair(bot: &str, guild: &str) -> Result<(), StorageError> {
+    if valid_id(bot) && valid_id(guild) {
+        Ok(())
+    } else {
+        Err(StorageError::Serialization(
+            "discord role: an ID is not a snowflake".into(),
+        ))
+    }
+}
+
+pub(crate) fn pause_state(
+    conn: &Connection,
+    bot: &str,
+    guild: &str,
+) -> Result<Option<DiscordRolePause>, StorageError> {
+    let reason: Option<String> = conn
+        .query_row(
+            "SELECT reason FROM discord_role_pause WHERE bot_user_id=?1 AND guild_id=?2",
+            params![bot, guild],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // A reason this build does not know is still a stop: the safest reading is the one that needs
+    // the owner.
+    Ok(reason.map(|text| DiscordRolePause::parse(&text).unwrap_or(DiscordRolePause::Identity)))
+}
+
+fn pause(
+    tx: &Connection,
+    bot: &str,
+    guild: &str,
+    reason: DiscordRolePause,
+    now: i64,
+) -> Result<(), StorageError> {
+    // The first cause stays: a later one does not hide it.
+    tx.execute(
+        "INSERT OR IGNORE INTO discord_role_pause(bot_user_id,guild_id,reason,paused_at) VALUES (?1,?2,?3,?4)",
+        params![bot, guild, reason.as_str(), now],
+    )?;
+    Ok(())
+}
+
+/// A reservation of another core is an attempt whose request may have started: it ended in the
+/// dark, so it is of unknown outcome and stops the role changes of its bot in its guild.
+fn settle_orphans(conn: &Connection, core_epoch: &str, now: i64) -> Result<usize, StorageError> {
+    let orphans: Vec<(i64, String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT attempt_id,bot_user_id,guild_id FROM discord_role_attempts WHERE state='reserved' AND core_epoch<>?1",
+        )?;
+        statement
+            .query_map([core_epoch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    for (attempt, bot, guild) in &orphans {
+        conn.execute(
+            "UPDATE discord_role_attempts SET state='unknown',settled_at=?2 WHERE attempt_id=?1 AND state='reserved'",
+            params![attempt, now],
+        )?;
+        pause(conn, bot, guild, DiscordRolePause::OutcomeUnknown, now)?;
+    }
+    Ok(orphans.len())
+}
+
+pub(crate) fn settle_orphans_tx(
+    conn: &Connection,
+    core_epoch: &str,
+    now: i64,
+) -> Result<usize, StorageError> {
+    let tx = immediate(conn)?;
+    let settled = settle_orphans(&tx, core_epoch, now)?;
+    tx.commit()?;
+    Ok(settled)
+}
+
+/// Every attempt of one bot in one guild that is still reserved, whichever core made it: the
+/// owner's lifting of a stop after a recording failure closes them as unknown first, so that what
+/// may have been changed while the ledger could not be written is never taken for "nothing".
+pub(crate) fn settle_open_tx(
+    conn: &Connection,
+    bot: &str,
+    guild: &str,
+    now: i64,
+) -> Result<usize, StorageError> {
+    let tx = immediate(conn)?;
+    let settled = tx.execute(
+        "UPDATE discord_role_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND guild_id=?2",
+        params![bot, guild, now],
+    )?;
+    if settled > 0 {
+        pause(&tx, bot, guild, DiscordRolePause::OutcomeUnknown, now)?;
+    }
+    tx.commit()?;
+    Ok(settled)
+}
+
+/// Decide whether an attempt may be made and record it, in one transaction. The attempt exists
+/// before its request starts, so a crash after that point still counts it. Reserving also retires
+/// what the connections that have a rule for the role hold pending of the member, in the same
+/// transaction: from here to the result, nothing of the member is delivered by them.
+pub(crate) fn reserve(
+    conn: &Connection,
+    reservation: &DiscordRoleReservation,
+    now: i64,
+) -> Result<DiscordRoleReserve, StorageError> {
+    reservation.validate()?;
+    let tx = immediate(conn)?;
+    settle_orphans(&tx, &reservation.core_epoch, now)?;
+    let bot = reservation.bot_user_id.as_str();
+    let guild = reservation.guild_id.as_str();
+    if let Some(reason) = pause_state(&tx, bot, guild)? {
+        tx.commit()?;
+        return Ok(DiscordRoleReserve::Paused(reason));
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_role_attempts WHERE guild_id=?1 AND member_id=?2 AND role_id=?3 AND state IN ('reserved','unknown'))",
+        params![guild, reservation.member_id, reservation.role_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.commit()?;
+        return Ok(DiscordRoleReserve::Busy);
+    }
+    // Every attempt counts, whatever became of it and in whichever direction, and so does one
+    // stamped in the future by a clock that went back: it is not shown to be old. Every parent of
+    // the guild and every project of the bot counts with it.
+    let spent: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM discord_role_attempts WHERE bot_user_id=?1 AND guild_id=?2 AND ?3 - reserved_at < ?4",
+        params![bot, guild, now, DISCORD_ROLE_WINDOW_MS],
+        |r| r.get(0),
+    )?;
+    if spent >= i64::from(DISCORD_ROLE_LIMIT) {
+        tx.commit()?;
+        return Ok(DiscordRoleReserve::BudgetExhausted);
+    }
+    // A reservation older than the window that nobody settled is a request whose result could not
+    // be written down: nothing says it did not go out. It is of unknown outcome, which stops the
+    // scope, whichever connection asks.
+    let unsettled = tx.execute(
+        "UPDATE discord_role_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND guild_id=?2",
+        params![bot, guild, now],
+    )?;
+    if unsettled > 0 {
+        pause(&tx, bot, guild, DiscordRolePause::OutcomeUnknown, now)?;
+        tx.commit()?;
+        return Ok(DiscordRoleReserve::Paused(DiscordRolePause::OutcomeUnknown));
+    }
+    tx.execute(
+        "INSERT INTO discord_role_attempts(bot_user_id,guild_id,member_id,role_id,assigned,channel_id,generation,policy,call_id,core_epoch,reserved_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            bot,
+            guild,
+            reservation.member_id,
+            reservation.role_id,
+            reservation.assigned,
+            reservation.channel_id,
+            reservation.generation,
+            reservation.policy,
+            reservation.call_id,
+            reservation.core_epoch,
+            now,
+        ],
+    )?;
+    let attempt_id = tx.last_insert_rowid();
+    for channel in &reservation.quiet_channels {
+        tx.execute(
+            "INSERT OR IGNORE INTO discord_role_attempt_channels(attempt_id,channel_id) VALUES (?1,?2)",
+            params![attempt_id, channel],
+        )?;
+        tx.execute(
+            "UPDATE discord_notices SET state='obsolete' WHERE state='pending' AND channel_id=?1 AND author_id=?2",
+            params![channel, reservation.member_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(DiscordRoleReserve::Reserved { attempt_id })
+}
+
+/// Record what became of a reserved attempt, and the stop it causes, together.
+pub(crate) fn settle(
+    conn: &Connection,
+    attempt_id: i64,
+    result: DiscordRoleResult,
+    now: i64,
+) -> Result<(), StorageError> {
+    let tx = immediate(conn)?;
+    let (bot, guild): (String, String) = tx
+        .query_row(
+            "SELECT bot_user_id,guild_id FROM discord_role_attempts WHERE attempt_id=?1 AND state='reserved'",
+            [attempt_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        // Another core already settled it as unknown, or it never existed.
+        .ok_or_else(|| conflict("attempt_not_reserved"))?;
+    let (state, stop) = match result {
+        DiscordRoleResult::Applied => ("applied", None),
+        DiscordRoleResult::NotApplied => ("not_applied", None),
+        DiscordRoleResult::NotAppliedPaused(reason) => ("not_applied", Some(reason)),
+        DiscordRoleResult::Unknown => ("unknown", Some(DiscordRolePause::OutcomeUnknown)),
+    };
+    tx.execute(
+        "UPDATE discord_role_attempts SET state=?2,settled_at=?3 WHERE attempt_id=?1",
+        params![attempt_id, state, now],
+    )?;
+    if let Some(reason) = stop {
+        pause(&tx, &bot, &guild, reason, now)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn pause_roles(
+    conn: &Connection,
+    bot: &str,
+    guild: &str,
+    reason: DiscordRolePause,
+    now: i64,
+) -> Result<(), StorageError> {
+    bad_pair(bot, guild)?;
+    let tx = immediate(conn)?;
+    pause(&tx, bot, guild, reason, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The owner lifts the stop. Whatever is still reserved in the scope is closed as unknown first, in
+/// the same transaction, and then every attempt of unknown outcome of the scope is closed as looked
+/// at: the owner is checking Discord, and nothing is sent again by itself. Nothing is re-applied or
+/// reversed: a new call decides again from the member as Discord shows them.
+pub(crate) fn reenable(
+    conn: &Connection,
+    bot: &str,
+    guild: &str,
+    now: i64,
+) -> Result<bool, StorageError> {
+    bad_pair(bot, guild)?;
+    let tx = immediate(conn)?;
+    tx.execute(
+        "UPDATE discord_role_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND guild_id=?2",
+        params![bot, guild, now],
+    )?;
+    tx.execute(
+        "UPDATE discord_role_attempts SET state='reconciled' WHERE state='unknown' AND bot_user_id=?1 AND guild_id=?2",
+        params![bot, guild],
+    )?;
+    let lifted = tx.execute(
+        "DELETE FROM discord_role_pause WHERE bot_user_id=?1 AND guild_id=?2",
+        params![bot, guild],
+    )? > 0;
+    tx.commit()?;
+    Ok(lifted)
+}
+
+/// The members whose notices `channel`'s connection holds back now: a role change for them is
+/// reserved, or of unknown outcome, and the connection has a rule for the role.
+pub(crate) fn quiet_members(conn: &Connection, channel: &str) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT a.member_id FROM discord_role_attempts a
+           JOIN discord_role_attempt_channels c ON c.attempt_id=a.attempt_id
+         WHERE c.channel_id=?1 AND a.state IN ('reserved','unknown')",
+    )?;
+    Ok(statement
+        .query_map([channel], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn attempts(
+    conn: &Connection,
+    guild: &str,
+) -> Result<Vec<DiscordRoleAttempt>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT attempt_id,member_id,role_id,assigned,state,reserved_at FROM discord_role_attempts WHERE guild_id=?1 ORDER BY attempt_id",
+    )?;
+    let rows = statement
+        .query_map([guild], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(attempt_id, member_id, role_id, assigned, state, reserved_at)| {
+                Ok(DiscordRoleAttempt {
+                    attempt_id,
+                    member_id,
+                    role_id,
+                    assigned,
+                    state: DiscordRoleAttemptState::parse(&state)
+                        .ok_or_else(|| StorageError::Serialization("discord role state".into()))?,
+                    reserved_at,
+                })
+            },
+        )
+        .collect()
+}

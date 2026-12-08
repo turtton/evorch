@@ -147,6 +147,7 @@ fn page(
             .iter()
             .map(|id| DiscordThreadMessageNotice {
                 message_id: (*id).into(),
+                author: None,
                 standing: DiscordNoticeStanding::General,
                 direct_mention: false,
             })
@@ -207,6 +208,7 @@ fn a_thread_is_announced_once_and_its_notice_carries_only_what_a_discovery_may()
         policy: 1,
         notices: vec![DiscordNoticeInput {
             message_id: "2001".into(),
+            author: None,
             standing: DiscordNoticeStanding::General,
             direct_mention: false,
         }],
