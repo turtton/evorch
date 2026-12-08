@@ -8,8 +8,12 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "claude_agent_sdk_bridge/diag.rs"]
+mod diag;
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
+#[path = "claude_agent_sdk_bridge/profile.rs"]
+mod profile;
 #[path = "claude_agent_sdk_bridge/tree.rs"]
 #[allow(dead_code)]
 mod tree;
@@ -20,7 +24,12 @@ use std::{
     time::Duration,
 };
 
+use diag::{
+    Cli, Entry, Scan, TEE_IN, TEE_OUT, cli_starts, contains, kill_claude, marker, scan_tree,
+    stand_in_bundle, swapping_bwrap, tee_bytes,
+};
 use mock::Mock;
+use profile::{Profile, private, private_dir, unique};
 use providers::provider::claude_agent_sdk::{
     AccountId, AuthKind, AuthLaunch, AuthRefusal, BridgeBundle, BridgeConfig, BridgeError,
     BridgeFrame, BridgeSession, CatalogTool, LiveProfile, LoopbackUpstream, ProfileProblem,
@@ -44,100 +53,6 @@ fn catalog() -> Vec<CatalogTool> {
         description: "Host tool read_file.".to_owned(),
         input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
     }]
-}
-
-fn private_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("sdkp")
-        .tempdir_in(std::env::temp_dir())
-        .unwrap()
-}
-
-fn private(path: &Path, mode: u32) {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// A dedicated profile as the official login leaves it, with tokens made now.
-#[derive(Clone)]
-struct Profile {
-    dir: PathBuf,
-    email: String,
-    organization: String,
-    account_uuid: String,
-    organization_uuid: String,
-    expired: bool,
-    access: String,
-    refresh: String,
-}
-
-fn unique(kind: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{kind}-{}-{nanos:x}", NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-impl Profile {
-    fn create(root: &Path, subscription: &str, expired: bool) -> Self {
-        let dir = root.join("profile");
-        std::fs::create_dir_all(&dir).unwrap();
-        private(&dir, 0o700);
-        let profile = Self {
-            dir,
-            email: format!("{}@example.invalid", unique("user")),
-            organization: unique("org"),
-            account_uuid: unique("account-uuid"),
-            organization_uuid: unique("org-uuid"),
-            expired,
-            access: unique("synthetic-access"),
-            refresh: unique("synthetic-refresh"),
-        };
-        profile.write_credentials(subscription, expired);
-        profile
-    }
-
-    fn write_credentials(&self, subscription: &str, expired: bool) {
-        let expires_at: i64 = if expired { 1_000 } else { 4_102_444_800_000 };
-        let credentials = json!({"claudeAiOauth": {
-            "accessToken": self.access,
-            "refreshToken": self.refresh,
-            "expiresAt": expires_at,
-            "scopes": ["user:inference", "user:profile"],
-            "subscriptionType": subscription,
-            "rateLimitTier": "default_claude_max_5x",
-        }});
-        let file = self.dir.join(".credentials.json");
-        std::fs::write(&file, credentials.to_string()).unwrap();
-        private(&file, 0o600);
-    }
-
-    fn account(&self) -> AccountId {
-        AccountId::of_uuids(&self.account_uuid, &self.organization_uuid)
-    }
-
-    /// What the service answers for this credential family (`GET /api/oauth/profile`).
-    fn service_profile(&self, extra_usage: Value) -> Value {
-        json!({
-            "account": {"uuid": self.account_uuid, "email": self.email, "full_name": "Synthetic", "display_name": "Synthetic", "created_at": "2024-01-01T00:00:00Z"},
-            "organization": {"uuid": self.organization_uuid, "name": self.organization, "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_5x", "has_extra_usage_enabled": extra_usage, "billing_type": "stripe_subscription", "subscription_created_at": "2024-01-01T00:00:00Z", "cc_onboarding_flags": {}}
-        })
-    }
-
-    /// The service holds this profile, Extra Usage off.
-    fn serve(&self, mock: &Mock) {
-        mock.enable_oauth(&self.access, &self.refresh);
-        if self.expired {
-            mock.oauth_access_expired();
-        }
-        mock.oauth_profile(self.service_profile(json!(false)));
-    }
-
-    fn credentials(&self) -> Value {
-        serde_json::from_slice(&std::fs::read(self.dir.join(".credentials.json")).unwrap()).unwrap()
-    }
 }
 
 struct Launch {
@@ -322,69 +237,6 @@ fn reply_of(frames: &[BridgeFrame]) -> String {
             _ => None,
         })
         .collect()
-}
-
-/// What a scan of a directory tree saw: how many entries of each kind, and which files (by
-/// path below the root) hold one of the secrets. A symlink is never followed: it is counted,
-/// and the text of its target is looked at.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Scan {
-    files: usize,
-    symlinks: usize,
-    directories: usize,
-    others: usize,
-    fixtures: usize,
-    hits: Vec<String>,
-}
-
-/// Reads every entry below `root` for `secrets`. Anything that cannot be listed, typed or read
-/// is an error, never a skipped entry: a scan that could not see a part of the tree proves
-/// nothing about it. `fixtures` are files of the test's own apparatus (named exactly), which are
-/// counted and left out.
-fn scan_tree(root: &Path, secrets: &[String], fixtures: &[PathBuf]) -> Result<Scan, String> {
-    let mut scan = Scan::default();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let listing = std::fs::read_dir(&dir)
-            .map_err(|e| format!("cannot list {}: {:?}", dir.display(), e.kind()))?;
-        for entry in listing {
-            let entry = entry.map_err(|e| {
-                format!("cannot read an entry of {}: {:?}", dir.display(), e.kind())
-            })?;
-            let path = entry.path();
-            let kind = entry
-                .file_type()
-                .map_err(|e| format!("cannot type {}: {:?}", path.display(), e.kind()))?;
-            let text = if kind.is_symlink() {
-                scan.symlinks += 1;
-                let target = std::fs::read_link(&path)
-                    .map_err(|e| format!("cannot read link {}: {:?}", path.display(), e.kind()))?;
-                target.to_string_lossy().into_owned()
-            } else if kind.is_dir() {
-                scan.directories += 1;
-                pending.push(path);
-                continue;
-            } else if kind.is_file() {
-                if fixtures.contains(&path) {
-                    scan.fixtures += 1;
-                    continue;
-                }
-                scan.files += 1;
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("cannot read {}: {:?}", path.display(), e.kind()))?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            } else {
-                scan.others += 1;
-                continue;
-            };
-            if secrets.iter().any(|secret| text.contains(secret.as_str())) {
-                let below = path.strip_prefix(root).unwrap_or(&path);
-                scan.hits.push(below.display().to_string());
-            }
-        }
-    }
-    scan.hits.sort();
-    Ok(scan)
 }
 
 /// Every entry below `dir`, of any type (a link is listed and not followed, a directory is
@@ -1941,187 +1793,6 @@ fn rand_u32() -> u32 {
     u32::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap())
 }
 
-// ---- stand-in bundles for the diagnostics tests (R3-DIAG) ---------------------------------
-//
-// The real bundle's Node, loader and read-only closure are reused (as in the bridge suite's
-// `old_bridge_bundle`); only the entry point and the "CLI" are small files of a directory of
-// their own, so the product's `open`, isolation and protocol are untouched.
-
-/// Where the tee entry keeps the raw bytes of the two pipes (inside the run's own directory,
-/// which the host sees as `<run>/config`).
-const TEE_OUT: &str = ".pipe-out.bin";
-const TEE_IN: &str = ".pipe-in.bin";
-
-const TEE_ENTRY: &str = r#"
-import { spawn } from "node:child_process";
-import { openSync, writeSync, unlinkSync } from "node:fs";
-const out = openSync("/session/config/.pipe-out.bin", "a");
-const inn = openSync("/session/config/.pipe-in.bin", "a");
-const child = spawn(process.execPath, [REAL_ENTRY], { stdio: ["pipe", "pipe", "inherit"] });
-child.stdout.on("data", (chunk) => {
-  DROP_AT_READY
-  writeSync(out, chunk);
-  process.stdout.write(chunk);
-});
-process.stdin.on("data", (chunk) => { writeSync(inn, chunk); child.stdin.write(chunk); });
-process.stdin.on("end", () => child.stdin.end());
-child.on("close", (code) => process.exit(code ?? 1));
-"#;
-
-/// What the stand-in "CLI" does before it hands over to the real one.
-enum Cli<'a> {
-    /// Hand over at once.
-    PassThrough,
-    /// Write this marker to stderr first (the real Claude Code's stderr is what a failure
-    /// would carry; the stand-in puts an identifying value there).
-    Stderr(&'a str),
-}
-
-/// What the stand-in entry point is.
-enum Entry<'a> {
-    /// The real bridge, with both pipes copied to files of the run's config directory.
-    Tee,
-    /// The same, and the credential file of the store is removed at the moment the ready frame
-    /// passes, before the host has read it.
-    TeeThenCredentialGone,
-    /// A bridge that writes this marker to its own stderr and closes its stdout shortly
-    /// after the write has been delivered.
-    NoisyAndGone(&'a str),
-}
-
-fn stand_in_bundle(dir: &Path, entry: Entry<'_>, cli: Cli<'_>) -> BridgeBundle {
-    use sha2::{Digest, Sha256};
-    let real = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect("the bundle");
-    let mut manifest: Value =
-        serde_json::from_slice(&std::fs::read(Path::new(&real).join("bundle.json")).unwrap())
-            .unwrap();
-    let real_entry = manifest["entry"].as_str().unwrap().to_owned();
-    let real_cli = manifest["cli"].as_str().unwrap().to_owned();
-    let node = manifest["node"].as_str().unwrap().to_owned();
-
-    let entry_source = match entry {
-        Entry::Tee => TEE_ENTRY
-            .replace("REAL_ENTRY", &json!(real_entry).to_string())
-            .replace("DROP_AT_READY", ""),
-        Entry::TeeThenCredentialGone => TEE_ENTRY
-            .replace("REAL_ENTRY", &json!(real_entry).to_string())
-            .replace(
-                "DROP_AT_READY",
-                "if (chunk.includes('\"type\":\"ready\"')) { try { unlinkSync(\"/session/auth/.credentials.json\"); } catch {} }",
-            ),
-        Entry::NoisyAndGone(marker) => format!(
-            "process.stderr.write({} + \"\\n\", () => setTimeout(() => process.exit(0), 700));\n",
-            json!(marker)
-        ),
-    };
-    let entry_path = dir.join("entry.mjs");
-    std::fs::write(&entry_path, entry_source).unwrap();
-
-    let noise = match cli {
-        Cli::PassThrough => String::new(),
-        Cli::Stderr(marker) => format!("process.stderr.write({} + \"\\n\");\n", json!(marker)),
-    };
-    let wrapper = format!(
-        "#!{node}\nconst {{ spawn }} = require(\"node:child_process\");\n\
-         require(\"node:fs\").appendFileSync(\"/session/config/.cli-starts\", process.pid + \"\\n\");\n{noise}\
-         const child = spawn({}, process.argv.slice(2), {{ stdio: \"inherit\" }});\n\
-         child.on(\"exit\", (code, signal) => process.exit(code ?? (signal ? 137 : 1)));\n",
-        json!(real_cli)
-    );
-    let cli_path = dir.join("claude");
-    std::fs::write(&cli_path, wrapper).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    manifest["entry"] = json!(entry_path);
-    manifest["cli"] = json!(cli_path);
-    manifest["cli_sha256"] = json!(
-        Sha256::digest(std::fs::read(&cli_path).unwrap())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
-    let ro = manifest["ro_paths"].as_array_mut().unwrap();
-    ro.push(json!(dir));
-    if let Some(real_dir) = Path::new(&real_entry).parent().and_then(Path::parent) {
-        ro.push(json!(real_dir));
-    }
-    std::fs::write(dir.join("bundle.json"), manifest.to_string()).unwrap();
-    BridgeBundle::open(dir).expect("the stand-in bundle")
-}
-
-/// The process IDs (in the sandbox's namespace) of the Claude Code launches this run's stand-in
-/// recorded, one per start, in the config directory `config`.
-fn cli_starts(config: &Path) -> Vec<String> {
-    std::fs::read_to_string(config.join(".cli-starts"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-/// A `bwrap` that swaps the credential store for `decoy` at the moment the launch asks the
-/// sandbox to mount it (an argument that names `/session/auth`), and otherwise is the real one.
-/// Whatever was checked before is then not what is mounted.
-fn swapping_bwrap(dir: &Path, store: &Path, decoy: &Path) -> PathBuf {
-    let on_path = |name: &str| {
-        std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    };
-    let real = on_path("bwrap").unwrap_or_else(|| {
-        PathBuf::from("/nix/store/lqndphylsxqwbwm804n473pb4sqb98sh-bubblewrap-0.11.2/bin/bwrap")
-    });
-    // The launcher starts bwrap with an empty environment: every program is named in full.
-    let mv = on_path("mv").expect("mv");
-    let script = dir.join("bwrap");
-    let text = format!(
-        "#!/bin/sh\nfor argument in \"$@\"; do\n  if [ \"$argument\" = /session/auth ]; then\n    {mv} \"{store}\" \"{store}.moved\" && {mv} \"{decoy}\" \"{store}\"\n  fi\ndone\nexec \"{real}\" \"$@\"\n",
-        mv = mv.display(),
-        store = store.display(),
-        decoy = decoy.display(),
-        real = real.display(),
-    );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    script
-}
-
-/// A marker of the kind a failing child could print: made now, so no source file holds it.
-fn marker(kind: &str) -> String {
-    unique(&format!("marker-{kind}"))
-}
-
-fn kill_claude(session: &BridgeSession) {
-    let mut killed = 0;
-    for process in tree::tree(session.host_pid().expect("host pid")) {
-        if process.comm == "claude" {
-            let status = std::process::Command::new("kill")
-                .args(["-9", &process.pid.to_string()])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            killed += 1;
-        }
-    }
-    assert!(killed >= 1, "no Claude Code process was found to end");
-}
-
-/// The raw bytes of one pipe direction as the tee entry kept them. A file that is missing or
-/// cannot be read is a failure of the test, never an empty record.
-fn tee_bytes(run: &Path, name: &str) -> Vec<u8> {
-    let path = run.join("config").join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("the tee file {name} is not readable: {e}"))
-}
-
-fn contains(haystack: &[u8], needle: &str) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle.as_bytes())
-}
-
 enum Shape {
     Offline,
     Live,
@@ -2998,4 +2669,201 @@ async fn an_answered_call_stays_answered_when_the_write_fails() {
         "{second:?}"
     );
     assert_eq!(session.pending_calls().count(), 0);
+}
+
+// ---- stage 2, W0: the fixed fixture on the wire ----------------------------------------------
+
+fn paths_that_differ(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
+                paths_that_differ(
+                    &format!("{path}.{key}"),
+                    x.get(key).unwrap_or(&Value::Null),
+                    y.get(key).unwrap_or(&Value::Null),
+                    out,
+                );
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (index, (p, q)) in x.iter().zip(y).enumerate() {
+                paths_that_differ(&format!("{path}[{index}]"), p, q, out);
+            }
+        }
+        _ if a == b => {}
+        _ => out.push(path.to_owned()),
+    }
+}
+
+/// The request body without its `cache_control` markers.
+fn without_cache_control(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, inner)| (key.clone(), without_cache_control(inner)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_cache_control).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Where `cache_control` sits in a request, as `system[1]`, `tools[0]`, `messages[2].content[1]`.
+fn cache_control_positions(body: &Value) -> Vec<(String, Value)> {
+    let mut found = Vec::new();
+    for (key, items) in [("system", &body["system"]), ("tools", &body["tools"])] {
+        for (index, item) in items.as_array().into_iter().flatten().enumerate() {
+            if !item["cache_control"].is_null() {
+                found.push((format!("{key}[{index}]"), item["cache_control"].clone()));
+            }
+        }
+    }
+    for (m, message) in body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (c, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if !block["cache_control"].is_null() {
+                found.push((
+                    format!("messages[{m}].content[{c}]"),
+                    block["cache_control"].clone(),
+                ));
+            }
+        }
+    }
+    found
+}
+
+// Given: two live sessions of one dedicated profile, started by the product launcher with the
+//        pinned CLI, and the fixed fixture (the same two marker lines in the other order, then
+//        the same body)
+// When: each session runs its first input and then an ordinary follow-up
+// Then: the first requests differ in the CLI's billing header, the block that holds the markers
+//       and the metadata only; instructions, tools and every reminder (the account's email
+//       included) are the same; a session's first message stays what it was in its follow-up;
+//       and `cache_control` sits where the product puts it: the two system blocks and the last
+//       block of the last message, none inside the fixture
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_markers_and_metadata()
+{
+    use providers::provider::claude_agent_sdk::measure::fixture::{
+        FOLLOW_UP, PRIMARY, Side, first_input,
+    };
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let mut a = launch(&mock, &profile, profile.account()).await;
+    let mut b = launch(&mock, &profile, profile.account()).await;
+    run_turn(session_of(&mut a), "a1", &first_input(Side::A, PRIMARY)).await;
+    run_turn(session_of(&mut b), "b1", &first_input(Side::B, PRIMARY)).await;
+    run_turn(session_of(&mut a), "a2", FOLLOW_UP).await;
+    run_turn(session_of(&mut b), "b2", FOLLOW_UP).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4, "one request per turn, nothing else");
+    let body = |index: usize| requests[index].body.clone();
+    let (a1, b1, a2, b2) = (body(0), body(1), body(2), body(3));
+
+    // The first requests of the two sessions.
+    let mut differing = Vec::new();
+    paths_that_differ("", &a1, &b1, &mut differing);
+    let last_block = a1["messages"][0]["content"].as_array().unwrap().len() - 1;
+    let marker_block = format!(".messages[0].content[{last_block}].text");
+    differing.sort();
+    let mut expected = vec![
+        ".metadata.user_id".to_owned(),
+        ".system[0].text".to_owned(),
+        marker_block.clone(),
+    ];
+    expected.sort();
+    assert_eq!(
+        differing, expected,
+        "only the billing header, the markers and the metadata differ"
+    );
+    let text_of = |body: &Value| {
+        body["messages"][0]["content"][last_block]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        text_of(&a1),
+        first_input(Side::A, PRIMARY),
+        "the input as the host sent it"
+    );
+    assert_eq!(text_of(&b1), first_input(Side::B, PRIMARY));
+    assert!(
+        a1["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("x-anthropic-billing-header:")
+    );
+    assert_eq!(
+        a1["system"].as_array().unwrap()[1..],
+        b1["system"].as_array().unwrap()[1..],
+        "the host's instructions"
+    );
+    assert_eq!(a1["tools"], b1["tools"], "the catalog, in order");
+    assert_eq!(
+        a1["messages"][0]["content"].as_array().unwrap()[..last_block],
+        b1["messages"][0]["content"].as_array().unwrap()[..last_block],
+        "every reminder is the same, the account's email included"
+    );
+
+    // A follow-up keeps the session's first message as it was.
+    for (first, follow, side) in [(&a1, &a2, "A"), (&b1, &b2, "B")] {
+        assert_eq!(
+            without_cache_control(&first["messages"][0]),
+            without_cache_control(&follow["messages"][0]),
+            "{side}: the first message of the follow-up is the first message of the session"
+        );
+        assert_eq!(
+            first["system"].as_array().unwrap()[1..],
+            follow["system"].as_array().unwrap()[1..],
+            "{side}: instructions"
+        );
+        assert_eq!(first["tools"], follow["tools"], "{side}: catalog");
+        let messages = follow["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.len(),
+            3,
+            "{side}: first input, the answer, the follow-up"
+        );
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"].as_array().unwrap().last().unwrap()["text"],
+            FOLLOW_UP,
+            "{side}: the follow-up is what the host sent"
+        );
+    }
+
+    // The cache boundaries are the product's own: the two system blocks and the last block of
+    // the last message. None is inside the first message of a follow-up, none is on a tool.
+    let one_hour = json!({"type": "ephemeral", "ttl": "1h"});
+    for (name, request) in [("A1", &a1), ("B1", &b1), ("A2", &a2), ("B2", &b2)] {
+        let messages = request["messages"].as_array().unwrap();
+        let last_message = messages.len() - 1;
+        let last = messages[last_message]["content"].as_array().unwrap().len() - 1;
+        assert_eq!(
+            cache_control_positions(request),
+            vec![
+                ("system[1]".to_owned(), one_hour.clone()),
+                ("system[2]".to_owned(), one_hour.clone()),
+                (
+                    format!("messages[{last_message}].content[{last}]"),
+                    one_hour.clone()
+                ),
+            ],
+            "{name}"
+        );
+    }
 }

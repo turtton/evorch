@@ -68,7 +68,7 @@ pub use provider::{
     ApiProtocolConfig, CredentialRefConfig, MetadataSource, ModelEntryConfig, ModelKind,
     ProviderProfileConfig, ProviderTypeConfig,
 };
-pub use provider_backend::{AgentSdkOfflineMock, ProviderBackendConfig};
+pub use provider_backend::{AgentSdkLive, AgentSdkOfflineMock, ProviderBackendConfig};
 pub use pull_requests::PullRequestsConfig;
 pub use role_profile::{
     DEFAULT_ROLE_PROFILE, RoleProfileConfig, chain_kind_problems, is_valid_role_profile_name,

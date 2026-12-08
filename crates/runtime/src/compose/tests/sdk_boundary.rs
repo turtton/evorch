@@ -7,11 +7,12 @@ type Requests = Arc<Mutex<Vec<ChatRequest>>>;
 
 fn sdk_backend() -> config::ProviderBackendConfig {
     config::ProviderBackendConfig::AgentSdk {
-        offline_mock: config::types::AgentSdkOfflineMock {
+        offline_mock: Some(config::types::AgentSdkOfflineMock {
             bundle: "/nix/store/absent-bridge".into(),
             address: "127.0.0.1:9".parse().unwrap(),
             ca_file: "/ca.pem".into(),
-        },
+        }),
+        live: None,
     }
 }
 

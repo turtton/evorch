@@ -17,9 +17,9 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     SummaryBoundaryHost, ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkSettings, close_unsent_boundary, forget_run,
-        install_host_services, live_sessions, release_run, run_copy_dir, unsent_boundary,
-        wait_retired,
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, close_unsent_boundary,
+        forget_run, install_host_services, live_sessions, release_run, run_copy_dir,
+        unsent_boundary, wait_retired,
     },
     sdk_boundary::{BoundaryFact, SdkBoundary},
 };
@@ -58,8 +58,10 @@ impl Rig {
                 account_id: OFFLINE_ACCOUNT_ID.into(),
                 models: vec![MODEL.into(), OTHER_MODEL.into()],
                 bundle_dir: observed_bundle_dir(),
-                upstream_addr: mock.addr,
-                upstream_ca: ca,
+                launch: SdkLaunch::Offline {
+                    addr: mock.addr,
+                    ca,
+                },
             },
             Some(bus.clone()),
         ));

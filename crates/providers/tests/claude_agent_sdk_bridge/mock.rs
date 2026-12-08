@@ -71,10 +71,28 @@ struct State {
     bearers: Vec<Option<String>>,
     /// Every request that is not a Messages request: its Host header and request line.
     seen: Vec<(String, String)>,
+    /// When set, every Messages request fails this way.
+    messages_failure: Option<MessagesFailure>,
+    /// Header lines added to every successful Messages answer (the plan window's notices).
+    success_headers: Vec<String>,
+    /// The Host header of every Messages request, by ordinal.
+    message_hosts: Vec<String>,
     /// Refresh requests whose body has been read (before any hold or delay).
     refresh_received: tokio::sync::watch::Sender<u64>,
     /// Open: refresh requests answer. Closed: they wait here after their body was read.
     refresh_gate: tokio::sync::watch::Sender<bool>,
+}
+
+/// How a Messages request fails when the mock is told to fail them all. The request is
+/// recorded like any other; only the answer differs.
+#[derive(Debug, Clone)]
+pub enum MessagesFailure {
+    /// This HTTP status with this JSON body.
+    Status(u16, String),
+    /// The connection is closed after the request was read, with nothing written.
+    Disconnect,
+    /// The stream is opened (200 and a `message_start`) and then closed.
+    DisconnectMidStream,
 }
 
 /// A token endpoint that rotates the refresh token at every grant and refuses an old one.
@@ -145,6 +163,9 @@ impl Default for State {
             oauth: None,
             bearers: Vec::new(),
             seen: Vec::new(),
+            messages_failure: None,
+            success_headers: Vec::new(),
+            message_hosts: Vec::new(),
             refresh_received: tokio::sync::watch::channel(0).0,
             refresh_gate: tokio::sync::watch::channel(true).0,
         }
@@ -439,6 +460,22 @@ impl Mock {
         state.rate_limited_ordinals.push(ordinal);
     }
 
+    /// From now on every Messages request fails this way (each is still counted on arrival).
+    /// Every successful Messages answer carries these header lines (`name: value`).
+    pub fn answer_with_headers(&self, lines: &[&str]) {
+        self.state.lock().unwrap().success_headers =
+            lines.iter().map(|l| (*l).to_owned()).collect();
+    }
+
+    /// The Host header of every Messages request, in arrival order.
+    pub fn message_hosts(&self) -> Vec<String> {
+        self.state.lock().unwrap().message_hosts.clone()
+    }
+
+    pub fn fail_messages(&self, failure: MessagesFailure) {
+        self.state.lock().unwrap().messages_failure = Some(failure);
+    }
+
     /// Lets every held request, now and later, answer.
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -489,6 +526,9 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             prompt_bytes: 0,
             cached_bytes: 0,
         });
+        state
+            .message_hosts
+            .push(header_value(&head, "host").unwrap_or_default());
         state.bearers.push(
             header_value(&head, "authorization")
                 .map(|v| v.trim_start_matches("Bearer ").to_owned()),
@@ -666,6 +706,27 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     } else {
         plan_reply(&recorded)
     };
+    let failure = state.lock().unwrap().messages_failure.clone();
+    if let Some(failure) = failure {
+        {
+            let mut state = state.lock().unwrap();
+            state.requests[ordinal - 1] = recorded;
+            let arrived = state.requests.len();
+            state.count.send_replace(arrived);
+        }
+        return match failure {
+            MessagesFailure::Status(code, body) => {
+                respond_json(&mut stream, &format!("{code} Failure"), &body).await
+            }
+            MessagesFailure::Disconnect => stream.shutdown().await,
+            MessagesFailure::DisconnectMidStream => {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+                    .await?;
+                stream.shutdown().await
+            }
+        };
+    }
     let rate_limited_by_text = recorded.last_user_text.contains("[http-429]");
     let hold;
     let rate_limited;
@@ -704,8 +765,18 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         stream.write_all(response.as_bytes()).await?;
         return stream.shutdown().await;
     }
+    let extra: String = state
+        .lock()
+        .unwrap()
+        .success_headers
+        .iter()
+        .map(|line| format!("{line}\r\n"))
+        .collect();
     stream
-        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")
+        .write_all(
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n{extra}connection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await?;
     stream
         .write_all(sse(&body, ordinal, &reply, usage).as_bytes())
@@ -849,6 +920,16 @@ fn many_marker(text: &str) -> Option<Vec<(String, Value)>> {
         .collect()
 }
 
+/// The marker line that opens the first message of the conversation (the stage 2 fixture).
+fn first_marker_line(body: &Value) -> Option<String> {
+    let content = body["messages"][0]["content"].as_array()?;
+    content.iter().find_map(|block| {
+        let text = block["text"].as_str()?;
+        let at = text.find("#\nmarker: ")?;
+        text[at + 2..].lines().next().map(str::to_owned)
+    })
+}
+
 fn plan_reply(request: &Recorded) -> Reply {
     let marker = |tag: &str| {
         let start = request.last_user_text.find(&format!("[{tag}:"))?;
@@ -872,6 +953,16 @@ fn plan_reply(request: &Recorded) -> Reply {
         if let Some((name, input)) = marker("call-two") {
             return Reply::Tools(vec![(name.clone(), input.clone()), (name, input)]);
         }
+    }
+    // The stage 2 fixture's ordinary follow-up asks for the marker line the session read first:
+    // answer with it, as a model that kept its own conversation would.
+    if !request.last_is_tool_result
+        && request
+            .last_user_text
+            .contains("came first in my first message")
+        && let Some(line) = first_marker_line(&request.body)
+    {
+        return Reply::Text(line);
     }
     Reply::Text(if !request.last_is_tool_result {
         format!("Mock reply to message {}", request.message_count)

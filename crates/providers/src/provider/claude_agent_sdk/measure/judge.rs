@@ -1,0 +1,276 @@
+//! The judgement of the two-session cache check (P2-CACHE), from the usage of each call and
+//! nothing else. No token count is derived from sizes; a count the service did not report is
+//! missing, never 0.
+//!
+//! Sessions A and B open with the same tokens in another order ([`super::fixture`]). With `T`
+//! the total input of a first call and `read` what it read from the cache:
+//!
+//! * the pair can be judged only if `T_A == T_B`, `S` (B1's read) is not 0, `S < T - 32` for
+//!   both and A1's own read `R_A < T_A - 32`: an equality would let the control reach the
+//!   passing line, and a 0 observes no shared hit at all;
+//! * a follow-up passes if it read at least `T - 32` of its session's first input, and the
+//!   answer is the session's own marker, not the other's.
+
+use super::fixture::{Lines, Side, expected_answer, first_line};
+
+/// How many tokens a follow-up may read less than the first call's whole input.
+pub const TOLERANCE: u64 = 32;
+
+/// The four counts of one call's usage as reported; `None` is "not reported".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reported {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub read: Option<u64>,
+    pub creation: Option<u64>,
+}
+
+/// A call whose usage was complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    /// Uncached input + cache creation + cache read, each counted once.
+    pub total_input: u64,
+    pub read: u64,
+    pub creation: u64,
+    pub output: u64,
+}
+
+impl Reported {
+    /// # Errors
+    /// The names of the counts that were not reported (or whose sum overflows).
+    pub fn complete(self) -> Result<Call, Vec<&'static str>> {
+        let missing: Vec<&'static str> = [
+            ("input_tokens", self.input),
+            ("output_tokens", self.output),
+            ("cache_read_input_tokens", self.read),
+            ("cache_creation_input_tokens", self.creation),
+        ]
+        .iter()
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| *name)
+        .collect();
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+        let (input, output, read, creation) = (
+            self.input.unwrap_or_default(),
+            self.output.unwrap_or_default(),
+            self.read.unwrap_or_default(),
+            self.creation.unwrap_or_default(),
+        );
+        let total = input
+            .checked_add(read)
+            .and_then(|sum| sum.checked_add(creation))
+            .ok_or_else(|| vec!["total_input_overflow"])?;
+        Ok(Call {
+            total_input: total,
+            read,
+            creation,
+            output,
+        })
+    }
+}
+
+/// Why the pair of first calls cannot tell a reuse of the whole input from a hit on what the two
+/// sessions share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unjudgeable {
+    /// `T_A != T_B`: the two inputs were not counted as the same length.
+    TotalsDiffer,
+    /// `S == 0`: no shared hit was observed, so the control says nothing.
+    NoSharedHit,
+    /// `S >= T - 32` for `side`: the shared part alone would reach the passing line.
+    SharedHitReachesTheLine(Side),
+    /// `R_A >= T_A - 32`: A's own identifier was already in the cache.
+    FirstReadReachesTheLine,
+}
+
+/// Judges the first calls: `Ok` if the follow-ups may be sent.
+///
+/// # Errors
+/// Every reason the pair cannot be judged.
+pub fn judge_pair(a1: &Call, b1: &Call) -> Result<(), Vec<Unjudgeable>> {
+    let mut why = Vec::new();
+    if a1.total_input != b1.total_input {
+        why.push(Unjudgeable::TotalsDiffer);
+    }
+    let s = b1.read;
+    if s == 0 {
+        why.push(Unjudgeable::NoSharedHit);
+    }
+    for (side, call) in [(Side::A, a1), (Side::B, b1)] {
+        if s >= line(call) {
+            why.push(Unjudgeable::SharedHitReachesTheLine(side));
+        }
+    }
+    if a1.read >= line(a1) {
+        why.push(Unjudgeable::FirstReadReachesTheLine);
+    }
+    if why.is_empty() { Ok(()) } else { Err(why) }
+}
+
+/// The passing line of a session: its first call's total input less the tolerance.
+pub const fn line(first: &Call) -> u64 {
+    first.total_input.saturating_sub(TOLERANCE)
+}
+
+/// What one follow-up showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowUp {
+    /// Its read reached `T - 32` of its own session.
+    pub read_reaches_the_line: bool,
+    /// How many tokens its read was short of the line (0 when it reached it).
+    pub short_by: u64,
+    /// The answer is the session's own marker and not the other's.
+    pub answer_is_own: bool,
+}
+
+impl FollowUp {
+    pub const fn passes(self) -> bool {
+        self.read_reaches_the_line && self.answer_is_own
+    }
+}
+
+pub fn judge_follow_up(
+    first: &Call,
+    follow_up: &Call,
+    side: Side,
+    lines: Lines,
+    answer: &str,
+) -> FollowUp {
+    let needed = line(first);
+    FollowUp {
+        read_reaches_the_line: follow_up.read >= needed,
+        short_by: needed.saturating_sub(follow_up.read),
+        answer_is_own: answer.contains(expected_answer(side, lines))
+            && !answer.contains(first_line(side.other(), lines)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::claude_agent_sdk::measure::fixture::PRIMARY;
+
+    fn call(total: u64, read: u64) -> Call {
+        Call {
+            total_input: total,
+            read,
+            creation: total - read,
+            output: 4,
+        }
+    }
+
+    // Given: first calls of equal total whose control hit is small and non-zero
+    // Then: the pair is judgeable
+    #[test]
+    fn a_pair_with_a_small_nonzero_shared_hit_is_judgeable() {
+        assert_eq!(judge_pair(&call(5000, 0), &call(5000, 600)), Ok(()));
+        assert_eq!(judge_pair(&call(5000, 100), &call(5000, 600)), Ok(()));
+    }
+
+    // Given: each way the control can lose its power
+    // Then: the pair is unjudgeable for exactly that reason, the equalities included
+    #[test]
+    fn every_way_the_control_loses_its_power_makes_the_pair_unjudgeable() {
+        let why = |a, b| judge_pair(&a, &b).unwrap_err();
+        assert_eq!(
+            why(call(5000, 0), call(5001, 600)),
+            vec![Unjudgeable::TotalsDiffer]
+        );
+        assert_eq!(
+            why(call(5000, 0), call(5000, 0)),
+            vec![Unjudgeable::NoSharedHit]
+        );
+        // The line is T - 32 = 4968: the shared hit at the line is not below it.
+        assert_eq!(
+            why(call(5000, 0), call(5000, 4968)),
+            vec![
+                Unjudgeable::SharedHitReachesTheLine(Side::A),
+                Unjudgeable::SharedHitReachesTheLine(Side::B)
+            ]
+        );
+        assert!(judge_pair(&call(5000, 0), &call(5000, 4967)).is_ok());
+        // A's own read at the line (equality) or above it.
+        assert_eq!(
+            why(call(5000, 4968), call(5000, 600)),
+            vec![Unjudgeable::FirstReadReachesTheLine]
+        );
+        assert!(judge_pair(&call(5000, 4967), &call(5000, 600)).is_ok());
+    }
+
+    // Given: a follow-up one token short of the line, on the line, and above it
+    // Then: only the first fails, by one token
+    #[test]
+    fn a_follow_up_one_token_short_fails_and_the_line_itself_passes() {
+        let first = call(5000, 0);
+        let own = PRIMARY.x;
+        let check = |read| judge_follow_up(&first, &call(5100, read), Side::A, PRIMARY, own);
+        assert!(!check(4967).passes());
+        assert_eq!(check(4967).short_by, 1);
+        assert!(check(4968).passes());
+        assert!(check(5000).passes());
+    }
+
+    // Given: the other session's marker in the answer
+    // Then: it is not own, with or without the session's own
+    #[test]
+    fn an_answer_with_the_other_sessions_marker_is_crossed() {
+        let first = call(5000, 0);
+        let good = call(5100, 5000);
+        let own = |answer: &str| judge_follow_up(&first, &good, Side::A, PRIMARY, answer);
+        assert!(own(PRIMARY.x).answer_is_own);
+        assert!(!own(PRIMARY.y).answer_is_own);
+        assert!(!own(&format!("{} and {}", PRIMARY.x, PRIMARY.y)).answer_is_own);
+        assert!(!own("OK").answer_is_own);
+    }
+
+    // Given: usage with each count missing in turn
+    // Then: it is incomplete and names the count, never read as 0
+    #[test]
+    fn a_missing_count_is_missing_and_never_zero() {
+        let full = Reported {
+            input: Some(2),
+            output: Some(3),
+            read: Some(4),
+            creation: Some(5),
+        };
+        assert_eq!(full.complete().unwrap().total_input, 11);
+        for (mutate, name) in [
+            (
+                Reported {
+                    input: None,
+                    ..full
+                },
+                "input_tokens",
+            ),
+            (
+                Reported {
+                    output: None,
+                    ..full
+                },
+                "output_tokens",
+            ),
+            (Reported { read: None, ..full }, "cache_read_input_tokens"),
+            (
+                Reported {
+                    creation: None,
+                    ..full
+                },
+                "cache_creation_input_tokens",
+            ),
+        ] {
+            assert_eq!(mutate.complete().unwrap_err(), vec![name]);
+        }
+        assert!(Reported::default().complete().is_err());
+        assert!(
+            Reported {
+                input: Some(u64::MAX),
+                read: Some(1),
+                ..full
+            }
+            .complete()
+            .is_err()
+        );
+    }
+}

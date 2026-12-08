@@ -14,9 +14,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// 4 = user input as an ordered block stream (`input_begin`, `input_chunk`, `input_end`) in
 /// place of the text-only `turn` and `queue_input` frames; 5 = `input_observed`, what the CLI
 /// replayed of a turn input that has an image; 6 = `system_snapshot` in `start`;
-/// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. A bundle
+/// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. 9 = the billing, retry and model signals the host
+/// stops on: overage fields in `rate_limit`, `api_retry`, and `model_usage` in `turn_result`. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -334,6 +335,9 @@ pub enum BridgeFrame {
         /// The CLI's own short message for a failed turn.
         #[serde(default)]
         error_text: Option<String>,
+        /// Every model the turn called, with its counts; `None` when the result carries none.
+        #[serde(default)]
+        model_usage: Option<Vec<ModelUsageSeen>>,
     },
     /// The plan window the CLI reports (5h/7d). Observation only: it carries no
     /// request outcome.
@@ -347,6 +351,26 @@ pub enum BridgeFrame {
         rate_limit_type: Option<String>,
         #[serde(default)]
         utilization: Option<f64>,
+        /// The overage (paid overflow) fields as the CLI reported them: `None` is "not
+        /// reported", which is not "off".
+        #[serde(default)]
+        is_using_overage: Option<bool>,
+        #[serde(default)]
+        overage_in_use: Option<bool>,
+        #[serde(default)]
+        overage_enabled: Option<bool>,
+        /// `allowed`, `allowed_warning`, `rejected`, or `other` for a word outside those.
+        #[serde(default)]
+        overage_status: Option<String>,
+    },
+    /// The CLI will send an API request again. Numbers only.
+    ApiRetry {
+        #[serde(default)]
+        attempt: Option<u64>,
+        #[serde(default)]
+        max_retries: Option<u64>,
+        #[serde(default)]
+        error_status: Option<u64>,
     },
     Rejected {
         turn_id: Option<String>,
@@ -360,6 +384,20 @@ pub enum BridgeFrame {
         detail: Option<Value>,
     },
     Bye,
+}
+
+/// One model of a turn's `modelUsage`. A count the SDK did not report is `None`, never 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsageSeen {
+    pub model: String,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 fn data(part: &ToolContent) -> &str {

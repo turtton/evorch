@@ -214,3 +214,137 @@ backend = { type = "agent-sdk", offline_mock = { bundle = "/nix/store/x-bridge",
     assert_eq!(ledger.child_stats().registered, 0);
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
 }
+
+const ACCOUNT: &str = "acct-0123456789abcdef0123456789abcdef";
+
+// Given: the profiles that name a live launch, with and without the other launch, an
+//        account that is not a digest, a store that is not an absolute path, and an
+//        address for the official hosts
+// When: they are loaded and a client is built
+// Then: exactly the one with the live launch alone, a Nix-store bundle, an absolute store and
+//       an account digest loads and builds, starting no child; nothing the file can say
+//       redirects it, and a profile that is not a subscription cannot carry it
+#[tokio::test]
+async fn a_live_launch_is_chosen_alone_with_a_store_and_the_account_it_is_bound_to() {
+    let live = |fields: &str| {
+        parse(&format!(
+            r#"
+type = "anthropic-subscription"
+models = ["claude-test"]
+default_model = "claude-test"
+backend = {{ type = "agent-sdk", {fields} }}
+"#
+        ))
+    };
+    let own = format!(
+        r#"live = {{ bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}" }}"#
+    );
+    let ledger = SpawnLedger::new();
+    let work = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), work.path())
+        .unwrap();
+    let config = live(&own).unwrap();
+    let profile = ProviderProfile::try_from(("sdk-live", &config)).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn CredentialStore> =
+        Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
+    let _client = build_provider_client(&profile, store, None, &FactoryOptions::default()).unwrap();
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
+
+    let mock = r#"offline_mock = { bundle = "/nix/store/x-bridge", address = "127.0.0.1:9", ca_file = "/ca.pem" }"#;
+    for (case, fields) in [
+        ("both launches", format!("{own}, {mock}")),
+        ("no launch", String::new()),
+        (
+            "a bundle outside the store",
+            format!(
+                r#"live = {{ bundle = "/home/me/bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}" }}"#
+            ),
+        ),
+        (
+            "a relative store",
+            format!(
+                r#"live = {{ bundle = "/nix/store/x-bridge", store = "auth", expected_account = "{ACCOUNT}" }}"#
+            ),
+        ),
+        (
+            "an e-mail as the account",
+            r#"live = { bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "me@example.com" }"#
+                .to_owned(),
+        ),
+        (
+            "no account",
+            r#"live = { bundle = "/nix/store/x-bridge", store = "/private/sdk/auth" }"#.to_owned(),
+        ),
+        (
+            "an address for the official hosts",
+            format!(
+                r#"live = {{ bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}", address = "127.0.0.1:9" }}"#
+            ),
+        ),
+        (
+            "a CA file",
+            format!(
+                r#"live = {{ bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}", ca_file = "/ca.pem" }}"#
+            ),
+        ),
+    ] {
+        assert!(live(&fields).is_err(), "{case} must not load");
+    }
+    // The launch belongs to the subscription profile only.
+    let api = parse(&format!(
+        r#"
+type = "anthropic"
+backend = {{ type = "agent-sdk", {own} }}
+"#
+    ));
+    assert!(api.is_err(), "an API-key profile cannot carry the launch");
+}
+
+// Given: the native client with a fresh credential, as the measurement compares against
+// When: it serves a first turn and a follow-up
+// Then: the whole of what reached the service is one POST /v1/messages per turn: no profile
+//       lookup, no settings, no policy, nothing else (the inventory of the native side)
+#[tokio::test]
+async fn the_native_client_sends_one_messages_request_per_turn_and_nothing_else() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn CredentialStore> =
+        Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
+    CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into())
+        .save(&ClaudeTokenBundle {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at: u64::MAX,
+            account_id: Some("account".into()),
+            email: None,
+            org_id: None,
+            org_name: None,
+        })
+        .unwrap();
+    let server = endpoint().await;
+    let config = subscription(&server.uri(), "");
+    let profile = ProviderProfile::try_from(("claude", &config)).unwrap();
+    let client = build_provider_client(
+        &profile,
+        store,
+        None,
+        &FactoryOptions {
+            claude_installation_id_path: Some(directory.path().join("seed")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        client
+            .send(&ProviderAuth::new(""), &request())
+            .await
+            .unwrap();
+    }
+    let seen = server.received_requests().await.unwrap();
+    let lines: Vec<String> = seen
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    assert_eq!(lines, ["POST /v1/messages", "POST /v1/messages"]);
+}

@@ -131,6 +131,14 @@ impl AccountId {
         Self(format!("acct-{hex}"))
     }
 
+    /// The identifier as written down by the user or saved in a binding: `acct-` and 32
+    /// lower-case hex digits. Anything else (an e-mail address, a raw UUID) is not one.
+    pub fn parse(text: &str) -> Option<Self> {
+        let hex = text.strip_prefix("acct-")?;
+        (hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self(text.to_owned()))
+    }
+
     pub fn of_proof(proof: &AccountProof) -> Self {
         Self::of_uuids(&proof.account_uuid, &proof.organization_uuid)
     }

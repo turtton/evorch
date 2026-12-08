@@ -326,11 +326,12 @@ pub fn sdk_profile_on(mock: &mock::Mock, ca: PathBuf, bundle: PathBuf) -> Provid
         models: vec![config::ModelEntryConfig::enabled(MODEL)],
         default_model: MODEL.into(),
         backend: Some(ProviderBackendConfig::AgentSdk {
-            offline_mock: AgentSdkOfflineMock {
+            offline_mock: Some(AgentSdkOfflineMock {
                 bundle,
                 address: mock.addr,
                 ca_file: ca,
-            },
+            }),
+            live: None,
         }),
         ..Default::default()
     }
