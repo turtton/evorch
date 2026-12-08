@@ -10,13 +10,14 @@
 //! - **Subscription**: a wish stored by evorch. A subscribed thread is followed from the newest
 //!   message it had when it was subscribed; nothing is delivered after it is unsubscribed.
 //! - **Reading**: what the agent may see of a thread, judged afresh at every call. These
-//!   entries are not tools: [`DiscordHost::read_sources`] and its siblings are called by the
+//!   entries are not tools: [`DiscordHost::read_overview`] and its siblings are called by the
 //!   host's own code and tests, and no tool name, schema or catalog reaches them (DC-13).
 //!
 //! A thread comes from its creator and, when it was started from a message, the author of that
-//! message. One blocked origin hides the thread everywhere (no list, no title, no cursor, no
-//! count, no wake); one ignored origin keeps it from being announced or counted but leaves it
-//! readable. If an origin cannot be established, the thread is hidden.
+//! message. One blocked origin hides the thread everywhere (no title, no cursor, no count, no
+//! wake, no reference); one ignored origin keeps it from being announced or counted but leaves it
+//! readable to whoever holds a reference. No call lists threads: a reference comes with the
+//! announcement of a thread, or with the notices of one that is followed. If an origin cannot be established, the thread is hidden.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -43,7 +44,8 @@ use crate::discord::rest::RestError;
 
 // What a REST request is counted as in the limits below: one HTTP request to Discord, whatever it
 // asks for: the list of active threads, one thread, the message a thread started from, the
-// thread-starter message of a thread, the guild's roles, one member, one page of messages.
+// thread-starter message of a thread, the guild's roles, one member. Reading one page of
+// messages is counted as [`PAGE_REQUESTS`], whatever the page holds (see there).
 
 /// REST requests the threads of one source may spend in one tick: its list, the judgement of the
 /// threads it announces or follows, and their pages (per source, per tick).
@@ -54,19 +56,20 @@ pub(super) const REQUESTS_PER_TICK_ALL: usize = 80;
 pub const NEW_THREADS_PER_TICK: usize = 10;
 /// Pages of one subscribed thread read in one tick.
 pub const THREAD_PAGES_PER_TICK: usize = 2;
-/// Threads one `sources` answer shows for one source; hidden threads take no place.
-pub const SOURCES_CHILDREN: usize = 25;
-/// Member lookups one explicit call may make for one source or thread.
+/// Member lookups one explicit call may make for one thread, or one source when its pending
+/// notices are judged.
 pub const CALL_LOOKUPS: usize = 50;
-/// REST requests one explicit call may make for one source (`sources`) or one thread (`overview`,
-/// `messages`, `subscribe`'s judgement; `subscribe` then reads one more page to find its starting
-/// position), and for the pending notices of the threads of one source before they are adopted. A
-/// `sources` call over several parents spends this much for each parent.
+/// REST requests one explicit call may make for one thread (`overview`, `messages`, the judgement
+/// and the starting page of `subscribe`) and for the pending notices of the threads of one source
+/// before they are adopted.
 pub const CALL_REQUESTS: usize = 150;
 /// Longest overview, in Unicode scalars.
 pub const OVERVIEW_SCALARS: usize = 200;
 /// Longest answer of an explicit call, after escaping.
 const MAX_ANSWER_BYTES: usize = 12 * 1024;
+/// What reading one page of messages is counted as: the page and, when it comes back empty, the
+/// three requests that make an empty history believable (channel, guild, the bot as a member).
+const PAGE_REQUESTS: usize = 4;
 /// Messages of a thread one overview page looks through.
 const OVERVIEW_PAGE: u8 = 50;
 const OVERVIEW_PAGES: usize = 2;
@@ -111,6 +114,17 @@ struct Allowance {
 impl Allowance {
     fn request(&mut self) -> Result<(), Stop> {
         self.requests = self.requests.checked_sub(1).ok_or(Stop::Exhausted)?;
+        Ok(())
+    }
+
+    /// Room for reading one page of messages: the page, and the three requests an empty answer
+    /// needs before it can be believed (the channel, the guild, the bot as a member). Reserved
+    /// whole, so that what a page costs never depends on what it holds.
+    fn page(&mut self) -> Result<(), Stop> {
+        self.requests = self
+            .requests
+            .checked_sub(PAGE_REQUESTS)
+            .ok_or(Stop::Exhausted)?;
         Ok(())
     }
 }
@@ -530,7 +544,7 @@ impl DiscordHost {
             .and_then(|cursor| DiscordId::try_from(cursor).ok())
             .unwrap_or_else(|| thread.clone());
         for _ in 0..THREAD_PAGES_PER_TICK {
-            if let Err(stop) = judge.allowance.request() {
+            if let Err(stop) = judge.allowance.page() {
                 return finish(stop);
             }
             let page = match connection
@@ -898,22 +912,12 @@ impl DiscordHost {
         )
     }
 
-    /// The registered parents of the caller's intake and the public threads of each that the
-    /// agent may read, each with a reference. A thread that is hidden is not there, and nothing
-    /// tells a thread that is only ignored from any other.
-    ///
-    /// At most [`SOURCES_CHILDREN`] threads of a source are shown and a source is judged within
-    /// the allowance of one call ([`CALL_REQUESTS`], [`CALL_LOOKUPS`]); what is shown counts
-    /// only threads that may be seen, so hidden ones never take a place. When more threads may
-    /// follow, or the allowance ended before the list did, the entry of the source carries a
-    /// `next_cursor`, an opaque handle of this host that stands for no thread the agent could
-    /// name; passed as `after`, it continues that one source behind the threads already
-    /// judged.
-    pub async fn read_sources(
-        &self,
-        caller: &DiscordCaller,
-        after: Option<&str>,
-    ) -> DiscordToolAnswer {
+    /// The registered parents of the caller's intake, each with a reference to it. It lists no
+    /// thread: a public thread is reached through the announcement of its discovery, which
+    /// carries its reference, and through the notices of a thread that is followed. A list of
+    /// threads would have to judge every thread there is and show only some, and what it took to
+    /// judge the rest could not be kept from telling the agent that they exist.
+    pub async fn read_sources(&self, caller: &DiscordCaller) -> DiscordToolAnswer {
         let root = std::fs::canonicalize(&caller.project_root).ok();
         let mut sources: Vec<(Arc<Connection>, Live)> = self
             .live()
@@ -929,12 +933,6 @@ impl DiscordHost {
             })
             .collect();
         sources.sort_by_key(|(_, live)| live.binding.channel_id.to_string());
-        if let Some(handle) = after {
-            let Some(channel) = self.refs.source_of(handle) else {
-                return DiscordToolAnswer::Unavailable;
-            };
-            sources.retain(|(_, live)| live.binding.channel_id == channel);
-        }
         let mut answered = Vec::new();
         let mut checks = Vec::new();
         for (connection, live) in sources {
@@ -943,19 +941,6 @@ impl DiscordHost {
             }
             let epochs = live.epochs();
             let binding = &live.binding;
-            let resume_after = match after {
-                None => None,
-                Some(handle) => {
-                    let held = self.refs.open(handle, RefKind::Cursor, binding, &epochs);
-                    match held
-                        .ok()
-                        .and_then(|held| held.open(RefKind::Cursor, binding, &epochs).ok().cloned())
-                    {
-                        Some(row) => Some(row),
-                        None => return DiscordToolAnswer::Unavailable,
-                    }
-                }
-            };
             let Some(source_ref) = self.refs.issue(
                 RefKind::Source,
                 binding,
@@ -964,102 +949,8 @@ impl DiscordHost {
             ) else {
                 return DiscordToolAnswer::Unavailable;
             };
-            let mut threads = Vec::new();
-            let mut next_cursor = None;
-            if binding.discover_public_threads {
-                let subscribed: HashSet<String> = self
-                    .storage
-                    .discord_subscribed_threads(
-                        binding.channel_id.to_string(),
-                        epochs.generation.get(),
-                    )
-                    .map(|rows| rows.into_iter().map(|row| row.thread_id).collect())
-                    .unwrap_or_default();
-                let mut judge = Judge::new(
-                    &connection.adapter,
-                    binding,
-                    Allowance {
-                        requests: CALL_REQUESTS,
-                        lookups: CALL_LOOKUPS,
-                    },
-                );
-                if judge.allowance.request().is_err() {
-                    return DiscordToolAnswer::Unavailable;
-                }
-                let Ok(mut listed) = connection.adapter.active_public_threads().await else {
-                    return DiscordToolAnswer::Unavailable;
-                };
-                listed.reverse();
-                let mut index = resume_after
-                    .as_ref()
-                    .and_then(|row| listed.iter().position(|thread| thread.id == *row))
-                    .map_or(0, |at| at + 1);
-                // The row the cursor of this answer stands at: the last one shown when the limit
-                // ended the list (the next visible thread is then judged again, and no thread
-                // that was only hidden is told by the cursor), the last one judged when the
-                // allowance did.
-                let mut last_shown = None;
-                let mut last_judged = None;
-                let mut more_after = None;
-                while index < listed.len() {
-                    let thread = &listed[index];
-                    let origin = match judge.origin(thread).await {
-                        Ok(origin) => origin,
-                        Err(Stop::Exhausted) => {
-                            more_after = last_judged.or_else(|| index.checked_sub(1));
-                            break;
-                        }
-                        Err(Stop::Transient(_)) => return DiscordToolAnswer::Unavailable,
-                    };
-                    let shown = origin.is_some_and(|origin| {
-                        binding.judge_thread(&origin, None).visibility != Visibility::Hidden
-                    });
-                    if shown {
-                        if threads.len() >= SOURCES_CHILDREN {
-                            more_after = last_shown;
-                            break;
-                        }
-                        let Some(thread_ref) = self.refs.issue_in_thread(
-                            RefKind::Thread,
-                            binding,
-                            &epochs,
-                            thread.id.clone(),
-                            thread.id.clone(),
-                            0,
-                        ) else {
-                            return DiscordToolAnswer::Unavailable;
-                        };
-                        threads.push(json!({
-                            "thread_ref": thread_ref,
-                            "title": thread.title,
-                            "subscribed": subscribed.contains(thread.id.as_str()),
-                        }));
-                        last_shown = Some(index);
-                    }
-                    last_judged = Some(index);
-                    index += 1;
-                }
-                let behind = more_after
-                    .map(|at| &listed[at].id)
-                    .or(resume_after.as_ref());
-                if index < listed.len()
-                    && let Some(row) = behind
-                {
-                    let Some(handle) =
-                        self.refs
-                            .issue(RefKind::Cursor, binding, &epochs, row.clone())
-                    else {
-                        return DiscordToolAnswer::Unavailable;
-                    };
-                    next_cursor = Some(handle);
-                }
-            }
             checks.push((live.resolved.name.clone(), epochs));
-            let mut entry = json!({"source_ref": source_ref, "threads": threads});
-            if let (Some(cursor), Some(map)) = (next_cursor, entry.as_object_mut()) {
-                map.insert("next_cursor".into(), Value::String(cursor));
-            }
-            answered.push(entry);
+            answered.push(json!({"source_ref": source_ref}));
         }
         let unchanged = caller.live.is_live()
             && checks.iter().all(|(name, epochs)| {
@@ -1185,6 +1076,9 @@ impl DiscordHost {
             if self.fresh_thread(&call, &mut judge).await.is_none() {
                 return DiscordToolAnswer::Unavailable;
             }
+            if judge.allowance.page().is_err() {
+                return DiscordToolAnswer::Unavailable;
+            }
             match call.connection.adapter.baseline_in(&call.thread).await {
                 Ok(Baseline::At(newest)) => Some(newest.to_string()),
                 Ok(Baseline::EmptyChannel) => None,
@@ -1254,7 +1148,7 @@ async fn overview_of(
     let mut truncated = false;
     let mut has_non_text = false;
     'pages: for _ in 0..OVERVIEW_PAGES {
-        judge.allowance.request().ok()?;
+        judge.allowance.page().ok()?;
         let anchor = PageAnchor::After(DiscordId::try_from(after.to_string()).ok()?);
         let mut page = call
             .connection
@@ -1314,4 +1208,30 @@ async fn overview_of(
     }
     let text = text.trim_end().to_owned();
     Some((text, truncated, has_non_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Allowance, PAGE_REQUESTS, Stop};
+
+    // Given: an allowance of a few requests
+    // When: pages of messages are reserved against it
+    // Then: a page takes what it can cost at most (itself and the three requests an empty answer
+    //       needs), and one that does not fit is refused whole instead of being half paid
+    #[test]
+    fn a_page_is_reserved_at_the_most_it_can_cost() {
+        assert_eq!(
+            PAGE_REQUESTS, 4,
+            "the page and the three that make an empty one believable"
+        );
+        let mut allowance = Allowance {
+            requests: PAGE_REQUESTS + 2,
+            lookups: 0,
+        };
+        assert!(allowance.page().is_ok());
+        assert_eq!(allowance.requests, 2);
+        assert!(matches!(allowance.page(), Err(Stop::Exhausted)));
+        assert_eq!(allowance.requests, 2, "a refused page spends nothing");
+        assert!(allowance.request().is_ok());
+    }
 }

@@ -506,23 +506,25 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     world.phase(AgentRunPhase::Waiting).await;
     world.turn_completed().await;
 
-    // The agent decides from the overview and subscribes. Both are the host's, between turns.
+    // The agent decides from the overview and subscribes. Both are the host's, between turns. The
+    // thread's reference is the one its announcement carried to the provider: of the handles
+    // there, the thread's opens as a thread and the source's does not.
     let caller = world.rig.caller();
-    let sources = match world.rig.host.read_sources(&caller, None).await {
-        runtime::discord_tools::DiscordToolAnswer::Json(line) => {
-            serde_json::from_str::<Value>(&line).unwrap()
+    let announcement = last_user_text(&world.requests()[1]);
+    let mut thread_ref = None;
+    for (at, _) in announcement.match_indices("dref2.") {
+        let handle = &announcement[at..at + "dref2.".len() + 32];
+        if matches!(
+            world.rig.host.read_overview(&caller, handle).await,
+            runtime::discord_tools::DiscordToolAnswer::Json(_)
+        ) {
+            assert!(
+                thread_ref.replace(handle.to_owned()).is_none(),
+                "{announcement}"
+            );
         }
-        runtime::discord_tools::DiscordToolAnswer::Unavailable => panic!("unavailable"),
-    };
-    let thread_ref = sources["sources"][0]["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["title"] == "Release <plans>")
-        .unwrap()["thread_ref"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    }
+    let thread_ref = thread_ref.expect("the announcement carries a reference that opens");
     let overview = match world.rig.host.read_overview(&caller, &thread_ref).await {
         runtime::discord_tools::DiscordToolAnswer::Json(line) => line,
         runtime::discord_tools::DiscordToolAnswer::Unavailable => panic!("unavailable"),
@@ -582,19 +584,6 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     );
     assert!(discovery.contains("thread_discovered"), "{discovery}");
     assert!(discovery.contains("Release ") && discovery.contains("Moderator"));
-    // The handles the announcement carries are the host's: the thread's opens, the source's does
-    // not open as a thread.
-    let mut opened = 0;
-    for (at, _) in discovery.match_indices("dref2.") {
-        let handle = &discovery[at..at + "dref2.".len() + 32];
-        if matches!(
-            world.rig.host.read_overview(&caller, handle).await,
-            runtime::discord_tools::DiscordToolAnswer::Json(_)
-        ) {
-            opened += 1;
-        }
-    }
-    assert_eq!(opened, 1, "{discovery}");
     let thread_notice = last_user_text(&requests[2]);
     assert!(thread_notice.contains(&thread_ref) || thread_notice.contains("thread_ref"));
     assert!(!thread_notice.contains("thread_discovered"));

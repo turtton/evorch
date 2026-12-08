@@ -57,7 +57,7 @@ use super::status::{
 use crate::discord_binding::{ResolvedBinding, resolve_all};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
-pub(in crate::discord) mod threads;
+mod threads;
 
 /// Seconds between two looks at the channel.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
