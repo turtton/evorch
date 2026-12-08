@@ -1719,10 +1719,28 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     // The child's own `/work`, `/tmp` and `/home` (tmpfs of its namespace, which the host sees
     // through the process's root while it lives): empty work directory, and no token anywhere.
     let mut inside = Vec::new();
+    let mut listing = Vec::new();
     for dir in ["work", "tmp", "home"] {
         let root = PathBuf::from(format!("/proc/{}/root/{dir}", claude.pid));
         let scan = scan_tree(&root, &tokens, &[]).unwrap_or_else(|e| panic!("{e}"));
         inside.push((dir, scan.files, scan.symlinks, scan.hits));
+        // What a mismatch shows: each entry's path, type and size, never its content.
+        for (path, kind) in entries_under(&root) {
+            let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+            let kind = if kind.is_dir() {
+                "dir"
+            } else if kind.is_file() {
+                "file"
+            } else if kind.is_symlink() {
+                "link"
+            } else {
+                "other"
+            };
+            listing.push(format!(
+                "{} {kind} {size}",
+                path.strip_prefix(&root).unwrap_or(&path).display()
+            ));
+        }
     }
     assert_eq!(
         inside,
@@ -1731,7 +1749,7 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
             ("tmp", 0, 0, Vec::<String>::new()),
             ("home", 0, 0, Vec::<String>::new()),
         ],
-        "the child's work, tmp and home directories after the 401"
+        "the child's work, tmp and home directories after the 401; entries below them: {listing:?}"
     );
     let status = std::process::Command::new("kill")
         .args(["-9", &claude.pid.to_string()])
