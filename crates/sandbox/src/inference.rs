@@ -135,18 +135,31 @@ impl InferenceSandbox {
     /// be a directory of its own: the same as, inside of or holding the run's transcript
     /// directory is refused, so a credential file never travels with a run's copy.
     ///
+    /// `dir` is handed to the sandbox as it is: it is **not** resolved again here. The caller
+    /// opened and judged that very directory by walking its plain absolute path (see
+    /// [`crate::pinned::open_absolute_directory`]) and keeps the descriptor; what the sandbox
+    /// mounts under this name is checked against that descriptor by the bridge before Claude
+    /// Code exists.
+    ///
     /// # Errors
-    /// The path is not an absolute existing directory, or it overlaps the transcript directory.
+    /// The path is not an absolute plain path of an existing directory, or it overlaps the
+    /// transcript directory.
     pub fn with_auth_dir(mut self, dir: PathBuf) -> Result<Self, SandboxError> {
         let invalid = |detail: String| SandboxError::InvalidSpec { detail };
-        if !dir.is_absolute() || !dir.is_dir() {
+        let plain = dir.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        });
+        if !dir.is_absolute() || !plain || !dir.is_dir() {
             return Err(invalid(format!(
                 "認証ディレクトリは存在する絶対パスのディレクトリでなければなりません: {}",
                 dir.display()
             )));
         }
         let (auth, config) = (
-            std::fs::canonicalize(&dir).map_err(|error| invalid(error.to_string()))?,
+            dir.clone(),
             std::fs::canonicalize(&self.config_dir).map_err(|error| invalid(error.to_string()))?,
         );
         if auth.starts_with(&config) || config.starts_with(&auth) {

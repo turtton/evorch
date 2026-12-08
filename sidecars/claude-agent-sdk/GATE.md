@@ -248,7 +248,8 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 | 読む・書くファイル | `<store>/.credentials.json`（`O_NOFOLLOW` で読み、更新時は mode 0600 で書き戻す）。`<store>` は **`CLAUDE_SECURESTORAGE_CONFIG_DIR`、無ければ `CLAUDE_CONFIG_DIR`**。launcher は前者だけを profile に向け、後者（transcript・`.claude.json`）は run の領域に置く。account は `<config>/.claude.json` の `oauthAccount`。**launcher は何も書かない**：run 側の古い record を（symlink なら link ごと）消し、CLI が起動時に自分の credential で `GET /api/oauth/profile` を引いて record を書く（`profileFetchedAt` 付き）。bridge はその record を、bridge 起動後に書かれ、UUID 2 つが揃う場合に限り proof として `ready` で報告する。 |
 | refresh の宛先 | 期限切れの access token を見つけると、CLI は **`POST https://platform.claude.com/v1/oauth/token`**（JSON、`grant_type=refresh_token`）を送る（実測：`platform.claude.com:443` への tunnel 1 本）。その後 `GET api.anthropic.com/api/oauth/profile`（`api.anthropic.com:443`）。必要な宛先はこの 2 つの `host:443` のみ。relay の `EgressPolicy::anthropic_live()` はこの 2 つだけ許す（offline の `anthropic_inference()` は `api.anthropic.com:443` のみのまま）。 |
 | 排他 | 更新は `<store>/.oauth_refresh.lock`（proper-lockfile の lock ディレクトリ、stale 60 s、5 s ごとに更新）と、`<store>.lock`（旧 lock、取得に失敗しても続行）で排他する。lock は共有の profile ディレクトリ内にあるので、PID namespace が別でも 2 session は互いに排他される。実測：更新を 1.5 s 遅らせた token 端点に 2 session を同時に起動し、grant は 1 回、古い refresh token の送信は 0（端点が拒否した数 0）、後続 session は先行の rotation を読んで使った。 |
-| 失敗時 | refresh が `invalid_grant` で拒否されると、CLI 自身が store の `refreshToken` を空にする（実測）。当該 profile は公式ログインのやり直しが要る。**同じ profile を使う他の run も、次に refresh が要るとき明示エラーになる**（共有の dead token は分離できない。狭い認証面の限界として lead に報告）。他の profile は影響を受けない。一時的な失敗（503）では store の refresh token は変わらず、回復後は走行中の run も新しい run も続く（実測）。 |
+| 失敗時 | refresh が `invalid_grant` で拒否されると、CLI 自身が store の `refreshToken` を空にする（実測：`.credentials.json` が 176 byte に縮む）。当該 profile は公式ログインのやり直しが要る。**同じ profile を使う他の run も、次の引渡しで明示エラーになる**（共有の dead token は分離できない。Q2 の限界）。他の profile は影響を受けない。一時的な失敗（503）では store の refresh token は変わらず、store の中身は lock の一時 entry を除き不変（実測）。**ただし 503 の後の正常な refresh で credential file の世代が変われば、旧世代で照合済みの run は次の引渡しで明示停止する**（下の「世代 gate」）。停止した run は、再開時に保存 binding と再照合して回復する。「回復後は走行中の run も続く」とは言えない（R2 までの記述を訂正）。 |
+| store に現れる entry（実測、名前・種別・mode・nlink・size だけ） | `.credentials.json`：file 0600 nlink 1（176〜265 B）。`.credentials.json.tmp.<8hex>`：file 0600 nlink 1。`.oauth_refresh.lock`：directory 0755 nlink 2（空）。`.oauth_refresh.lock.owner`：file 0644 nlink 1（約 187〜189 B。listing と stat の間に消えることがある）。`.oauth_refresh.lock.owner.tmp.<8hex>`：file 0644 nlink 1。`.storage-write.lock`：directory 0755 nlink 2（空。rotation と invalid_grant で出る）。lock を保持したまま kill すると lock directory と owner が残り（stale 判定は 60 s）、次の CLI が自分で処理する。**host はこれらを消さず、直さない。** |
 | 狭い認証面で成立するか | **成立した。** 通常 home・keyring・core socket・workspace は見せず、見せるのは profile の credential store（書込可、`/session/auth`）と run の transcript（別 mount）だけで、4 項目（S4）を満たした。成立しなければここで止める条件だったが、止める理由は見つからなかった。 |
 
 ## 起動構成（混ぜない）
@@ -267,6 +268,47 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 
 いずれも値を含まない固定文の型付き `AuthRefusal` で、その run の起動だけが失敗し、子は回収される。
 
+## 先行観測（R3、offline、synthetic profile、実 account なし）
+
+停止条件（§7-3）に当たるものはなかった。
+
+| 観測 | 結果 |
+|---|---|
+| bwrap | PATH の bwrap と nix store の 3 build（0.11.2）は `--bind-fd` を持つ。CI の apt 版は未観測。**`--bind-fd` は使わない**（検査した fd を保持し、名前で bind した実体を bridge が CLI 起動前に照合する）。 |
+| (a) refresh なしの世代 | 起動前・ready・通常ターン 2 回・tool 往復 1 回の各前後で `.credentials.json` の (dev, ino, ctime 秒/ns, mtime 秒/ns, size) は全て同一（例：dev=66306 ino=18875333 ctime=mtime=1796699142.168295658 size=259 nlink=1 mode 0600）。refresh POST 0、Messages 4、store の listing は `.credentials.json` のみ。 |
+| (b) 入力 0 の再起動 | 新規（`resume=false`）と再開（`resume=true`）のそれぞれで、start → ready → 入力なしで kill → 同じ session ID・同じ config dir・同じ `resume` で start → ready に達した。transcript は不変（再開：1 file・16 行・12259 B のまま、新規：なし）、Messages 増分 0。 |
+| lock・一時 entry | 上の表のとおり。refresh 中は `.oauth_refresh.lock`・owner・各 tmp が現れ、owner と tmp は listing の後に消えることがある。 |
+
+## store の許可リスト（R3-LOCK）
+
+`auth_store.rs` の `EntryKind` が閉じた集合：上の 6 種の名前（tmp は `<8hex>` の完全一致）だけを許し、各 entry は kind・所有者・mode・nlink・size で判定する（credential は 0600・nlink 1・64 KiB 以下、lock の directory は空で nlink 2・他者書込なし、owner は他者書込なし・4 KiB 以下）。他の名前・`.bak` のような接頭辞だけ一致する名前・内包物・FIFO・symlink・hard link は `ProfileProblem` で起動前に拒否する。listing と stat の間に lock・一時 entry が消えた場合は最大 3 回まで listing し直し、安定しなければ `StoreUnstable`。祖先は plain な絶対 path を no-follow で `/` から辿り、各祖先が自分か root の所有で他者が rename できない directory であることを fd で確かめる（祖先 symlink は `PathNotPlain`、run の領域との重なりは起動前に拒否）。
+
+## 世代 gate（R3-GEN）
+
+世代は `.credentials.json` の (dev, ino, ctime, mtime, size)。host のメモリだけに持ち、frame・binding・永続記録には載せない。
+
+- **gate**：`write_gated` が、認証済みデータ stream（turn・queue した入力・tool result。すべて `send_stream` を通る）の **最初の byte を書く前** に一度だけ世代を比べる。変更・検査不能は `CredentialGenerationChanged`／`CredentialGenerationUnverifiable` で、その stream は 0 byte、session は停止して以後も書かない。`reply_tool` は「pending の確認 → encode → gate → pending から外す → write」の順で、gate が拒否した call は pending のまま。gate を通った call は write が失敗しても二度回答されない（`an_answered_call_stays_answered_when_the_write_fails`）。offline に gate はない。
+- **内部再起動**：起動中に世代が変わった（refresh が走った）場合だけ、入力を渡す前に旧 tree を回収してから 1 回だけ起動し直す。2 回目も変われば `CredentialGenerationChanged`、世代を判定できなければ `CredentialGenerationUnverifiable`。旧 tree の消滅を確認できなければ再起動しない。
+
+## 限界
+
+### 本人決定
+
+- `question-8619ed6c6eb94274786d1d7d0cc89907-0`（A）：CLI は応答の `has_extra_usage_enabled` 欠落を `false` にする。ready の `false` は、項目が実在して off だった証拠ではない。段階 2 の K11 依頼の先頭に「推論を送らず ready まで起動し、実応答に項目が実在することを確認する」手順を含め、項目がなければ live を止める。
+- `question-8619ed6c6eb94274786d1d7d0cc89907-1`（A）：profile が失効したら、同じ profile の run はすべて明示エラーで止まる（再ログインで回復）。
+- `question-b12212a426cd9a1b08182e77d2ff4b36-0`（A）：専用 store は 1 directory = 1 account。切り替えるときは別 directory を作る。
+- `question-b12212a426cd9a1b08182e77d2ff4b36-1`（A）：世代検査は引渡し直前の metadata 比較で、CLI の再読込と原子的ではない。(1) 照合を通って送信済み・応答待ちの間の差替えは取り戻せず、次の引渡し前に止める。(2) 正常な token 更新でも世代が変われば止まり、再開時に再照合する。自動再照合は **issue #1607**（PR 3 の前提）で、1C には入れない。
+
+### plan-review で確定した設計上の限界（本人決定ではない）
+
+- Q1 の確認手段：ready の `false` では項目の実在を確かめられない。許可範囲内で正規化前の存在を確認する方法がない場合も live を止める。K11 の依頼に確認方法と非推論通信を含め、raw 通信・token は採取しない。K11 の上限・K20 は不変。
+- store の許可リストは検査時の entry の判定で、本人と pinned CLI が書ける store の内容を以後も不変にする snapshot ではない。
+- 世代の metadata の一致は token 本文の同一性の証明ではない。**同じ inode に同じサイズで書き換えられ、ctime と mtime の両方が filesystem の同じ timestamp の刻みに収まれば、5 項目が全て一致し、検知できない。**
+- 503 と Q4(2)：503 自体は shared refresh token を失効させない。その後の正常な refresh で世代が変われば、旧世代の run は次の引渡しで止まり、再開時の再照合で回復する。恒久失効は同 profile の再ログインが必要で、別 profile は影響を受けない。
+- store の実体：検査した directory の fd を保持し、名前で bind した実体の dev/inode を bridge が CLI 起動前に照合する。違う実体では CLI を一度も起動せず（`StoreChanged`、試験先への HTTP 0、tree を回収）、照合前の namespace に別実体が一瞬も mount されないことまでは保証しない。照合より前に bridge は auth dir の中身を読まない。
+- 診断：1C は launcher の実 IPC frame の bytes・エラー表示・保持 stderr・障害後の run 領域までを検証し、製品 client は offline のまま。live を製品 client に結ぶ PR では、synthetic profile で製品経路を通し、401・異常終了時の実 ToolResult と履歴、lead・user の表示、ログ・永続診断を検査するまで live を有効にしない。1C の試験で代用しない。なお CLI 自身の transcript 副本（run 領域）には service の error 本文が残る（token ではない。SDK の副本で host は書き換えない）。
+- 「全時点の account 固定」「追加課金ゼロの実証」「製品 E2E の完了」とは言わない。
+
 ## 試験
 
 `crates/providers/tests/claude_agent_sdk_profile.rs`（非 ignored、cache gate の filter に追加）と `sandbox` の単体。
@@ -275,7 +317,7 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 |---|---|---|
 | offline／live を混ぜない | `session.rs::AuthLaunch`、`bridge.mjs` の `start.auth` | `the_launch_shapes_do_not_mix` |
 | 認証面は transcript 領域と別 mount | `inference.rs::with_auth_dir`、`CLAUDE_SECURESTORAGE_CONFIG_DIR` | `an_expired_profile_is_refreshed_through_the_official_hosts_and_infers`、`the_auth_dir_is_a_mount_of_its_own_and_never_overlaps_the_transcript_area` |
-| S3 bearer に結び付いた account の照合（表示と bearer の不一致を含む）／plan 以外／欠落で 0 件 | `auth.rs`（`verify`・`classify`・`prepare`）、`redact.mjs::accountProof` | `a_profile_signed_in_again_as_another_account_sends_nothing`、`a_login_that_is_not_a_plan_login_sends_nothing`、`an_unusable_profile_refuses_before_anything_starts`、`a_resumed_session_is_matched_against_the_saved_binding_first`（resume と seed） |
+| S3 bearer に結び付いた account の照合（表示と bearer の不一致を含む）／plan 以外／欠落で 0 件 | `auth.rs`（`verify`・`classify`・`LiveProfile::pin`・`begin_attempt`）、`redact.mjs::accountProof` | `a_profile_signed_in_again_as_another_account_sends_nothing`、`a_login_that_is_not_a_plan_login_sends_nothing`、`an_unusable_profile_refuses_before_anything_starts`、`a_resumed_session_is_matched_against_the_saved_binding_first`（resume と seed） |
 | 有料 overflow を推論前に拒否 | `auth.rs::verify`（`ExtraUsageNotExcluded`） | `overflow_or_an_unproven_account_is_refused_before_any_input` |
 | S4 ① 期限切れから 2 session | 共有 profile dir の CLI lock | `two_sessions_of_one_expired_profile_start_together_and_a_third_follows` |
 | S4 ② その後の新 session | 同上 | 同上（3 本目） |
@@ -283,6 +325,12 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 | S4 ④ 更新失敗は当該 run のみ（別 profile）／同一 profile では限界 | 起動前の照合 | `a_failed_refresh_stops_that_run_only`、`a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only`、`a_transient_refresh_failure_leaves_the_profile_usable` |
 | 公式 2 宛先のみ | `egress.rs::anthropic_live`、`allowed_destinations` | `the_live_policy_tunnels_the_two_official_hosts_and_refuses_everything_else`、`the_inference_policy_does_not_reach_the_refresh_host` |
 | TLS／hostname 検証（2 host を別々に）・relay 欠落 | 子の CLI（mock CA は試験 feature のみ） | `a_certificate_for_another_name_is_not_accepted`、`each_official_host_is_checked_for_its_own_name`、`a_live_launch_without_its_relay_is_refused_and_spawns_nothing` |
+| D1 検査した実体 | `pinned.rs`・`auth_store.rs::PreparedStore`、`bridge.mjs`（`auth_store_changed`） | `a_store_swapped_before_the_mount_never_starts_claude_code`、`a_store_that_overlaps_the_run_is_refused_before_anything_starts` |
+| D2 許可リスト | `auth_store.rs::{EntryKind,judge}` | `an_unusable_profile_refuses_before_anything_starts`（祖先 symlink・hard link・接頭辞だけの名前・lock の内包物・FIFO・directory など）、単体 `only_the_observed_names_are_known`・`each_entry_is_judged_on_kind_owner_mode_links_and_size` |
+| L1／L2 lock | 同上（host は消さない） | `a_second_session_passes_the_check_while_the_first_holds_the_refresh_lock`、`a_lock_left_by_a_dead_holder_is_neither_refused_nor_removed_by_the_host` |
+| G0〜G3 世代 gate・内部再起動 | `session.rs::{start,credential_gate,write_gated}` | `a_start_is_repeated_once_when_the_credential_changed_under_it`、`a_credential_that_changes_after_ready_stops_the_first_input_and_each_later_one`、`a_credential_that_changes_between_turns_stops_the_next_turn`、`only_a_change_of_the_credential_file_is_a_new_generation`、`a_credential_that_cannot_be_judged_stops_the_start_and_each_input`、`a_queued_input_is_checked_against_the_credential_too`、`a_tool_result_is_checked_against_the_credential_too`、単体 `every_property_of_a_generation_matters` |
+| G3b 回答済みの call | `session.rs::reply_tool` | `an_answered_call_stays_answered_when_the_write_fails` |
+| N／R／P 診断（実 IPC・実 stderr・障害後の run 領域） | `redact.mjs`、`session.rs`（`keep_stderr`） | `a_cli_stderr_reaches_the_pipe_offline_and_never_live`（N）、`a_bridge_stderr_reaches_the_end_of_the_pipe_offline_and_never_live`（R）、`a_failed_turn_and_a_dead_child_report_closed_reasons_only`（P：401 の後と kill の後に run 領域の全 regular file を走査し、token の hit 0・読めない file 0） |
 | 秘密・診断 | bridge の `redact.mjs`（fatal・turn error・stderr diag）、stderr 非保持 | `no_token_appears_in_argv_environment_frames_stderr_or_the_run_copy`、`a_failed_turn_and_a_dead_child_report_closed_reasons_only`、bridge の `test/redact.test.mjs`（CLI の stderr ring・unanswered call の identifying marker） |
 | `live-test-endpoints` が製品 build に無い | `scripts/check-live-endpoints-absent.sh`（CI） | 同 script の `--self-test` |
 

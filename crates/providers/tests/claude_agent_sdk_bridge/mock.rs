@@ -71,6 +71,10 @@ struct State {
     bearers: Vec<Option<String>>,
     /// Every request that is not a Messages request: its Host header and request line.
     seen: Vec<(String, String)>,
+    /// Refresh requests whose body has been read (before any hold or delay).
+    refresh_received: tokio::sync::watch::Sender<u64>,
+    /// Open: refresh requests answer. Closed: they wait here after their body was read.
+    refresh_gate: tokio::sync::watch::Sender<bool>,
 }
 
 /// A token endpoint that rotates the refresh token at every grant and refuses an old one.
@@ -141,6 +145,8 @@ impl Default for State {
             oauth: None,
             bearers: Vec::new(),
             seen: Vec::new(),
+            refresh_received: tokio::sync::watch::channel(0).0,
+            refresh_gate: tokio::sync::watch::channel(true).0,
         }
     }
 }
@@ -304,6 +310,17 @@ impl Mock {
             .transient_failure = true;
     }
 
+    /// The token endpoint grants again after `oauth_refuse_all`.
+    pub fn oauth_accept(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .fail_refresh = false;
+    }
+
     /// The service's access token is past its lifetime (see [`Mock::enable_oauth`]).
     pub fn oauth_access_expired(&self) {
         self.state
@@ -324,6 +341,23 @@ impl Mock {
             .as_mut()
             .unwrap()
             .transient_failure = false;
+    }
+
+    /// From now on a refresh request waits, once its body is read, until
+    /// [`Mock::oauth_release_refresh`]. The wait is not counted by `refresh_posts`.
+    pub fn oauth_hold_refresh(&self) {
+        self.state.lock().unwrap().refresh_gate.send_replace(false);
+    }
+
+    /// Lets the held refresh requests, now and later, answer.
+    pub fn oauth_release_refresh(&self) {
+        self.state.lock().unwrap().refresh_gate.send_replace(true);
+    }
+
+    /// Resolves once `count` refresh requests have had their body read.
+    pub async fn wait_refresh_received(&self, count: u64) {
+        let mut seen = self.state.lock().unwrap().refresh_received.subscribe();
+        let _ = seen.wait_for(|n| *n >= count).await;
     }
 
     /// Refresh requests that reached the token endpoint, whatever the answer.
@@ -511,6 +545,13 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 .is_some_and(|p| p.ends_with("/v1/oauth/token"))
         {
             let sent: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
+            // The body is read: tell the test, then wait while the gate is closed.
+            let mut gate = {
+                let state = state.lock().unwrap();
+                state.refresh_received.send_modify(|n| *n += 1);
+                state.refresh_gate.subscribe()
+            };
+            let _ = gate.wait_for(|open| *open).await;
             let delay = state
                 .lock()
                 .unwrap()

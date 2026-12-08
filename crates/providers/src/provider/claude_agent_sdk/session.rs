@@ -35,6 +35,7 @@ pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, Tr
 
 use super::{
     auth::{AuthRefusal, Endpoints, LiveProfile, StoreIdentity},
+    auth_store::{Generation, PreparedStore},
     bundle::{BridgeBundle, BundleError},
     protocol::{
         AccountProof, AccountReport, AuthStart, BridgeFrame, CatalogTool, CliLaunch, FrameReader,
@@ -53,7 +54,7 @@ const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
 pub enum BridgeError {
     #[error(transparent)]
     Bundle(#[from] BundleError),
-    #[error("the live launch is refused before anything is sent: {0}")]
+    #[error("the credential check refused the session: {0}")]
     Auth(#[from] AuthRefusal),
     #[error("inference sandbox refused to start: {0}")]
     Sandbox(#[from] sandbox::SandboxError),
@@ -345,7 +346,9 @@ pub struct BridgeSession {
     reader: FrameReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: tokio::task::JoinHandle<()>,
-    relay: EgressRelay,
+    relay: Arc<EgressRelay>,
+    /// A live session's pinned store and the generation the account was shown for.
+    guard: Option<CredentialGuard>,
     pending: BTreeSet<String>,
     identity: BridgeIdentity,
     ready: ReadyInfo,
@@ -387,19 +390,91 @@ impl BridgeSession {
         for dir in [&config_dir, &relay_dir] {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
         }
-        // Before the relay, the sandbox or any process exists: a profile that cannot be used
-        // refuses the run here, and the run's old account record is removed.
+        // Before the relay, the sandbox or any process exists: the store of a live launch is
+        // opened by its plain path and judged through that one descriptor, which is kept for
+        // as long as the session lives. A store that cannot be used refuses the run here.
         let store = match &config.launch {
-            AuthLaunch::Live(profile) => Some(profile.prepare(&config_dir)?),
+            AuthLaunch::Live(profile) => Some(Arc::new(profile.pin(&config_dir)?)),
             AuthLaunch::Offline(_) => None,
         };
-        let relay = EgressRelay::start(
-            relay_dir.join("e.sock"),
-            config.launch.egress_policy(),
-            config.launch.connector(),
-        )
-        .map_err(BridgeError::Spawn)?;
+        // One relay for the whole logical launch, also across the one restart below: the
+        // socket is not unlinked and made again between attempts, and what the relay allowed
+        // (the refresh host of the first attempt) stays in its statistics.
+        let relay = Arc::new(
+            EgressRelay::start(
+                relay_dir.join("e.sock"),
+                config.launch.egress_policy(),
+                config.launch.connector(),
+            )
+            .map_err(BridgeError::Spawn)?,
+        );
 
+        let mut restarted = false;
+        loop {
+            // Before Claude Code can exist: the store's entries are judged, the run's old
+            // account record goes, and the generation of the credential file is taken.
+            let before = match (&config.launch, &store) {
+                (AuthLaunch::Live(profile), Some(store)) => {
+                    Some(profile.begin_attempt(store, &config_dir)?)
+                }
+                _ => None,
+            };
+            let mut session = Self::launch(
+                &config,
+                &config_dir,
+                Arc::clone(&relay),
+                store.clone(),
+                bundle_verify,
+                launch_started,
+            )
+            .await?;
+            let (Some(before), Some(store)) = (before, &store) else {
+                return Ok(session);
+            };
+            // The account was shown for the credential Claude Code read. If the credential
+            // file is another version now (a refresh happened while it started), the proof is
+            // not for this generation: nothing was handed to the session yet, so it is
+            // stopped and started once more, and the second start asks the service again.
+            match store.generation() {
+                Some(after) if after == before => {
+                    session.guard = Some(CredentialGuard {
+                        store: Arc::clone(store),
+                        generation: before,
+                        refused: false,
+                    });
+                    return Ok(session);
+                }
+                Some(_) if !restarted => {
+                    restarted = true;
+                    session.retire().await.map_err(|error| {
+                        BridgeError::Startup(format!(
+                            "the first attempt of the launch could not be confirmed gone: {error}"
+                        ))
+                    })?;
+                }
+                Some(_) => {
+                    session.stop_after_refusal().await;
+                    return Err(AuthRefusal::CredentialGenerationChanged.into());
+                }
+                None => {
+                    session.stop_after_refusal().await;
+                    return Err(AuthRefusal::CredentialGenerationUnverifiable.into());
+                }
+            }
+        }
+    }
+
+    /// One launch: sandbox, bridge process, handshake and the checks of what `ready` reports.
+    /// Any failure kills what was started.
+    async fn launch(
+        config: &BridgeConfig,
+        config_dir: &std::path::Path,
+        relay: Arc<EgressRelay>,
+        store: Option<Arc<PreparedStore>>,
+        bundle_verify: Duration,
+        launch_started: Instant,
+    ) -> Result<Self, BridgeError> {
+        let config_dir = config_dir.to_path_buf();
         let bundle = config.bundle.clone();
         let detect_ledger = config.ledger.clone();
         let spawn_ledger = config.ledger.clone();
@@ -434,8 +509,8 @@ impl BridgeSession {
         if let Some(ca) = config.launch.ca_file() {
             sandbox = sandbox.with_ro_file(ca.to_path_buf(), PathBuf::from(SANDBOX_CA_FILE))?;
         }
-        if let AuthLaunch::Live(profile) = &config.launch {
-            sandbox = sandbox.with_auth_dir(profile.dir().to_path_buf())?;
+        if let Some(store) = &store {
+            sandbox = sandbox.with_auth_dir(store.path().to_path_buf())?;
         }
         let mut command = sandbox.command(
             bundle.node(),
@@ -493,6 +568,7 @@ impl BridgeSession {
             stderr_tail,
             stderr_task,
             relay,
+            guard: None,
             pending: BTreeSet::new(),
             identity: BridgeIdentity {
                 bridge: String::new(),
@@ -523,8 +599,9 @@ impl BridgeSession {
             stopped: false,
             retired: None,
         };
+        let identity = store.as_ref().map(|store| store.identity());
         match session
-            .handshake(&config, launch_started, store.as_ref())
+            .handshake(config, launch_started, identity.as_ref())
             .await
         {
             Ok(()) => {
@@ -663,7 +740,55 @@ impl BridgeSession {
     /// stream that is incomplete, out of order or over a limit writes nothing.
     async fn send_stream(&mut self, frames: &[HostFrame]) -> Result<(), BridgeError> {
         let bytes = encode_stream(frames)?;
-        self.write_bytes(&bytes).await
+        self.write_gated(&bytes, None).await
+    }
+
+    /// Whether the credential is still the version the session's account was shown for. A
+    /// live session only; an offline one has no generation. Nothing awaits between this check
+    /// and the write that follows it.
+    fn credential_gate(&mut self) -> Result<(), AuthRefusal> {
+        let Some(guard) = self.guard.as_mut() else {
+            return Ok(());
+        };
+        if guard.refused {
+            return Err(AuthRefusal::CredentialGenerationChanged);
+        }
+        match guard.store.generation() {
+            Some(now) if now == guard.generation => Ok(()),
+            Some(_) => {
+                guard.refused = true;
+                Err(AuthRefusal::CredentialGenerationChanged)
+            }
+            None => {
+                guard.refused = true;
+                Err(AuthRefusal::CredentialGenerationUnverifiable)
+            }
+        }
+    }
+
+    /// The one place an authenticated data stream (a turn, a queued input, a tool result) is
+    /// written: the credential is checked first, the stream is written whole or not at all,
+    /// and `answered` (the call this stream answers) leaves the pending list in between.
+    async fn write_gated(
+        &mut self,
+        bytes: &[u8],
+        answered: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        if let Err(refusal) = self.credential_gate() {
+            self.stop_after_refusal().await;
+            return Err(refusal.into());
+        }
+        if let Some(call_id) = answered {
+            self.pending.remove(call_id);
+        }
+        self.write_bytes(bytes).await
+    }
+
+    /// A refused session never writes again: its tree is stopped and reaped.
+    async fn stop_after_refusal(&mut self) {
+        if let Err(stop) = self.kill().await {
+            tracing::warn!(%stop, "the guard could not confirm the stop of a session refused for its credential");
+        }
     }
 
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -780,10 +905,15 @@ impl BridgeSession {
         // Before the call is taken off the pending list: a result the bridge cannot
         // carry is an error of this step, not an answered call.
         let frames = tool_result_frames(call_id, &content, is_error)?;
-        if !self.pending.remove(call_id) {
+        if !self.pending.contains(call_id) {
             return Err(BridgeError::UnknownCall(call_id.to_owned()));
         }
-        self.send_stream(&frames).await
+        let bytes = encode_stream(&frames)?;
+        // A call that was answered stays answered, whatever happens to the write: once the
+        // credential check passed the call leaves the pending list before the first byte is
+        // written, so a write that failed half-way is never answered a second time. A check
+        // that refuses leaves it pending and writes nothing.
+        self.write_gated(&bytes, Some(call_id)).await
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &str> {
@@ -966,6 +1096,14 @@ impl BridgeSession {
         }
         self.kill().await
     }
+}
+
+/// What ties a live session to the credential its account was shown for.
+struct CredentialGuard {
+    store: Arc<PreparedStore>,
+    generation: Generation,
+    /// Set by the first refusal: nothing is written to this session again.
+    refused: bool,
 }
 
 impl Drop for BridgeSession {

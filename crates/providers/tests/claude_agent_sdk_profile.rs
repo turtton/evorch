@@ -24,6 +24,7 @@ use mock::Mock;
 use providers::provider::claude_agent_sdk::{
     AccountId, AuthKind, AuthLaunch, AuthRefusal, BridgeBundle, BridgeConfig, BridgeError,
     BridgeFrame, BridgeSession, CatalogTool, LiveProfile, LoopbackUpstream, ProfileProblem,
+    ToolContent,
 };
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
@@ -146,7 +147,7 @@ struct Launch {
 }
 
 async fn launch(mock: &Mock, profile: &Profile, expected: AccountId) -> Launch {
-    launch_prepared(mock, profile, expected, |_| {}).await
+    Spec::new(mock, profile, expected).launch().await
 }
 
 /// Like [`launch`], after `prepare` had its say about the run's own config directory (what an
@@ -157,30 +158,116 @@ async fn launch_prepared(
     expected: AccountId,
     prepare: impl FnOnce(&Path),
 ) -> Launch {
-    let dir = private_dir();
-    let run_config = dir.path().join("session").join("config");
-    std::fs::create_dir_all(&run_config).unwrap();
-    private(&dir.path().join("session"), 0o700);
-    private(&run_config, 0o700);
-    prepare(&run_config);
-    let ca = dir.path().join("ca.pem");
-    std::fs::write(&ca, &mock.ca_pem).unwrap();
-    let ledger = SpawnLedger::new();
-    let live = LiveProfile::new(profile.dir.clone(), expected)
-        .redirected_to(LoopbackUpstream::new(mock.addr, ca).unwrap());
-    let config = BridgeConfig::live(
-        bundle(),
-        dir.path().join("session"),
-        "claude-sonnet-4-6".to_owned(),
-        "Offline test.".to_owned(),
-        catalog(),
-        ledger.clone(),
-        live,
-    );
-    Launch {
-        session: BridgeSession::start(config).await,
-        ledger,
-        _dir: dir,
+    Spec::new(mock, profile, expected)
+        .prepared(prepare)
+        .launch()
+        .await
+}
+/// What runs on the run directory before the launch.
+type PrepareHook<'a> = Box<dyn FnOnce(&Path) + 'a>;
+
+/// Everything a live launch of these tests can vary.
+struct Spec<'a> {
+    mock: &'a Mock,
+    profile: &'a Profile,
+    expected: AccountId,
+    ledger: SpawnLedger,
+    bundle: Option<BridgeBundle>,
+    bwrap: Option<PathBuf>,
+    session_id: Option<String>,
+    resume: bool,
+    config_dir: Option<PathBuf>,
+    prepare: Option<PrepareHook<'a>>,
+    dir: Option<tempfile::TempDir>,
+}
+
+impl<'a> Spec<'a> {
+    fn new(mock: &'a Mock, profile: &'a Profile, expected: AccountId) -> Self {
+        Self {
+            mock,
+            profile,
+            expected,
+            ledger: SpawnLedger::new(),
+            bundle: None,
+            bwrap: None,
+            session_id: None,
+            resume: false,
+            config_dir: None,
+            prepare: None,
+            dir: None,
+        }
+    }
+
+    fn ledger(mut self, ledger: &SpawnLedger) -> Self {
+        self.ledger = ledger.clone();
+        self
+    }
+
+    fn bundle(mut self, bundle: BridgeBundle) -> Self {
+        self.bundle = Some(bundle);
+        self
+    }
+
+    fn bwrap(mut self, program: PathBuf) -> Self {
+        self.bwrap = Some(program);
+        self
+    }
+
+    fn session(mut self, id: &str, resume: bool, config_dir: &Path) -> Self {
+        self.session_id = Some(id.to_owned());
+        self.resume = resume;
+        self.config_dir = Some(config_dir.to_path_buf());
+        self
+    }
+
+    /// The run's own directory, made by the test (so that it can find the run's processes).
+    fn in_dir(mut self, dir: tempfile::TempDir) -> Self {
+        self.dir = Some(dir);
+        self
+    }
+
+    fn prepared(mut self, prepare: impl FnOnce(&Path) + 'a) -> Self {
+        self.prepare = Some(Box::new(prepare));
+        self
+    }
+
+    async fn launch(mut self) -> Launch {
+        let dir = self.dir.take().unwrap_or_else(private_dir);
+        let run_config = self
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| dir.path().join("session").join("config"));
+        std::fs::create_dir_all(dir.path().join("session")).unwrap();
+        std::fs::create_dir_all(&run_config).unwrap();
+        private(&dir.path().join("session"), 0o700);
+        private(&run_config, 0o700);
+        if let Some(prepare) = self.prepare {
+            prepare(&run_config);
+        }
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, &self.mock.ca_pem).unwrap();
+        let live = LiveProfile::new(self.profile.dir.clone(), self.expected)
+            .redirected_to(LoopbackUpstream::new(self.mock.addr, ca).unwrap());
+        let mut config = BridgeConfig::live(
+            self.bundle.unwrap_or_else(bundle),
+            dir.path().join("session"),
+            "claude-sonnet-4-6".to_owned(),
+            "Offline test.".to_owned(),
+            catalog(),
+            self.ledger.clone(),
+            live,
+        );
+        config.bwrap_program = self.bwrap;
+        if let Some(id) = self.session_id {
+            config.session_id = id;
+        }
+        config.resume = self.resume;
+        config.config_dir = self.config_dir;
+        Launch {
+            session: BridgeSession::start(config).await,
+            ledger: self.ledger,
+            _dir: dir,
+        }
     }
 }
 
@@ -250,8 +337,38 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Every regular file of the run directory is read for the given secrets. Only counts and the
+/// names of files come back; a file that cannot be read is counted, never skipped silently.
+fn scan_run_files(run_dir: &Path, secrets: &[String]) -> (Vec<String>, usize, usize) {
+    let (mut hits, mut read, mut unreadable) = (Vec::new(), 0, 0);
+    for path in files_under(run_dir) {
+        let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+        if !is_regular {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            unreadable += 1;
+            continue;
+        };
+        read += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        hits.extend(
+            secrets
+                .iter()
+                .filter(|secret| text.contains(secret.as_str()))
+                .map(|_| path.display().to_string()),
+        );
+    }
+    (hits, read, unreadable)
+}
+
 fn run_config(launched: &Launch) -> PathBuf {
     launched._dir.path().join("session").join("config")
+}
+
+/// The directory of the run (what the tee entry's files are relative to is its `config`).
+fn run_root(launched: &Launch) -> PathBuf {
+    launched._dir.path().join("session")
 }
 
 fn count_in_tree(session: &BridgeSession, needles: &[String]) -> Vec<String> {
@@ -588,22 +705,30 @@ async fn a_failed_refresh_stops_that_run_only() {
     assert_eq!(bad.ledger.child_stats().unconfirmed, 0);
 }
 
-// Given: two runs on one profile, whose access token then expires, and a service that
-//        refuses the refresh token for good (invalid_grant)
-// When: a third run starts from the profile, and the first run takes its next turn
-// Then: both are explicit errors that sent no Messages request (the starting run a typed
-//       refusal, the running one a failed turn), the CLI has emptied the shared refresh token
-//       (the service declared it dead), and a run of another profile is not touched. This
-//       is the limit of the narrow surface: one dead refresh token is shared by all runs of its
-//       profile, and only a new login of that profile repairs it.
+// Given: a run of a profile (with its own transcript copy) and then the profile's access token
+//        expiring, the service refusing the refresh token for good (invalid_grant), and a run of
+//        another profile
+// When: a new run starts from the profile, the first run is handed its next input, the first
+//       run is resumed before and after the profile was signed in again as the same account
+// Then: the new run is the typed refusal and sent nothing; the first run's input is refused at
+//       the send itself (not by a failed turn that was waited for), also as no request left;
+//       the resume is refused while the token is dead; after the new login it is checked again
+//       and goes on with its own history; the other profile is never touched. This is the
+//       limit of the narrow surface (Q2): one dead refresh token is shared by all runs of its
+//       profile, and only a new login of that profile repairs it
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only() {
     let mock = Mock::start().await;
     let root = private_dir();
-    let profile = Profile::create(root.path(), "max", false);
+    let mut profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
-    let mut running = launch(&mock, &profile, profile.account()).await;
-    run_turn(session_of(&mut running), "a1", "hello").await;
+    let copy = private_dir();
+    let (config, session_id) = (copy.path().join("copy"), uuid::Uuid::new_v4().to_string());
+    let mut running = Spec::new(&mock, &profile, profile.account())
+        .session(&session_id, false, &config)
+        .launch()
+        .await;
+    run_turn(session_of(&mut running), "a1", "remember 7").await;
     assert_eq!(mock.requests().len(), 1);
 
     profile.write_credentials("max", true);
@@ -617,21 +742,31 @@ async fn a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only() {
     assert_eq!(profile.credentials()["claudeAiOauth"]["refreshToken"], "");
     assert_eq!(starting.ledger.child_stats().unconfirmed, 0);
 
-    let session = session_of(&mut running);
-    session.send_turn("a2", "hello again").await.unwrap();
-    let frames = until(session, |f| matches!(f, BridgeFrame::TurnResult { .. })).await;
+    let refused = session_of(&mut running)
+        .send_turn("a2", "hello again")
+        .await;
     assert!(
         matches!(
-            frames.last(),
-            Some(BridgeFrame::TurnResult { is_error: true, .. })
+            refused,
+            Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
         ),
-        "{frames:#?}"
+        "{refused:?}"
     );
     assert_eq!(
         mock.requests().len(),
         1,
         "nothing was sent after the refusal"
     );
+
+    let early = Spec::new(&mock, &profile, profile.account())
+        .session(&session_id, true, &config)
+        .launch()
+        .await;
+    assert_eq!(
+        refusal_of(&early),
+        AuthRefusal::NotPlanLogin(AuthKind::NoUsableLogin)
+    );
+    assert_eq!(mock.requests().len(), 1, "no resume input was sent");
 
     // Another profile (another service family) is not involved.
     let other_mock = Mock::start().await;
@@ -641,21 +776,44 @@ async fn a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only() {
     let mut unrelated = launch(&other_mock, &other, other.account()).await;
     let frames = run_turn(session_of(&mut unrelated), "u1", "hello").await;
     assert!(reply_of(&frames).starts_with("Mock reply"));
+
+    // The same account signs in again with new tokens: the resume is checked again and goes on.
+    profile.access = unique("synthetic-access");
+    profile.refresh = unique("synthetic-refresh");
+    profile.expired = false;
+    profile.write_credentials("max", false);
+    profile.serve(&mock);
+    let mut resumed = Spec::new(&mock, &profile, profile.account())
+        .session(&session_id, true, &config)
+        .launch()
+        .await;
+    let frames = run_turn(session_of(&mut resumed), "a3", "and now?").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(mock.requests().len(), 2);
 }
 
-// Given: two runs on one profile, whose access token then expires, and a token endpoint that
-//        is unavailable (503), not refusing the token
-// When: a third run starts, the endpoint recovers, and the first run takes its next turn
-// Then: the shared refresh token is never touched by the failure, and after the recovery the
-//       running run and a new run both infer with a rotated token (no stale token is posted)
+// Given: a run of a profile (with its own transcript copy), then its access token expiring and
+//        a token endpoint that is unavailable (503), not refusing the token
+// When: a new run starts, the endpoint recovers, the old run is handed its next input, and the
+//       old run is resumed from its own copy
+// Then: the new run is refused (the account cannot be shown) and the shared refresh token is never
+//       touched by the failure; after the recovery the old session's direct send is refused (its
+//       credential file was changed), nothing was sent; the resume is checked again, refreshes
+//       with a rotated token (no stale token is posted) and goes on; a new run starts too
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transient_refresh_failure_leaves_the_profile_usable() {
     let mock = Mock::start().await;
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
-    let mut running = launch(&mock, &profile, profile.account()).await;
-    run_turn(session_of(&mut running), "a1", "hello").await;
+    let copy = private_dir();
+    let (config, session_id) = (copy.path().join("copy"), uuid::Uuid::new_v4().to_string());
+    let mut running = Spec::new(&mock, &profile, profile.account())
+        .session(&session_id, false, &config)
+        .launch()
+        .await;
+    run_turn(session_of(&mut running), "a1", "remember 7").await;
+    assert_eq!(mock.requests().len(), 1);
 
     profile.write_credentials("max", true);
     mock.oauth_access_expired();
@@ -671,7 +829,27 @@ async fn a_transient_refresh_failure_leaves_the_profile_usable() {
     assert_eq!(mock.requests().len(), 1);
 
     mock.oauth_recover();
-    let frames = run_turn(session_of(&mut running), "a2", "hello again").await;
+    let refused = session_of(&mut running)
+        .send_turn("a2", "hello again")
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
+        ),
+        "the old session is not written to after the credential changed: {refused:?}"
+    );
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "nothing was sent by the old session"
+    );
+
+    let mut resumed = Spec::new(&mock, &profile, profile.account())
+        .session(&session_id, true, &config)
+        .launch()
+        .await;
+    let frames = run_turn(session_of(&mut resumed), "a3", "and now?").await;
     assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
     let mut fresh = launch(&mock, &profile, profile.account()).await;
     let frames = run_turn(session_of(&mut fresh), "f1", "hello").await;
@@ -876,7 +1054,7 @@ type Case = (&'static str, fn(&mut Profile), ProfileProblem);
 // Then: each is its own typed refusal, before any process or relay exists: nothing was spawned
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unusable_profile_refuses_before_anything_starts() {
-    let cases: [Case; 5] = [
+    let cases: [Case; 14] = [
         (
             "a foreign file in the store",
             |p| {
@@ -905,6 +1083,89 @@ async fn an_unusable_profile_refuses_before_anything_starts() {
             "open directory",
             |p| private(&p.dir, 0o755),
             ProfileProblem::DirectoryNotPrivate,
+        ),
+        (
+            "a link in the path of the store",
+            |p| {
+                let link = p.dir.parent().unwrap().join("link");
+                std::os::unix::fs::symlink(&p.dir, &link).unwrap();
+                p.dir = link;
+            },
+            ProfileProblem::PathNotPlain,
+        ),
+        (
+            "a hard link of the credential file",
+            |p| {
+                std::fs::hard_link(
+                    p.dir.join(".credentials.json"),
+                    p.dir.parent().unwrap().join("linked"),
+                )
+                .unwrap();
+            },
+            ProfileProblem::CredentialsNotPrivate,
+        ),
+        (
+            "a temporary name that is not a name of the CLI",
+            |p| {
+                let temp = p.dir.join(".credentials.json.tmp.zzzzzzzz");
+                std::fs::write(&temp, "{}").unwrap();
+                private(&temp, 0o600);
+            },
+            ProfileProblem::ForeignContent,
+        ),
+        (
+            "a backup copy of the credential file",
+            |p| {
+                let copy = p.dir.join(".credentials.json.bak");
+                std::fs::copy(p.dir.join(".credentials.json"), &copy).unwrap();
+                private(&copy, 0o600);
+            },
+            ProfileProblem::ForeignContent,
+        ),
+        (
+            "a lock that is a file",
+            |p| {
+                std::fs::write(p.dir.join(".oauth_refresh.lock"), "x").unwrap();
+                private(&p.dir.join(".oauth_refresh.lock"), 0o644);
+            },
+            ProfileProblem::ForeignContent,
+        ),
+        (
+            "a file inside the lock directory",
+            |p| {
+                let lock = p.dir.join(".oauth_refresh.lock");
+                std::fs::create_dir(&lock).unwrap();
+                private(&lock, 0o755);
+                std::fs::write(lock.join("anything"), "x").unwrap();
+            },
+            ProfileProblem::ForeignContent,
+        ),
+        (
+            "an owner file others can write",
+            |p| {
+                let owner = p.dir.join(".oauth_refresh.lock.owner");
+                std::fs::write(&owner, "x").unwrap();
+                private(&owner, 0o666);
+            },
+            ProfileProblem::ForeignContent,
+        ),
+        (
+            "a FIFO where the owner file goes",
+            |p| {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(p.dir.join(".oauth_refresh.lock.owner"))
+                    .status()
+                    .expect("mkfifo");
+                assert!(status.success());
+            },
+            ProfileProblem::ForeignContent,
+        ),
+        (
+            "a directory inside the store",
+            |p| {
+                std::fs::create_dir(p.dir.join("nested")).unwrap();
+            },
+            ProfileProblem::ForeignContent,
         ),
         (
             "symlinked credentials",
@@ -1250,6 +1511,7 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     // Messages (a 401 whose body carries an identifying marker).
     profile.serve(&mock);
     let mut launched = launch(&mock, &profile, profile.account()).await;
+    let run_dir = launched._dir.path().to_path_buf();
     let session = session_of(&mut launched);
     mock.oauth_revoke_messages();
     session.send_turn("t1", "hello").await.unwrap();
@@ -1271,6 +1533,22 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     assert!(
         mock.oauth_stats().unauthorized_messages >= 1,
         "the 401 happened"
+    );
+    // The files hold token values never. The CLI's own transcript copy does hold the text of
+    // the service's error (the marker): that file is the SDK's, and it is not a credential.
+    // Positive control: the scan does find the error text where the CLI itself wrote it.
+    let (found, ..) = scan_run_files(&run_dir, &[mock::REVOKED_MARKER.to_owned()]);
+    assert!(
+        found.len() == 1 && found[0].ends_with(".jsonl"),
+        "the scan finds the marker in the CLI transcript only: {found:?}"
+    );
+    let secrets = vec![profile.access.clone(), profile.refresh.clone()];
+    let (hits, read, unreadable) = scan_run_files(&run_dir, &secrets);
+    assert!(read >= 1, "the scan read no file");
+    assert_eq!(
+        (hits, unreadable),
+        (Vec::<String>::new(), 0),
+        "after the 401"
     );
 
     let claude = tree::tree(session.host_pid().unwrap())
@@ -1301,6 +1579,13 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         fatal,
         Some(("cli_exit".to_owned(), "Claude Code exited".to_owned(), None))
     );
+    let (hits, read, unreadable) = scan_run_files(&run_dir, &secrets);
+    assert!(read >= 1, "the scan read no file");
+    assert_eq!(
+        (hits, unreadable),
+        (Vec::<String>::new(), 0),
+        "after the kill"
+    );
     assert!(
         matches!(&end, BridgeError::Eof { stderr_tail } if stderr_tail.is_empty()),
         "{end}"
@@ -1317,4 +1602,1088 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     ] {
         assert!(!shown.contains(secret), "a diagnostic shows {secret}");
     }
+}
+
+// ---- what the store looks like ------------------------------------------------------------
+/// The names in a store, sorted.
+fn store_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Writes the credential file over: a new inode, as an atomic update does.
+fn replace_credentials(dir: &Path) {
+    let bytes = std::fs::read(dir.join(".credentials.json")).unwrap();
+    let temporary = dir.join(format!(".credentials.json.tmp.{:08x}", rand_u32()));
+    std::fs::write(&temporary, bytes).unwrap();
+    private(&temporary, 0o600);
+    std::fs::rename(&temporary, dir.join(".credentials.json")).unwrap();
+}
+
+fn rand_u32() -> u32 {
+    u32::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap())
+}
+
+// ---- stand-in bundles for the diagnostics tests (R3-DIAG) ---------------------------------
+//
+// The real bundle's Node, loader and read-only closure are reused (as in the bridge suite's
+// `old_bridge_bundle`); only the entry point and the "CLI" are small files of a directory of
+// their own, so the product's `open`, isolation and protocol are untouched.
+
+/// Where the tee entry keeps the raw bytes of the two pipes (inside the run's own directory,
+/// which the host sees as `<run>/config`).
+const TEE_OUT: &str = ".pipe-out.bin";
+const TEE_IN: &str = ".pipe-in.bin";
+
+const TEE_ENTRY: &str = r#"
+import { spawn } from "node:child_process";
+import { openSync, writeSync, unlinkSync } from "node:fs";
+const out = openSync("/session/config/.pipe-out.bin", "a");
+const inn = openSync("/session/config/.pipe-in.bin", "a");
+const child = spawn(process.execPath, [REAL_ENTRY], { stdio: ["pipe", "pipe", "inherit"] });
+child.stdout.on("data", (chunk) => {
+  DROP_AT_READY
+  writeSync(out, chunk);
+  process.stdout.write(chunk);
+});
+process.stdin.on("data", (chunk) => { writeSync(inn, chunk); child.stdin.write(chunk); });
+process.stdin.on("end", () => child.stdin.end());
+child.on("close", (code) => process.exit(code ?? 1));
+"#;
+
+/// What the stand-in "CLI" does before it hands over to the real one.
+enum Cli<'a> {
+    /// Hand over at once.
+    PassThrough,
+    /// Write this marker to stderr first (the real Claude Code's stderr is what a failure
+    /// would carry; the stand-in puts an identifying value there).
+    Stderr(&'a str),
+}
+
+/// What the stand-in entry point is.
+enum Entry<'a> {
+    /// The real bridge, with both pipes copied to files of the run's config directory.
+    Tee,
+    /// The same, and the credential file of the store is removed at the moment the ready frame
+    /// passes, before the host has read it.
+    TeeThenCredentialGone,
+    /// A bridge that writes this marker to its own stderr and closes its stdout shortly
+    /// after the write has been delivered.
+    NoisyAndGone(&'a str),
+}
+
+fn stand_in_bundle(dir: &Path, entry: Entry<'_>, cli: Cli<'_>) -> BridgeBundle {
+    use sha2::{Digest, Sha256};
+    let real = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect("the bundle");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(&real).join("bundle.json")).unwrap())
+            .unwrap();
+    let real_entry = manifest["entry"].as_str().unwrap().to_owned();
+    let real_cli = manifest["cli"].as_str().unwrap().to_owned();
+    let node = manifest["node"].as_str().unwrap().to_owned();
+
+    let entry_source = match entry {
+        Entry::Tee => TEE_ENTRY
+            .replace("REAL_ENTRY", &json!(real_entry).to_string())
+            .replace("DROP_AT_READY", ""),
+        Entry::TeeThenCredentialGone => TEE_ENTRY
+            .replace("REAL_ENTRY", &json!(real_entry).to_string())
+            .replace(
+                "DROP_AT_READY",
+                "if (chunk.includes('\"type\":\"ready\"')) { try { unlinkSync(\"/session/auth/.credentials.json\"); } catch {} }",
+            ),
+        Entry::NoisyAndGone(marker) => format!(
+            "process.stderr.write({} + \"\\n\", () => setTimeout(() => process.exit(0), 700));\n",
+            json!(marker)
+        ),
+    };
+    let entry_path = dir.join("entry.mjs");
+    std::fs::write(&entry_path, entry_source).unwrap();
+
+    let noise = match cli {
+        Cli::PassThrough => String::new(),
+        Cli::Stderr(marker) => format!("process.stderr.write({} + \"\\n\");\n", json!(marker)),
+    };
+    let wrapper = format!(
+        "#!{node}\nconst {{ spawn }} = require(\"node:child_process\");\n\
+         require(\"node:fs\").appendFileSync(\"/session/config/.cli-starts\", process.pid + \"\\n\");\n{noise}\
+         const child = spawn({}, process.argv.slice(2), {{ stdio: \"inherit\" }});\n\
+         child.on(\"exit\", (code, signal) => process.exit(code ?? (signal ? 137 : 1)));\n",
+        json!(real_cli)
+    );
+    let cli_path = dir.join("claude");
+    std::fs::write(&cli_path, wrapper).unwrap();
+    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    manifest["entry"] = json!(entry_path);
+    manifest["cli"] = json!(cli_path);
+    manifest["cli_sha256"] = json!(
+        Sha256::digest(std::fs::read(&cli_path).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let ro = manifest["ro_paths"].as_array_mut().unwrap();
+    ro.push(json!(dir));
+    if let Some(real_dir) = Path::new(&real_entry).parent().and_then(Path::parent) {
+        ro.push(json!(real_dir));
+    }
+    std::fs::write(dir.join("bundle.json"), manifest.to_string()).unwrap();
+    BridgeBundle::open(dir).expect("the stand-in bundle")
+}
+
+/// The process IDs (in the sandbox's namespace) of the Claude Code launches this run's stand-in
+/// recorded, one per start, in the config directory `config`.
+fn cli_starts(config: &Path) -> Vec<String> {
+    std::fs::read_to_string(config.join(".cli-starts"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A `bwrap` that swaps the credential store for `decoy` at the moment the launch asks the
+/// sandbox to mount it (an argument that names `/session/auth`), and otherwise is the real one.
+/// Whatever was checked before is then not what is mounted.
+fn swapping_bwrap(dir: &Path, store: &Path, decoy: &Path) -> PathBuf {
+    let on_path = |name: &str| {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    };
+    let real = on_path("bwrap").unwrap_or_else(|| {
+        PathBuf::from("/nix/store/lqndphylsxqwbwm804n473pb4sqb98sh-bubblewrap-0.11.2/bin/bwrap")
+    });
+    // The launcher starts bwrap with an empty environment: every program is named in full.
+    let mv = on_path("mv").expect("mv");
+    let script = dir.join("bwrap");
+    let text = format!(
+        "#!/bin/sh\nfor argument in \"$@\"; do\n  if [ \"$argument\" = /session/auth ]; then\n    {mv} \"{store}\" \"{store}.moved\" && {mv} \"{decoy}\" \"{store}\"\n  fi\ndone\nexec \"{real}\" \"$@\"\n",
+        mv = mv.display(),
+        store = store.display(),
+        decoy = decoy.display(),
+        real = real.display(),
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// A marker of the kind a failing child could print: made now, so no source file holds it.
+fn marker(kind: &str) -> String {
+    unique(&format!("marker-{kind}"))
+}
+
+fn kill_claude(session: &BridgeSession) {
+    let mut killed = 0;
+    for process in tree::tree(session.host_pid().expect("host pid")) {
+        if process.comm == "claude" {
+            let status = std::process::Command::new("kill")
+                .args(["-9", &process.pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            killed += 1;
+        }
+    }
+    assert!(killed >= 1, "no Claude Code process was found to end");
+}
+
+/// The raw bytes of one pipe direction as the tee entry kept them.
+fn tee_bytes(run: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(run.join("config").join(name)).unwrap_or_default()
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+}
+
+enum Shape {
+    Offline,
+    Live,
+}
+
+/// Starts a session of `shape` over `bundle`; the profile and mock are the live ones.
+async fn start_shape(
+    shape: &Shape,
+    bundle: BridgeBundle,
+    mock: &Mock,
+    profile: &Profile,
+    run: &Path,
+) -> (Result<BridgeSession, BridgeError>, SpawnLedger) {
+    let ca = run.join("ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let upstream = LoopbackUpstream::new(mock.addr, ca).unwrap();
+    let ledger = SpawnLedger::new();
+    let config = match shape {
+        Shape::Offline => BridgeConfig::offline(
+            bundle,
+            run.to_path_buf(),
+            "claude-sonnet-4-6".to_owned(),
+            "Offline test.".to_owned(),
+            catalog(),
+            ledger.clone(),
+            upstream,
+        ),
+        Shape::Live => BridgeConfig::live(
+            bundle,
+            run.to_path_buf(),
+            "claude-sonnet-4-6".to_owned(),
+            "Offline test.".to_owned(),
+            catalog(),
+            ledger.clone(),
+            LiveProfile::new(profile.dir.clone(), profile.account()).redirected_to(upstream),
+        ),
+    };
+    (BridgeSession::start(config).await, ledger)
+}
+
+// Given: a stand-in "CLI" that writes an identifying value to its real stderr and a real
+//        Claude Code behind it, run offline (the positive control) and live
+// When: the Claude Code process is ended after ready and the host reads what arrives
+// Then: offline, the value is in the fatal frame's detail and in the raw bytes of the pipe;
+//       live, the fatal frame is the closed `cli_exit` with its fixed message and no detail,
+//       the value is nowhere in the raw bytes, the error text, the kept stderr or the frames
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cli_stderr_reaches_the_pipe_offline_and_never_live() {
+    for shape in [Shape::Offline, Shape::Live] {
+        let live = matches!(shape, Shape::Live);
+        let mock = Mock::start().await;
+        let root = private_dir();
+        let profile = Profile::create(root.path(), "max", false);
+        profile.serve(&mock);
+        let stub = private_dir();
+        let value = marker("cli-stderr");
+        let bundle = stand_in_bundle(stub.path(), Entry::Tee, Cli::Stderr(&value));
+        let run = private_dir();
+        let (session, _ledger) = start_shape(&shape, bundle, &mock, &profile, run.path()).await;
+        let mut session = session.unwrap_or_else(|e| panic!("live={live}: {e}"));
+        kill_claude(&session);
+        let mut frames = Vec::new();
+        let end = loop {
+            match tokio::time::timeout(WAIT, session.next_frame())
+                .await
+                .expect("the end of the child was not reported")
+            {
+                Ok(frame) => frames.push(frame),
+                Err(error) => break error,
+            }
+        };
+        let fatal = frames.iter().find_map(|f| match f {
+            BridgeFrame::Fatal {
+                code,
+                message,
+                detail,
+            } => Some((code.clone(), message.clone(), detail.clone())),
+            _ => None,
+        });
+        let (code, message, detail) =
+            fatal.unwrap_or_else(|| panic!("live={live}: no fatal frame in {frames:?}"));
+        assert_eq!(
+            code, "cli_exit",
+            "live={live}: the SDK ended for another reason first"
+        );
+        let wire = tee_bytes(run.path(), TEE_OUT);
+        assert!(!wire.is_empty(), "the pipe was observed");
+        let shown = format!("{frames:?} {end} {end:?} {}", session.stderr_tail_text());
+        if live {
+            assert_eq!(message, "Claude Code exited");
+            assert_eq!(detail, None);
+            assert!(
+                !contains(&wire, &value),
+                "the value is in the raw bytes of the pipe"
+            );
+            assert!(!shown.contains(&value), "the value is shown: {shown}");
+        } else {
+            assert!(
+                contains(&wire, &value),
+                "the positive control: the raw bytes of an offline pipe carry the stderr"
+            );
+            assert!(format!("{detail:?}").contains(&value));
+        }
+    }
+}
+
+// Given: a bridge stand-in that writes an identifying value to its own stderr and closes
+// When: it is launched offline (the positive control) and live
+// Then: offline, the end of the pipe carries the value in `Eof.stderr_tail`; live, the tail is
+//       empty and the value is in neither the error's text nor its debug form
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_stderr_reaches_the_end_of_the_pipe_offline_and_never_live() {
+    for shape in [Shape::Offline, Shape::Live] {
+        let live = matches!(shape, Shape::Live);
+        let mock = Mock::start().await;
+        let root = private_dir();
+        let profile = Profile::create(root.path(), "max", false);
+        profile.serve(&mock);
+        let stub = private_dir();
+        let value = marker("bridge-stderr");
+        let bundle = stand_in_bundle(stub.path(), Entry::NoisyAndGone(&value), Cli::PassThrough);
+        let run = private_dir();
+        let (session, ledger) = start_shape(&shape, bundle, &mock, &profile, run.path()).await;
+        let error = session
+            .err()
+            .unwrap_or_else(|| panic!("live={live}: the stand-in must not start"));
+        let BridgeError::Eof { stderr_tail } = &error else {
+            panic!("live={live}: expected the end of the pipe, got {error}");
+        };
+        if live {
+            assert_eq!(stderr_tail, "");
+            assert!(!format!("{error} {error:?}").contains(&value));
+        } else {
+            assert!(
+                stderr_tail.contains(&value),
+                "the positive control: {stderr_tail:?}"
+            );
+        }
+        assert_eq!(ledger.child_stats().unconfirmed, 0);
+    }
+}
+
+// ---- R3: the store that was checked is the store that is mounted (D) ----------------------
+
+/// A second private directory with a usable credential of the same profile, to put in the
+/// store's place.
+fn decoy_store(root: &Path, profile: &Profile) -> PathBuf {
+    let decoy = root.join("decoy");
+    std::fs::create_dir_all(&decoy).unwrap();
+    private(&decoy, 0o700);
+    let file = decoy.join(".credentials.json");
+    std::fs::copy(profile.dir.join(".credentials.json"), &file).unwrap();
+    private(&file, 0o600);
+    decoy
+}
+
+// Given: a store that is swapped for another directory at the moment the launch asks the
+//        sandbox to mount it (after the store was opened and judged)
+// When: the live launch starts
+// Then: it is the typed \`StoreChanged\` refusal, Claude Code was never started (its stand-in
+//       recorded no start), the service saw no HTTP request at all, and nothing of the launch
+//       is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_swapped_before_the_mount_never_starts_claude_code() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let decoy = decoy_store(root.path(), &profile);
+    let stub = private_dir();
+    let bwrap = swapping_bwrap(stub.path(), &profile.dir, &decoy);
+    let bundle = stand_in_bundle(stub.path(), Entry::Tee, Cli::PassThrough);
+    let launched = Spec::new(&mock, &profile, profile.account())
+        .bundle(bundle)
+        .bwrap(bwrap)
+        .launch()
+        .await;
+    assert_eq!(refusal_of(&launched), AuthRefusal::StoreChanged);
+    assert!(
+        root.path().join("profile.moved").is_dir(),
+        "the swap happened: the original store was moved away"
+    );
+    assert_eq!(cli_starts(&run_config(&launched)), Vec::<String>::new());
+    assert_eq!(mock.seen_requests(), Vec::<(String, String)>::new());
+    assert_eq!(mock.requests().len(), 0);
+    assert_eq!(mock.profile_bearers().len(), 0);
+    let stats = launched.ledger.child_stats();
+    assert_eq!(
+        (stats.unconfirmed, stats.registered == stats.reaped),
+        (0, true)
+    );
+}
+
+// Given: a profile directory that is the run's own directory, or holds it
+// When: the live launch starts
+// Then: it is the typed overlap refusal before anything is spawned
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_overlaps_the_run_is_refused_before_anything_starts() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    for label in ["holds the run", "is the run's config"] {
+        let dir = private_dir();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
+        let session = dir.path().join("session");
+        let config_dir = session.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        private(&session, 0o700);
+        private(&config_dir, 0o700);
+        let store = if label == "holds the run" {
+            session.clone()
+        } else {
+            config_dir.clone()
+        };
+        let ledger = SpawnLedger::new();
+        let live = LiveProfile::new(store, profile.account())
+            .redirected_to(LoopbackUpstream::new(mock.addr, ca).unwrap());
+        let config = BridgeConfig::live(
+            bundle(),
+            session,
+            "claude-sonnet-4-6".to_owned(),
+            "Offline test.".to_owned(),
+            catalog(),
+            ledger.clone(),
+            live,
+        );
+        let refused = BridgeSession::start(config).await.err().expect("refused");
+        assert!(
+            matches!(
+                refused,
+                BridgeError::Auth(AuthRefusal::Profile(ProfileProblem::OverlapsRun))
+            ),
+            "{label}: {refused}"
+        );
+        assert_eq!(ledger.child_stats().registered, 0, "{label}");
+    }
+}
+
+// ---- R3: the refresh lock and its remains (L) ----------------------------------------------
+
+// Given: an expired profile, a first session whose refresh request was received by the service
+//        and is held (the CLI holds its lock and its owner file now), and a second session
+// When: the second session starts while the first one holds the lock
+// Then: the second session's check of the store passes (its launch goes on to spawn the sandbox)
+//       although the lock and its owner file are there; after the refresh is let through both
+//       sessions infer, one grant was made, no old refresh token was posted, and a third later
+//       session infers with the latest token
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_session_passes_the_check_while_the_first_holds_the_refresh_lock() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", true);
+    profile.serve(&mock);
+    mock.oauth_hold_refresh();
+    let first = launch(&mock, &profile, profile.account());
+    tokio::pin!(first);
+    tokio::select! {
+        () = mock.wait_refresh_received(1) => {}
+        _ = &mut first => panic!("the first launch ended while its refresh was held"),
+    }
+    let held = store_names(&profile.dir);
+    assert!(held.contains(&".oauth_refresh.lock".to_owned()), "{held:?}");
+    assert!(
+        held.contains(&".oauth_refresh.lock.owner".to_owned()),
+        "{held:?}"
+    );
+
+    let second_ledger = SpawnLedger::new();
+    let second = Spec::new(&mock, &profile, profile.account())
+        .ledger(&second_ledger)
+        .launch();
+    tokio::pin!(second);
+    let passed = async {
+        while second_ledger.child_stats().registered == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        () = passed => {}
+        refused = &mut second => panic!(
+            "the second session was stopped while the lock was held: {:?}",
+            refused.session.as_ref().err().map(ToString::to_string)
+        ),
+    }
+    mock.oauth_release_refresh();
+    let (mut first, mut second) = tokio::join!(first, second);
+    let a = run_turn(session_of(&mut first), "ta", "hello a").await;
+    let b = run_turn(session_of(&mut second), "tb", "hello b").await;
+    assert!(reply_of(&a).starts_with("Mock reply"), "{a:#?}");
+    assert!(reply_of(&b).starts_with("Mock reply"), "{b:#?}");
+    let oauth = mock.oauth_stats();
+    assert_eq!(oauth.grants, 1);
+    assert_eq!(
+        (oauth.refused_refresh_tokens, oauth.unauthorized_messages),
+        (0, 0)
+    );
+    let mut third = launch(&mock, &profile, profile.account()).await;
+    let c = run_turn(session_of(&mut third), "tc", "hello c").await;
+    assert!(reply_of(&c).starts_with("Mock reply"), "{c:#?}");
+    assert_eq!(mock.requests().len(), 3);
+}
+
+/// The processes of \`root\`'s sandbox that are Claude Code (or its stand-in), found through the
+/// bridge launcher whose command line names the run's own directory.
+fn claude_pids_of_run(root: &Path) -> Vec<u32> {
+    let mut found = Vec::new();
+    let needle = root.to_string_lossy().into_owned();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if String::from_utf8_lossy(&cmdline).contains(&needle) {
+            found.extend(
+                tree::tree(pid)
+                    .into_iter()
+                    .filter(|process| process.comm == "claude")
+                    .map(|process| process.pid),
+            );
+        }
+    }
+    found
+}
+
+// Given: a first session killed while it holds the refresh lock (the lock directory and its
+//        owner file stay behind, as a dead holder leaves them), the lock made old, and a profile
+//        of another account next to it
+// When: a second session starts from the same profile
+// Then: the leftovers are neither refused nor removed by the host: they are still there when the
+//       second launch has gone on to spawn its sandbox; the CLI deals with the stale lock itself
+//       and the second session infers; the other profile is untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_left_by_a_dead_holder_is_neither_refused_nor_removed_by_the_host() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", true);
+    profile.serve(&mock);
+    let other_root = private_dir();
+    let other = Profile::create(other_root.path(), "max", false);
+    let other_before = std::fs::read(other.dir.join(".credentials.json")).unwrap();
+
+    mock.oauth_hold_refresh();
+    let first_dir = private_dir();
+    let first_root = first_dir.path().to_path_buf();
+    let first = Spec::new(&mock, &profile, profile.account())
+        .in_dir(first_dir)
+        .launch();
+    tokio::pin!(first);
+    tokio::select! {
+        () = mock.wait_refresh_received(1) => {}
+        _ = &mut first => panic!("the first launch ended while its refresh was held"),
+    }
+    let victims = claude_pids_of_run(&first_root);
+    assert!(
+        !victims.is_empty(),
+        "no Claude Code process of the first run was found"
+    );
+    for pid in victims {
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let ended = first.await;
+    assert!(ended.session.is_err(), "the first launch is over");
+    // The service answers the dead holder's request with a refusal (nobody reads it), and
+    // is willing again afterwards: the second session's own refresh must not be a victim of it.
+    mock.oauth_refuse_all();
+    mock.oauth_release_refresh();
+    while mock.oauth_stats().refused_refresh_tokens == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    mock.oauth_accept();
+    let remains = store_names(&profile.dir);
+    assert!(
+        remains.contains(&".oauth_refresh.lock".to_owned()),
+        "{remains:?}"
+    );
+    assert!(
+        remains.contains(&".oauth_refresh.lock.owner".to_owned()),
+        "{remains:?}"
+    );
+    // The lock is past its stale limit, as it would be a minute later.
+    let old = std::time::SystemTime::now() - Duration::from_secs(300);
+    std::fs::File::open(profile.dir.join(".oauth_refresh.lock"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    let ledger = SpawnLedger::new();
+    let second = Spec::new(&mock, &profile, profile.account())
+        .ledger(&ledger)
+        .launch();
+    tokio::pin!(second);
+    let spawned = async {
+        while ledger.child_stats().registered == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        () = spawned => {}
+        refused = &mut second => panic!(
+            "the leftovers were refused: {:?}",
+            refused.session.as_ref().err().map(ToString::to_string)
+        ),
+    }
+    let after_check = store_names(&profile.dir);
+    assert!(
+        after_check.contains(&".oauth_refresh.lock".to_owned())
+            && after_check.contains(&".oauth_refresh.lock.owner".to_owned()),
+        "the host removed what a dead holder left: {after_check:?}"
+    );
+    let mut second = second.await;
+    let frames = run_turn(session_of(&mut second), "t1", "hello").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        std::fs::read(other.dir.join(".credentials.json")).unwrap(),
+        other_before,
+        "the other profile was not touched"
+    );
+}
+
+// ---- R3: what was shown is the credential that is used (G) --------------------------------
+
+/// A live session over the stand-in bundle, with the raw bytes of its pipes kept: the run's
+/// directory and the start counter come with it.
+struct Watched {
+    launched: Launch,
+}
+
+async fn watched(mock: &Mock, profile: &Profile, stub: &Path) -> Watched {
+    let bundle = stand_in_bundle(stub, Entry::Tee, Cli::PassThrough);
+    Watched {
+        launched: Spec::new(mock, profile, profile.account())
+            .bundle(bundle)
+            .launch()
+            .await,
+    }
+}
+
+impl Watched {
+    fn session(&mut self) -> &mut BridgeSession {
+        session_of(&mut self.launched)
+    }
+
+    fn input_bytes(&self) -> Vec<u8> {
+        tee_bytes(&run_root(&self.launched), TEE_IN)
+    }
+}
+
+fn assert_refused(result: &Result<(), BridgeError>, which: AuthRefusal, what: &str) {
+    assert!(
+        matches!(result, Err(BridgeError::Auth(refusal)) if *refusal == which),
+        "{what}: {result:?}"
+    );
+}
+
+// Given: a live session that is ready, and the credential file then replaced by another
+//        account's credential that the service would accept
+// When: the first input is handed to the session, and then another one
+// Then: both are the typed generation refusal; the pipe received no input frame at all; the
+//       service saw no Messages request; the session's tree is gone
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_that_changes_after_ready_stops_the_first_input_and_each_later_one() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    assert!(
+        !run.input_bytes().is_empty(),
+        "the start frame went through the tee"
+    );
+
+    // Account B holds the credential now, and the service knows B's tokens.
+    let b = Profile {
+        account_uuid: unique("account-b"),
+        access: unique("synthetic-access-b"),
+        refresh: unique("synthetic-refresh-b"),
+        ..profile.clone()
+    };
+    b.serve(&mock);
+    std::thread::sleep(Duration::from_millis(20));
+    b.write_credentials("max", false);
+    private(&profile.dir.join(".credentials.json"), 0o600);
+
+    let before = run.input_bytes();
+    let first = run.session().send_turn("t1", "hello").await;
+    assert_refused(
+        &first,
+        AuthRefusal::CredentialGenerationChanged,
+        "first input",
+    );
+    let second = run.session().send_turn("t2", "hello again").await;
+    assert_refused(
+        &second,
+        AuthRefusal::CredentialGenerationChanged,
+        "later input",
+    );
+    assert_eq!(
+        run.input_bytes(),
+        before,
+        "not one byte of an input frame was written"
+    );
+    assert!(!contains(&run.input_bytes(), "input_begin"));
+    assert_eq!(mock.requests().len(), 0);
+    let stats = run.launched.ledger.child_stats();
+    assert_eq!(
+        (stats.unconfirmed, stats.registered == stats.reaped),
+        (0, true)
+    );
+}
+
+// Given: a live session that has completed a turn, and then the credential file changing
+// When: the next turn is handed to it
+// Then: it is refused, the number of Messages requests stays what it was, and the pipe got
+//       nothing for it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_that_changes_between_turns_stops_the_next_turn() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let frames = run_turn(run.session(), "t1", "hello").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"));
+    assert_eq!(mock.requests().len(), 1);
+    let before = run.input_bytes();
+    std::thread::sleep(Duration::from_millis(20));
+    replace_credentials(&profile.dir);
+    let refused = run.session().send_turn("t2", "again").await;
+    assert_refused(
+        &refused,
+        AuthRefusal::CredentialGenerationChanged,
+        "second turn",
+    );
+    assert_eq!(run.input_bytes(), before);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+// Given: live sessions, and one change at a time to the store after the first turn
+// When: the next turn is handed over
+// Then: a new inode (an atomic replacement), the same inode rewritten with another size, and the
+//       same inode rewritten with the same bytes later each stop the turn (and nothing is sent);
+//       the lock directory and its owner file appearing do not, and the turn goes through
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_change_of_the_credential_file_is_a_new_generation() {
+    for change in ["replace", "grow", "same bytes", "lock appears"] {
+        let mock = Mock::start().await;
+        let root = private_dir();
+        let profile = Profile::create(root.path(), "max", false);
+        profile.serve(&mock);
+        let mut launched = launch(&mock, &profile, profile.account()).await;
+        run_turn(session_of(&mut launched), "t1", "hello").await;
+        std::thread::sleep(Duration::from_millis(20));
+        let file = profile.dir.join(".credentials.json");
+        match change {
+            "replace" => replace_credentials(&profile.dir),
+            "grow" => {
+                let mut credentials = profile.credentials();
+                credentials["claudeAiOauth"]["rateLimitTier"] = json!("default_claude_max_20x");
+                std::fs::write(&file, credentials.to_string()).unwrap();
+            }
+            "same bytes" => {
+                use std::io::Write;
+                let bytes = std::fs::read(&file).unwrap();
+                let mut open = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                open.write_all(&bytes).unwrap();
+            }
+            _ => {
+                let lock = profile.dir.join(".oauth_refresh.lock");
+                std::fs::create_dir(&lock).unwrap();
+                std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let owner = profile.dir.join(".oauth_refresh.lock.owner");
+                std::fs::write(&owner, "owner").unwrap();
+                std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let result = session_of(&mut launched).send_turn("t2", "again").await;
+        if change == "lock appears" {
+            assert!(result.is_ok(), "{change}: {result:?}");
+            until(session_of(&mut launched), |f| {
+                matches!(f, BridgeFrame::TurnResult { .. })
+            })
+            .await;
+            assert_eq!(mock.requests().len(), 2, "{change}");
+        } else {
+            assert_refused(&result, AuthRefusal::CredentialGenerationChanged, change);
+            assert_eq!(mock.requests().len(), 1, "{change}");
+        }
+    }
+}
+
+// Given: a started session whose stored credential file is replaced while a refresh is going on
+//        (an expired profile), with the stand-in that counts the starts of Claude Code
+// When: the launch is made once for a profile that is fresh, once for one that needs a refresh,
+//       and once for one whose file is replaced all the time
+// Then: the fresh profile starts Claude Code once; the refreshing one starts it twice (the first
+//       attempt is gone before the second one is made, and the new proof is the new
+//       credential's) and no Messages request was made before the ready of the second; the one
+//       that changes for ever stops after the second attempt with the typed refusal
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
+    // Unchanged: one start.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let run = watched(&mock, &profile, stub.path()).await;
+    assert_eq!(cli_starts(&run_config(&run.launched)).len(), 1);
+
+    // A refresh during the start: two starts, the second with the rotated credential.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", true);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    assert_eq!(cli_starts(&run_config(&run.launched)).len(), 2);
+    assert_eq!(
+        mock.requests().len(),
+        0,
+        "nothing was sent before the second ready"
+    );
+    assert_eq!(mock.oauth_stats().grants, 1);
+    let lookups = mock.profile_bearers();
+    assert!(
+        lookups.last() == Some(&Some(mock.oauth_stats().access)),
+        "the proof that counts was asked for with the rotated credential: {lookups:?}"
+    );
+    let frames = run_turn(run.session(), "t1", "hello").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"));
+    let stats = run.launched.ledger.child_stats();
+    assert_eq!(stats.unconfirmed, 0);
+    assert_eq!(
+        stats.registered - stats.reaped,
+        1,
+        "only the second attempt is alive"
+    );
+
+    // A file that is replaced all the time: the second attempt is the last.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let changer = {
+        let (dir, stop) = (profile.dir.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(25));
+                replace_credentials(&dir);
+            }
+        })
+    };
+    let bundle = stand_in_bundle(stub.path(), Entry::Tee, Cli::PassThrough);
+    let run = Spec::new(&mock, &profile, profile.account())
+        .bundle(bundle)
+        .launch()
+        .await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    changer.join().unwrap();
+    assert_eq!(refusal_of(&run), AuthRefusal::CredentialGenerationChanged);
+    assert_eq!(
+        cli_starts(&run_config(&run)).len(),
+        2,
+        "never a third start"
+    );
+    assert_eq!(mock.requests().len(), 0);
+    let stats = run.ledger.child_stats();
+    assert_eq!(
+        (stats.unconfirmed, stats.registered == stats.reaped),
+        (0, true)
+    );
+}
+
+// Given: a start whose credential file disappears while the ready frame is on its way to the host
+//        (a credential that cannot be judged, not a changed one), and a live session whose file
+//        becomes a link, or readable by others, after its ready
+// When: the start finishes, and the next input is handed over
+// Then: the start is the typed "unverifiable" refusal with nothing sent and the tree gone; the
+//       input is the same refusal, nothing written to the pipe, nothing sent to the service
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_that_cannot_be_judged_stops_the_start_and_each_input() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let bundle = stand_in_bundle(stub.path(), Entry::TeeThenCredentialGone, Cli::PassThrough);
+    let run = Spec::new(&mock, &profile, profile.account())
+        .bundle(bundle)
+        .launch()
+        .await;
+    assert_eq!(
+        refusal_of(&run),
+        AuthRefusal::CredentialGenerationUnverifiable
+    );
+    assert_eq!(mock.requests().len(), 0);
+    let stats = run.ledger.child_stats();
+    assert_eq!(
+        (stats.unconfirmed, stats.registered == stats.reaped),
+        (0, true)
+    );
+
+    for damage in ["a link", "readable by others"] {
+        let mock = Mock::start().await;
+        let root = private_dir();
+        let profile = Profile::create(root.path(), "max", false);
+        profile.serve(&mock);
+        let stub = private_dir();
+        let mut run = watched(&mock, &profile, stub.path()).await;
+        let file = profile.dir.join(".credentials.json");
+        match damage {
+            "a link" => {
+                let elsewhere = profile.dir.parent().unwrap().join("elsewhere");
+                std::fs::rename(&file, &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+            }
+            _ => private(&file, 0o644),
+        }
+        let before = run.input_bytes();
+        let refused = run.session().send_turn("t1", "hello").await;
+        assert_refused(
+            &refused,
+            AuthRefusal::CredentialGenerationUnverifiable,
+            damage,
+        );
+        assert_eq!(run.input_bytes(), before, "{damage}");
+        assert_eq!(mock.requests().len(), 0, "{damage}");
+    }
+}
+
+const CALL: &str = r#"[call-tool:read_file:{"path":"a.txt"}]"#;
+
+/// Starts a turn that ends in a tool call and returns the call's ID.
+async fn tool_call_waiting(run: &mut Watched) -> String {
+    run.session().send_turn("t1", CALL).await.unwrap();
+    let frames = until(run.session(), |f| matches!(f, BridgeFrame::ToolCall { .. })).await;
+    match frames.last() {
+        Some(BridgeFrame::ToolCall { call_id, .. }) => call_id.clone(),
+        other => panic!("no tool call: {other:?}"),
+    }
+}
+
+// Given: a live session that waits for the host's answer to a tool call, and then a change of the
+//        credential file
+// When: a queued user input is handed over (one test), or the tool result (the other)
+// Then: it is refused; not a byte of that stream reached the pipe; the number of Messages
+//       requests is the one of the tool call; the call is still pending (it was not answered
+//       and not turned into an error result); and the session writes nothing more
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_input_is_checked_against_the_credential_too() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let call = tool_call_waiting(&mut run).await;
+    assert_eq!(mock.requests().len(), 1);
+    let before = run.input_bytes();
+    std::thread::sleep(Duration::from_millis(20));
+    replace_credentials(&profile.dir);
+    let refused = run.session().queue_input("q1", "one more thing").await;
+    assert_refused(
+        &refused,
+        AuthRefusal::CredentialGenerationChanged,
+        "queued input",
+    );
+    assert_eq!(run.input_bytes(), before);
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(
+        run.session().pending_calls().collect::<Vec<_>>(),
+        vec![call.as_str()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_result_is_checked_against_the_credential_too() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let call = tool_call_waiting(&mut run).await;
+    let before = run.input_bytes();
+    std::thread::sleep(Duration::from_millis(20));
+    replace_credentials(&profile.dir);
+    let answer = vec![ToolContent::Text {
+        text: "contents".to_owned(),
+    }];
+    let refused = run.session().reply_tool(&call, answer.clone(), false).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(run.input_bytes(), before);
+    assert!(!contains(&run.input_bytes(), "tool_result_begin"));
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(
+        run.session().pending_calls().collect::<Vec<_>>(),
+        vec![call.as_str()]
+    );
+    let again = run.session().reply_tool(&call, answer, false).await;
+    assert!(
+        matches!(
+            &again,
+            Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
+        ),
+        "the session writes nothing more: {again:?}"
+    );
+    assert_eq!(run.input_bytes(), before);
+}
+
+// Given: an offline session that waits for the host's answer to a tool call, whose bridge was
+//        stopped and reaped while the host still holds its input pipe
+// When: the host answers the call with the right ID and content, twice
+// Then: the first answer fails on the write; the second is refused as an unknown call: a call
+//       that went to the write is never answered a second time
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_call_stays_answered_when_the_write_fails() {
+    let mock = Mock::start().await;
+    let dir = private_dir();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let config = BridgeConfig::offline(
+        bundle(),
+        dir.path().join("session"),
+        "claude-sonnet-4-6".to_owned(),
+        "Offline test.".to_owned(),
+        catalog(),
+        SpawnLedger::new(),
+        LoopbackUpstream::new(mock.addr, ca).unwrap(),
+    );
+    let mut session = BridgeSession::start(config)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    session.send_turn("t1", CALL).await.unwrap();
+    let frames = until(&mut session, |f| matches!(f, BridgeFrame::ToolCall { .. })).await;
+    let Some(BridgeFrame::ToolCall { call_id, .. }) = frames.last() else {
+        panic!()
+    };
+    session.kill().await.unwrap();
+    let answer = vec![ToolContent::Text {
+        text: "contents".to_owned(),
+    }];
+    // The pipe breaks a moment after the group was killed: wait until a write fails, so that
+    // the write of the answer below is one that cannot succeed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while session.send_turn("probe", "x").await.is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the pipe never broke");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first = session.reply_tool(call_id, answer.clone(), false).await;
+    assert!(matches!(&first, Err(BridgeError::Protocol(_))), "{first:?}");
+    let second = session.reply_tool(call_id, answer, false).await;
+    assert!(
+        matches!(&second, Err(BridgeError::UnknownCall(id)) if id == call_id),
+        "{second:?}"
+    );
+    assert_eq!(session.pending_calls().count(), 0);
 }

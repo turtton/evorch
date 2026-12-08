@@ -4,6 +4,7 @@
 //! offline configuration reaches it: the upstream is a loopback mock.
 
 mod auth;
+mod auth_store;
 mod bundle;
 mod client;
 mod convert;

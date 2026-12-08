@@ -24,17 +24,15 @@
 //!   `grant_type=refresh_token`); inference and profile lookups go to `api.anthropic.com`.
 //!   Those two `host:443` pairs are the only destinations the relay allows.
 
-use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::protocol::{AccountProof, AccountReport};
+use super::{
+    auth_store::{Generation, PreparedStore},
+    protocol::{AccountProof, AccountReport},
+};
 
-const CREDENTIALS_FILE: &str = ".credentials.json";
-const REFRESH_LOCK: &str = ".oauth_refresh.lock";
 const RUN_ACCOUNT_FILE: &str = ".claude.json";
 
 /// The plan names the CLI reports for a subscription login. Anything else (an API-key label,
@@ -57,6 +55,10 @@ pub enum ProfileProblem {
     UntrustedAncestor,
     #[error("the profile directory holds something besides the credential file and its lock")]
     ForeignContent,
+    #[error("the profile path is not a plain absolute path of directories")]
+    PathNotPlain,
+    #[error("the profile directory kept changing while it was checked")]
+    StoreUnstable,
     #[error("the profile directory holds no credential file")]
     CredentialsMissing,
     #[error("the credential file is not a private regular file of this user")]
@@ -99,6 +101,14 @@ pub enum AuthRefusal {
     ExtraUsageNotExcluded,
     #[error("the credential store that is mounted is not the one that was checked")]
     StoreChanged,
+    #[error(
+        "the credential changed after the account was shown: this input was not sent and the session is stopped; the profile is checked again when the run resumes"
+    )]
+    CredentialGenerationChanged,
+    #[error(
+        "the credential cannot be checked against the one the account was shown for: this input was not sent and the session is stopped"
+    )]
+    CredentialGenerationUnverifiable,
 }
 
 /// A non-secret identifier of an account: a digest of the account and organisation UUIDs the
@@ -183,71 +193,38 @@ impl LiveProfile {
         &self.dir
     }
 
-    /// Checks the profile on disk and removes the run's old account record. Reads no credential:
-    /// only that the credential file exists and is private, and that the directory is the
-    /// kind of place the credential may live in. Returns the identity of the checked store.
+    /// Opens the store by its plain path and judges the directories at and above it (see
+    /// [`PreparedStore::open`]). Nothing is changed and no entry is judged yet.
     ///
     /// # Errors
     /// [`AuthRefusal::Profile`] with the problem found.
-    pub(super) fn prepare(&self, run_config_dir: &Path) -> Result<StoreIdentity, AuthRefusal> {
+    pub(super) fn pin(&self, run_config_dir: &Path) -> Result<PreparedStore, AuthRefusal> {
+        PreparedStore::open(&self.dir, run_config_dir).map_err(AuthRefusal::Profile)
+    }
+
+    /// What every launch attempt does before Claude Code can exist: the entries of the store
+    /// are judged against the closed list, the run's old account record is removed (so the CLI
+    /// must ask the service who the credential belongs to), and the generation of the
+    /// credential file is taken. Reads no credential.
+    ///
+    /// # Errors
+    /// [`AuthRefusal::Profile`] with the problem found; the record is untouched unless every
+    /// check passed.
+    pub(super) fn begin_attempt(
+        &self,
+        store: &PreparedStore,
+        run_config_dir: &Path,
+    ) -> Result<Generation, AuthRefusal> {
         let refuse = AuthRefusal::Profile;
-        let dir_meta = std::fs::symlink_metadata(&self.dir)
-            .ok()
-            .filter(std::fs::Metadata::is_dir)
-            .ok_or(refuse(ProfileProblem::DirectoryMissing))?;
-        let run_owner = std::fs::metadata(run_config_dir)
-            .map_err(|_| refuse(ProfileProblem::OverlapsRun))?
-            .uid();
-        if dir_meta.permissions().mode() & 0o077 != 0 || dir_meta.uid() != run_owner {
-            return Err(refuse(ProfileProblem::DirectoryNotPrivate));
-        }
-        let real = std::fs::canonicalize(&self.dir)
-            .map_err(|_| refuse(ProfileProblem::DirectoryMissing))?;
-        let run = std::fs::canonicalize(run_config_dir)
-            .map_err(|_| refuse(ProfileProblem::OverlapsRun))?;
-        if real.starts_with(&run) || run.starts_with(&real) {
-            return Err(refuse(ProfileProblem::OverlapsRun));
-        }
-        for ancestor in real.ancestors().skip(1) {
-            let meta = std::fs::symlink_metadata(ancestor)
-                .map_err(|_| refuse(ProfileProblem::UntrustedAncestor))?;
-            let mode = meta.permissions().mode();
-            let ours = meta.uid() == run_owner || meta.uid() == 0;
-            let replaceable = mode & 0o022 != 0 && mode & 0o1000 == 0;
-            if !meta.is_dir() || !ours || replaceable {
-                return Err(refuse(ProfileProblem::UntrustedAncestor));
-            }
-        }
-        let entries =
-            std::fs::read_dir(&real).map_err(|_| refuse(ProfileProblem::DirectoryMissing))?;
-        for entry in entries {
-            let entry = entry.map_err(|_| refuse(ProfileProblem::DirectoryMissing))?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let known = name == CREDENTIALS_FILE
-                || name == REFRESH_LOCK
-                || name.starts_with(&format!("{CREDENTIALS_FILE}."));
-            if !known {
-                return Err(refuse(ProfileProblem::ForeignContent));
-            }
-        }
-        let credentials = std::fs::symlink_metadata(real.join(CREDENTIALS_FILE))
-            .map_err(|_| refuse(ProfileProblem::CredentialsMissing))?;
-        if !credentials.is_file()
-            || credentials.permissions().mode() & 0o077 != 0
-            || credentials.uid() != run_owner
-        {
-            return Err(refuse(ProfileProblem::CredentialsNotPrivate));
-        }
+        store.inspect().map_err(refuse)?;
         match std::fs::remove_file(run_config_dir.join(RUN_ACCOUNT_FILE)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(refuse(ProfileProblem::RunRecordNotRemovable)),
         }
-        Ok(StoreIdentity {
-            dev: dir_meta.dev(),
-            ino: dir_meta.ino(),
-        })
+        store
+            .generation()
+            .ok_or(AuthRefusal::CredentialGenerationUnverifiable)
     }
 
     /// Matches what the CLI reports and the service has shown about the credential against the

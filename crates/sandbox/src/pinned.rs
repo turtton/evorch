@@ -682,6 +682,138 @@ pub fn stat_child(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildStat> {
     })
 }
 
+/// Everything the generation and entry rules of a credential store need to know about one
+/// entry or directory, read without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildMeta {
+    pub kind: ChildKind,
+    /// The whole `st_mode`.
+    pub mode: u32,
+    pub size: u64,
+    pub uid: u32,
+    pub nlink: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+fn meta_of(stat: &rustix::fs::Stat) -> ChildMeta {
+    let kind = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+        rustix::fs::FileType::RegularFile => ChildKind::File,
+        rustix::fs::FileType::Directory => ChildKind::Directory,
+        rustix::fs::FileType::Symlink => ChildKind::Symlink,
+        _ => ChildKind::Other,
+    };
+    ChildMeta {
+        kind,
+        mode: stat.st_mode as u32,
+        size: u64::try_from(stat.st_size).unwrap_or_default(),
+        uid: stat.st_uid as u32,
+        nlink: stat.st_nlink as u64,
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino as u64,
+        ctime_sec: stat.st_ctime as i64,
+        ctime_nsec: stat.st_ctime_nsec as i64,
+        mtime_sec: stat.st_mtime as i64,
+        mtime_nsec: stat.st_mtime_nsec as i64,
+    }
+}
+
+/// [`stat_child`] with the owner, link count, identity and times as well.
+///
+/// # Errors
+/// The I/O error of the lookup; `NotFound` for an absent name.
+pub fn stat_child_meta(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildMeta> {
+    rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map(|stat| meta_of(&stat))
+        .map_err(io::Error::from)
+}
+
+/// What an open descriptor is.
+///
+/// # Errors
+/// The I/O error of the `fstat`.
+pub fn stat_fd_meta(fd: &impl AsFd) -> io::Result<ChildMeta> {
+    rustix::fs::fstat(fd)
+        .map(|stat| meta_of(&stat))
+        .map_err(io::Error::from)
+}
+
+/// The names in the directory `dir` (without `.` and `..`), read through the descriptor.
+///
+/// # Errors
+/// The I/O error of the listing.
+pub fn list_directory_names(dir: &impl AsFd) -> io::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut listing = rustix::fs::Dir::read_from(dir).map_err(io::Error::from)?;
+    let mut names = Vec::new();
+    while let Some(entry) = listing.read() {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(OsString::from_vec(name.to_vec()));
+        }
+    }
+    Ok(names)
+}
+
+/// A directory opened by walking its absolute path one component at a time from `/`, never
+/// following a link: the descriptor, its own metadata and the metadata of every directory
+/// above it (from the root down), each read on the very descriptor the walk used.
+#[derive(Debug)]
+pub struct PinnedDirectory {
+    pub fd: OwnedFd,
+    pub meta: ChildMeta,
+    pub ancestors: Vec<ChildMeta>,
+}
+
+/// Opens the directory `path` without a lookup of the path as a whole. The path must be
+/// absolute and made of plain names: no `.`, `..`, empty or link component is accepted.
+///
+/// # Errors
+/// `InvalidInput` for a path that is not plain; a link or a non-directory on the way is the
+/// path-changed error ([`is_path_changed`]); otherwise the I/O error of the open.
+pub fn open_absolute_directory(path: &Path) -> io::Result<PinnedDirectory> {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path is not absolute",
+        ));
+    }
+    let mut names = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(name) => names.push(name.to_owned()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the path has a component that is not a plain name",
+                ));
+            }
+        }
+    }
+    let mut current = rustix::fs::open("/", DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+    let mut ancestors = Vec::new();
+    let mut seen = PathBuf::from("/");
+    for name in &names {
+        ancestors.push(stat_fd_meta(&current)?);
+        seen.push(name);
+        current = rustix::fs::openat(&current, name, DIRECTORY, Mode::empty())
+            .map_err(|error| refusal(error, &seen))?;
+    }
+    let meta = stat_fd_meta(&current)?;
+    Ok(PinnedDirectory {
+        fd: current,
+        meta,
+        ancestors,
+    })
+}
+
 /// The target a link `name` below `parent` holds, as written.
 ///
 /// # Errors
