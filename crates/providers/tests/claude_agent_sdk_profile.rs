@@ -324,42 +324,90 @@ fn reply_of(frames: &[BridgeFrame]) -> String {
         .collect()
 }
 
+/// What a scan of a directory tree saw: how many entries of each kind, and which files (by
+/// path below the root) hold one of the secrets. A symlink is never followed: it is counted,
+/// and the text of its target is looked at.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Scan {
+    files: usize,
+    symlinks: usize,
+    directories: usize,
+    others: usize,
+    fixtures: usize,
+    hits: Vec<String>,
+}
+
+/// Reads every entry below `root` for `secrets`. Anything that cannot be listed, typed or read
+/// is an error, never a skipped entry: a scan that could not see a part of the tree proves
+/// nothing about it. `fixtures` are files of the test's own apparatus (named exactly), which are
+/// counted and left out.
+fn scan_tree(root: &Path, secrets: &[String], fixtures: &[PathBuf]) -> Result<Scan, String> {
+    let mut scan = Scan::default();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let listing = std::fs::read_dir(&dir)
+            .map_err(|e| format!("cannot list {}: {:?}", dir.display(), e.kind()))?;
+        for entry in listing {
+            let entry = entry.map_err(|e| {
+                format!("cannot read an entry of {}: {:?}", dir.display(), e.kind())
+            })?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("cannot type {}: {:?}", path.display(), e.kind()))?;
+            let text = if kind.is_symlink() {
+                scan.symlinks += 1;
+                let target = std::fs::read_link(&path)
+                    .map_err(|e| format!("cannot read link {}: {:?}", path.display(), e.kind()))?;
+                target.to_string_lossy().into_owned()
+            } else if kind.is_dir() {
+                scan.directories += 1;
+                pending.push(path);
+                continue;
+            } else if kind.is_file() {
+                if fixtures.contains(&path) {
+                    scan.fixtures += 1;
+                    continue;
+                }
+                scan.files += 1;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("cannot read {}: {:?}", path.display(), e.kind()))?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                scan.others += 1;
+                continue;
+            };
+            if secrets.iter().any(|secret| text.contains(secret.as_str())) {
+                let below = path.strip_prefix(root).unwrap_or(&path);
+                scan.hits.push(below.display().to_string());
+            }
+        }
+    }
+    scan.hits.sort();
+    Ok(scan)
+}
+
+/// The regular files below `dir` (a link is not followed and not listed). Any failure to see
+/// part of the tree is a failure of the test.
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            found.extend(files_under(&path));
-        } else {
-            found.push(path);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in
+            std::fs::read_dir(&next).unwrap_or_else(|e| panic!("list {}: {e}", next.display()))
+        {
+            let entry = entry.unwrap_or_else(|e| panic!("entry of {}: {e}", next.display()));
+            let kind = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("type of {}: {e}", entry.path().display()));
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                found.push(entry.path());
+            }
         }
     }
     found
-}
-
-/// Every regular file of the run directory is read for the given secrets. Only counts and the
-/// names of files come back; a file that cannot be read is counted, never skipped silently.
-fn scan_run_files(run_dir: &Path, secrets: &[String]) -> (Vec<String>, usize, usize) {
-    let (mut hits, mut read, mut unreadable) = (Vec::new(), 0, 0);
-    for path in files_under(run_dir) {
-        let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
-        if !is_regular {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
-            unreadable += 1;
-            continue;
-        };
-        read += 1;
-        let text = String::from_utf8_lossy(&bytes);
-        hits.extend(
-            secrets
-                .iter()
-                .filter(|secret| text.contains(secret.as_str()))
-                .map(|_| path.display().to_string()),
-        );
-    }
-    (hits, read, unreadable)
 }
 
 /// Returns once the file system's clock is past the last change of the credential file, so that
@@ -1503,27 +1551,73 @@ async fn no_token_appears_in_argv_environment_frames_stderr_or_the_run_copy() {
         );
     }
     assert_eq!(session.stderr_tail_text(), "");
-    let mut hits = Vec::new();
-    for path in files_under(&run_dir) {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        hits.extend(
-            secrets
-                .iter()
-                .filter(|s| text.contains(s.as_str()))
-                .map(|s| format!("{} holds {s}", path.display())),
-        );
+    let scan = scan_tree(&run_dir, &secrets, &[]).expect("the run directory is scanned whole");
+    assert!(scan.files >= 1, "the scan read no file: {scan:?}");
+    assert_eq!(scan.hits, Vec::<String>::new());
+}
+
+/// The places a failure could leave a secret in, all read in full after a stop: the run's own
+/// directory (what the CLI keeps there, its transcript included), the profile's store (where a
+/// token may be only in the credential file itself), and the raw bytes of the pipe in both
+/// directions (what the bridge wrote, with every field, not the frames the host decoded).
+struct Places<'a> {
+    run_dir: &'a Path,
+    store: &'a Path,
+    ipc_out: Vec<u8>,
+    ipc_in: Vec<u8>,
+    fixtures: Vec<PathBuf>,
+}
+
+/// The classification and the counts of what a stop left behind, for the secrets of the
+/// profile. Only credentials count as a finding: the service's error text, which the CLI
+/// writes into its own transcript copy, is recorded apart.
+#[derive(Debug, PartialEq, Eq)]
+struct Findings {
+    /// Files of the run directory holding a token, and the number of files read, links seen.
+    run_hits: Vec<String>,
+    run_read: usize,
+    run_links: usize,
+    /// Files of the profile's store holding a token (only the credential file may).
+    store_hits: Vec<String>,
+    store_read: usize,
+    /// Pipe bytes holding a token or the error text of the service.
+    ipc_hits: usize,
+    ipc_bytes: usize,
+}
+
+fn findings(places: &Places<'_>, tokens: &[String], error_text: &str) -> Findings {
+    let run = scan_tree(places.run_dir, tokens, &places.fixtures)
+        .expect("the run directory is scanned whole");
+    let store = scan_tree(places.store, tokens, &[]).expect("the store is scanned whole");
+    let mut ipc_hits = 0;
+    for bytes in [&places.ipc_out, &places.ipc_in] {
+        ipc_hits += tokens
+            .iter()
+            .map(String::as_str)
+            .chain([error_text])
+            .filter(|needle| contains(bytes, needle))
+            .count();
     }
-    assert_eq!(hits, Vec::<String>::new());
+    Findings {
+        run_hits: run.hits,
+        run_read: run.files,
+        run_links: run.symlinks,
+        store_hits: store.hits,
+        store_read: store.files,
+        ipc_hits,
+        ipc_bytes: places.ipc_out.len() + places.ipc_in.len(),
+    }
 }
 
 // Given: a service that revokes the access token (a 401 whose body carries an identifying
-//        marker), and a Claude Code that is then killed from outside
+//        marker), and a Claude Code that is then killed from outside; the pipe's raw bytes are
+//        kept by a tee in a fixture file of the run
 // When: the failed turn and the dead child are reported
 // Then: the turn failure carries the status and no text of the response, the fatal frame is the
-//       closed `cli_exit` code with its fixed message, and the pipe's end holds no stderr
+//       closed `cli_exit` code with its fixed message, and the pipe's end holds no stderr;
+//       after the 401 and again after the kill, the whole run directory, the whole store and the
+//       raw bytes of both pipe directions hold no token and (in the pipe) no text of the
+//       service's error; a scan that cannot see a part of its tree fails
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     let mock = Mock::start().await;
@@ -1532,12 +1626,19 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     // The credential passes the account check at the start; then the service revokes it for
     // Messages (a 401 whose body carries an identifying marker).
     profile.serve(&mock);
-    let mut launched = launch(&mock, &profile, profile.account()).await;
-    let run_dir = launched._dir.path().to_path_buf();
-    let session = session_of(&mut launched);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let run_dir = run.launched._dir.path().to_path_buf();
+    let fixtures = vec![
+        run_config(&run.launched).join(TEE_OUT),
+        run_config(&run.launched).join(TEE_IN),
+    ];
     mock.oauth_revoke_messages();
-    session.send_turn("t1", "hello").await.unwrap();
-    let frames = until(session, |f| matches!(f, BridgeFrame::TurnResult { .. })).await;
+    run.session().send_turn("t1", "hello").await.unwrap();
+    let frames = until(run.session(), |f| {
+        matches!(f, BridgeFrame::TurnResult { .. })
+    })
+    .await;
     let Some(BridgeFrame::TurnResult {
         is_error,
         api_error_status,
@@ -1556,27 +1657,74 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         mock.oauth_stats().unauthorized_messages >= 1,
         "the 401 happened"
     );
-    // The files hold token values never. The CLI's own transcript copy does hold the text of
-    // the service's error (the marker): that file is the SDK's, and it is not a credential.
-    // Positive control: the scan does find the error text where the CLI itself wrote it.
-    let (found, ..) = scan_run_files(&run_dir, &[mock::REVOKED_MARKER.to_owned()]);
+    // The tokens of the profile, and the ones the refresh after the 401 issued (the store holds
+    // those now): all of them are looked for, at each stop.
+    let tokens_now = || {
+        let mut tokens = mock.oauth_issued();
+        tokens.extend([profile.access.clone(), profile.refresh.clone()]);
+        tokens
+    };
+    let places = |run: &Watched| Places {
+        run_dir: &run_dir,
+        store: &profile.dir,
+        ipc_out: tee_bytes(&run_root(&run.launched), TEE_OUT),
+        ipc_in: run.input_bytes(),
+        fixtures: fixtures.clone(),
+    };
+
+    // Positive controls: the scan does find a token where one is meant to be (the credential
+    // file of the store), the pipe holds the 401's turn result, and the service's error text
+    // is found where the CLI itself wrote it: its transcript copy, the one file.
+    let tokens = tokens_now();
     assert!(
-        found.len() == 1 && found[0].ends_with(".jsonl"),
-        "the scan finds the marker in the CLI transcript only: {found:?}"
+        tokens.len() >= 4,
+        "the refresh issued new tokens: {}",
+        tokens.len()
     );
-    let secrets = vec![profile.access.clone(), profile.refresh.clone()];
-    let (hits, read, unreadable) = scan_run_files(&run_dir, &secrets);
-    assert!(read >= 1, "the scan read no file");
+    let after_401 = findings(&places(&run), &tokens, mock::REVOKED_MARKER);
+    assert_eq!(after_401.store_hits, [".credentials.json"], "{after_401:?}");
+    assert!(contains(&places(&run).ipc_out, "turn_result"));
+    assert!(contains(&places(&run).ipc_out, "401"));
+    let error_text_files = scan_tree(&run_dir, &[mock::REVOKED_MARKER.to_owned()], &fixtures)
+        .expect("the run directory is scanned whole");
+    assert!(
+        error_text_files.hits.len() == 1 && error_text_files.hits[0].ends_with(".jsonl"),
+        "the service's error text is in the CLI transcript only: {:?}",
+        error_text_files.hits
+    );
+    // The findings: no token in the run directory or the pipe; the store has it in the
+    // credential file only.
+    assert!(
+        after_401.run_read >= 1 && after_401.ipc_bytes > 0,
+        "{after_401:?}"
+    );
     assert_eq!(
-        (hits, unreadable),
+        (after_401.run_hits.clone(), after_401.ipc_hits),
         (Vec::<String>::new(), 0),
-        "after the 401"
+        "after the 401: {after_401:?}"
     );
 
-    let claude = tree::tree(session.host_pid().unwrap())
+    let claude = tree::tree(run.session().host_pid().unwrap())
         .into_iter()
         .find(|p| p.comm == "claude")
         .expect("the Claude Code process");
+    // The child's own `/work`, `/tmp` and `/home` (tmpfs of its namespace, which the host sees
+    // through the process's root while it lives): empty work directory, and no token anywhere.
+    let mut inside = Vec::new();
+    for dir in ["work", "tmp", "home"] {
+        let root = PathBuf::from(format!("/proc/{}/root/{dir}", claude.pid));
+        let scan = scan_tree(&root, &tokens, &[]).unwrap_or_else(|e| panic!("{e}"));
+        inside.push((dir, scan.files, scan.symlinks, scan.hits));
+    }
+    assert_eq!(
+        inside,
+        [
+            ("work", 0, 0, Vec::<String>::new()),
+            ("tmp", 0, 0, Vec::<String>::new()),
+            ("home", 0, 0, Vec::<String>::new()),
+        ],
+        "the child's work, tmp and home directories after the 401"
+    );
     let status = std::process::Command::new("kill")
         .args(["-9", &claude.pid.to_string()])
         .status()
@@ -1584,7 +1732,7 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     assert!(status.success());
     let mut fatal = None;
     let end = loop {
-        match tokio::time::timeout(WAIT, session.next_frame())
+        match tokio::time::timeout(WAIT, run.session().next_frame())
             .await
             .unwrap()
         {
@@ -1601,12 +1749,25 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         fatal,
         Some(("cli_exit".to_owned(), "Claude Code exited".to_owned(), None))
     );
-    let (hits, read, unreadable) = scan_run_files(&run_dir, &secrets);
-    assert!(read >= 1, "the scan read no file");
+    let tokens = tokens_now();
+    let after_kill = findings(&places(&run), &tokens, mock::REVOKED_MARKER);
+    assert!(contains(&places(&run).ipc_out, "cli_exit"));
+    assert!(
+        after_kill.run_read >= 1 && after_kill.ipc_bytes > after_401.ipc_bytes,
+        "{after_kill:?}"
+    );
     assert_eq!(
-        (hits, unreadable),
-        (Vec::<String>::new(), 0),
-        "after the kill"
+        (
+            after_kill.run_hits.clone(),
+            after_kill.store_hits.clone(),
+            after_kill.ipc_hits
+        ),
+        (
+            Vec::<String>::new(),
+            vec![".credentials.json".to_owned()],
+            0
+        ),
+        "after the kill: {after_kill:?}"
     );
     assert!(
         matches!(&end, BridgeError::Eof { stderr_tail } if stderr_tail.is_empty()),
@@ -1615,15 +1776,93 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     // Every place a failure is shown from: the error's text, the kept stderr, the frames.
     let shown = format!(
         "{end} {end:?} {} {frames:?} {fatal:?}",
-        session.stderr_tail_text()
+        run.session().stderr_tail_text()
     );
-    for secret in [
-        mock::REVOKED_MARKER,
-        profile.access.as_str(),
-        profile.refresh.as_str(),
-    ] {
+    for secret in tokens
+        .iter()
+        .map(String::as_str)
+        .chain([mock::REVOKED_MARKER])
+    {
         assert!(!shown.contains(secret), "a diagnostic shows {secret}");
     }
+}
+
+// Given: trees with a file nobody can read, a directory nobody can list, a link to a directory
+//        outside that holds a secret, a link whose target text is the secret, a dangling link,
+//        a FIFO, and a file holding a secret
+// When: each is scanned
+// Then: an unreadable file or directory is an error (the scan never skips what it could not
+//       see); a link is counted and not followed (the outside secret is not found through it,
+//       a dangling one is no error); the target text of a link and a file holding a secret are
+//       hits; a FIFO is counted and not opened; a fixture is counted and left out
+#[test]
+fn the_scan_of_a_tree_fails_on_what_it_cannot_see_and_does_not_follow_links() {
+    let secret = unique("scan-secret");
+    let secrets = vec![secret.clone()];
+    let dir = private_dir();
+    let outside = private_dir();
+    std::fs::write(outside.path().join("hidden.txt"), &secret).unwrap();
+
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("plain.txt"), "nothing").unwrap();
+    std::os::unix::fs::symlink(outside.path(), tree.join("link-to-dir")).unwrap();
+    std::os::unix::fs::symlink("/nowhere/at/all", tree.join("dangling")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(tree.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+    std::fs::write(tree.join("fixture.bin"), &secret).unwrap();
+    let scan = scan_tree(&tree, &secrets, &[tree.join("fixture.bin")]).unwrap();
+    assert_eq!(
+        scan,
+        Scan {
+            files: 1,
+            symlinks: 2,
+            directories: 0,
+            others: 1,
+            fixtures: 1,
+            hits: vec![]
+        },
+        "links are not followed, the FIFO is not opened, the fixture is left out"
+    );
+
+    std::os::unix::fs::symlink(format!("/x/{secret}"), tree.join("telltale")).unwrap();
+    std::fs::write(tree.join("holder.txt"), format!("a {secret} b")).unwrap();
+    let scan = scan_tree(&tree, &secrets, &[tree.join("fixture.bin")]).unwrap();
+    assert_eq!(scan.hits, ["holder.txt", "telltale"]);
+
+    let closed_file = tree.join("closed.txt");
+    std::fs::write(&closed_file, "x").unwrap();
+    private(&closed_file, 0o000);
+    assert!(
+        std::fs::read(&closed_file).is_err(),
+        "the test must not run as a user that reads anything"
+    );
+    let error = scan_tree(&tree, &secrets, &[]).unwrap_err();
+    assert!(
+        error.starts_with("cannot read ") && error.contains("closed.txt"),
+        "{error}"
+    );
+    private(&closed_file, 0o600);
+
+    let closed_dir = tree.join("closed-dir");
+    std::fs::create_dir(&closed_dir).unwrap();
+    std::fs::write(closed_dir.join("inner.txt"), &secret).unwrap();
+    private(&closed_dir, 0o000);
+    let error = scan_tree(&tree, &secrets, &[]).unwrap_err();
+    assert!(
+        error.starts_with("cannot list ") && error.contains("closed-dir"),
+        "{error}"
+    );
+    private(&closed_dir, 0o700);
+    let scan = scan_tree(&tree, &secrets, &[]).unwrap();
+    assert!(
+        scan.hits.contains(&"closed-dir/inner.txt".to_owned()),
+        "{:?}",
+        scan.hits
+    );
 }
 
 // ---- what the store looks like ------------------------------------------------------------
