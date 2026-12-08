@@ -29,6 +29,7 @@ use crate::discord::reply::ReplyStatus;
 const THREAD_ID: &str = "700901";
 const OTHER_THREAD: &str = "700950";
 const SEND: u64 = 1 << 11;
+const SEND_THREADS: u64 = 1 << 38;
 const MANAGE: u64 = 1 << 13;
 const SEC: i64 = 1_000;
 const MINUTE: i64 = 60 * SEC;
@@ -75,7 +76,13 @@ async fn mount_writes(w: &World) {
         .respond_with(ResponseTemplate::new(204))
         .mount(&w.rig.server)
         .await;
-    access(w, VIEW | HISTORY | SEND | MANAGE, json!([]), 4).await;
+    access(
+        w,
+        VIEW | HISTORY | SEND | SEND_THREADS | MANAGE,
+        json!([]),
+        4,
+    )
+    .await;
 }
 
 /// The requests of one method that reached the mock, with their path and JSON body.
@@ -132,6 +139,8 @@ struct Ready {
     plain: String,
     mention: String,
     parent: String,
+    /// A message of the parent that does not mention the bot.
+    parent_plain: String,
 }
 
 fn thread_message_ref(read: &Value, marker: &str) -> String {
@@ -180,7 +189,11 @@ async fn ready(parent_auto: bool, thread_auto: bool, rules: Rules) -> Ready {
         "THREAD-MENTION",
         json!({"mentions": [{"id": "300"}]}),
     );
-    w.rig.channel.0.lock().unwrap().push((1001, "6".into()));
+    {
+        let mut channel = w.rig.channel.0.lock().unwrap();
+        channel.push((1001, "6".into()));
+        channel.push((1002, "6!".into()));
+    }
     w.tick().await;
     let read = json_of(
         w.rig
@@ -192,12 +205,14 @@ async fn ready(parent_auto: bool, thread_auto: bool, rules: Rules) -> Ready {
     let mention = thread_message_ref(&read, "THREAD-MENTION");
     let parent_read = json_of(w.rig.host.read(&caller, None, None).await);
     let parent = ref_of(&parent_read, "1001");
+    let parent_plain = ref_of(&parent_read, "1002");
     Ready {
         w,
         thread_ref,
         plain,
         mention,
         parent,
+        parent_plain,
     }
 }
 
@@ -238,12 +253,31 @@ async fn a_reply_goes_into_the_channel_of_its_message_and_only_a_place_without_a
         let ready = ready(parent_auto, thread_auto, Rules::default()).await;
         let w = &ready.w;
         let cases = [
-            ("thread, plain", &ready.plain, THREAD_ID, thread_auto),
-            ("thread, mention", &ready.mention, THREAD_ID, thread_auto),
-            ("parent", &ready.parent, "200", parent_auto),
+            (
+                "thread, plain",
+                &ready.plain,
+                THREAD_ID,
+                "700902",
+                thread_auto,
+            ),
+            (
+                "thread, mention",
+                &ready.mention,
+                THREAD_ID,
+                "700903",
+                thread_auto,
+            ),
+            ("parent, mention", &ready.parent, "200", "1001", parent_auto),
+            (
+                "parent, plain",
+                &ready.parent_plain,
+                "200",
+                "1002",
+                parent_auto,
+            ),
         ];
         let mut expected_posts = 0;
-        for (name, message_ref, channel, automatic) in cases {
+        for (name, message_ref, channel, message_id, automatic) in cases {
             let status = status_of(reply(w, message_ref).await);
             if automatic {
                 assert_eq!(status, "sent", "{name} ({parent_auto}, {thread_auto})");
@@ -261,6 +295,11 @@ async fn a_reply_goes_into_the_channel_of_its_message_and_only_a_place_without_a
                     "{name}: nothing is sent before the owner decides"
                 );
                 let card = pending(w).remove(0);
+                assert!(
+                    card.summary.contains(message_id),
+                    "the card names the message it answers: {}",
+                    card.summary
+                );
                 if channel == THREAD_ID {
                     assert!(
                         card.summary.contains(THREAD_ID) && card.summary.contains("thread"),
@@ -287,6 +326,7 @@ async fn a_reply_goes_into_the_channel_of_its_message_and_only_a_place_without_a
             assert_eq!(body["content"], REPLY, "{name}: what the owner was shown");
             let reference = reference_of(body);
             assert_eq!(reference["channel_id"], channel, "{name}");
+            assert_eq!(reference["message_id"], message_id, "{name}");
             assert_eq!(reference["guild_id"], "100", "{name}");
             assert_eq!(reference["fail_if_not_exists"], true, "{name}");
             assert_eq!(
@@ -294,6 +334,8 @@ async fn a_reply_goes_into_the_channel_of_its_message_and_only_a_place_without_a
                 json!({"parse": [], "replied_user": false}),
                 "{name}"
             );
+            // The window of the automatic budget is not what this case is about.
+            w.rig.time.0.fetch_add(10 * MINUTE, Ordering::SeqCst);
         }
         assert!(pending(w).is_empty());
     }
@@ -576,7 +618,7 @@ async fn a_deletion_needs_the_effective_permission_and_never_the_owners_approval
     let (w, parent, thread) = (&w.w, w.parent.clone(), w.plain.clone());
     access(
         w,
-        VIEW | HISTORY | SEND | MANAGE,
+        VIEW | HISTORY | SEND | SEND_THREADS | MANAGE,
         json!([everyone.clone()]),
         2,
     )
@@ -591,13 +633,13 @@ async fn a_deletion_needs_the_effective_permission_and_never_the_owners_approval
     );
 
     // The role lacks it, the channel gives it: the effective permission is what counts.
-    access(w, VIEW | HISTORY | SEND, json!([granted]), 1).await;
+    access(w, VIEW | HISTORY | SEND | SEND_THREADS, json!([granted]), 1).await;
     assert_eq!(delete(w, &thread).await, "deleted");
 
     // Neither the role nor the channel gives it.
     let w = ready(false, false, Rules::default()).await;
     let (w, thread) = (&w.w, w.plain.clone());
-    access(w, VIEW | HISTORY | SEND, json!([]), 2).await;
+    access(w, VIEW | HISTORY | SEND | SEND_THREADS, json!([]), 2).await;
     assert_eq!(delete(w, &thread).await, "unavailable");
     assert!(calls(w, "DELETE").await.is_empty());
     assert!(pending(w).is_empty());
@@ -833,4 +875,365 @@ async fn an_ignored_authors_message_is_deletable_and_a_blocked_authors_is_not_th
         calls(w, "DELETE").await[0].0,
         "/api/v10/channels/700901/messages/700906"
     );
+}
+
+/// A second followed thread of the parent, with one message of an ordinary member in it.
+async fn second_thread(w: &World) -> String {
+    let caller = w.rig.caller();
+    w.add_thread(thread_object(
+        OTHER_THREAD,
+        "100",
+        "200",
+        11,
+        "5",
+        "Second talk",
+        NEW,
+        false,
+    ));
+    w.tick().await;
+    let second = w
+        .discoveries()
+        .into_iter()
+        .find(|n| n.title.as_deref() == Some("Second talk"))
+        .and_then(|n| n.thread_ref)
+        .expect("the second thread is announced");
+    json_of(w.rig.host.subscribe(&caller, &second, true).await);
+    w.say(OTHER_THREAD, 700_951, "6", "SECOND-THREAD", json!({}));
+    let read = json_of(
+        w.rig
+            .host
+            .read_thread_messages(&caller, &second, None, None)
+            .await,
+    );
+    thread_message_ref(&read, "SECOND-THREAD")
+}
+
+// Given: a followed thread where the bot may post in the parent (`SEND_MESSAGES`) but not in
+//        threads (`SEND_MESSAGES_IN_THREADS`), then where an overwrite of the parent takes the
+//        latter away, and where an overwrite of the parent gives it
+// When: the agent replies into the thread and into the parent, automatic or by an approval
+// Then: without the permission nothing is asked of the owner, reserved or sent for the thread
+//       (and a confirmation that waited is not sent once the permission is gone), the parent is
+//       not stopped by it and no stop of the replies is written; with it granted by the overwrite,
+//       the reply goes out once
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_into_a_thread_needs_the_permission_to_post_in_threads_and_stops_nothing_else() {
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    let nothing_recorded = |w: &World| {
+        assert_eq!(
+            w.rig.count("SELECT COUNT(*) FROM discord_reply_attempts"),
+            0
+        );
+        assert_eq!(w.rig.count("SELECT COUNT(*) FROM discord_reply_pause"), 0);
+    };
+
+    access(w, VIEW | HISTORY | SEND | MANAGE, json!([]), 3).await;
+    assert_eq!(status_of(reply(w, &ready.plain).await), "unavailable");
+    assert_eq!(status_of(reply(w, &ready.mention).await), "unavailable");
+    assert!(pending(w).is_empty());
+    assert!(calls(w, "POST").await.is_empty());
+    nothing_recorded(w);
+
+    let deny = overwrite("100", 0, 0, SEND_THREADS);
+    access(
+        w,
+        VIEW | HISTORY | SEND | SEND_THREADS | MANAGE,
+        json!([deny]),
+        2,
+    )
+    .await;
+    assert_eq!(status_of(reply(w, &ready.plain).await), "unavailable");
+    assert!(calls(w, "POST").await.is_empty());
+    nothing_recorded(w);
+
+    let grant = overwrite("100", 0, SEND_THREADS, 0);
+    access(w, VIEW | HISTORY | SEND | MANAGE, json!([grant]), 1).await;
+    assert_eq!(status_of(reply(w, &ready.plain).await), "sent");
+    let posts = calls(w, "POST").await;
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].0, "/api/v10/channels/700901/messages");
+    assert_eq!(reference_of(&posts[0].1)["message_id"], "700902");
+
+    // The parent is judged by its own permission and is not stopped by a thread's.
+    let parent_only = ready_parent_only(false).await;
+    let w = &parent_only.w;
+    access(w, VIEW | HISTORY | SEND | MANAGE, json!([]), 3).await;
+    assert_eq!(status_of(reply(w, &parent_only.parent).await), "sent");
+    assert_eq!(status_of(reply(w, &parent_only.plain).await), "unavailable");
+    assert_eq!(calls(w, "POST").await.len(), 1);
+
+    // A confirmation that waited is looked at again once the owner approves it.
+    let waiting = ready_parent_only(true).await;
+    let w = &waiting.w;
+    assert_eq!(
+        status_of(reply(w, &waiting.plain).await),
+        "awaiting_confirmation"
+    );
+    assert_eq!(pending(w).len(), 1);
+    access(w, VIEW | HISTORY | SEND | MANAGE, json!([]), 3).await;
+    assert_eq!(
+        decide(w, ApprovalDecision::Approve).await,
+        Some(ReplyStatus::Unavailable)
+    );
+    assert!(calls(w, "POST").await.is_empty());
+    nothing_recorded(w);
+    // Nothing was stopped: with the permission back, the same message is asked about again.
+    access(
+        w,
+        VIEW | HISTORY | SEND | SEND_THREADS | MANAGE,
+        json!([]),
+        2,
+    )
+    .await;
+    assert_eq!(
+        status_of(reply(w, &waiting.plain).await),
+        "awaiting_confirmation"
+    );
+    assert_eq!(
+        decide(w, ApprovalDecision::Approve).await,
+        Some(ReplyStatus::Sent)
+    );
+    assert_eq!(calls(w, "POST").await.len(), 1);
+}
+
+/// The same world with the thread's own automatic replies off when `ask` is true.
+async fn ready_parent_only(ask: bool) -> Ready {
+    ready(true, !ask, Rules::default()).await
+}
+
+// Given: a followed thread that Discord has archived (the next post would unarchive it), and a
+//        sibling thread that is not archived
+// When: the agent replies by an existing reference, automatically or after the owner approved a
+//       confirmation that was shown before the archiving, reads the thread, and deletes in it
+// Then: no reply is shown to the owner, reserved or sent for the archived thread (POST zero, also
+//       for the approval), the sibling and the parent go on, the archived thread can still be read
+//       and its message deleted (a deletion does not unarchive), and once it is open again the
+//       same reply is sent
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_never_unarchives_a_thread_while_reading_and_deleting_are_judged_apart() {
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    let caller = w.rig.caller();
+    let sibling = second_thread(w).await;
+
+    w.archive(THREAD_ID, true);
+    assert_eq!(status_of(reply(w, &ready.plain).await), "unavailable");
+    assert!(pending(w).is_empty());
+    assert!(calls(w, "POST").await.is_empty());
+    assert_eq!(
+        w.rig.count("SELECT COUNT(*) FROM discord_reply_attempts"),
+        0
+    );
+    assert_eq!(w.rig.count("SELECT COUNT(*) FROM discord_reply_pause"), 0);
+    assert_eq!(status_of(reply(w, &sibling).await), "sent");
+    assert_eq!(status_of(reply(w, &ready.parent).await), "sent");
+    let posts = calls(w, "POST").await;
+    assert_eq!(
+        posts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+        [
+            "/api/v10/channels/700950/messages",
+            "/api/v10/channels/200/messages"
+        ]
+    );
+    let read = json_of(
+        w.rig
+            .host
+            .read_thread_messages(&caller, &ready.thread_ref, None, None)
+            .await,
+    );
+    assert!(read.to_string().contains("THREAD-PLAIN"));
+    assert_eq!(delete(w, &ready.mention).await, "deleted");
+    assert_eq!(
+        calls(w, "DELETE").await[0].0,
+        "/api/v10/channels/700901/messages/700903"
+    );
+
+    w.rig.time.0.fetch_add(10 * MINUTE, Ordering::SeqCst);
+    w.archive(THREAD_ID, false);
+    assert_eq!(status_of(reply(w, &ready.plain).await), "sent");
+    assert_eq!(calls(w, "POST").await.len(), 3);
+
+    // A confirmation shown while the thread was open is not sent once it is archived.
+    let waiting = super::writes::ready(true, false, Rules::default()).await;
+    let w = &waiting.w;
+    assert_eq!(
+        status_of(reply(w, &waiting.plain).await),
+        "awaiting_confirmation"
+    );
+    w.archive(THREAD_ID, true);
+    assert_eq!(
+        decide(w, ApprovalDecision::Approve).await,
+        Some(ReplyStatus::Unavailable)
+    );
+    assert!(calls(w, "POST").await.is_empty());
+    assert_eq!(
+        w.rig.count("SELECT COUNT(*) FROM discord_reply_attempts"),
+        0
+    );
+    assert!(pending(w).is_empty());
+}
+
+// Given: a deletion of a parent's message whose look at the message is held in flight by Discord
+// When: the owner saves a policy that blocks the author while it is held, and then Discord answers
+// Then: the deletion rested on a policy that is gone: nothing is reserved and no DELETE leaves
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_saved_while_the_permission_is_looked_up_deletes_nothing() {
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    let (host, caller, target) = (w.rig.host.clone(), w.rig.caller(), ready.parent.clone());
+    w.rig.hold.armed.store(true, Ordering::SeqCst);
+    let task = tokio::spawn(async move { status_of(host.delete_message(&caller, target).await) });
+    w.rig.entered.lock().await.recv().await.unwrap();
+    w.configure(&[(
+        "200",
+        "100",
+        Rules {
+            users: vec![("6", DiscordVisibility::Blocked, None)],
+            roles: vec![],
+        },
+    )]);
+    w.rig.release.send(()).unwrap();
+    assert_eq!(task.await.unwrap(), "unavailable");
+    assert!(calls(w, "DELETE").await.is_empty());
+    assert_eq!(
+        w.rig.count("SELECT COUNT(*) FROM discord_delete_attempts"),
+        0
+    );
+}
+
+// Given: a DELETE that went out while the ledger could write neither its result nor the stop
+// When: the core's connection is made again (a new host over the same ledger, the same core), the
+//       clock has gone past the window, the ledger is writable again, and then the owner lifts the
+//       stop
+// Then: before the lifting no DELETE leaves, whatever the message and the time (the open
+//       reservation is of unknown outcome and stops the bot in its parent); after it the message
+//       that may have been deleted is not deleted again, and another one is
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_the_ledger_could_not_record_stops_deletions_after_a_reconnection_too() {
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    w.rig.channel.0.lock().unwrap().push((1003, "6".into()));
+    w.tick().await;
+    let discord_config = {
+        let mut discord = DiscordConfig::default();
+        for live in w.rig.host.live() {
+            discord
+                .bindings
+                .insert(live.resolved.name.clone(), live.binding.clone());
+        }
+        discord
+    };
+    let ledger = rusqlite::Connection::open(w.rig.dir.path().join("host.db")).unwrap();
+    ledger
+        .execute_batch(
+            "CREATE TRIGGER no_result BEFORE UPDATE ON discord_delete_attempts
+               BEGIN SELECT RAISE(ABORT, 'unwritable'); END;
+             CREATE TRIGGER no_stop BEFORE INSERT ON discord_delete_pause
+               BEGIN SELECT RAISE(ABORT, 'unwritable'); END;",
+        )
+        .unwrap();
+
+    assert_eq!(delete(w, &ready.parent).await, "deleted");
+    assert_eq!(calls(w, "DELETE").await.len(), 1);
+    assert_eq!(
+        w.rig
+            .count("SELECT COUNT(*) FROM discord_delete_attempts WHERE state='reserved'"),
+        1
+    );
+    assert_eq!(
+        w.rig.count("SELECT COUNT(*) FROM discord_delete_pause"),
+        0,
+        "neither the result nor the stop could be written"
+    );
+    assert_eq!(
+        delete(w, &ready.plain).await,
+        "paused",
+        "this connection stops"
+    );
+
+    w.rig.host.shutdown().await;
+    let host = super::status_cases::restarted_host(&w.rig);
+    host.override_config(Some(discord_config));
+    host.tick().await;
+    let caller = w.rig.caller();
+    let read = json_of(host.read(&caller, None, None).await);
+    let (taken, other) = (ref_of(&read, "1001"), ref_of(&read, "1003"));
+    let delete_again = |message: String| {
+        let (host, caller) = (host.clone(), caller.clone());
+        async move { status_of(host.delete_message(&caller, message).await) }
+    };
+    for (message, at) in [(&other, 0), (&other, 10 * MINUTE), (&taken, 20 * MINUTE)] {
+        w.rig.time.0.fetch_add(at, Ordering::SeqCst);
+        assert_ne!(
+            delete_again(message.clone()).await,
+            "deleted",
+            "the connection that did not make the reservation does not know it failed"
+        );
+    }
+    assert_eq!(calls(w, "DELETE").await.len(), 1, "no further DELETE");
+
+    ledger
+        .execute_batch("DROP TRIGGER no_result; DROP TRIGGER no_stop;")
+        .unwrap();
+    w.rig.time.0.fetch_add(MINUTE, Ordering::SeqCst);
+    assert_eq!(delete_again(other.clone()).await, "paused");
+    assert_eq!(
+        w.rig.count("SELECT COUNT(*) FROM discord_delete_pause"),
+        1,
+        "the ledger, writable again, keeps the stop"
+    );
+    assert_eq!(calls(w, "DELETE").await.len(), 1);
+
+    let owner = Provenance::human(Surface::Desktop, ClientId::new("owner-client").unwrap());
+    assert!(host.reenable_deletes(&id("200"), &owner).unwrap());
+    assert_eq!(
+        delete_again(taken).await,
+        "unavailable",
+        "what may have been deleted stays taken"
+    );
+    assert_eq!(delete_again(other).await, "deleted");
+    assert_eq!(calls(w, "DELETE").await.len(), 2);
+    host.shutdown().await;
+}
+
+// Given: a followed thread whose POST Discord refuses with 403 (locked, or permissions that differ
+//        from what the parent's overwrites say), and a parent and a sibling thread
+// When: the agent replies into the thread, then into the parent and the sibling
+// Then: the thread's reply is not delivered and not sent again, and nothing else is stopped: no
+//       stop of replies is written and the others go out; a 403 for the parent still stops it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_for_one_thread_stops_neither_the_parent_nor_another_thread() {
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    let sibling = second_thread(w).await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/v10/channels/700901/messages$"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"code": 50013})))
+        .with_priority(1)
+        .mount(&w.rig.server)
+        .await;
+    assert_eq!(status_of(reply(w, &ready.plain).await), "unavailable");
+    assert_eq!(w.rig.count("SELECT COUNT(*) FROM discord_reply_pause"), 0);
+    assert_eq!(status_of(reply(w, &sibling).await), "sent");
+    assert_eq!(status_of(reply(w, &ready.parent).await), "sent");
+    let posts = calls(w, "POST").await;
+    assert_eq!(
+        posts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+        [
+            "/api/v10/channels/700901/messages",
+            "/api/v10/channels/700950/messages",
+            "/api/v10/channels/200/messages",
+        ]
+    );
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/v10/channels/200/messages$"))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .mount(&w.rig.server)
+        .await;
+    w.rig.time.0.fetch_add(10 * MINUTE, Ordering::SeqCst);
+    assert_eq!(status_of(reply(w, &ready.parent_plain).await), "paused");
+    assert_eq!(w.rig.count("SELECT COUNT(*) FROM discord_reply_pause"), 1);
 }

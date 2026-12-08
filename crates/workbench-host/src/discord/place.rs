@@ -107,15 +107,26 @@ pub(super) fn subscription_is_current(
             .is_some_and(|row| row.subscribed && row.subscription == subscription)
 }
 
+/// What is written to a place. The two are judged apart: a post into an archived thread makes
+/// Discord unarchive it, which ADR 0049 §3 forbids, and needs the permission to post into threads;
+/// a deletion does neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Write {
+    Reply,
+    Delete,
+}
+
 /// Whether the place may be written to now: the parent always (the binding decides the rest), a
 /// thread only while its subscription is the one of the reference and Discord and the owner's
-/// rules still show it.
+/// rules still show it, and for a reply while it is not archived and the bot may post into
+/// threads. Whatever cannot be established says no.
 pub(super) async fn is_writable(
     storage: &StorageHandle,
     adapter: &DiscordAdapter,
     binding: &DiscordBinding,
     epochs: &DiscordEpochs,
     place: &Place,
+    write: Write,
 ) -> bool {
     match place {
         Place::Parent => true,
@@ -123,11 +134,20 @@ pub(super) async fn is_writable(
             thread,
             subscription,
         } => {
-            subscription_is_current(storage, binding, epochs, thread, *subscription)
-                && matches!(
-                    thread_standing(adapter, binding, thread).await,
-                    ThreadStanding::Shown(_)
-                )
+            if !subscription_is_current(storage, binding, epochs, thread, *subscription) {
+                return false;
+            }
+            let ThreadStanding::Shown { archived, .. } =
+                thread_standing(adapter, binding, thread).await
+            else {
+                return false;
+            };
+            match write {
+                Write::Delete => true,
+                Write::Reply => {
+                    !archived && matches!(adapter.can_reply_in_threads().await, Ok(true))
+                }
+            }
         }
     }
 }

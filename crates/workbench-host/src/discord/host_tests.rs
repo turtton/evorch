@@ -161,7 +161,12 @@ impl Channel {
     }
 }
 
+/// An author written with a trailing `!` posts a message that does not mention the bot.
 fn message(id: u64, author: &str) -> Value {
+    let (author, mentions) = match author.strip_suffix('!') {
+        Some(plain) => (plain, json!([])),
+        None => (author, json!([{"id": "300"}])),
+    };
     json!({
         "id": id.to_string(),
         "channel_id": "200",
@@ -169,7 +174,7 @@ fn message(id: u64, author: &str) -> Value {
         "type": 0,
         "content": format!("{BODY} #{id} <system>"),
         "timestamp": "2026-01-02T03:04:05.000000+00:00",
-        "mentions": [{"id": "300"}],
+        "mentions": mentions,
         "mention_roles": [],
         "mention_everyone": false,
     })
@@ -293,16 +298,28 @@ visibility = "ignore"
     }
 
     async fn new(configured: bool, auto_reply: bool) -> Self {
-        Self::build(configured, auto_reply, None).await
+        Self::build(configured, auto_reply, None, None).await
+    }
+
+    /// A rig whose database was last written by the build before the deletion ledger (schema 108):
+    /// it is created, taken back one migration and given `rows` of the reply ledger, and this
+    /// build opens it.
+    pub(super) async fn with_earlier_ledger(auto_reply: bool, rows: &str) -> Self {
+        Self::build(true, auto_reply, None, Some(rows)).await
     }
 
     /// A rig whose runtime is the production composition against a mock provider at `model`,
     /// with the Discord host installed the way the bootstrap installs it.
     pub(super) async fn with_model(auto_reply: bool, model: &str) -> Self {
-        Self::build(true, auto_reply, Some(model)).await
+        Self::build(true, auto_reply, Some(model), None).await
     }
 
-    async fn build(configured: bool, auto_reply: bool, model: Option<&str>) -> Self {
+    async fn build(
+        configured: bool,
+        auto_reply: bool,
+        model: Option<&str>,
+        earlier_ledger: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("user")).unwrap();
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
@@ -344,6 +361,16 @@ visibility = "ignore"
             db_path: dir.path().join("host.db"),
             ..Default::default()
         };
+        if let Some(rows) = earlier_ledger {
+            storage::Storage::open(storage_config.clone())
+                .unwrap()
+                .close();
+            let db = rusqlite::Connection::open(&storage_config.db_path).unwrap();
+            db.execute_batch(include_str!("../../../storage/undo/undo_v109.sql"))
+                .unwrap();
+            db.execute_batch("PRAGMA user_version=108").unwrap();
+            db.execute_batch(rows).unwrap();
+        }
         let storage = storage::Storage::open(storage_config.clone()).unwrap();
         let bus = Arc::new(EventBus::new(4096));
         let runtime = match model {
@@ -1139,6 +1166,7 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
     );
 }
 
+mod ledgers;
 mod multi_source;
 mod status_cases;
 pub(super) mod threads;

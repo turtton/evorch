@@ -53,6 +53,7 @@ const PERMISSION_ADMINISTRATOR: u64 = 1 << 3;
 const PERMISSION_VIEW_CHANNEL: u64 = 1 << 10;
 const PERMISSION_READ_MESSAGE_HISTORY: u64 = 1 << 16;
 const PERMISSION_MANAGE_MESSAGES: u64 = 1 << 13;
+const PERMISSION_SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
 const OVERWRITE_ROLE: u64 = 0;
 const OVERWRITE_MEMBER: u64 = 1;
 const CHANNEL_TYPE_GUILD_TEXT: u64 = 0;
@@ -1203,6 +1204,34 @@ impl DiscordAdapter {
     /// # Errors
     /// [`RestError`] of a request that could not be answered.
     pub async fn can_delete_messages(&self) -> Result<bool, RestError> {
+        let needed =
+            PERMISSION_VIEW_CHANNEL | PERMISSION_READ_MESSAGE_HISTORY | PERMISSION_MANAGE_MESSAGES;
+        Ok(self
+            .bot_permissions()
+            .await?
+            .is_some_and(|bits| bits & needed == needed))
+    }
+
+    /// Whether the bot may post a reply into a public thread of the registered parent: the view
+    /// of the channel and its history and `SEND_MESSAGES_IN_THREADS`, judged like the permission
+    /// to delete (a thread has the overwrites of its parent). `SEND_MESSAGES` is the permission
+    /// of the parent and says nothing here. Only an answer that can be read says yes.
+    ///
+    /// # Errors
+    /// [`RestError`] of a request that could not be answered.
+    pub async fn can_reply_in_threads(&self) -> Result<bool, RestError> {
+        let needed = PERMISSION_VIEW_CHANNEL
+            | PERMISSION_READ_MESSAGE_HISTORY
+            | PERMISSION_SEND_MESSAGES_IN_THREADS;
+        Ok(self
+            .bot_permissions()
+            .await?
+            .is_some_and(|bits| bits & needed == needed))
+    }
+
+    /// The bot's effective permission bits in the registered parent channel, or `None` when its
+    /// roles could not be resolved.
+    async fn bot_permissions(&self) -> Result<Option<u64>, RestError> {
         let channel: RawChannelAccess = parse(
             &self
                 .rest
@@ -1226,18 +1255,16 @@ impl DiscordAdapter {
                 .await?,
         )?;
         let MemberRoles::Resolved(roles) = self.member_roles(&self.bot).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let bits = effective_permissions(
+        effective_permissions(
             &self.guild,
             &self.bot,
             &guild,
             &roles,
             &channel.permission_overwrites,
-        )?;
-        let needed =
-            PERMISSION_VIEW_CHANNEL | PERMISSION_READ_MESSAGE_HISTORY | PERMISSION_MANAGE_MESSAGES;
-        Ok(bits & needed == needed)
+        )
+        .map(Some)
     }
 
     /// Delete one message of `channel` (the registered parent, or one of its threads): a single
@@ -1265,3 +1292,6 @@ impl DiscordAdapter {
         }
     }
 }
+
+#[cfg(test)]
+mod permission_tests;

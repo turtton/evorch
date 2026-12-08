@@ -60,13 +60,15 @@ impl StorageHandle {
         })
     }
 
-    /// The owner's explicit lifting. `true` when deletions were stopped.
+    /// The owner's explicit lifting. `true` when deletions were stopped. Attempts still reserved in the
+    /// scope are closed as unknown first, so their targets stay taken.
     pub fn reenable_discord_deletes(
         &self,
         bot: String,
         channel: String,
+        now_ms: i64,
     ) -> Result<bool, StorageError> {
-        self.lane_job(true, move |c| repo::reenable(c, &bot, &channel))
+        self.lane_job(true, move |c| repo::reenable(c, &bot, &channel, now_ms))
     }
 
     pub fn discord_delete_pause(

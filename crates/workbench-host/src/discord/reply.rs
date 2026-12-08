@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use workbench_protocol::envelope::{Actor, Provenance};
 
 use super::adapter::{DiscordAdapter, PostOutcome, SendRefused};
-use super::place::{self, Place};
+use super::place::{self, Place, Write};
 use super::refs::IssuedRefs;
 use super::rest::RestError;
 
@@ -453,6 +453,7 @@ impl Inner {
             &current.binding,
             &current.epochs,
             place,
+            Write::Reply,
         )
         .await
             && place::is_visible_human_message(&self.adapter, &current.binding, place, target).await
@@ -693,6 +694,11 @@ impl Inner {
                 DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Unauthorized),
                 ReplyStatus::Paused,
             ),
+            // A refusal for one thread (it may be locked, or its permissions differ) does not say that
+            // the bot may not write to the parent or to another thread: it stops nothing else.
+            Ok(PostOutcome::NotDelivered(RestError::Forbidden)) if reply.thread().is_some() => {
+                (DiscordReplyResult::NotDelivered, ReplyStatus::Unavailable)
+            }
             Ok(PostOutcome::NotDelivered(RestError::Forbidden)) => (
                 DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Forbidden),
                 ReplyStatus::Paused,

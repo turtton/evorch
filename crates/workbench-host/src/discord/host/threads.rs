@@ -258,8 +258,12 @@ impl<'a> Judge<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::discord) enum ThreadStanding {
     /// The thread is there and the agent may see it: how far, by the least visible of the people
-    /// it comes from.
-    Shown(Visibility),
+    /// it comes from, and whether Discord has archived it (a post into an archived thread
+    /// unarchives it, which nothing here may cause).
+    Shown {
+        visibility: Visibility,
+        archived: bool,
+    },
     /// The thread may not be shown: one of its origins is blocked, or an origin cannot be
     /// established.
     Hidden,
@@ -297,7 +301,10 @@ pub(in crate::discord) async fn thread_standing(
     match judge.origin(&found).await {
         Ok(Some(origin)) => match binding.judge_thread(&origin, None).visibility {
             Visibility::Hidden => ThreadStanding::Hidden,
-            visibility => ThreadStanding::Shown(visibility),
+            visibility => ThreadStanding::Shown {
+                visibility,
+                archived: found.archived,
+            },
         },
         Ok(None) => ThreadStanding::Hidden,
         Err(_) => ThreadStanding::Unknown,

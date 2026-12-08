@@ -632,7 +632,12 @@ async fn a_reply_into_a_followed_thread_and_a_deletion_keep_the_wire_append_only
 
     let mut world = World::new(true).await;
     let discord = mount_thread_routes(&world.rig.server).await;
-    mount_guild_access_over(&world.rig.server, VIEW | HISTORY | (1 << 11) | (1 << 13), 1).await;
+    mount_guild_access_over(
+        &world.rig.server,
+        VIEW | HISTORY | (1 << 11) | (1 << 38) | (1 << 13),
+        1,
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path_regex(r"^/api/v10/channels/700020/messages$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "90001"})))

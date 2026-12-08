@@ -23,7 +23,7 @@ use storage::discord_delete::{
 use workbench_protocol::envelope::{Actor, Provenance};
 
 use super::adapter::{DeleteOutcome, DiscordAdapter};
-use super::place::{self, Place};
+use super::place::{self, Place, Write};
 use super::refs::IssuedRefs;
 use super::reply::{BindingSource, CallLive, Clock, CurrentBinding, ReplyError};
 use super::rest::RestError;
@@ -164,7 +164,7 @@ impl DeleteService {
         {
             return DeleteStatus::Unavailable;
         }
-        inner.delete_recorded(&call, &opened).await
+        inner.delete_recorded(&call, &current, &opened).await
     }
 
     /// The owner lifts the stop after it. Only a human through an interface can: an agent,
@@ -181,18 +181,12 @@ impl DeleteService {
             current.binding.bot_user_id.to_string(),
             current.binding.channel_id.to_string(),
         );
-        // A recording failure left this core's own reservations open, and the sweep that settles
-        // reservations only looks at other cores. Whatever may have been deleted while the ledger
-        // could not be written becomes unknown first, so its targets stay taken and the stop it
-        // implies is the one the owner then lifts.
-        if self.inner.faulted.load(Ordering::Acquire) {
-            self.inner.storage.settle_open_discord_deletes(
-                bot.clone(),
-                channel.clone(),
-                self.inner.clock.now_ms(),
-            )?;
-        }
-        let lifted = self.inner.storage.reenable_discord_deletes(bot, channel)?;
+        // What this or any core left reserved is closed as unknown by the ledger in the same
+        // transaction that lifts the stop, so a target that may have been deleted stays taken.
+        let lifted =
+            self.inner
+                .storage
+                .reenable_discord_deletes(bot, channel, self.inner.clock.now_ms())?;
         self.inner.faulted.store(false, Ordering::Release);
         Ok(lifted)
     }
@@ -225,7 +219,15 @@ impl Inner {
         message: &DiscordId,
     ) -> bool {
         let (binding, epochs) = (&current.binding, &current.epochs);
-        place::is_writable(&self.storage, &self.adapter, binding, epochs, place).await
+        place::is_writable(
+            &self.storage,
+            &self.adapter,
+            binding,
+            epochs,
+            place,
+            Write::Delete,
+        )
+        .await
             && place::is_visible_human_message(&self.adapter, binding, place, message).await
             && matches!(self.adapter.can_delete_messages().await, Ok(true))
     }
@@ -233,15 +235,21 @@ impl Inner {
     /// Reserve, DELETE once, settle. Nothing is deleted before the attempt is in the ledger, and
     /// nothing for a binding that is not current, a stopped bot, a spent budget or a message that
     /// is already taken.
-    async fn delete_recorded(&self, call: &DeleteCall, opened: &place::Opened) -> DeleteStatus {
+    async fn delete_recorded(
+        &self,
+        call: &DeleteCall,
+        current: &CurrentBinding,
+        opened: &place::Opened,
+    ) -> DeleteStatus {
         // The core stays up from here to the recorded result.
         let _lease = self.registry.retain();
         if self.is_closing() {
             return DeleteStatus::Unavailable;
         }
-        let Some(current) = self.binding.current() else {
-            return DeleteStatus::Unavailable;
-        };
+        // The generation and the policy the reference was opened and judged under are the ones the
+        // attempt is reserved and sent under: they are not read again here. A policy saved while
+        // the permission or the author was looked up (a block, for one) makes every look below
+        // fail, and nothing is reserved.
         let (binding, epochs) = (&current.binding, &current.epochs);
         let channel = opened.place.channel(binding).clone();
         // The owner may have stopped the run, changed the binding or ended the subscription while
@@ -254,6 +262,8 @@ impl Inner {
                 && call.live.as_ref().is_none_or(|live| live())
                 && self.binding.current().is_some_and(|now| {
                     now.epochs == *epochs
+                        && now.binding.bot_user_id == binding.bot_user_id
+                        && now.binding.channel_id == binding.channel_id
                         && now.binding.enabled
                         && still_followed(&self.storage, &now, &opened.place)
                 })

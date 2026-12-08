@@ -196,10 +196,12 @@ fn a_message_is_deleted_once_and_only_a_certain_miss_frees_it() {
     );
     h.settle_discord_delete(miss, DiscordDeleteResult::NotDeleted, at.get())
         .unwrap();
-    reserved(
+    let again = reserved(
         h.reserve_discord_delete(want(PARENT, "2", "core-a"), later())
             .unwrap(),
     );
+    h.settle_discord_delete(again, DiscordDeleteResult::NotDeleted, at.get())
+        .unwrap();
     // The same message ID in another channel is another message.
     reserved(
         h.reserve_discord_delete(want(THREAD, "1", "core-a"), later())
@@ -246,7 +248,7 @@ fn an_unknown_outcome_stops_deletions_until_the_owner_lifts_it_and_replies_are_n
         );
     }
     assert!(
-        h.reenable_discord_deletes(BOT.into(), PARENT.into())
+        h.reenable_discord_deletes(BOT.into(), PARENT.into(), t0 + 121 * SEC)
             .unwrap()
     );
     assert_eq!(pause_of(&h), None);
@@ -307,7 +309,7 @@ fn a_reservation_left_by_a_dead_core_is_unknown_and_stops_deletions() {
     // An open reservation of the current core, found when the stop is lifted after the ledger
     // could not record a result.
     assert!(
-        h.reenable_discord_deletes(BOT.into(), PARENT.into())
+        h.reenable_discord_deletes(BOT.into(), PARENT.into(), t0 + 250 * SEC)
             .unwrap()
     );
     reserved(
@@ -488,4 +490,57 @@ fn the_reply_ledger_of_an_earlier_build_keeps_its_reservation_its_single_send_an
         "the deletion ledger starts empty"
     );
     assert_eq!(pause_of(&h), None);
+}
+
+// Given: a reservation of the running core that was never settled (the result and the stop could
+//        not be written), the window of it long past
+// When: the same core, or another connection of it, reserves another deletion, and then the owner
+//       lifts the stop
+// Then: the reservation is of unknown outcome and the scope is stopped (nothing is reserved), the
+//       stop survives until the owner lifts it, and its target stays taken afterwards while another
+//       target may be reserved
+#[test]
+fn a_reservation_of_the_running_core_that_nobody_settled_stops_the_scope_until_the_owner_lifts_it()
+{
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    let t0 = 1_000_000;
+    reserved(
+        h.reserve_discord_delete(want(PARENT, "1", "core-a"), t0)
+            .unwrap(),
+    );
+    assert_eq!(
+        h.reserve_discord_delete(want(PARENT, "2", "core-a"), t0 + 30 * SEC)
+            .unwrap(),
+        DiscordDeleteReserve::BudgetExhausted,
+        "inside the window it is the budget that refuses, and the attempt is left as it is"
+    );
+    assert_eq!(pause_of(&h), None);
+    for at in [t0 + 61 * SEC, t0 + 3_600 * SEC] {
+        assert_eq!(
+            h.reserve_discord_delete(want(PARENT, "2", "core-a"), at)
+                .unwrap(),
+            DiscordDeleteReserve::Paused(DiscordDeletePause::OutcomeUnknown)
+        );
+    }
+    assert_eq!(pause_of(&h), Some(DiscordDeletePause::OutcomeUnknown));
+    assert_eq!(
+        h.discord_delete_attempts(PARENT.into()).unwrap().len(),
+        1,
+        "nothing was reserved for the refused ones"
+    );
+    assert!(
+        h.reenable_discord_deletes(BOT.into(), PARENT.into(), t0 + 3_700 * SEC)
+            .unwrap()
+    );
+    assert_eq!(
+        h.reserve_discord_delete(want(PARENT, "1", "core-a"), t0 + 3_800 * SEC)
+            .unwrap(),
+        DiscordDeleteReserve::TargetTaken
+    );
+    reserved(
+        h.reserve_discord_delete(want(PARENT, "2", "core-a"), t0 + 3_800 * SEC)
+            .unwrap(),
+    );
 }

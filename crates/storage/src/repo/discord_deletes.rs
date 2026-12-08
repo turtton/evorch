@@ -149,6 +149,22 @@ pub(crate) fn reserve(
         tx.commit()?;
         return Ok(DiscordDeleteReserve::BudgetExhausted);
     }
+    // A reservation older than the window that nobody settled is a DELETE whose result could not be
+    // written down (the core that made it could not write the result or the stop, and is still
+    // running or was restarted as the same core): nothing says it did not go out. It is of unknown
+    // outcome, which stops the scope, whichever connection asks and whatever the connection that
+    // made it remembers.
+    let unsettled = tx.execute(
+        "UPDATE discord_delete_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND channel_id=?2",
+        params![bot, channel, now],
+    )?;
+    if unsettled > 0 {
+        pause(&tx, bot, channel, DiscordDeletePause::OutcomeUnknown, now)?;
+        tx.commit()?;
+        return Ok(DiscordDeleteReserve::Paused(
+            DiscordDeletePause::OutcomeUnknown,
+        ));
+    }
     tx.execute(
         "INSERT INTO discord_delete_attempts(bot_user_id,channel_id,target_channel_id,generation,policy,target_message_id,call_id,core_epoch,reserved_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -217,13 +233,27 @@ pub(crate) fn pause_deletes(
     Ok(())
 }
 
-/// The owner lifts the stop. A target whose outcome is unknown stays taken.
-pub(crate) fn reenable(conn: &Connection, bot: &str, channel: &str) -> Result<bool, StorageError> {
+/// The owner lifts the stop. Whatever is still reserved in the scope is closed as unknown first, in
+/// the same transaction (the owner is looking at Discord, and nothing can tell a DELETE that went
+/// out from one that did not), and a target whose outcome is unknown stays taken.
+pub(crate) fn reenable(
+    conn: &Connection,
+    bot: &str,
+    channel: &str,
+    now: i64,
+) -> Result<bool, StorageError> {
     bad_pair(bot, channel)?;
-    Ok(conn.execute(
+    let tx = immediate(conn)?;
+    tx.execute(
+        "UPDATE discord_delete_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND channel_id=?2",
+        params![bot, channel, now],
+    )?;
+    let lifted = tx.execute(
         "DELETE FROM discord_delete_pause WHERE bot_user_id=?1 AND channel_id=?2",
         params![bot, channel],
-    )? > 0)
+    )? > 0;
+    tx.commit()?;
+    Ok(lifted)
 }
 
 pub(crate) fn attempts(
