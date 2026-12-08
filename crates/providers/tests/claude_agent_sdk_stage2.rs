@@ -1030,3 +1030,165 @@ async fn a_run_is_confirmed_gone_only_by_a_retirement_or_by_a_launch_that_spawne
         "a child was started and nothing observed its tree gone"
     );
 }
+
+// ---- the host side of a launch, found before anything is reserved -----------------------
+
+use providers::provider::claude_agent_sdk::{
+    LaunchFailure, LocalProblem, install_host_services, local_preflight,
+    measure::driver::Driver as _, take_launch_failure,
+};
+
+/// Moves the rig's session directory under a path so long that no relay socket fits below it (a
+/// unix socket path is limited to 107 bytes), as a long `TMPDIR` does.
+fn deepen_session_directory(rig: &LiveRig) {
+    let deep = rig.base.parent().unwrap().join("d".repeat(90));
+    std::fs::create_dir_all(&deep).unwrap();
+    install_host_services(rig.ledger.clone(), &deep).unwrap();
+}
+
+// Given: the rig's own session directory, a bundle that does not exist, and the same rig with a
+//        session directory too deep for a relay socket
+// Then: the local check passes for the rig as it is, and names the first thing that is wrong in
+//       the others, in a closed word, and sends nothing
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_check_names_what_a_launch_cannot_have() {
+    let rig = LiveRig::new().await;
+    local_preflight(&rig.settings)
+        .await
+        .expect("a host that can launch passes (the positive control)");
+    let mut no_bundle = rig.settings.clone();
+    no_bundle.bundle_dir = rig.base.join("no-such-bundle");
+    assert_eq!(local_preflight(&no_bundle).await, Err(LocalProblem::Bundle));
+    deepen_session_directory(&rig);
+    assert_eq!(
+        local_preflight(&rig.settings).await,
+        Err(LocalProblem::RelaySocket)
+    );
+    assert_eq!(rig.mock.requests().len(), 0, "the check sent nothing");
+}
+
+// Given: a session directory too deep for a relay socket (the failure of the first measurement:
+//        190 ms, no process, and a failure whose kind the sheet did not keep)
+// When: the first call is sent without the local check
+// Then: it fails in the launch before any process of it existed, and the call's own record says
+//       so in closed words; nothing reached the service and no process was left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_over_the_socket_path_limit_is_seen_as_not_sent() {
+    let rig = LiveRig::new().await;
+    deepen_session_directory(&rig);
+    let driver = rig.driver_unchecked();
+    let request = driver.request("run-deep", &first_turn("hello there"));
+    let output = driver.send(&request).await;
+    assert!(output.result.is_err());
+    let note = output.launch_failure.expect("the launch noted its failure");
+    assert_eq!(note.failure, LaunchFailure::Spawn);
+    assert!(!note.child_started, "no process of the launch existed");
+    assert_eq!(rig.mock.requests().len(), 0);
+    assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
+    assert_eq!(
+        driver.release(&["run-deep".to_owned()]).await,
+        Vec::<String>::new(),
+        "nothing was spawned, so nothing is unconfirmed"
+    );
+    assert_eq!(take_launch_failure("run-deep"), None, "read once");
+}
+
+// Given: the same too-deep session directory, through the whole harness
+// When: it runs with the local check, and then without it
+// Then: with it nothing is reserved or sent and the sheet says `relay_socket`; without it the
+//       first call is recorded `failed_not_sent` with the kind `spawn`, and no text of the error
+#[tokio::test(flavor = "multi_thread")]
+async fn the_harness_stops_on_a_deep_session_directory_with_or_without_the_local_check() {
+    let rig = LiveRig::new().await;
+    deepen_session_directory(&rig);
+    let (report, sheets) = rehearse(&rig).await;
+    assert_eq!(
+        report.ending,
+        Ending::Stopped(StopReason::LocalCheck("relay_socket"))
+    );
+    assert_eq!(report.sdk_left, 6, "nothing was reserved");
+    assert_eq!(rig.mock.requests().len(), 0);
+    let kinds = sheet_kinds(&sheets);
+    assert_eq!(kinds, ["start", "preflight", "end"]);
+
+    let start = Start {
+        began_at: std::time::SystemTime::now(),
+        question_id: "question-0123456789abcdef".into(),
+        store: rig.profile.dir.clone(),
+        expected_account: rig.account.as_str().to_owned(),
+        sheet_dir: {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.path().to_path_buf();
+            std::mem::forget(dir);
+            path
+        },
+        window: WINDOW,
+        native: false,
+        repeat: false,
+        extra_usage_off_confirmed: true,
+    };
+    let sheet_dir = start.sheet_dir.clone();
+    let driver = rig.driver_unchecked();
+    let report = Harness::new(
+        start.arm(&[]).unwrap(),
+        &driver,
+        None,
+        Pace {
+            gap: Duration::ZERO,
+        },
+    )
+    .run()
+    .await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::NotSent));
+    assert_eq!(report.sdk_left, 5, "the attempt stays reserved");
+    assert_eq!(rig.mock.requests().len(), 0);
+    let raw = std::fs::read_to_string(sheet_dir.join("question-0123456789abcdef.jsonl")).unwrap();
+    let result: Value = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["record"] == "result")
+        .unwrap();
+    assert_eq!(result["outcome"], "failed_not_sent");
+    assert_eq!(result["failure_class"], "request");
+    assert_eq!(result["launch_failure"], "spawn");
+    assert!(
+        !raw.contains("SUN_LEN") && !raw.contains("cannot start"),
+        "no text of the error in the sheet"
+    );
+    let _ = std::fs::remove_dir_all(&sheet_dir);
+}
+
+// Given: a launch refused after its child started (another account than the run is bound to)
+// Then: the call's record says the launch failed in `credential_check`, with a process: it is not
+//       "not sent", whatever is known of the child afterwards
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_refused_after_its_child_started_is_not_called_not_sent() {
+    let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expected: Some(other),
+        ..Default::default()
+    })
+    .await;
+    let driver = rig.driver_unchecked();
+    let request = driver.request("run-late", &first_turn("hello there"));
+    let output = driver.send(&request).await;
+    assert!(output.result.is_err());
+    let note = output.launch_failure.expect("the launch noted its failure");
+    assert_eq!(note.failure, LaunchFailure::CredentialCheck);
+    assert!(note.child_started);
+    assert_eq!(rig.mock.requests().len(), 0, "nothing was handed over");
+}
+
+fn sheet_kinds(sheets: &tempfile::TempDir) -> Vec<String> {
+    std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["record"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}

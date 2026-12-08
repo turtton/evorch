@@ -12,7 +12,8 @@ use crate::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient,
     ProviderError, Role, StreamEvent, ToolSpec,
     provider::claude_agent_sdk::{
-        RunEnd, SdkSignal, SdkSignalEvent, release_runs_confirmed, subscribe_signals,
+        LaunchFailureNote, LocalProblem, RunEnd, SdkSettings, SdkSignal, SdkSignalEvent,
+        local_preflight, release_runs_confirmed, subscribe_signals, take_launch_failure,
         unconfirmed_children,
     },
 };
@@ -51,6 +52,9 @@ pub struct CallOutput {
     pub ended: Instant,
     /// The call was cut by the agreed end of the measurement.
     pub cut: bool,
+    /// What the launch of the call's session noted when it failed, if it did: the kind of the
+    /// failure and whether a process of it ever existed.
+    pub launch_failure: Option<LaunchFailureNote>,
 }
 
 #[async_trait]
@@ -61,6 +65,12 @@ pub trait Driver: Send + Sync {
 
     /// Whether this backend reports the signals of the SDK (the native client does not).
     fn reports_signals(&self) -> bool;
+
+    /// Checks this backend's host side with nothing sent: the word of what is missing, if
+    /// anything is. Nothing is reserved before it passes.
+    async fn preflight(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
 
     /// The planned model.
     fn model(&self) -> &str;
@@ -91,6 +101,8 @@ pub struct ClientDriver<C> {
     auth: ProviderAuth,
     shape: RequestShape,
     signals: bool,
+    /// The settings whose host side [`Driver::preflight`] checks (the SDK client's own).
+    local_check: Option<SdkSettings>,
 }
 
 impl<C: ProviderClient> ClientDriver<C> {
@@ -100,7 +112,15 @@ impl<C: ProviderClient> ClientDriver<C> {
             auth,
             shape,
             signals,
+            local_check: None,
         }
+    }
+
+    /// Makes [`Driver::preflight`] check the host side of a launch with `settings`.
+    #[must_use]
+    pub fn with_local_check(mut self, settings: SdkSettings) -> Self {
+        self.local_check = Some(settings);
+        self
     }
 }
 
@@ -148,6 +168,13 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
 
     fn reports_signals(&self) -> bool {
         self.signals
+    }
+
+    async fn preflight(&self) -> Result<(), &'static str> {
+        match &self.local_check {
+            Some(settings) => local_preflight(settings).await.map_err(LocalProblem::word),
+            None => Ok(()),
+        }
     }
 
     fn model(&self) -> &str {
@@ -220,6 +247,11 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
             }
         };
         let total = started.elapsed();
+        let launch_failure = if result.is_err() {
+            take_launch_failure(&run_id)
+        } else {
+            None
+        };
         let mut signals = Vec::new();
         let mut lost = false;
         loop {
@@ -242,6 +274,7 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
             began: started,
             ended: started + total,
             cut: false,
+            launch_failure,
         }
     }
 }

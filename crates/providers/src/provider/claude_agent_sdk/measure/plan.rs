@@ -323,7 +323,14 @@ impl<'a> Harness<'a> {
             self.start.native = false;
             self.budget = Budget::new(false, Instant::now(), self.start.remaining());
         }
-        let cache = self.cache_check().await;
+        let cache = if self.local_check().await {
+            self.cache_check().await
+        } else {
+            CacheOutcome {
+                passed: None,
+                verdict: None,
+            }
+        };
         let mut parallel = None;
         if let Some(sessions) = cache.passed {
             parallel = self.parallel(sessions).await;
@@ -362,6 +369,35 @@ impl<'a> Harness<'a> {
             cache_passed: cache.verdict,
             parallel,
             sheet: self.sheet.path().to_path_buf(),
+        }
+    }
+
+    /// The host side of each backend that will be used is checked locally, and the result is
+    /// written to the sheet, before anything is reserved. A missing piece ends the measurement
+    /// with nothing reserved and nothing sent.
+    async fn local_check(&mut self) -> bool {
+        let mut problem = self.sdk.preflight().await.err();
+        if problem.is_none()
+            && self.start.native
+            && let Some(native) = self.native
+        {
+            problem = native.preflight().await.err();
+        }
+        let written = self.sheet.append(&Record::Preflight {
+            passed: problem.is_none(),
+            problem,
+        });
+        if written.is_err() {
+            self.ended = Some(Ending::SheetFailed);
+            self.budget.stop();
+            return false;
+        }
+        match problem {
+            Some(word) => {
+                self.end(StopReason::LocalCheck(word));
+                false
+            }
+            None => true,
         }
     }
 
@@ -455,6 +491,7 @@ impl<'a> Harness<'a> {
                 began,
                 ended: Instant::now(),
                 cut: true,
+                launch_failure: None,
             },
         }
     }
@@ -780,11 +817,23 @@ impl<'a> Harness<'a> {
         };
         let mut judged: Option<(Call, Done)> = None;
         let mut stop = None;
+        let mut failure_class = None;
+        let mut launch_word = None;
         let outcome;
         match output.result {
             Err(error) => {
+                failure_class = Some(stop::failure_class(&error, cut));
+                launch_word = output.launch_failure.map(|note| note.failure.word());
+                // A launch that failed before any process of it existed cannot have sent
+                // anything. A cut call is not one: its outcome is not known.
+                let not_sent = !cut
+                    && output
+                        .launch_failure
+                        .is_some_and(|note| !note.child_started);
                 let reason = if cut {
                     StopReason::Deadline
+                } else if not_sent {
+                    StopReason::NotSent
                 } else {
                     stop::from_error(&error)
                 };
@@ -797,10 +846,10 @@ impl<'a> Harness<'a> {
                         .note_refusal(super::budget::REFUSED_CREDENTIAL_RESENDS);
                     refusal = Some("final_401");
                 }
-                outcome = if matches!(reason, StopReason::Failed(None) | StopReason::Deadline) {
-                    "unknown"
-                } else {
-                    "failed"
+                outcome = match reason {
+                    StopReason::NotSent => "failed_not_sent",
+                    StopReason::Failed(None) | StopReason::Deadline => "unknown",
+                    _ => "failed",
                 };
                 stop = Some(reason);
             }
@@ -906,6 +955,8 @@ impl<'a> Harness<'a> {
             label: label.to_owned(),
             outcome,
             stop: stop.as_ref().map(|s| format!("{s:?}")),
+            failure_class,
+            launch_failure: launch_word,
             total_input: line.total_input,
             cache_read: line.cache_read,
             cache_creation: line.cache_creation,

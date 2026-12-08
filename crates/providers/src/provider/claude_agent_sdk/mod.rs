@@ -21,14 +21,17 @@ mod store;
 
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 pub use bundle::{BridgeBundle, BundleError};
-pub use client::{ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings};
+pub use client::{
+    ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, local_preflight,
+};
 #[cfg(feature = "live-test-endpoints")]
 pub use hub::retire_with_proc_source_for_tests;
 pub use hub::{
-    AdoptError, CloseError, ClosedBoundary, RecordProbeError, RunEnd, StagedCandidate,
-    UnsentBoundary, UnsentError, close_unsent_boundary, forget_run, holds_session_record,
-    install_host_services, live_sessions, release_run, release_runs_confirmed, run_copy_dir,
-    suspend_all, unconfirmed_children, unsent_boundary, wait_retired,
+    AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
+    RunEnd, StagedCandidate, UnsentBoundary, UnsentError, close_unsent_boundary, forget_run,
+    holds_session_record, install_host_services, live_sessions, release_run,
+    release_runs_confirmed, run_copy_dir, suspend_all, take_launch_failure, unconfirmed_children,
+    unsent_boundary, wait_retired,
 };
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,

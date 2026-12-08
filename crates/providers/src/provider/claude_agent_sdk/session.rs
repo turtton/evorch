@@ -84,6 +84,28 @@ pub enum BridgeError {
     Retired,
 }
 
+impl BridgeError {
+    /// The kind of the failure as a word of a closed set, never its text.
+    pub(super) const fn launch_failure(&self) -> super::hub::LaunchFailure {
+        use super::hub::LaunchFailure as F;
+        match self {
+            Self::Bundle(_) => F::Bundle,
+            Self::Auth(_) => F::CredentialCheck,
+            Self::Sandbox(_) => F::Sandbox,
+            Self::Spawn(_) => F::Spawn,
+            Self::Protocol(_) => F::Protocol,
+            Self::Startup(_) => F::Startup,
+            Self::FirstAttemptNotGone(_) => F::FirstAttemptNotGone,
+            Self::CatalogMismatch(_) => F::CatalogMismatch,
+            Self::UpstreamNotLoopback(_) | Self::UpstreamCaMissing(_) => F::Upstream,
+            Self::Fatal { .. } => F::BridgeFatal,
+            Self::Eof { .. } | Self::UnknownCall(_) => F::BridgeEnded,
+            Self::Timeout => F::BridgeTimeout,
+            Self::Retired => F::Retired,
+        }
+    }
+}
+
 /// The one upstream the launcher may reach before authentication and the
 /// provider terms are approved (ADR 0048, K9): a loopback TLS server standing in
 /// for `api.anthropic.com`. There is no constructor for the real service.
@@ -538,6 +560,7 @@ impl BridgeSession {
         )
         .await
         .map_err(BridgeError::Spawn)?;
+        super::hub::note_child_started(&config.run_id);
 
         let taken = (child.take_stdin(), child.take_stdout(), child.take_stderr());
         let (Some(stdin), Some(stdout), Some(mut stderr)) = taken else {

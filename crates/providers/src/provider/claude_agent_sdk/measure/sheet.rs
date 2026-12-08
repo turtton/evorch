@@ -26,7 +26,9 @@ pub enum SheetError {
     Io(#[from] std::io::Error),
 }
 
-/// One line of the sheet.
+/// One line of the sheet. A record is made once per call and written at once, so the size of the
+/// largest variant costs nothing worth an indirection of every field.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum Record {
@@ -44,6 +46,12 @@ pub enum Record {
         remaining_secs: u64,
         repeat_permitted: bool,
     },
+    /// Written once, before anything is reserved: the host side of the launch was checked
+    /// locally, and what was missing if anything was.
+    Preflight {
+        passed: bool,
+        problem: Option<&'static str>,
+    },
     /// Written before the send: what was reserved for it.
     Reserved {
         seq: u32,
@@ -55,12 +63,18 @@ pub enum Record {
         attempts_left_after: u32,
         elapsed_ms: u64,
     },
-    /// Written after the send: what came of it. `outcome` is `completed`, `failed` or `unknown`.
+    /// Written after the send: what came of it. `outcome` is `completed`, `failed`,
+    /// `failed_not_sent` (the launch failed before any process of it existed, so nothing can
+    /// have been sent; the attempt stays reserved) or `unknown`.
     Result {
         seq: u32,
         label: String,
         outcome: &'static str,
         stop: Option<String>,
+        /// The kind of a failed call, a word of a closed set (never the error's text).
+        failure_class: Option<&'static str>,
+        /// The kind of the launch failure, when the call failed in its launch.
+        launch_failure: Option<&'static str>,
         total_input: Option<u64>,
         cache_read: Option<u64>,
         cache_creation: Option<u64>,
@@ -303,6 +317,8 @@ mod tests {
             label: "A1".into(),
             outcome: "completed",
             stop: None,
+            failure_class: None,
+            launch_failure: None,
             total_input: Some(10),
             cache_read: Some(0),
             cache_creation: Some(10),

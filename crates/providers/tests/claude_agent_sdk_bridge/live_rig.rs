@@ -143,17 +143,28 @@ impl LiveRig {
     }
 
     /// The harness's driver over a client of its own, with the instructions and catalog of
-    /// [`Self::request`].
+    /// [`Self::request`], and the local check of the host side before any reservation.
     pub fn driver(&self) -> ClientDriver<ClaudeAgentSdkClient> {
-        let tools = Self::request("shape", &[]).tools;
-        // The measurement is always the measured launch: a credential that needed a refresh
-        // while a session started ends the start before any input is handed over.
+        let settings = self.measured_settings();
+        self.driver_unchecked().with_local_check(settings)
+    }
+
+    /// The measurement is always the measured launch: a credential that needed a refresh
+    /// while a session started ends the start before any input is handed over.
+    fn measured_settings(&self) -> SdkSettings {
         let mut settings = self.settings.clone();
         if let SdkLaunch::Live { store, expected } = settings.launch.clone() {
             settings.launch = SdkLaunch::LiveMeasured { store, expected };
         }
+        settings
+    }
+
+    /// [`Self::driver`] without the local check: what the harness did before it, to meet a
+    /// launch failure at the first call.
+    pub fn driver_unchecked(&self) -> ClientDriver<ClaudeAgentSdkClient> {
+        let tools = Self::request("shape", &[]).tools;
         ClientDriver::new(
-            ClaudeAgentSdkClient::new(settings, None),
+            ClaudeAgentSdkClient::new(self.measured_settings(), None),
             self.auth.clone(),
             RequestShape {
                 model: MODEL.into(),

@@ -1884,6 +1884,82 @@ fn preflight(step: &Step) -> Result<Launchable, ProviderError> {
     })
 }
 
+/// What is wrong on this host for a launch, found without sending anything: the first thing a
+/// measurement checks, before it reserves an attempt. A word of a closed set, no text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalProblem {
+    /// The core's process ledger and session directory are not installed.
+    HostServices,
+    /// A relay socket of the longest name a launch makes cannot be bound under the session
+    /// directory (the path is over the limit of a unix socket, or not writable).
+    RelaySocket,
+    /// The process-guard bundle cannot be opened.
+    GuardBundle,
+    /// No bubblewrap executable was found.
+    BwrapMissing,
+    /// Bubblewrap cannot create the namespaces the inference boundary needs.
+    BwrapProbe,
+    /// The bundle is refused, or its Claude Code does not match its hash.
+    Bundle,
+}
+
+impl LocalProblem {
+    /// The word recorded for the problem.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::HostServices => "host_services",
+            Self::RelaySocket => "relay_socket",
+            Self::GuardBundle => "guard_bundle",
+            Self::BwrapMissing => "bwrap_missing",
+            Self::BwrapProbe => "bwrap_probe",
+            Self::Bundle => "bundle",
+        }
+    }
+}
+
+/// Binds a socket at the longest path a launch makes (a candidate's scratch directory, then
+/// `relay/e.sock`) under `work_root`, and removes what it made.
+fn relay_socket_fits(work_root: &std::path::Path) -> bool {
+    let probe = work_root.join("x".repeat(hub::RUN_NAME_LEN + 1));
+    let fits = create_private_dirs(&probe.join("relay")).is_ok()
+        && std::os::unix::net::UnixListener::bind(probe.join("relay").join("e.sock")).is_ok();
+    let _ = std::fs::remove_dir_all(&probe);
+    fits
+}
+
+/// Checks the host side of a launch with `settings` and sends nothing: the session directory
+/// holds a relay socket, the guard bundle opens, bubblewrap runs, and the bundle's Claude Code
+/// is the pinned file. Everything is local; no profile is read.
+///
+/// # Errors
+/// The first [`LocalProblem`].
+pub async fn local_preflight(settings: &SdkSettings) -> Result<(), LocalProblem> {
+    let host = hub::host_services().ok_or(LocalProblem::HostServices)?;
+    let work_root = host.work_root.clone();
+    if !tokio::task::spawn_blocking(move || relay_socket_fits(&work_root))
+        .await
+        .unwrap_or(false)
+    {
+        return Err(LocalProblem::RelaySocket);
+    }
+    let ledger = host.ledger.clone();
+    tokio::task::spawn_blocking(move || sandbox::inference::check_host(Some(&ledger)))
+        .await
+        .map_err(|_| LocalProblem::BwrapProbe)?
+        .map_err(|problem| match problem {
+            sandbox::inference::HostProblem::GuardBundle => LocalProblem::GuardBundle,
+            sandbox::inference::HostProblem::BwrapMissing => LocalProblem::BwrapMissing,
+            sandbox::inference::HostProblem::BwrapProbe => LocalProblem::BwrapProbe,
+        })?;
+    let dir = settings.bundle_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let bundle = open_pinned_bundle(&dir).map_err(|_| LocalProblem::Bundle)?;
+        bundle.verify_cli().map_err(|_| LocalProblem::Bundle)
+    })
+    .await
+    .map_err(|_| LocalProblem::Bundle)?
+}
+
 /// Removes a candidate's directory if the launch fails before the session owns it.
 struct DiscardUnlessStarted(Option<store::RunDir>);
 
@@ -2603,7 +2679,10 @@ async fn start_session(
     system_digest: &str,
     launch: Launch<'_>,
 ) -> Result<Box<RunSession>, ProviderError> {
-    let launchable = preflight(step)?;
+    hub::begin_launch(&step.run_id);
+    let launchable = preflight(step).inspect_err(|_| {
+        hub::note_launch_failure(&step.run_id, hub::LaunchFailure::Preflight);
+    })?;
     launch_session(
         step,
         launchable,
@@ -2632,12 +2711,16 @@ async fn launch_session(
     let mut run_dir = own_dir.clone();
     let mut scratch = host.scratch_dir(&step.run_id);
     let mut discard = DiscardUnlessStarted(None);
+    let local = |detail: String| {
+        hub::note_launch_failure(&step.run_id, hub::LaunchFailure::LocalSetup);
+        unavailable(detail)
+    };
     let (session_id, resume) = match launch {
         Launch::Fresh => {
             // A new session starts from nothing: whatever an earlier attempt left is not
             // a position the host agreed to.
             run_dir.remove().map_err(|error| {
-                unavailable(format!(
+                local(format!(
                     "the previous session copy cannot be removed: {error}"
                 ))
             })?;
@@ -2654,7 +2737,7 @@ async fn launch_session(
             // collected) belongs to no live candidate: this run's slot is ours.
             if let ActiveHome::Known(active) = active {
                 clear_stage_root(&own_dir, active.as_deref()).map_err(|error| {
-                    unavailable(format!(
+                    local(format!(
                         "an earlier candidate's directory cannot be removed: {error}"
                     ))
                 })?;
@@ -2667,16 +2750,13 @@ async fn launch_session(
         }
     };
     if let Some(parent) = run_dir.0.parent() {
-        create_private_dirs(parent).map_err(|error| {
-            unavailable(format!("the session directory cannot be created: {error}"))
-        })?;
+        create_private_dirs(parent)
+            .map_err(|error| local(format!("the session directory cannot be created: {error}")))?;
     }
-    create_session_dir(&host.work_root, &scratch).map_err(|error| {
-        unavailable(format!("the session directory cannot be created: {error}"))
-    })?;
-    create_private_dirs(&run_dir.0).map_err(|error| {
-        unavailable(format!("the session directory cannot be created: {error}"))
-    })?;
+    create_session_dir(&host.work_root, &scratch)
+        .map_err(|error| local(format!("the session directory cannot be created: {error}")))?;
+    create_private_dirs(&run_dir.0)
+        .map_err(|error| local(format!("the session directory cannot be created: {error}")))?;
     let work = WorkDir(scratch.clone());
     let versions = store::Versions::of(&bundle);
     // What a launch spawned is read off the core's ledger, which registers every child: a
@@ -2724,7 +2804,11 @@ async fn launch_session(
             .registered
             .saturating_sub(registered_before),
     );
-    let bridge = started.map_err(bridge_error)?;
+    let bridge = started.map_err(|error| {
+        hub::note_launch_failure(&step.run_id, error.launch_failure());
+        bridge_error(error)
+    })?;
+    hub::end_launch(&step.run_id);
     discard.started();
     let mut session = RunSession::new(
         bridge,

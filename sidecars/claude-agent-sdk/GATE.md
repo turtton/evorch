@@ -388,6 +388,17 @@ protocol 9。`signals.mjs` が、`rate_limit_event` の `isUsingOverage`・`over
 
 試験（`measure/rehearsal.rs`、製品 client を通すもの `claude_agent_sdk_stage2` の harness 系）：総入力不一致・`S=0`・等号で follow-up 0、1 token 不足・429・成否不明・混線で以後 0（やり直しを含む）、2 回目の判定不能で終了、byte 超過・usage 欠落・入力線で送信 0、停止後に native 0（native を許可して driver を渡した状態の 4 通りを含む）、並列で送信済みの片側が分母に残る、sheet の前後追記と、書けなければ送らない、期限での打切り、やり直し前の旧組の回収、並列の重なり、未観測の項目別記録。
 
+## 測定 harness の起動手順、失敗の記録、起動前のローカル確認
+
+最初の実測（1 件目の呼出しが 190 ms で `Failed(None)`、公式には何も届いていない）の原因は、実測の起動形態の `TMPDIR`（約 70 バイト）の下に作った session 領域では、中継の unix socket のパスが上限（107 バイト）を超え、子プロセスを作る前に失敗したことだった。測定票は失敗の種類を残さなかった（`Failed(None)`）。これを受けて次を定めた。
+
+- **起動**：process guard の helper bundle（`EVORCH_PROCESS_GUARD_BUNDLE`、`guard-bundle.json` の絶対パス）を環境に持たせて起動する。`.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo run -p providers --example sdk_stage2_measure -- <start.json>`（build 済みの binary も `with-dev-env.sh` 経由で起動するか、`scripts/guard-artifact.sh prepare` が作った bundle を export してから起動する）。無ければ bwrap の探索の前にどの子も起動できない。
+- **作業領域**：example は `TMPDIR` に従わず、短い固定の基底（`$XDG_RUNTIME_DIR/evorch-s2`、無ければ `/tmp/evorch-s2`、0700、自分の所有。symlink・他者所有・開放された既存はそのまま使わず拒否）を使う。
+- **起動前のローカル確認**：`Start::arm` の後、最初の予約の前に、harness が各 backend の `preflight` を呼ぶ（SDK は `local_preflight`）。見るのはローカルだけ（送信なし、profile の読取りなし）：session 領域の下で最長の名前の中継 socket が bind できること、guard bundle が開けること、bubblewrap があり probe が通ること、bundle の CLI hash。1 つでも欠ければ予約も送信も 0 で `LocalCheck(<語>)` として終了し、測定票には `preflight`（`passed`・`problem`）が残る。この場合も測定票は作られているので、同じ question での再起動には、人がその測定票を退避する必要がある（測定は 1 回、既存の測定票は拒否される）。
+- **失敗の記録**：各呼出しの結果に `failure_class`（`request`、`transport`、`timeout`、`http`、`rate_limited` ほか。閉じた語）と、起動で失敗した場合の `launch_failure`（`spawn`、`sandbox`、`bundle`、`credential_check`、`startup` ほか。閉じた語）を書く。error の本文は書かない（K9）。
+- **`failed_not_sent`**：起動が失敗し、かつその起動の子プロセスが一つも存在しなかった（bridge の spawn 前）ことが確実な場合の結果。送信は起き得ないが、予約した試行は戻さない（`failed`・`unknown` と同じ扱い）。子プロセスが存在した後の起動失敗（account の照合拒否など）は `not_sent` にせず、`unknown` のまま、種類だけを書く。
+- **起動に失敗した run の回収**：子プロセスが起動した後に起動が拒否された run は、host が kill して reap を待つ（guard）だけで、tree の消滅を観測した記録（`retire`）は残らないため、run の終了で「未確認」と返る。これは設計どおりの保守的な判定で（`a_run_is_confirmed_gone_only_by_a_retirement_or_by_a_launch_that_spawned_nothing` が固定している）、閉じた上流の再現に限らず、account 不一致でも同じ。実際には子プロセスが残らないことを確認した上で、この PR は挙動を変えない。
+
 ## 製品経路の診断（R3-DIAG-6）
 
 `claude_agent_sdk_diagnostics`（stand-in の CLI・bridge で identifying な値を実 stderr に出し、製品 client から送る。pipe の両方向の生 bytes を tee で残し、run 領域を全件走査）。offline を陽性対照に、live では error 表示・ログ・応答・mock に届いた要求（ToolResult を含む）・run 領域・pipe 両方向のどこにも値がない。CLI の transcript 副本に service の error 本文が残る件は既知の限界として別に出す（host が表示・保持する場所ではない）。**未検査：** 診断の `shown` は試験内で provider の応答・エラーを文字列にしたもので、実際の lead/user の表示や保存済みの host 履歴を読み戻したものではない（それらは runtime・UI の経路にあり、この PR の範囲では合成 marker で点検していない）。漏えいを確認したものではなく、確認していない箇所として残す。
