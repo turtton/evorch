@@ -21,6 +21,12 @@ pub enum StopReason {
     Unauthorized,
     /// Any other failed call: the outcome of the request is not known.
     Failed(Option<u16>),
+    /// The call failed in its launch before any process of it existed: nothing can have been
+    /// sent. The attempt stays reserved.
+    NotSent,
+    /// The host side of a launch is not as a launch needs it (the word says which): found before
+    /// anything was reserved or sent.
+    LocalCheck(&'static str),
     /// The service said the account is using, or may use, paid overflow.
     Overage(&'static str),
     /// The CLI announced that it will send a request again.
@@ -56,6 +62,25 @@ pub enum StopReason {
     Unjudgeable,
     /// Both the repeat and the first pair were unjudgeable.
     UnjudgeableTwice,
+}
+
+/// The kind of a failed call as a word of a closed set: never the error's text, which for a live
+/// launch may carry what the service or the profile said.
+pub const fn failure_class(error: &ProviderError, cut: bool) -> &'static str {
+    if cut {
+        return "deadline";
+    }
+    match error {
+        ProviderError::ResponsesScopeChanged { .. } => "scope_changed",
+        ProviderError::RateLimited { .. } => "rate_limited",
+        ProviderError::Http { .. } => "http",
+        ProviderError::Timeout => "timeout",
+        ProviderError::InvalidSse { .. } => "invalid_stream",
+        ProviderError::InvalidJson { .. } => "invalid_json",
+        ProviderError::Request(_) => "request",
+        ProviderError::Transport { .. } => "transport",
+        ProviderError::RetriesExhausted { .. } => "retries_exhausted",
+    }
 }
 
 /// The stop a failed call is.
@@ -509,6 +534,59 @@ mod tests {
             from_signal(&SdkSignal::ModelUsage { models: None }, MODEL),
             None
         );
+    }
+
+    // Given: every kind of failed call
+    // Then: each has its own class word, a cut call is a deadline whatever its error, and
+    //       the word never carries the error's text
+    #[test]
+    fn a_failed_call_has_a_class_word_and_never_its_text() {
+        let text = "SYNTHETIC-MARKER-9e1b";
+        let cases: Vec<(ProviderError, &str)> = vec![
+            (
+                ProviderError::RateLimited { retry_after: None },
+                "rate_limited",
+            ),
+            (
+                ProviderError::Http {
+                    status: 503,
+                    body: text.into(),
+                },
+                "http",
+            ),
+            (ProviderError::Timeout, "timeout"),
+            (
+                ProviderError::InvalidSse {
+                    detail: text.into(),
+                },
+                "invalid_stream",
+            ),
+            (
+                ProviderError::InvalidJson {
+                    detail: text.into(),
+                },
+                "invalid_json",
+            ),
+            (ProviderError::Request(text.into()), "request"),
+            (
+                ProviderError::Transport {
+                    message: text.into(),
+                },
+                "transport",
+            ),
+            (
+                ProviderError::RetriesExhausted {
+                    attempts: 3,
+                    last: Box::new(ProviderError::Timeout),
+                },
+                "retries_exhausted",
+            ),
+        ];
+        for (error, word) in cases {
+            assert_eq!(failure_class(&error, false), word);
+            assert_eq!(failure_class(&error, true), "deadline");
+            assert!(!word.contains("MARKER"));
+        }
     }
 
     #[test]

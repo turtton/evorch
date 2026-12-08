@@ -45,10 +45,13 @@ pub(super) struct HostServices {
     runs_root: PathBuf,
 }
 
+/// The length of a run's directory name under the session directory.
+pub(super) const RUN_NAME_LEN: usize = 12;
+
 impl HostServices {
     /// A short name keeps the relay's socket path inside the 108-byte limit.
     pub(super) fn run_name(run_id: &str) -> String {
-        super::convert::digest(&[run_id])[..12].to_owned()
+        super::convert::digest(&[run_id])[..RUN_NAME_LEN].to_owned()
     }
 
     pub(super) fn run_dir(&self, run_id: &str) -> RunDir {
@@ -108,6 +111,121 @@ pub(super) fn note_launch(run_id: &str, spawned: u64) {
         .get_or_insert_with(HashMap::new)
         .entry(run_id.to_owned())
         .or_default() += spawned;
+}
+
+/// Why a launch did not become a session, as a word of a closed set: the kind of failure and
+/// never its text, which for a live launch may carry what the service or the profile said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchFailure {
+    /// Before anything was prepared: the host services, the bundle or the settings were refused.
+    Preflight,
+    /// The run's directories could not be made or cleared.
+    LocalSetup,
+    /// The bundle's files do not match what the core trusts.
+    Bundle,
+    /// The credential or the account was refused.
+    CredentialCheck,
+    /// The inference sandbox could not be made.
+    Sandbox,
+    /// The relay socket, the bridge directories or the child could not be made.
+    Spawn,
+    /// The bridge spoke out of turn or in an unknown way.
+    Protocol,
+    /// The bridge did not become ready as the host expects.
+    Startup,
+    /// The first attempt of the launch could not be confirmed gone.
+    FirstAttemptNotGone,
+    /// The bridge's tool catalog is not the expected one.
+    CatalogMismatch,
+    /// The offline stand-in was refused.
+    Upstream,
+    /// The bridge reported a fatal error.
+    BridgeFatal,
+    /// The bridge's pipe ended.
+    BridgeEnded,
+    /// The bridge did not answer in time.
+    BridgeTimeout,
+    /// The session was already retired.
+    Retired,
+}
+
+impl LaunchFailure {
+    /// The word recorded for the failure.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Preflight => "preflight",
+            Self::LocalSetup => "local_setup",
+            Self::Bundle => "bundle",
+            Self::CredentialCheck => "credential_check",
+            Self::Sandbox => "sandbox",
+            Self::Spawn => "spawn",
+            Self::Protocol => "protocol",
+            Self::Startup => "startup",
+            Self::FirstAttemptNotGone => "first_attempt_not_gone",
+            Self::CatalogMismatch => "catalog_mismatch",
+            Self::Upstream => "upstream",
+            Self::BridgeFatal => "bridge_fatal",
+            Self::BridgeEnded => "bridge_ended",
+            Self::BridgeTimeout => "bridge_timeout",
+            Self::Retired => "retired",
+        }
+    }
+}
+
+/// What a launch that failed left to say about itself: its kind, and whether it tried to spawn
+/// its child. Without a spawn attempt, no process of the launch can have existed, so no request
+/// of it can have reached the service; with one, a failure does not say whether a process exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchFailureNote {
+    pub failure: LaunchFailure,
+    pub spawn_attempted: bool,
+}
+
+type FailureNotes = Option<HashMap<String, (Option<LaunchFailure>, bool)>>;
+static LAUNCH_FAILURES: Mutex<FailureNotes> = Mutex::new(None);
+
+fn failure_notes() -> MutexGuard<'static, FailureNotes> {
+    LAUNCH_FAILURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A launch of `run_id` begins: what an earlier launch of the run noted is forgotten.
+pub(super) fn begin_launch(run_id: &str) {
+    failure_notes()
+        .get_or_insert_with(HashMap::new)
+        .insert(run_id.to_owned(), (None, false));
+}
+
+/// The launch of `run_id` became a session: nothing of it is left to say.
+pub(super) fn end_launch(run_id: &str) {
+    if let Some(notes) = failure_notes().as_mut() {
+        notes.remove(run_id);
+    }
+}
+
+/// The launch of `run_id` is about to try to spawn its child (the bridge).
+pub(super) fn note_spawn_attempted(run_id: &str) {
+    if let Some(note) = failure_notes().as_mut().and_then(|n| n.get_mut(run_id)) {
+        note.1 = true;
+    }
+}
+
+/// The launch of `run_id` failed this way.
+pub(super) fn note_launch_failure(run_id: &str, failure: LaunchFailure) {
+    if let Some(note) = failure_notes().as_mut().and_then(|n| n.get_mut(run_id)) {
+        note.0 = Some(failure);
+    }
+}
+
+/// What the last launch of `run_id` noted of its failure, once: a measurement reads it right
+/// after the failed call.
+pub fn take_launch_failure(run_id: &str) -> Option<LaunchFailureNote> {
+    let (failure, spawn_attempted) = failure_notes().as_mut()?.remove(run_id)?;
+    Some(LaunchFailureNote {
+        failure: failure?,
+        spawn_attempted,
+    })
 }
 
 /// A launch of `run_id` that did not become a session retired its own tree; this is how that
@@ -1257,6 +1375,7 @@ pub fn forget_run(run_id: &str) {
 
 fn end_run(run_id: &str, end: End) {
     clear_refused_attempt(run_id);
+    end_launch(run_id);
     // Marked before the slot is taken, so that a request that finishes in between and
     // finds no slot retires its session with the copy. A deletion is never weakened by a
     // terminal mark that came first.

@@ -8,8 +8,26 @@
 //! difference is where the client's requests go, and that is not a setting of this program.
 //!
 //! ```text
-//! cargo run -p providers --example sdk_stage2_measure -- <start.json>
+//! .agents/skills/sandbox-build/scripts/with-dev-env.sh \
+//!     cargo run -p providers --example sdk_stage2_measure -- <start.json>
 //! ```
+//!
+//! It must be started with the process-guard bundle in its environment
+//! (`EVORCH_PROCESS_GUARD_BUNDLE`, an absolute path to `guard-bundle.json`): `with-dev-env.sh`
+//! prepares and exports it, or export one made by `scripts/guard-artifact.sh prepare`. A binary
+//! that is already built is started the same way, through `with-dev-env.sh` or with the variable
+//! exported. Without it no launch can start a child.
+//! After the sheet is made and before anything is reserved, the harness checks the host side of a
+//! launch locally and writes the result to the sheet (`preflight`): the socket path under the
+//! session directory, the guard bundle, bubblewrap and the bundle's hash. Anything missing ends the
+//! run with nothing reserved or sent, and the sheet of that run stays: a second start of the same
+//! question needs that sheet moved aside by the person first (a measurement is made once).
+//!
+//! The session directories are under a short fixed base (`$XDG_RUNTIME_DIR/evorch-s2`, else
+//! `/tmp/evorch-s2`, mode 0700) and do not follow `TMPDIR`: a relay socket path is limited to
+//! 107 bytes. Each start makes a directory of its own under it, exclusively (scratch and the runs'
+//! copies both live in it), so that no other start shares a path with it; the local check binds a
+//! socket at the real path below it, and only that directory is removed when the start ends.
 //!
 //! The native comparison is not wired into this program (this PR is the SDK's only): a start file
 //! that asks for it is refused. Allowing it needs a native driver wired and rehearsed first, in a
@@ -20,7 +38,6 @@
 //! ends `window_secs` after it, and no call outlives that.
 
 use std::{
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     time::{Duration, UNIX_EPOCH},
 };
@@ -32,6 +49,7 @@ use providers::{
         measure::{
             driver::{ClientDriver, RequestShape},
             plan::{Harness, Pace, Start},
+            workdir,
         },
     },
 };
@@ -81,9 +99,7 @@ async fn main() {
     let Some(expected) = AccountId::parse(&file.expected_account) else {
         refuse("the expected account is not an account digest");
     };
-    let work = std::env::temp_dir().join(format!("evorch-stage2-{}", std::process::id()));
-    std::fs::create_dir_all(&work).unwrap_or_else(|e| refuse(&format!("work directory: {e}")));
-    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+    let base = workdir::private_base(&workdir::default_root())
         .unwrap_or_else(|e| refuse(&format!("work directory: {e}")));
     let start = Start {
         question_id: file.question_id,
@@ -98,8 +114,10 @@ async fn main() {
     };
     let temp = std::env::temp_dir();
     let armed = start
-        .arm(&[temp.as_path()])
+        .arm(&[temp.as_path(), base.as_path()])
         .unwrap_or_else(|e| refuse(&format!("{e}; nothing was started")));
+    let work = workdir::start_dir(&base)
+        .unwrap_or_else(|e| refuse(&format!("the start's own directory cannot be made: {e}")));
     install_host_services(SpawnLedger::new(), &work)
         .unwrap_or_else(|e| refuse(&format!("host services: {e}")));
     let settings = SdkSettings {
@@ -125,11 +143,12 @@ async fn main() {
         reasoning_effort: "low".into(),
     };
     let driver = ClientDriver::new(
-        ClaudeAgentSdkClient::new(settings, None),
+        ClaudeAgentSdkClient::new(settings.clone(), None),
         ProviderAuth::new(expected.as_str()),
         shape,
         true,
-    );
+    )
+    .with_local_check(settings);
     let report = Harness::new(armed, &driver, None, Pace::default())
         .run()
         .await;

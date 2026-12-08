@@ -270,6 +270,42 @@ impl InferenceSandbox {
     }
 }
 
+/// What is missing on this host for the inference sandbox, found by looking only at this host:
+/// nothing is sent and no child of the inference launch is started (the bubblewrap probe is the
+/// one process, registered in the ledger like the launch's own probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostProblem {
+    /// The process-guard bundle that every owned child is started through cannot be opened.
+    GuardBundle,
+    /// No bubblewrap executable was found.
+    BwrapMissing,
+    /// Bubblewrap is there but cannot create the namespaces this boundary needs.
+    BwrapProbe,
+}
+
+impl HostProblem {
+    /// A word of a closed set, safe to record.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::GuardBundle => "guard_bundle",
+            Self::BwrapMissing => "bwrap_missing",
+            Self::BwrapProbe => "bwrap_probe",
+        }
+    }
+}
+
+/// Checks the host side of [`InferenceSandbox::detect`] on its own, in the order the launch
+/// meets it: the guard bundle, the bubblewrap executable, the bubblewrap probe.
+///
+/// # Errors
+/// The first [`HostProblem`] found.
+#[cfg(target_os = "linux")]
+pub fn check_host(ledger: Option<&crate::SpawnLedger>) -> Result<(), HostProblem> {
+    crate::owned::GuardRuntime::for_library(None).map_err(|_| HostProblem::GuardBundle)?;
+    let bwrap = crate::bwrap::locate_bwrap().ok_or(HostProblem::BwrapMissing)?;
+    crate::bwrap::probe_owned(&bwrap, ledger).map_err(|_| HostProblem::BwrapProbe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

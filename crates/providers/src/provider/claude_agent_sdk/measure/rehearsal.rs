@@ -16,7 +16,7 @@ use async_trait::async_trait;
 
 use crate::{
     ChatRequest, ContentBlock, Message, ProviderError, Role,
-    provider::claude_agent_sdk::{ModelUsageSeen, SdkSignal},
+    provider::claude_agent_sdk::{LaunchFailure, LaunchFailureNote, ModelUsageSeen, SdkSignal},
 };
 
 use super::{
@@ -43,6 +43,8 @@ struct Reply {
     asks_for_tool: bool,
     output: u64,
     extra_model_tokens: u64,
+    /// What the launch noted when it failed, for an error reply.
+    launch: Option<LaunchFailureNote>,
 }
 
 fn ok(total: u64, read: u64) -> Reply {
@@ -57,6 +59,7 @@ fn ok(total: u64, read: u64) -> Reply {
         asks_for_tool: false,
         output: 4,
         extra_model_tokens: 0,
+        launch: None,
     }
 }
 
@@ -87,6 +90,8 @@ struct Scripted {
     events: Mutex<Vec<String>>,
     /// What `release` answers.
     release_confirms: AtomicBool,
+    /// What `preflight` finds missing, if anything.
+    preflight: Option<&'static str>,
 }
 
 impl Scripted {
@@ -99,6 +104,7 @@ impl Scripted {
             max_in_flight: AtomicU32::new(0),
             events: Mutex::new(Vec::new()),
             release_confirms: AtomicBool::new(true),
+            preflight: None,
             replies: Mutex::new(replies.into()),
             arrivals: AtomicU32::new(0),
             seen: Mutex::new(Vec::new()),
@@ -147,6 +153,11 @@ impl Driver for Scripted {
 
     fn model(&self) -> &str {
         MODEL
+    }
+
+    async fn preflight(&self) -> Result<(), &'static str> {
+        self.events.lock().unwrap().push("preflight".to_owned());
+        self.preflight.map_or(Ok(()), Err)
     }
 
     async fn send(&self, request: &ChatRequest) -> CallOutput {
@@ -202,6 +213,7 @@ impl Scripted {
                 began: Instant::now(),
                 ended: Instant::now(),
                 cut: false,
+                launch_failure: None,
             };
         };
         if let Some(error) = reply.error {
@@ -218,6 +230,7 @@ impl Scripted {
                 began: Instant::now(),
                 ended: Instant::now(),
                 cut: false,
+                launch_failure: reply.launch,
             };
         }
         // The first marker line of the session: line 2 of its first message.
@@ -278,6 +291,7 @@ impl Scripted {
             began: Instant::now(),
             ended: Instant::now(),
             cut: false,
+            launch_failure: None,
         }
     }
 }
@@ -1304,4 +1318,144 @@ fn the_repeat_markers_are_unused_by_the_first_pair() {
         let first = fixture::first_input(side, PRIMARY);
         assert!(!first.contains(REPEAT.x) && !first.contains(REPEAT.y));
     }
+}
+
+fn launch_refused(failure: LaunchFailure, spawn_attempted: bool) -> Reply {
+    Reply {
+        launch: Some(LaunchFailureNote {
+            failure,
+            spawn_attempted,
+        }),
+        ..fails(ProviderError::Request(
+            "Claude Agent SDK backend: a text that names the profile SYNTHETIC-MARKER-7f3a".into(),
+        ))
+    }
+}
+
+// Given: a first call whose launch failed before any process of it existed
+// Then: the sheet says `failed_not_sent` with the kind of the failure as closed words, the
+//       attempt stays reserved, nothing else is sent, and no text of the error is in the sheet
+#[tokio::test]
+async fn a_launch_that_failed_before_any_process_is_failed_not_sent() {
+    let rig = Rig::new();
+    let sdk = Scripted::new(vec![launch_refused(LaunchFailure::Spawn, false)]);
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::NotSent));
+    assert_eq!(sdk.arrivals(), 1);
+    assert_eq!(report.sdk_left, 5, "the reservation is not given back");
+    let sheet = rig.sheet();
+    let result = sheet.iter().find(|r| r["record"] == "result").unwrap();
+    assert_eq!(result["outcome"], "failed_not_sent");
+    assert_eq!(result["stop"], "NotSent");
+    assert_eq!(result["failure_class"], "request");
+    assert_eq!(result["launch_failure"], "spawn");
+    let raw =
+        std::fs::read_to_string(rig.dir.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    assert!(
+        !raw.contains("SYNTHETIC-MARKER"),
+        "no text of an error in the sheet"
+    );
+}
+
+// Given: a launch that failed after its spawn was tried, whether the child was refused later (the
+//        credential check) or the spawn itself returned an error (which does not prove that no
+//        process exists: the exec can be confirmed and the monitoring of the child fail)
+// Then: it is not "not sent": the outcome stays unknown, with the kind of the failure
+#[tokio::test]
+async fn a_launch_whose_spawn_was_tried_is_never_called_not_sent() {
+    for (failure, word) in [
+        (LaunchFailure::CredentialCheck, "credential_check"),
+        (LaunchFailure::Spawn, "spawn"),
+    ] {
+        let rig = Rig::new();
+        let sdk = Scripted::new(vec![launch_refused(failure, true)]);
+        let report = rig.run(rig.start(false, false), &sdk, None).await;
+        assert_eq!(report.ending, Ending::Stopped(StopReason::Failed(None)));
+        let sheet = rig.sheet();
+        let result = sheet.iter().find(|r| r["record"] == "result").unwrap();
+        assert_eq!(result["outcome"], "unknown", "{word}");
+        assert_eq!(result["failure_class"], "request");
+        assert_eq!(result["launch_failure"], word);
+    }
+}
+
+// Given: a failed call that is no launch failure
+// Then: it has a class and no launch kind, and is never "not sent"
+#[tokio::test]
+async fn a_failure_outside_the_launch_has_a_class_and_is_not_not_sent() {
+    let rig = Rig::new();
+    let sdk = Scripted::new(vec![fails(ProviderError::Transport {
+        message: "SYNTHETIC-MARKER-1c2d".into(),
+    })]);
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::Failed(None)));
+    let sheet = rig.sheet();
+    let result = sheet.iter().find(|r| r["record"] == "result").unwrap();
+    assert_eq!(result["outcome"], "unknown");
+    assert_eq!(result["failure_class"], "transport");
+    assert!(result["launch_failure"].is_null());
+}
+
+// Given: a host whose local check finds something missing
+// Then: nothing is reserved or sent, the sheet says what is missing as a closed word, and the
+//       attempts are all left
+#[tokio::test]
+async fn a_failed_local_check_ends_the_measurement_before_any_reservation() {
+    let rig = Rig::new();
+    let mut sdk = Scripted::new(pair(5000, 600));
+    sdk.preflight = Some("relay_socket");
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(
+        report.ending,
+        Ending::Stopped(StopReason::LocalCheck("relay_socket"))
+    );
+    assert_eq!(sdk.arrivals(), 0, "nothing was sent");
+    assert_eq!(report.sdk_left, 6, "nothing was reserved");
+    assert!(report.calls.is_empty());
+    let kinds: Vec<String> = rig
+        .sheet()
+        .iter()
+        .map(|r| r["record"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["start", "preflight", "end"]);
+    let preflight = &rig.sheet()[1];
+    assert_eq!(preflight["passed"], false);
+    assert_eq!(preflight["problem"], "relay_socket");
+}
+
+// Given: a local check that passes
+// Then: it is written to the sheet before the first reservation
+#[tokio::test]
+async fn a_passing_local_check_is_written_before_the_first_reservation() {
+    let rig = Rig::new();
+    let mut replies = pair(5000, 600);
+    replies.extend(parallel(5000));
+    let sdk = Scripted::new(replies);
+    rig.run(rig.start(false, false), &sdk, None).await;
+    let sheet = rig.sheet();
+    let kinds: Vec<&str> = sheet
+        .iter()
+        .map(|r| r["record"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds[..3], ["start", "preflight", "reserved"]);
+    assert_eq!(sheet[1]["passed"], true);
+    assert!(sheet[1]["problem"].is_null());
+    assert_eq!(sdk.events.lock().unwrap().first().unwrap(), "preflight");
+}
+
+// Given: the native comparison permitted and a native backend whose host side is not ready
+// Then: the SDK side is not sent to either, and nothing is reserved
+#[tokio::test]
+async fn a_native_backend_that_is_not_ready_stops_before_the_sdk_side_sends() {
+    let rig = Rig::new();
+    let sdk = Scripted::new(pair(5000, 600));
+    let mut native = Scripted::new(Vec::new());
+    native.preflight = Some("bundle");
+    let report = rig.run(rig.start(false, true), &sdk, Some(&native)).await;
+    assert_eq!(
+        report.ending,
+        Ending::Stopped(StopReason::LocalCheck("bundle"))
+    );
+    assert_eq!(sdk.arrivals(), 0);
+    assert_eq!(native.arrivals(), 0);
 }
