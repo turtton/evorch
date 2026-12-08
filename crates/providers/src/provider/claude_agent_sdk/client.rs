@@ -2679,6 +2679,9 @@ async fn launch_session(
     })?;
     let work = WorkDir(scratch.clone());
     let versions = store::Versions::of(&bundle);
+    // What a launch spawned is read off the core's ledger, which registers every child: a
+    // launch that spawned nothing is one whose end needs no process confirmed gone.
+    let ledger = host.ledger.clone();
     let mut config = match target {
         LaunchTarget::Offline(upstream) => BridgeConfig::offline(
             bundle,
@@ -2711,7 +2714,17 @@ async fn launch_session(
         }
     );
     config.config_dir = Some(run_dir.config_dir());
-    let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
+    config.run_id = step.run_id.clone();
+    let registered_before = ledger.child_stats().registered;
+    let started = BridgeSession::start(config).await;
+    hub::note_launch(
+        &step.run_id,
+        ledger
+            .child_stats()
+            .registered
+            .saturating_sub(registered_before),
+    );
+    let bridge = started.map_err(bridge_error)?;
     discard.started();
     let mut session = RunSession::new(
         bridge,

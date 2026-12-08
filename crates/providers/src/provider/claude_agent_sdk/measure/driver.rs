@@ -159,9 +159,11 @@ impl<C: ProviderClient> Driver for ClientDriver<C> {
             return Vec::new();
         }
         let ends = release_runs_confirmed(runs).await;
+        // Confirmed is a retirement observed gone, or a launch that spawned nothing. A run with
+        // neither (no session, no result) is not confirmed: an empty table proves nothing.
         let mut unconfirmed: Vec<String> = ends
             .into_iter()
-            .filter(|(_, end)| matches!(end, RunEnd::NotConfirmed(_)))
+            .filter(|(_, end)| !RunEnd::is_confirmed(end))
             .map(|(run, _)| run)
             .collect();
         // A child the ledger let go of without a confirmed reap is not confirmed gone either.

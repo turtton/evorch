@@ -979,3 +979,54 @@ async fn a_refusal_the_cli_recovered_from_ends_the_measurement_and_a_later_succe
         assert_eq!(rig.mock.refresh_posts(), 1, "{case}");
     }
 }
+
+// Given: runs the harness would end, of which nothing was ever launched (no slot, no retirement
+//        result, no launch record), a launch refused before any process was spawned, a launch
+//        refused after its child started and whose retirement nobody noted, and a launch that
+//        stopped on a refreshed credential and retired its own tree
+// When: the driver ends them
+// Then: only the last two kinds of evidence confirm: a launch that spawned nothing, and a
+//       retirement that observed the tree gone; an empty table and an unknown run do not
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_confirmed_gone_only_by_a_retirement_or_by_a_launch_that_spawned_nothing() {
+    use providers::provider::claude_agent_sdk::measure::driver::Driver as _;
+    use std::os::unix::fs::PermissionsExt;
+    // No slot and no result: not confirmed.
+    let rig = LiveRig::new().await;
+    let driver = rig.driver();
+    assert_eq!(
+        driver.release(&["run-ghost".to_owned()]).await,
+        vec!["run-ghost".to_owned()],
+        "an empty table is not a confirmation"
+    );
+    // Refused before any process: nothing to confirm.
+    let rig = LiveRig::new().await;
+    std::fs::set_permissions(&rig.profile.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        rig.send("run-before", &first_turn("hello there"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.driver().release(&["run-before".to_owned()]).await,
+        Vec::<String>::new(),
+        "no child was spawned"
+    );
+    // Refused after the child started, with no record of its retirement: not confirmed.
+    let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expected: Some(other),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        rig.send("run-after", &first_turn("hello there"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.driver().release(&["run-after".to_owned()]).await,
+        vec!["run-after".to_owned()],
+        "a child was started and nothing observed its tree gone"
+    );
+}

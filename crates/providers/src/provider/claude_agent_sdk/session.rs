@@ -226,6 +226,9 @@ pub struct BridgeConfig {
     /// way a bubblewrap that cannot unshare the namespaces refuses the launch.
     pub bwrap_program: Option<PathBuf>,
     pub startup_timeout: Duration,
+    /// The run the session belongs to (empty when it is not a run's): what a launch that ends
+    /// before it is a session records its own retirement under.
+    pub run_id: String,
 }
 
 impl BridgeConfig {
@@ -299,6 +302,7 @@ impl BridgeConfig {
             ledger,
             bwrap_program: None,
             startup_timeout: Duration::from_secs(60),
+            run_id: String::new(),
         }
     }
 }
@@ -453,16 +457,16 @@ impl BridgeSession {
                 {
                     restarted = true;
                     session
-                        .retire()
+                        .retire_recorded(&config.run_id)
                         .await
                         .map_err(BridgeError::FirstAttemptNotGone)?;
                 }
                 Some(_) => {
-                    session.stop_after_refusal().await;
+                    session.refuse_recorded(&config.run_id).await;
                     return Err(AuthRefusal::CredentialGenerationChanged.into());
                 }
                 None => {
-                    session.stop_after_refusal().await;
+                    session.refuse_recorded(&config.run_id).await;
                     return Err(AuthRefusal::CredentialGenerationUnverifiable.into());
                 }
             }
@@ -787,6 +791,27 @@ impl BridgeSession {
             self.pending.remove(call_id);
         }
         self.write_bytes(bytes).await
+    }
+
+    /// [`retire`](Self::retire), and its outcome is noted for the run: a launch that ends here
+    /// is no session, so nothing else would tell whoever ends the run what became of its tree.
+    async fn retire_recorded(&mut self, run_id: &str) -> Result<Retired, RetireError> {
+        let outcome = self.retire().await;
+        if !run_id.is_empty() {
+            super::hub::note_launch_retirement(
+                run_id,
+                outcome.as_ref().map(|_| ()).map_err(ToString::to_string),
+            );
+        }
+        outcome
+    }
+
+    /// A launch that is refused for its credential after the child started: its tree is retired
+    /// and observed gone (and noted), or, when that cannot be done, stopped and reaped.
+    async fn refuse_recorded(&mut self, run_id: &str) {
+        if self.retire_recorded(run_id).await.is_err() {
+            self.stop_after_refusal().await;
+        }
     }
 
     /// A refused session never writes again: its tree is stopped and reaped.
