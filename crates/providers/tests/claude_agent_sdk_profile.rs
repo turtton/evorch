@@ -387,9 +387,9 @@ fn scan_tree(root: &Path, secrets: &[String], fixtures: &[PathBuf]) -> Result<Sc
     Ok(scan)
 }
 
-/// The regular files below `dir` (a link is not followed and not listed). Any failure to see
-/// part of the tree is a failure of the test.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+/// Every entry below `dir`, of any type (a link is listed and not followed, a directory is
+/// listed and entered). Any failure to see part of the tree is a failure of the test.
+fn entries_under(dir: &Path) -> Vec<(PathBuf, std::fs::FileType)> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -402,9 +402,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
                 .unwrap_or_else(|e| panic!("type of {}: {e}", entry.path().display()));
             if kind.is_dir() {
                 pending.push(entry.path());
-            } else if kind.is_file() {
-                found.push(entry.path());
             }
+            found.push((entry.path(), kind));
         }
     }
     found
@@ -528,16 +527,20 @@ async fn an_expired_profile_is_refreshed_through_the_official_hosts_and_infers()
     assert_eq!(mode & 0o777, 0o600);
 
     // The authentication surface is a mount of its own: nothing of it is in the run's area.
-    let leaked: Vec<PathBuf> = files_under(&run_dir)
+    // An entry of that name is a leak whatever its type (a link to the store, a directory).
+    let leaked: Vec<PathBuf> = entries_under(&run_dir)
         .into_iter()
-        .filter(|path| {
+        .filter(|(path, kind)| {
             path.file_name().is_some_and(|n| n == ".credentials.json")
-                || std::fs::read_to_string(path).is_ok_and(|text| {
-                    [&old_access, &old_refresh, &oauth.access, &oauth.refresh]
-                        .iter()
-                        .any(|token| text.contains(token.as_str()))
-                })
+                || (kind.is_file()
+                    && std::fs::read(path).is_ok_and(|bytes| {
+                        let text = String::from_utf8_lossy(&bytes);
+                        [&old_access, &old_refresh, &oauth.access, &oauth.refresh]
+                            .iter()
+                            .any(|token| text.contains(token.as_str()))
+                    }))
         })
+        .map(|(path, _)| path)
         .collect();
     assert_eq!(leaked, Vec::<PathBuf>::new());
     // The CLI's own record of the service's answer for the credential it used.
@@ -1685,6 +1688,11 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     assert_eq!(after_401.store_hits, [".credentials.json"], "{after_401:?}");
     assert!(contains(&places(&run).ipc_out, "turn_result"));
     assert!(contains(&places(&run).ipc_out, "401"));
+    // And the host's side of the pipe was recorded: the turn this test sent is in it.
+    assert!(
+        contains(&places(&run).ipc_in, "hello") && contains(&places(&run).ipc_in, "input_begin"),
+        "the host to bridge bytes hold the turn that was sent"
+    );
     let error_text_files = scan_tree(&run_dir, &[mock::REVOKED_MARKER.to_owned()], &fixtures)
         .expect("the run directory is scanned whole");
     assert!(
@@ -1752,6 +1760,10 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     let tokens = tokens_now();
     let after_kill = findings(&places(&run), &tokens, mock::REVOKED_MARKER);
     assert!(contains(&places(&run).ipc_out, "cli_exit"));
+    assert!(
+        contains(&places(&run).ipc_in, "hello") && contains(&places(&run).ipc_in, "input_begin"),
+        "the host to bridge bytes still hold the turn that was sent"
+    );
     assert!(
         after_kill.run_read >= 1 && after_kill.ipc_bytes > after_401.ipc_bytes,
         "{after_kill:?}"
@@ -2056,9 +2068,11 @@ fn kill_claude(session: &BridgeSession) {
     assert!(killed >= 1, "no Claude Code process was found to end");
 }
 
-/// The raw bytes of one pipe direction as the tee entry kept them.
+/// The raw bytes of one pipe direction as the tee entry kept them. A file that is missing or
+/// cannot be read is a failure of the test, never an empty record.
 fn tee_bytes(run: &Path, name: &str) -> Vec<u8> {
-    std::fs::read(run.join("config").join(name)).unwrap_or_default()
+    let path = run.join("config").join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("the tee file {name} is not readable: {e}"))
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {
