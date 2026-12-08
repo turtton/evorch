@@ -53,6 +53,30 @@ CREATE TABLE discord_role_pause (
 );
 -- Who wrote a notice's message: an opaque user ID, as the ledger above names a member. It lets a
 -- member's pending notices be retired when a role change for them is reserved, and keeps one that is
--- committed or adopted while it is under way from being delivered. NULL for a notice that has no single
--- author (a discovery of a thread).
+-- committed or adopted while it is under way from being delivered. For a discovery of a thread it is the
+-- thread's creator, and `origin_author_id` the author of the message it was started from (NULL when it
+-- was not started from one), so that either of them can hold the announcement back as well.
 ALTER TABLE discord_notices ADD COLUMN author_id TEXT;
+ALTER TABLE discord_notices ADD COLUMN origin_author_id TEXT;
+-- The periods in which a person was kept quiet by a role change of the agent, per parent channel: from
+-- the reservation of the attempt that opened it to the moment the change was undone and confirmed (or
+-- the owner looked at an unknown outcome, or a look at the person showed they no longer hold the
+-- role). A message whose time falls inside one is never noticed, however late it is scanned, so what
+-- was written meanwhile is not delivered as if it were new once the person is released. `until_ms` is
+-- NULL while the period is open. Times are the host's clock in milliseconds, compared with the time a
+-- message's ID carries. Only opaque IDs and times are kept.
+CREATE TABLE discord_role_quiet (
+ quiet_id INTEGER PRIMARY KEY,
+ guild_id TEXT NOT NULL,
+ channel_id TEXT NOT NULL,
+ member_id TEXT NOT NULL,
+ role_id TEXT NOT NULL,
+ from_ms INTEGER NOT NULL,
+ until_ms INTEGER,
+ -- The attempt whose reservation opened the period.
+ opened_by INTEGER NOT NULL,
+ CHECK(until_ms IS NULL OR until_ms >= from_ms)
+);
+CREATE UNIQUE INDEX discord_role_quiet_open ON discord_role_quiet(channel_id, member_id, role_id)
+ WHERE until_ms IS NULL;
+CREATE INDEX discord_role_quiet_member ON discord_role_quiet(channel_id, member_id);

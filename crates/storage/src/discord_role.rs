@@ -112,7 +112,8 @@ pub enum DiscordRoleReserve {
     Paused(DiscordRolePause),
     /// The budget of the window is spent.
     BudgetExhausted,
-    /// The member and role have a request that is under way or of unknown outcome.
+    /// The member and role have a request that is under way or of unknown outcome, or this very call
+    /// already made an attempt for them (a redelivery).
     Busy,
 }
 

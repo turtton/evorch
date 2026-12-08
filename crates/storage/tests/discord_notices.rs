@@ -181,7 +181,8 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "thread_ref",
             // The author's opaque user ID, so that a role change for that person can hold back what
             // they wrote (ADR 0049 §4). It is never delivered.
-            "author_id"
+            "author_id",
+            "origin_author_id"
         ]
     );
     assert_eq!(

@@ -544,6 +544,21 @@ impl DiscordHost {
         Ok(())
     }
 
+    /// Whether a role change is under way (or of unknown outcome, or the ledger cannot be read, which
+    /// rules nothing out) for any of `people` in the connection of `channel`.
+    fn any_held<'a>(
+        &self,
+        channel: &DiscordId,
+        people: impl IntoIterator<Item = &'a DiscordId>,
+    ) -> bool {
+        match self.storage.discord_role_quiet_members(channel.to_string()) {
+            Ok(held) => people
+                .into_iter()
+                .any(|person| held.iter().any(|held| held == person.as_str())),
+            Err(_) => true,
+        }
+    }
+
     async fn follow_thread(
         &self,
         runtime: &AgentRuntime,
@@ -572,11 +587,28 @@ impl DiscordHost {
             );
             return Ok(());
         };
+        let mut origin_held = false;
         let visibility = match judge.origin(&found).await {
-            Ok(Some(origin)) => binding.judge_thread(&origin, None).visibility,
+            Ok(Some(origin)) => {
+                // A person whose role change is under way has no roles to read; with a block rule of
+                // the owner's elsewhere that reads as "may be blocked", which is not a verdict.
+                origin_held = self.any_held(
+                    &binding.channel_id,
+                    [Some(&origin.creator), origin.starter.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .map(|author| &author.author),
+                );
+                binding.judge_thread(&origin, None).visibility
+            }
             Ok(None) => Visibility::Hidden,
             Err(stop) => return finish(stop),
         };
+        if visibility == Visibility::Hidden && origin_held {
+            // Not hidden for good: nothing is delivered, the subscription stays, and the thread is
+            // looked at again once the change is settled.
+            return Ok(());
+        }
         if visibility == Visibility::Hidden {
             self.settle(
                 live,
@@ -710,6 +742,7 @@ impl DiscordHost {
             let Some(thread_ref) = thread_ref else {
                 return Ok(());
             };
+            self.observe_roles(&binding.channel_id, &scanned);
             if runtime
                 .commit_discord_thread_page(
                     &current.binding,

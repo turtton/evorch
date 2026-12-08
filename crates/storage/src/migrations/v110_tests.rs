@@ -79,11 +79,42 @@ fn upgrading_a_v109_database_keeps_every_row_and_adds_an_empty_role_ledger() {
         .is_err()
     );
 
+    db.execute_batch(
+        "INSERT INTO discord_role_quiet(guild_id,channel_id,member_id,role_id,from_ms,opened_by)
+           VALUES ('100','200','5','20',1000,1);",
+    )
+    .unwrap();
+    assert!(
+        db.execute(
+            "INSERT INTO discord_role_quiet(guild_id,channel_id,member_id,role_id,from_ms,opened_by)
+               VALUES ('100','200','5','20',2000,2)",
+            [],
+        )
+        .is_err(),
+        "a person has one open quiet period per channel and role"
+    );
+    assert!(
+        db.execute(
+            "INSERT INTO discord_role_quiet(guild_id,channel_id,member_id,role_id,from_ms,until_ms,opened_by)
+               VALUES ('100','201','5','20',2000,1000,3)",
+            [],
+        )
+        .is_err(),
+        "a period does not end before it begins"
+    );
+    db.execute_batch("UPDATE discord_role_quiet SET until_ms=1500")
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO discord_role_quiet(guild_id,channel_id,member_id,role_id,from_ms,opened_by)
+           VALUES ('100','200','5','20',2000,2);",
+    )
+    .unwrap();
+
     db.execute_batch(include_str!("../../undo/undo_v110.sql"))
         .unwrap();
     assert_eq!(
         count(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('discord_role_attempts','discord_role_attempt_channels','discord_role_pause')"
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('discord_role_attempts','discord_role_attempt_channels','discord_role_pause','discord_role_quiet')"
         ),
         0
     );
@@ -96,7 +127,9 @@ fn upgrading_a_v109_database_keeps_every_row_and_adds_an_empty_role_ledger() {
         1
     );
     assert_eq!(
-        count("SELECT COUNT(*) FROM pragma_table_info('discord_notices') WHERE name='author_id'"),
+        count(
+            "SELECT COUNT(*) FROM pragma_table_info('discord_notices') WHERE name IN ('author_id','origin_author_id')"
+        ),
         0
     );
 }

@@ -327,6 +327,11 @@ pub struct DiscordThreadNotice {
 pub struct DiscordThreadFinding {
     pub thread_id: String,
     pub notice: Option<DiscordThreadNotice>,
+    /// Who made the thread, as an opaque user ID, and who wrote the message it was started from
+    /// (none when it was not started from one). Neither is delivered: they let a role change for
+    /// either person keep the announcement back (ADR 0049 §4).
+    pub creator: Option<String>,
+    pub starter: Option<String>,
 }
 
 /// New threads of one source, committed with their notices in one transaction. A thread is

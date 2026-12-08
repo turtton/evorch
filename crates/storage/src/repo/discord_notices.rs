@@ -73,7 +73,11 @@ pub(crate) fn author_held_back(
 /// for or adopted while a role change for its author is under way.
 const NOT_HELD_BACK: &str = "NOT EXISTS (SELECT 1 FROM discord_role_attempts a
            JOIN discord_role_attempt_channels c ON c.attempt_id=a.attempt_id
-         WHERE c.channel_id=n.channel_id AND a.member_id=n.author_id AND a.state IN ('reserved','unknown'))";
+         WHERE c.channel_id=n.channel_id AND a.state IN ('reserved','unknown')
+           AND (a.member_id=n.author_id OR a.member_id=n.origin_author_id))";
+
+/// State, receipt prompt, author and thread origin author of a stored notice.
+type StoredNotice = (String, Option<String>, Option<String>, Option<String>);
 
 pub(super) fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize, StorageError> {
     Ok(tx.query_row(
@@ -250,7 +254,7 @@ pub(crate) fn commit_page(
         // delivered later as if it were new. The check is in the transaction a reservation also
         // holds, so a page and a reservation are ordered, never interleaved.
         if let Some(author) = notice.author.as_deref()
-            && author_held_back(&tx, channel, author)?
+            && super::discord_roles::author_quiet(&tx, channel, author, id)?
         {
             outcome.held_back += 1;
             continue;
@@ -627,9 +631,9 @@ pub(crate) fn accept(
         if !source_current {
             return Err(conflict("stale_generation"));
         }
-        let row: Option<(String, Option<String>, Option<String>)> = tx
+        let row: Option<StoredNotice> = tx
             .query_row(
-                "SELECT state,receipt_prompt_id,author_id FROM discord_notices WHERE notification_id=?1
+                "SELECT state,receipt_prompt_id,author_id,origin_author_id FROM discord_notices WHERE notification_id=?1
                    AND destination_thread_id=?2 AND channel_id=?3 AND generation=?4 AND policy=?5",
                 params![
                     notice.notification_id,
@@ -638,18 +642,27 @@ pub(crate) fn accept(
                     notice.generation,
                     notice.policy
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         match row {
-            // A role change for the author began after the notice was claimed: it is not adopted.
-            Some((state, None, Some(author)))
-                if state == "pending" && author_held_back(&tx, &notice.channel_id, &author)? =>
+            // A role change for the author (or, for a thread, its creator or starter) began after
+            // the notice was claimed: it is not adopted.
+            Some((state, None, author, origin))
+                if state == "pending"
+                    && [&author, &origin].into_iter().flatten().try_fold(
+                        false,
+                        |held, person| {
+                            Ok::<_, StorageError>(
+                                held || author_held_back(&tx, &notice.channel_id, person)?,
+                            )
+                        },
+                    )? =>
             {
                 return Err(conflict("held_back"));
             }
-            Some((state, None, _)) if state == "pending" => missing.push(notice),
-            Some((state, Some(_), _)) if state == "adopted" => {}
+            Some((state, None, _, _)) if state == "pending" => missing.push(notice),
+            Some((state, Some(_), _, _)) if state == "adopted" => {}
             _ => return Err(conflict("stale_notice")),
         }
     }

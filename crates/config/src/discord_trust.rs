@@ -1085,5 +1085,14 @@ mod tests {
             binding([], [("21", rule(Ignore, None, None))]).rules_for_role(&id("21")),
             "a rule of the owner counts as one"
         );
+        // Only a rule that quiets somebody (or the chosen role) quiets the binding; a standing or a
+        // note alone leaves visibility normal.
+        assert!(chosen.quiets_role(&id("20")));
+        assert!(!chosen.quiets_role(&id("21")));
+        assert!(binding([], [("21", rule(Ignore, None, None))]).quiets_role(&id("21")));
+        assert!(binding([], [("21", rule(Blocked, None, None))]).quiets_role(&id("21")));
+        let normal = binding([], [("21", rule(Normal, Some(OWNER), Some("a note")))]);
+        assert!(normal.rules_for_role(&id("21")));
+        assert!(!normal.quiets_role(&id("21")));
     }
 }

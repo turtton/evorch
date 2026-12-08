@@ -352,8 +352,20 @@ fn a_reservation_holds_back_the_members_notices_of_the_connections_with_a_rule_f
 
     h.settle_discord_role(id, DiscordRoleResult::Applied, 1_000_000)
         .unwrap();
+    // While they hold the role what they write stays quiet; the period ends when it is taken away
+    // and confirmed.
     let outcome = h
         .commit_discord_page(page(PARENT, &[("1005", "5")], "1005"))
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.held_back), (0, 1));
+    let take = reserved(
+        h.reserve_discord_role(want("5", false, "core-a"), 1_060_000)
+            .unwrap(),
+    );
+    h.settle_discord_role(take, DiscordRoleResult::Applied, 1_061_000)
+        .unwrap();
+    let outcome = h
+        .commit_discord_page(page(PARENT, &[("1006", "5")], "1006"))
         .unwrap();
     assert_eq!((outcome.inserted, outcome.held_back), (1, 0));
     assert!(
@@ -406,4 +418,385 @@ fn a_pending_notice_is_not_listed_counted_or_woken_for_while_a_change_for_its_au
             .unwrap()
             .is_empty()
     );
+}
+
+const T0: i64 = 1_800_000_000_000;
+
+/// The ID Discord would give a message written at `ms` (milliseconds since the Unix epoch).
+fn id_at(ms: i64) -> String {
+    (((ms - 1_420_070_400_000) as u64) << 22).to_string()
+}
+
+fn notices_at(channel: &str, writes: &[(i64, &str)]) -> DiscordPageCommit {
+    let mut notices: Vec<DiscordNoticeInput> = writes
+        .iter()
+        .map(|(ms, author)| notice(&id_at(*ms), author))
+        .collect();
+    notices.sort_by_key(|n| n.message_id.parse::<u64>().unwrap());
+    let upper = notices.last().unwrap().message_id.clone();
+    DiscordPageCommit {
+        channel_id: channel.into(),
+        destination_thread_id: THREAD.into(),
+        generation: 1,
+        policy: 1,
+        notices,
+        progress: DiscordPageProgress::Complete { upper },
+        undecided: false,
+    }
+}
+
+fn ids(h: &StorageHandle) -> Vec<String> {
+    pending(h).into_iter().map(|(_, id)| id).collect()
+}
+
+// Given: a person given the role at T0 and released at T0+60.5 s, whose posts were not scanned
+//        until after the release
+// When: the page that holds their posts from before, during and after is committed
+// Then: only what they wrote while they were quiet is held back (no row, no count, no wake);
+//       what they wrote before the reservation or after the release is noticed, and so is what
+//       anybody else wrote meanwhile
+#[test]
+fn what_was_written_while_a_person_was_quiet_is_never_noticed_however_late_it_is_scanned() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    start(&h, PARENT);
+    let give = reserved(
+        h.reserve_discord_role(want("5", true, "core-a"), T0)
+            .unwrap(),
+    );
+    h.settle_discord_role(give, DiscordRoleResult::Applied, T0 + 200)
+        .unwrap();
+    let take = reserved(
+        h.reserve_discord_role(want("5", false, "core-a"), T0 + 60 * SEC)
+            .unwrap(),
+    );
+    h.settle_discord_role(take, DiscordRoleResult::Applied, T0 + 60 * SEC + 500)
+        .unwrap();
+
+    let outcome = h
+        .commit_discord_page(notices_at(
+            PARENT,
+            &[
+                (T0 - 10 * SEC, "5"),
+                (T0 + 30 * SEC, "5"),
+                (T0 + 30 * SEC + 1, "6"),
+                (T0 + 59 * SEC, "5"),
+                (T0 + 70 * SEC, "5"),
+            ],
+        ))
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.held_back), (3, 2));
+    let found = ids(&h);
+    for (ms, noticed) in [
+        (T0 - 10 * SEC, true),
+        (T0 + 30 * SEC, false),
+        (T0 + 30 * SEC + 1, true),
+        (T0 + 59 * SEC, false),
+        (T0 + 70 * SEC, true),
+    ] {
+        assert_eq!(found.contains(&id_at(ms)), noticed, "{ms}");
+    }
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .pending,
+        3
+    );
+}
+
+// Given: a role given and not applied (Discord refused), and one whose outcome the owner looked at
+// When: the person's posts from the reservation are scanned later
+// Then: a refusal leaves no quiet period (the role never took effect), while an unknown outcome the
+//       owner has looked at covers the posts up to the lifting and not after it
+#[test]
+fn a_refusal_makes_no_quiet_period_and_an_unknown_outcome_ends_when_the_owner_looks() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    start(&h, PARENT);
+    let refused = reserved(
+        h.reserve_discord_role(want("5", true, "core-a"), T0)
+            .unwrap(),
+    );
+    h.settle_discord_role(refused, DiscordRoleResult::NotApplied, T0 + 100)
+        .unwrap();
+    let outcome = h
+        .commit_discord_page(notices_at(PARENT, &[(T0 + 10 * SEC, "5")]))
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.held_back), (1, 0));
+
+    let unknown = reserved(
+        h.reserve_discord_role(want("6", true, "core-a"), T0 + 60 * SEC)
+            .unwrap(),
+    );
+    h.settle_discord_role(unknown, DiscordRoleResult::Unknown, T0 + 60 * SEC + 100)
+        .unwrap();
+    assert!(
+        h.reenable_discord_roles(BOT.into(), GUILD.into(), T0 + 200 * SEC)
+            .unwrap()
+    );
+    let outcome = h
+        .commit_discord_page(notices_at(
+            PARENT,
+            &[(T0 + 100 * SEC, "6"), (T0 + 300 * SEC, "6")],
+        ))
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.held_back), (1, 1));
+    assert!(ids(&h).contains(&id_at(T0 + 300 * SEC)));
+}
+
+// Given: a person given the role, whose role somebody else then took away
+// When: a look at them shows what they hold, first with the role and then without it, and also while
+//       a change for them is under way
+// Then: only a look without the role, with no change under way, ends the quiet period (at the look),
+//       so posts after it are noticed and those before it are not
+#[test]
+fn a_look_that_shows_the_role_gone_ends_the_period_and_a_change_under_way_blocks_it() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    start(&h, PARENT);
+    let give = reserved(
+        h.reserve_discord_role(want("5", true, "core-a"), T0)
+            .unwrap(),
+    );
+    h.settle_discord_role(give, DiscordRoleResult::Applied, T0 + 200)
+        .unwrap();
+    let still = |roles: &[&str]| {
+        vec![(
+            "5".to_owned(),
+            roles.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>(),
+        )]
+    };
+    assert_eq!(
+        h.observe_discord_members(PARENT.into(), still(&[ROLE, "30"]), T0 + 10 * SEC)
+            .unwrap(),
+        0,
+        "they still hold it"
+    );
+    // A change for them is under way: what a look saw may be older than it.
+    let take = reserved(
+        h.reserve_discord_role(want("5", false, "core-a"), T0 + 60 * SEC)
+            .unwrap(),
+    );
+    assert_eq!(
+        h.observe_discord_members(PARENT.into(), still(&["30"]), T0 + 61 * SEC)
+            .unwrap(),
+        0
+    );
+    h.settle_discord_role(take, DiscordRoleResult::NotApplied, T0 + 62 * SEC)
+        .unwrap();
+    assert_eq!(
+        h.observe_discord_members(PARENT.into(), still(&["30"]), T0 + 100 * SEC)
+            .unwrap(),
+        1
+    );
+    let outcome = h
+        .commit_discord_page(notices_at(
+            PARENT,
+            &[(T0 + 90 * SEC, "5"), (T0 + 110 * SEC, "5")],
+        ))
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.held_back), (1, 1));
+    assert!(ids(&h).contains(&id_at(T0 + 110 * SEC)));
+}
+
+fn discovery(thread: &str, creator: &str, starter: Option<&str>) -> DiscordThreadFinding {
+    DiscordThreadFinding {
+        thread_id: thread.into(),
+        notice: Some(DiscordThreadNotice {
+            title: format!("Talk {thread}"),
+            creator_role: None,
+            source_ref: "dref2.source".into(),
+            thread_ref: format!("dref2.thread{thread}"),
+        }),
+        creator: Some(creator.into()),
+        starter: starter.map(Into::into),
+    }
+}
+
+fn found(
+    h: &StorageHandle,
+    channel: &str,
+    destination: &str,
+    findings: Vec<DiscordThreadFinding>,
+) -> DiscordThreadsOutcome {
+    h.commit_discord_threads(DiscordThreadsCommit {
+        channel_id: channel.into(),
+        destination_thread_id: destination.into(),
+        generation: 1,
+        policy: 1,
+        findings,
+    })
+    .unwrap()
+}
+
+fn begin_in(h: &StorageHandle, channel: &str, destination: &str) {
+    h.commit_discord_page(DiscordPageCommit {
+        channel_id: channel.into(),
+        destination_thread_id: destination.into(),
+        generation: 1,
+        policy: 1,
+        notices: Vec::new(),
+        progress: DiscordPageProgress::Baseline {
+            latest: Some("1000".into()),
+            recovered_floor: 0,
+        },
+        undecided: false,
+    })
+    .unwrap();
+    h.begin_discord_thread_discovery(channel.into(), destination.into(), 1, 1, 5)
+        .unwrap();
+}
+
+fn announced_in(h: &StorageHandle, channel: &str, destination: &str) -> Vec<String> {
+    h.pending_discord_notices(
+        destination.into(),
+        vec![DiscordSourceEpoch {
+            channel_id: channel.into(),
+            generation: 1,
+            policy: 1,
+        }],
+        100,
+    )
+    .unwrap()
+    .notices
+    .into_iter()
+    .filter_map(|n| n.title)
+    .collect()
+}
+
+// Given: announcements of threads pending in two intakes of two projects, one made by the person
+//        and one started from the person's message (by somebody else), and an unrelated one
+// When: a role change for the person is reserved with both channels under it
+// Then: both announcements are retired at the reservation, in the intake that asked and in the
+//       other, and the unrelated one stays; an announcement committed meanwhile, or after the
+//       release, for a thread made or started within the quiet period is recorded as judged and
+//       never announced, while one made after it is
+#[test]
+fn a_thread_the_person_made_or_started_is_held_with_them_in_every_intake() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    begin_in(&h, PARENT, THREAD);
+    begin_in(&h, "201", "thread-other");
+    let (made, started, other) = (
+        id_at(T0 - 20 * SEC),
+        id_at(T0 - 19 * SEC),
+        id_at(T0 - 18 * SEC),
+    );
+    found(
+        &h,
+        PARENT,
+        THREAD,
+        vec![
+            discovery(&made, "5", None),
+            discovery(&started, "7", Some("5")),
+            discovery(&other, "8", Some("9")),
+        ],
+    );
+    found(
+        &h,
+        "201",
+        "thread-other",
+        vec![discovery(&started, "7", Some("5"))],
+    );
+    assert_eq!(announced_in(&h, PARENT, THREAD).len(), 3);
+    assert_eq!(announced_in(&h, "201", "thread-other").len(), 1);
+
+    let mut change = want("5", true, "core-a");
+    change.quiet_channels = vec![PARENT.into(), "201".into()];
+    let give = reserved(h.reserve_discord_role(change, T0).unwrap());
+    assert_eq!(
+        announced_in(&h, PARENT, THREAD),
+        [format!("Talk {other}")],
+        "the one the person made and the one started from their message are retired"
+    );
+    assert!(announced_in(&h, "201", "thread-other").is_empty());
+
+    // Made while the change is under way, and made during the quiet period after it.
+    let (during, later, after) = (
+        id_at(T0 + 10 * SEC),
+        id_at(T0 + 20 * SEC),
+        id_at(T0 + 100 * SEC),
+    );
+    found(&h, PARENT, THREAD, vec![discovery(&during, "5", None)]);
+    h.settle_discord_role(give, DiscordRoleResult::Applied, T0 + 200)
+        .unwrap();
+    let take = reserved(
+        h.reserve_discord_role(
+            {
+                let mut take = want("5", false, "core-a");
+                take.quiet_channels = vec![PARENT.into(), "201".into()];
+                take
+            },
+            T0 + 60 * SEC,
+        )
+        .unwrap(),
+    );
+    h.settle_discord_role(take, DiscordRoleResult::Applied, T0 + 61 * SEC)
+        .unwrap();
+    let outcome = found(
+        &h,
+        PARENT,
+        THREAD,
+        vec![
+            discovery(&later, "7", Some("5")),
+            discovery(&after, "7", Some("5")),
+        ],
+    );
+    assert_eq!((outcome.announced, outcome.recorded_quiet), (1, 1));
+    assert_eq!(
+        announced_in(&h, PARENT, THREAD),
+        [format!("Talk {other}"), format!("Talk {after}")]
+    );
+}
+
+// Given: an announcement that was claimed before a change for the person who made it was reserved
+//        (the reservation retires only what it saw, so the claim is what is left)
+// When: the delivery lists, counts and adopts
+// Then: it is neither listed, counted nor adopted for the creator, nor for the starter, while the
+//       change is under way
+#[test]
+fn a_claimed_announcement_is_not_listed_counted_or_adopted_for_its_creator_or_starter() {
+    for (creator, starter) in [("5", None), ("7", Some("5"))] {
+        let db = Db::new();
+        let storage = db.open();
+        let h = storage.handle();
+        begin_in(&h, PARENT, THREAD);
+        let thread = id_at(T0 - 5 * SEC);
+        found(
+            &h,
+            PARENT,
+            THREAD,
+            vec![discovery(&thread, creator, starter)],
+        );
+        assert_eq!(announced_in(&h, PARENT, THREAD).len(), 1);
+        let mut late = want("5", true, "core-a");
+        late.quiet_channels = Vec::new();
+        let id = reserved(h.reserve_discord_role(late, T0).unwrap());
+        {
+            let conn = rusqlite::Connection::open(&db.config.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO discord_role_attempt_channels(attempt_id,channel_id) VALUES (?1,?2)",
+                rusqlite::params![id, PARENT],
+            )
+            .unwrap();
+        }
+        assert!(announced_in(&h, PARENT, THREAD).is_empty(), "{creator}");
+        assert_eq!(
+            h.discord_delivery_state(THREAD.into())
+                .unwrap()
+                .unwrap()
+                .pending,
+            0
+        );
+        assert!(
+            h.pending_discord_destinations(String::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

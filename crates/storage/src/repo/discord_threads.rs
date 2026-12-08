@@ -177,8 +177,8 @@ fn insert_notice(
     notice: &DiscordThreadNotice,
 ) -> Result<usize, StorageError> {
     Ok(tx.execute(
-        "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_title,creator_role,source_ref,thread_ref)
-         VALUES (?1,?2,?3,?4,?5,'general',0,?6,'thread_discovered',?7,?8,?9,?10,?11)",
+        "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_title,creator_role,source_ref,thread_ref,author_id,origin_author_id)
+         VALUES (?1,?2,?3,?4,?5,'general',0,?6,'thread_discovered',?7,?8,?9,?10,?11,?12,?13)",
         params![
             discord_thread_notification_id(&commit.channel_id, commit.generation, &finding.thread_id),
             commit.channel_id,
@@ -191,6 +191,8 @@ fn insert_notice(
             notice.creator_role,
             notice.source_ref,
             notice.thread_ref,
+            finding.creator,
+            finding.starter,
         ],
     )?)
 }
@@ -232,7 +234,19 @@ pub(crate) fn commit_findings(
             Some((state, policy, false)) if state == "quiet" && policy < commit.policy => true,
             Some(_) => continue,
         };
-        match &finding.notice {
+        // A thread made, or started from a message, by someone whose role is being changed (or was
+        // while it was made) is not announced: it is recorded as judged and left quiet.
+        let mut quiet_origin = false;
+        for person in [&finding.creator, &finding.starter].into_iter().flatten() {
+            quiet_origin |= super::discord_roles::author_quiet(
+                &tx,
+                &commit.channel_id,
+                person,
+                &finding.thread_id,
+            )?;
+        }
+        let announced = finding.notice.as_ref().filter(|_| !quiet_origin);
+        match announced {
             Some(notice) => {
                 if pending >= DISCORD_MAX_PENDING {
                     outcome.deferred += 1;
@@ -469,7 +483,7 @@ pub(crate) fn commit_thread_page(
             return Err(conflict("message_outside_page"));
         }
         if let Some(author) = notice.author.as_deref()
-            && super::discord_notices::author_held_back(&tx, &page.channel_id, author)?
+            && super::discord_roles::author_quiet(&tx, &page.channel_id, author, id)?
         {
             outcome.held_back += 1;
             continue;

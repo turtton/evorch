@@ -1103,6 +1103,7 @@ impl DiscordHost {
                 if self.role_epoch.load(Ordering::SeqCst) != budget.role_epoch {
                     return Ok(());
                 }
+                self.observe_roles(&current.binding.channel_id, &scanned);
                 if runtime
                     .commit_discord_page(&current.binding, current.epochs, &scanned, progress)
                     .is_err()
@@ -1397,6 +1398,31 @@ impl DiscordHost {
 }
 
 impl DiscordHost {
+    /// What a look at the authors of a scanned page showed of the roles they hold, told to the
+    /// ledger: a quiet period of a role one of them no longer holds ends here, so a role taken away
+    /// by somebody else does not keep a person quiet for ever. Only resolved roles are told, and
+    /// only after the epoch check that keeps a look older than a role change from being believed.
+    fn observe_roles(&self, channel: &DiscordId, scanned: &[ScannedMessage]) {
+        let mut seen: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for message in scanned {
+            if message.message.kind == config::AuthorKind::Human
+                && let Some(roles) = &message.roles
+            {
+                seen.insert(
+                    message.message.author.to_string(),
+                    roles.iter().map(ToString::to_string).collect(),
+                );
+            }
+        }
+        if !seen.is_empty() {
+            let _ = self.storage.observe_discord_members(
+                channel.to_string(),
+                seen.into_iter().collect(),
+                self.clock.now_ms(),
+            );
+        }
+    }
+
     /// Give the author of a message the agent holds a reference of the one role the owner chose for
     /// the guild, or take it away (`assigned`). The bot's own permission and rank decide, with no
     /// approval of the owner; the attempt is reserved first and counted per bot and guild, giving
@@ -1473,7 +1499,7 @@ impl RoleLink for HostRoleLink {
         let mut channels: Vec<DiscordId> = host
             .live()
             .into_iter()
-            .filter(|live| live.binding.guild_id == *guild && live.binding.rules_for_role(role))
+            .filter(|live| live.binding.guild_id == *guild && live.binding.quiets_role(role))
             .map(|live| live.binding.channel_id)
             .collect();
         channels.sort();

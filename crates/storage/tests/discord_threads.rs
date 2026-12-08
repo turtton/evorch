@@ -69,6 +69,8 @@ fn announced(thread: &str, title: &str) -> DiscordThreadFinding {
             source_ref: "dref2.source".into(),
             thread_ref: format!("dref2.thread{thread}"),
         }),
+        creator: None,
+        starter: None,
     }
 }
 
@@ -76,6 +78,8 @@ fn quiet(thread: &str) -> DiscordThreadFinding {
     DiscordThreadFinding {
         thread_id: thread.into(),
         notice: None,
+        creator: None,
+        starter: None,
     }
 }
 

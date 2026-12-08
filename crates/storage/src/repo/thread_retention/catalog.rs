@@ -295,6 +295,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "the parent channels a role-change attempt holds back notices in; it names no thread",
     ),
     (
+        "discord_role_quiet",
+        Keep,
+        "the periods a person was kept quiet by a role change, per parent channel; it names no thread and must not be reset by one",
+    ),
+    (
         "discord_role_pause",
         Keep,
         "a stop that only the owner lifts; it names a bot and a guild, never a thread",

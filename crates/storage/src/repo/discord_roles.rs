@@ -64,9 +64,12 @@ fn settle_orphans(conn: &Connection, core_epoch: &str, now: i64) -> Result<usize
         let mut statement = conn.prepare(
             "SELECT attempt_id,bot_user_id,guild_id FROM discord_role_attempts WHERE state='reserved' AND core_epoch<>?1",
         )?;
+        // A row that cannot be read is left out, not a reason to leave every other guild's orphan
+        // unsettled (DC-4).
         statement
             .query_map([core_epoch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?
+            .filter_map(Result::ok)
+            .collect()
     };
     for (attempt, bot, guild) in &orphans {
         conn.execute(
@@ -128,6 +131,17 @@ pub(crate) fn reserve(
         tx.commit()?;
         return Ok(DiscordRoleReserve::Paused(reason));
     }
+    // A call that already made an attempt for this person and role (a redelivery of the same call)
+    // is never reserved again, whatever became of the first: it decided from the person as they
+    // were then, and deciding again could turn the state around.
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_role_attempts WHERE call_id=?1 AND guild_id=?2 AND member_id=?3 AND role_id=?4)",
+        params![reservation.call_id, guild, reservation.member_id, reservation.role_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.commit()?;
+        return Ok(DiscordRoleReserve::Busy);
+    }
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM discord_role_attempts WHERE guild_id=?1 AND member_id=?2 AND role_id=?3 AND state IN ('reserved','unknown'))",
         params![guild, reservation.member_id, reservation.role_id],
@@ -183,9 +197,19 @@ pub(crate) fn reserve(
             "INSERT OR IGNORE INTO discord_role_attempt_channels(attempt_id,channel_id) VALUES (?1,?2)",
             params![attempt_id, channel],
         )?;
+        // The pending notices the person is behind, as the author of a message or as the creator or
+        // the starter of a thread, are gone for good.
         tx.execute(
-            "UPDATE discord_notices SET state='obsolete' WHERE state='pending' AND channel_id=?1 AND author_id=?2",
+            "UPDATE discord_notices SET state='obsolete' WHERE state='pending' AND channel_id=?1
+               AND (author_id=?2 OR origin_author_id=?2)",
             params![channel, reservation.member_id],
+        )?;
+        // From now until the change is undone and confirmed, whatever the person wrote is quiet,
+        // however late it is scanned.
+        tx.execute(
+            "INSERT OR IGNORE INTO discord_role_quiet(guild_id,channel_id,member_id,role_id,from_ms,opened_by)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![guild, channel, reservation.member_id, reservation.role_id, now, attempt_id],
         )?;
     }
     tx.commit()?;
@@ -200,11 +224,11 @@ pub(crate) fn settle(
     now: i64,
 ) -> Result<(), StorageError> {
     let tx = immediate(conn)?;
-    let (bot, guild): (String, String) = tx
+    let (bot, guild, member, role, assigned): (String, String, String, String, bool) = tx
         .query_row(
-            "SELECT bot_user_id,guild_id FROM discord_role_attempts WHERE attempt_id=?1 AND state='reserved'",
+            "SELECT bot_user_id,guild_id,member_id,role_id,assigned FROM discord_role_attempts WHERE attempt_id=?1 AND state='reserved'",
             [attempt_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         // Another core already settled it as unknown, or it never existed.
@@ -221,6 +245,27 @@ pub(crate) fn settle(
     )?;
     if let Some(reason) = stop {
         pause(&tx, &bot, &guild, reason, now)?;
+    }
+    match result {
+        // The role is gone from the person, confirmed: their quiet period ends here, and what was
+        // written before it stays quiet however late it is scanned.
+        DiscordRoleResult::Applied if !assigned => {
+            tx.execute(
+                "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?4)
+                 WHERE guild_id=?1 AND member_id=?2 AND role_id=?3 AND until_ms IS NULL",
+                params![guild, member, role, now],
+            )?;
+        }
+        // Discord certainly did not change them: the period this attempt opened never was one.
+        DiscordRoleResult::NotApplied | DiscordRoleResult::NotAppliedPaused(_) => {
+            tx.execute(
+                "DELETE FROM discord_role_quiet WHERE opened_by=?1 AND until_ms IS NULL",
+                [attempt_id],
+            )?;
+        }
+        // Given and confirmed stays open (the role is held); unknown stays open until the owner
+        // looks.
+        DiscordRoleResult::Applied | DiscordRoleResult::Unknown => {}
     }
     tx.commit()?;
     Ok(())
@@ -260,12 +305,82 @@ pub(crate) fn reenable(
         "UPDATE discord_role_attempts SET state='reconciled' WHERE state='unknown' AND bot_user_id=?1 AND guild_id=?2",
         params![bot, guild],
     )?;
+    // What the owner looked at is no longer unsure: the periods those attempts opened end now, and
+    // what was written meanwhile stays quiet.
+    tx.execute(
+        "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?3) WHERE until_ms IS NULL AND opened_by IN
+           (SELECT attempt_id FROM discord_role_attempts WHERE bot_user_id=?1 AND guild_id=?2 AND state='reconciled')",
+        params![bot, guild, now],
+    )?;
     let lifted = tx.execute(
         "DELETE FROM discord_role_pause WHERE bot_user_id=?1 AND guild_id=?2",
         params![bot, guild],
     )? > 0;
     tx.commit()?;
     Ok(lifted)
+}
+
+const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+
+/// The time a snowflake carries, in milliseconds since the Unix epoch.
+pub(crate) fn snowflake_ms(id: &str) -> Option<i64> {
+    let number: u64 = id.parse().ok()?;
+    i64::try_from(number >> 22)
+        .ok()?
+        .checked_add(DISCORD_EPOCH_MS)
+}
+
+/// Whether what `author` wrote in `channel`'s connection must not be noticed because of a role
+/// change for them: one is reserved or of unknown outcome now, or the message (`message_id`, whose
+/// time is compared) was written in a period that one kept them quiet.
+pub(crate) fn author_quiet(
+    conn: &Connection,
+    channel: &str,
+    author: &str,
+    message_id: &str,
+) -> Result<bool, StorageError> {
+    if super::discord_notices::author_held_back(conn, channel, author)? {
+        return Ok(true);
+    }
+    let Some(at) = snowflake_ms(message_id) else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_role_quiet WHERE channel_id=?1 AND member_id=?2
+           AND from_ms<=?3 AND (until_ms IS NULL OR ?3<=until_ms))",
+        params![channel, author, at],
+        |r| r.get(0),
+    )?)
+}
+
+/// People a look just showed with the roles they hold: an open quiet period of a role they do not
+/// hold ends now, unless a change for them is still under way (what that look saw may be older than
+/// it). It keeps a role taken away by somebody else from keeping a person quiet for ever.
+pub(crate) fn observe_members(
+    conn: &Connection,
+    channel: &str,
+    observed: &[(String, Vec<String>)],
+    now: i64,
+) -> Result<usize, StorageError> {
+    let tx = immediate(conn)?;
+    let mut ended = 0;
+    for (member, roles) in observed {
+        if !valid_id(member) || roles.iter().any(|role| !valid_id(role)) {
+            continue;
+        }
+        let held = serde_json::to_string(roles).unwrap_or_else(|_| "[]".into());
+        ended += tx.execute(
+            "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?4)
+             WHERE channel_id=?1 AND member_id=?2 AND until_ms IS NULL
+               AND role_id NOT IN (SELECT value FROM json_each(?3))
+               AND NOT EXISTS (SELECT 1 FROM discord_role_attempts a
+                 WHERE a.guild_id=discord_role_quiet.guild_id AND a.member_id=discord_role_quiet.member_id
+                   AND a.role_id=discord_role_quiet.role_id AND a.state IN ('reserved','unknown'))",
+            params![channel, member, held, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(ended)
 }
 
 /// The members whose notices `channel`'s connection holds back now: a role change for them is

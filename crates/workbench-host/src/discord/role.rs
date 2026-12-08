@@ -93,8 +93,8 @@ impl std::fmt::Debug for RoleCall {
 /// What the host tells and is told by role changes: which connections have a rule for a role, and
 /// that roles read so far may be out of date.
 pub trait RoleLink: Send + Sync {
-    /// The parent channels of the live connections of `guild` that have a rule for `role`: the
-    /// owner's own, or the one they chose. Whoever asks is among them.
+    /// The parent channels of the live connections of `guild` that a person holding `role` is quiet in: the
+    /// owner's `ignore` or `blocked` rule for it, or the one they chose. Whoever asks is among them.
     fn rule_channels(&self, guild: &DiscordId, role: &DiscordId) -> Vec<DiscordId>;
 
     /// A role change was reserved or its result recorded: roles read before now are stale.
@@ -357,8 +357,20 @@ impl Inner {
         // The reservation took time: the owner may have stopped the run or ended the subscription
         // since the last look. Nothing has left yet, so the attempt is closed as not applied (it
         // still counts against the budget, like every attempt).
+        // Everything the plan rested on is looked at once more now that the attempt is recorded
+        // (the person, their hierarchy, the bot's permission and the role): anything that changed
+        // while Discord was being asked, or that cannot be established, sends nothing.
         let (result, status) = if authorized() {
-            self.send(call, plan, &authorized).await
+            match self
+                .adapter
+                .role_write_check(&plan.member, &plan.role)
+                .await
+            {
+                Ok(RoleCheck::Allowed { holds }) if holds == plan.holds => {
+                    self.send(call, plan, &authorized).await
+                }
+                _ => (DiscordRoleResult::NotApplied, RoleStatus::Unavailable),
+            }
         } else {
             (DiscordRoleResult::NotApplied, RoleStatus::Unavailable)
         };
@@ -384,6 +396,11 @@ impl Inner {
                 DiscordRolePause::OutcomeUnknown,
                 self.clock.now_ms(),
             );
+            // A change that is not on record is not reported as done: the ledger will read the
+            // attempt as of unknown outcome, and so does the agent.
+            if status == RoleStatus::Applied {
+                return RoleStatus::OutcomeUnknown;
+            }
         }
         status
     }

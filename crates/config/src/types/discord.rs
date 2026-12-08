@@ -237,6 +237,18 @@ impl DiscordBinding {
     pub fn rules_for_role(&self, role: &DiscordId) -> bool {
         self.roles.contains_key(role) || self.quarantine_role_id.as_ref() == Some(role)
     }
+
+    /// Whether an author's holding `role` keeps this binding from noticing them: the owner chose it
+    /// as the role the agent gives and takes away, or has an `ignore` or `blocked` rule for it. A rule
+    /// that leaves visibility `normal` (a standing or a note only) does not quiet anyone, so a role
+    /// change for the author is no reason to hold back, retire or skip what this binding has of them.
+    pub fn quiets_role(&self, role: &DiscordId) -> bool {
+        self.quarantine_role_id.as_ref() == Some(role)
+            || self
+                .roles
+                .get(role)
+                .is_some_and(|rule| rule.visibility != DiscordVisibility::Normal)
+    }
 }
 
 impl DiscordConfig {

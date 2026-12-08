@@ -197,7 +197,9 @@ impl DiscordAdapter {
         let Some(bot) = self.member_facts(&self.bot).await? else {
             return Ok(RoleCheck::Refused);
         };
-        let Some(member) = self.member_facts(target).await? else {
+        // Whether the person is held back by a change of ours is no part of what Discord shows, and
+        // the look right after a reservation must see them as they are.
+        let Some(member) = self.member_facts_unheld(target).await? else {
             return Ok(RoleCheck::Refused);
         };
         judge(

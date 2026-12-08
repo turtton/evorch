@@ -1171,7 +1171,7 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
 
 mod ledgers;
 mod multi_source;
-mod role_tests;
+pub(super) mod role_tests;
 mod status_cases;
 pub(super) mod threads;
 mod writes;

@@ -46,6 +46,20 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::settle_open_tx(c, &bot, &guild, now_ms))
     }
 
+    /// People a look at Discord just showed with the roles they hold (`(user, role IDs)`): an open
+    /// quiet period of a role one of them does not hold ends now, unless a change for them is still
+    /// under way. Returns how many periods ended.
+    pub fn observe_discord_members(
+        &self,
+        channel: String,
+        observed: Vec<(String, Vec<String>)>,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::observe_members(c, &channel, &observed, now_ms)
+        })
+    }
+
     /// Stop the role changes of a bot in a guild until the owner lifts it.
     pub fn pause_discord_roles(
         &self,

@@ -14,7 +14,7 @@ use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
 const LATEST_SCHEMA: u32 = 110;
 
-const EXPECTED_TABLES: [&str; 154] = [
+const EXPECTED_TABLES: [&str; 155] = [
     "discord_threads",
     "discord_scan_state",
     "discord_delete_attempts",
@@ -22,6 +22,7 @@ const EXPECTED_TABLES: [&str; 154] = [
     "discord_role_attempts",
     "discord_role_attempt_channels",
     "discord_role_pause",
+    "discord_role_quiet",
     "discord_intake_attention",
     "discord_notices",
     "discord_reply_attempts",
@@ -171,13 +172,15 @@ const EXPECTED_TABLES: [&str; 154] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 145] = [
+const EXPECTED_INDICES: [&str; 147] = [
     "discord_threads_thread",
     "discord_delete_budget",
     "discord_delete_target_taken",
     "discord_role_member_busy",
     "discord_role_budget",
     "discord_role_attempt_channels_channel",
+    "discord_role_quiet_open",
+    "discord_role_quiet_member",
     "discord_reply_target_taken",
     "discord_reply_budget",
     "discord_notices_pending",

@@ -229,6 +229,12 @@ impl AgentRuntime {
                 let judged = binding.judge_thread(&thread.origin, None);
                 DiscordThreadFinding {
                     thread_id: thread.thread.as_str().to_owned(),
+                    creator: Some(thread.origin.creator.author.as_str().to_owned()),
+                    starter: thread
+                        .origin
+                        .starter
+                        .as_ref()
+                        .map(|starter| starter.author.as_str().to_owned()),
                     notice: (judged.visibility == Visibility::Normal).then(|| {
                         DiscordThreadNotice {
                             title: thread.title.clone(),
