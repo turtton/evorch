@@ -1542,18 +1542,73 @@ async fn the_look_at_a_followed_threads_origin_ends_the_period_with_an_empty_pag
     assert_eq!(messages, 1);
 }
 
-// Given: a person given the role, and the owner then choosing no role for the guild: no rule asks for
-//        roles any more, so what the host judges without a lookup has no roles it learned
-// When: the person writes and the scans run (with no member lookup for them)
-// Then: a judgement made without a lookup is not a look at the person: the period stays open
+// Given: a person given the role, taken from them by hand on Discord's side, who wrote while the role
+//        was held, and the owner then choosing no role for the guild (no rule that quiets it is left)
+// When: the owner's change is seen, and the person writes again, and the scans run
+// Then: the period ends where the change is seen, without any look at the person: what they wrote
+//       before it is never noticed, what they write after it is noticed, in the count and the wake
+//       (the period of a rule that is gone holds nothing back for ever)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_judgement_made_without_a_lookup_does_not_end_a_period() {
+async fn a_parent_that_no_longer_quiets_the_role_stops_holding_the_person_back() {
     let lab = Lab::new(Setup::default(), Rules::default(), None).await;
     lab.isolate("5", 1001).await;
     lab.w.set_member_roles("100", "5", &[]);
+    lab.later(30_000);
+    let during = id_at(REAL + 30_000);
+    lab.push(&[(during, "5")]);
+    lab.later(30_000);
     configure(&lab.w, None, Rules::default(), None);
+    lab.w.rig.host.observe_saved();
+    assert_eq!(lab.open_periods(), 0, "no rule is left for the role");
+    assert_eq!(lab.closed_periods(), 1);
+    lab.later(30_000);
+    let after = id_at(REAL + 90_000);
+    lab.push(&[(after, "5")]);
+    lab.w.tick().await;
+    lab.w.tick().await;
+    let found: Vec<String> = lab.pending().into_iter().map(|(_, id)| id).collect();
+    assert_eq!(found, [after.to_string()], "{found:?}");
+    assert_eq!(lab.w.pending(), 1);
+}
+
+// Given: the same person and period, and the owner's change that keeps a rule that quiets the role
+//        (an `ignore` rule of their own for it, or the role chosen again)
+// When: the change is seen
+// Then: the period stays: only the loss of every rule that quiets the role ends it; and a person the
+//       owner blocks by name, whose roles no scan looks up, is not shown to have lost the role by that
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_still_quiets_the_role_keeps_the_period_and_no_lookup_ends_it() {
+    let ignore = Rules {
+        users: vec![],
+        roles: vec![("20", DiscordVisibility::Ignore, None)],
+    };
+    let blocked_by_name = Rules {
+        users: vec![("5", DiscordVisibility::Blocked, None)],
+        roles: vec![("20", DiscordVisibility::Ignore, None)],
+    };
+    let lab = Lab::new(Setup::default(), ignore.clone(), None).await;
+    lab.isolate("5", 1001).await;
+    lab.w.set_member_roles("100", "5", &[]);
+    configure(&lab.w, None, ignore, None);
+    lab.w.rig.host.observe_saved();
+    assert_eq!(
+        lab.open_periods(),
+        1,
+        "the rule for the role is still there"
+    );
+    configure(&lab.w, None, blocked_by_name, None);
+    lab.w.rig.host.observe_saved();
+    assert_eq!(
+        lab.open_periods(),
+        1,
+        "the rule for the role is still there"
+    );
     lab.later(2 * MINUTE);
     lab.say(&[(1002, "5")]).await;
     lab.w.tick().await;
-    assert_eq!(lab.open_periods(), 1);
+    assert_eq!(
+        lab.open_periods(),
+        1,
+        "a judgement made without a lookup shows nothing of their roles"
+    );
 }

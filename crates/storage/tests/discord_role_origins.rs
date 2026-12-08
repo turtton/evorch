@@ -653,3 +653,54 @@ fn a_look_carried_by_a_page_of_the_parent_ends_the_period_in_its_transaction() {
         .unwrap();
     assert_eq!((outcome.inserted, outcome.held_back), (1, 1));
 }
+
+// Given: a person given the role, a parent whose rule for the role is then gone
+// When: the periods of roles without a rule end, first with the role still listed, then without it
+// Then: while the role is listed nothing ends; once it is not, the period ends at that moment: what was
+//       written before stays quiet, what is written after is noticed
+#[test]
+fn a_period_of_a_role_without_a_rule_ends_when_the_rule_is_gone_and_not_before() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    begin(&h, PARENT, THREAD);
+    let give = reserved(
+        h.reserve_discord_role(want("5", true, "give", &[PARENT]), T0)
+            .unwrap(),
+    );
+    h.settle_discord_role(give, DiscordRoleResult::Applied, T0 + 200)
+        .unwrap();
+    let change = T0 + 100 * SEC;
+    assert_eq!(
+        h.end_discord_quiet_without_rule(PARENT.into(), vec![ROLE.into()], change)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        h.end_discord_quiet_without_rule(PARENT.into(), vec!["30".into()], change)
+            .unwrap(),
+        1
+    );
+    let outcome = h
+        .commit_discord_page(DiscordPageCommit {
+            channel_id: PARENT.into(),
+            destination_thread_id: THREAD.into(),
+            generation: 1,
+            policy: 1,
+            notices: [change - SEC, change + SEC]
+                .iter()
+                .map(|at| DiscordNoticeInput {
+                    message_id: id_at(*at),
+                    author: Some("5".into()),
+                    standing: DiscordNoticeStanding::General,
+                    direct_mention: false,
+                })
+                .collect(),
+            progress: DiscordPageProgress::Complete {
+                upper: id_at(change + SEC),
+            },
+            undecided: false,
+        })
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.held_back), (1, 1));
+}

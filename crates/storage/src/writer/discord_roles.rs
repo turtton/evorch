@@ -83,6 +83,19 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::reenable(c, &bot, &guild, now_ms))
     }
 
+    /// The owner's configuration of `channel` no longer quiets the roles whose periods are open (it quiets
+    /// only `quieting_roles`): those periods end now. Returns how many ended.
+    pub fn end_discord_quiet_without_rule(
+        &self,
+        channel: String,
+        quieting_roles: Vec<String>,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::end_without_rule(c, &channel, &quieting_roles, now_ms)
+        })
+    }
+
     pub fn discord_role_pause(
         &self,
         bot: String,

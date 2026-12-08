@@ -400,6 +400,33 @@ pub(crate) fn observe_in(
     Ok(ended)
 }
 
+/// A parent that no longer has a rule that quiets a role (the owner chose another role or none, or the rule
+/// was removed or left only a standing): the open periods of that role end at `now`. It is not a look at
+/// anybody: what was written before `now` stays quiet however late it is scanned, and what is written
+/// after is not held back by a period of a rule that is gone. A role that still has a rule keeps its
+/// periods.
+pub(crate) fn end_without_rule(
+    conn: &Connection,
+    channel: &str,
+    quieting_roles: &[String],
+    now: i64,
+) -> Result<usize, StorageError> {
+    if quieting_roles.iter().any(|role| !valid_id(role)) {
+        return Err(StorageError::Serialization(
+            "discord role: an ID is not a snowflake".into(),
+        ));
+    }
+    let kept = serde_json::to_string(quieting_roles).unwrap_or_else(|_| "[]".into());
+    let tx = immediate(conn)?;
+    let ended = tx.execute(
+        "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?3)
+         WHERE channel_id=?1 AND until_ms IS NULL AND role_id NOT IN (SELECT value FROM json_each(?2))",
+        params![channel, kept, now],
+    )?;
+    tx.commit()?;
+    Ok(ended)
+}
+
 /// [`observe_in`] in a transaction of its own, for a look that has nothing else to commit.
 pub(crate) fn observe_members(
     conn: &Connection,

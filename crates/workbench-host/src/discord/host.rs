@@ -338,7 +338,7 @@ impl DiscordHost {
         if self.epochs.observe(&discord).ok()? {
             self.retire_due.store(true, Ordering::SeqCst);
         }
-        self.retire_confirmed();
+        self.retire_confirmed(&discord);
         Some(discord)
     }
 
@@ -346,9 +346,12 @@ impl DiscordHost {
     /// connection the owner removed or moved on takes no more pages. It reads only the ledger,
     /// which was saved before its values were visible, never what resolves at the moment, so a
     /// source that is merely unavailable is not retired and an unreadable configuration (which
-    /// never reaches here) retires nothing. It is idempotent: a failure leaves it due, and a stop
+    /// never reaches here) retires nothing. What the configuration no longer
+    /// quiets ends with it: a parent that has no rule for a role any more (another role chosen, none, or
+    /// the rule removed) is no longer held back by the periods the role opened, from the moment the
+    /// change is seen. This is no look at anybody, and the periods stay for what was written before. It is idempotent: a failure leaves it due, and a stop
     /// between the save and this leaves it due on the next start.
-    fn retire_confirmed(&self) {
+    fn retire_confirmed(&self, discord: &DiscordConfig) {
         if !self.retire_due.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -362,11 +365,23 @@ impl DiscordHost {
                 policy,
             })
             .collect();
-        if self
+        let mut failed = self
             .storage
             .retire_discord_sources(confirmed, ledger.issued_through())
-            .is_err()
-        {
+            .is_err();
+        let now = self.clock.now_ms();
+        for binding in discord.bindings.values() {
+            let quieting = binding
+                .quiet_roles()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            failed |= self
+                .storage
+                .end_discord_quiet_without_rule(binding.channel_id.to_string(), quieting, now)
+                .is_err();
+        }
+        if failed {
             self.retire_due.store(true, Ordering::SeqCst);
         }
     }

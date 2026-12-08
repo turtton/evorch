@@ -249,6 +249,20 @@ impl DiscordBinding {
                 .get(role)
                 .is_some_and(|rule| rule.visibility != DiscordVisibility::Normal)
     }
+
+    /// Every role whose holders this binding keeps quiet now: [`Self::quiets_role`] for each.
+    pub fn quiet_roles(&self) -> Vec<DiscordId> {
+        self.quarantine_role_id
+            .iter()
+            .chain(
+                self.roles
+                    .iter()
+                    .filter(|(_, rule)| rule.visibility != DiscordVisibility::Normal)
+                    .map(|(role, _)| role),
+            )
+            .cloned()
+            .collect()
+    }
 }
 
 impl DiscordConfig {
