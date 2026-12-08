@@ -1316,3 +1316,244 @@ async fn a_held_creator_does_not_end_the_subscription_of_their_thread() {
         1
     );
 }
+
+/// Discord's creation timestamp of a thread created at `ms`.
+fn stamp(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .expect("a time")
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+impl Lab {
+    /// The person `member` is given the role through the message the lab holds a reference of, at the
+    /// clock `REAL`, and the period is open; then the clock is `ms` later.
+    async fn isolate(&self, member: &str, message: u64) -> String {
+        self.jump_to(REAL);
+        self.say(&[(message, member)]).await;
+        let reference = self.reference(message).await;
+        assert_eq!(self.set(&reference, true).await, "applied");
+        reference
+    }
+
+    fn open_periods(&self) -> i64 {
+        self.w
+            .rig
+            .count("SELECT COUNT(*) FROM discord_role_quiet WHERE until_ms IS NULL")
+    }
+
+    fn closed_periods(&self) -> i64 {
+        self.w
+            .rig
+            .count("SELECT COUNT(*) FROM discord_role_quiet WHERE until_ms IS NOT NULL")
+    }
+
+    fn titles(&self) -> Vec<String> {
+        let mut titles: Vec<String> = self
+            .w
+            .discoveries()
+            .into_iter()
+            .filter_map(|n| n.title)
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    fn thread_at(&self, thread: &str, creator: &str, title: &str, created: &str) {
+        self.w.add_thread(thread_object(
+            thread, "100", "200", 11, creator, title, created, false,
+        ));
+    }
+}
+
+// Given: a person given the role whom somebody then took it from on Discord's side by hand (the
+//        ledger took nothing away), who writes nothing in the parent, only creates threads: one while
+//        the period was open, and one after
+// When: the scans of threads see them (as the creator, or as the author of the message the thread was
+//       started from), and again with an owner rule that ignores the person
+// Then: the first scan shows the person without the role and ends the period there; the thread that
+//       scan came with stays quiet, the one made after is announced once; with the owner's own
+//       ignore rule the period still ends and the person stays quiet: nothing is restored
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_taken_by_hand_ends_the_period_when_a_scan_of_threads_sees_it() {
+    for (creator, starter, ignored) in [
+        ("5", None, false),
+        ("11", Some("5"), false),
+        ("5", None, true),
+    ] {
+        let rules = Rules {
+            users: if ignored {
+                vec![("5", DiscordVisibility::Ignore, None)]
+            } else {
+                vec![]
+            },
+            roles: vec![],
+        };
+        let lab = Lab::new(Setup::default(), rules, None).await;
+        lab.isolate("5", 1001).await;
+        assert_eq!(lab.open_periods(), 1);
+        lab.w.set_member_roles("100", "5", &[]);
+        lab.later(2 * MINUTE);
+        let (first, second) = ("700921", "700922");
+        // Thread IDs say 2015; the creation times are in the lab's own time.
+        lab.thread_at(first, creator, "During", &stamp(REAL + 30_000));
+        if let Some(starter) = starter {
+            lab.w.start_from(first, starter);
+            lab.w.start_from(second, starter);
+        }
+        lab.w.tick().await;
+        assert_eq!(lab.titles(), Vec::<String>::new(), "{creator} {ignored}");
+        assert_eq!(lab.open_periods(), 0, "the look ended it ({creator})");
+        assert_eq!(lab.closed_periods(), 1);
+        lab.later(MINUTE);
+        lab.thread_at(second, creator, "After", &stamp(REAL + 3 * MINUTE + 10_000));
+        lab.w.tick().await;
+        lab.w.tick().await;
+        let expected: Vec<String> = if ignored {
+            Vec::new()
+        } else {
+            vec!["After".into()]
+        };
+        assert_eq!(lab.titles(), expected, "{creator} {ignored}");
+        assert_eq!(lab.attempts(), 1, "nothing was written but the one give");
+    }
+}
+
+// Given: a person given the role and released (confirmed) at T0+61 s, and threads whose IDs carry
+//        another time than their creation: one started from a message of the person from before the
+//        period, created during it; the same shape created after the release; one with no creation
+//        time Discord gave (damaged), from a message; and a thread of their own with a damaged time,
+//        whose ID is then the creation
+// When: the scans of threads find them after the release
+// Then: the one created during the period and the one whose creation cannot be told are not
+//       announced; the one created after the release is; a thread of their own is judged by its ID
+//       (inside the period it is quiet, after it announced)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_started_from_an_old_message_is_judged_by_its_creation_and_not_its_id() {
+    let lab = Lab::new(Setup::default(), Rules::default(), None).await;
+    let five = lab.isolate("5", 1001).await;
+    lab.later(61_000);
+    assert_eq!(lab.set(&five, false).await, "applied");
+    lab.later(30_000);
+    let from_before = id_at(REAL - 30_000).to_string();
+    let from_before_too = id_at(REAL - 29_000).to_string();
+    let from_before_third = id_at(REAL - 28_000).to_string();
+    for (thread, title, created) in [
+        (&from_before, "Created during", stamp(REAL + 20_000)),
+        (&from_before_too, "Created after", stamp(REAL + 80_000)),
+        (&from_before_third, "Damaged", "not a time".to_owned()),
+    ] {
+        lab.thread_at(thread, "11", title, &created);
+        lab.w.start_from(thread, "5");
+    }
+    let own_during = id_at(REAL + 10_000).to_string();
+    let own_after = id_at(REAL + 70_000).to_string();
+    lab.thread_at(&own_during, "5", "Own during", "damaged");
+    lab.thread_at(&own_after, "5", "Own after", "damaged");
+    lab.w.tick().await;
+    lab.w.tick().await;
+    assert_eq!(lab.titles(), ["Created after", "Own after"]);
+}
+
+// Given: a person who owns a followed thread (or started it from their message), given the role, and a
+//        third person who writes in it while they hold the role, with a release before any scan
+// When: the thread is scanned after the release
+// Then: what the third person wrote during the period is never noticed, what they write after is; a
+//       thread of nobody quiet is as before
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_persons_post_in_a_followed_thread_of_a_quiet_person_is_not_noticed() {
+    for (owner, starter) in [("5", None), ("11", Some("5"))] {
+        let lab = Lab::new(Setup::default(), Rules::default(), None).await;
+        lab.thread_at(THREAD_ID, owner, "Open talk", NEW);
+        lab.thread_at("700902", "11", "Elsewhere", NEW);
+        if let Some(starter) = starter {
+            lab.w.start_from(THREAD_ID, starter);
+        }
+        lab.w.tick().await;
+        let caller = lab.w.rig.caller();
+        for notice in lab.w.discoveries() {
+            let thread_ref = notice.thread_ref.clone().unwrap();
+            json_of(lab.w.rig.host.subscribe(&caller, &thread_ref, true).await);
+        }
+        let five = lab.isolate("5", 1001).await;
+        lab.later(30_000);
+        let (during, elsewhere) = (id_at(REAL + 30_000), id_at(REAL + 30_001));
+        lab.w.say(THREAD_ID, during, "11", "DURING", json!({}));
+        lab.w.say("700902", elsewhere, "11", "ELSEWHERE", json!({}));
+        lab.later(61_000);
+        assert_eq!(lab.set(&five, false).await, "applied");
+        let after = id_at(REAL + 100_000);
+        lab.w.say(THREAD_ID, after, "11", "AFTER", json!({}));
+        lab.w.tick().await;
+        lab.w.tick().await;
+        let found: Vec<String> = lab
+            .w
+            .notices()
+            .into_iter()
+            .filter(|n| n.kind == storage::discord_notice::DiscordNoticeKind::Message)
+            .map(|n| n.message_id)
+            .collect();
+        assert_eq!(
+            found,
+            [after.to_string(), elsewhere.to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{owner}: only the third person's post after the release and the one elsewhere"
+        );
+    }
+}
+
+// Given: a followed thread of a person given the role and then freed of it by hand, with nothing new
+//        in the thread
+// When: the thread is followed (an empty page) and the person's thread is looked at
+// Then: the look at who the thread comes from ends the period though no page is committed, and what
+//       the person's thread gets afterwards is noticed
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_at_a_followed_threads_origin_ends_the_period_with_an_empty_page() {
+    let lab = Lab::new(Setup::default(), Rules::default(), None).await;
+    lab.thread_at(THREAD_ID, "5", "Open talk", NEW);
+    lab.w.tick().await;
+    let caller = lab.w.rig.caller();
+    let thread_ref = lab.w.discoveries()[0].thread_ref.clone().unwrap();
+    json_of(lab.w.rig.host.subscribe(&caller, &thread_ref, true).await);
+    lab.isolate("5", 1001).await;
+    lab.w.set_member_roles("100", "5", &[]);
+    lab.later(2 * MINUTE);
+    assert_eq!(lab.open_periods(), 1);
+    lab.w.tick().await;
+    assert_eq!(lab.open_periods(), 0);
+    lab.later(10_000);
+    lab.w.say(
+        THREAD_ID,
+        id_at(REAL + 2 * MINUTE + 5_000),
+        "11",
+        "AFTER",
+        json!({}),
+    );
+    lab.w.tick().await;
+    lab.w.tick().await;
+    let messages = lab
+        .w
+        .notices()
+        .into_iter()
+        .filter(|n| n.kind == storage::discord_notice::DiscordNoticeKind::Message)
+        .count();
+    assert_eq!(messages, 1);
+}
+
+// Given: a person given the role, and the owner then choosing no role for the guild: no rule asks for
+//        roles any more, so what the host judges without a lookup has no roles it learned
+// When: the person writes and the scans run (with no member lookup for them)
+// Then: a judgement made without a lookup is not a look at the person: the period stays open
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_judgement_made_without_a_lookup_does_not_end_a_period() {
+    let lab = Lab::new(Setup::default(), Rules::default(), None).await;
+    lab.isolate("5", 1001).await;
+    lab.w.set_member_roles("100", "5", &[]);
+    configure(&lab.w, None, Rules::default(), None);
+    lab.later(2 * MINUTE);
+    lab.say(&[(1002, "5")]).await;
+    lab.w.tick().await;
+    assert_eq!(lab.open_periods(), 1);
+}

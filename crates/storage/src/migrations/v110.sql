@@ -54,10 +54,10 @@ CREATE TABLE discord_role_pause (
 -- Who wrote a notice's message: an opaque user ID, as the ledger above names a member. It lets a
 -- member's pending notices be retired when a role change for them is reserved, and keeps one that is
 -- committed or adopted while it is under way from being delivered. For a discovery of a thread it is the
--- thread's creator, and `origin_author_id` the author of the message it was started from (NULL when it
--- was not started from one), so that either of them can hold the announcement back as well.
+-- thread's creator. The creator and the starter of a thread (the author of the message it was started
+-- from, NULL when it was not started from one) are kept on its row, so that a role change for either of
+-- them holds back what is pending of the thread, a discovery or a post of anybody, as well.
 ALTER TABLE discord_notices ADD COLUMN author_id TEXT;
-ALTER TABLE discord_notices ADD COLUMN origin_author_id TEXT;
 -- The periods in which a person was kept quiet by a role change of the agent, per parent channel: from
 -- the reservation of the attempt that opened it to the moment the change was undone and confirmed (or
 -- the owner looked at an unknown outcome, or a look at the person showed they no longer hold the
@@ -80,3 +80,8 @@ CREATE TABLE discord_role_quiet (
 CREATE UNIQUE INDEX discord_role_quiet_open ON discord_role_quiet(channel_id, member_id, role_id)
  WHERE until_ms IS NULL;
 CREATE INDEX discord_role_quiet_member ON discord_role_quiet(channel_id, member_id);
+-- Who a public thread comes from, as opaque user IDs: the person who created it and, when it was
+-- started from a message, that message's author. They are judged against the quiet periods above at the
+-- time of the thread's own messages, so a post of somebody else in a thread of a quiet person is quiet too.
+ALTER TABLE discord_threads ADD COLUMN creator_id TEXT;
+ALTER TABLE discord_threads ADD COLUMN starter_id TEXT;

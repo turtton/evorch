@@ -127,8 +127,12 @@ fn upgrading_a_v109_database_keeps_every_row_and_adds_an_empty_role_ledger() {
         1
     );
     assert_eq!(
+        count("SELECT COUNT(*) FROM pragma_table_info('discord_notices') WHERE name='author_id'"),
+        0
+    );
+    assert_eq!(
         count(
-            "SELECT COUNT(*) FROM pragma_table_info('discord_notices') WHERE name IN ('author_id','origin_author_id')"
+            "SELECT COUNT(*) FROM pragma_table_info('discord_threads') WHERE name IN ('creator_id','starter_id')"
         ),
         0
     );

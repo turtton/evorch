@@ -36,6 +36,7 @@ use serde_json::json;
 use storage::StorageHandle;
 use storage::discord_notice::{DiscordPageProgress, DiscordSourceEpoch};
 use storage::discord_reply::DiscordReplyPause;
+use storage::discord_role::DiscordRoleObservation;
 use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
@@ -192,6 +193,9 @@ struct TickBudget {
     thread_requests: usize,
     /// [`DiscordHost::role_epoch`] when the tick began.
     role_epoch: u64,
+    /// The host clock (milliseconds) when the tick began: what the tick's member lookups showed is
+    /// older than any role change reserved or settled since.
+    since_ms: i64,
 }
 
 struct Connection {
@@ -657,6 +661,7 @@ impl DiscordHost {
             lookups: MEMBER_LOOKUPS_PER_TICK_ALL,
             thread_requests: threads::REQUESTS_PER_TICK_ALL,
             role_epoch: self.role_epoch.load(Ordering::SeqCst),
+            since_ms: self.clock.now_ms(),
         };
         let start = if live.is_empty() {
             0
@@ -1103,9 +1108,31 @@ impl DiscordHost {
                 if self.role_epoch.load(Ordering::SeqCst) != budget.role_epoch {
                     return Ok(());
                 }
-                self.observe_roles(&current.binding.channel_id, &scanned);
+                // What the lookups of this tick showed is written in the transaction that commits the
+                // page, and only lookups Discord answered with a member count.
+                let observation = DiscordRoleObservation {
+                    members: lookups
+                        .iter()
+                        .filter_map(|(user, roles)| {
+                            roles.as_ref().map(|roles| {
+                                (
+                                    user.to_string(),
+                                    roles.iter().map(ToString::to_string).collect(),
+                                )
+                            })
+                        })
+                        .collect(),
+                    since_ms: budget.since_ms,
+                    now_ms: self.clock.now_ms(),
+                };
                 if runtime
-                    .commit_discord_page(&current.binding, current.epochs, &scanned, progress)
+                    .commit_discord_page_observing(
+                        &current.binding,
+                        current.epochs,
+                        &scanned,
+                        progress,
+                        observation,
+                    )
                     .is_err()
                 {
                     return Ok(());
@@ -1398,31 +1425,6 @@ impl DiscordHost {
 }
 
 impl DiscordHost {
-    /// What a look at the authors of a scanned page showed of the roles they hold, told to the
-    /// ledger: a quiet period of a role one of them no longer holds ends here, so a role taken away
-    /// by somebody else does not keep a person quiet for ever. Only resolved roles are told, and
-    /// only after the epoch check that keeps a look older than a role change from being believed.
-    fn observe_roles(&self, channel: &DiscordId, scanned: &[ScannedMessage]) {
-        let mut seen: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-        for message in scanned {
-            if message.message.kind == config::AuthorKind::Human
-                && let Some(roles) = &message.roles
-            {
-                seen.insert(
-                    message.message.author.to_string(),
-                    roles.iter().map(ToString::to_string).collect(),
-                );
-            }
-        }
-        if !seen.is_empty() {
-            let _ = self.storage.observe_discord_members(
-                channel.to_string(),
-                seen.into_iter().collect(),
-                self.clock.now_ms(),
-            );
-        }
-    }
-
     /// Give the author of a message the agent holds a reference of the one role the owner chose for
     /// the guild, or take it away (`assigned`). The bot's own permission and rank decide, with no
     /// approval of the owner; the attempt is reserved first and counted per bot and guild, giving

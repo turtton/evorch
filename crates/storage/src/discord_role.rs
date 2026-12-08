@@ -163,3 +163,16 @@ impl DiscordRoleAttemptState {
         }
     }
 }
+
+/// What a tick's successful member lookups showed: the roles the people hold (`(user, role IDs)`,
+/// only of lookups that Discord answered with a member, never of a judgement made without one).
+/// Committed in the transaction of the page, thread or finding that was judged with them: an open
+/// quiet period of a role a person no longer holds ends at `now_ms`, so that what they write later is
+/// noticed again. A person whose change is under way, or that was reserved or settled at or after
+/// `since_ms` (when the tick began), is left alone, since what the look saw may be older than it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiscordRoleObservation {
+    pub members: Vec<(String, Vec<String>)>,
+    pub since_ms: i64,
+    pub now_ms: i64,
+}

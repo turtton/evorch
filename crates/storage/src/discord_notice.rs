@@ -332,6 +332,12 @@ pub struct DiscordThreadFinding {
     /// either person keep the announcement back (ADR 0049 §4).
     pub creator: Option<String>,
     pub starter: Option<String>,
+    /// When the thread was created, in Unix milliseconds, as far as Discord says so: the time its own
+    /// timestamp gives, or its ID for a thread started on its own (whose ID is its creation). `None`
+    /// when it cannot be told (a thread started from an older message whose creation is not given): such
+    /// a thread is quiet if either person ever had a quiet period. It is not the time of the thread's
+    /// ID, which a thread started from a message shares with that message.
+    pub created_ms: Option<i64>,
 }
 
 /// New threads of one source, committed with their notices in one transaction. A thread is
@@ -382,6 +388,11 @@ pub struct DiscordThreadPage {
     pub cursor: String,
     /// A message of this page was left out because its author could not be judged.
     pub undecided: bool,
+    /// Who the thread comes from (its creator, and the author of the message it started from): a
+    /// post of anybody is quiet while either was kept quiet at the time of the post. Kept on the thread's
+    /// row for what is pending of it.
+    pub creator: Option<String>,
+    pub starter: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -181,8 +181,7 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "thread_ref",
             // The author's opaque user ID, so that a role change for that person can hold back what
             // they wrote (ADR 0049 §4). It is never delivered.
-            "author_id",
-            "origin_author_id"
+            "author_id"
         ]
     );
     assert_eq!(
@@ -213,7 +212,10 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "state",
             "subscribed",
             "subscription",
-            "cursor_message_id"
+            "cursor_message_id",
+            // Who a thread comes from, as opaque user IDs (ADR 0049 §4).
+            "creator_id",
+            "starter_id"
         ]
     );
     assert_eq!(

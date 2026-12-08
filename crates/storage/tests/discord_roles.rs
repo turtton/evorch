@@ -423,6 +423,11 @@ fn a_pending_notice_is_not_listed_counted_or_woken_for_while_a_change_for_its_au
 const T0: i64 = 1_800_000_000_000;
 
 /// The ID Discord would give a message written at `ms` (milliseconds since the Unix epoch).
+/// The time inside an ID made by [`id_at`].
+fn ms_of(id: &str) -> i64 {
+    i64::try_from(id.parse::<u64>().unwrap() >> 22).unwrap() + 1_420_070_400_000
+}
+
 fn id_at(ms: i64) -> String {
     (((ms - 1_420_070_400_000) as u64) << 22).to_string()
 }
@@ -571,7 +576,7 @@ fn a_look_that_shows_the_role_gone_ends_the_period_and_a_change_under_way_blocks
         )]
     };
     assert_eq!(
-        h.observe_discord_members(PARENT.into(), still(&[ROLE, "30"]), T0 + 10 * SEC)
+        h.observe_discord_members(PARENT.into(), look(still(&[ROLE, "30"]), T0 + 10 * SEC))
             .unwrap(),
         0,
         "they still hold it"
@@ -582,14 +587,14 @@ fn a_look_that_shows_the_role_gone_ends_the_period_and_a_change_under_way_blocks
             .unwrap(),
     );
     assert_eq!(
-        h.observe_discord_members(PARENT.into(), still(&["30"]), T0 + 61 * SEC)
+        h.observe_discord_members(PARENT.into(), look(still(&["30"]), T0 + 61 * SEC))
             .unwrap(),
         0
     );
     h.settle_discord_role(take, DiscordRoleResult::NotApplied, T0 + 62 * SEC)
         .unwrap();
     assert_eq!(
-        h.observe_discord_members(PARENT.into(), still(&["30"]), T0 + 100 * SEC)
+        h.observe_discord_members(PARENT.into(), look(still(&["30"]), T0 + 100 * SEC))
             .unwrap(),
         1
     );
@@ -614,6 +619,7 @@ fn discovery(thread: &str, creator: &str, starter: Option<&str>) -> DiscordThrea
         }),
         creator: Some(creator.into()),
         starter: starter.map(Into::into),
+        created_ms: Some(ms_of(thread)),
     }
 }
 
@@ -798,5 +804,14 @@ fn a_claimed_announcement_is_not_listed_counted_or_adopted_for_its_creator_or_st
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+/// A look at people that began one second before `now`.
+fn look(members: Vec<(String, Vec<String>)>, now: i64) -> DiscordRoleObservation {
+    DiscordRoleObservation {
+        members,
+        since_ms: now - SEC,
+        now_ms: now,
     }
 }

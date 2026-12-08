@@ -71,6 +71,7 @@ fn announced(thread: &str, title: &str) -> DiscordThreadFinding {
         }),
         creator: None,
         starter: None,
+        created_ms: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn quiet(thread: &str) -> DiscordThreadFinding {
         notice: None,
         creator: None,
         starter: None,
+        created_ms: None,
     }
 }
 
@@ -158,6 +160,8 @@ fn page(
             .collect(),
         cursor: cursor.into(),
         undecided: false,
+        creator: None,
+        starter: None,
     }
 }
 

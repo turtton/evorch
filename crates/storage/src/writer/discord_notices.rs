@@ -2,6 +2,7 @@ use super::StorageHandle;
 use crate::{
     StorageError,
     discord_notice::*,
+    discord_role::DiscordRoleObservation,
     repo::{discord_notices as repo, discord_threads as threads},
     thread_index::{SnapshotReceipt, SnapshotWrite},
 };
@@ -12,7 +13,17 @@ impl StorageHandle {
         &self,
         commit: DiscordPageCommit,
     ) -> Result<DiscordPageOutcome, StorageError> {
-        self.lane_job(true, move |c| repo::commit_page(c, &commit))
+        self.commit_discord_page_observing(commit, DiscordRoleObservation::default())
+    }
+
+    /// [`Self::commit_discord_page`] together with what the member lookups made for the page
+    /// showed, in the same transaction.
+    pub fn commit_discord_page_observing(
+        &self,
+        commit: DiscordPageCommit,
+        observation: DiscordRoleObservation,
+    ) -> Result<DiscordPageOutcome, StorageError> {
+        self.lane_job(true, move |c| repo::commit_page(c, &commit, &observation))
     }
 
     pub fn mark_discord_sync_incomplete(
@@ -123,7 +134,18 @@ impl StorageHandle {
         &self,
         commit: DiscordThreadsCommit,
     ) -> Result<DiscordThreadsOutcome, StorageError> {
-        self.lane_job(true, move |c| threads::commit_findings(c, &commit))
+        self.commit_discord_threads_observing(commit, DiscordRoleObservation::default())
+    }
+
+    /// [`Self::commit_discord_threads`] together with what the scan's member lookups showed.
+    pub fn commit_discord_threads_observing(
+        &self,
+        commit: DiscordThreadsCommit,
+        observation: DiscordRoleObservation,
+    ) -> Result<DiscordThreadsOutcome, StorageError> {
+        self.lane_job(true, move |c| {
+            threads::commit_findings(c, &commit, &observation)
+        })
     }
 
     /// One page of a subscribed thread and its cursor, committed together.
@@ -131,7 +153,18 @@ impl StorageHandle {
         &self,
         page: DiscordThreadPage,
     ) -> Result<DiscordThreadPageOutcome, StorageError> {
-        self.lane_job(true, move |c| threads::commit_thread_page(c, &page))
+        self.commit_discord_thread_page_observing(page, DiscordRoleObservation::default())
+    }
+
+    /// [`Self::commit_discord_thread_page`] together with what the lookups made for it showed.
+    pub fn commit_discord_thread_page_observing(
+        &self,
+        page: DiscordThreadPage,
+        observation: DiscordRoleObservation,
+    ) -> Result<DiscordThreadPageOutcome, StorageError> {
+        self.lane_job(true, move |c| {
+            threads::commit_thread_page(c, &page, &observation)
+        })
     }
 
     /// Store the wish to follow a thread, or to stop following it (idempotent).

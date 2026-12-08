@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::discord_notice::*;
+use crate::discord_role::DiscordRoleObservation;
 use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
 use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
 
@@ -74,9 +75,11 @@ pub(crate) fn author_held_back(
 const NOT_HELD_BACK: &str = "NOT EXISTS (SELECT 1 FROM discord_role_attempts a
            JOIN discord_role_attempt_channels c ON c.attempt_id=a.attempt_id
          WHERE c.channel_id=n.channel_id AND a.state IN ('reserved','unknown')
-           AND (a.member_id=n.author_id OR a.member_id=n.origin_author_id))";
+           AND (a.member_id=n.author_id OR EXISTS (SELECT 1 FROM discord_threads t
+                WHERE t.channel_id=n.channel_id AND t.generation=n.generation AND t.thread_id=n.thread_id
+                  AND (t.creator_id=a.member_id OR t.starter_id=a.member_id))))";
 
-/// State, receipt prompt, author and thread origin author of a stored notice.
+/// State, receipt prompt, author and thread of a stored notice.
 type StoredNotice = (String, Option<String>, Option<String>, Option<String>);
 
 pub(super) fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize, StorageError> {
@@ -94,6 +97,7 @@ pub(super) fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize
 pub(crate) fn commit_page(
     conn: &Connection,
     commit: &DiscordPageCommit,
+    observation: &DiscordRoleObservation,
 ) -> Result<DiscordPageOutcome, StorageError> {
     commit.validate()?;
     let tx = immediate(conn)?;
@@ -235,6 +239,9 @@ pub(crate) fn commit_page(
     {
         return Err(conflict("sweep_regressed"));
     }
+    // What the page's lookups showed ends the periods of people who no longer hold the role, before
+    // the page is judged with them.
+    super::discord_roles::observe_in(&tx, channel, observation)?;
     let mut pending = pending_count(&tx, channel)?;
     for notice in &commit.notices {
         let id = notice.message_id.as_str();
@@ -633,7 +640,7 @@ pub(crate) fn accept(
         }
         let row: Option<StoredNotice> = tx
             .query_row(
-                "SELECT state,receipt_prompt_id,author_id,origin_author_id FROM discord_notices WHERE notification_id=?1
+                "SELECT state,receipt_prompt_id,author_id,thread_id FROM discord_notices WHERE notification_id=?1
                    AND destination_thread_id=?2 AND channel_id=?3 AND generation=?4 AND policy=?5",
                 params![
                     notice.notification_id,
@@ -648,16 +655,9 @@ pub(crate) fn accept(
         match row {
             // A role change for the author (or, for a thread, its creator or starter) began after
             // the notice was claimed: it is not adopted.
-            Some((state, None, author, origin))
+            Some((state, None, author, thread))
                 if state == "pending"
-                    && [&author, &origin].into_iter().flatten().try_fold(
-                        false,
-                        |held, person| {
-                            Ok::<_, StorageError>(
-                                held || author_held_back(&tx, &notice.channel_id, person)?,
-                            )
-                        },
-                    )? =>
+                    && notice_held_back(&tx, notice, author.as_deref(), thread.as_deref())? =>
             {
                 return Err(conflict("held_back"));
             }
@@ -754,4 +754,34 @@ pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageE
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(DiscordHighWater { generation, policy })
+}
+
+/// Whether a role change is under way for the author of a stored notice, or for the creator or the
+/// starter of the thread it belongs to (the thread row holds them): the notice is not adopted then.
+fn notice_held_back(
+    tx: &Transaction<'_>,
+    notice: &DiscordNotice,
+    author: Option<&str>,
+    thread: Option<&str>,
+) -> Result<bool, StorageError> {
+    let mut people: Vec<String> = author.map(str::to_owned).into_iter().collect();
+    if let Some(thread) = thread {
+        let origins: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT creator_id,starter_id FROM discord_threads WHERE channel_id=?1 AND generation=?2 AND thread_id=?3",
+                params![notice.channel_id, notice.generation, thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((creator, starter)) = origins {
+            people.extend(creator);
+            people.extend(starter);
+        }
+    }
+    for person in &people {
+        if author_held_back(tx, &notice.channel_id, person)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

@@ -198,10 +198,12 @@ pub(crate) fn reserve(
             params![attempt_id, channel],
         )?;
         // The pending notices the person is behind, as the author of a message or as the creator or
-        // the starter of a thread, are gone for good.
+        // the starter of the thread a notice belongs to (the thread row holds them), are gone for good.
         tx.execute(
             "UPDATE discord_notices SET state='obsolete' WHERE state='pending' AND channel_id=?1
-               AND (author_id=?2 OR origin_author_id=?2)",
+               AND (author_id=?2 OR EXISTS (SELECT 1 FROM discord_threads t
+                WHERE t.channel_id=discord_notices.channel_id AND t.generation=discord_notices.generation
+                  AND t.thread_id=discord_notices.thread_id AND (t.creator_id=?2 OR t.starter_id=?2)))",
             params![channel, reservation.member_id],
         )?;
         // From now until the change is undone and confirmed, whatever the person wrote is quiet,
@@ -339,11 +341,26 @@ pub(crate) fn author_quiet(
     author: &str,
     message_id: &str,
 ) -> Result<bool, StorageError> {
+    author_quiet_at(conn, channel, author, snowflake_ms(message_id))
+}
+
+/// [`author_quiet`] for something that happened at `at` (Unix milliseconds). `None` is a time that is
+/// not known: it cannot be shown to be outside a period, so it is quiet when the person has had any.
+pub(crate) fn author_quiet_at(
+    conn: &Connection,
+    channel: &str,
+    author: &str,
+    at: Option<i64>,
+) -> Result<bool, StorageError> {
     if super::discord_notices::author_held_back(conn, channel, author)? {
         return Ok(true);
     }
-    let Some(at) = snowflake_ms(message_id) else {
-        return Ok(false);
+    let Some(at) = at else {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM discord_role_quiet WHERE channel_id=?1 AND member_id=?2)",
+            params![channel, author],
+            |r| r.get(0),
+        )?);
     };
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM discord_role_quiet WHERE channel_id=?1 AND member_id=?2
@@ -354,31 +371,43 @@ pub(crate) fn author_quiet(
 }
 
 /// People a look just showed with the roles they hold: an open quiet period of a role they do not
-/// hold ends now, unless a change for them is still under way (what that look saw may be older than
-/// it). It keeps a role taken away by somebody else from keeping a person quiet for ever.
-pub(crate) fn observe_members(
+/// hold ends now, unless a change for them is still under way, or an attempt for them was reserved or
+/// settled at or after the look began (what the look saw may be older than it, and the period it
+/// would close may be the one a later attempt opened or confirmed). It keeps a role taken away by
+/// somebody else from keeping a person quiet for ever. Runs in the caller's transaction.
+pub(crate) fn observe_in(
     conn: &Connection,
     channel: &str,
-    observed: &[(String, Vec<String>)],
-    now: i64,
+    observation: &DiscordRoleObservation,
 ) -> Result<usize, StorageError> {
-    let tx = immediate(conn)?;
     let mut ended = 0;
-    for (member, roles) in observed {
+    for (member, roles) in &observation.members {
         if !valid_id(member) || roles.iter().any(|role| !valid_id(role)) {
             continue;
         }
         let held = serde_json::to_string(roles).unwrap_or_else(|_| "[]".into());
-        ended += tx.execute(
+        ended += conn.execute(
             "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?4)
              WHERE channel_id=?1 AND member_id=?2 AND until_ms IS NULL
                AND role_id NOT IN (SELECT value FROM json_each(?3))
                AND NOT EXISTS (SELECT 1 FROM discord_role_attempts a
                  WHERE a.guild_id=discord_role_quiet.guild_id AND a.member_id=discord_role_quiet.member_id
-                   AND a.role_id=discord_role_quiet.role_id AND a.state IN ('reserved','unknown'))",
-            params![channel, member, held, now],
+                   AND a.role_id=discord_role_quiet.role_id
+                   AND (a.state IN ('reserved','unknown') OR a.reserved_at>=?5 OR a.settled_at>=?5))",
+            params![channel, member, held, observation.now_ms, observation.since_ms],
         )?;
     }
+    Ok(ended)
+}
+
+/// [`observe_in`] in a transaction of its own, for a look that has nothing else to commit.
+pub(crate) fn observe_members(
+    conn: &Connection,
+    channel: &str,
+    observation: &DiscordRoleObservation,
+) -> Result<usize, StorageError> {
+    let tx = immediate(conn)?;
+    let ended = observe_in(&tx, channel, observation)?;
     tx.commit()?;
     Ok(ended)
 }
