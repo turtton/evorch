@@ -121,3 +121,13 @@ ADR は **Proposed のまま**とする。上記は後日の決定として main
 - offline 実 CLI の確認：新規入力と結果送信のどちらの 429 でも、確定位置の後ろには host が送った入力と受け取った応答、API-error 記録だけがあり、host の知らない合成 assistant 行はなかった（PR #1515 本文）。
 
 方針追記と「b1 の暫定逸脱を解消した」という実績記載は別にする。後者は必要な全製品経路の独立最終レビュー後だけ。文書は `main`、コードは worktree PR。b2 merge は実認証、live 測定、既定切替、native 撤去の許可ではない。
+
+**1C 最終レビュー前の決定（PR #1606）。** Status は Proposed のまま。当初の判断は書き換えない。
+1. `question-8619ed6c6eb94274786d1d7d0cc89907-0`（A）：pinned CLI は応答の `has_extra_usage_enabled` 欠落を `false` にするため、ready の `false` は項目の実在と off の証拠ではない。段階 2 の K11 個別許可依頼の先頭に「推論を送らず ready まで起動し、実応答に項目が実在することを確認する」手順を含め、項目がない場合と、許可範囲内で実在を確かめる方法がない場合は live を止める。K11 の上限と K20 は変更しない。
+2. `question-8619ed6c6eb94274786d1d7d0cc89907-1`（A）：profile の refresh token が失効したら、同じ profile のすべての run が次の使用時に明示エラーで止まる。別 profile は継続する。同 account への再ログインと再照合で回復する。
+3. `question-b12212a426cd9a1b08182e77d2ff4b36-0`（A）：専用 store は 1 directory = 1 account。別 account は別 directory とし、送信前検査は省略しない。
+4. `question-b12212a426cd9a1b08182e77d2ff4b36-1`（A）：世代検査は host の引渡し直前の metadata 比較で、CLI の再読込と原子的ではない。(1) 照合後に送信済み・応答待ちの間の差替えは取り戻せず、次の引渡し前に止める。(2) 正常な token 更新でも世代が変われば止まり、再開時に再照合する。自動再照合は issue #1607（PR 3 の前提）で、1C には含めない。
+
+**plan-review で確定した設計上の限界（本人決定ではない）：** 型付き許可リストは検査時の判定で、store の内容を以後も不変にする snapshot ではない。世代の metadata 一致は token 本文の同一性の証明ではなく、同一 inode・同一サイズで ctime と mtime が同じ timestamp の刻みに収まる書換えは検知できない。503 自体は refresh token を失効させず、その後の正常な refresh で世代が変われば旧世代の run は次の引渡しで止まり、再開時の再照合で回復する。検査した store の fd を保持して名前で bind し、bridge が CLI 起動前に dev/inode を照合する。違う実体では CLI を起動しないが、照合前の namespace に別実体が一瞬も mount されないことは保証しない（`--bind-fd` は使わない）。診断は launcher の境界（IPC frame・エラー表示・保持 stderr・障害後の run 領域）まで検証し、live を製品 client に結ぶ PR で 401・異常終了時の実 ToolResult・履歴・表示・ログ・永続診断を synthetic profile で検査するまで live を有効にしない。「全時点の account 固定」「追加課金ゼロの実証」「製品 E2E の完了」とは記載しない。
+
+1C は PR #1606（squash merge commit 22b3698b7c396032bba50e0855e483ef7e9a266a）で受け入れた。最終レビューは R3 の後、ADR 0046 §5 の例外として lead とユーザーの承認により 2 回延長した（question-4dbfeacb63efec8468cd68cfdbfa76df-0, question-0351f3a6ea9aca223313f52d9f0541ed-0）。
