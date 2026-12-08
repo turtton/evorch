@@ -52,6 +52,7 @@ const MESSAGE_CONTENT_FLAGS: u64 = (1 << 18) | (1 << 19);
 const PERMISSION_ADMINISTRATOR: u64 = 1 << 3;
 const PERMISSION_VIEW_CHANNEL: u64 = 1 << 10;
 const PERMISSION_READ_MESSAGE_HISTORY: u64 = 1 << 16;
+const PERMISSION_MANAGE_MESSAGES: u64 = 1 << 13;
 const OVERWRITE_ROLE: u64 = 0;
 const OVERWRITE_MEMBER: u64 = 1;
 const CHANNEL_TYPE_GUILD_TEXT: u64 = 0;
@@ -108,6 +109,18 @@ pub enum PostOutcome {
     NotDelivered(RestError),
     /// Discord may have created the message. Never post again for this target without
     /// the owner looking at the channel.
+    OutcomeUnknown(RestError),
+}
+
+/// What became of one DELETE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// Discord removed the message.
+    Deleted,
+    /// Discord did not remove it: a limit, a refusal, a message that is not there, a failed
+    /// connection. Nothing was deleted.
+    NotDeleted(RestError),
+    /// Discord may have removed it. Nothing is deleted again until the owner looks.
     OutcomeUnknown(RestError),
 }
 
@@ -358,8 +371,22 @@ fn can_read_history(
     member_roles: &[DiscordId],
     overwrites: &[RawOverwrite],
 ) -> Result<bool, RestError> {
+    let needed = PERMISSION_VIEW_CHANNEL | PERMISSION_READ_MESSAGE_HISTORY;
+    Ok(effective_permissions(guild, bot, raw_guild, member_roles, overwrites)? & needed == needed)
+}
+
+/// The permission bits of `bot` in a channel with `overwrites`, by the algorithm above. The
+/// owner and `ADMINISTRATOR` have every bit. A thread has no overwrites of its own: it is judged
+/// by the overwrites of its parent channel.
+fn effective_permissions(
+    guild: &DiscordId,
+    bot: &DiscordId,
+    raw_guild: &RawGuild,
+    member_roles: &[DiscordId],
+    overwrites: &[RawOverwrite],
+) -> Result<u64, RestError> {
     if &id(&raw_guild.owner_id)? == bot {
-        return Ok(true);
+        return Ok(u64::MAX);
     }
     let mut everyone = None;
     let mut known = Vec::with_capacity(raw_guild.roles.len());
@@ -381,7 +408,7 @@ fn can_read_history(
         permissions |= bits;
     }
     if permissions & PERMISSION_ADMINISTRATOR != 0 {
-        return Ok(true);
+        return Ok(u64::MAX);
     }
     let mut role_allow = 0;
     let mut role_deny = 0;
@@ -412,8 +439,7 @@ fn can_read_history(
     if let Some((allow, deny)) = member_overwrite {
         permissions = permissions & !deny | allow;
     }
-    let needed = PERMISSION_VIEW_CHANNEL | PERMISSION_READ_MESSAGE_HISTORY;
-    Ok(permissions & needed == needed)
+    Ok(permissions)
 }
 
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RestError> {
@@ -838,11 +864,23 @@ impl DiscordAdapter {
         &self,
         message: &DiscordId,
     ) -> Result<Option<ReadMessage>, RestError> {
-        let Some(bytes) = self.message_bytes(&self.channel, message).await? else {
+        self.fetch_message_in(&self.channel, message).await
+    }
+
+    /// [`Self::fetch_message`] of a message of `channel`: the parent, or one of its public threads.
+    ///
+    /// # Errors
+    /// As [`DiscordAdapter::fetch_message`].
+    pub async fn fetch_message_in(
+        &self,
+        channel: &DiscordId,
+        message: &DiscordId,
+    ) -> Result<Option<ReadMessage>, RestError> {
+        let Some(bytes) = self.message_bytes(channel, message).await? else {
             return Ok(None);
         };
         let raw: RawMessage = parse(&bytes)?;
-        let detected = self.detect(&self.channel, &raw)?;
+        let detected = self.detect(channel, &raw)?;
         if &detected.id != message {
             return Err(RestError::Malformed);
         }
@@ -1042,6 +1080,7 @@ impl DiscordAdapter {
         if binding.guild_id != self.guild
             || binding.channel_id != self.channel
             || binding.bot_user_id != self.bot
+            || reply.parent() != &self.channel
         {
             return Err(SendRefused::WrongDestination);
         }
@@ -1064,7 +1103,7 @@ impl DiscordAdapter {
         {
             return Err(SendRefused::UnexpectedPayload);
         }
-        if reference["channel_id"].as_str() != Some(self.channel.as_str())
+        if reference["channel_id"].as_str() != Some(reply.destination().as_str())
             || reference["guild_id"].as_str() != Some(self.guild.as_str())
         {
             return Err(SendRefused::WrongDestination);
@@ -1124,22 +1163,22 @@ impl DiscordAdapter {
         let mut call = self.call(
             "POST /channels/{channel}/messages".into(),
             Method::POST,
-            format!("/channels/{}/messages", self.channel),
+            format!("/channels/{}/messages", reply.destination()),
             POST_ANSWER_BYTES,
         );
         call.body = Some(payload);
         call.success_body_optional = true;
         Ok(match self.rest.execute_gated(call, Some(gate)).await {
             Ok(bytes) => PostOutcome::Sent {
-                message: self.created_message(&bytes),
+                message: self.created_message(&bytes, reply.destination()),
             },
             Err(error) if error.may_have_been_applied() => PostOutcome::OutcomeUnknown(error),
             Err(error) => PostOutcome::NotDelivered(error),
         })
     }
 
-    /// The ID of the created message, if the answer says so and it is this channel's.
-    fn created_message(&self, bytes: &[u8]) -> Option<DiscordId> {
+    /// The ID of the created message, if the answer says so and it is `channel`'s.
+    fn created_message(&self, bytes: &[u8], channel: &DiscordId) -> Option<DiscordId> {
         #[derive(Deserialize)]
         struct Created {
             id: String,
@@ -1147,11 +1186,82 @@ impl DiscordAdapter {
             channel_id: Option<String>,
         }
         let created: Created = serde_json::from_slice(bytes).ok()?;
-        if let Some(channel) = created.channel_id
-            && id(&channel).ok()? != self.channel
+        if let Some(answered) = created.channel_id
+            && id(&answered).ok()? != *channel
         {
             return None;
         }
         id(&created.id).ok()
+    }
+
+    /// Whether the bot has, in the registered parent channel, the permission to delete another
+    /// person's message there or in one of its threads: `MANAGE_MESSAGES`, with the view of the
+    /// channel and its history, from the guild's roles, the bot's own roles and the channel's
+    /// overwrites (a thread is judged by the overwrites of its parent). Only an answer that can
+    /// be read says yes: anything that could not be established says no.
+    ///
+    /// # Errors
+    /// [`RestError`] of a request that could not be answered.
+    pub async fn can_delete_messages(&self) -> Result<bool, RestError> {
+        let channel: RawChannelAccess = parse(
+            &self
+                .rest
+                .execute(self.call(
+                    "GET /channels/{channel}".into(),
+                    Method::GET,
+                    format!("/channels/{}", self.channel),
+                    SMALL_BYTES,
+                ))
+                .await?,
+        )?;
+        let guild: RawGuild = parse(
+            &self
+                .rest
+                .execute(self.call(
+                    "GET /guilds/{guild}".into(),
+                    Method::GET,
+                    format!("/guilds/{}", self.guild),
+                    PAGE_BYTES,
+                ))
+                .await?,
+        )?;
+        let MemberRoles::Resolved(roles) = self.member_roles(&self.bot).await? else {
+            return Ok(false);
+        };
+        let bits = effective_permissions(
+            &self.guild,
+            &self.bot,
+            &guild,
+            &roles,
+            &channel.permission_overwrites,
+        )?;
+        let needed =
+            PERMISSION_VIEW_CHANNEL | PERMISSION_READ_MESSAGE_HISTORY | PERMISSION_MANAGE_MESSAGES;
+        Ok(bits & needed == needed)
+    }
+
+    /// Delete one message of `channel` (the registered parent, or one of its threads): a single
+    /// request, never retried. The caller has already reserved the attempt in its ledger, so that
+    /// a crash after this call starts still counts as an attempt whose outcome is unknown. `gate`
+    /// is asked after the credential check and right before the request leaves; a refusal is an
+    /// unsent [`DeleteOutcome::NotDeleted`].
+    pub async fn delete_message_gated(
+        &self,
+        channel: &DiscordId,
+        message: &DiscordId,
+        gate: &(dyn Fn() -> bool + Send + Sync),
+    ) -> DeleteOutcome {
+        let mut call = self.call(
+            "DELETE /channels/{channel}/messages/{id}".into(),
+            Method::DELETE,
+            format!("/channels/{channel}/messages/{message}"),
+            POST_ANSWER_BYTES,
+        );
+        call.success_body_optional = true;
+        match self.rest.execute_gated(call, Some(gate)).await {
+            Ok(_) => DeleteOutcome::Deleted,
+            Err(error) if error.may_have_been_applied() => DeleteOutcome::OutcomeUnknown(error),
+            Err(error) => DeleteOutcome::NotDeleted(error),
+        }
     }
 }

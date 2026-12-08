@@ -242,6 +242,22 @@ credential = {{ type = \"keyring\", service = \"evorch\", account = \"discord-al
     );
     let schema = serde_json::to_string(&schemars::schema_for!(config::DiscordBinding)).unwrap();
     assert!(!schema.contains("discover_public_threads"));
+
+    // The same holds for replying in followed threads: it is not a setting of this build, and a
+    // binding from the settings has it off.
+    let thread_reply = user_dir(&BINDING.replace(
+        "auto_reply = false",
+        "auto_reply = false\nthread_auto_reply = true",
+    ));
+    assert!(strict(&thread_reply).is_err());
+    assert!(
+        loaded
+            .discord
+            .bindings
+            .values()
+            .all(|binding| !binding.thread_auto_reply)
+    );
+    assert!(!schema.contains("thread_auto_reply"));
 }
 
 #[test]

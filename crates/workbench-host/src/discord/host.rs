@@ -46,9 +46,10 @@ use workspace_state::SidebarStore;
 
 use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT, VerifyError};
 use super::credential::{CredentialFailure, open_keyring, resolve_token};
+use super::delete::{DeleteCall, DeleteService};
 use super::read::{self, Floor};
 use super::refs::IssuedRefs;
-use super::reply::{Clock, CurrentBinding, ReplyCall, ReplyService};
+use super::reply::{BindingSource, Clock, CurrentBinding, ReplyCall, ReplyService};
 use super::rest::RestError;
 use super::status::{
     Composed, Facts, ObservationBook, StatusHub, StatusSource, problem_of_credential,
@@ -57,7 +58,7 @@ use super::status::{
 use crate::discord_binding::{ResolvedBinding, resolve_all};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
-mod threads;
+pub(super) mod threads;
 
 /// Seconds between two looks at the channel.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -202,6 +203,9 @@ struct Connection {
     generation: ConnectionGeneration,
     adapter: Arc<DiscordAdapter>,
     reply: ReplyService,
+    /// `None` when the deletion ledger could not be used: nothing is deleted through this connection
+    /// (it reads and replies as before), and the log says why.
+    delete: Option<DeleteService>,
     backoff_until_ms: Mutex<i64>,
 }
 
@@ -574,6 +578,9 @@ impl DiscordHost {
             .collect();
         for connection in connections {
             connection.reply.shutdown().await;
+            if let Some(delete) = &connection.delete {
+                delete.shutdown();
+            }
         }
     }
 
@@ -752,11 +759,12 @@ impl DiscordHost {
                 weak.upgrade()?.current(&name, generation)
             }
         };
+        let source: Arc<dyn BindingSource> = Arc::new(source);
         let reply = ReplyService::open(
             self.storage.clone(),
             adapter.clone(),
             self.registry.clone(),
-            Arc::new(source),
+            source.clone(),
             self.clock.clone(),
             self.refs.clone(),
         )
@@ -767,6 +775,16 @@ impl DiscordHost {
             return None;
         };
         reply.set_status_signal(self.status.signal());
+        let delete = DeleteService::open(
+            self.storage.clone(),
+            adapter.clone(),
+            self.registry.clone(),
+            source,
+            self.clock.clone(),
+            self.refs.clone(),
+        )
+        .map_err(|error| tracing::error!(%error, "the Discord deletion ledger could not be used; nothing is deleted"))
+        .ok();
         let connection = Arc::new(Connection {
             credential,
             credential_valid,
@@ -776,6 +794,7 @@ impl DiscordHost {
             generation: live.resolved.generation,
             adapter,
             reply,
+            delete,
             backoff_until_ms: Mutex::new(0),
         });
         self.connections
@@ -820,6 +839,9 @@ impl DiscordHost {
         connection.credential_valid.store(false, Ordering::Release);
         self.drop_connection(connection);
         connection.reply.shutdown().await;
+        if let Some(delete) = &connection.delete {
+            delete.shutdown();
+        }
     }
 
     /// Whether the credential stored now is the one the connection was made with. A removed,
@@ -1256,6 +1278,67 @@ impl DiscordToolSink for DiscordHost {
 
     fn attention_changed(&self) {
         self.status.signal().raise();
+    }
+}
+
+impl DiscordHost {
+    /// Delete one message the agent holds a reference of: a human's message of the registered
+    /// parent, or of a public thread of it that the owner follows. The bot's own permission
+    /// decides, with no approval of the owner, and the attempt is reserved first and counted per
+    /// bot and parent channel, the parent's threads together. This is not a tool: no name, schema
+    /// or catalog reaches it (DC-13), so only the host's own code calls it.
+    pub async fn delete_message(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+    ) -> DiscordToolAnswer {
+        let source = self.refs.source_of(&message_ref);
+        let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some(delete) = &connection.delete else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        if !self.credential_holds(&connection, &live.binding).await {
+            return DiscordToolAnswer::Unavailable;
+        }
+        let alive = caller.live.clone();
+        let status = delete
+            .delete(DeleteCall {
+                call_id: caller.call_id.clone(),
+                message_ref,
+                live: Some(Arc::new(move || alive.is_live())),
+            })
+            .await;
+        DiscordToolAnswer::Json(json!({"status": status.as_str()}).to_string())
+    }
+
+    /// The owner lifts the stop of the deletions of the connection of `channel`, after looking at
+    /// Discord. Only a human through an interface can. `Ok(false)`: nothing was stopped.
+    ///
+    /// # Errors
+    /// [`super::reply::ReplyError`] for an agent, for a channel that has no connection, or for a
+    /// ledger that cannot be used.
+    pub fn reenable_deletes(
+        &self,
+        channel: &DiscordId,
+        provenance: &Provenance,
+    ) -> Result<bool, super::reply::ReplyError> {
+        let connection = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|held| held.channel == *channel)
+            .cloned()
+            .ok_or(super::reply::ReplyError::NoBinding)?;
+        let delete = connection
+            .delete
+            .as_ref()
+            .ok_or(super::reply::ReplyError::NoBinding)?;
+        let lifted = delete.reenable(provenance)?;
+        self.status.signal().raise();
+        Ok(lifted)
     }
 }
 

@@ -41,6 +41,7 @@ pub(super) fn binding() -> DiscordBinding {
         content_disclosure_confirmed: true,
         auto_reply: true,
         discover_public_threads: false,
+        thread_auto_reply: false,
         users: BTreeMap::new(),
         roles: BTreeMap::new(),
     }
@@ -164,13 +165,13 @@ fn bot_member(roles: Value) -> Value {
     json!({"user": {"id": "300"}, "roles": roles})
 }
 
-fn overwrite(target: &str, kind: u8, allow: u64, deny: u64) -> Value {
+pub(super) fn overwrite(target: &str, kind: u8, allow: u64, deny: u64) -> Value {
     json!({"id": target, "type": kind, "allow": allow.to_string(), "deny": deny.to_string()})
 }
 
 /// The three answers the permission derivation reads: the channel's overwrites, the guild's
 /// roles and the bot's own member (ID 300).
-async fn mount_access(server: &MockServer, everyone_bits: u64, overwrites: Value) {
+pub(super) async fn mount_access(server: &MockServer, everyone_bits: u64, overwrites: Value) {
     mount_status(server, "/channels/200", 200, channel_with(overwrites)).await;
     mount_guild_access(server, everyone_bits).await;
 }

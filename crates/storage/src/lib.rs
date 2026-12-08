@@ -71,6 +71,7 @@ pub mod handoffs;
 mod harness_notice_history;
 pub mod history;
 pub use harness_notice_history::{AdoptedHarnessNotice, HarnessNoticeSnapshot};
+pub mod discord_delete;
 pub mod discord_notice;
 pub mod discord_reply;
 #[cfg(feature = "goal-usage-test-support")]
