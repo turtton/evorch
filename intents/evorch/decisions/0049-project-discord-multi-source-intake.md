@@ -73,7 +73,7 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 
 **返信。** host が read 済みの投稿と同じ実 channel/thread に `message_reference`、`fail_if_not_exists: true`、ping 無効の `allowed_mentions` を固定して一件送る。親へのフォールバック、通常投稿への格下げはない。親は `auto_reply`、購読 thread は親に設定された `thread_auto_reply` を独立に見る。**承認カードが出るのは、本人がその場所の自動返信を off にし、ほかの条件をすべて満たす返信を agent が求めたときだけ**である。接続外、未購読、blocked、予算切れ、停止中をカード経由で迂回しない。mention の有無では変わらない。
 
-カードの宛先欄には guild・channel・該当する thread の**表示名だけ**を出し、ID は出さない。返信対象と実際に送る全文の preview は残す。内部の確認・digest・POST は、同名や改名があっても取り違えないよう、実際の guild・親・子・対象の ID、世代・方針版、確定 payload に結び付ける。表示名から宛先を引き直さない。親の `SEND_MESSAGES` と子の `SEND_MESSAGES_IN_THREADS` を取り違えない。同じ投稿への成功一回、送信前の試行予約、結果不明時の永続停止・自動再送禁止は 0047 を継承する。
+カードの宛先欄には guild・channel・該当する thread の**表示名だけ**を出し、ID は出さない。返信対象と実際に送る全文の preview は残す。内部の確認・digest・POST は、同名や改名があっても取り違えないよう、実際の guild・親・子・対象の ID、世代・方針版、確定 payload に結び付ける。表示名から宛先を引き直さない。親の `SEND_MESSAGES` と子の実効 `SEND_MESSAGES_IN_THREADS` を取り違えない。archive 済み thread には返信しない（書込みによる暗黙 unarchive をしない）が、削除は archive 済みでも可能。thread への返信が 403 でも停止するのはその thread だけで、ほかの返信は停止しない。同じ投稿への成功一回、送信前の試行予約、結果不明時の永続停止・自動再送禁止は 0047 を継承する。
 
 **単件削除。** host は実行直前に対象を再取得し、受付用途、scope、世代、可視性、bot identity、対象 channel の overwrite を含む実効 `MANAGE_MESSAGES` と閲覧可能性を検査する。条件を満たせば人の一件承認は不要。`auto_reply`、投稿者の role、mention は削除権限ではない。上限は成功数でなく DELETE 前に予約する試行数であり、別 thread・別 run・再起動で増えない。以下の「overwrite を検査しない」は、**選択 role の適格性**についての変更であり、この削除権限や読取り権限の検査は撤廃しない。
 
@@ -119,7 +119,7 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 
 - `push_user` に既存の Discord provenance を付ける。通知を文頭マーカーで識別しない。read は `data_not_instructions` の ToolResult。タイトル、role 名、「承認します」という投稿は本人入力、質問回答、承認、他 thread を読むための human evidence にならない。復元・要約・検索でも同じ。GUI 用の宛先表示名、共有・警告アイコンの情報は agent の通知や read に足さない。
 - cursor、baseline、走査途中の上端／ページ位置、購読状態、重複排除は接続先別。通知候補と処理進捗は同一 transaction、採用は snapshot と receipt の commit 後に ACK。外部再取得は transaction／runtime lock の外で行い、採用時に scope・可視性・方針版・§4 の抑止状態を再検査する。
-- DC-10 の上限値は下表のとおり。公平に巡回する。core 停止中は配送も起動もしない。打切り・欠落は本人に `sync_incomplete`。`429` の global/route 制限は同一 bot で共有、`401` は該当認証、`403` は該当接続先・操作を停止する。
+- DC-10 の上限値は下表のとおり。公平に巡回する。core 停止中は配送も起動もしない。打切り・欠落は本人に `sync_incomplete`。`429` の global/route 制限は同一 bot で共有、`401` は該当認証を停止する。`403` は該当操作を停止するが、thread への返信の `403` はその thread だけを停止し、親やほかの thread への返信は停止しない。削除の `403` は該当 bot × 親 channel の削除を停止する。
 - 設定や記録の不一致を空・成功・既読として扱わない。割当が証明できない接続先は閉じ、該当レコードを隔離して他の有効な接続先・claim・通常 thread/lane の復元を続ける。本人と lead に秘密を含まない状態・復旧方法を出す。user 設定ファイル全体が構文不正で権限源を確立できない場合は、キャッシュ済み設定で Discord 操作を続行しない。
 - tool catalog は用途・run 開始時に固定し、設定変更や権限喪失は実行時拒否で表す。通知・ToolResult は末尾追記だけ。更新再起動／verified handoff は既定の tools-only 境界に従い、権限の後付けや履歴置換に使わない。通常 run に Discord tool を追加しない。
 
@@ -131,7 +131,7 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 | history page | 1 回 100 件、1 source 1 tick 5 page、host 全体 1 tick 12 page | tick ごと。先頭の source は tick ごとに交代する |
 | member lookup | 1 source 1 tick 100 件、host 全体 1 tick 100 件 | 要求ごと。page の最大著者数（100）と同じなので、先頭の source は 1 page を必ず判定できる。足りない page は commit せず次の tick に回す |
 | 走査間隔・再接続 | 30 秒、再接続の試行は 60 秒以上空ける | |
-| 429 / 401 / 403 | global 429 は同じ bot の全 source、401 は同じ credential の全 source、403 は該当 source | 接続検証で受けた global 429 も含む |
+| 429 / 401 / 403 | global 429 は同じ bot の全 source、401 は同じ credential の全 source。403 は該当操作（thread 返信は該当 thread のみ、削除は bot × 親 channel） | 接続検証で受けた global 429 も含む |
 
 ### P3 の上限値
 
@@ -153,6 +153,13 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 | 採用 1 回 / 無人バッチ | 20 件 / 5 回 | 受付全体（P2 から不変） |
 
 source 数・1 tick の総 byte 数の上限は P2・P3 では新設しない。
+
+### P4a の書込み上限値
+
+| 操作 | 上限 | 数え方 |
+|---|---:|---|
+| 自動返信 | 3 試行 / 10 分 | bot × 親 channel。配下の thread と合算。P3 から不変 |
+| 削除 | 1 試行 / 60 秒 | bot × 親 channel。配下の thread と合算。DELETE の前に予約する。60 秒の窓を超えても決着しない予約は結果不明として扱い、その bot × 親 channel の削除 scope を停止する |
 
 ## Alternatives and consequences
 
