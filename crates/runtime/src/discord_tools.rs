@@ -99,7 +99,9 @@ pub trait DiscordToolSink: Send + Sync {
     /// thread) that may still be delivered, after judging again, against Discord as it is now,
     /// who each thread comes from. What is left out was retired by the host (the thread may no
     /// longer be shown) or is kept for a later try. Called before adoption, outside every lock
-    /// of the delivery. The default delivers none of them: a sink that cannot judge fails closed.
+    /// of the delivery. What it returns is what is delivered: the references of a notice may have
+    /// been issued again, because the table of references does not survive a restart. The default
+    /// delivers none of them: a sink that cannot judge fails closed.
     async fn deliverable_thread_notices(&self, notices: Vec<DiscordNotice>) -> Vec<DiscordNotice> {
         notices
             .into_iter()

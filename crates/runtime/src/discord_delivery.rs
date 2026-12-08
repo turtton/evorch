@@ -380,29 +380,34 @@ impl AgentRuntime {
         }
         // The notices of public threads are judged again against Discord as it is now, outside
         // every lock of the adoption; the order of the batch is kept and the notices of the
-        // parents are not this step's concern.
+        // parents are not this step's concern. What the sink returns is what is delivered: it may
+        // carry references issued since the notice was committed.
         let threaded: Vec<_> = batch
             .notices
             .iter()
             .filter(|notice| notice.thread_id.is_some())
             .cloned()
             .collect();
-        let deliverable: HashSet<String> = if threaded.is_empty() {
-            HashSet::new()
+        let mut deliverable: HashMap<String, DiscordNotice> = if threaded.is_empty() {
+            HashMap::new()
         } else if let Some(sink) = self.shared.discord_tools.get() {
             sink.deliverable_thread_notices(threaded)
                 .await
                 .into_iter()
-                .map(|notice| notice.notification_id)
+                .map(|notice| (notice.notification_id.clone(), notice))
                 .collect()
         } else {
-            HashSet::new()
+            HashMap::new()
         };
         let notices: Vec<_> = batch
             .notices
             .into_iter()
-            .filter(|notice| {
-                notice.thread_id.is_none() || deliverable.contains(&notice.notification_id)
+            .filter_map(|notice| {
+                if notice.thread_id.is_none() {
+                    Some(notice)
+                } else {
+                    deliverable.remove(&notice.notification_id)
+                }
             })
             .collect();
         if notices.is_empty() {

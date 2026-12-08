@@ -46,6 +46,9 @@ struct Gate {
     release: Notify,
     replies: Mutex<Vec<(String, String, String)>>,
     callers: Mutex<Vec<(String, String)>>,
+    /// The thread reference the host says its notices carry now (it issued them again), or none:
+    /// then the host cannot judge a thread again and vouches for no notice of one.
+    refreshed: Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -78,6 +81,22 @@ impl DiscordToolSink for Gate {
             .unwrap()
             .push((caller.call_id.clone(), message_ref, text));
         DiscordToolAnswer::Json(json!({"status":"awaiting_confirmation"}).to_string())
+    }
+
+    async fn deliverable_thread_notices(
+        &self,
+        notices: Vec<storage::discord_notice::DiscordNotice>,
+    ) -> Vec<storage::discord_notice::DiscordNotice> {
+        let Some(fresh) = self.refreshed.lock().unwrap().clone() else {
+            return Vec::new();
+        };
+        notices
+            .into_iter()
+            .map(|mut notice| {
+                notice.thread_ref = Some(fresh.clone());
+                notice
+            })
+            .collect()
     }
 }
 
@@ -703,6 +722,53 @@ async fn a_thread_notice_is_not_adopted_unless_its_sink_vouches_for_it_and_a_par
         w.count("SELECT COUNT(*) FROM discord_notices WHERE state<>'pending'"),
         1
     );
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn what_the_sink_returns_for_a_thread_notice_is_what_the_run_is_told() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.store
+        .handle()
+        .begin_discord_thread_discovery(CHANNEL.into(), THREAD.into(), 1, 1, 0)
+        .unwrap();
+    w.runtime
+        .commit_discord_threads(
+            &w.binding,
+            w.epochs(),
+            &[ScannedThread {
+                thread: id("700001"),
+                title: "A thread".into(),
+                creator_role: None,
+                source_ref: "dref2.old-source".into(),
+                thread_ref: "dref2.old-thread".into(),
+                origin: ThreadOrigin {
+                    creator: OriginAuthor {
+                        author: id("5"),
+                        kind: AuthorKind::Human,
+                        roles: Some(vec![]),
+                    },
+                    starter: None,
+                },
+            }],
+        )
+        .unwrap();
+    // The host issued the reference again since the announcement was committed (a restart).
+    *w.gate.refreshed.lock().unwrap() = Some("dref2.issued-since".into());
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let wire = w
+        .requests()
+        .into_iter()
+        .map(|request| request.to_string())
+        .collect::<String>();
+    assert!(wire.contains("dref2.issued-since"), "{wire}");
+    assert!(!wire.contains("dref2.old-thread"), "{wire}");
     w.finish().await;
 }
 

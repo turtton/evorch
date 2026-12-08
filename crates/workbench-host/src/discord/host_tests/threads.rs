@@ -2127,3 +2127,90 @@ async fn an_overview_of_exactly_the_limit_is_whole_and_escaping_never_loses_the_
     assert!(wire.len() < 12 * 1024);
     assert_eq!(w.writes().await, 0);
 }
+
+// Given: threads announced and messages of a subscribed thread noticed while no intake was there
+//        to take them, and then a core that starts again: the table of references it issued is empty
+// When: the notices are judged for adoption, the first delivery of the new core
+// Then: each carries references that open (the thread's for overview and subscription, the
+//       source's as a source), the same one for all the notices of a thread; a notice whose
+//       references still open keeps them; the old references open nothing
+#[tokio::test]
+async fn a_notice_that_waited_through_a_restart_carries_references_that_open() {
+    let w = World::new().await;
+    w.member("100", "5", &[], false);
+    w.member("100", "6", &[], false);
+    w.baseline().await;
+    for (thread, title) in [("725001", "Waits"), ("725002", "Followed")] {
+        w.add_thread(thread_object(
+            thread, "100", "200", 11, "5", title, NEW, false,
+        ));
+    }
+    w.tick().await;
+    let caller = w.rig.caller();
+    let old_waits = w.thread_ref("Waits");
+    let followed = w.thread_ref("Followed");
+    json_of(w.rig.host.subscribe(&caller, &followed, true).await);
+    w.say("725002", 725_010, "6", "TEXT", json!({}));
+    w.tick().await;
+    assert_eq!(w.pending(), 3, "two announcements and a message");
+    assert_eq!(
+        w.rig.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+    );
+
+    w.rig.host.refs().forget_all();
+    assert!(is_unavailable(
+        &w.rig.host.read_overview(&caller, &old_waits).await
+    ));
+    let ready = w.rig.host.deliverable_thread_notices(w.notices()).await;
+    assert_eq!(ready.len(), 3);
+    let mut by_thread: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for notice in &ready {
+        let thread_ref = notice.thread_ref.clone().unwrap();
+        by_thread
+            .entry(notice.thread_id.clone().unwrap())
+            .or_default()
+            .push(thread_ref.clone());
+        assert_ne!(thread_ref, old_waits);
+        assert!(
+            !is_unavailable(&w.rig.host.read_overview(&caller, &thread_ref).await),
+            "{:?} opens as a thread",
+            notice.kind
+        );
+        if let Some(source_ref) = &notice.source_ref {
+            assert!(
+                is_unavailable(&w.rig.host.read_overview(&caller, source_ref).await),
+                "a source reference opens no thread"
+            );
+        }
+    }
+    for refs in by_thread.values() {
+        assert!(refs.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+    // The reference of the announcement subscribes; that of the followed thread's message reads.
+    let waits = ready
+        .iter()
+        .find(|n| n.title.as_deref() == Some("Waits"))
+        .unwrap();
+    let answer = json_of(
+        w.rig
+            .host
+            .subscribe(&caller, waits.thread_ref.as_deref().unwrap(), true)
+            .await,
+    );
+    assert_eq!(answer["status"], "subscribed");
+
+    // A second look finds references that open and keeps them.
+    let again = w.rig.host.deliverable_thread_notices(ready.clone()).await;
+    assert_eq!(
+        again
+            .iter()
+            .map(|n| (&n.notification_id, &n.thread_ref, &n.source_ref))
+            .collect::<Vec<_>>(),
+        ready
+            .iter()
+            .map(|n| (&n.notification_id, &n.thread_ref, &n.source_ref))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(w.writes().await, 0);
+}

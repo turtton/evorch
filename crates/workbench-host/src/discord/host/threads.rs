@@ -667,7 +667,7 @@ impl DiscordHost {
                     .push(notice);
             }
         }
-        let mut allowed: HashSet<String> = HashSet::new();
+        let mut allowed: HashMap<String, DiscordNotice> = HashMap::new();
         for ((channel, generation), group) in by_source {
             let Some(live) = self.live().into_iter().find(|live| {
                 live.binding.channel_id.as_str() == channel
@@ -694,6 +694,7 @@ impl DiscordHost {
                 },
             );
             let mut verdicts: HashMap<&str, Option<bool>> = HashMap::new();
+            let mut issued: HashMap<String, String> = HashMap::new();
             for notice in group {
                 let Some(thread) = notice.thread_id.as_deref() else {
                     continue;
@@ -711,8 +712,10 @@ impl DiscordHost {
                         found
                     }
                 };
-                if verdict == Some(true) {
-                    allowed.insert(notice.notification_id.clone());
+                if verdict == Some(true)
+                    && let Some(ready) = self.with_live_refs(&live, &epochs, notice, &mut issued)
+                {
+                    allowed.insert(notice.notification_id.clone(), ready);
                 }
             }
             // The look at Discord took time: what it found counts only while the source is the
@@ -730,8 +733,83 @@ impl DiscordHost {
         }
         notices
             .into_iter()
-            .filter(|notice| allowed.contains(&notice.notification_id))
+            .filter_map(|notice| allowed.remove(&notice.notification_id))
             .collect()
+    }
+
+    /// `notice` with references that open now. A pending notice keeps the references that were
+    /// issued when it was committed, and the table of issued references does not outlive the
+    /// core: after a restart, or when one has expired, it is given the references the agent can
+    /// use, issued for the source as it is now. `issued` keeps one reference for each thread and
+    /// source of one look, so that notices of one thread carry the same one. `None` when no
+    /// reference could be issued: the notice stays pending.
+    fn with_live_refs(
+        &self,
+        live: &Live,
+        epochs: &DiscordEpochs,
+        notice: &DiscordNotice,
+        issued: &mut HashMap<String, String>,
+    ) -> Option<DiscordNotice> {
+        let binding = &live.binding;
+        let mut ready = notice.clone();
+        if let Some(handle) = notice
+            .thread_ref
+            .as_deref()
+            .filter(|handle| !handle.is_empty())
+        {
+            let thread = DiscordId::try_from(notice.thread_id.as_deref()?).ok()?;
+            let opens = self
+                .refs
+                .open_in_thread(handle, RefKind::Thread, binding, epochs)
+                .is_ok();
+            if !opens {
+                let key = format!("thread:{thread}");
+                let fresh = match issued.get(&key) {
+                    Some(fresh) => fresh.clone(),
+                    None => {
+                        let fresh = self.refs.issue_in_thread(
+                            RefKind::Thread,
+                            binding,
+                            epochs,
+                            thread.clone(),
+                            thread,
+                            0,
+                        )?;
+                        issued.insert(key, fresh.clone());
+                        fresh
+                    }
+                };
+                ready.thread_ref = Some(fresh);
+            }
+        }
+        if let Some(handle) = notice
+            .source_ref
+            .as_deref()
+            .filter(|handle| !handle.is_empty())
+        {
+            let opens = self
+                .refs
+                .open(handle, RefKind::Source, binding, epochs)
+                .is_ok();
+            if !opens {
+                let key = "source".to_owned();
+                let fresh = match issued.get(&key) {
+                    Some(fresh) => fresh.clone(),
+                    None => {
+                        let fresh = self.refs.issue(
+                            RefKind::Source,
+                            binding,
+                            epochs,
+                            binding.channel_id.clone(),
+                        )?;
+                        issued.insert(key, fresh.clone());
+                        fresh
+                    }
+                };
+                ready.source_ref = Some(fresh);
+            }
+        }
+        Some(ready)
     }
 
     /// `Some(true)`: deliver. `Some(false)`: the thread was retired. `None`: not decided now.
