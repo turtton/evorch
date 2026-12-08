@@ -131,3 +131,12 @@ ADR は **Proposed のまま**とする。上記は後日の決定として main
 **plan-review で確定した設計上の限界（本人決定ではない）：** 型付き許可リストは検査時の判定で、store の内容を以後も不変にする snapshot ではない。世代の metadata 一致は token 本文の同一性の証明ではなく、同一 inode・同一サイズで ctime と mtime が同じ timestamp の刻みに収まる書換えは検知できない。503 自体は refresh token を失効させず、その後の正常な refresh で世代が変われば旧世代の run は次の引渡しで止まり、再開時の再照合で回復する。検査した store の fd を保持して名前で bind し、bridge が CLI 起動前に dev/inode を照合する。違う実体では CLI を起動しないが、照合前の namespace に別実体が一瞬も mount されないことは保証しない（`--bind-fd` は使わない）。診断は launcher の境界（IPC frame・エラー表示・保持 stderr・障害後の run 領域）まで検証し、live を製品 client に結ぶ PR で 401・異常終了時の実 ToolResult・履歴・表示・ログ・永続診断を synthetic profile で検査するまで live を有効にしない。「全時点の account 固定」「追加課金ゼロの実証」「製品 E2E の完了」とは記載しない。
 
 1C は PR #1606（squash merge commit 22b3698b7c396032bba50e0855e483ef7e9a266a）で受け入れた。最終レビューは R3 の後、ADR 0046 §5 の例外として lead とユーザーの承認により 2 回延長した（question-4dbfeacb63efec8468cd68cfdbfa76df-0, question-0351f3a6ea9aca223313f52d9f0541ed-0）。
+
+**段階 2 準備 PR の W0 後の本人決定。** W0 では、従来の資格情報境界のまま起動時 profile の `organization.has_extra_usage_enabled` の欠落と false を識別する方式も、固定モデルの製品入力を送信前に検証済みの方法で token 計数する方式も成立しなかった。1C 最終レビュー時の記録は書き換えず、段階 2 に限り以下に更新する。
+
+1. `question-bdb7159eb5ed2b07fa976c7aba3c0e9f-0`（A）：推論を送らない ready-only 確認には、同じ専用 profile の CLI 自身が取得する SDK `usage_EXPERIMENTAL` の `rate_limits.extra_usage.is_enabled` を使う。旧 profile 項目の実在を証明するものではない。項目の欠落、true、boolean でない値、確認不能時は推論せず停止する。資格情報の読者は増やさない。送られる要求の宛先と件数を offline で確認して K11 依頼に記し、experimental API の pin を更新したら再検証する。
+2. `question-bdb7159eb5ed2b07fa976c7aba3c0e9f-1`（A）：送信前の入力 token 計数を行わず、固定した合成 fixture の byte 上限と出力 128 tokens/試行を強制する。入力 token の根拠は最初に測る turn からサービスが返した実 usage とし、共通 prefix への hit だけでは合格できないことを初回実 usage で事後確認する。計数のための追加要求は 0 件。独立 2 session の cache 合格条件と K11 の試行上限は変えない。
+
+運用上は、共通 hit を排除できないか確認不能なら停止し、実 follow-up が基準未達なら不合格とする（K20-A に対する lead の解釈で、別の本人回答ではない）。これらは測定**方式**の決定であり、実接続の個別許可でも定常時の課金方針の決定でもない。ADR は Proposed のままとする。
+
+**設計上の限界（本人決定ではない）。** (1) `rate_limits.extra_usage.is_enabled` の `false` が Extra Usage の設定 off と同義であることは確認していない。CLI の記述では、Extra Usage が送信を賄えない間は `false` である。確認時点の値であり、測定中の変化は示さない。(2) control 応答の型だけでは、その session での取得結果と、保存値または取得失敗時の代替値を区別できない。その session の取得結果だという判定は、W0 の offline 検証で示した条件に依る。(3) 入力 token の送信前上限は保証しない。24,576 tokens/件等は実 usage 取得後の停止線であり、送信中の分で超え得る。byte 上限は host 入力の直列化を対象とし、SDK が付加する部分は含まない。(4) HTTP 件数と宛先別の内訳は offline での観測結果であり、live では数えない。
