@@ -445,7 +445,8 @@ async fn a_restored_run_is_admitted_under_the_limit_in_force_when_it_asks() {
         rig.bundle.clone(),
     ));
     resident_limit(1)(&mut reloaded);
-    runtime::ProviderCapacity::new().apply_config(&reloaded);
+    runtime::apply_resident_session_limit(&reloaded);
+
     assert_eq!(max_resident_sessions(), 1, "the reload took effect");
 
     let holder = rig.chat("sdk-holder", &opening("BBBB-2222", "bravo"));
@@ -477,4 +478,31 @@ async fn a_restored_run_is_admitted_under_the_limit_in_force_when_it_asks() {
     until_phase(&mut events, holder, AgentRunPhase::Stopped).await;
     rig.settle().await;
     assert_eq!(resident_trees(), 0);
+}
+
+// Given: a core whose limit on resident SDK sessions is 2
+// When: a model and a registry are composed over another configuration that declares 5, as an
+//       evaluation run inside the core does (the product composition, `compose_routed_model` and
+//       `ProviderCapacity::from_config`)
+// Then: the core's limit is still 2: reading a configuration for something else does not change
+//       what the core admits
+#[tokio::test(flavor = "multi_thread")]
+async fn composing_over_another_configuration_does_not_change_the_cores_limit() {
+    use providers::provider::claude_agent_sdk::max_resident_sessions;
+    let rig = Rig::start_configured(resident_limit(2)).await;
+    assert_eq!(max_resident_sessions(), 2);
+
+    let mut evaluation = config_with(sdk_profile_on(
+        &rig.mock,
+        rig.dir.sockets().join("mock-ca.pem"),
+        rig.bundle.clone(),
+    ));
+    resident_limit(5)(&mut evaluation);
+    let _model = compose_model(&evaluation, &rig.bus).expect("the evaluation's model composes");
+    let _capacity = runtime::ProviderCapacity::from_config(&evaluation);
+    assert_eq!(
+        max_resident_sessions(),
+        2,
+        "the core's limit is the one the core applied"
+    );
 }

@@ -76,6 +76,26 @@ pub(crate) struct WaitReport<'a> {
     pub(crate) bus: &'a EventBus,
 }
 
+/// Applies the limit on resident Claude Agent SDK sessions that `config` declares
+/// (`backend.max_resident_sessions`, one value for the whole core) to the core's own count of
+/// them. Only the core calls this, from the two places where it applies its configuration: at
+/// startup before any run is restored, and after a reload that succeeded (every replacement
+/// built). Composing a model or a registry over some other configuration (an evaluation's) never
+/// does: those are values, and this is the core's state. The limit lives beside the count of the
+/// sessions, so a run that is restored or continued later asks for its place under the limit in
+/// force then; a lowered limit cancels no session and only refuses new ones.
+pub fn apply_resident_session_limit(config: &config::Config) {
+    #[cfg(target_os = "linux")]
+    match config.resident_session_limit() {
+        Ok(limit) => providers::provider::claude_agent_sdk::set_max_resident_sessions(limit),
+        Err(error) => {
+            tracing::warn!(%error, "the limit on resident SDK sessions is not applied");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config;
+}
+
 impl ProviderCapacity {
     /// A registry with no limits.
     #[must_use]
@@ -95,22 +115,7 @@ impl ProviderCapacity {
     /// has becomes unlimited, but its bucket and its in-flight count stay, so a profile that
     /// is removed and added again never splits its count. Work in flight is never cut: a
     /// lowered limit only holds back new slots until the count is under it.
-    ///
-    /// This is also where the core applies the limit on resident Claude Agent SDK sessions
-    /// (`backend.max_resident_sessions`, one value for the whole core): the startup registry is
-    /// made before any run is restored, and a reload applies it here only after every
-    /// replacement was built. The limit lives beside the count of those sessions, so a run that
-    /// is restored or continued later asks for its place under the limit in force then. A
-    /// lowered limit cancels no session; it only refuses new ones.
     pub fn apply_config(&self, config: &config::Config) {
-        #[cfg(target_os = "linux")]
-        match config.resident_session_limit() {
-            Ok(limit) => providers::provider::claude_agent_sdk::set_max_resident_sessions(limit),
-            Err(error) => {
-                tracing::warn!(%error, "the limit on resident SDK sessions is not applied")
-            }
-        }
-
         let limits: BTreeMap<String, Option<NonZeroU32>> = config
             .providers
             .iter()

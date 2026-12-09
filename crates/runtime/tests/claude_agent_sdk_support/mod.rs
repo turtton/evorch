@@ -475,7 +475,8 @@ impl Rig {
         adjust(&mut config);
         // What the core does with the limits of the configuration when it starts, before any run
         // is restored or started.
-        let _ = runtime::ProviderCapacity::from_config(&config);
+        runtime::apply_resident_session_limit(&config);
+
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
 
         let executed = Arc::new(Executed::default());
