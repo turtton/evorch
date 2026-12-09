@@ -1115,7 +1115,10 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
 /// added first and the dot ends up before it). The text is cut at [`STATUS_MAX_WIDTH`]; a right
 /// click on it offers Reconnect.
 fn connection_status(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
-    let max_width = ui.available_width().min(STATUS_MAX_WIDTH);
+    // The text yields to what the left part of the footer keeps (see `left_reserved_width`), so
+    // a narrow window cuts the text, whose whole text is in its tooltip, and not a control.
+    let max_width = (ui.available_width() - left_reserved_width(ui, state) - DOT_SIZE)
+        .clamp(0.0, STATUS_MAX_WIDTH);
     let text = muted(state.status).size(FONT_SMALL);
     let cut = egui::WidgetText::from(text.clone())
         .into_galley(
@@ -1160,53 +1163,165 @@ fn connection_status(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Eff
     status_dot(ui, color);
 }
 
+/// The narrowest the quota strip is kept, when there is one: room for a service name and the
+/// start of its bars, which the strip then scrolls.
+const QUOTA_MIN_WIDTH: f32 = 96.0;
+
+/// The width of `text` laid out on one line in `style`.
+fn text_width(ui: &Ui, text: impl Into<egui::WidgetText>, style: egui::TextStyle) -> f32 {
+    text.into()
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+}
+
+/// The width of a button with `text`, as the theme lays it out.
+fn button_width(ui: &Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    (text_width(ui, text, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x)
+        .max(ui.spacing().interact_size.x)
+}
+
+fn usage_text(state: &FooterState<'_>) -> String {
+    crate::panes::system_footer::usage_label(state.today_cost.clone())
+}
+
+fn outcome_unknown_text(state: &FooterState<'_>) -> Option<String> {
+    let count = state.outcome_unknown.len();
+    (count > 0).then(|| {
+        icons::with_icon(
+            icons::WARNING,
+            format!(
+                "{count} outcome{} unknown",
+                if count == 1 { "" } else { "s" }
+            ),
+        )
+    })
+}
+
+fn unsupported_text() -> String {
+    icons::with_icon(icons::INFO, "Unsupported")
+}
+
+fn has_warnings(state: &FooterState<'_>) -> bool {
+    !state.outcome_unknown.is_empty() || !state.unsupported.is_empty()
+}
+
+/// The width of the warnings at the right end of the footer's left part, with the divider
+/// before them.
+fn warnings_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
+    if !has_warnings(state) {
+        return 0.0;
+    }
+    let gap = ui.spacing().item_spacing.x;
+    let mut width = 2.0 * gap;
+    if let Some(text) = outcome_unknown_text(state) {
+        width += text_width(
+            ui,
+            RichText::new(text).size(FONT_SMALL),
+            egui::TextStyle::Body,
+        ) + gap;
+    }
+    if !state.unsupported.is_empty() {
+        width += button_width(ui, muted(unsupported_text()).size(FONT_SMALL)) + gap;
+    }
+    width
+}
+
+/// What the footer's left part keeps whatever the window's width: the ⚙ menu, the Usage button,
+/// the warnings and, when there are quotas, a strip of [`QUOTA_MIN_WIDTH`] for them. Only the
+/// connection text, which is cut with its whole text on hover, gives way to it.
+fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
+    let gap = ui.spacing().item_spacing.x;
+    let mut width = button_width(ui, "⚙")
+        + gap
+        + button_width(ui, icons::with_icon(icons::CHART_BAR, usage_text(state)))
+        + gap
+        + warnings_width(ui, state)
+        + gap;
+    if !state.quotas.is_empty() {
+        width += QUOTA_MIN_WIDTH + gap;
+    }
+    width
+}
+
+/// The left part of the footer, on one row: the ⚙ menu and Usage at the left, the warnings at
+/// the right end (before the connection status), and between them the quota strip, which is the
+/// only part that scrolls, sideways, when the window is too narrow for every service.
 fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
-    ui.horizontal_wrapped(|ui| {
-        ui.menu_button("⚙", |ui| {
-            settings_menu(ui, state, effects);
-        })
-        .response
-        .on_hover_text("Settings");
-        let usage = crate::panes::system_footer::usage_label(state.today_cost.clone());
-        if ghost_icon_button(ui, icons::CHART_BAR, &usage)
-            .on_hover_text("Token usage")
-            .clicked()
-        {
-            effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
-        }
-        super::features::diagnostics::quota::footer(ui, state.quotas);
-        if !state.outcome_unknown.is_empty() || !state.unsupported.is_empty() {
-            ui.separator();
-        }
-        if !state.outcome_unknown.is_empty() {
-            let text = format!(
-                "{} outcome{} unknown",
-                state.outcome_unknown.len(),
-                if state.outcome_unknown.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            );
-            ui.label(
-                RichText::new(icons::with_icon(icons::WARNING, text))
-                    .size(FONT_SMALL)
-                    .color(palette().WARNING_FG),
-            )
-            .on_hover_text("Sent, but no reply. Not sent again.");
-        }
-        if !state.unsupported.is_empty() {
-            ui.menu_button(
-                muted(icons::with_icon(icons::INFO, "Unsupported")).size(FONT_SMALL),
-                |ui| {
-                    ui.label("Not available with this core.");
-                    for (title, note) in state.unsupported {
-                        ui.label(format!("{title}: {note}"));
-                    }
-                },
-            );
-        }
-    });
+    ui.menu_button("⚙", |ui| {
+        settings_menu(ui, state, effects);
+    })
+    .response
+    .on_hover_text("Settings");
+    if ghost_icon_button(ui, icons::CHART_BAR, &usage_text(state))
+        .on_hover_text("Token usage")
+        .clicked()
+    {
+        effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
+    }
+    let gap = ui.spacing().item_spacing.x;
+    let rest = ui.available_rect_before_wrap();
+    let mut quota_right = rest.right();
+    if has_warnings(state) {
+        // Added right to left from the right end of the row, so that their position does not
+        // depend on how wide they are measured to be.
+        let mut warnings = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("core-footer-warnings")
+                .max_rect(rest)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        warnings_row(&mut warnings, state);
+        quota_right = warnings.min_rect().left() - gap;
+    }
+    let strip = egui::Rect::from_min_max(rest.min, egui::pos2(quota_right, rest.max.y));
+    if !state.quotas.is_empty() && strip.width() > 0.0 {
+        let mut quota = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("core-footer-quota")
+                .max_rect(strip)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        quota_strip(&mut quota, state);
+    }
+}
+
+/// The quota bars of every service on one row, scrolled sideways inside `ui`'s width. The
+/// ids of the strip and of its scroll area do not depend on the other footer items, so the
+/// offset and each service's chosen profile outlive a warning or the machine bars coming and
+/// going.
+fn quota_strip(ui: &mut Ui, state: &FooterState<'_>) {
+    egui::ScrollArea::horizontal()
+        .id_salt("core-footer-quota-scroll")
+        .min_scrolled_width(0.0)
+        .auto_shrink([true, false])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                super::features::diagnostics::quota::footer(ui, state.quotas);
+            });
+        });
+}
+
+/// The warnings, for a row laid out right to left: Unsupported, then the outcomes unknown, then
+/// the divider that sets them off from the quotas.
+fn warnings_row(ui: &mut Ui, state: &FooterState<'_>) {
+    if !state.unsupported.is_empty() {
+        ui.menu_button(muted(unsupported_text()).size(FONT_SMALL), |ui| {
+            ui.label("Not available with this core.");
+            for (title, note) in state.unsupported {
+                ui.label(format!("{title}: {note}"));
+            }
+        });
+    }
+    if let Some(text) = outcome_unknown_text(state) {
+        ui.label(
+            RichText::new(text)
+                .size(FONT_SMALL)
+                .color(palette().WARNING_FG),
+        )
+        .on_hover_text("Sent, but no reply. Not sent again.");
+    }
+    ui.separator();
 }
 
 #[cfg(test)]
