@@ -2934,11 +2934,8 @@ mod tests {
 
     // Given: a record whose session awaits the boundary's first request, not started and
     //        started, held by a live foreign core in one case
-    // When: it is judged for a resume, and for the restart of the awaiting session
-    // Then: it is never resumed: a started send is its own cause (the outcome is unknown, the
-    //       owner's check comes first), a send not started is its own cause, a record of the
-    //       restart's own judgement is returned only for the one not started, and a live
-    //       foreign owner ends every judgement first
+    // A started send does not resume without proof that the host saved its answer.
+    // The owner's check comes first, even when the history proves the answer.
     #[test]
     fn a_session_that_awaits_its_first_request_is_never_resumed() {
         let v = versions();
@@ -2950,6 +2947,12 @@ mod tests {
         };
         let record = |sent: bool| Binding {
             awaiting: Some(awaiting(sent)),
+            host: HostPosition {
+                messages: 0,
+                fingerprint: fingerprint_of(&[]),
+            },
+            sdk: None,
+            turns: 0,
             ..settled()
         };
         assert_eq!(
@@ -2960,10 +2963,19 @@ mod tests {
             cause(judge_plain(&record(false), conversation)),
             Cause::AwaitingFirstRequest
         );
+        let answered = Binding {
+            awaiting: Some(awaiting(true)),
+            ..settled()
+        };
+        assert_eq!(
+            cause(judge_plain(&answered, &conversation[..1])),
+            Cause::FirstRequestUnknown
+        );
+        assert!(judge_plain(&answered, conversation).is_ok());
         let alive = |pid: u32| pid == 77;
         let foreign = Binding {
             holder: 77,
-            ..record(true)
+            ..answered
         };
         assert_eq!(
             cause(judged(
