@@ -44,13 +44,14 @@ git log -12 --format=%s
 
 1. 自分の変更をレビューし、1つの論理的な目的にまとめる。機能変更に必要なテスト・文書は含め、無関係な変更や生成物・秘密情報は含めない。
 2. repoで要求されるformat、lint、テストを実行する。失敗を隠すためにフック・テストを無効化しない。
-3. 対象パスを明示してstageする。並行作業や既存変更がある環境で `git add .` / `git add -A` を安易に使わない。同じファイルに他者の変更があればhunk単位で分離し、分離できなければ確認する。
-4. **最終的な `git diff --cached` 全体、`git diff --cached --check`、`git status --short` を確認する。** stage後に修正した内容や、フックが書き換えた内容も再確認する。
+3. 対象パスを明示してstageする。並行作業や既存変更がある環境で `git add .` / `git add -A` を安易に使わない。同じファイルに他者の変更があればhunk単位で分離し、分離できなければ確認する。追跡済みファイルを全体でcommitする場合は、`git commit -S -m ... -- <path>` のようにcommit自体にもpathspecを付ける（他のstagedパスは含めないが、同じファイル内の別変更は含み得る）。
+4. **最終的な `git diff --cached` 全体、`git diff --cached --check`、`git status --short` を確認する。** stage後に修正した内容や、フックが書き換えた内容も再確認する。hunk単位でstageした場合はpathspec付きcommitを避け、確認後にpathspecなしでcommitする。
 5. staged差分の実際の内容からメッセージ案を作り、既存規則のチェックを通してからcommitする。
 
 実コミット前のidentity・署名の確認:
 
 - 対象repoで `git var GIT_AUTHOR_IDENT` と `git var GIT_COMMITTER_IDENT` を実行し、実効author/committerが意図したidentityか確認する。`git config user.email` だけでは環境変数による上書きを検出できない。明示的なauthor指定などがあれば、その影響も確認する。
+- 署名設定は、鍵の値やGitHubのverified email一覧を表示せず、有無だけを確認する（例: `git config --get user.signingkey >/dev/null && echo set`）。
 - `example.invalid` などのテストfixture用identityを実コミットに流用しない。identityが不明ならダミー値を設定せず、適切な設定を確認する。
 - repoが署名を要求する場合は、設定された署名方式と鍵を使う。署名失敗を `--no-gpg-sign` や署名設定の無効化で迂回しない。署名を全repoで一律必須にはしない。
 - 隔離環境でidentity・署名鍵・設定が見えない場合は、ホストにも存在しないと決めつけない。必要なアクセスを承認された経路で確認し、解決できなければコミットを中断して報告する。無断で設定を書き換えない。

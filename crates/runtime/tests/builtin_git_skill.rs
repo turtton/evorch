@@ -156,6 +156,11 @@ fn git_guidance_checks_real_commit_identity_and_conditional_signatures() {
     for required in [
         "git var GIT_AUTHOR_IDENT",
         "git var GIT_COMMITTER_IDENT",
+        "git config --get user.signingkey >/dev/null && echo set",
+        "verified email一覧を表示せず、有無だけを確認する",
+        "git commit -S -m ... -- <path>",
+        "同じファイル内の別変更は含み得る",
+        "hunk単位でstageした場合はpathspec付きcommitを避け",
         "テストfixture用identityを実コミットに流用しない",
         "repoが署名を要求する場合",
         "`--no-gpg-sign` や署名設定の無効化で迂回しない",
