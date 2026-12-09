@@ -731,7 +731,11 @@ impl Modal {
                 }
                 _ => {}
             }
-            bindings.adopt_routing(&mut routing.model, &saved, self.routing_ui.typed_rename());
+            bindings.adopt_routing(
+                &mut routing.model,
+                &saved,
+                self.routing_ui.typed_rename_with_value(),
+            );
             routing.bindings = bindings.clone();
         }
         if let Some(roles) = &mut self.roles {

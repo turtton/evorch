@@ -73,8 +73,14 @@ impl RoutingUi {
     /// The route whose name field holds a name other than the route's own: an edit that is not
     /// in the draft until it is accepted, but is already unsaved.
     pub(super) fn typed_rename(&self) -> Option<&str> {
+        self.typed_rename_with_value().map(|(key, _)| key)
+    }
+
+    /// Preserve the typed destination so a reread can check it before the field is accepted.
+    pub(super) fn typed_rename_with_value(&self) -> Option<(&str, &str)> {
         let key = self.renaming.as_deref()?;
-        (self.name_text.trim() != key).then_some(key)
+        let name = self.name_text.trim();
+        (name != key).then_some((key, name))
     }
 
     /// Forgets the open name field and delete confirmation, which belong to a profile's routes.
@@ -1571,5 +1577,53 @@ mod attribute_tests {
             assert!(model.dirty_routes().is_empty(), "{kind:?}");
             assert!(model.conflicted.is_empty());
         }
+    }
+
+    // Given: an existing route renamed in this draft, while another client saves its target name
+    // When: the routing view is reread
+    // Then: the existing route is marked conflicted before another save can be attempted
+    #[test]
+    fn an_existing_route_rename_conflicts_with_a_name_added_elsewhere() {
+        use crate::model::bindings::Bindings;
+
+        let original = view(vec![], vec![route("original", vec![])], vec![]);
+        let latest = view(
+            vec![],
+            vec![route("original", vec![]), route("taken", vec![])],
+            vec![],
+        );
+        let mut model = RoutingSettingsModel::seed_from_view(&original);
+        model.set_route_name("original", "taken").unwrap();
+
+        Bindings::new(latest).adopt_routing(&mut model, &[], None);
+
+        assert!(
+            model.conflicted.contains("original"),
+            "the accepted destination is occupied by the reread file"
+        );
+    }
+
+    #[test]
+    fn a_typed_existing_route_rename_conflicts_with_a_name_added_elsewhere() {
+        use crate::model::bindings::Bindings;
+
+        let original = view(vec![], vec![route("original", vec![])], vec![]);
+        let latest = view(
+            vec![],
+            vec![route("original", vec![]), route("taken", vec![])],
+            vec![],
+        );
+        let mut model = RoutingSettingsModel::seed_from_view(&original);
+        let mut ui = RoutingUi::default();
+        ui.rename_new("original");
+        ui.name_text = "taken".into();
+        assert_eq!(ui.typed_rename_with_value(), Some(("original", "taken")));
+
+        Bindings::new(latest).adopt_routing(&mut model, &[], ui.typed_rename_with_value());
+
+        assert!(
+            model.conflicted.contains("original"),
+            "the destination typed in the open field is occupied by the reread file"
+        );
     }
 }

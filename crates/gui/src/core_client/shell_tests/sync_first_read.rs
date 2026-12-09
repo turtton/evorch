@@ -506,7 +506,7 @@ fn the_mcp_tab_opened_during_the_replacement_lists_the_servers_after_it() {
             )
         })
         .count();
-    assert!(refreshes >= 1, "the tab refreshes after the install");
+    assert_eq!(refreshes, 1, "the tab refreshes once after the install");
     screen.harness.get_by_label_contains(POST_INSTALL_SERVER);
     assert!(
         screen
