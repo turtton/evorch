@@ -334,16 +334,6 @@ fn invocation_error(error: InvocationError) -> WorkbenchError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::cli_submission_id;
-
-    #[test]
-    fn cli_submission_id_is_a_uuid() {
-        assert!(uuid::Uuid::parse_str(&cli_submission_id()).is_ok());
-    }
-}
-
 impl CommandHost {
     /// The plain run listing is read from the projection; the detail queries
     /// (roots and children, one run, goal and ledger) are answered by the
@@ -386,5 +376,15 @@ impl CommandHost {
             }
             _ => self.areas.execution.query(query, namespace_query),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_submission_id;
+
+    #[test]
+    fn cli_submission_id_is_a_uuid() {
+        assert!(uuid::Uuid::parse_str(&cli_submission_id()).is_ok());
     }
 }
