@@ -720,3 +720,78 @@ async fn nothing_is_taken_from_the_queue_when_no_cut_is_replaced() {
     assert!(late.is_none());
     assert!(matches!(rx.try_recv(), Ok(Action::Command { .. })));
 }
+
+fn read_of(tag: u64) -> FeatureAction {
+    FeatureAction {
+        feature: FeatureId::Workspace,
+        tag,
+        request: FeatureRequest::Query(Query::Lifecycle(
+            workbench_protocol::namespaces::lifecycle::LifecycleQuery::Restart(
+                workbench_protocol::namespaces::lifecycle::restart::RestartQuery::Targets,
+            ),
+        )),
+    }
+}
+
+fn state_telling(told: &Arc<Mutex<Vec<String>>>) -> Arc<Mutex<Shared>> {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared
+        .lock()
+        .unwrap()
+        .features
+        .install(Box::new(super::catch_up_tests::Probe(told.clone())));
+    shared
+}
+
+#[tokio::test]
+async fn a_read_in_the_queue_at_install_is_kept_for_the_new_cut_and_not_refused() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let shared = state_telling(&told);
+    let ctx = egui::Context::default();
+    shared
+        .lock()
+        .unwrap()
+        .begin_resync_at(std::time::Instant::now());
+    // Made on the old cut, still in the queue when the new one is ready.
+    for tag in [1, 2] {
+        tx.send(Action::Feature(read_of(tag))).await.unwrap();
+    }
+
+    let late = install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut());
+    assert!(late.is_none());
+    assert!(told.lock().unwrap().is_empty(), "no read was refused");
+    let held = std::mem::take(&mut shared.lock().unwrap().held_queries);
+    assert_eq!(
+        held.iter().map(|action| action.tag).collect::<Vec<_>>(),
+        [1, 2],
+        "both are kept, in order, for the connection to send"
+    );
+}
+
+#[tokio::test]
+async fn a_held_read_is_refused_when_the_connection_is_really_lost() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let shared = state_telling(&told);
+    {
+        let mut state = shared.lock().unwrap();
+        state.begin_resync_at(std::time::Instant::now());
+        refuse_in(&mut state, Action::Feature(read_of(5)));
+        assert!(told.lock().unwrap().is_empty(), "held, not refused");
+        state.disconnect();
+        assert!(state.held_queries.is_empty());
+    }
+    assert_eq!(
+        *told.lock().unwrap(),
+        ["reply 5 not read: disconnected"],
+        "its owner is told once, as for any lost connection"
+    );
+}
+
+#[tokio::test]
+async fn a_read_is_still_refused_when_no_cut_is_replaced() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let shared = state_telling(&told);
+    refuse_in(&mut shared.lock().unwrap(), Action::Feature(read_of(6)));
+    assert_eq!(*told.lock().unwrap(), ["reply 6 not read: disconnected"]);
+}

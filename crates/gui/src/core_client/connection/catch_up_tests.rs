@@ -35,9 +35,10 @@ impl super::super::features::Feature for Probe {
     }
     fn reply(&mut self, tag: u64, reply: FeatureReply) {
         let outcome = match reply {
-            FeatureReply::Command(Ok(_)) => "applied",
-            FeatureReply::Command(Err(_)) => "refused",
-            _ => "other",
+            FeatureReply::Command(Ok(_)) => "applied".to_owned(),
+            FeatureReply::Command(Err(_)) => "refused".to_owned(),
+            FeatureReply::Query(Ok(_)) => "read".to_owned(),
+            FeatureReply::Query(Err(error)) => format!("not read: {}", error.message),
         };
         self.0
             .lock()

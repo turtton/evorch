@@ -679,6 +679,15 @@ pub async fn serve(
                         }
                         None => {}
                     }
+                    let held_queries = std::mem::take(
+                        &mut shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .held_queries,
+                    );
+                    for action in held_queries {
+                        send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
+                    }
                     session_at = Some(std::time::Instant::now());
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
@@ -2171,6 +2180,13 @@ pub(super) fn refuse_in(s: &mut Shared, action: Action) {
                 &super::transcript_shell_output::key_of_request(&request),
                 "disconnected",
             ),
+            // A read is not a disconnection while the cut is replaced: the connection stands, so
+            // it is kept and sent once the new cut is installed (see `Shared::held_queries`).
+            Action::Feature(action)
+                if s.syncing() && matches!(action.request, FeatureRequest::Query(_)) =>
+            {
+                s.held_queries.push(action);
+            }
             Action::Feature(action) => {
                 // A read keeps its wording: only what the person did is "not sent".
                 let reason = if matches!(action.request, FeatureRequest::Command(_)) {
