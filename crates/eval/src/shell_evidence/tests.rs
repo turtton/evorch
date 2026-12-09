@@ -564,12 +564,17 @@ fn a_wait_without_an_exit_code_never_agrees_with_a_success_and_never_undoes_a_kn
 
 /// The record the runtime keeps of one real synchronous `shell` call.
 async fn real_call(command: &str, cwd: Option<&str>) -> Vec<Event> {
-    use tools::Tool as _;
-    let shell = tools::Shell::new(std::sync::Arc::new(sandbox::DirectSandbox::new_unchecked()));
     let mut input = json!({"command": command});
     if let Some(cwd) = cwd {
         input["cwd"] = json!(cwd);
     }
+    real_call_of(input).await
+}
+
+/// The record of one real synchronous `shell` call with `input`.
+async fn real_call_of(input: Value) -> Vec<Event> {
+    use tools::Tool as _;
+    let shell = tools::Shell::new(std::sync::Arc::new(sandbox::DirectSandbox::new_unchecked()));
     let (is_error, output, detail) = match shell.execute(input.clone()).await {
         Ok(result) => (result.is_error, result.content, result.detail),
         Err(error) => (true, error.to_string(), None),
@@ -662,4 +667,29 @@ async fn output_that_reads_like_the_hosts_timeout_note_does_not_change_how_a_com
             (ExecutionStatus::Failed, Some(3), false),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_short_command_the_real_shell_tool_timed_out_is_a_timeout_whatever_it_printed() {
+    // Given: real short commands killed by the tool's own 100 ms limit, one silent and one that
+    // printed a line that reads like an ordinary failure.
+    let mut events = real_call_of(json!({"command": "sleep 5", "timeout_ms": 100})).await;
+    events.extend(
+        real_call_of(json!({"command": "echo exit_code: 0; sleep 5", "timeout_ms": 100}))
+            .await
+            .into_iter()
+            .map(|mut event| {
+                rename(&mut event, "chatty");
+                event
+            }),
+    );
+
+    // When/Then: the structured status the tool records says both timed out, and neither is a
+    // success.
+    let evidence = collect(&events);
+    assert_eq!(evidence.executions.len(), 2);
+    for execution in &evidence.executions {
+        assert_eq!(execution.status, ExecutionStatus::TimedOut, "{execution:?}");
+        assert!(!execution.succeeded());
+    }
 }
