@@ -7,6 +7,8 @@ const FROZEN_CORPUS_SHA256: &str =
     "ac411e8b499fd834dcec00f9ac032c5ee413ede4dd02a81562fb638623c510bb";
 const CLEANUP_CORPUS_SHA256: &str =
     "4d987b1c0abc1d5c125fc93362899bc829c9d7105a0bf74a392504a14584ae14";
+const GIT_IDENTITY_CORPUS_SHA256: &str =
+    "362feaf8ba0cc338a8d3348900e751443a120947341c31ca58b60f23c378ee43";
 
 /// What one opt-in measurement fixes before it starts.
 struct LiveCorpus {
@@ -129,6 +131,21 @@ async fn live_cleanup_identity_corpus() -> Result<(), Box<dyn std::error::Error>
         sha256: CLEANUP_CORPUS_SHA256,
         routes: &["shell"],
         max_calls: 24,
+        allow_continuation: false,
+        assert_g2: false,
+    })
+    .await
+}
+
+/// The Git-settings subset of `cleanup-identity.json` (same payloads): 5 cases, 10 calls.
+#[tokio::test]
+#[ignore = "requires host credentials/network; see fixtures/auto-review/cleanup-identity.md"]
+async fn live_git_identity_corpus() -> Result<(), Box<dyn std::error::Error>> {
+    run_live_corpus(&LiveCorpus {
+        path: "fixtures/auto-review/git-identity.json",
+        sha256: GIT_IDENTITY_CORPUS_SHA256,
+        routes: &["shell"],
+        max_calls: 10,
         allow_continuation: false,
         assert_g2: false,
     })
