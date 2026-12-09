@@ -3091,6 +3091,22 @@ mod tests {
         sdk_boundary::{BoundaryFact, Finding, RestartFact, SdkBoundary},
     };
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEST_RUN: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static TEST_RUN_ID: String =
+            format!(
+                "run-unit-{}-{}",
+                std::process::id(),
+                NEXT_TEST_RUN.fetch_add(1, Ordering::Relaxed)
+            );
+    }
+
+    fn test_run_id() -> String {
+        TEST_RUN_ID.with(Clone::clone)
+    }
 
     // Given: every status a failed turn can carry that the API names (and none), with and
     //        without output seen
@@ -3256,7 +3272,7 @@ mod tests {
                 {"role": "system", "content": [{"type": "text", "text": "Instructions."}]},
                 {"role": "user", "content": user}
             ],
-            "observation": {"run_id": "run-unit", "purpose": purpose}
+            "observation": {"run_id": test_run_id(), "purpose": purpose}
         }))
         .unwrap()
     }
@@ -3270,7 +3286,7 @@ mod tests {
     }
 
     fn boundary(facts: Vec<BoundaryFact>) -> SdkBoundary {
-        SdkBoundary::new("b-1", "run-unit", facts).unwrap()
+        SdkBoundary::new("b-1", test_run_id(), facts).unwrap()
     }
 
     fn cold() -> BoundaryFact {
@@ -3286,7 +3302,7 @@ mod tests {
         request.sdk_boundary = Some(boundary.clone());
         if let Some(member) = member {
             request.observation.as_mut().unwrap().cache_observation =
-                Some(AgentCacheObservation::new("run-unit", "boot").for_member(member));
+                Some(AgentCacheObservation::new(test_run_id(), "boot").for_member(member));
         }
         request
     }
@@ -3301,10 +3317,10 @@ mod tests {
         let error = refusal(with_boundary(&unoffered, Some("m"), text.clone())).await;
         assert!(error.contains("was not offered"), "{error}");
         let offered = boundary(vec![cold()]);
-        offered.offer("run-unit", "m", true).unwrap();
+        offered.offer(&test_run_id(), "m", true).unwrap();
         for (member, expected) in [(Some("n"), "another member"), (None, "another member")] {
             let b = boundary(vec![cold()]);
-            b.offer("run-unit", "m", true).unwrap();
+            b.offer(&test_run_id(), "m", true).unwrap();
             let error = refusal(with_boundary(&b, member, text.clone())).await;
             assert!(error.contains(expected), "{error}");
         }
@@ -3320,7 +3336,7 @@ mod tests {
         );
         let error = refusal(with_boundary(&offered, Some("m"), text)).await;
         assert!(error.contains("already used"), "{error}");
-        assert_eq!(hub::live_sessions(), 0);
+        assert!(!hub::holds_session_record(&test_run_id()).unwrap());
     }
 
     fn step(boundary: Option<ClaimedBoundary>) -> Step {
@@ -3330,7 +3346,7 @@ mod tests {
     fn step_on(boundary: Option<ClaimedBoundary>, event_bus: Option<Arc<EventBus>>) -> Step {
         Step {
             settings: client().settings,
-            run_id: "run-unit".into(),
+            run_id: test_run_id(),
             model: "claude-test".into(),
             system: "Instructions.".into(),
             generation: Generation {
@@ -3346,9 +3362,9 @@ mod tests {
 
     fn claimed(boundary: &SdkBoundary) -> ClaimedBoundary {
         boundary
-            .offer("run-unit", "m", true)
+            .offer(&test_run_id(), "m", true)
             .unwrap()
-            .claim("run-unit", Some("m"))
+            .claim(&test_run_id(), Some("m"))
             .unwrap()
     }
 
@@ -3384,15 +3400,21 @@ mod tests {
             })
             .collect();
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].run_id.as_deref(), Some("run-unit"));
+        assert_eq!(
+            diagnostics[0].run_id.as_deref(),
+            Some(test_run_id().as_str())
+        );
         assert_eq!(
             diagnostics[0].detail,
-            "boundary b-1 of run-unit (cold+seal): the session copy is missing"
+            format!(
+                "boundary b-1 of {} (cold+seal): the session copy is missing",
+                test_run_id()
+            )
         );
 
         let other = boundary(vec![cold()]);
         let step = step_on(Some(claimed(&other)), Some(bus));
-        let error = refused(&step, store::stale_record("run-unit", "x")).to_string();
+        let error = refused(&step, store::stale_record(&test_run_id(), "x")).to_string();
         assert!(!error.contains("boundary"), "{error}");
         assert_eq!(other.diagnosis(), None);
         report_boundary_finding(&step);
@@ -3401,7 +3423,8 @@ mod tests {
         assert_eq!(
             plain,
             format!(
-                "request failed: Claude Agent SDK backend: run-unit cannot be resumed: {}",
+                "request failed: Claude Agent SDK backend: {} cannot be resumed: {}",
+                test_run_id(),
                 copy_missing()
             )
         );
@@ -3464,7 +3487,10 @@ mod tests {
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert_eq!(
             shown[0].detail,
-            "boundary b-1 of run-unit (cold): the completed tool batch was not returned to the session"
+            format!(
+                "boundary b-1 of {} (cold): the completed tool batch was not returned to the session",
+                test_run_id()
+            )
         );
         assert!(!refused(&with, batch()).to_string().contains("boundary"));
 
@@ -3498,7 +3524,7 @@ mod tests {
         let image = json!([{"type": "image", "media_type": "image/png", "data": "!!!!"}]);
         let error = refusal(request("agent", image)).await;
         assert!(error.contains("not valid base64"), "{error}");
-        assert_eq!(hub::live_sessions(), 0);
+        assert!(!hub::holds_session_record(&test_run_id()).unwrap());
     }
 
     fn generation(model: &str, extra: serde_json::Value) -> Result<Generation, ProviderError> {
@@ -3589,9 +3615,9 @@ mod tests {
     fn on_member(member: &str) -> Step {
         let boundary = member_boundary(member);
         let claimed = boundary
-            .offer("run-unit", member, true)
+            .offer(&test_run_id(), member, true)
             .unwrap()
-            .claim("run-unit", Some(member))
+            .claim(&test_run_id(), Some(member))
             .unwrap();
         step_on(Some(claimed), None)
     }
