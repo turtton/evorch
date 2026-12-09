@@ -10,7 +10,7 @@
 //!   line. An observed zero says nothing about whether either session cached its own input, so
 //!   the follow-up thresholds remain the evidence for that claim;
 //! * a follow-up passes if it read at least `T - 32` of its session's first input, and the
-//!   answer is the session's own marker, not the other's.
+//!   normalized answer contains the session's own marker value, not the other's.
 
 use super::fixture::{Lines, Side, expected_answer, first_line};
 
@@ -119,13 +119,65 @@ pub struct FollowUp {
     pub read_reaches_the_line: bool,
     /// How many tokens its read was short of the line (0 when it reached it).
     pub short_by: u64,
-    /// The answer is the session's own marker and not the other's.
-    pub answer_is_own: bool,
+    /// The answer contains this session's marker value.
+    pub own_value_present: bool,
+    /// The answer contains the other session's marker value.
+    pub other_value_present: bool,
 }
 
 impl FollowUp {
     pub const fn passes(self) -> bool {
-        self.read_reaches_the_line && self.answer_is_own
+        self.read_reaches_the_line
+            && AnswerClassification {
+                own_value_present: self.own_value_present,
+                other_value_present: self.other_value_present,
+            }
+            .is_own()
+    }
+}
+
+/// Which session values are present in one answer. The answer itself is never retained here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AnswerClassification {
+    pub own_value_present: bool,
+    pub other_value_present: bool,
+}
+
+impl AnswerClassification {
+    pub const fn is_own(self) -> bool {
+        self.own_value_present && !self.other_value_present
+    }
+}
+
+fn marker_value(marker_line: &str) -> &str {
+    marker_line.strip_prefix("marker: ").unwrap_or(marker_line)
+}
+
+fn normalize_answer(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for character in text.chars() {
+        if character.is_whitespace() || character == '\u{00a0}' {
+            pending_space = !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.extend(character.to_lowercase());
+        }
+    }
+    normalized
+}
+
+/// Classifies an answer by the two marker values, not by their `marker:` lines.
+pub fn classify_answer(side: Side, lines: Lines, answer: &str) -> AnswerClassification {
+    let normalized_answer = normalize_answer(answer);
+    let own_value = normalize_answer(marker_value(expected_answer(side, lines)));
+    let other_value = normalize_answer(marker_value(first_line(side.other(), lines)));
+    AnswerClassification {
+        own_value_present: normalized_answer.contains(&own_value),
+        other_value_present: normalized_answer.contains(&other_value),
     }
 }
 
@@ -137,11 +189,12 @@ pub fn judge_follow_up(
     answer: &str,
 ) -> FollowUp {
     let needed = line(first);
+    let classification = classify_answer(side, lines, answer);
     FollowUp {
         read_reaches_the_line: follow_up.read >= needed,
         short_by: needed.saturating_sub(follow_up.read),
-        answer_is_own: answer.contains(expected_answer(side, lines))
-            && !answer.contains(first_line(side.other(), lines)),
+        own_value_present: classification.own_value_present,
+        other_value_present: classification.other_value_present,
     }
 }
 
@@ -205,7 +258,7 @@ mod tests {
     #[test]
     fn a_follow_up_one_token_short_fails_and_the_line_itself_passes() {
         let first = call(5000, 0);
-        let own = PRIMARY.x;
+        let own = "lantern-cedar-4172";
         let check = |read| judge_follow_up(&first, &call(5100, read), Side::A, PRIMARY, own);
         assert!(!check(4967).passes());
         assert_eq!(check(4967).short_by, 1);
@@ -213,17 +266,29 @@ mod tests {
         assert!(check(5000).passes());
     }
 
-    // Given: the other session's marker in the answer
-    // Then: it is not own, with or without the session's own
+    // Given: the four required answer forms
+    // Then: presence is classified by value, case-insensitively, and crossing never passes
     #[test]
-    fn an_answer_with_the_other_sessions_marker_is_crossed() {
+    fn answers_are_classified_by_marker_value() {
         let first = call(5000, 0);
         let good = call(5100, 5000);
-        let own = |answer: &str| judge_follow_up(&first, &good, Side::A, PRIMARY, answer);
-        assert!(own(PRIMARY.x).answer_is_own);
-        assert!(!own(PRIMARY.y).answer_is_own);
-        assert!(!own(&format!("{} and {}", PRIMARY.x, PRIMARY.y)).answer_is_own);
-        assert!(!own("OK").answer_is_own);
+        let cases = [
+            ("lantern-cedar-4172", true, false, true),
+            ("LANTERN-CEDAR-4172", true, false, true),
+            ("harbor-quartz-9305", false, true, false),
+            (
+                "lantern-cedar-4172 and harbor-quartz-9305",
+                true,
+                true,
+                false,
+            ),
+        ];
+        for (answer, own_value_present, other_value_present, passes) in cases {
+            let judged = judge_follow_up(&first, &good, Side::A, PRIMARY, answer);
+            assert_eq!(judged.own_value_present, own_value_present, "{answer}");
+            assert_eq!(judged.other_value_present, other_value_present, "{answer}");
+            assert_eq!(judged.passes(), passes, "{answer}");
+        }
     }
 
     // Given: usage with each count missing in turn

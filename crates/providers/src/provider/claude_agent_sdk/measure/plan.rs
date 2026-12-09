@@ -220,7 +220,7 @@ pub struct Report {
 pub struct Parallel {
     /// Both calls came back.
     pub completed: bool,
-    /// Each answered with its own session's marker (and neither with the other's).
+    /// Each answer contains its own session's marker value (and neither contains the other's).
     pub not_crossed: bool,
     pub upstream_overlap: UpstreamOverlap,
 }
@@ -650,7 +650,8 @@ impl<'a> Harness<'a> {
                     side: session.side.label(),
                     read: call.read,
                     short_by: judged.short_by,
-                    own_answer: judged.answer_is_own,
+                    own_value_present: judged.own_value_present,
+                    other_value_present: judged.other_value_present,
                 })
                 .is_err()
             {
@@ -1037,20 +1038,16 @@ impl<'a> Harness<'a> {
         let done_a = self.settle(self.seq - 1, Backend::Sdk, "A3", &a.run, driver, out_a);
         let done_b = self.settle(self.seq, Backend::Sdk, "B3", &b.run, driver, out_b);
         // Each side's own answer, judged before anything is written of the pair.
-        let (completed, not_crossed) = match (&done_a, &done_b) {
-            (Some((_, done_a)), Some((_, done_b))) => {
-                let own_a = done_a
-                    .text
-                    .contains(fixture::expected_answer(Side::A, a.lines))
-                    && !done_a.text.contains(fixture::first_line(Side::B, a.lines));
-                let own_b = done_b
-                    .text
-                    .contains(fixture::expected_answer(Side::B, b.lines))
-                    && !done_b.text.contains(fixture::first_line(Side::A, b.lines));
-                (true, own_a && own_b)
-            }
-            _ => (false, false),
-        };
+        let answer_a = done_a
+            .as_ref()
+            .map(|(_, done)| judge::classify_answer(Side::A, a.lines, &done.text))
+            .unwrap_or_default();
+        let answer_b = done_b
+            .as_ref()
+            .map(|(_, done)| judge::classify_answer(Side::B, b.lines, &done.text))
+            .unwrap_or_default();
+        let completed = done_a.is_some() && done_b.is_some();
+        let not_crossed = completed && answer_a.is_own() && answer_b.is_own();
         // Sent, and nothing observes the service's processing of the two.
         self.unmeasured.push("parallel_upstream_overlap");
         let result = Parallel {
@@ -1067,7 +1064,10 @@ impl<'a> Harness<'a> {
                 host_b_ended_ms: spans[3],
                 host_overlap_ms: millis(together),
                 completed,
-                not_crossed,
+                a_own_value_present: answer_a.own_value_present,
+                a_other_value_present: answer_a.other_value_present,
+                b_own_value_present: answer_b.own_value_present,
+                b_other_value_present: answer_b.other_value_present,
                 upstream_overlap: "unconfirmed",
             })
             .is_err()
