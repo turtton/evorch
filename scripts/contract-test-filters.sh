@@ -114,6 +114,7 @@ CACHE_CONTRACT_FILTER='
       | binary(=pull_request_review_cache) | binary(=pull_request_auto_fix_cache)
       | binary(=harness_notice_delivery_cache)
       | binary(=discord_notice_cache)
+      | binary(=discord_candidate_cache)
       | binary(=pull_request_e2e)))
   | (package(=workbench-host) & kind(lib) & (test(discord::host_cache_tests::) | test(areas::improvement::files::tests::cache::)))
   | (package(=evorch-core) & (binary(=core_cache) | binary(=core_scratch_cache) | binary(=planned_exec_cache) | binary(=core_mcp_cache) | binary(=core_workspace_cache) | binary(=startup_recovery) | binary(=core_settings_cache) | binary(=core_pr_cache) | binary(=core_eval_cache) | binary(=core_cli_run_cache) | binary(=core_renderer_cache) | binary(=f4_product_cache) | binary(=agent_observation_cache) | binary(=public_restart_cache) | binary(=cli_continuity_cache) | binary(=recovery_disposal)))

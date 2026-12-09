@@ -7,6 +7,7 @@
 use storage::discord_candidate::*;
 use storage::discord_notice::*;
 use storage::discord_role::*;
+use storage::thread_index::*;
 use storage::{Storage, StorageConfig, StorageHandle};
 
 const PROJECT: &str = "/work/project";
@@ -78,12 +79,23 @@ fn post(message: &str) -> DiscordCandidatePost {
     }
 }
 
+fn source_of(message: &str) -> DiscordCandidateSource {
+    DiscordCandidateSource {
+        call_id: format!("call-{message}"),
+        result_ordinal: 4,
+        result_block: 0,
+        element: 1,
+        match_ref: format!("ref-{message}"),
+    }
+}
+
 fn proposal(n: u128, message: &str) -> DiscordCandidateProposal {
     DiscordCandidateProposal {
         intake: intake(),
         candidate_id: cid(n),
         intake_run_id: INTAKE_RUN.into(),
         post: post(message),
+        source: source_of(message),
     }
 }
 
@@ -1027,7 +1039,7 @@ fn nothing_that_could_be_a_body_a_name_or_a_token_is_stored() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(tables.len(), 6);
+    assert_eq!(tables.len(), 7);
     let allowed = |value: &str| {
         value.starts_with("dcand-")
             || [
@@ -1044,6 +1056,8 @@ fn nothing_that_could_be_a_body_a_name_or_a_token_is_stored() {
                 GUILD,
                 PARENT,
                 "901",
+                "call-901",
+                "ref-901",
                 "5",
                 "",
             ]
@@ -1567,4 +1581,672 @@ fn a_stale_proposal_before_or_after_the_delivery_makes_no_second_candidate() {
         DiscordCandidateDelivery::AlreadyDelivered
     );
     assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidates"), 1);
+}
+
+// Given: a store whose only trace of a generation and a policy version is a candidate's message
+// When: the high water a restarted core recovers its counters from is read
+// Then: the candidate ledger is counted, and a value that is not a number is not (the other
+// column of its row still is)
+#[test]
+fn the_recovery_high_water_counts_the_candidate_ledger_alone() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    assert_eq!(h.discord_high_water().unwrap(), DiscordHighWater::default());
+    route(&h, Some(LEAD_A));
+    queued(under(&h, 1, "901", (7, 9, 0)));
+    assert_eq!(
+        h.discord_high_water().unwrap(),
+        DiscordHighWater {
+            generation: 7,
+            policy: 9
+        }
+    );
+    db.sql()
+        .execute(
+            "UPDATE discord_candidate_posts SET generation='nan' WHERE candidate_id=?1",
+            [cid(1)],
+        )
+        .unwrap();
+    assert_eq!(
+        h.discord_high_water().unwrap(),
+        DiscordHighWater {
+            generation: 0,
+            policy: 9
+        }
+    );
+}
+
+/// The lead's snapshot as the runtime writes it for a candidate: one message, whose only block is
+/// the candidate, with no owner text in it.
+fn candidate_write(expected: Option<u64>, run: &str, id: &str) -> SnapshotWrite {
+    SnapshotWrite {
+        record: storage::RunContextRecord {
+            run_id: run.into(),
+            role: "Orchestrator".into(),
+            name: "lead".into(),
+            parent_run_id: None,
+            config_json: serde_json::json!({"thread_id":LEAD_A}).to_string(),
+            messages_json: r#"[{"role":"user","content":[{"type":"text","text":"candidate"}]}]"#
+                .into(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Checkpoint".into(),
+            restorable: true,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        },
+        expected_snapshot_revision: expected,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: 1,
+            checkpoint_count: 0,
+            messages: vec![MessageProvenance {
+                raw_index: 0,
+                ordinal: 0,
+                blocks: vec![BlockProvenance {
+                    block_index: 0,
+                    origin: BlockOrigin::DiscordCandidate {
+                        candidate_id: id.into(),
+                    },
+                    excluded_reason: Some(ExcludedReason::GeneratedBoundary),
+                }],
+            }],
+        },
+    }
+}
+
+fn accept(
+    h: &StorageHandle,
+    id: &str,
+    core: &str,
+    write: SnapshotWrite,
+) -> Result<Option<SnapshotReceipt>, storage::StorageError> {
+    h.accept_discord_candidate(id.into(), core.into(), write, 20_000_000)
+}
+
+// Given: three waiting candidates of two leads, the oldest of one held for the owner
+// When: the next candidate and the leads that wait are asked for
+// Then: the oldest one that is not held comes first, per lead, and the leads come in order
+#[test]
+fn the_next_candidate_of_a_lead_skips_what_is_held_and_leads_are_listed_in_order() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let first = queued(enqueue(&h, 1, "901"));
+    let second = queued(enqueue(&h, 2, "902"));
+    let next = h
+        .next_queued_discord_candidate(LEAD_A.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.candidate_id, first);
+    assert_eq!(
+        (next.project_key.as_str(), next.intake_run_id.as_str()),
+        (PROJECT, INTAKE_RUN)
+    );
+    assert!(
+        h.next_queued_discord_candidate(LEAD_B.into())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        h.discord_candidate_leads_waiting(String::new(), 10)
+            .unwrap(),
+        [LEAD_A]
+    );
+    assert!(
+        h.discord_candidate_leads_waiting(LEAD_A.into(), 10)
+            .unwrap()
+            .is_empty()
+    );
+    // The first was reserved and its reservation ended in the dark: it waits for the owner.
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), first);
+    assert_eq!(
+        h.settle_orphaned_discord_candidates("core-b".into())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        h.next_queued_discord_candidate(LEAD_A.into())
+            .unwrap()
+            .unwrap()
+            .candidate_id,
+        second
+    );
+    assert!(
+        h.note_discord_lead_intervention(PROJECT.into(), LEAD_A.into())
+            .unwrap()
+    );
+    assert_eq!(
+        h.next_queued_discord_candidate(LEAD_A.into())
+            .unwrap()
+            .unwrap()
+            .candidate_id,
+        first,
+        "the owner acting frees what was held"
+    );
+}
+
+// Given: a candidate proposed with the place its message was shown in
+// When: the announcement is read, and the candidate is retired
+// Then: it names the intake, its run and the place; a retired candidate has none
+#[test]
+fn the_announcement_names_the_place_and_goes_with_a_retired_candidate() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    let shown = h
+        .discord_candidate_announcement(id.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.intake_thread, INTAKE);
+    assert_eq!(shown.intake_run_id, INTAKE_RUN);
+    assert_eq!(shown.source, source_of("901"));
+    assert!(h.retire_discord_candidate(id.clone()).unwrap());
+    assert!(h.discord_candidate_announcement(id).unwrap().is_none());
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_candidate_sources"),
+        0
+    );
+    let mut bad = proposal(2, "902");
+    bad.source.match_ref = "x".repeat(161);
+    assert!(h.enqueue_discord_candidate(bad, 1).is_err());
+}
+
+// Given: a reserved candidate and the lead run's snapshot
+// When: it is accepted, and again after a lost acknowledgement
+// Then: the snapshot, a receipt that is not the owner's input and the delivered state commit
+//       together once; a replay adds nothing; the lead run holds the receipt that lets it record
+#[test]
+fn accepting_a_candidate_commits_snapshot_receipt_and_state_together_once() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    // A snapshot that cannot commit (wrong revision) takes nothing: the candidate stays reserved.
+    assert!(accept(&h, &id, CORE, candidate_write(Some(99), LEAD_RUN, &id)).is_err());
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Reserved);
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    assert!(
+        accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Delivered);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_candidate' AND text='' AND evidence_id IS NULL AND status='delivered' AND run_id='run-lead'"),
+        1
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='user'"),
+        0
+    );
+    assert!(h.discord_candidate_received_by(LEAD_RUN.into()).unwrap());
+    assert!(!h.discord_candidate_received_by("run-other".into()).unwrap());
+    assert_eq!(
+        accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id)).unwrap(),
+        None
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 1);
+    assert_eq!(record(&h, &id, Accepted), DiscordOutcomeRecorded::Recorded);
+}
+
+// Given: a candidate that is not reserved, one reserved by another core, one whose lead was changed
+//        and one whose author is held quiet since it was reserved
+// When: each is accepted
+// Then: every one is refused whole: no snapshot, no receipt, and the room is not given back
+#[test]
+fn a_candidate_that_is_not_the_lead_runs_to_take_is_refused_with_nothing_written() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let waiting = queued(enqueue(&h, 1, "901"));
+    assert!(
+        accept(
+            &h,
+            &waiting,
+            CORE,
+            candidate_write(None, LEAD_RUN, &waiting)
+        )
+        .is_err()
+    );
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), waiting);
+    assert!(
+        accept(
+            &h,
+            &waiting,
+            "core-b",
+            candidate_write(None, LEAD_RUN, &waiting)
+        )
+        .is_err()
+    );
+    let mut child = candidate_write(None, LEAD_RUN, &waiting);
+    child.record.parent_run_id = Some("run-parent".into());
+    assert!(accept(&h, &waiting, CORE, child).is_err());
+    assert!(
+        accept(
+            &h,
+            "dcand-nope",
+            CORE,
+            candidate_write(None, LEAD_RUN, &waiting)
+        )
+        .is_err()
+    );
+    route(&h, Some(LEAD_B));
+    assert!(
+        accept(
+            &h,
+            &waiting,
+            CORE,
+            candidate_write(None, LEAD_RUN, &waiting)
+        )
+        .is_err()
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    assert_eq!(db.count("SELECT COUNT(*) FROM run_contexts"), 0);
+
+    route(&h, Some(LEAD_A));
+    let again = queued(enqueue(&h, 2, "902"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), again);
+    hold_member(&h, "5");
+    assert!(accept(&h, &again, CORE, candidate_write(None, LEAD_RUN, &again)).is_err());
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        2
+    );
+}
+
+fn threaded(n: u128, message: &str, subscription: u64) -> DiscordCandidateProposal {
+    let mut proposal = proposal(n, message);
+    proposal.post.thread_id = Some("700".into());
+    proposal.post.subscription = subscription;
+    proposal
+}
+
+fn subscribe(db: &Db, subscribed: i64, subscription: i64) {
+    db.sql()
+        .execute(
+            "INSERT INTO discord_threads(channel_id,thread_id,generation,policy,destination_thread_id,state,subscribed,subscription)
+             VALUES (?1,'700',1,1,?2,'known',?3,?4)
+             ON CONFLICT(channel_id,thread_id) DO UPDATE SET subscribed=?3,subscription=?4",
+            rusqlite::params![PARENT, INTAKE, subscribed, subscription],
+        )
+        .unwrap();
+}
+
+// Given: a message of a subscribed thread, a candidate waiting and one reserved
+// When: the subscription is cancelled (it counts, so a new one is another), after the Discord look
+//       the host made outside every transaction
+// Then: the waiting one is retired and not reserved, the reserved one is refused at its adoption,
+//       retired and gives its room back: nothing of an ended subscription is shown (DC-14)
+#[test]
+fn a_candidate_of_a_subscription_that_ended_is_retired_at_the_reservation_and_at_the_adoption() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    subscribe(&db, 1, 3);
+    let waiting = queued(
+        h.enqueue_discord_candidate(threaded(1, "901", 3), 10)
+            .unwrap(),
+    );
+    let reserved = queued(
+        h.enqueue_discord_candidate(threaded(2, "902", 3), 10)
+            .unwrap(),
+    );
+    // The first is reserved and shown to the lead's loop; the subscription ends before its adoption.
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), waiting);
+    subscribe(&db, 0, 4);
+    assert!(
+        accept(
+            &h,
+            &waiting,
+            CORE,
+            candidate_write(None, LEAD_RUN, &waiting)
+        )
+        .is_err()
+    );
+    assert_eq!(state_of(&h, &waiting), DiscordCandidateState::Retired);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        0
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    // The second one never gets a room: it is retired by the reservation itself.
+    assert!(matches!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    ));
+    assert_eq!(state_of(&h, &reserved), DiscordCandidateState::Retired);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        0
+    );
+    // A new subscription is another one: the old candidate does not come back.
+    subscribe(&db, 1, 5);
+    assert!(matches!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    ));
+}
+
+// Given: a candidate of a channel whose connection generation or policy version moved on in the
+//        ledger since it was proposed, and one of a channel the ledger only knows as old as it
+// When: they are reserved and accepted
+// Then: the one that is certainly out of date is retired; the other is not
+#[test]
+fn a_candidate_older_than_the_stored_generation_or_policy_is_retired_and_a_newer_one_is_not() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let scan = |generation: i64, policy: i64| {
+        db.sql()
+            .execute(
+                "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(channel_id) DO UPDATE SET generation=?3,policy=?4",
+                rusqlite::params![PARENT, INTAKE, generation, policy],
+            )
+            .unwrap();
+    };
+    // The host proposed under (1, 1); the ledger has not seen a version of it yet: not against it.
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    scan(1, 2);
+    assert!(accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id)).is_err());
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Retired);
+    scan(1, 1);
+    let next = queued(enqueue(&h, 2, "902"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), next);
+    assert!(
+        accept(&h, &next, CORE, candidate_write(None, LEAD_RUN, &next))
+            .unwrap()
+            .is_some()
+    );
+    // A candidate from before a new generation is out of date for good.
+    let old = queued(enqueue(&h, 3, "903"));
+    scan(2, 1);
+    assert!(matches!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    ));
+    assert_eq!(state_of(&h, &old), DiscordCandidateState::Retired);
+}
+
+// Given: a candidate reserved under one intervention epoch of the project
+// When: the owner acts on the lead (the epoch moves, the count starts again) and the lead's loop then
+//       adopts it
+// Then: it is made again under the new epoch before it is shown, so that it counts in it (a sixth
+//       is not shown after four more); with no room left in the new epoch it is refused and the
+//       count is not exceeded
+#[test]
+fn a_reservation_of_an_earlier_epoch_is_made_again_under_the_current_one_before_it_is_shown() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        1
+    );
+    assert!(
+        h.note_discord_lead_intervention(PROJECT.into(), LEAD_A.into())
+            .unwrap()
+    );
+    let reset = h.discord_candidate_budget(PROJECT.into()).unwrap();
+    assert_eq!(reset.presented, 0);
+    assert!(
+        accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id))
+            .unwrap()
+            .is_some()
+    );
+    let after = h.discord_candidate_budget(PROJECT.into()).unwrap();
+    assert_eq!(
+        (after.epoch, after.presented),
+        (reset.epoch, 1),
+        "it counts in the epoch it is shown in"
+    );
+    // Another candidate reserved before the next intervention, when the new epoch is full, is refused
+    // rather than shown beyond the count.
+    let late = queued(enqueue(&h, 2, "902"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), late);
+    assert!(
+        h.note_discord_lead_intervention(PROJECT.into(), LEAD_A.into())
+            .unwrap()
+    );
+    for n in 3..=7 {
+        let id = queued(enqueue(&h, n, &format!("90{n}")));
+        assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+        assert!(
+            accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        5
+    );
+    assert!(accept(&h, &late, CORE, candidate_write(None, LEAD_RUN, &late)).is_err());
+    assert_eq!(state_of(&h, &late), DiscordCandidateState::Reserved);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        5
+    );
+}
+
+fn scan_row(db: &Db, channel: &str, generation: i64, policy: i64) {
+    db.sql()
+        .execute(
+            "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(channel_id) DO UPDATE SET generation=?3,policy=?4",
+            rusqlite::params![channel, INTAKE, generation, policy],
+        )
+        .unwrap();
+}
+
+fn retired_through(db: &Db, channel: &str) -> i64 {
+    db.sql()
+        .query_row(
+            "SELECT retired_through FROM discord_scan_state WHERE channel_id=?1",
+            [channel],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn on(n: u128, message: &str, channel: &str, generation: u64) -> DiscordCandidateProposal {
+    let mut proposal = proposal(n, message);
+    proposal.post.channel_id = channel.into();
+    proposal.post.generation = generation;
+    proposal
+}
+
+fn presented(h: &StorageHandle) -> u64 {
+    h.discord_candidate_budget(PROJECT.into())
+        .unwrap()
+        .presented
+}
+
+// Given: two candidates of a source and one of another, one of the first reserved
+// When: the source is taken out of the configuration (the ledger keeps its generation and policy and
+//       moves only `retired_through`) and the reserved one is adopted
+// Then: it is refused and retired with its room given back, no receipt written; the queued one is
+//       retired by the next reservation, which gives the other source's candidate; a replay of that
+//       one adds nothing; a candidate of a newer generation of the removed source still goes through
+#[test]
+fn a_candidate_of_a_source_taken_out_of_the_configuration_is_not_shown_after_its_reservation() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    scan_row(&db, PARENT, 1, 1);
+    scan_row(&db, "201", 1, 1);
+    let reserved = queued(enqueue(&h, 1, "901"));
+    let waiting = queued(enqueue(&h, 2, "902"));
+    let other = queued(
+        h.enqueue_discord_candidate(on(3, "903", "201", 1), 10)
+            .unwrap(),
+    );
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), reserved);
+    assert_eq!(presented(&h), 1);
+
+    h.retire_discord_sources(
+        vec![DiscordSourceEpoch {
+            channel_id: "201".into(),
+            generation: 1,
+            policy: 1,
+        }],
+        1,
+    )
+    .unwrap();
+    assert_eq!(retired_through(&db, PARENT), 1);
+    assert_eq!(retired_through(&db, "201"), 0);
+    assert_eq!(
+        db.count("SELECT generation*10+policy FROM discord_scan_state WHERE channel_id='200'"),
+        11,
+        "the removed source keeps its generation and policy"
+    );
+
+    assert!(
+        accept(
+            &h,
+            &reserved,
+            CORE,
+            candidate_write(None, LEAD_RUN, &reserved)
+        )
+        .is_err()
+    );
+    assert_eq!(state_of(&h, &reserved), DiscordCandidateState::Retired);
+    assert_eq!(presented(&h), 0, "its room came back once");
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    assert!(!h.discord_candidate_received_by(LEAD_RUN.into()).unwrap());
+
+    let next = reserve(&h, LEAD_A, CORE);
+    assert_eq!(next.retired, 1, "the queued one of the removed source");
+    assert_eq!(reserved_id(next), other);
+    assert_eq!(state_of(&h, &waiting), DiscordCandidateState::Retired);
+    assert!(
+        accept(&h, &other, CORE, candidate_write(None, LEAD_RUN, &other))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(presented(&h), 1);
+    assert_eq!(
+        accept(&h, &other, CORE, candidate_write(None, LEAD_RUN, &other)).unwrap(),
+        None
+    );
+    assert_eq!(presented(&h), 1, "a replay counts nothing");
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 1);
+
+    // A new generation of the removed source is not the removed one.
+    let newer = queued(
+        h.enqueue_discord_candidate(on(4, "904", PARENT, 2), 10)
+            .unwrap(),
+    );
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), newer);
+    assert!(
+        accept(&h, &newer, CORE, candidate_write(None, LEAD_RUN, &newer))
+            .unwrap()
+            .is_some()
+    );
+}
+
+// Given: a candidate reserved, then its intake deleted
+// When: it is adopted
+// Then: it is refused and retired with its room given back, nothing written to a receipt
+#[test]
+fn a_candidate_of_an_intake_deleted_after_the_reservation_is_not_adopted() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    db.sql()
+        .execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,'family',11)",
+            [INTAKE],
+        )
+        .unwrap();
+    assert!(accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id)).is_err());
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Retired);
+    assert_eq!(presented(&h), 0);
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+}
+
+// Given: a reserved candidate whose post can no longer be read
+// When: it is adopted, by the snapshot path and by the plain one
+// Then: nothing is shown: it stays reserved with its room, no receipt, no delivered state
+#[test]
+fn a_candidate_whose_post_cannot_be_read_is_not_adopted() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    db.sql()
+        .execute(
+            "DELETE FROM discord_candidate_posts WHERE candidate_id=?1",
+            [&id],
+        )
+        .unwrap();
+    assert!(accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id)).is_err());
+    assert_eq!(
+        deliver(&h, &id, LEAD_RUN, CORE),
+        DiscordCandidateDelivery::Refused
+    );
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Reserved);
+    assert_eq!(presented(&h), 1);
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+}
+
+// Given: a candidate reserved by this core whose scope has moved on
+// When: another core calls for its adoption, and then the core that holds the reservation
+// Then: the other core changes nothing (still reserved, room still taken); the holder closes it
+#[test]
+fn only_the_core_that_holds_a_reservation_closes_it() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    scan_row(&db, PARENT, 1, 1);
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    scan_row(&db, PARENT, 1, 2);
+    assert!(accept(&h, &id, "core-b", candidate_write(None, LEAD_RUN, &id)).is_err());
+    assert_eq!(
+        deliver(&h, &id, LEAD_RUN, "core-b"),
+        DiscordCandidateDelivery::Refused
+    );
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Reserved);
+    assert_eq!(presented(&h), 1);
+    assert!(accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id)).is_err());
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Retired);
+    assert_eq!(presented(&h), 0);
 }

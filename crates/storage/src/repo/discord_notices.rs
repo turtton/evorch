@@ -736,7 +736,7 @@ pub(crate) fn adopted_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Strin
         .collect::<Result<_, _>>()?)
 }
 
-/// The highest generation and policy version any Discord row holds, the replies' and the deletions' included.
+/// The highest generation and policy version any Discord row holds, the replies', the deletions' and the candidates' included.
 /// Each column is counted by itself: a value that is not an integer is not counted (it can never
 /// equal one that is issued), and it does not hide the other column of its row.
 pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageError> {
@@ -751,7 +751,9 @@ pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageE
            UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
                   CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_reply_attempts
            UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
-                  CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_delete_attempts)",
+                  CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_delete_attempts
+           UNION ALL SELECT CASE WHEN typeof(generation)='integer' THEN generation END,
+                  CASE WHEN typeof(policy)='integer' THEN policy END FROM discord_candidate_posts)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;

@@ -34,6 +34,7 @@ use runtime::{AgentRuntime, WeakAgentRuntime};
 use sandbox::approval::ApprovalRegistry;
 use serde_json::json;
 use storage::StorageHandle;
+use storage::discord_candidate::DiscordCandidateSource;
 use storage::discord_notice::{DiscordPageProgress, DiscordSourceEpoch};
 use storage::discord_reply::DiscordReplyPause;
 use storage::discord_role::DiscordRoleObservation;
@@ -1388,6 +1389,18 @@ impl DiscordToolSink for DiscordHost {
     fn attention_changed(&self) {
         self.status.signal().raise();
     }
+
+    async fn recheck_candidate(
+        &self,
+        candidate_id: &str,
+    ) -> runtime::discord_candidates::CandidateRecheck {
+        use runtime::discord_candidates::CandidateRecheck as Told;
+        match DiscordHost::recheck_candidate(self, candidate_id).await {
+            CandidateRecheck::Eligible => Told::Eligible,
+            CandidateRecheck::Gone => Told::Gone,
+            CandidateRecheck::Undecided => Told::Undecided,
+        }
+    }
 }
 
 impl DiscordHost {
@@ -1489,7 +1502,12 @@ impl DiscordHost {
     /// answer that nothing was named. The answer is a fixed state; the candidate is stored before
     /// anything is shown to the lead and one message has one candidate. This is not a tool: no name,
     /// schema or catalog reaches it (DC-13), so only the host's own code calls it.
-    pub async fn propose_work(&self, caller: &DiscordCaller, message_ref: String) -> Proposed {
+    pub async fn propose_work(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+        shown: DiscordCandidateSource,
+    ) -> Proposed {
         let source = self.refs.source_of(&message_ref);
         let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
             return Proposed::unavailable();
@@ -1503,6 +1521,7 @@ impl DiscordHost {
             .propose(CandidateCall {
                 message_ref,
                 project_key: live.resolved.root.to_string_lossy().into_owned(),
+                source: shown,
                 intake_thread: caller.thread.clone(),
                 intake_run_id: caller.run.to_string(),
                 live: Some(Arc::new(move || alive.is_live())),
@@ -1515,8 +1534,7 @@ impl DiscordHost {
     pub async fn recheck_candidate(&self, candidate_id: &str) -> CandidateRecheck {
         let post = match self.storage.discord_candidate_post(candidate_id.to_owned()) {
             Ok(Some(post)) => post,
-            Ok(None) => return CandidateRecheck::Gone,
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 let _ = self
                     .storage
                     .retire_discord_candidate(candidate_id.to_owned());

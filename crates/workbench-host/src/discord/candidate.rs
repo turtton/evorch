@@ -17,7 +17,8 @@ use std::sync::Arc;
 use config::{CandidateId, CandidateStatus, DiscordId, Visibility};
 use storage::StorageHandle;
 use storage::discord_candidate::{
-    DiscordCandidateEnqueue, DiscordCandidateIntake, DiscordCandidatePost, DiscordCandidateProposal,
+    DiscordCandidateEnqueue, DiscordCandidateIntake, DiscordCandidatePost,
+    DiscordCandidateProposal, DiscordCandidateSource,
 };
 
 use super::adapter::DiscordAdapter;
@@ -32,6 +33,9 @@ use super::reply::{BindingSource, CallLive, Clock, CurrentBinding};
 pub struct CandidateCall {
     pub message_ref: String,
     pub project_key: String,
+    /// Where the intake was shown the message: the runtime checked it against the run's own
+    /// history before it stamped it here.
+    pub source: DiscordCandidateSource,
     pub intake_thread: String,
     pub intake_run_id: String,
     /// Asked again right before the proposal is stored: whether the run that made the call is still
@@ -169,6 +173,7 @@ impl CandidateService {
                 policy: epochs.policy.get(),
                 subscription,
             },
+            source: call.source,
         };
         match inner
             .storage

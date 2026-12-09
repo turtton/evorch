@@ -334,6 +334,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "the unattended room of leads in a project; a deleted thread must not reset it",
     ),
+    (
+        "discord_candidate_sources",
+        Keep,
+        "where the intake was shown the candidate's message (a call, a position, an opaque reference), no text; removed when the candidate is retired, otherwise kept with it (ADR 0049 §7.8)",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",

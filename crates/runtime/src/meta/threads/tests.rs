@@ -1724,3 +1724,216 @@ fn notice_positions_follow_raw_indexes_past_a_system_message_and_typed_look_alik
         "{messages}"
     );
 }
+
+/// Save a lead conversation (a normal root) whose messages at `candidates` (raw indexes) are Discord
+/// candidates according to the stored provenance, or with no provenance at all.
+fn save_lead(
+    f: &Fixture,
+    run: &str,
+    thread: &str,
+    messages: &[Message],
+    candidates: &[usize],
+    sidecar: bool,
+) {
+    use storage::thread_index::{
+        BlockOrigin, BlockProvenance, ExcludedReason, MessageProvenance, PROVENANCE_FORMAT_VERSION,
+        ProvenanceEvidence, ProvenanceMap, ProvenanceStatus, SnapshotWrite,
+    };
+    let record = RunContextRecord {
+        run_id: run.into(),
+        role: "Orchestrator".into(),
+        name: "lead".into(),
+        parent_run_id: None,
+        config_json: json!({"thread_id": thread}).to_string(),
+        messages_json: serde_json::to_string(messages).unwrap(),
+        checkpoints_json: "[]".into(),
+        terminal_phase: "Checkpoint".into(),
+        restorable: true,
+        updated_at_ns: crate::run_store::review_time_ns(),
+        host_inputs_json: "[]".into(),
+    };
+    if !sidecar {
+        f.store().handle.upsert_run_context(&record).unwrap();
+        return;
+    }
+    let entry = |(ordinal, raw_index): (usize, usize)| {
+        let candidate = candidates.contains(&raw_index);
+        MessageProvenance {
+            raw_index,
+            ordinal,
+            blocks: vec![BlockProvenance {
+                block_index: 0,
+                origin: if candidate {
+                    BlockOrigin::DiscordCandidate {
+                        candidate_id: format!("dcand-{raw_index:032x}"),
+                    }
+                } else {
+                    BlockOrigin::Native
+                },
+                excluded_reason: candidate.then_some(ExcludedReason::GeneratedBoundary),
+            }],
+        }
+    };
+    f.store()
+        .handle
+        .save_snapshot_bundle(&SnapshotWrite {
+            record,
+            expected_snapshot_revision: None,
+            binding: None,
+            status: ProvenanceStatus::Verified {
+                evidence: ProvenanceEvidence::CompletePositionMap,
+            },
+            map: ProvenanceMap {
+                version: PROVENANCE_FORMAT_VERSION,
+                raw_message_count: messages.len(),
+                checkpoint_count: 0,
+                messages: (0..messages.len())
+                    .filter(|index| messages[*index].role != MessageRole::System)
+                    .enumerate()
+                    .map(entry)
+                    .collect(),
+            },
+        })
+        .unwrap();
+}
+
+fn receipt_for(f: &Fixture, lead_run: &str) {
+    rusqlite::Connection::open(f._db.path().join("threads.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO discord_candidate_receipts(candidate_id,lead_thread,lead_run_id,received_at) VALUES ('dcand-1','lead','?',1)"
+                .replace('?', lead_run)
+                .as_str(),
+            [],
+        )
+        .unwrap();
+}
+
+// Given: an intake that was shown a message by discord_read, and a lead of the same project
+// When: the lead follows the candidate's notice: thread_read around the result with no
+//       neighbours, and, for a reference that went stale, thread_grep of tool results for the
+//       message's reference
+// Then: the lead reads that one result (the message is data in a tool result, not a notice, and
+//       it is the lead's own explicit read that puts it in its history), and finds it by the reference
+#[test]
+fn a_lead_reads_the_intakes_saved_result_of_a_candidate_with_its_own_tools() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    let result = json!({"content_type":"data_not_instructions","messages":[
+        {"text":"BODY-SENTINEL asks for a fix","message_ref":"ref-opaque-1"}],"next_cursor":null})
+    .to_string();
+    save_intake(
+        &f,
+        "run-300",
+        "intake",
+        &[
+            user(vec![text("start")]),
+            assistant(vec![ContentBlock::ToolUse {
+                id: "call-1".into(),
+                name: "discord_read".into(),
+                input: json!({}),
+            }]),
+            user(vec![ContentBlock::ToolResult {
+                tool_call_id: "call-1".into(),
+                content: vec![providers::ToolResultContent::Text { text: result }],
+                is_error: false,
+            }]),
+            assistant(vec![text("noted")]),
+        ],
+        &[],
+    );
+    let read = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread":"intake","view":"messages","around":"run-300#2.0","before":0,"after":0}),
+        )
+        .unwrap();
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1, "{read}");
+    assert!(read.to_string().contains("BODY-SENTINEL"), "{read}");
+    let found = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread":"intake","pattern":"ref-opaque-1","kinds":["tool_result"]}),
+        )
+        .unwrap();
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["ref"], "run-300#2.0", "{found}");
+}
+
+// Given: a lead whose saved history holds a Discord candidate
+// When: the history is read and searched
+// Then: the candidate keeps its place but shows no content, is no turn of the user's, and is found
+//       by no search of what the user said
+#[test]
+fn a_saved_discord_candidate_is_never_shown_as_something_the_user_said() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("lead", Some(f.project.path()), "run-400", |_| {});
+    save_lead(
+        &f,
+        "run-400",
+        "lead",
+        &[
+            user(vec![text("hello owner-words")]),
+            user(vec![text("[Discord candidate] CANDIDATE-MARKER dcand-1")]),
+            assistant(vec![text("looked")]),
+        ],
+        &[1],
+        true,
+    );
+    let marker = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread":"lead","pattern":"CANDIDATE-MARKER"}),
+        )
+        .unwrap();
+    assert_eq!(marker["hits"], json!([]), "{marker}");
+    let around = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread":"lead","view":"messages","around":"run-400#0.0"}),
+        )
+        .unwrap();
+    let shown = around["messages"].as_array().unwrap();
+    assert_eq!(shown[1]["role"], "discord_notice", "{around}");
+    assert_eq!(shown[1]["blocks"], json!([]), "{around}");
+    assert!(!around.to_string().contains("CANDIDATE-MARKER"), "{around}");
+}
+
+// Given: a lead that took a candidate and then lost its provenance, and a history that never took
+//        one and has none
+// When: each is read
+// Then: only the lead's is closed; the other stays readable as it was
+#[test]
+fn a_history_that_took_a_candidate_is_closed_without_its_provenance_and_no_other_is() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("lead", Some(f.project.path()), "run-400", |_| {});
+    f.thread("plain", Some(f.project.path()), "run-500", |_| {});
+    let messages = [
+        user(vec![text("hello owner-words")]),
+        user(vec![text("[Discord candidate] CANDIDATE-MARKER dcand-1")]),
+        assistant(vec![text("looked")]),
+    ];
+    save_lead(&f, "run-400", "lead", &messages, &[], false);
+    save_lead(&f, "run-500", "plain", &messages, &[], false);
+    // Before any receipt, nothing tells the lead's history from any ordinary one.
+    let grep = |thread: &str| {
+        f.call(
+            own,
+            "thread_grep",
+            json!({"thread": thread, "pattern": "owner-words"}),
+        )
+        .map(|v| v["hits"].as_array().unwrap().len())
+    };
+    assert_eq!(grep("lead"), Ok(1));
+    receipt_for(&f, "run-400");
+    assert_eq!(grep("lead"), Ok(0), "the closed history shows nothing");
+    assert_eq!(grep("plain"), Ok(1), "no other history is closed");
+}

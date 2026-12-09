@@ -3,6 +3,8 @@
 #![cfg(target_os = "linux")]
 #[path = "claude_agent_sdk_support/boundary.rs"]
 mod boundary;
+#[path = "claude_agent_sdk_support/boundary_candidate.rs"]
+mod boundary_candidate;
 #[path = "claude_agent_sdk_support/boundary_host.rs"]
 mod boundary_host;
 #[path = "claude_agent_sdk_support/boundary_member.rs"]
@@ -1498,4 +1500,9 @@ async fn host_role_chain_transition_after_a_429_on_the_results_step_of_a_summari
  {
     boundary_member_summary::product_member_summary_after_429_on_the_results_step_of_a_summarized_session()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discord_candidate_for_a_waiting_lead_is_one_tail_append_and_the_next_turn_reuses_it() {
+    boundary_candidate::candidate_for_a_waiting_lead().await;
 }
