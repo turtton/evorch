@@ -808,7 +808,15 @@ fn descends_from(cache: &Cache, run: &RunSummary, root: &RunId) -> bool {
 const CONTEXT_ICON_MIN_WIDTH: f32 = 280.0;
 
 /// What `Send queued sooner` does: its hover and its accessible description.
-const SEND_SOONER_ABOUT: &str = "Delivers queued messages at the next model request instead of when the agent stops. Doesn't interrupt the current reply.";
+pub(super) const SEND_SOONER_ABOUT: &str = "Delivers queued messages at the next model request instead of when the agent stops. Doesn't interrupt the current reply.";
+
+fn send_queued_sooner(thread: &ThreadId) -> Effect {
+    Effect::send(command(Command::Conversation(
+        ConversationCommand::DeliverFollowUpsNextTurn(ThreadTarget {
+            thread: thread.clone(),
+        }),
+    )))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn header(
@@ -856,11 +864,7 @@ fn header(
                             node.set_description(SEND_SOONER_ABOUT);
                         });
                         if sooner.on_hover_text(SEND_SOONER_ABOUT).clicked() {
-                            effects.push(Effect::send(command(Command::Conversation(
-                                ConversationCommand::DeliverFollowUpsNextTurn(ThreadTarget {
-                                    thread: thread.clone(),
-                                }),
-                            ))));
+                            effects.push(send_queued_sooner(thread));
                             ui.close();
                         }
                     });
