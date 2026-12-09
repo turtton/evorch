@@ -56,7 +56,7 @@ impl AgentRuntime {
     ) -> Result<bool, storage::StorageError> {
         let run = run_id.to_string();
         if descriptor.recovery_waits.is_empty()
-            || !self.lane_wake_destination_current(run_id, scope, store, descriptor)?
+            || !self.lane_wake_destination_current(run_id, scope, store, descriptor, false)?
         {
             return Ok(false);
         }
@@ -81,13 +81,16 @@ impl AgentRuntime {
     }
 
     /// The wake's destination is this lane's current root: the same run, thread, managed
-    /// lane and generation, and not stopped by the operator.
+    /// lane and generation, and not stopped by the operator. `managed_only` additionally
+    /// requires a lane a lead still manages and leaves out the reminder thread without a
+    /// lane row, which only the saved-wait classification serves.
     fn lane_wake_destination_current(
         &self,
         run_id: RunId,
         scope: &crate::lane_delivery::LaneWakeScope,
         store: &crate::RunStore,
         descriptor: &RunRestoreDescriptor,
+        managed_only: bool,
     ) -> Result<bool, storage::StorageError> {
         let run = run_id.to_string();
         if scope.owner.root_run_id != run
@@ -100,9 +103,11 @@ impl AgentRuntime {
                 lane.root_run_id.as_deref() == Some(run.as_str())
                     && lane.generation == scope.owner.generation
                     && !lane.is_operator_stopped()
+                    && (!managed_only || lane.policy.is_managed())
             }
             None => {
-                scope.reminder
+                !managed_only
+                    && scope.reminder
                     && scope.owner.generation == 0
                     && self.current_thread_root(&scope.thread) == Some(run_id)
             }
@@ -144,7 +149,7 @@ impl AgentRuntime {
             return ordinary();
         };
         if !matches!(
-            self.lane_wake_destination_current(run_id, &scope, store, descriptor),
+            self.lane_wake_destination_current(run_id, &scope, store, descriptor, true),
             Ok(true)
         ) || !self.shared.quiesce.running()
             || self.require_manual_resume_open().is_err()

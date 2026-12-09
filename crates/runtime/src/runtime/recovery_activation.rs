@@ -53,6 +53,34 @@ impl AgentRuntime {
     }
 }
 
+#[cfg(test)]
+impl AgentRuntime {
+    /// Mark `run` as held by a paused recovery component, as an activation that lost its
+    /// acknowledgement leaves it, without the component itself.
+    pub(crate) fn pause_recovery_for_test(
+        &self,
+        run: RunId,
+        claim_id: &str,
+        old_incarnation: &str,
+        startup: Arc<storage::RecoveryStartupComplete>,
+        ownership_root: std::path::PathBuf,
+    ) {
+        self.shared
+            .spawn_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(run)
+            .or_default()
+            .paused_recovery = Some(PausedRecoveryIndex {
+            claim_id: claim_id.into(),
+            old_incarnation: old_incarnation.into(),
+            stop_config: None,
+            startup,
+            ownership_root,
+        });
+    }
+}
+
 struct RecoverySource {
     record: RunRecoveryRecord,
     intent: ResumeIntent,

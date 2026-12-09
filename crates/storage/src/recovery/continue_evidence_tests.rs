@@ -158,3 +158,24 @@ fn an_unreadable_claim_row_of_the_run_is_an_error_and_another_runs_does_not_reac
         "the run's own unreadable row is never read as no match"
     );
 }
+
+/// The claim reader refuses a member whose reserved revision is not a number, so the
+/// evidence of that run does too, whatever its incarnation columns say.
+#[test]
+fn a_reserved_revision_that_is_not_a_number_is_an_error_of_that_run_alone() {
+    let db = database();
+    claim(&db, "c1-good", "activated", RUN, "x", INCARNATION);
+    claim(&db, "c2-other", "activated", "run-b", "x", "inc-b");
+    db.conn
+        .execute(
+            "UPDATE recovery_claim_members SET reserved_revision=X'0102' WHERE claim_id='c2-other'",
+            [],
+        )
+        .unwrap();
+    assert!(db.recovery_continue_evidence("run-b").is_err());
+    assert_eq!(
+        states(&db, RUN),
+        [("c1-good".to_owned(), "activated")],
+        "another run's bad row does not stop this run"
+    );
+}

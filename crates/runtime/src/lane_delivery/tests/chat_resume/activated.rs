@@ -10,6 +10,12 @@ use storage::lane_control::{LaneAttentionFilter, LaneAttentionKind};
 /// Report `reason_code` and failure class of the refusal under test (issue #1572).
 const ACTIVATED_CLAIM: &str = "activated_claim_requires_chat_resume";
 
+#[derive(Default)]
+struct Observed {
+    warnings: Vec<event_bus::DiagnosticEvent>,
+    tool_starts: usize,
+}
+
 impl Scenario {
     /// The lane root's resumable intent, and an `Activated` claim naming its incarnation as
     /// the claim's new one: the state a cold restart's activation leaves behind.
@@ -87,17 +93,30 @@ impl Scenario {
             [],
         )
     }
-    /// Warnings of the refusal since the last call.
+    /// Warnings of the refusal and tool dispatches since the last call.
+    fn observed(&mut self) -> Observed {
+        let mut seen = Observed::default();
+        for event in self.f.events.drain_pending_snapshot() {
+            match event.kind {
+                event_bus::EventKind::Diagnostic(d) if d.code == WARNING => seen.warnings.push(d),
+                event_bus::EventKind::Tool(event_bus::event::ToolEvent::ToolStarted { .. }) => {
+                    seen.tool_starts += 1;
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
     fn refusal_warnings(&mut self) -> Vec<event_bus::DiagnosticEvent> {
+        self.observed().warnings
+    }
+    /// Provider admissions the model has been asked for; the model must be told to require
+    /// them first.
+    fn admissions(&self) -> usize {
         self.f
-            .events
-            .drain_pending_snapshot()
-            .into_iter()
-            .filter_map(|event| match event.kind {
-                event_bus::EventKind::Diagnostic(d) if d.code == WARNING => Some(d),
-                _ => None,
-            })
-            .collect()
+            .model
+            .admits
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     fn marks(&self) -> i64 {
         self.query(
@@ -602,16 +621,20 @@ impl Scenario {
     /// One more claim naming the root's current incarnation: `new` for an activated one,
     /// `old` for a prepared or released one. Claim IDs sort in the order they are added.
     fn add_claim(&self, id: &str, state: &str) {
-        let run = self.lane.root_run_id.to_string();
         let incarnation: String = self.query_text(
             "SELECT incarnation FROM resume_intents WHERE run_id=?1",
-            &run,
+            &self.lane.root_run_id.to_string(),
         );
         let (old, new) = if state == "activated" {
             ("earlier", incarnation.as_str())
         } else {
             (incarnation.as_str(), "next")
         };
+        self.add_claim_with(id, state, old, new);
+    }
+    /// A claim member with these incarnations, whatever the root's current one is.
+    fn add_claim_with(&self, id: &str, state: &str, old: &str, new: &str) {
+        let run = self.lane.root_run_id.to_string();
         self.f.sql(&format!(
             "INSERT INTO recovery_manifests VALUES('m-{id}',2,1,0,1,0,'[]'); INSERT INTO recovery_claims(claim_id,manifest_id,state) VALUES('{id}','m-{id}','{state}'); INSERT INTO recovery_claim_members VALUES('{id}','{run}','{old}',0,'{new}');"
         ));
@@ -649,19 +672,34 @@ impl Scenario {
 async fn the_refusal_runs_nothing_and_leaves_the_claim_the_intent_and_the_history_as_found() {
     MANUAL_SOURCES
         .scope((), async {
-            let s = Scenario::new().await;
+            let mut s = Scenario::new().await;
+            s.f.model
+                .admission_required
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             s.activate_claim_with(true);
             let before = s.recovery_state();
             assert!(before.1.contains("lost-call"));
             let requests = s.provider_requests();
             let receipts = s.lane_receipts();
             let all_receipts = s.query("SELECT count(*) FROM host_input_receipts", []);
+            let admissions = s.admissions();
+            let _ = s.observed();
             for _ in 0..3 {
                 assert_eq!(
                     s.drive().await,
                     LaneDeliveryOutcome::Nacked(LaneDeliveryNack::ActivatedClaimRequiresChatResume)
                 );
             }
+            let seen = s.observed();
+            assert_eq!(
+                seen.tool_starts, 0,
+                "no tool is dispatched, replayed or not"
+            );
+            assert_eq!(
+                s.admissions(),
+                admissions,
+                "no provider admission is asked for"
+            );
             assert_eq!(s.recovery_state(), before);
             assert_eq!(s.record(), s.saved);
             assert_eq!(s.provider_requests(), requests);
@@ -685,12 +723,15 @@ async fn the_claim_table_decides_the_guided_refusal_and_the_explicit_continue() 
         .scope((), async {
             // (claims in claim order, the automatic wake is the guided refusal,
             //  the explicit Continue passes the claim gate)
-            let table: [(&[&str], bool, bool); 8] = [
+            let table: [(&[&str], bool, bool); 11] = [
                 (&["activated"], true, true),
                 (&["activated", "released"], true, true),
                 (&["released", "activated"], true, true),
                 (&["released"], false, true),
+                (&["released", "released"], false, true),
                 (&["prepared"], false, false),
+                (&["prepared", "activated"], false, false),
+                (&["prepared", "released"], false, false),
                 (&["activated", "prepared"], false, true),
                 (&["released", "prepared"], false, true),
                 (&["activated", "activated"], false, true),
@@ -698,12 +739,17 @@ async fn the_claim_table_decides_the_guided_refusal_and_the_explicit_continue() 
             for (claims, guided, explicit_passes) in table {
                 let case = format!("{claims:?}");
                 let mut s = Scenario::new().await;
+                s.f.model
+                    .admission_required
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 s.activate_claim();
                 // The fixture's own activated claim is replaced by this case's claims.
                 s.f.sql("DELETE FROM recovery_claims WHERE claim_id='activated-claim'");
                 for (n, state) in claims.iter().enumerate() {
                     s.add_claim(&format!("c{n}"), state);
                 }
+                let admissions = s.admissions();
+                let _ = s.observed();
                 let nack = s.drive().await;
                 if guided {
                     assert_eq!(
@@ -728,8 +774,11 @@ async fn the_claim_table_decides_the_guided_refusal_and_the_explicit_continue() 
                         "{case}: retried as ordinary"
                     );
                     assert!(s.activated_reports().is_empty(), "{case}");
-                    assert_eq!(s.refusal_warnings().len(), 0, "{case}");
                 }
+                let seen = s.observed();
+                assert_eq!(seen.warnings.len(), usize::from(guided), "{case}");
+                assert_eq!(seen.tool_starts, 0, "{case}: no tool is dispatched");
+                assert_eq!(s.admissions(), admissions, "{case}: no admission");
                 assert_eq!(s.record(), s.saved, "{case}: nothing was written");
                 let _ = s.f.events.drain_pending_snapshot();
                 let resumed =
@@ -833,6 +882,606 @@ async fn a_failed_condition_keeps_the_ordinary_failure_and_another_runs_claim_do
             assert_eq!(reason_kind(&failures[0]), "corrupt_resume_intent_inspect");
             assert!(failures[0].contains(&s.lane.root_run_id.to_string()));
             assert!(s.activated_reports().is_empty());
+        })
+        .await;
+}
+
+impl Scenario {
+    async fn try_drive(&self) -> Option<LaneDeliveryOutcome> {
+        self.f
+            .runtime
+            .drive_lane_deliveries(&self.lane.thread_id)
+            .await
+            .ok()
+    }
+    /// Rewrite the root's saved snapshot (record and its restore descriptor) as saved.
+    fn mutate_record(
+        &self,
+        change: impl FnOnce(&mut storage::RunContextRecord, &mut crate::restore::RunRestoreDescriptor),
+    ) {
+        let mut record = self.record();
+        let mut descriptor: crate::restore::RunRestoreDescriptor =
+            serde_json::from_str(&record.config_json).unwrap();
+        change(&mut record, &mut descriptor);
+        record.config_json = serde_json::to_string(&descriptor).unwrap();
+        self.f.storage.handle().upsert_run_context(&record).unwrap();
+    }
+    fn root_incarnation(&self) -> String {
+        self.query_text(
+            "SELECT incarnation FROM resume_intents WHERE run_id=?1",
+            &self.lane.root_run_id.to_string(),
+        )
+    }
+    /// The lane's report as a freshly opened database shows it.
+    fn reopened_report(&self) -> Option<event_bus::LaneReport> {
+        storage::Database::open(&self.f.config)
+            .unwrap()
+            .lane_current_report(&self.lane.lane_id)
+            .unwrap()
+    }
+}
+
+fn without_the_wait_call(
+    record: &mut storage::RunContextRecord,
+    _: &mut crate::restore::RunRestoreDescriptor,
+) {
+    let mut messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    messages.pop();
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+}
+fn without_waits(
+    record: &mut storage::RunContextRecord,
+    descriptor: &mut crate::restore::RunRestoreDescriptor,
+) {
+    without_the_wait_call(record, descriptor);
+    descriptor.recovery_waits.clear();
+    descriptor.recovery_boundary = None;
+}
+const NOT_MESSAGES: &str = r#"[{"role":"nobody"}]"#;
+
+/// An automatic wake is the guided refusal only when the explicit Resume's own conversion of
+/// the history succeeds; whatever it cannot convert stays the ordinary failure, with its
+/// three tries, no notice and no new warning. The explicit Resume agrees in every case.
+#[tokio::test]
+async fn a_history_the_explicit_resume_cannot_convert_is_never_the_guided_refusal() {
+    MANUAL_SOURCES
+        .scope((), async {
+            type Break =
+                fn(&mut storage::RunContextRecord, &mut crate::restore::RunRestoreDescriptor);
+            let cases: [(&str, bool, Break); 6] = [
+                (
+                    "control: a conversation without a wait",
+                    true,
+                    without_waits,
+                ),
+                (
+                    "a wait whose call is gone from the history",
+                    false,
+                    without_the_wait_call,
+                ),
+                (
+                    "a wait boundary beside an interrupted call",
+                    false,
+                    |_, d| {
+                        d.interrupted_tool_calls = vec![crate::restore::InterruptedToolCall {
+                            call_id: "lost".into(),
+                            tool_name: "shell".into(),
+                            result_observed: false,
+                            may_have_side_effects: true,
+                        }];
+                    },
+                ),
+                (
+                    "messages that are not messages, under a wait",
+                    false,
+                    |r, _| {
+                        r.messages_json = NOT_MESSAGES.into();
+                    },
+                ),
+                (
+                    "messages that are not messages, without a wait",
+                    false,
+                    |r, d| {
+                        without_waits(r, d);
+                        r.messages_json = NOT_MESSAGES.into();
+                    },
+                ),
+                ("a category its role does not own", false, |_, d| {
+                    d.category = Some("no-such-category".into());
+                }),
+            ];
+            for (case, guided, change) in cases {
+                let mut s = Scenario::new().await;
+                s.mutate_record(change);
+                s.activate_claim();
+                let _ = s.observed();
+                for round in 0..3 {
+                    assert_eq!(
+                        s.drive().await,
+                        LaneDeliveryOutcome::Nacked(if guided {
+                            LaneDeliveryNack::ActivatedClaimRequiresChatResume
+                        } else {
+                            LaneDeliveryNack::RestoreFailed
+                        }),
+                        "{case}: round {round}"
+                    );
+                }
+                let seen = s.observed();
+                assert_eq!(seen.warnings.len(), usize::from(guided), "{case}");
+                assert_eq!(s.activated_reports().len(), usize::from(guided), "{case}");
+                let failures = s.logs.wake_failures();
+                if guided {
+                    assert_eq!(s.episode().unwrap().attempts, 1, "{case}");
+                    assert_eq!(failures.len(), 1, "{case}: {failures:?}");
+                } else if let Some(episode) = s.episode() {
+                    assert_eq!(episode.attempts, 3, "{case}");
+                    assert_eq!(failures.len(), 3, "{case}: {failures:?}");
+                }
+                assert!(
+                    failures
+                        .iter()
+                        .all(|line| line.contains(&s.lane.root_run_id.to_string())),
+                    "{case}: the failures name the run"
+                );
+                let resumed =
+                    s.f.runtime
+                        .resume_chat(s.lane.root_run_id, s.authority.clone());
+                assert_eq!(resumed.is_ok(), guided, "{case}: {resumed:?}");
+            }
+        })
+        .await;
+}
+
+/// Every gate of the explicit Resume that is not open keeps the automatic wake from being the
+/// guided refusal, and the control with every gate open is.
+#[tokio::test]
+async fn a_gate_that_is_not_open_is_never_the_guided_refusal() {
+    use crate::lane_management::*;
+    MANUAL_SOURCES
+        .scope((), async {
+            let cases = [
+                "control",
+                "restart quiesce closes manual resume",
+                "paused recovery component",
+                "another generation",
+                "the lane's root is another run",
+                "detached lane",
+                "stopped lane",
+            ];
+            for case in cases {
+                let mut s = Scenario::new().await;
+                s.activate_claim();
+                let root = s.lane.root_run_id;
+                let mut keep: Vec<Box<dyn std::any::Any>> = Vec::new();
+                match case {
+                    "restart quiesce closes manual resume" => {
+                        keep.push(Box::new(s.f.runtime.begin_restart_quiesce().unwrap()));
+                    }
+                    "paused recovery component" => {
+                        let ownership = s.f._dir.path().join("ownership");
+                        let leases = storage::shared_with_wait(
+                            &s.f.config.db_path,
+                            &ownership,
+                            std::time::Duration::ZERO,
+                        )
+                        .unwrap();
+                        let startup = Arc::new(
+                            leases
+                                .recovery_startup_complete(&s.f.config.db_path, &ownership)
+                                .unwrap(),
+                        );
+                        let incarnation = s.root_incarnation();
+                        s.f.runtime.pause_recovery_for_test(
+                            root,
+                            "activated-claim",
+                            &incarnation,
+                            startup,
+                            ownership,
+                        );
+                        keep.push(Box::new(leases));
+                    }
+                    "another generation" => {
+                        let host = Arc::new(ChatHost {
+                            targets: Mutex::new(HashMap::from([
+                                (
+                                    "delivery-lead".into(),
+                                    LaneDeliveryTarget {
+                                        root_run_id: s.lead,
+                                        generation: 1,
+                                        authority: s.authority.clone(),
+                                    },
+                                ),
+                                (
+                                    s.lane.thread_id.clone(),
+                                    LaneDeliveryTarget {
+                                        root_run_id: root,
+                                        generation: 2,
+                                        authority: s.authority.clone(),
+                                    },
+                                ),
+                            ])),
+                        });
+                        *s.f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host);
+                    }
+                    "the lane's root is another run" => {
+                        s.f.sql(&format!(
+                            "UPDATE lanes SET root_run_id='{}' WHERE lane_id='{}'",
+                            s.lead, s.lane.lane_id
+                        ));
+                    }
+                    "detached lane" => {
+                        let revision =
+                            s.f.storage
+                                .handle()
+                                .lane(&s.lane.lane_id)
+                                .unwrap()
+                                .unwrap()
+                                .management_revision;
+                        s.f.runtime
+                            .detach_lane(
+                                LaneManagementContext::User(LaneHumanContext),
+                                LaneManagementRequest {
+                                    operation_id: "detach-gate".into(),
+                                    lane_id: s.lane.lane_id.clone(),
+                                    expected_management_revision: revision,
+                                    action: LaneManagementAction::Detach,
+                                },
+                            )
+                            .unwrap();
+                    }
+                    "stopped lane" => {
+                        s.f.runtime.stop(root, crate::StopScope::SelfOnly).unwrap();
+                    }
+                    _ => {}
+                }
+                let _ = s.observed();
+                let outcome = s.try_drive().await;
+                let seen = s.observed();
+                let guided = outcome
+                    == Some(LaneDeliveryOutcome::Nacked(
+                        LaneDeliveryNack::ActivatedClaimRequiresChatResume,
+                    ));
+                assert_eq!(guided, case == "control", "{case}: {outcome:?}");
+                assert_eq!(seen.warnings.len(), usize::from(guided), "{case}");
+                assert_eq!(s.activated_reports().len(), usize::from(guided), "{case}");
+                drop(keep);
+            }
+        })
+        .await;
+}
+
+/// Without a claim naming the run's current execution there is no refusal to guide: the
+/// wake is the saved-wait classification it always was, and the explicit Resume is open.
+#[tokio::test]
+async fn no_claim_or_a_claim_of_another_incarnation_leaves_the_saved_wait_classification() {
+    MANUAL_SOURCES
+        .scope((), async {
+            for other in [false, true] {
+                let mut s = Scenario::new().await;
+                if other {
+                    s.add_claim_with("c-other", "activated", "earlier", "another-incarnation");
+                    s.add_claim_with("c-released", "released", "another-incarnation", "next");
+                }
+                let _ = s.observed();
+                assert_eq!(
+                    s.drive().await,
+                    LaneDeliveryOutcome::Nacked(LaneDeliveryNack::ChatResumeRequired),
+                    "other={other}"
+                );
+                assert_eq!(s.observed().warnings.len(), 0);
+                assert!(s.activated_reports().is_empty());
+                assert_eq!(s.chat_resume_reports().len(), 1);
+                assert_eq!(s.episode().unwrap().attempts, 1);
+                s.f.runtime
+                    .resume_chat(s.lane.root_run_id, s.authority.clone())
+                    .unwrap();
+            }
+        })
+        .await;
+}
+
+/// The notice is used up by the commit of the chat's explicit continuation, which is neither
+/// reached by a continuation that fails before its bind (or rolls it back), nor undone or
+/// held back by a provider admission that has not finished. A fresh database shows the same.
+#[tokio::test]
+async fn the_notice_is_used_up_at_the_bind_commit_not_before_it_and_not_after_admission() {
+    use crate::runtime::HookPoint;
+    MANUAL_SOURCES
+        .scope((), async {
+            // Registered and admitted, but not bound: the hook reads it from a second
+            // connection, on the resuming thread, between the registration and the bind.
+            let mut s = Scenario::new().await;
+            s.activate_claim();
+            assert!(matches!(s.drive().await, LaneDeliveryOutcome::Nacked(_)));
+            let notice = s.list_report().expect("the notice");
+            let old = s.f.runtime.execution_snapshot(s.lane.root_run_id).unwrap();
+            let (config, lane_id) = (s.f.config.clone(), s.lane.lane_id.clone());
+            let seen_before_bind = Arc::new(AtomicBool::new(false));
+            let flag = seen_before_bind.clone();
+            let expected = notice.report_seq;
+            s.f.runtime
+                .on_execution(HookPoint::ResumeRegistered, &old, move || {
+                    let db = storage::Database::open(&config).unwrap();
+                    let shown = db.lane_current_report(&lane_id).unwrap().expect("still shown");
+                    assert_eq!(shown.report_seq, expected);
+                    let marks: i64 = rusqlite::Connection::open(&config.db_path)
+                        .unwrap()
+                        .query_row(
+                            "SELECT COALESCE(SUM(notice_consumed),0) FROM lane_recovery_episodes",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(marks, 0, "nothing is bound before the registration returns");
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            let _ = s.f.events.drain_pending_snapshot();
+            s.f.runtime
+                .resume_chat(s.lane.root_run_id, s.authority.clone())
+                .unwrap();
+            assert!(seen_before_bind.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(s.marks(), 1);
+            assert!(s.reopened_report().is_none());
+            s.f.phase(s.lane.root_run_id, AgentRunPhase::Waiting).await;
+
+            // A bind that fails and rolls back uses nothing up, and the same notice can still
+            // be used up by the next continuation.
+            let mut s = Scenario::new().await;
+            s.activate_claim();
+            assert!(matches!(s.drive().await, LaneDeliveryOutcome::Nacked(_)));
+            let notice = s.list_report().expect("the notice");
+            let epoch = s
+                .f
+                .storage
+                .handle()
+                .lane_delivery_destination(s.lane.thread_id.clone())
+                .unwrap()
+                .unwrap()
+                .epoch;
+            s.f.sql("CREATE TRIGGER inject_consume_failure BEFORE UPDATE OF notice_consumed ON lane_recovery_episodes BEGIN SELECT RAISE(ABORT,'injected consume failure'); END;");
+            let _ = s.f.events.drain_pending_snapshot();
+            assert!(
+                s.f.runtime
+                    .resume_chat(s.lane.root_run_id, s.authority.clone())
+                    .is_err()
+            );
+            assert_eq!(s.marks(), 0);
+            assert_eq!(s.reopened_report().unwrap().report_seq, notice.report_seq);
+            assert_eq!(
+                s.f.storage
+                    .handle()
+                    .lane_delivery_destination(s.lane.thread_id.clone())
+                    .unwrap()
+                    .unwrap()
+                    .epoch,
+                epoch,
+                "the failed bind changed nothing of the destination"
+            );
+            s.f.sql("DROP TRIGGER inject_consume_failure;");
+            s.f.runtime
+                .continue_goal(s.lane.root_run_id, "carry on".into(), s.authority.clone())
+                .unwrap();
+            assert_eq!(s.marks(), 1);
+            assert!(s.reopened_report().is_none());
+
+            // Committed with the provider admission still unresolved: used up now; the
+            // admission's own outcome later (here a refusal) neither brings the notice back
+            // nor is hidden by it.
+            let mut s = Scenario::new().await;
+            s.activate_claim();
+            assert!(matches!(s.drive().await, LaneDeliveryOutcome::Nacked(_)));
+            let history = s.reports().len();
+            let (release, held) = tokio::sync::oneshot::channel();
+            s.f.model
+                .admission_required
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            s.f.model
+                .fail_admission_next
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *s.f.model.hold_admission.lock().unwrap() = Some(held);
+            let _ = s.f.events.drain_pending_snapshot();
+            s.f.runtime
+                .resume_chat(s.lane.root_run_id, s.authority.clone())
+                .unwrap();
+            assert!(
+                s.f.runtime
+                    .admission_snapshot(s.lane.root_run_id)
+                    .is_some_and(|admission| admission.result.is_none()),
+                "the admission has not finished"
+            );
+            assert_eq!(s.marks(), 1);
+            assert!(s.reopened_report().is_none());
+            release.send(()).unwrap();
+            assert!(
+                s.f.runtime.wait(s.lane.root_run_id).await.is_err(),
+                "the admission's own refusal ends the run"
+            );
+            assert_eq!(s.marks(), 1, "the refusal does not bring the notice back");
+            assert!(s.reopened_report().is_none());
+            assert_eq!(s.reports().len(), history, "the refusal is the run's error, not a report");
+            assert_eq!(s.activated_reports().len(), 1, "and the notice is history");
+        })
+        .await;
+}
+
+impl Scenario {
+    /// A new runtime over the same database, as after a restart: none of the first one's
+    /// memory is kept, and only the lane's own thread is resolvable.
+    fn reopened_runtime(&self) -> (crate::AgentRuntime, event_bus::EventReceiver) {
+        let bus = Arc::new(EventBus::new(16384));
+        let events = bus.subscribe();
+        let runtime = crate::AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            self.f.model.clone(),
+        )
+        .with_run_store(crate::RunStore::open(&self.f.config, self.f.storage.handle()).unwrap());
+        let host = Arc::new(ChatHost {
+            targets: Mutex::new(HashMap::from([(
+                self.lane.thread_id.clone(),
+                LaneDeliveryTarget {
+                    root_run_id: self.lane.root_run_id,
+                    generation: 1,
+                    authority: self.authority.clone(),
+                },
+            )])),
+        });
+        *runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host);
+        (runtime, events)
+    }
+}
+
+/// A refusal that was suppressed stays one wake, one attempt, one report, one lead notice and
+/// one warning in a runtime opened over the same database, and an input the lane root already
+/// received is acknowledged without waking the root at all. Both for a saved wait and for an
+/// activated claim.
+#[tokio::test]
+async fn a_reopened_runtime_and_an_already_received_input_add_nothing_for_either_cause() {
+    MANUAL_SOURCES
+        .scope((), async {
+            for activated in [false, true] {
+                let cause = if activated { "activated claim" } else { "saved wait" };
+                let expected = if activated {
+                    LaneDeliveryNack::ActivatedClaimRequiresChatResume
+                } else {
+                    LaneDeliveryNack::ChatResumeRequired
+                };
+                let mut s = Scenario::new().await;
+                if activated {
+                    s.activate_claim();
+                }
+                let _ = s.observed();
+                assert_eq!(s.drive().await, LaneDeliveryOutcome::Nacked(expected), "{cause}");
+                assert_eq!(s.observed().warnings.len(), usize::from(activated), "{cause}");
+                let counts = |s: &Scenario| {
+                    (
+                        s.reports().len(),
+                        s.lead_notices(),
+                        s.logs.wake_failures().len(),
+                        s.episode().map(|e| e.attempts),
+                        s.provider_requests(),
+                        s.lane_receipts(),
+                    )
+                };
+                let once = counts(&s);
+                assert_eq!((once.2, once.3), (1, Some(1)), "{cause}");
+
+                // A runtime opened over the same database: still suppressed, nothing added.
+                let (runtime, mut events) = s.reopened_runtime();
+                for round in 0..3 {
+                    assert_eq!(
+                        runtime
+                            .drive_lane_deliveries(&s.lane.thread_id)
+                            .await
+                            .unwrap(),
+                        LaneDeliveryOutcome::Nacked(expected),
+                        "{cause}: round {round}"
+                    );
+                }
+                assert_eq!(counts(&s), once, "{cause}: reopened");
+                assert!(
+                    events.drain_pending_snapshot().into_iter().all(|event| !matches!(
+                        event.kind,
+                        event_bus::EventKind::Diagnostic(d)
+                            if d.code == WARNING
+                                || d.code == event_bus::event::diagnostic_codes::LANE_RESTORE_RETRY_SUPPRESSED
+                    )),
+                    "{cause}: no warning again"
+                );
+
+                // The human's Resume lets the queued command through; once it is received, an
+                // acknowledgement that is lost and retried is not a new wake, even though
+                // the root is cold again and would be refused.
+                s.f.runtime
+                    .resume_chat(s.lane.root_run_id, s.authority.clone())
+                    .unwrap();
+                s.f.phase(s.lane.root_run_id, AgentRunPhase::Waiting).await;
+                assert_eq!(
+                    s.drive().await,
+                    LaneDeliveryOutcome::Delivered { notifications: 1 },
+                    "{cause}"
+                );
+                s.f.runtime.cancel(s.lane.root_run_id).unwrap();
+                s.f.runtime.wait(s.lane.root_run_id).await.unwrap();
+                save_wait(&s.f, s.lane.root_run_id);
+                if activated {
+                    s.f.sql("DELETE FROM recovery_claim_members; DELETE FROM recovery_claims; DELETE FROM recovery_manifests;");
+                    s.activate_claim();
+                }
+                s.f.sql(&format!(
+                    "UPDATE lane_notifications SET state='pending' WHERE destination_thread_id='{}'",
+                    s.lane.thread_id
+                ));
+                let received = counts(&s);
+                let _ = s.observed();
+                assert_eq!(s.pending(&s.lane.thread_id), 1, "{cause}: the input is queued again");
+                assert!(
+                    matches!(
+                        s.drive().await,
+                        LaneDeliveryOutcome::Empty | LaneDeliveryOutcome::Delivered { notifications: 0 }
+                    ),
+                    "{cause}"
+                );
+                assert_eq!(counts(&s), received, "{cause}: an input already received");
+                assert!(s.observed().warnings.is_empty(), "{cause}");
+                assert_eq!(s.pending(&s.lane.thread_id), 0, "{cause}: it is acknowledged");
+            }
+        })
+        .await;
+}
+
+/// The readers a human's continuation reaches beyond the lane listing: the lead's uncollected
+/// accounting (and the `lane_open` suppression it feeds), the inspection of the lead run, and
+/// the history of reports and the lead's outbox, which keep the notice as it was written.
+#[tokio::test]
+async fn the_collection_accounting_and_the_inspection_follow_the_used_up_notice() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut s = Scenario::new().await;
+            s.activate_claim();
+            assert!(matches!(s.drive().await, LaneDeliveryOutcome::Nacked(_)));
+            let lane = s.lane.lane_id.clone();
+            let accounting = |s: &Scenario| {
+                let (managed, terminal) = s.f.runtime.lane_collection_state(s.lead).unwrap();
+                (managed.contains(&lane), terminal.contains(&lane))
+            };
+            let inspected = |s: &Scenario| {
+                let value = storage::Database::open(&s.f.config)
+                    .unwrap()
+                    .inspect_lane_diagnostics(&s.lead.to_string(), std::slice::from_ref(&lane))
+                    .unwrap();
+                let entry = value["uncollected_current"]["lanes"][0].clone();
+                (
+                    entry["latest_report_status"].as_str().map(str::to_owned),
+                    entry["terminal_for_current_management"].as_bool().unwrap(),
+                )
+            };
+            let outbox = |s: &Scenario| {
+                s.query_text(
+                    "SELECT group_concat(payload,'|') FROM lane_notifications WHERE destination_thread_id='delivery-lead' AND ?1=?1",
+                    "x",
+                )
+            };
+            assert_eq!(accounting(&s), (true, true), "the notice is a terminal Failed report");
+            assert_eq!(inspected(&s), (Some("failed".into()), true));
+            let written = outbox(&s);
+            let history = s.reports();
+            assert!(written.contains(&s.lane.root_run_id.to_string()));
+            let _ = s.f.events.drain_pending_snapshot();
+            let _ = s.f.events.drain_pending_snapshot();
+
+            s.f.runtime
+                .resume_chat(s.lane.root_run_id, s.authority.clone())
+                .unwrap();
+            s.f.phase(s.lane.root_run_id, AgentRunPhase::Waiting).await;
+            assert_eq!(
+                accounting(&s),
+                (true, false),
+                "still managed; the used-up notice alone no longer makes it uncollected-terminal"
+            );
+            assert_eq!(inspected(&s), (None, false));
+            assert_eq!(outbox(&s), written, "the lead's outbox keeps the notice as written");
+            assert_eq!(s.reports(), history, "and so does the history");
         })
         .await;
 }

@@ -67,7 +67,8 @@ impl Database {
             .resume_intent_revision(run_id)?
             .ok_or_else(|| invalid("missing intent revision"))?;
         let mut q = tx.prepare(
-            "SELECT c.claim_id,c.state,c.release_reason,m.old_incarnation,m.new_incarnation \
+            "SELECT c.claim_id,c.state,c.release_reason,m.old_incarnation,m.new_incarnation,\
+                    c.manifest_id,m.reserved_revision \
              FROM recovery_claim_members m JOIN recovery_claims c USING(claim_id) \
              WHERE m.run_id=?1 ORDER BY c.claim_id",
         )?;
@@ -78,6 +79,8 @@ impl Database {
             let state: String = row.get(1)?;
             let reason: Option<String> = row.get(2)?;
             let (old, new): (String, String) = (row.get(3)?, row.get(4)?);
+            // Read as the claim reader does, so a row it would refuse is refused here too.
+            let _: (String, u64) = (row.get(5)?, row.get(6)?);
             let (state, incarnation) = match state.as_str() {
                 "prepared" => (RecoveryClaimState::Prepared, old),
                 "activated" => (RecoveryClaimState::Activated, new),
