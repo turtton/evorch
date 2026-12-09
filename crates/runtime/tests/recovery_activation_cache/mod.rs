@@ -23,6 +23,7 @@ mod cold_chat;
 mod evaluation_wait;
 mod evaluator_start_description;
 mod investigator_catalog;
+mod lane_brief_description;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;

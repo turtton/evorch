@@ -178,6 +178,7 @@ fn assert_wire(h: &Harness, mode: &str, all_events: &[Event], run: RunId) {
     // Rewritten after this record by the question-group change (see `ask_user_schema`).
     super::ask_user_schema::take_rewritten_wire(h.wire, &mut expected_prefix["tools"]);
     super::planner_delegate_description::take_rewritten_wire(&mut expected_prefix["tools"]);
+    super::lane_brief_description::take_rewritten_wire(&mut expected_prefix["tools"]);
     assert_eq!(expected_prefix["tools"], boundary["tools"]);
     assert_eq!(boundary["tools"], next["tools"]);
     let history = if matches!(h.wire, Wire::ChatCompletions) {
@@ -207,7 +208,7 @@ fn assert_wire(h: &Harness, mode: &str, all_events: &[Event], run: RunId) {
 }
 
 #[tokio::test]
-async fn previous_build_snapshot_migrates_and_resumes_with_only_the_delegate_schema_changed() {
+async fn previous_build_snapshot_migrates_and_resumes_with_expected_tool_catalog_changes() {
     for wire in WIRES {
         let h = harness_for(
             wire,
