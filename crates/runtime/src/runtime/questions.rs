@@ -593,20 +593,22 @@ impl AgentRuntime {
         // The recipient may be offline even though descendants hold its review
         // evidence. Match the durable root and keep the original recipient as the
         // evidence target, rather than granting it to every run of that root.
-        let mut targets: Vec<(&crate::escalation_review::ReviewRunContext, Vec<&str>)> = Vec::new();
+        let mut targets: Vec<(&str, &crate::escalation_review::ReviewRunContext)> = Vec::new();
         if let Ok(recipient_roots) = &recipient_roots {
             for (recipient, root) in recipient_roots {
                 for review in reviews.values().filter(|review| {
                     review.root_run_id == *root && review.lineage_run_ids.contains(recipient)
                 }) {
-                    if let Some((_, addressed)) = targets.iter_mut().find(|(existing, _)| {
+                    if let Some((addressed, _)) = targets.iter_mut().find(|(_, existing)| {
                         std::sync::Arc::ptr_eq(&existing.user_requests, &review.user_requests)
                     }) {
-                        if addressed.last() != Some(&recipient.as_str()) {
-                            addressed.push(recipient);
+                        // Linked recipients share one answer. If it was addressed to the
+                        // root, keep that address so every descendant can see it.
+                        if recipient.as_str() == root.as_str() {
+                            *addressed = recipient;
                         }
                     } else {
-                        targets.push((review, vec![recipient]));
+                        targets.push((recipient, review));
                     }
                 }
             }
@@ -638,7 +640,7 @@ impl AgentRuntime {
         let repeated = |this: &Self, questions: Vec<UserQuestion>| {
             let mut delivery_error = recipient_roots.as_ref().err().cloned();
             let mut repaired = false;
-            for (review, _) in &targets {
+            for (_, review) in &targets {
                 if !review.stamp().synced {
                     match resync(review) {
                         Ok(()) => repaired = true,
@@ -722,7 +724,7 @@ impl AgentRuntime {
         };
         self.observe_questions(saved.iter().map(|question| question.id.clone()));
         let mut delivery_error = None;
-        for (review, addressed) in &targets {
+        for (recipient, review) in &targets {
             if review.user_requests.is_poisoned() {
                 review.mark_unsynced();
                 delivery_error = Some("review context lock is poisoned".to_string());
@@ -734,9 +736,7 @@ impl AgentRuntime {
             } else {
                 for question in &saved {
                     if let Some(answer) = by_id.get(question.id.as_str()) {
-                        for recipient in addressed {
-                            review.add_user_answer(recipient, question, answer);
-                        }
+                        review.add_user_answer(recipient, question, answer);
                     }
                 }
             }
