@@ -1905,3 +1905,27 @@ fn a_lane_link_in_flight_at_the_install_still_gets_its_answer() {
         Some((2, Some("thread-l1".to_owned())))
     );
 }
+
+// Given: a conversation link not yet sent, and a connection that is lost
+// When: the feature is disconnected and the next session is installed
+// Then: the link is finished as unavailable and is not asked after the reconnect
+#[test]
+fn a_lane_link_not_sent_when_the_connection_is_lost_is_finished_and_not_asked_after_it() {
+    let mut screen = docked(None, None);
+    docked_asked(&mut screen);
+    screen.state_mut().reads_held = true;
+    screen
+        .state_mut()
+        .feature
+        .ask_lane_link(LaneId::new("l1").unwrap(), 3);
+    docked_asked(&mut screen);
+
+    screen.state_mut().feature.disconnected();
+    assert_eq!(
+        screen.state_mut().feature.take_lane_link_outcome(),
+        Some((3, None))
+    );
+    screen.state_mut().feature.reset();
+    screen.state_mut().reads_held = false;
+    assert!(link_reads(&docked_asked(&mut screen)).is_empty());
+}

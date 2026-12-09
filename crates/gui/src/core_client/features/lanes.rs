@@ -1606,6 +1606,17 @@ impl Feature for LanesFeature {
         Some(self)
     }
 
+    fn disconnected(&mut self) {
+        // A lost connection finishes a conversation link that was not answered, as a refusal
+        // would: the reset of the next session keeps links (they survive a resync), so one left
+        // here would be sent after the reconnect.
+        if let Some(seq) = self.link.as_ref().map(|ask| ask.seq) {
+            self.finish_link(seq, None);
+        }
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
+    }
+
     fn reset(&mut self) {
         self.lanes.clear();
         self.next_cursor = None;

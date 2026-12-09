@@ -2088,12 +2088,21 @@ fn admit_live_action(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .syncing();
-    if stream.end().is_none() && !replaced {
-        Some(action)
-    } else {
-        refuse_while_disconnected(shared, ctx, action);
-        None
+    let ended = stream.end().is_some();
+    if !ended && !replaced {
+        return Some(action);
     }
+    match action {
+        // The reader knows the subscription is over, but the connection loop has not yet read
+        // the events that say whether the session is read again or the connection is lost: a
+        // read is not refused before then. A resync sends it after the install, and a loss
+        // refuses it in `Shared::disconnect`.
+        Action::Feature(read) if ended && matches!(read.request, FeatureRequest::Query(_)) => {
+            update(shared, ctx, |s| s.held_queries.push(read));
+        }
+        action => refuse_while_disconnected(shared, ctx, action),
+    }
+    None
 }
 
 /// Install a new cut. When it replaces one that is still on screen (`replacing`), what the

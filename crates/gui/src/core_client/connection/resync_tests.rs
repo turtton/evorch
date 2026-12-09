@@ -795,3 +795,159 @@ async fn a_read_is_still_refused_when_no_cut_is_replaced() {
     refuse_in(&mut shared.lock().unwrap(), Action::Feature(read_of(6)));
     assert_eq!(*told.lock().unwrap(), ["reply 6 not read: disconnected"]);
 }
+
+/// A subscription the reader has already ended (its queue overflowed) while the actor has not
+/// yet read the events that say so: a read queued before any resync was begun is taken in
+/// between. Returns once `stream.end()` is known and `syncing()` is still false.
+async fn ended_before_it_is_read() -> (
+    WorkbenchClient,
+    FakeServer,
+    Subscription,
+    Arc<Mutex<Shared>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let (client, mut core) = tests::connect_with_limits(
+        7,
+        WireLimits {
+            subscription_queue_events: 2,
+            ..WireLimits::default()
+        },
+    )
+    .await;
+    let stream = subscription(&client, &mut core, 1, None).await;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let shared = state_telling(&told);
+    let (cache, caps, delivered) = new_cut();
+    shared
+        .lock()
+        .unwrap()
+        .begin_session(cache, caps, &delivered, Vec::new());
+    for sequence in 1..=3 {
+        core.event(changed(CUT + sequence, "behind"));
+    }
+    let unsubscribe = core.recv_request().await.unwrap();
+    assert!(matches!(
+        unsubscribe.body,
+        RequestBody::Control(Control::Unsubscribe { .. })
+    ));
+    core.reply(
+        &unsubscribe.request_id,
+        ReplyResult::Success(ReplyPayload::Unsubscribed {
+            subscription_id: stream.id().clone(),
+        }),
+    );
+    // The first event is read; the reader already holds the end behind it.
+    let mut stream = stream;
+    let first = stream.next().await.unwrap();
+    assert!(shared.lock().unwrap().deliver_event(first));
+    assert!(stream.end().is_some(), "the reader knows the end");
+    assert!(!shared.lock().unwrap().syncing(), "the actor does not yet");
+    (client, core, stream, shared, told)
+}
+
+fn targets_reply() -> ReplyResult {
+    ReplyResult::Success(ReplyPayload::Query(QueryReply::Lifecycle(
+        workbench_protocol::namespaces::lifecycle::LifecycleReply::Restart(
+            workbench_protocol::namespaces::lifecycle::restart::RestartReply::Targets(
+                workbench_protocol::namespaces::lifecycle::restart::RestartTargets {
+                    core_epoch: workbench_protocol::wire::InstanceEpoch(7),
+                    revision: Revision(1),
+                    targets: Vec::new(),
+                    truncated: false,
+                },
+            ),
+        ),
+    )))
+}
+
+// Given: a read queued before any resync, taken by the actor after the reader recorded the end
+//        of the subscription and before the actor processed the events that say why
+// When: the end turns out to be a resync, and the new cut is installed
+// Then: the read is neither refused nor sent before the install, is sent once after it, and
+//       its owner is told it was read
+#[tokio::test]
+async fn a_read_taken_after_the_reader_saw_the_end_and_before_the_actor_did_is_sent_once_after_the_install()
+ {
+    let (client, mut core, stream, shared, told) = ended_before_it_is_read().await;
+    let ctx = egui::Context::default();
+    let dispatched = dispatch_live_action(
+        &client,
+        &stream,
+        &shared,
+        &ctx,
+        &mut Vec::new(),
+        Action::Feature(read_of(7)),
+    )
+    .await;
+    assert!(matches!(dispatched, Dispatched::Done));
+    assert!(replies(&told).is_empty(), "not refused: {told:?}");
+    assert_eq!(shared.lock().unwrap().held_queries.len(), 1);
+
+    // The actor learns it is a resync, and the new cut is installed.
+    shared
+        .lock()
+        .unwrap()
+        .begin_resync_at(std::time::Instant::now());
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut()).is_none());
+    let held = std::mem::take(&mut shared.lock().unwrap().held_queries);
+    assert_eq!(held.len(), 1);
+    let sending = async {
+        for action in held {
+            send_feature(&client, &shared, &ctx, &mut Vec::new(), action).await;
+        }
+        client.ping(Nonce(1)).await.unwrap();
+    };
+    let serving = async {
+        let mut reads = 0;
+        loop {
+            let request = core.recv_request().await.unwrap();
+            match request.body {
+                RequestBody::Query(_) => {
+                    reads += 1;
+                    core.reply(&request.request_id, targets_reply());
+                }
+                RequestBody::Control(Control::Ping { nonce }) => {
+                    core.reply(
+                        &request.request_id,
+                        ReplyResult::Success(ReplyPayload::Pong { nonce }),
+                    );
+                    return reads;
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+    };
+    let (_, reads) = tokio::join!(sending, serving);
+    assert_eq!(reads, 1, "sent once");
+    assert_eq!(replies(&told), ["reply 7 read"]);
+}
+
+// Given: the same read, and an end of the subscription that is a loss of the connection
+// When: the actor disconnects
+// Then: the read is refused once, as for any lost connection
+#[tokio::test]
+async fn a_read_taken_after_the_reader_saw_the_end_is_refused_when_it_was_a_loss() {
+    let (client, _core, stream, shared, told) = ended_before_it_is_read().await;
+    let ctx = egui::Context::default();
+    dispatch_live_action(
+        &client,
+        &stream,
+        &shared,
+        &ctx,
+        &mut Vec::new(),
+        Action::Feature(read_of(8)),
+    )
+    .await;
+    assert!(replies(&told).is_empty());
+    shared.lock().unwrap().disconnect();
+    assert_eq!(replies(&told), ["reply 8 not read: disconnected"]);
+}
+
+fn replies(told: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    let told = told.lock().unwrap();
+    told.iter()
+        .filter(|told| told.starts_with("reply"))
+        .cloned()
+        .collect()
+}
