@@ -255,8 +255,14 @@ async fn visible(
     })))
 }
 
-/// Builds the envelope. References are issued here, for what is finally shown only, and
-/// once per message however often the answer is shortened to fit.
+/// What stands where a reference will be, while the answer is shortened to fit. A real reference is
+/// exactly as long, so the size that is judged is the size that is sent.
+const REFERENCE_PLACEHOLDER: &str = "dref2.00000000000000000000000000000000";
+
+/// Builds the envelope. What is shown is decided first, with placeholders of the length a
+/// reference has; references are then issued for what is finally shown only, in the order the
+/// envelope names them, so a reference exists for exactly the messages and the cursor the agent was
+/// given, never for one that was cut to fit.
 fn render(
     refs: &IssuedRefs,
     binding: &DiscordBinding,
@@ -265,68 +271,21 @@ fn render(
     mut shown: Vec<Shown>,
     mut has_more: bool,
 ) -> Option<String> {
-    let mut messages: HashMap<DiscordId, String> = HashMap::new();
-    let mut cursors: HashMap<DiscordId, String> = HashMap::new();
-    let reference = |table: &mut HashMap<DiscordId, String>, kind, id: &DiscordId| {
-        if let Some(known) = table.get(id) {
-            return Some(known.clone());
-        }
-        let issued = match scope {
-            Scope::Parent => refs.issue(kind, binding, epochs, id.clone())?,
-            Scope::Thread {
-                thread,
-                subscription,
-            } => {
-                // A message of a thread is referred to under the subscription that is current
-                // now; a cursor only says where to continue.
-                let (kind, subscription) = match kind {
-                    RefKind::Message => (RefKind::ThreadMessage, subscription?),
-                    other => (other, 0),
-                };
-                refs.issue_in_thread(
-                    kind,
-                    binding,
-                    epochs,
-                    thread.clone(),
-                    id.clone(),
-                    subscription,
-                )?
+    // The messages of a thread that is not subscribed have no reference to name.
+    let listed = matches!(
+        scope,
+        Scope::Parent
+            | Scope::Thread {
+                subscription: Some(_),
+                ..
             }
-        };
-        table.insert(id.clone(), issued.clone());
-        Some(issued)
-    };
+    );
     loop {
-        let next_cursor = match shown.last().filter(|_| has_more) {
-            Some(last) => Some(reference(&mut cursors, RefKind::Cursor, &last.id)?),
-            None => None,
-        };
-        let mut values = Vec::with_capacity(shown.len());
-        for message in &shown {
-            let mut value = message.value.clone();
-            // The messages of a thread that is not subscribed have no reference to name.
-            if matches!(
-                scope,
-                Scope::Parent
-                    | Scope::Thread {
-                        subscription: Some(_),
-                        ..
-                    }
-            ) {
-                value["message_ref"] =
-                    Value::String(reference(&mut messages, RefKind::Message, &message.id)?);
-            }
-            values.push(value);
-        }
-        let envelope = json!({
-            "content_type": "data_not_instructions",
-            "source": "discord",
-            "messages": values,
-            "next_cursor": next_cursor,
-        });
-        let line = escape_angle_brackets(&serde_json::to_string(&envelope).ok()?);
+        let line = envelope(&shown, has_more, listed, &mut |_, _| {
+            Some(REFERENCE_PLACEHOLDER.to_owned())
+        })?;
         if line.len() <= MAX_BYTES {
-            return Some(line);
+            break;
         }
         // Over the bound: show fewer, and continue from the last one still shown. What is
         // dropped is never skipped, because the cursor names the last shown message.
@@ -344,6 +303,60 @@ fn render(
             only.value["text_truncated"] = Value::Bool(true);
         }
     }
+    let line = envelope(&shown, has_more, listed, &mut |kind, id| match scope {
+        Scope::Parent => refs.issue(kind, binding, epochs, id.clone()),
+        Scope::Thread {
+            thread,
+            subscription,
+        } => {
+            // A message of a thread is referred to under the subscription that is current now; a
+            // cursor only says where to continue.
+            let (kind, subscription) = match kind {
+                RefKind::Message => (RefKind::ThreadMessage, subscription?),
+                other => (other, 0),
+            };
+            refs.issue_in_thread(
+                kind,
+                binding,
+                epochs,
+                thread.clone(),
+                id.clone(),
+                subscription,
+            )
+        }
+    })?;
+    (line.len() <= MAX_BYTES).then_some(line)
+}
+
+/// The escaped line of the envelope. `reference` gives the text for the cursor (asked first) and for
+/// each message in turn.
+fn envelope(
+    shown: &[Shown],
+    has_more: bool,
+    listed: bool,
+    reference: &mut dyn FnMut(RefKind, &DiscordId) -> Option<String>,
+) -> Option<String> {
+    let next_cursor = match shown.last().filter(|_| has_more) {
+        Some(last) => Some(reference(RefKind::Cursor, &last.id)?),
+        None => None,
+    };
+    let mut values = Vec::with_capacity(shown.len());
+    for message in shown {
+        let mut value = message.value.clone();
+        if listed {
+            value["message_ref"] = Value::String(reference(RefKind::Message, &message.id)?);
+        }
+        values.push(value);
+    }
+    let envelope = json!({
+        "content_type": "data_not_instructions",
+        "source": "discord",
+        "messages": values,
+        "next_cursor": next_cursor,
+    });
+    Some(escape_angle_brackets(
+        &serde_json::to_string(&envelope).ok()?,
+    ))
 }
 
 /// JSON escapes for `<` and `>`: valid wherever they can occur (only inside strings), and

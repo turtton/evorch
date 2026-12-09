@@ -51,6 +51,12 @@ impl IssuedRefs {
         *self.lock() = RefTable::default();
     }
 
+    /// How many handles the table holds. Tests only.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.lock().len()
+    }
+
     fn now_ms(&self) -> i64 {
         let shown = self.clock.now_ms();
         self.latest_ms.fetch_max(shown, Ordering::SeqCst).max(shown)

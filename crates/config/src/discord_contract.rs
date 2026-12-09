@@ -591,6 +591,94 @@ impl ConfirmedReply {
     }
 }
 
+/// What a proposal of work answers: a fixed state, never a reason (ADR 0049 §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateStatus {
+    /// Reserved for delivery to the lead. It is not an adoption and starts no work.
+    Queued,
+    /// The room for waiting candidates is spent. Nothing was stored and nothing was used.
+    Paused,
+    /// A reference that does not open, a message that is hidden, gone, quiet or not of this intake,
+    /// no lead chosen, an unreadable ledger: all look alike, and nothing was used.
+    Unavailable,
+}
+
+impl CandidateStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Paused => "paused",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// The start of every candidate ID. It is a different name space from the `msg-<number>` of an
+/// agent message and the `file-touch-<number>` of a notice, so a candidate ID can never be taken for
+/// either. The name space only tells which route a call takes; it is no authority.
+pub const CANDIDATE_ID_PREFIX: &str = "dcand-";
+
+/// The opaque name of one candidate (ADR 0049 §7.2): random text that says nothing of the message,
+/// its author, the channel or the project. It names the candidate on its way to the lead and back.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CandidateId(String);
+
+impl CandidateId {
+    /// A fresh ID from random bytes the caller drew.
+    pub fn from_entropy(entropy: [u8; ENTROPY_BYTES]) -> Self {
+        Self(format!("{CANDIDATE_ID_PREFIX}{}", hex(&entropy)))
+    }
+
+    /// Whether `text` lies in the candidate name space, well formed or not. A call whose `reply_to`
+    /// does is the candidate route's alone, whatever else it says.
+    pub fn in_namespace(text: &str) -> bool {
+        text.starts_with(CANDIDATE_ID_PREFIX)
+    }
+
+    /// The ID `text` spells, if it is exactly one of the form [`Self::from_entropy`] makes.
+    pub fn parse(text: &str) -> Option<Self> {
+        let rest = text.strip_prefix(CANDIDATE_ID_PREFIX)?;
+        (rest.len() == ENTROPY_BYTES * 2
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What the lead records of a candidate it received: three words and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateOutcome {
+    Accepted,
+    Declined,
+    Completed,
+}
+
+impl CandidateOutcome {
+    /// Exactly `accepted`, `declined` or `completed`: no case folding, no surrounding space, no
+    /// addition. Anything else is not an outcome, and is never kept, forwarded or shown.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "accepted" => Some(Self::Accepted),
+            "declined" => Some(Self::Declined),
+            "completed" => Some(Self::Completed),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Declined => "declined",
+            Self::Completed => "completed",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1185,5 +1273,69 @@ mod tests {
             ConfirmedReply::new(&base, &issued, &cursor, "x".into()).unwrap_err(),
             ReplyRejected::Unsupported
         );
+    }
+
+    // Given: candidate IDs, the agent message IDs `msg-<n>` and the notice IDs `file-touch-<n>`
+    // When: each is looked at for the candidate name space and parsed
+    // Then: only an ID made here is a candidate; neither of the others can be, and a near miss is in
+    //       the name space (so it takes the candidate route and fails there) without parsing
+    #[test]
+    fn candidate_ids_never_meet_message_ids_and_parse_only_what_was_made() {
+        let made = CandidateId::from_entropy([0xab; 16]);
+        assert_eq!(CandidateId::parse(made.as_str()), Some(made.clone()));
+        assert!(CandidateId::in_namespace(made.as_str()));
+        for other in [
+            "msg-1",
+            "msg-4096",
+            "file-touch-7",
+            "file-touch-",
+            "",
+            "dcan",
+        ] {
+            assert!(!CandidateId::in_namespace(other), "{other}");
+            assert!(CandidateId::parse(other).is_none(), "{other}");
+        }
+        for near in [
+            "dcand-",
+            "dcand-AB",
+            &format!("{CANDIDATE_ID_PREFIX}{}", "A".repeat(32)),
+            &format!("{CANDIDATE_ID_PREFIX}{}", "a".repeat(31)),
+            &format!("{} ", made.as_str()),
+        ] {
+            assert!(CandidateId::in_namespace(near), "{near}");
+            assert!(CandidateId::parse(near).is_none(), "{near}");
+        }
+        assert_ne!(
+            CandidateId::from_entropy([1; 16]),
+            CandidateId::from_entropy([2; 16])
+        );
+    }
+
+    // Given: the words an agent may put in `message`
+    // When: they are parsed
+    // Then: exactly the three outcomes pass; case, space, additions and look-alikes do not
+    #[test]
+    fn only_the_three_outcome_words_parse() {
+        for outcome in [
+            CandidateOutcome::Accepted,
+            CandidateOutcome::Declined,
+            CandidateOutcome::Completed,
+        ] {
+            assert_eq!(CandidateOutcome::parse(outcome.as_str()), Some(outcome));
+        }
+        for bad in [
+            "",
+            "Accepted",
+            "completed ",
+            " completed",
+            "completed\n",
+            "completed: done",
+            "complete",
+            "完了",
+            "ｃompleted",
+            "completed\u{200b}",
+        ] {
+            assert!(CandidateOutcome::parse(bad).is_none(), "{bad:?}");
+        }
     }
 }

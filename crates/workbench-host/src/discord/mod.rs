@@ -8,6 +8,7 @@
 //! starts nothing for a core without an enabled binding (no connection, no request).
 
 pub mod adapter;
+pub mod candidate;
 pub mod credential;
 pub mod delete;
 pub mod editor;
@@ -40,6 +41,7 @@ pub use adapter::{
     PageAnchor, PostOutcome, ReadMessage, ReadPage, RoleCheck, RoleWriteOutcome, ScanStep,
     SendRefused, VerifyError,
 };
+pub use candidate::{CandidateCall, CandidateRecheck, CandidateService, Proposed};
 pub use credential::{BotToken, CredentialFailure, open_keyring, resolve_token};
 pub use delete::{DeleteCall, DeleteService, DeleteStatus};
 pub use host::{
