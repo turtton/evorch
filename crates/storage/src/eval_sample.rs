@@ -119,6 +119,19 @@ pub enum Check {
         scope: CheckScope,
         calls: CallRange,
     },
+    /// `shell` ran exactly `command` (its `command` argument and any `args`
+    /// fragments joined by single spaces) to exit code 0 at least `min`
+    /// and/or at most `max` times. One start counts at most once, however many
+    /// `poll`, `stdin`, `stop` or `wait` calls observe it.
+    SuccessfulShellCommands {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<u32>,
+        scope: CheckScope,
+        calls: CallRange,
+    },
     /// The diagnostic `code` was raised at most `max` times.
     Diagnostics {
         code: String,
@@ -133,6 +146,7 @@ impl Check {
         match self {
             Self::SuccessfulCalls { scope, .. }
             | Self::ToolErrors { scope, .. }
+            | Self::SuccessfulShellCommands { scope, .. }
             | Self::Diagnostics { scope, .. } => scope,
         }
     }
@@ -293,6 +307,7 @@ impl EvalSample {
                 Check::SuccessfulCalls { tool, .. } | Check::ToolErrors { tool, .. } => {
                     ("checks", tool.as_str())
                 }
+                Check::SuccessfulShellCommands { command, .. } => ("checks", command.as_str()),
                 Check::Diagnostics { code, .. } => ("checks", code.as_str()),
             };
             let roles = match check.scope() {
@@ -307,18 +322,19 @@ impl EvalSample {
 
 fn validate_check(check: &Check) -> Result<(), String> {
     match check {
+        Check::SuccessfulShellCommands {
+            command, min, max, ..
+        } => {
+            if command.trim().is_empty() {
+                return Err("command is empty".into());
+            }
+            validate_bounds(*min, *max)?;
+        }
         Check::SuccessfulCalls { tool, min, max, .. } => {
             if tool.trim().is_empty() {
                 return Err("tool is empty".into());
             }
-            match (min, max) {
-                (None, None) => return Err("give min, max or both".into()),
-                (Some(0), _) => return Err("min must be at least 1".into()),
-                (Some(min), Some(max)) if min > max => {
-                    return Err(format!("min {min} is above max {max}"));
-                }
-                _ => {}
-            }
+            validate_bounds(*min, *max)?;
         }
         Check::ToolErrors { tool, .. } => {
             if tool.trim().is_empty() {
@@ -337,6 +353,15 @@ fn validate_check(check: &Check) -> Result<(), String> {
         return Err("roles must name at least one non-empty role".into());
     }
     Ok(())
+}
+
+fn validate_bounds(min: Option<u32>, max: Option<u32>) -> Result<(), String> {
+    match (min, max) {
+        (None, None) => Err("give min, max or both".into()),
+        (Some(0), _) => Err("min must be at least 1".into()),
+        (Some(min), Some(max)) if min > max => Err(format!("min {min} is above max {max}")),
+        _ => Ok(()),
+    }
 }
 
 fn refused(reason: &str) -> crate::StorageError {

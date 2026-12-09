@@ -58,6 +58,7 @@ pub use restart_transaction::{
 };
 mod nested_orchestrator;
 pub(crate) mod output;
+pub use output::HostCompletedOutput;
 pub(crate) use output::{plan_ended, plan_status};
 mod project;
 pub(crate) mod questions;

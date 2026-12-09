@@ -18,6 +18,12 @@ pub(crate) fn text(text: &str) -> String {
     redact_text_to_fixed_point(&SecretRedactor::from_env(), text).text
 }
 
+/// `text` protected, or `None` when nothing of it can be shown safely.
+pub(crate) fn text_checked(text: &str) -> Option<String> {
+    let protected = redact_text_to_fixed_point(&SecretRedactor::from_env(), text);
+    (!protected.omitted).then_some(protected.text)
+}
+
 /// Protect the old trimmed tail without changing how the caller decoded it.
 pub(crate) fn trimmed_tail_with_origin(text: &str, chars: usize, starts_at_origin: bool) -> String {
     fn tail_start(text: &str, chars: usize) -> usize {

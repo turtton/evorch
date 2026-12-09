@@ -100,6 +100,40 @@ pub(crate) fn run_with_input(dir: &Path, arguments: &[&str], input: &[u8]) -> Re
     finish(arguments, output).map(drop)
 }
 
+/// Whether `commit` names a commit object `dir`'s repository holds. A missing
+/// commit is `Ok(false)`; a repository that cannot be read is an error.
+pub(crate) fn commit_exists(dir: &Path, commit: &str) -> Result<bool, GitError> {
+    let spec = format!("{commit}^{{commit}}");
+    let arguments = ["rev-parse", "--verify", "--quiet", spec.as_str()];
+    let mut command = hardened(dir);
+    command.args(arguments);
+    let output = output(&mut command).map_err(|error| GitError {
+        command: arguments.join(" "),
+        detail: error.to_string(),
+    })?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) if output.stderr.is_empty() => Ok(false),
+        _ => Err(GitError {
+            command: arguments.join(" "),
+            detail: format!(
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }),
+    }
+}
+
+impl GitError {
+    /// Whether git said the directory is no work tree: not a repository, or a
+    /// bare one.
+    pub(crate) fn is_not_a_work_tree(&self) -> bool {
+        self.detail.contains("not a git repository")
+            || self.detail.contains("must be run in a work tree")
+    }
+}
+
 pub(crate) fn text(dir: &Path, arguments: &[&str]) -> Result<String, GitError> {
     let output = run(dir, arguments)?;
     String::from_utf8(output)
