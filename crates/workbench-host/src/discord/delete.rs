@@ -320,13 +320,6 @@ impl Inner {
                 DiscordDeleteResult::NotDeletedPaused(DiscordDeletePause::Unauthorized),
                 DeleteStatus::Paused,
             ),
-            // A refusal for one thread (it may be locked or have different permissions) does
-            // not say that the bot may not delete in the parent or another thread.
-            DeleteOutcome::NotDeleted(RestError::Forbidden)
-                if matches!(&opened.place, Place::Thread { .. }) =>
-            {
-                (DiscordDeleteResult::NotDeleted, DeleteStatus::Unavailable)
-            }
             DeleteOutcome::NotDeleted(RestError::Forbidden) => (
                 DiscordDeleteResult::NotDeletedPaused(DiscordDeletePause::Forbidden),
                 DeleteStatus::Paused,
